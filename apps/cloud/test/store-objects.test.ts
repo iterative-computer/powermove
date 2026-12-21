@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
-import { eq } from 'drizzle-orm';
-import { bytesToHex, decodeLoose, hashObject } from '@powermove/registry/git';
+import { and, eq } from 'drizzle-orm';
+import { bytesToHex, decodeLoose, encodeLoose, hashObject } from '@powermove/registry/git';
 import { createApp } from '../src/app';
-import { releaseObjects, releases, repos } from '../src/db/schema';
+import { abuseCounters, releaseObjects, releases, repos } from '../src/db/schema';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
@@ -47,21 +47,31 @@ test('objects route streams every release object as verified frames', () =>
     // Commit first, then trees (root and nested/), then blobs.
     expect(frames.map((f) => f.type)).toEqual(['commit', 'tree', 'tree', 'blob', 'blob', 'blob']);
     expect(frames[0]!.sha).toBe(built.commitSha);
-    // The stored loose bytes go out untouched.
-    const uploaded = new Map(built.parts.map((p) => [p.sha, p.bytes]));
+    // What goes out is the stored canonical re-deflate.
     for (const frame of frames) {
-      expect(frame.stored).toEqual(uploaded.get(frame.sha)!);
+      const decoded = await decodeLoose(frame.stored, 4 * 1024 * 1024);
+      expect(frame.stored).toEqual(await encodeLoose(decoded.type, decoded.body));
     }
   }));
-test('objects route walks the commit when a release has no release_objects rows', () =>
+test('objects route serves only release_objects and refuses, before any body, a release missing a row', () =>
   withData(async (data) => {
     const { env, built, release, app } = await published(data);
-    const listed = await decodeFrames(await app.request(`/v1/store/releases/${release.id}/objects`, {}, env));
+    const request = () => app.request(`/v1/store/releases/${release.id}/objects`, {}, env);
+    // The commit's row alone gone: no partial 200 without the commit.
+    await data.db.delete(releaseObjects).where(and(eq(releaseObjects.releaseId, release.id), eq(releaseObjects.sha, built.commitSha)));
+    let response = await request();
+    expect(response.status).toBe(500);
+    expect(await json(response)).toEqual({ error: 'internal' });
+    // A file's blob gone.
+    await data.db.insert(releaseObjects).values({ releaseId: release.id, sha: built.commitSha });
+    expect((await request()).status).toBe(200);
+    await data.db.delete(releaseObjects).where(and(eq(releaseObjects.releaseId, release.id), eq(releaseObjects.sha, built.snap.files[0]!.sha)));
+    expect((await request()).status).toBe(500);
+    // No rows at all: no Git walk, so no 200 that GC can later break.
     await data.db.delete(releaseObjects).where(eq(releaseObjects.releaseId, release.id));
-    const walked = await decodeFrames(await app.request(`/v1/store/releases/${release.id}/objects`, {}, env));
-    expect(walked.map((f) => f.sha).sort()).toEqual(listed.map((f) => f.sha).sort());
-    expect(walked[0]!.sha).toBe(built.commitSha);
-    expect(walked.map((f) => f.type)).toEqual(['commit', 'tree', 'tree', 'blob', 'blob', 'blob']);
+    response = await request();
+    expect(response.status).toBe(500);
+    expect(await json(response)).toEqual({ error: 'internal' });
   }));
 test('objects route has the same read authorization as tar', () =>
   withData(async (data) => {
@@ -96,4 +106,18 @@ test('objects route fails before streaming when an object is missing from R2', (
     const response = await app.request(`/v1/store/releases/${release.id}/objects`, {}, env);
     expect(response.status).toBe(500);
     expect(await json(response)).toEqual({ error: 'internal' });
+  }));
+
+test('objects reads have a per-address budget; the cache headers stay', () =>
+  withData(async (data) => {
+    const { env, release, app } = await published(data);
+    const read = (ip: string) => app.request(`/v1/store/releases/${release.id}/objects`, { headers: { 'cf-connecting-ip': ip } }, env);
+    const first = await read('203.0.113.7');
+    expect(first.status).toBe(200);
+    expect(first.headers.get('Cache-Control')).toBe('public, max-age=300');
+    await data.db.update(abuseCounters).set({ count: 1200 }).where(eq(abuseCounters.scope, 'objects_ip'));
+    const over = await read('203.0.113.7');
+    expect(over.status).toBe(429);
+    expect(over.headers.get('Retry-After')).not.toBeNull();
+    expect((await read('203.0.113.8')).status).toBe(200);
   }));

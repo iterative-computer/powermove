@@ -383,18 +383,7 @@ pub fn prepare(
         Err(e) if e.code == pm_services::ServiceErrorCode::NotFound => None,
         Err(_) => return Err("Can’t reach the Store. Check your connection and try again.".into()),
     };
-    let existing = detail.as_ref().map(|d| {
-        let latest = d["latest"]["id"].as_str().unwrap_or_default().to_owned();
-        let commit = d["releases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|r| r["id"] == latest.as_str())
-            .and_then(|r| r["commitSha"].as_str())
-            .or(record["commitSha"].as_str())
-            .map(str::to_owned);
-        (d["repoId"].as_str().unwrap_or_default().to_owned(), commit)
-    });
+    let existing = detail.as_ref().map(|d| existing_repo(d, record));
     let last_version = detail
         .as_ref()
         .and_then(|d| {
@@ -935,6 +924,26 @@ pub fn update_icon(
     }
 }
 
+/// The repo a release goes to, and its parent commit: the `head` the Store tells the owner (`main`, which a yank
+/// leaves in place). A Store from before `head` names the latest release's commit instead; failing both, this Mac's
+/// record of its last publish.
+fn existing_repo(detail: &Value, record: &Value) -> (String, Option<String>) {
+    let latest = detail["latest"]["id"].as_str().unwrap_or_default();
+    let commit = detail["head"]
+        .as_str()
+        .or_else(|| {
+            detail["releases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["id"] == latest)
+                .and_then(|r| r["commitSha"].as_str())
+        })
+        .or(record["commitSha"].as_str())
+        .map(str::to_owned);
+    (detail["repoId"].as_str().unwrap_or_default().to_owned(), commit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::prepare_icon_png;
@@ -980,6 +989,27 @@ mod tests {
             "themes"
         );
         assert_eq!(super::category(&json!({})), "commands");
+    }
+
+    #[test]
+    fn store_publish_goes_on_the_head_after_the_newest_release_is_yanked() {
+        use serde_json::json;
+        let (one, two) = ("a".repeat(40), "b".repeat(40));
+        // 1.0.0 then 1.0.1, and 1.0.1 yanked: latest is 1.0.0, but main still points at 1.0.1.
+        let detail = json!({"repoId":"repo","latest":{"id":"r1"},"head":two,
+            "releases":[{"id":"r2","commitSha":two},{"id":"r1","commitSha":one}]});
+        assert_eq!(
+            super::existing_repo(&detail, &json!({})),
+            ("repo".into(), Some(two.clone()))
+        );
+        let mut older = detail.clone();
+        older.as_object_mut().unwrap().remove("head");
+        assert_eq!(super::existing_repo(&older, &json!({})).1, Some(one));
+        // The installer names the same extension API as every other Store request.
+        assert_eq!(
+            pm_compat_runner::store_install::STORE_API,
+            pm_services::store::EXTENSION_API
+        );
     }
 
     #[test]

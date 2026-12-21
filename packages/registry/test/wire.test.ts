@@ -32,6 +32,8 @@ test('error codes and status are exhaustive', () => {
 test('an app that names no extension API is one from before apiVersion 4', () => {
   expect(W.clientApi(undefined)).toBe(3);
   expect(W.clientApi('4')).toBe(4);
-  for (const raw of ['', 'x', '0', '-1', '4.5']) expect(W.clientApi(raw)).toBe(3);
+  expect(W.clientApi('1')).toBe(1);
+  for (const raw of ['', 'x', 'bad', '0', '-1', '4.1', '4.5', '5', '1001', '0x4', '04', ' 4', '4 ', '+4', '4e0']) expect(W.clientApi(raw)).toBeNull();
+  expect(W.Store.Extensions.Req.shape.query.safeParse({ api: '0x4' }).success).toBe(false);
   expect(W.Store.Extensions.Req.shape.query.parse({ api: '4', sort: 'new' })).toEqual({ api: 4, sort: 'new' });
 });

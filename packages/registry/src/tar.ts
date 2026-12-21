@@ -1,5 +1,5 @@
 import { REGISTRY_LIMITS, type RegistryLimits } from './limits';
-import { normalizePath, type SnapshotInput } from './snapshot';
+import { normalizePath, ustarParts, type SnapshotInput } from './snapshot';
 
 export type TarErrorCode = 'path_too_long' | 'bad_header' | 'unsupported_entry' | 'truncated' |
   'too_many_files' | 'file_too_large' | 'tree_too_large' | 'bad_path' | 'inflate_failed';
@@ -31,12 +31,9 @@ function putOctal(block: Uint8Array, offset: number, length: number, value: numb
 }
 
 function splitPath(path: string): { name: string; prefix: string } {
-  if (encoder.encode(path).length <= 100) return { name: path, prefix: '' };
-  for (let at = path.lastIndexOf('/'); at > 0; at = path.lastIndexOf('/', at - 1)) {
-    const prefix = path.slice(0, at), name = path.slice(at + 1);
-    if (encoder.encode(prefix).length <= 155 && encoder.encode(name).length <= 100) return { name, prefix };
-  }
-  throw new TarError('path_too_long');
+  const parts = ustarParts(path);
+  if (!parts) throw new TarError('path_too_long');
+  return parts;
 }
 
 function checksum(block: Uint8Array): number {

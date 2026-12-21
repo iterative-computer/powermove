@@ -198,7 +198,8 @@ export const adminRoutes = new Hono<Env>()
     const repo = await c.var.data.tx(async (tx) => {
       const [previous] = await tx.select().from(repos).where(eq(repos.id, repoId)).for('update').limit(1);
       if (!previous) throw new ApiError({ error: 'not_found' });
-      if (body.action === 'unhide' && previous.moderation === 'removed') throw new ApiError({ error: 'bad_request' });
+      // Removal is final: no hide or unhide brings a removed repo back (there is no restore).
+      if (previous.moderation === 'removed' && body.action !== 'remove') throw new ApiError({ error: 'gone', reason: 'removed' });
       const [updated] = await tx.update(repos).set({ moderation: body.action === 'unhide' ? 'none' : body.action === 'hide' ? 'hidden' : 'removed', updatedAt: new Date() }).where(eq(repos.id, repoId)).returning();
       if (!updated) throw new ApiError({ error: 'not_found' });
       await tx.insert(moderationLog).values({ repoId, action: body.action, reason: body.reason, actor: s.userId });

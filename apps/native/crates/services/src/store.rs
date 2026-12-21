@@ -278,9 +278,9 @@ impl<T: StoreTransport> StoreClient<T> {
     /// files. The caller checks every object.
     pub fn objects(&mut self, release: &str) -> Result<Vec<u8>> {
         uuid(release)?;
-        let url = self
-            .origin
-            .join(&format!("/v1/store/releases/{release}/objects"))?;
+        let url = self.origin.join(&format!(
+            "/v1/store/releases/{release}/objects?api={EXTENSION_API}"
+        ))?;
         let response = self.transport.send(
             Request {
                 method: Method::Get,

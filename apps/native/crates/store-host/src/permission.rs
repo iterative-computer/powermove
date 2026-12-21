@@ -62,7 +62,8 @@ impl Manifest {
             return Err(Error::Invalid("manifest version"));
         }
         if self.reason.as_ref().is_some_and(|reason| {
-            reason.chars().count() > 140 || reason.chars().any(char::is_control)
+            reason.chars().count() > crate::rules::rules().permission_reason_chars
+                || reason.chars().any(char::is_control)
         }) {
             return Err(Error::Invalid("permission reason"));
         }

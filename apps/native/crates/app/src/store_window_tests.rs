@@ -773,7 +773,9 @@ fn serve_delayed(port: u16, account: Arc<Mutex<Account>>, delay: Duration) -> St
                     None => path.to_owned(),
                 };
                 let no_objects = account.lock().unwrap().no_objects;
-                let (status, reply) = if no_objects && path.ends_with("/objects") {
+                // The app names its API version on every Store read (`?api=4`).
+                let bare = path.split_once('?').map_or(path.as_str(), |(bare, _)| bare);
+                let (status, reply) = if no_objects && bare.ends_with("/objects") {
                     (404, br#"{"error":"not_found"}"#.to_vec())
                 } else {
                     cloud(method, path, &head, &body, &account)
@@ -785,7 +787,7 @@ fn serve_delayed(port: u16, account: Arc<Mutex<Account>>, delay: Duration) -> St
                 } else {
                     String::new()
                 };
-                let kind = if path.ends_with("/tar") {
+                let kind = if bare.ends_with("/tar") {
                     "application/gzip"
                 } else {
                     "application/json"

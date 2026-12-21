@@ -1,18 +1,21 @@
 import { Hono } from 'hono';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, lte, sql } from 'drizzle-orm';
 import { ApiError, Installs } from '@powermove/registry/wire';
 import type { Env } from '../env';
 import { extensions, installs, publishers, releases, repos, userSettings } from '../db/schema';
 import { canReadFiles } from '../lifecycle';
 import { requireSession } from './session';
 import { enforce } from '../abuse';
+import { apiOf } from './store';
 
 export const installRoutes = new Hono<Env>()
   .get('/', async c => {
     const session = requireSession(c);
+    // An app is not told about installs of releases it can't run.
     const rows = await c.var.data.db.select({ install: installs, repo: repos, owner: publishers })
       .from(installs).innerJoin(repos, eq(repos.id, installs.repoId)).innerJoin(publishers, eq(publishers.id, repos.ownerId))
-      .where(and(eq(installs.userId, session.userId), isNull(installs.removedAt)))
+      .innerJoin(releases, eq(releases.id, installs.releaseId))
+      .where(and(eq(installs.userId, session.userId), isNull(installs.removedAt), lte(releases.apiVersion, apiOf(c))))
       .orderBy(desc(installs.installedAt), desc(installs.id));
     return c.json({ items: rows.map(({ install, repo, owner }) => ({ repoId: install.repoId, releaseId: install.releaseId, handle: owner.handle, slug: repo.slug, installedAt: install.installedAt.toISOString() })) });
   })

@@ -36,7 +36,7 @@ export const Me = {
   SetHandle: { Req: Req(Empty, Empty, z.object({ handle: Handle })), Res: z.object({ publisher: PublisherDto }) },
   Settings: { Req: Req(Empty, Empty, z.object({ rememberInstalls: z.boolean().optional() })), Res: z.object({ settings: z.object({ rememberInstalls: z.boolean() }) }) },
   Delete: { Req: Req(), Res: NoContent },
-  Repos: { Req: Req(), Res: repoList }
+  Repos: { Req: Req(Empty, Api), Res: repoList }
 } as const;
 export const Objects = {
   Missing: { Req: Req(Empty, Empty, z.object({ shas: z.array(Sha1).max(1000), repoId: Uuid.optional(), originReleaseId: Uuid.optional(), basedOnReleaseId: Uuid.optional() })), Res: z.object({ missing: z.array(Sha1) }) },
@@ -65,7 +65,7 @@ export const Store = {
   Report: { Req: Req(Coordinate, Empty, z.object({ reason: z.string().max(1000) })), Res: NoContent }
 } as const;
 export const Installs = {
-  List: { Req: Req(), Res: z.object({ items: z.array(InstallDto) }) },
+  List: { Req: Req(Empty, Api), Res: z.object({ items: z.array(InstallDto) }) },
   Add: { Req: Req(Empty, Empty, z.object({ repoId: Uuid, releaseId: Uuid })), Res: NoContent },
   Delete: { Req: Req(z.object({ repoId: Uuid })), Res: NoContent }
 } as const;
