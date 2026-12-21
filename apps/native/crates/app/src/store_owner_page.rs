@@ -510,10 +510,12 @@ impl StoreWindow {
             vec![
                 value("name", "Name", &listing.name),
                 value("tagline", "Tagline", &listing.tagline),
-                value(
+                // Several lines, as the publish form's About.
+                Field::new(
                     "about",
                     "About",
-                    detail.about.as_deref().unwrap_or_default(),
+                    NativePiece::TextArea,
+                    vec![detail.about.clone().unwrap_or_default()],
                 ),
             ],
             "Save",
