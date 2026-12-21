@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
 import { bytesToHex, decodeLoose, encodeLoose, hashObject } from '@powermove/registry/git';
 import { createApp } from '../src/app';
-import { releaseObjects, releases, repos } from '../src/db/schema';
+import { abuseCounters, releaseObjects, releases, repos } from '../src/db/schema';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
@@ -106,4 +106,18 @@ test('objects route fails before streaming when an object is missing from R2', (
     const response = await app.request(`/v1/store/releases/${release.id}/objects`, {}, env);
     expect(response.status).toBe(500);
     expect(await json(response)).toEqual({ error: 'internal' });
+  }));
+
+test('objects reads have a per-address budget; the cache headers stay', () =>
+  withData(async (data) => {
+    const { env, release, app } = await published(data);
+    const read = (ip: string) => app.request(`/v1/store/releases/${release.id}/objects`, { headers: { 'cf-connecting-ip': ip } }, env);
+    const first = await read('203.0.113.7');
+    expect(first.status).toBe(200);
+    expect(first.headers.get('Cache-Control')).toBe('public, max-age=300');
+    await data.db.update(abuseCounters).set({ count: 1200 }).where(eq(abuseCounters.scope, 'objects_ip'));
+    const over = await read('203.0.113.7');
+    expect(over.status).toBe(429);
+    expect(over.headers.get('Retry-After')).not.toBeNull();
+    expect((await read('203.0.113.8')).status).toBe(200);
   }));

@@ -3,6 +3,7 @@ import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, lte, or, sql } f
 import { ApiError, Category, clientApi, Store } from '@powermove/registry/wire';
 import { EXTENSION_API_VERSION } from '@powermove/registry/manifest';
 import { base64url } from '../base64url';
+import { clientIp, enforce } from '../abuse';
 import { decodeLoose, hashObject, hexToBytes } from '@powermove/registry/git';
 import { diffTrees } from '@powermove/registry/diff';
 import { normalizePath, SnapshotError } from '@powermove/registry/snapshot';
@@ -448,6 +449,7 @@ export const storeRoutes = new Hono<Env>()
   })
   .get('/releases/:releaseId/objects', async (c) => {
     const { releaseId } = Store.ObjectsById.Req.shape.params.parse(c.req.param());
+    await enforce(c, 'objects_ip', clientIp(c));
     const row = await releaseById(c.var.data.db, releaseId, await viewer(c));
     return objectStream(c, row.release, row.repo.moderation === 'hidden');
   })
