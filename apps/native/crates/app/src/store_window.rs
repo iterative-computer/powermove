@@ -1882,8 +1882,8 @@ fn installed_source(
         .and_then(|c| pm_ext_history::ObjectId::from_hex(c.as_bytes()).ok())
         .and_then(|c| history.version(&key, c).ok())
         .or_else(|| {
-            let tagged = history.tag(&key, &here.version).ok()??;
-            history.version(&key, tagged).ok()
+            let release = history.release(&key, &here.version).ok()??;
+            history.version(&key, release).ok()
         })
         .or_else(|| {
             history

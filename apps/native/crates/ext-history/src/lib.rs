@@ -748,6 +748,20 @@ impl History {
     pub fn tag(&self, key: &str, version: &str) -> Result<Option<ObjectId>> {
         self.named(key, &format!("refs/tags/{version}"))
     }
+    /// Names `commit` as release `version` as installed from its files (an
+    /// archive or a signed release), apart from the Store's own commits:
+    /// the Store's commit for `version` can still be linked and tagged.
+    pub fn set_release_here(&self, key: &str, version: &str, commit: ObjectId) -> Result<()> {
+        self.name_commit(key, &format!("refs/releases-here/{version}"), commit)
+    }
+    /// The release `version`: the Store's commit, else the one made here
+    /// from its files.
+    pub fn release(&self, key: &str, version: &str) -> Result<Option<ObjectId>> {
+        match self.tag(key, version)? {
+            Some(tagged) => Ok(Some(tagged)),
+            None => self.named(key, &format!("refs/releases-here/{version}")),
+        }
+    }
     /// Every release name, by the version it names.
     pub fn tags(&self, key: &str) -> Result<BTreeMap<ObjectId, Vec<String>>> {
         let mut out = BTreeMap::<ObjectId, Vec<String>>::new();
