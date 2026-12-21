@@ -12,6 +12,8 @@ pub use panel_header::HeaderPlans;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
 mod chrome;
+mod confined;
+pub use confined::StoreAdmission;
 mod cut_review;
 pub use agent_host::AgentCarry;
 pub use models::APPLICATION_AGENT_STORE;
@@ -372,7 +374,10 @@ pub struct Builtins {
     forks: Mutex<BTreeMap<String, (String, Value)>>,
     /// The speech store's revision Settings last published (`publish_speech_changes`).
     speech_published: std::sync::atomic::AtomicU64,
+    /// What each Store extension in this window may call (`confine_store`).
+    store_admission: Mutex<Option<StoreAdmissions>>,
 }
+type StoreAdmissions = Arc<dyn Fn(&str) -> Option<StoreAdmission> + Send + Sync>;
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
 struct Broker {
@@ -1984,6 +1989,7 @@ impl Builtins {
             forks: Mutex::default(),
             // A Settings mounted from here on reads the store as it is.
             speech_published: crate::speech::revision().into(),
+            store_admission: Mutex::default(),
         })
     }
     /// Ticket is awaited off the UI handler. First publication is delivered only
@@ -2168,6 +2174,13 @@ impl Builtins {
         if builtin_panel(panel).is_none_or(|p| self.broker.application && !p.application) {
             return Err(Error::Invalid("unregistered built-in"));
         }
+        // A built-in's routes reach what only the app may: a Store extension
+        // takes one's place only trusted, with full access.
+        if graph["confined"] == true {
+            return Err(Error::Invalid(
+                "A Store extension replaces a built-in panel only with full access",
+            ));
+        }
         let _replacement = self.panel_replacements.shared();
         self.retire(panel);
         self.forks
@@ -2236,9 +2249,20 @@ impl Builtins {
     pub fn set_agent_notices(&self, sink: std::sync::Arc<NoticeSink>) {
         self.broker.agent.set_notices(sink);
     }
+    /// Where a Store extension's grants come from: `admission(id)` answers what
+    /// it may call, `None` when it may not run. A module graph marked
+    /// `confined` (a Store extension's) mounts only with one.
+    pub fn confine_store(
+        &self,
+        admission: impl Fn(&str) -> Option<StoreAdmission> + Send + Sync + 'static,
+    ) {
+        *self.store_admission.shared() = Some(Arc::new(admission));
+    }
     /// A third-party v4 extension: its own isolate, the same host and native
     /// surface path as a built-in, and a module graph from the native compiler.
     /// `hot` is what the previous version left in `api.hot.data` (`hot()`).
+    /// A Store extension's isolate is in its confined helper: its calls pass
+    /// its grants before they reach the broker.
     pub fn mount_extension(
         &self,
         id: &str,
@@ -2249,10 +2273,36 @@ impl Builtins {
         if builtin_panel(id).is_some() || extensions.contains_key(id) || self.broker.application {
             return Err(Error::Invalid("extension panel id is taken"));
         }
+        let confinement = if graph["confined"] == true {
+            let admission = self
+                .store_admission
+                .shared()
+                .as_ref()
+                .and_then(|admission| admission(id))
+                .ok_or(Error::Invalid("Store extension is not admitted"))?;
+            let confinement: Confinement = Arc::new(move |operation, input| {
+                match confined::member(operation, input)? {
+                    Some(member) => admission(&member),
+                    None => Ok(()),
+                }
+            });
+            Some(confinement)
+        } else {
+            None
+        };
         self.broker.extensions.shared().insert(id.into());
-        let realm = self
-            .pool
-            .shared_builtin_panel_realm(id, self.broker.wake.clone())?;
+        let realm = match confinement {
+            Some(confinement) => {
+                self.pool
+                    .confined_realm(id, &store_helper_executable(), confinement)
+            }
+            None => self
+                .pool
+                .shared_builtin_panel_realm(id, self.broker.wake.clone()),
+        }
+        .inspect_err(|_| {
+            self.broker.extensions.shared().remove(id);
+        })?;
         let _bundle = realm.eval(BUNDLE)?;
         let ticket = realm.eval(format!(
             "__pmBuiltin.mountExtension({},{},undefined,{})",

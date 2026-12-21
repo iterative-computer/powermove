@@ -9211,3 +9211,115 @@ fn panel_header_regions_are_keyed_and_generation_scoped() {
     panels.retire("panel-header");
     assert!(panels.panel_header_plans(restored).is_empty());
 }
+
+/// A Store v4 extension: its module graph runs in the confined helper and its
+/// surface is drawn from the same publications as any panel's.
+#[test]
+fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let graph = json!({
+        "confined": true,
+        "sources": {
+            "powermove:bundle": "export * from './index.tsx';",
+            "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
+                import { useState } from 'powermove/hooks';
+                let ctx;
+                export function activate(c) {
+                    ctx = c;
+                    c.commands.register({ id: 'reset', title: 'Reset Tally' }, () => {});
+                }
+                export function view() {
+                    const [count, setCount] = useState(0);
+                    const [note, setNote] = useState('');
+                    const home = () => ctx.fs.homeDir().then(setNote, e => setNote(String(e.message ?? e)));
+                    return jsx('div', { children: [
+                        jsx('text', { children: 'Tallied ' + count }),
+                        jsx('button', { id: 'tally', onClick: () => setCount(count + 1), children: 'Tally' }),
+                        jsx('button', { id: 'home', onClick: home, children: 'Home' }),
+                        jsx('text', { children: note }),
+                    ] });
+                }"
+        },
+        "edges": {
+            "powermove:bundle": {"./index.tsx":"index.tsx"},
+            "index.tsx": {
+                "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                "powermove/hooks":"runtime:powermove/hooks"
+            }
+        }
+    });
+    // Without grants a Store graph does not mount.
+    assert!(panels.mount_extension("tally", &graph, None).is_err());
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let heard = asked.clone();
+    panels.confine_store(move |id| {
+        let heard = heard.clone();
+        (id == "tally").then(|| -> StoreAdmission {
+            Arc::new(move |member: &str| {
+                heard.lock().unwrap().push(member.into());
+                match member.starts_with("fs.") {
+                    true => Err(Error::Host(format!("{member} needs full access"))),
+                    false => Ok(()),
+                }
+            })
+        })
+    });
+    finish(panels.mount_extension("tally", &graph, None).unwrap());
+    let text = |publication: &Publication| -> Vec<String> {
+        let surface = &publication.surface;
+        surface.nodes().values().map(|node| node.text.clone()).collect()
+    };
+    let until = |panels: &mut Builtins, wanted: &str| -> Publication {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(found) = panels
+                .take_publications()
+                .into_iter()
+                .rev()
+                .find(|p| p.panel == "tally" && text(p).iter().any(|t| t.contains(wanted)))
+            {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "{wanted}: {:?}", panels.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = until(&mut panels, "Tallied 0");
+    let (_, commands) = panels.commands_since(0).unwrap();
+    assert_eq!(commands, [json!({"panel":"tally","id":"reset","title":"Reset Tally","key":null})]);
+    let node = |publication: &Publication, id: &str| {
+        publication
+            .surface
+            .nodes()
+            .values()
+            .find(|node| node.props.get("id") == Some(&json!(id)))
+            .unwrap()
+            .id
+    };
+    let click = |panels: &Builtins, publication: &Publication, id: &str| {
+        finish(
+            panels
+                .event(
+                    "tally",
+                    publication.generation,
+                    publication.surface.revision(),
+                    node(publication, id),
+                    "click",
+                    EventDetail::default(),
+                )
+                .unwrap(),
+        );
+    };
+    click(&panels, &first, "tally");
+    let counted = until(&mut panels, "Tallied 1");
+    click(&panels, &counted, "home");
+    until(&mut panels, "fs.homeDir needs full access");
+    let asked = asked.lock().unwrap();
+    assert!(asked.contains(&"commands".to_owned()), "{asked:?}");
+    assert!(asked.contains(&"fs.homeDir".to_owned()), "{asked:?}");
+    drop(asked);
+    panels.unmount_extension("tally");
+    panels.close();
+    actor.shutdown();
+}
