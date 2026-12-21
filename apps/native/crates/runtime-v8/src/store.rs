@@ -75,6 +75,8 @@ fn error_wire(e: Error) -> Value {
         Error::JavaScript(s) => json!({"kind":"js","message":s}),
         Error::Terminated => json!({"kind":"terminated"}),
         Error::Quota(s) => json!({"kind":"quota","message":s}),
+        // The app's refusal reads the same in the helper as in the app.
+        Error::Host(s) => json!({"kind":"host","message":s}),
         other => json!({"kind":"host","message":other.to_string()}),
     }
 }
@@ -90,6 +92,7 @@ fn wire_result(v: &Value) -> Result<Value> {
                 Some("external memory") => Error::Quota("external memory"),
                 _ => Error::Quota("Store remote quota"),
             },
+            Some("host") => Error::Host(v["error"]["message"].as_str().unwrap_or("").into()),
             _ => Error::Host(v["error"].to_string()),
         })
     }

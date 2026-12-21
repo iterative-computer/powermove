@@ -9314,7 +9314,9 @@ fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted(
     click(&panels, &first, "tally");
     let counted = until(&mut panels, "Tallied 1");
     click(&panels, &counted, "home");
-    until(&mut panels, "fs.homeDir needs full access");
+    // The refusal reads as an in-process one does, across the helper.
+    let refused = until(&mut panels, "fs.homeDir needs full access");
+    assert!(text(&refused).contains(&r#"Host("fs.homeDir needs full access")"#.to_owned()));
     let asked = asked.lock().unwrap();
     assert!(asked.contains(&"commands".to_owned()), "{asked:?}");
     assert!(asked.contains(&"fs.homeDir".to_owned()), "{asked:?}");

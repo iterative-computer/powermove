@@ -1235,9 +1235,14 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     let counted = until(&mut panels, "Tallied 1");
     // The home folder is outside what a Store extension can reach.
     press(&panels, &counted, "tally:home");
-    until(
-        &mut panels,
-        "fs.homeDir needs full access, which a Store extension runs without",
+    let refused = "fs.homeDir needs full access, which a Store extension runs without";
+    let shown = until(&mut panels, refused);
+    assert!(
+        shown
+            .surface
+            .nodes()
+            .values()
+            .any(|node| node.text == format!("Host({refused:?})"))
     );
     panels.unmount_extension("tally-panel");
     panels.close();
