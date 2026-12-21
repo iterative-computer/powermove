@@ -762,17 +762,26 @@ impl History {
             None => self.named(key, &format!("refs/releases-here/{version}")),
         }
     }
-    /// Every release name, by the version it names.
-    pub fn tags(&self, key: &str) -> Result<BTreeMap<ObjectId, Vec<String>>> {
-        let mut out = BTreeMap::<ObjectId, Vec<String>>::new();
+    /// Every release's files (their tree), with the release versions that
+    /// are exactly those files: the Store's and those made here.
+    pub fn release_trees(&self, key: &str) -> Result<BTreeMap<ObjectId, BTreeSet<String>>> {
+        let mut out = BTreeMap::<ObjectId, BTreeSet<String>>::new();
         let Some(repo) = self.open(key)? else {
             return Ok(out);
         };
         let platform = repo.references().map_err(fail)?;
-        for reference in platform.tags().map_err(fail)?.flatten() {
-            let name = reference.name().shorten().to_string();
+        for reference in platform.all().map_err(fail)?.flatten() {
+            let name = reference.name().as_bstr().to_string();
+            let Some(version) = name
+                .strip_prefix("refs/tags/")
+                .or_else(|| name.strip_prefix("refs/releases-here/"))
+            else {
+                continue;
+            };
             if let Some(id) = reference.target().try_id() {
-                out.entry(id.to_owned()).or_default().push(name);
+                out.entry(tree_of(&repo, id.to_owned())?)
+                    .or_default()
+                    .insert(version.to_owned());
             }
         }
         Ok(out)

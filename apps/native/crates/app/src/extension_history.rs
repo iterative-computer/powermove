@@ -191,16 +191,24 @@ fn folder(profile: &Path, id: &str) -> Option<PathBuf> {
 
 /// Extension `id`'s versions, newest first, for Settings › Extensions ›
 /// History: what each was, who made it and when (milliseconds), and the
-/// release numbers it carries.
+/// release whose files it is. A version that changed no files (a link to the
+/// Store's own past) isn't one to list.
 pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
     let Some(folder) = folder(profile, id) else {
         return serde_json::json!([]);
     };
     let history = History::new(profile);
     let key = pm_ext_history::key(&folder, id);
-    let tags = history.tags(&key).unwrap_or_default();
+    let releases = history.release_trees(&key).unwrap_or_default();
     let log = history.log(&key, SHOWN).unwrap_or_default();
+    let unchanged = |version: &pm_ext_history::Version| {
+        version
+            .parent
+            .and_then(|parent| history.version(&key, parent).ok())
+            .is_some_and(|parent| parent.tree == version.tree)
+    };
     log.iter()
+        .filter(|version| !unchanged(version))
         .enumerate()
         .map(|(at, version)| {
             serde_json::json!({
@@ -208,7 +216,7 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
                 "summary": version.message.lines().next().unwrap_or_default(),
                 "author": version.author,
                 "at": version.time.saturating_mul(1000),
-                "releases": tags.get(&version.id).cloned().unwrap_or_default(),
+                "releases": releases.get(&version.tree).cloned().unwrap_or_default(),
                 "current": at == 0,
             })
         })
@@ -517,7 +525,16 @@ mod tests {
                 .unwrap();
             fs::write(tool.join("index.ts"), "two").unwrap();
             history.record("local~tool", &tool, &you, EDITED).unwrap();
-            history.log("local~tool", 10).unwrap()[1].id
+            // A release made here from these files, and a link that
+            // changes no files.
+            let edited = history.head("local~tool").unwrap().unwrap();
+            history
+                .set_release_here("local~tool", "1.1.0", edited.id)
+                .unwrap();
+            history
+                .commit_with_parents("local~tool", edited.tree, &[edited.id], &app, "Linked")
+                .unwrap();
+            history.log("local~tool", 10).unwrap()[2].id
         };
         // An edit the keeper hasn't recorded yet.
         fs::write(tool.join("index.ts"), "three").unwrap();
@@ -525,6 +542,8 @@ mod tests {
         let listed = versions(profile.path(), "tool");
         assert_eq!(listed.as_array().unwrap().len(), 2);
         assert_eq!(listed[0]["current"], true);
+        assert_eq!(listed[0]["summary"], EDITED);
+        assert_eq!(listed[0]["releases"], serde_json::json!(["1.1.0"]));
         assert_eq!(listed[1]["releases"], serde_json::json!(["1.0.0"]));
         assert_eq!(listed[1]["summary"], FIRST);
         assert_eq!(listed[1]["author"], "Powermove");
@@ -548,6 +567,7 @@ mod tests {
             [
                 ("You", b"one".to_vec()),
                 ("You", b"three".to_vec()),
+                ("Powermove", b"two".to_vec()),
                 ("You", b"two".to_vec()),
                 ("Powermove", b"one".to_vec()),
             ]
