@@ -994,11 +994,10 @@ impl EngineJobs {
                 .get_mut(&published.snapshot.doc_id)
                 .ok_or_else(|| anyhow::anyhow!("Extension project closed"))?;
             if entry.v4.is_none() && !wanted.is_empty() {
-                entry.v4 = Some(Arc::new(pm_builtins::Builtins::new(
-                    self.kernel.clone(),
-                    &published.project,
-                    || {},
-                )?));
+                let runtime =
+                    pm_builtins::Builtins::new(self.kernel.clone(), &published.project, || {})?;
+                runtime.confine_store(host.store_admission());
+                entry.v4 = Some(Arc::new(runtime));
             }
             let runtime = entry.v4.clone();
             let gone: Vec<_> = entry

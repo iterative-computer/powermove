@@ -26,6 +26,8 @@ pub const NOTES_REPO: &str = "5a1c0000-0000-4000-8000-000000000002";
 pub const GLOW_OLD: &str = "5a1c0000-0000-4000-8000-0000000000a1";
 pub const GLOW_NEW: &str = "5a1c0000-0000-4000-8000-0000000000a2";
 pub const NOTES_ONE: &str = "5a1c0000-0000-4000-8000-0000000000b1";
+pub const TALLY_REPO: &str = "5a1c0000-0000-4000-8000-000000000003";
+pub const TALLY_ONE: &str = "5a1c0000-0000-4000-8000-0000000000c1";
 const PUBLISHER: &str = "fixture-publisher";
 const KEY_ID: &str = "fixture-key";
 const SEED: [u8; 32] = [9; 32];
@@ -48,7 +50,7 @@ type Release = (
     &'static str,
     &'static str,
 );
-const RELEASES: [Release; 3] = [
+const RELEASES: [Release; 4] = [
     (
         GLOW_OLD,
         GLOW_REPO,
@@ -73,9 +75,55 @@ const RELEASES: [Release; 3] = [
         "2.0.0",
         "2026-09-19T09:00:00Z",
     ),
+    (
+        TALLY_ONE,
+        TALLY_REPO,
+        "tally-panel",
+        "Tally",
+        "1.0.0",
+        "2026-10-20T09:00:00Z",
+    ),
 ];
+/// The extension API a release is written for: Tally is a v4 surface.
+fn api_version(release: &Release) -> u64 {
+    if release.1 == TALLY_REPO { 4 } else { 3 }
+}
+/// Tally: a v4 panel that counts clicks, offers a command, and asks for the
+/// home folder, which a Store extension is refused (it needs full access).
+const TALLY_TSX: &str = "import { Section } from 'powermove/ui';
+import { useState } from 'powermove/hooks';
+
+let ctx: any;
+export function activate(context: any) {
+  ctx = context;
+  context.commands.register({ id: 'reset', title: 'Reset Tally' }, () => {});
+}
+
+export function view() {
+  const [count, setCount] = useState(0);
+  const [note, setNote] = useState('');
+  const findHome = () =>
+    ctx.fs.homeDir().then(setNote, (e: any) => setNote(String(e?.message ?? e)));
+  return (
+    <Section title=\"Tally\">
+      <text id=\"tally:count\">{`Tallied ${count}`}</text>
+      <button id=\"tally:add\" role=\"button\" label=\"Tally\" onClick={() => setCount(count + 1)}>Tally</button>
+      <button id=\"tally:home\" role=\"button\" label=\"Find home folder\" onClick={findHome}>Find home folder</button>
+      <text id=\"tally:note\">{note}</text>
+    </Section>
+  );
+}
+";
 fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     let (_, _, id, name, version, _) = *release;
+    if id == "tally-panel" {
+        let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":4,
+            "entry":"index.tsx","permissions":[]});
+        return vec![
+            ("manifest.json".into(), manifest.to_string().into_bytes()),
+            ("index.tsx".into(), TALLY_TSX.as_bytes().to_vec()),
+        ];
+    }
     let network = release.0 == GLOW_NEW;
     let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":3,
         "permissions": if network { vec!["network"] } else { Vec::new() },
@@ -207,7 +255,7 @@ fn git(release: &Release) -> (String, String, Vec<u8>) {
 fn summary(release: &Release) -> Value {
     let files = files(release);
     let size = archive(&files).len();
-    json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":3,"sizeBytes":size,"fileCount":files.len(),"yankedAt":null})
+    json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":api_version(release),"sizeBytes":size,"fileCount":files.len(),"yankedAt":null})
 }
 /// A fixture Store from before Soft Glow 1.1.0 (`serve_fixture_store`, for
 /// installing the older release on screen and then updating it).
@@ -219,14 +267,14 @@ fn released() -> impl DoubleEndedIterator<Item = &'static Release> {
 }
 fn listing(repo: &str) -> Value {
     let latest = released().rev().find(|r| r.1 == repo).unwrap();
-    let (category, tagline, permissions) = if repo == GLOW_REPO {
-        (
+    let (category, tagline, permissions) = match repo {
+        GLOW_REPO => (
             "effects",
             "A soft bloom for highlights.",
             json!(["network"]),
-        )
-    } else {
-        ("panels", "Notes beside every shot.", json!([]))
+        ),
+        TALLY_REPO => ("panels", "Count anything, one click at a time.", json!([])),
+        _ => ("panels", "Notes beside every shot.", json!([])),
     };
     let icon_url = if repo == GLOW_REPO {
         json!(format!("/v1/store/icons/{GLOW_ICON_HASH}.png"))
@@ -256,8 +304,8 @@ fn detail(repo: &str) -> Value {
             } else {
                 "First release."
             });
-            release["manifest"] = json!({"id":r.2,"name":r.3,"version":r.4,"apiVersion":3,
-                "contributes":[if repo == GLOW_REPO {"effects"} else {"commands"}],
+            release["manifest"] = json!({"id":r.2,"name":r.3,"version":r.4,"apiVersion":api_version(r),
+                "contributes":[match repo { GLOW_REPO => "effects", TALLY_REPO => "panels", _ => "commands" }],
                 "vars":[],"permissions": if r.0 == GLOW_NEW { vec!["network"] } else { Vec::new() },"links": if r.0 == GLOW_NEW { vec!["https://preview.example"] } else { Vec::new() },"forkedFrom":null,
                 "description":"Synthetic fixture extension."});
             release
@@ -567,12 +615,25 @@ fn cloud(
 fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let json = |v: Value| (200, v.to_string().into_bytes());
-    let all = [GLOW_REPO, NOTES_REPO];
+    // As the registry: an app that names no extension API runs up to 3, and
+    // is offered only what it can run.
+    let api: u64 = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "api")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(3);
+    let runs = |release: &Release| api_version(release) <= api;
+    let all: Vec<&str> = [GLOW_REPO, NOTES_REPO, TALLY_REPO]
+        .into_iter()
+        .filter(|repo| released().rev().find(|r| r.1 == *repo).is_some_and(runs))
+        .collect();
+    let listed = |repos: &[&str]| -> Vec<Value> {
+        repos.iter().filter(|r| all.contains(r)).map(|r| listing(r)).collect()
+    };
     match (method, path) {
         ("GET", "/v1/store/browse") => json(json!({"sections":[
-            {"id":"featured","title":"Featured","items":[listing(GLOW_REPO),listing(NOTES_REPO)]},
-            {"id":"new","title":"New","items":[listing(GLOW_REPO)]},
-            {"id":"panels","title":"Panels","items":[listing(NOTES_REPO)]}]})),
+            {"id":"featured","title":"Featured","items":listed(&[GLOW_REPO, NOTES_REPO, TALLY_REPO])},
+            {"id":"new","title":"New","items":listed(&[GLOW_REPO])},
+            {"id":"panels","title":"Panels","items":listed(&[NOTES_REPO, TALLY_REPO])}]})),
         ("GET", "/v1/store/extensions") => {
             let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
                 .into_owned()
@@ -607,12 +668,13 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                 .flatten()
                 .map(|item| {
                     let repo = item["repoId"].as_str().unwrap_or_default();
-                    let latest = released().rev().find(|r| r.1 == repo);
-                    json!({"repoId":repo,"state":if latest.is_some() {"ok"} else {"removed"},
+                    let newest = released().rev().find(|r| r.1 == repo);
+                    let latest = newest.filter(|r| runs(r));
+                    json!({"repoId":repo,"state":if newest.is_some() {"ok"} else {"removed"},
                         "ownerPublisherId":"5a1c0000-0000-4000-8000-0000000000ff","current":{"yanked":false},
                         "latest":latest.map(|r| json!({"releaseId":r.0,"version":r.4,"treeSha":"a".repeat(40),
-                            "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"apiVersion":3})),
-                        "handle":"fixture","slug":latest.map(|r| r.2)})
+                            "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"apiVersion":api_version(r)})),
+                        "handle":"fixture","slug":newest.map(|r| r.2)})
                 })
                 .collect();
             json(json!({ "items": items }))
@@ -1068,6 +1130,121 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
     assert!(view.read_with(cx, |v, _| v.detail.is_none()));
 }
 
+/// A v4 extension shared through the Store: installed with a click, it runs
+/// in its confined helper and its panel is drawn from the surface it commits,
+/// as a local one's is; what it calls passes its grants first.
+#[::core::prelude::v1::test]
+fn a_v4_extension_installs_from_the_store_and_runs_confined() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| {
+        ready(&v.shelves) && ready(&v.library)
+    });
+    click(cx, "store-row-tally-panel");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    click(cx, "store-action");
+    settle(&view, cx, "install", |v| v.busy.is_none() && v.message.is_some());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.message.clone()).as_deref(),
+        Some("Tally is installed.")
+    );
+    let found = pm_compat_runner::discovery::scan(&[f.profile.path().join("extensions")]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].store.as_ref().unwrap()["releaseId"], TALLY_ONE);
+
+    // A window on this profile: the extension host compiles it as a confined
+    // surface, and the panel host mounts it with its grants.
+    let actor = pm_kernel::KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(r##"{"id":"tally","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[],"fx":[]}"##).unwrap();
+    kernel
+        .open("tally", pm_kernel::OpenSource::Untitled(project))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let host = pm_compat_runner::host::ExtensionHost::start(pm_compat_runner::host::HostConfig {
+        kernel: kernel.clone(),
+        project: "tally".into(),
+        roots: crate::extensions::roots(f.profile.path()),
+        cache: f.profile.path().join("extension-cache"),
+        owner: None,
+        text: None,
+        frames: None,
+        rasters: None,
+        clipboard: None,
+        vars: None,
+        wake: Arc::new(|| {}),
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let surface = loop {
+        if let Some(surface) = host.surfaces().into_iter().find(|s| s["id"] == "tally-panel") {
+            break surface;
+        }
+        assert!(Instant::now() < deadline, "{:?}", host.records());
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(surface["graph"]["confined"], true);
+    let mut panels = pm_builtins::Builtins::new(kernel.clone(), "tally", || {}).unwrap();
+    panels.confine_store(host.store_admission());
+    let finish = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                return result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "the extension did not answer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    finish(panels.mount_extension("tally-panel", &surface["graph"], None).unwrap());
+    let until = |panels: &mut pm_builtins::Builtins, wanted: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = panels.take_publications().into_iter().rev().find(|p| {
+                p.surface.nodes().values().any(|node| node.text.contains(wanted))
+            });
+            if let Some(found) = found {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "{wanted}: {:?}", panels.take_errors());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let press = |panels: &pm_builtins::Builtins, p: &pm_builtins::Publication, id: &str| {
+        let node = p
+            .surface
+            .nodes()
+            .values()
+            .find(|node| node.props.get("id") == Some(&json!(id)))
+            .unwrap()
+            .id;
+        let event = "click";
+        finish(
+            panels
+                .event("tally-panel", p.generation, p.surface.revision(), node, event, Default::default())
+                .unwrap(),
+        );
+    };
+    let shown = until(&mut panels, "Tallied 0");
+    let (_, commands) = panels.commands_since(0).unwrap();
+    assert_eq!(commands[0]["title"], "Reset Tally");
+    press(&panels, &shown, "tally:add");
+    let counted = until(&mut panels, "Tallied 1");
+    // The home folder is outside what a Store extension can reach.
+    press(&panels, &counted, "tally:home");
+    until(
+        &mut panels,
+        "fs.homeDir needs full access, which a Store extension runs without",
+    );
+    panels.unmount_extension("tally-panel");
+    panels.close();
+    drop(host);
+    actor.shutdown();
+}
+
 #[::core::prelude::v1::test]
 fn kinds_and_search_narrow_the_catalog() {
     let f = fixture();
@@ -1080,7 +1257,7 @@ fn kinds_and_search_narrow_the_catalog() {
     let panels = KINDS.iter().position(|(kind, _)| *kind == "panels");
     view.update(cx, |v, cx| v.set_kind_filter(panels, cx));
     settle(&view, cx, "panels", |v| {
-        v.page == Page::Extensions && cx_rows(v) == ["shot-notes"]
+        v.page == Page::Extensions && cx_rows(v) == ["shot-notes", "tally-panel"]
     });
     view.update(cx, |v, cx| v.set_kind_filter(None, cx));
     assert_eq!(view.read_with(cx, |v, _| v.page), Page::Extensions);
