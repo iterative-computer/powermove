@@ -274,18 +274,7 @@ pub fn admit_registry(
     archive: &[u8],
     limits: Limits,
 ) -> Result<VerifiedRelease> {
-    if record.release_id.is_empty()
-        || record.release_id.len() > 256
-        || record.publisher.is_empty()
-        || record.publisher.len() > 256
-        || !valid_hash(&record.tar_sha256)
-        || record.tree_sha.len() != 40
-        || !record
-            .tree_sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || archive.len() > limits.archive_bytes
-    {
+    if !record_bounds(record) || archive.len() > limits.archive_bytes {
         return Err(Error::Invalid("release bounds"));
     }
     if hex(&Sha256::digest(archive)) != record.tar_sha256 {
@@ -320,23 +309,96 @@ pub fn admit_registry(
         let path = std::str::from_utf8(&entry.path_bytes())
             .map_err(|_| Error::Invalid("UTF-8 path"))?
             .to_string();
-        if !valid_path(&path)
-            || path.split('/').any(|p| p == "node_modules")
-            || files.contains_key(&path)
-            || !folded.insert(path.to_lowercase())
-        {
+        if files.contains_key(&path) {
             return Err(Error::Integrity("duplicate or unsafe path"));
         }
-        total = total
-            .checked_add(entry.size())
-            .ok_or(Error::Invalid("expanded size"))?;
-        if files.len() >= limits.files || total > limits.expanded_bytes as u64 {
-            return Err(Error::Invalid("expanded size"));
-        }
+        admit_file(
+            &path,
+            entry.size(),
+            &mut folded,
+            &mut total,
+            files.len(),
+            limits,
+        )?;
         let mut data = Vec::new();
         entry.read_to_end(&mut data)?;
         files.insert(path, data);
     }
+    admit_files(record, files, archive.to_vec(), limits)
+}
+
+/// Admits a release the Store does not sign from the files of its git tree,
+/// held to the same record and rules as [`admit_registry`]: they must hash to
+/// the registry's `treeSha`. The release arrived as git objects, which the
+/// caller keeps, so there is no archive (its `tarSha256` still names it).
+pub fn admit_tree(
+    record: &RegistryRelease,
+    files: BTreeMap<String, Vec<u8>>,
+    limits: Limits,
+) -> Result<VerifiedRelease> {
+    if !record_bounds(record) {
+        return Err(Error::Invalid("release bounds"));
+    }
+    let mut folded = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    for (count, (path, data)) in files.iter().enumerate() {
+        admit_file(
+            path,
+            data.len() as u64,
+            &mut folded,
+            &mut total,
+            count,
+            limits,
+        )?;
+    }
+    admit_files(record, files, Vec::new(), limits)
+}
+
+fn record_bounds(record: &RegistryRelease) -> bool {
+    !record.release_id.is_empty()
+        && record.release_id.len() <= 256
+        && !record.publisher.is_empty()
+        && record.publisher.len() <= 256
+        && valid_hash(&record.tar_sha256)
+        && record.tree_sha.len() == 40
+        && record
+            .tree_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// One more file of an unsigned release: a safe path no other file folds to,
+/// within the file count and expanded size.
+fn admit_file(
+    path: &str,
+    size: u64,
+    folded: &mut std::collections::BTreeSet<String>,
+    total: &mut u64,
+    count: usize,
+    limits: Limits,
+) -> Result<()> {
+    if !valid_path(path)
+        || path.split('/').any(|p| p == "node_modules")
+        || !folded.insert(path.to_lowercase())
+    {
+        return Err(Error::Integrity("duplicate or unsafe path"));
+    }
+    *total = total
+        .checked_add(size)
+        .ok_or(Error::Invalid("expanded size"))?;
+    if count >= limits.files || *total > limits.expanded_bytes as u64 {
+        return Err(Error::Invalid("expanded size"));
+    }
+    Ok(())
+}
+/// The checks every unsigned release ends with: its files are the
+/// registry's tree, and its manifest is valid and names the recorded
+/// extension.
+fn admit_files(
+    record: &RegistryRelease,
+    files: BTreeMap<String, Vec<u8>>,
+    archive: Vec<u8>,
+    limits: Limits,
+) -> Result<VerifiedRelease> {
     if git_tree(&files)? != record.tree_sha {
         return Err(Error::Integrity("tree hash"));
     }
@@ -386,7 +448,7 @@ pub fn admit_registry(
         manifest,
         publisher_identity: PublisherIdentity::default(),
         files,
-        archive: archive.to_vec(),
+        archive,
     })
 }
 
