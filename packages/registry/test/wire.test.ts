@@ -28,3 +28,10 @@ test('error codes and status are exhaustive', () => {
   expect(W.ApiErrorBody.safeParse({ error: 'permission_undeclared', findings: [{ path: 'index.ts', line: 1, capability: 'clipboard' }] }).success).toBe(true);
   expect(W.ApiErrorBody.safeParse({ error: 'permission_undeclared', findings: [{ path: 'index.ts', line: 1, capability: 'assets' }] }).success).toBe(false);
 });
+
+test('an app that names no extension API is one from before apiVersion 4', () => {
+  expect(W.clientApi(undefined)).toBe(3);
+  expect(W.clientApi('4')).toBe(4);
+  for (const raw of ['', 'x', '0', '-1', '4.5']) expect(W.clientApi(raw)).toBe(3);
+  expect(W.Store.Extensions.Req.shape.query.parse({ api: '4', sort: 'new' })).toEqual({ api: 4, sort: 'new' });
+});

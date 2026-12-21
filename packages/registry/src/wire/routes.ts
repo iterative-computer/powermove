@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Category, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
+import { Category, ClientApi, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
 import { CompareDto, ExtensionDetailDto, InstallDto, ListingDto, MeDto, PublisherDto, ReleaseDto, SessionDto, TreeDto } from './dto';
 
 const Empty = z.object({});
@@ -8,6 +8,7 @@ const NoContent = z.void();
 const Coordinate = z.object({ handle: Handle, slug: Slug });
 const ReleaseCoordinate = Coordinate.extend({ version: Version });
 const ReleaseId = z.object({ releaseId: Uuid });
+const Api = z.object({ api: ClientApi });
 function Req<P extends z.ZodType = typeof Empty, Q extends z.ZodType = typeof Empty, B extends z.ZodType = typeof Empty>(params?: P, query?: Q, body?: B) {
   return z.object({ params: (params ?? Empty) as P, query: (query ?? Empty) as Q, body: (body ?? Empty) as B });
 }
@@ -42,9 +43,9 @@ export const Objects = {
   Upload: { Req: Req(Empty, Empty, z.instanceof(FormData)), Res: z.object({ stored: z.array(Sha1), present: z.array(Sha1), rejected: z.array(z.object({ sha: Sha1, code: z.enum(['hash_mismatch', 'bad_object', 'too_large', 'object_conflict']) })) }) }
 } as const;
 export const Store = {
-  Browse: { Req: Req(), Res: z.object({ sections: z.array(z.object({ id: z.union([z.enum(['featured', 'picks', 'new']), Category]), title: z.string(), items: z.array(ListingDto) })) }) },
-  Extensions: { Req: Req(Empty, z.object({ category: Category.optional(), q: z.string().optional(), sort: z.enum(['new', 'installs', 'name']).optional(), cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(50).optional() })), Res: z.object({ items: z.array(ListingDto), nextCursor: z.string().nullable() }) },
-  Detail: { Req: Req(Coordinate), Res: ExtensionDetailDto },
+  Browse: { Req: Req(Empty, Api), Res: z.object({ sections: z.array(z.object({ id: z.union([z.enum(['featured', 'picks', 'new']), Category]), title: z.string(), items: z.array(ListingDto) })) }) },
+  Extensions: { Req: Req(Empty, Api.extend({ category: Category.optional(), q: z.string().optional(), sort: z.enum(['new', 'installs', 'name']).optional(), cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(50).optional() })), Res: z.object({ items: z.array(ListingDto), nextCursor: z.string().nullable() }) },
+  Detail: { Req: Req(Coordinate, Api), Res: ExtensionDetailDto },
   Release: { Req: Req(ReleaseCoordinate), Res: ReleaseDto },
   Tree: { Req: Req(ReleaseCoordinate), Res: TreeDto },
   Tar: { Req: Req(ReleaseCoordinate), Res: z.instanceof(Uint8Array) },
@@ -59,7 +60,7 @@ export const Store = {
    */
   ObjectsById: { Req: Req(ReleaseId), Res: z.instanceof(Uint8Array) },
   Compare: { Req: Req(Empty, z.object({ base: Uuid, head: Uuid })), Res: CompareDto },
-  Versions: { Req: Req(Empty, Empty, z.object({ items: z.array(z.object({ repoId: Uuid, releaseId: Uuid })).max(200) })), Res: z.object({ items: z.array(z.object({ repoId: Uuid, state: z.enum(['ok', 'hidden', 'removed', 'tombstoned']), ownerPublisherId: Uuid.nullable(), current: z.object({ yanked: z.boolean() }), latest: z.object({ releaseId: Uuid, version: Version, treeSha: Sha1, tarSha256: z.string().regex(/^[a-f0-9]{64}$/), apiVersion: z.number().int().positive() }).nullable(), handle: Handle.nullable(), slug: Slug.nullable() })) }) },
+  Versions: { Req: Req(Empty, Api, z.object({ items: z.array(z.object({ repoId: Uuid, releaseId: Uuid })).max(200) })), Res: z.object({ items: z.array(z.object({ repoId: Uuid, state: z.enum(['ok', 'hidden', 'removed', 'tombstoned']), ownerPublisherId: Uuid.nullable(), current: z.object({ yanked: z.boolean() }), latest: z.object({ releaseId: Uuid, version: Version, treeSha: Sha1, tarSha256: z.string().regex(/^[a-f0-9]{64}$/), apiVersion: z.number().int().positive() }).nullable(), handle: Handle.nullable(), slug: Slug.nullable() })) }) },
   Icon: { Req: Req(z.object({ key: z.string() })), Res: z.instanceof(Uint8Array) },
   Report: { Req: Req(Coordinate, Empty, z.object({ reason: z.string().max(1000) })), Res: NoContent }
 } as const;
