@@ -459,7 +459,8 @@ mod tests {
     }
     /// An extension's import answers only once the catalog is resolved for
     /// a document that holds it, so a read straight after finds its file:
-    /// before, the answer raced the catalog and the read found none.
+    /// before, the answer raced the catalog and the read found none. A LUT
+    /// it imports reads back the same way.
     #[test]
     fn an_import_answers_once_the_catalog_holds_it_so_a_read_straight_after_finds_it() {
         use pm_kernel::{KernelActor, KernelConfig, session::SessionSource};
@@ -520,6 +521,24 @@ mod tests {
             std::fs::read(pm_compat_runner::files::path(token).unwrap()).unwrap()
         };
         assert_eq!(read(&id), bytes);
+        // A LUT an extension imports is kept as Apply LUT… keeps one.
+        let cube = root.path().join("Invert.cube");
+        let text = "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n";
+        std::fs::write(&cube, text).unwrap();
+        let retained = crate::colour::retain_lut(&profile, &cube).unwrap();
+        let add = pm_kernel::MediaCommand::AddAsset {
+            asset_id: "grade".into(),
+            asset: crate::colour::lut_asset("Invert.cube", &retained),
+        };
+        let request = crate::colour::transact(&published(), "Import LUT", vec![add.into()]);
+        kernel.call_blocking("p", request).unwrap();
+        assert!(!cataloged(&refresh, Some(&published())));
+        let catalog = settle(&mut refresh);
+        assert!(cataloged(&refresh, Some(&published())));
+        assert_eq!(
+            std::fs::read(&catalog.originals["grade"]).unwrap(),
+            text.as_bytes()
+        );
         drop(host);
         actor.shutdown();
     }

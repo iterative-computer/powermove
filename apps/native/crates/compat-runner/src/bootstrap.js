@@ -275,6 +275,8 @@ globalThis.__compat = {
           kind: "import",
           file: token,
           name: file.name,
+          // v1 took a file as media by its type before its name.
+          type: file.type,
           layerDefinition: options?.layerDefinition ?? null,
         });
         if (!reply?.id) throw Error(reply?.error ?? `Could not import ${file.name || "asset"}`);
