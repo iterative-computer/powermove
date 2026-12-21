@@ -1602,8 +1602,11 @@ globalThis.__compat = {
       } catch (error) {
         return failed(error);
       }
+      // A call that answers nothing settles with no value, so the helper's
+      // promise resolves to undefined as the shipped app's did (`ui.copy`).
       Promise.resolve(answer).then(
-        (value) => settle({ ok: true, value: value === undefined ? null : JSON.parse(JSON.stringify(value) ?? "null") }),
+        (value) =>
+          settle(value === undefined ? { ok: true } : { ok: true, value: JSON.parse(JSON.stringify(value) ?? "null") }),
         failed,
       );
     });
