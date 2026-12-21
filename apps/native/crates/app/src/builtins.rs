@@ -5613,6 +5613,7 @@ impl Controller {
                     let input = request.input.clone();
                     // A Store extension's fetch keeps v1–3's network rules.
                     let public = op == "ext.net.fetch" && runtime.is_confined(&panel);
+                    let owner = crate::ext_capabilities::StorageOwner::of(&self.kernel, &panel);
                     let runtime = runtime.clone();
                     cx.spawn(async move |_, cx| {
                         let reply = cx
@@ -5622,7 +5623,7 @@ impl Controller {
                                     return crate::ext_capabilities::run_public_fetch(&input);
                                 }
                                 crate::ext_capabilities::run_worker_op(
-                                    &profile, &panel, &operation, &input,
+                                    &profile, &panel, owner.as_ref(), &operation, &input,
                                 )
                             })
                             .await;

@@ -644,6 +644,16 @@ fn restored(
 fn name(permission: Permission) -> Option<String> {
     serde_json::to_value(permission).ok()?.as_str().map(str::to_owned)
 }
+/// Who published Store install `id` (its active release), and whether
+/// every release this Mac recorded for it is theirs. `None`: the Store
+/// didn't install it, or it isn't installed now.
+pub fn publisher_of(kernel: &dyn StoreAuthority, id: &str) -> Option<(String, bool)> {
+    use pm_store_host::install::StoreKernel;
+    let state = KernelStoreAdapter::new(kernel).load(&ExtensionId::new(id).ok()?).ok()??;
+    let publisher = state.active.as_ref()?.publisher.clone();
+    let sole = state.archives.iter().all(|archived| archived.release.publisher == publisher);
+    Some((publisher, sole))
+}
 /// The person gives full access to the Store release `release` installed
 /// as `id`, the one the Installed row showed them. Refused when the folder
 /// or the admitted release is another by now, or it doesn't ask for it.
