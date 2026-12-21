@@ -3872,27 +3872,34 @@ impl StoreWindow {
         }
         let information = self
             .page_section("Information")
-            .child(div().flex().flex_col().gap(px(t.space.xs)).children(info));
-        // Sections are told apart by room alone; inside a section the title
-        // sits close to what it names.
-        let sections: Vec<Div> = about
-            .into_iter()
-            .chain(whats_new)
-            .chain(std::iter::once(information))
-            .collect();
-        let reading = div()
+            .child(div().flex().flex_col().gap(px(t.space.md)).children(info));
+        // The listing's text reads in the main column; its facts sit in a
+        // narrow column beside it. Sections are told apart by room alone.
+        let main = div()
             .flex()
             .flex_col()
+            .flex_1()
+            .min_w(px(0.))
             .gap(px(t.space.section))
-            .w_full()
-            .max_w(px(t.metrics.value_column * 6.))
-            .children(sections);
-        let reading = reading.children(
-            self.source_view(listing, latest, cx)
-                .map(|source| source.mt(px(t.space.xxl))),
-        );
+            .children(about)
+            .children(whats_new);
+        let body = div()
+            .flex()
+            .items_start()
+            .gap(px(t.space.section + t.space.xl))
+            .child(main)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(t.metrics.value_column * 2.))
+                    .child(information),
+            );
         out.push(strip.into_any_element());
-        out.push(reading.into_any_element());
+        out.push(body.mt(px(t.space.lg)).into_any_element());
+        out.extend(
+            self.source_view(listing, latest, cx)
+                .map(|source| source.mt(px(t.space.xl)).into_any_element()),
+        );
         vec![
             back.into_any_element(),
             head.into_any_element(),
@@ -3952,28 +3959,20 @@ impl StoreWindow {
             )
     }
 
-    /// One row of Information: the label in a fixed column, then its value.
+    /// One fact in the Information column: a quiet label over its value.
     fn info_cell(&self, label: &'static str, value: impl IntoElement) -> Div {
         let t = &self.tokens;
         div()
             .flex()
-            .items_baseline()
-            .gap(px(t.space.lg))
+            .flex_col()
+            .gap(px(t.space.hair))
             .text_role(t, Text::Body)
             .child(
                 div()
-                    .flex_none()
-                    .w(px(t.metrics.value_column))
                     .text_color(rgb(t.colors.muted))
                     .child(label),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_color(rgb(t.colors.text))
-                    .child(value),
-            )
+            .child(div().text_color(rgb(t.colors.text)).child(value))
     }
 
     /// A text action with a small trailing chevron: a medium-weight label,
@@ -4475,7 +4474,13 @@ impl Render for StoreWindow {
             return self.render_publish_page(window, cx).into_any_element();
         }
         let content = if let Some((listing, load)) = &self.detail {
-            div().children(self.detail_view(listing, load, window, cx))
+            // The listing is one centred page, however wide the window.
+            div().flex().justify_center().child(
+                div()
+                    .w_full()
+                    .max_w(px(DETAIL_WIDTH))
+                    .children(self.detail_view(listing, load, window, cx)),
+            )
         } else {
             let list = if loading {
                 vec![]
@@ -5002,3 +5007,6 @@ fn action_title(action: DetailAction) -> &'static str {
         action.label()
     }
 }
+
+/// The widest a listing's page grows; wider windows centre it.
+const DETAIL_WIDTH: f32 = 960.;
