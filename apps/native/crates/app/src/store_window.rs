@@ -210,6 +210,7 @@ fn listing_pick(listing: &Listing) -> Option<Pick> {
         extension: listing.slug.clone(),
         version: version.clone(),
         name: listing.name.clone(),
+        permissions: Some(listing.permissions.clone()),
     })
 }
 
@@ -251,6 +252,17 @@ pub struct Installed {
 struct UpdateFacts {
     notes: Option<String>,
     access: Vec<String>,
+    /// The access the update asks for, when both it and the installed
+    /// release's are known (what its Update or Allow and Update accepts).
+    shown: Option<Vec<String>>,
+}
+
+impl UpdateFacts {
+    /// An update Update All may take: what it asks for is known, and
+    /// nothing in it is new.
+    fn plain(&self) -> bool {
+        self.shown.is_some() && self.access.is_empty()
+    }
 }
 
 impl Installed {
@@ -265,6 +277,7 @@ impl Installed {
             extension: self.id.clone(),
             version: version.clone(),
             name: self.name.clone(),
+            permissions: self.update_facts.shown.clone(),
         })
     }
 
@@ -284,6 +297,7 @@ impl Installed {
         let (Some(before), Some(after)) = (&self.permissions, &release.permissions) else {
             return facts;
         };
+        facts.shown = Some(after.clone());
         let hosts: Vec<_> = release
             .link_hosts
             .as_deref()
@@ -326,6 +340,9 @@ pub struct Pick {
     pub extension: String,
     pub version: String,
     pub name: String,
+    /// The access the page listed for this release (`None`: it couldn't
+    /// say). Installing consents to exactly these.
+    pub permissions: Option<Vec<String>>,
 }
 /// An extension made on this Mac (no Store marker): it can be published.
 #[derive(Clone, Debug, PartialEq)]
@@ -1721,6 +1738,7 @@ fn install_pick(
             repo: &pick.repo,
             extension: &pick.extension,
             version: &pick.version,
+            permissions: pick.permissions.as_deref(),
         },
     )
     .map_err(refusal)?;
@@ -3172,7 +3190,7 @@ impl StoreWindow {
         let enabled = self.busy.is_none() && !self.checking_updates;
         let plain = self
             .waiting_updates()
-            .filter(|item| item.update_facts.access.is_empty() && item.pick().is_some())
+            .filter(|item| item.update_facts.plain() && item.pick().is_some())
             .count();
         div()
             .flex()
@@ -3296,6 +3314,11 @@ impl StoreWindow {
                     access_list(&item.update_facts.access)
                 )));
             }
+            if item.update_facts.shown.is_none() {
+                summary = summary.child(div().text_color(rgb(c.secondary)).child(
+                    "Its details didn’t load. If it asks for anything new, it won’t update until they do.",
+                ));
+            }
             if let Some(notes) = &item.update_facts.notes {
                 summary = summary.child(div().text_color(rgb(c.secondary)).child(notes.clone()));
             }
@@ -3347,7 +3370,7 @@ impl StoreWindow {
         };
         let picks: Vec<_> = self
             .waiting_updates()
-            .filter(|item| item.update_facts.access.is_empty())
+            .filter(|item| item.update_facts.plain())
             .filter_map(Installed::pick)
             .collect();
         if picks.is_empty() {
@@ -4301,6 +4324,7 @@ impl StoreWindow {
                             extension: listing.slug.clone(),
                             version: version.clone(),
                             name: listing.name.clone(),
+                            permissions: Some(listing.permissions.clone()),
                         },
                         cx,
                     );
@@ -5263,6 +5287,7 @@ mod redesign_tests {
                     "use the clipboard".into(),
                     "open new.example in your browser".into()
                 ],
+                shown: Some(vec!["network".into(), "clipboard".into()]),
             }
         );
     }

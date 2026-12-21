@@ -122,28 +122,23 @@ fn keep(
     }
 }
 
-/// Extensions already linked (or with nothing to link) and those waiting to
-/// try again.
+/// Releases already linked (or with nothing to link) and those waiting to
+/// try again, by extension, listing and release: a later install or
+/// publish of the same extension is linked in its turn.
 #[derive(Default)]
 struct Links {
-    done: BTreeSet<String>,
-    waiting: BTreeMap<String, Instant>,
+    done: BTreeSet<(String, String, String)>,
+    waiting: BTreeMap<(String, String, String), Instant>,
 }
 /// Links each extension whose history doesn't know its Store release yet
 /// (`store_install::link_release`): a Store install by its marker, one this
-/// Mac published by its provenance. Each is looked at once; one that failed
-/// (offline, the Store can't send it yet) waits `RETRY`, not every poll.
+/// Mac published by its provenance. Each release is looked at once; one that
+/// failed (offline, the Store can't send it yet) waits `RETRY`, not every
+/// poll.
 fn link(profile: &Path, origin: &'static str, links: &mut Links) {
     let provenance = crate::publish::provenance(profile);
-    for id in pm_ext_history::folders(&[profile.join("extensions")]).into_keys() {
-        if links.done.contains(&id)
-            || links
-                .waiting
-                .get(&id)
-                .is_some_and(|at| at.elapsed() < RETRY)
-        {
-            continue;
-        }
+    for (id, folder) in pm_ext_history::folders(&[profile.join("extensions")]) {
+        let marker = pm_compat_runner::store_host::marker(&folder);
         let published = &provenance[&id]["published"];
         let published = match (
             published["repoId"].as_str(),
@@ -153,13 +148,32 @@ fn link(profile: &Path, origin: &'static str, links: &mut Links) {
             (Some(repo), Some(release), Some(commit)) => Some((repo, release, commit)),
             _ => None,
         };
+        let text =
+            |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
+        let which = match (&marker, published) {
+            (Some(marker), _) => (
+                id.clone(),
+                text(marker, "repoId"),
+                text(marker, "releaseId"),
+            ),
+            (None, Some((repo, release, _))) => (id.clone(), repo.to_owned(), release.to_owned()),
+            (None, None) => continue,
+        };
+        if links.done.contains(&which)
+            || links
+                .waiting
+                .get(&which)
+                .is_some_and(|at| at.elapsed() < RETRY)
+        {
+            continue;
+        }
         match pm_compat_runner::store_install::link_release(origin, profile, &id, published) {
             Ok(_) => {
-                links.waiting.remove(&id);
-                links.done.insert(id);
+                links.waiting.remove(&which);
+                links.done.insert(which);
             }
             Err(_) => {
-                links.waiting.insert(id, Instant::now());
+                links.waiting.insert(which, Instant::now());
             }
         }
     }

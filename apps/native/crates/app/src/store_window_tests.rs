@@ -338,6 +338,8 @@ pub struct Account {
     pub replay: Option<(&'static str, &'static str)>,
     /// A Store from before releases were served as git objects.
     pub no_objects: bool,
+    /// The release each new listing named as its origin (`originReleaseId`).
+    pub origins: std::collections::BTreeMap<String, String>,
 }
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -592,6 +594,9 @@ fn cloud(
                         return fail(422, "object_missing");
                     }
                     let version = request["version"].as_str()?.to_owned();
+                    if let Some(origin) = request["originReleaseId"].as_str() {
+                        a.origins.insert(rest.to_owned(), origin.to_owned());
+                    }
                     let releases = a.releases.entry(rest.to_owned()).or_default();
                     if releases.iter().any(|r| r.0 == version) {
                         return fail(409, "version_exists");
@@ -1325,6 +1330,7 @@ fn library_shows_an_update_notice_and_updates_then_uninstall_archives() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            permissions: Some(&[]),
         },
     )
     .unwrap();
@@ -1386,6 +1392,7 @@ fn update_with_an_edit(edit: (&str, &str), said: &str, then: impl FnOnce(&std::p
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            permissions: Some(&[]),
         },
     )
     .unwrap();
@@ -1469,6 +1476,7 @@ fn a_store_without_release_objects_still_installs_from_its_archive() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
+            permissions: Some(&["network".to_owned()]),
         },
     )
     .unwrap();
@@ -1501,6 +1509,7 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
+            permissions: Some(&["network".to_owned()]),
         },
     )
     .unwrap();
@@ -1582,6 +1591,7 @@ fn turning_an_extension_off_never_waits_on_the_kernel_where_it_is_asked() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
+            permissions: Some(&["network".to_owned()]),
         },
     )
     .unwrap();
@@ -1627,6 +1637,7 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            permissions: Some(&[]),
         },
     )
     .unwrap();
@@ -1712,6 +1723,7 @@ fn capture_utility_store() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            permissions: Some(&[]),
         },
     )
     .unwrap();
@@ -1904,6 +1916,7 @@ fn the_library_lists_installs_before_the_store_answers() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            permissions: Some(&[]),
         },
     )
     .unwrap();
@@ -2190,6 +2203,7 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
                 extension: "soft-glow".into(),
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
+                permissions: Some(vec![]),
             },
             cx,
         );
@@ -2219,6 +2233,7 @@ fn already_installed_store_extension_blocks_reinstall() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
+            permissions: Some(&["network".to_owned()]),
         },
     )
     .unwrap();
@@ -2257,6 +2272,7 @@ fn already_installed_store_extension_blocks_reinstall() {
                 extension: "soft-glow".into(),
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
+                permissions: Some(vec![]),
             },
             cx,
         );
@@ -2334,6 +2350,7 @@ fn capture_store_redesign() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            permissions: Some(&[]),
         },
     )
     .unwrap();
