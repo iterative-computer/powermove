@@ -1,7 +1,6 @@
 //! `extensions-provenance.json` beside the extensions folder: where each
-//! extension came from and the choices that go with it. Full access is given
-//! to one publisher's code under an id (`trustedPublisher`), never to the id:
-//! another publisher's release installed under the same id isn't trusted.
+//! extension came from and the choices that go with it. Full access isn't
+//! here: it is a decision in the kernel's Store record, for one release.
 use serde_json::{Value, json};
 use std::{
     io::Write as _,
@@ -9,7 +8,7 @@ use std::{
 };
 
 /// The publisher the shipped app recorded for every Store install.
-const LEGACY_PUBLISHER: &str = "powermove-store-v1";
+use crate::store_host::LEGACY_PUBLISHER;
 
 fn path(profile: &Path) -> PathBuf {
     profile.join("extensions-provenance.json")
@@ -79,50 +78,14 @@ pub fn publisher(marker: &Value) -> Option<String> {
         .as_str()
         .filter(|p| !p.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            let repo = marker["repoId"].as_str().filter(|r| !r.is_empty())?;
-            Some(format!("{LEGACY_PUBLISHER}:{repo}"))
-        })
+        .or_else(|| listing(marker))
 }
-/// Whether the person gave full access to the publisher of the Store folder
-/// `id` whose marker this is.
-pub fn trusted(record: &Value, id: &str, marker: &Value) -> bool {
-    publisher(marker).is_some_and(|p| record[id]["trustedPublisher"] == p.as_str())
-}
-/// The person gives full access to this Store folder's publisher.
-pub fn trust(profile: &Path, id: &str, marker: &Value) -> std::io::Result<()> {
-    let publisher = publisher(marker).ok_or_else(|| std::io::Error::other("no Store publisher"))?;
-    change(profile, |record| {
-        record[id]["trustedPublisher"] = json!(publisher);
-        if let Some(entry) = record[id].as_object_mut() {
-            entry.remove("trusted");
-        }
-    })
-}
-/// Full access ends with the install: a later install of the same id asks again.
-pub fn forget_trust(profile: &Path, id: &str) -> std::io::Result<()> {
-    const KEYS: [&str; 2] = ["trustedPublisher", "trusted"];
-    if !KEYS.iter().any(|key| read(profile)[id].get(key).is_some()) {
-        return Ok(());
-    }
-    change(profile, |record| {
-        if let Some(entry) = record.get_mut(id).and_then(Value::as_object_mut) {
-            KEYS.iter().for_each(|key| drop(entry.remove(*key)));
-        }
-    })
-}
-/// After an install from listing `repo` by `publisher`: full access given to
-/// the shipped app's install from the same listing (one listing has one
-/// owner) follows it to its publisher. Nothing else carries over.
-pub fn follow_listing(profile: &Path, id: &str, repo: &str, publisher: &str) {
-    let legacy = format!("{LEGACY_PUBLISHER}:{repo}");
-    if read(profile)[id]["trustedPublisher"] == legacy.as_str() {
-        let _ = change(profile, |record| {
-            if record[id]["trustedPublisher"] == legacy.as_str() {
-                record[id]["trustedPublisher"] = json!(publisher);
-            }
-        });
-    }
+/// The identity an install the shipped app made of a Store folder's
+/// listing was given (`publisher` of its marker before it named one): what
+/// it saved belongs to that listing, so to its owner's releases of it.
+pub fn listing(marker: &Value) -> Option<String> {
+    let repo = marker["repoId"].as_str().filter(|r| !r.is_empty())?;
+    Some(format!("{LEGACY_PUBLISHER}:{repo}"))
 }
 /// Whether settings saved for `id` before they were tied to a publisher
 /// belong to `publisher`: the one installed when they were tied, once.
@@ -132,39 +95,27 @@ pub fn owns_older_values(record: &Value, id: &str, publisher: &str) -> bool {
 /// The file whose presence says older settings were tied to publishers.
 const VALUES_TIED: &str = ".extension-values-tied";
 
-/// On launch: full access saved before it was tied to a publisher
-/// (`trusted: true`) is tied to the publisher of the Store install there now,
-/// or dropped when there is none. Settings saved before they were tied are
-/// tied the same way, once: a publisher installed later never gets them.
+/// On launch: full access saved here before it was bound to the release
+/// it was given for (`trusted`, `trustedPublisher`) is dropped, never
+/// passed to whatever is installed now: such an extension asks again.
+/// Settings saved before they were tied to a publisher are tied to the
+/// publisher of the Store install there now, once: a publisher installed
+/// later never gets them.
 pub fn migrate(profile: &Path) {
     tie_older_values(profile);
-    let record = read(profile);
-    let Some(entries) = record.as_object() else {
-        return;
-    };
-    let old: Vec<String> = entries
-        .iter()
-        .filter(|(_, entry)| entry.get("trusted").is_some())
-        .map(|(id, _)| id.clone())
-        .collect();
-    if old.is_empty() {
-        return;
-    }
-    let root = profile.join("extensions");
-    let _ = change(profile, |record| {
-        for id in &old {
-            let marker = crate::manifest::extension_id(id)
-                .then(|| crate::store_host::marker(&root.join(id)))
-                .flatten();
-            let was = record[id]["trusted"] == true;
-            if let Some(entry) = record[id].as_object_mut() {
-                entry.remove("trusted");
-                if let Some(publisher) = marker.as_ref().and_then(publisher).filter(|_| was) {
-                    entry.insert("trustedPublisher".into(), json!(publisher));
+    const OLD: [&str; 2] = ["trusted", "trustedPublisher"];
+    let unbound = read(profile)
+        .as_object()
+        .is_some_and(|entries| entries.values().any(|entry| OLD.iter().any(|key| entry.get(key).is_some())));
+    if unbound {
+        let _ = change(profile, |record| {
+            for entry in record.as_object_mut().into_iter().flat_map(|r| r.values_mut()) {
+                if let Some(entry) = entry.as_object_mut() {
+                    OLD.iter().for_each(|key| drop(entry.remove(*key)));
                 }
             }
-        }
-    });
+        });
+    }
 }
 
 fn tie_older_values(profile: &Path) {

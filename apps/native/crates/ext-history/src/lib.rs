@@ -109,11 +109,13 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Self(e.to_string())
+        fail(e)
     }
 }
-/// History storage errors never reach people or agents in its own words.
-fn fail(_: impl std::fmt::Display) -> Error {
+/// History storage errors never reach people or agents in its own words:
+/// the details go to the log.
+fn fail(error: impl std::fmt::Display) -> Error {
+    eprintln!("[history] {error}");
     Error("The extension's history couldn't be read or saved. Nothing was changed.".into())
 }
 fn damaged() -> Error {
@@ -262,8 +264,10 @@ pub fn stamp(folder: &Path) -> u64 {
 /// developer's `.git`, installed packages, files over the size limit,
 /// links, special names), each at the same place and unchanged, so writing
 /// a version in place of a folder never drops them. The Store marker is the
-/// caller's. A path the staged version already has is left as staged.
-pub fn carry_untracked(live: &Path, staging: &Path) -> Result<()> {
+/// caller's. A path the staged version already has is left as staged: those
+/// paths (relative to the folder) are returned, as files the staged version
+/// replaced.
+pub fn carry_untracked(live: &Path, staging: &Path) -> Result<Vec<String>> {
     fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         let meta = fs::symlink_metadata(from)?;
         if let Some(parent) = to.parent() {
@@ -286,7 +290,7 @@ pub fn carry_untracked(live: &Path, staging: &Path) -> Result<()> {
             Ok(())
         }
     }
-    fn walk(live: &Path, staging: &Path, top: bool) -> Result<()> {
+    fn walk(live: &Path, staging: &Path, top: bool, at: &str, kept: &mut Vec<String>) -> Result<()> {
         let entries = match fs::read_dir(live) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -304,17 +308,22 @@ pub fn carry_untracked(live: &Path, staging: &Path) -> Result<()> {
                 || meta.file_type().is_symlink()
                 || (meta.is_file() && meta.len() > MAX_FILE)
                 || !(meta.is_file() || meta.is_dir());
+            let path = format!("{at}{}", name.to_string_lossy());
             if left_out {
                 if fs::symlink_metadata(&to).is_err() {
                     copy(&from, &to)?;
+                } else {
+                    kept.push(path);
                 }
             } else if meta.is_dir() {
-                walk(&from, &to, false)?;
+                walk(&from, &to, false, &format!("{path}/"), kept)?;
             }
         }
         Ok(())
     }
-    walk(live, staging, true)
+    let mut kept = Vec::new();
+    walk(live, staging, true, "", &mut kept)?;
+    Ok(kept)
 }
 
 /// The owner + id an extension folder's history is kept under: a Store install
@@ -329,12 +338,13 @@ pub fn key(folder: &Path, id: &str) -> String {
 /// The key a Store install of `id` from listing `repo` is kept under, before
 /// its folder (and marker) exist.
 pub fn store_key(repo: &str, id: &str) -> String {
-    let safe: String = repo
-        .chars()
+    format!("store-{}~{id}", safe_repo(repo))
+}
+fn safe_repo(repo: &str) -> String {
+    repo.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(80)
-        .collect();
-    format!("store-{safe}~{id}")
+        .collect()
 }
 
 /// One recorded version.
@@ -406,6 +416,15 @@ impl History {
             .collect();
         keys.sort();
         keys
+    }
+    /// Continues history `from` as `to` (a local extension renamed, folder
+    /// and id): `to` must have no history yet. Under the profile lock.
+    pub fn relink(&self, _held: &Lock, from: &str, to: &str) -> Result<()> {
+        if self.open(from)?.is_none() || fs::symlink_metadata(self.dir(to)).is_ok() {
+            return Err(fail("history can't be relinked"));
+        }
+        fs::rename(self.dir(from), self.dir(to))?;
+        Ok(())
     }
     fn open(&self, key: &str) -> Result<Option<gix::Repository>> {
         let dir = self.dir(key);
@@ -574,16 +593,26 @@ impl History {
                 self.commit(&key, folder, tree, author, message, always)?;
                 continue;
             }
+            // Gone: removed from the history of a folder without the Store's
+            // marker (a Store install's removal names its own, below).
             let gone = roots.last().map(|r| r.join(id)).unwrap_or_default();
-            for key in self.keys() {
-                if key.rsplit_once('~').map(|(_, k)| k) != Some(id.as_str()) {
-                    continue;
-                }
-                let empty = self.store(&key, &gone, &Files::new())?;
-                if self.head(&key)?.is_some_and(|v| v.tree != empty) {
-                    self.commit(&key, &gone, empty, author, message, always)?;
-                }
-            }
+            self.record_removed(&key(&gone, id), &gone, author, message, always)?;
+        }
+        Ok(())
+    }
+    /// Records the extension of history `key`, whose folder `gone` is, as
+    /// removed: only that history, not another sharing its id.
+    pub fn record_removed(
+        &self,
+        key: &str,
+        gone: &Path,
+        author: &Author,
+        message: &str,
+        always: bool,
+    ) -> Result<()> {
+        let empty = self.store(key, gone, &Files::new())?;
+        if self.head(key)?.is_some_and(|v| v.tree != empty) {
+            self.commit(key, gone, empty, author, message, always)?;
         }
         Ok(())
     }
@@ -748,6 +777,20 @@ impl History {
     /// The release named `version`.
     pub fn tag(&self, key: &str, version: &str) -> Result<Option<ObjectId>> {
         self.named(key, &format!("refs/tags/{version}"))
+    }
+    /// Names `commit` as release `version` of listing `repo`, and that
+    /// listing's newest, for a folder published as a fork of the listing it
+    /// was installed from: kept apart from that listing's releases (its
+    /// tags and the Store's newest), which an update merges against.
+    pub fn set_published(&self, key: &str, repo: &str, version: &str, commit: ObjectId) -> Result<()> {
+        let repo = safe_repo(repo);
+        self.name_commit(key, &format!("refs/published/{repo}/tags/{version}"), commit)?;
+        self.name_commit(key, &format!("refs/published/{repo}/main"), commit)
+    }
+    /// Release `version` of listing `repo` as [`History::set_published`]
+    /// named it.
+    pub fn published(&self, key: &str, repo: &str, version: &str) -> Result<Option<ObjectId>> {
+        self.named(key, &format!("refs/published/{}/tags/{version}", safe_repo(repo)))
     }
     /// Names `commit` as release `version` as installed from its files (an
     /// archive or a signed release), apart from the Store's own commits:

@@ -330,16 +330,31 @@ impl Controller {
             .and_then(|r| r.get("name"))
             .and_then(pm_model::Value::as_str)
             .map_or_else(|| id.clone(), str::to_owned);
+        // Access this version asks for that the person hasn't allowed:
+        // restoring it asks again, as an update would.
+        let asks =
+            crate::extension_history::restore_asks(&self.profile, &self.kernel, &id, &version);
+        let mut detail = String::from("It becomes the newest version.");
+        if !asks.is_empty() {
+            let sentences: Vec<String> =
+                asks.iter().map(|p| crate::store_window::access_sentence(p)).collect();
+            detail.push_str(&format!(
+                " It will be able to {}.",
+                crate::store_window::access_list(&sentences)
+            ));
+        }
+        detail.push_str(" Its files as they are now stay in History, so you can go back to them.");
         let rx = Alert::new(
             format!("Restore this version of {name}?"),
-            "It becomes the newest version. Its files as they are now stay in History, so you can go back to them.",
+            detail,
             vec![
                 Button::new("Cancel", false).default().cancel(),
-                Button::new("Restore", true),
+                Button::new(if asks.is_empty() { "Restore" } else { "Allow and Restore" }, true),
             ],
         )
         .sheet(&window);
         let profile = self.profile.clone();
+        let kernel = self.kernel.clone();
         cx.spawn(async move |this, cx| {
             if rx.recv().await != Ok(Some(true)) {
                 return;
@@ -347,7 +362,7 @@ impl Controller {
             let (restoring, at) = (id.clone(), profile.clone());
             let done = cx
                 .background_spawn(async move {
-                    crate::extension_history::restore(&at, &restoring, &version)
+                    crate::extension_history::restore(&at, &kernel, &restoring, &version, &asks)
                 })
                 .await;
             if let Err(error) = done {
@@ -414,12 +429,22 @@ impl Controller {
             }
             let done = cx
                 .background_spawn(async move {
+                    // A Store install deleted here is uninstalled as the
+                    // Store window does it: the Store hears of it too.
+                    let repo = pm_compat_runner::store_host::marker(&profile.join("extensions").join(&id))
+                        .and_then(|marker| marker["repoId"].as_str().map(str::to_owned));
                     let result = pm_compat_runner::store_install::archive(&kernel, &profile, &id);
                     if result.is_ok() {
                         mark_archived(&kernel, &id);
                         pm_compat_runner::host::rescan_all();
+                        if let Some(repo) = &repo {
+                            pm_telemetry::store_removed(&id);
+                            let _ = crate::cloud::remember_install(&profile, repo, None);
+                        }
                     }
-                    result.map_err(|e| e.to_string())
+                    result.map_err(|e| {
+                        pm_compat_runner::store_install::said(e, "Its files couldn’t be moved to the archive. Try again.")
+                    })
                 })
                 .await;
             if let Err(error) = done {

@@ -352,6 +352,31 @@ pub struct Account {
     pub no_objects: bool,
     /// The release each new listing named as its origin (`originReleaseId`).
     pub origins: std::collections::BTreeMap<String, String>,
+    /// What a fork's first release named in `forkedFrom`: its lineage,
+    /// which every later release must name too.
+    pub lineage: std::collections::BTreeMap<String, String>,
+    /// Withdrawn releases, as `handle/slug@version`.
+    pub withdrawn: std::collections::BTreeSet<String>,
+}
+/// The manifest of an uploaded commit's tree, as the registry reads it.
+fn uploaded_manifest(a: &Account, commit: &str) -> Option<Value> {
+    let inflated = |sha: &str| -> Option<&[u8]> {
+        let object = a.objects.get(sha)?;
+        Some(&object[object.iter().position(|b| *b == 0)? + 1..])
+    };
+    let body = std::str::from_utf8(inflated(commit)?).ok()?;
+    let tree = body.lines().next()?.strip_prefix("tree ")?;
+    let mut rest = inflated(tree)?;
+    while !rest.is_empty() {
+        let nul = rest.iter().position(|b| *b == 0)?;
+        let name = &rest[rest.iter().position(|b| *b == b' ')? + 1..nul];
+        let sha: String = rest[nul + 1..nul + 21].iter().map(|b| format!("{b:02x}")).collect();
+        if name == b"manifest.json" {
+            return serde_json::from_slice(inflated(&sha)?).ok();
+        }
+        rest = &rest[nul + 21..];
+    }
+    None
 }
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -426,15 +451,26 @@ fn cloud(
             let releases = a.releases.get(coordinate)?;
             let (handle, slug) = coordinate.split_once('/')?;
             let id = |i: usize| format!("5a1c0000-0000-4000-8000-{:012x}", 0x100 + i);
-            let latest = releases.len() - 1;
-            json(json!({"repoId":"5a1c0000-0000-4000-8000-0000000000dd",
+            let withdrawn = |version: &str| a.withdrawn.contains(&format!("{coordinate}@{version}"));
+            let latest = (0..releases.len()).rev().find(|i| !withdrawn(&releases[*i].0))?;
+            // As the registry: only the owner reads the listing's head.
+            let head = (authed && a.handle.as_deref() == Some(handle))
+                .then(|| releases.last().map(|r| r.1.clone()))
+                .flatten();
+            let lineage = a.lineage.get(coordinate).and_then(|from| {
+                let (origin, version) = from.rsplit_once('@')?;
+                let (handle, slug) = origin.split_once('/')?;
+                Some(json!({"handle":handle,"slug":slug,"version":version}))
+            });
+            json(json!({"repoId":"5a1c0000-0000-4000-8000-0000000000dd","head":head,
                 "owner":{"id":"5a1c0000-0000-4000-8000-0000000000ee","handle":handle,"tombstoned":false,"verified":false},
                 "slug":slug,"name":slug,"tagline":"","category":"effects","iconUrl":null,"visibility":"public",
                 "latest":{"id":id(latest),"version":releases[latest].0,"publishedAt":"2026-11-09T00:00:00Z","apiVersion":3,"yankedAt":null},
-                "permissions":[],"installCount":0,"forkCount":0,"licence":"MIT","forkedFrom":null,
+                "permissions":[],"installCount":0,"forkCount":0,"licence":"MIT","forkedFrom":lineage,
                 "createdAt":"2026-11-09T00:00:00Z","updatedAt":"2026-11-09T00:00:00Z","about":null,"moderation":"none",
                 "releases":releases.iter().enumerate().rev().map(|(i, r)| json!({"id":id(i),"version":r.0,"commitSha":r.1,
-                    "publishedAt":"2026-11-09T00:00:00Z","yankedAt":null,"notes":null,"apiVersion":3,"manifest":{}})).collect::<Vec<_>>()}))
+                    "publishedAt":"2026-11-09T00:00:00Z","yankedAt":withdrawn(&r.0).then_some("2026-11-10T00:00:00Z"),
+                    "notes":null,"apiVersion":3,"manifest":{}})).collect::<Vec<_>>()}))
         }
         // The registry's Google page, played by the review: it answers with
         // the return link a browser would follow.
@@ -521,12 +557,15 @@ fn cloud(
                     }
                     json(json!({"ok":true}))
                 }
-                ("POST", "/v1/installs") => {
-                    a.installs.push((
-                        request["repoId"].as_str()?.to_owned(),
-                        request["releaseId"].as_str()?.to_owned(),
-                    ));
-                    Some((204, vec![]))
+                // Held to the app's API, as the Store holds every install
+                // route: it answers with the listing's count as it stands.
+                ("POST", "/v1/installs") if query.contains("api=4") => {
+                    let repo = request["repoId"].as_str()?.to_owned();
+                    let changed = !a.installs.iter().any(|(r, _)| *r == repo);
+                    a.installs.retain(|(r, _)| *r != repo);
+                    a.installs.push((repo.clone(), request["releaseId"].as_str()?.to_owned()));
+                    let count = a.installs.iter().filter(|(r, _)| *r == repo).count();
+                    json(json!({"changed":changed,"installCount":count}))
                 }
                 ("POST", "/v1/objects/missing") => {
                     let missing: Vec<&str> = request["shas"]
@@ -606,8 +645,25 @@ fn cloud(
                         return fail(422, "object_missing");
                     }
                     let version = request["version"].as_str()?.to_owned();
+                    // As the registry: a release goes on the listing's head,
+                    // and a fork's always names its lineage.
+                    let forked = uploaded_manifest(&a, &commit)
+                        .and_then(|m| m["forkedFrom"].as_str().map(str::to_owned));
+                    let head = a.releases.get(rest).and_then(|r| r.last()).map(|r| r.1.clone());
+                    if a.releases.contains_key(rest) && parent != head {
+                        return fail(409, "head_moved");
+                    }
+                    match a.lineage.get(rest) {
+                        Some(lineage) if forked.as_ref() != Some(lineage) => {
+                            return fail(422, "manifest_invalid");
+                        }
+                        _ => {}
+                    }
                     if let Some(origin) = request["originReleaseId"].as_str() {
                         a.origins.insert(rest.to_owned(), origin.to_owned());
+                        if let Some(from) = forked {
+                            a.lineage.insert(rest.to_owned(), from);
+                        }
                     }
                     let releases = a.releases.entry(rest.to_owned()).or_default();
                     if releases.iter().any(|r| r.0 == version) {
@@ -623,10 +679,11 @@ fn cloud(
                         "release":{"id":id,"version":version,"commitSha":commit,"treeSha":tree}}),
                     )
                 }
-                ("DELETE", p) => {
+                ("DELETE", p) if query.contains("api=4") => {
                     let repo = p.strip_prefix("/v1/installs/")?;
+                    let before = a.installs.len();
                     a.installs.retain(|(r, _)| r != repo);
-                    Some((204, vec![]))
+                    json(json!({"changed":a.installs.len() < before,"installCount":0}))
                 }
                 _ => None,
             }
@@ -1125,9 +1182,20 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
         v.action(detail)
     });
     assert_eq!(action.label(), "Install");
+    // Final review 2: it asks for network, and with no alert to ask in,
+    // nothing installs.
+    crate::store_window::consent_answer::set(None);
+    click(cx, "store-action");
+    settle(&view, cx, "unasked", |v| v.message.is_some());
+    assert!(
+        view.read_with(cx, |v, _| v.message.clone())
+            .is_some_and(|m| m.contains("couldn’t ask you"))
+    );
+    assert!(!f.profile.path().join("extensions/soft-glow").exists());
+    crate::store_window::consent_answer::set(Some(true));
     click(cx, "store-action");
     settle(&view, cx, "install", |v| {
-        v.busy.is_none() && v.message.is_some()
+        v.busy.is_none() && v.message.as_deref().is_some_and(|m| m.contains("installed"))
     });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
@@ -1170,6 +1238,7 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     settle(&view, cx, "detail", |v| {
         v.detail.as_ref().is_some_and(|(_, load)| ready(load))
     });
+    crate::store_window::consent_answer::set(Some(true));
     click(cx, "store-action");
     settle(&view, cx, "install", |v| {
         v.busy.is_none() && v.message.is_some()
@@ -1345,8 +1414,10 @@ fn kinds_and_search_narrow_the_catalog() {
     cx.run_until_parked();
     assert!(cx.debug_bounds("store-count").is_none());
 }
-/// A first install the Store counted shows at once in every copy of its
-/// listing, not after the cached pages expire.
+/// The Store's count after an install or uninstall shows at once in every
+/// copy of its listing, not after the cached pages expire: the count it
+/// answered with, never one added here (an update, or a report the Store
+/// had already, counts nothing).
 #[::core::prelude::v1::test]
 fn a_counted_install_shows_at_once() {
     let f = fixture();
@@ -1368,9 +1439,12 @@ fn a_counted_install_shows_at_once() {
         (listing.repo_id.clone(), counts(v, &listing.repo_id))
     });
     assert!(!before.is_empty());
-    view.update(cx, |v, _| v.counted_install(&repo));
+    // The count the Store answered with, as it is: never one added here.
+    for _ in 0..2 {
+        view.update(cx, |v, _| v.counted(&repo, 7));
+    }
     let after = view.read_with(cx, |v, _| counts(v, &repo));
-    assert_eq!(after, before.iter().map(|n| n + 1).collect::<Vec<_>>());
+    assert_eq!(after, vec![7; before.len()]);
     // Its page, too: the count there is the page's own copy.
     let glow = pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
     view.update(cx, |v, cx| v.open_detail(glow, cx));
@@ -1379,9 +1453,8 @@ fn a_counted_install_shows_at_once() {
         Some((_, Load::Ready(detail))) => detail.listing.install_count,
         _ => unreachable!(),
     };
-    let before = view.read_with(cx, |v, _| page(v));
-    view.update(cx, |v, _| v.counted_install(GLOW_REPO));
-    assert_eq!(view.read_with(cx, |v, _| page(v)), before + 1);
+    view.update(cx, |v, _| v.counted(GLOW_REPO, 2));
+    assert_eq!(view.read_with(cx, |v, _| page(v)), 2);
 }
 fn cx_rows(v: &StoreWindow) -> Vec<String> {
     v.rows_for_tests()
@@ -1403,7 +1476,8 @@ fn library_shows_an_update_notice_and_updates_then_uninstall_archives() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1465,7 +1539,8 @@ fn update_with_an_edit(edit: (&str, &str), said: &str, then: impl FnOnce(&std::p
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1556,7 +1631,8 @@ fn a_store_without_release_objects_still_installs_from_its_archive() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
-            permissions: Some(&["network".to_owned()]),
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1571,6 +1647,24 @@ fn a_store_without_release_objects_still_installs_from_its_archive() {
     assert_eq!(history.remote_head(&key).unwrap(), None);
 
     // Its page still shows the release's files: this Mac's history has them.
+    let mut cx = TestAppContext::single();
+    let (_view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    click(cx, "store-source-toggle");
+    shown(cx, "store-folder-shaders");
+}
+
+/// A release not installed here, on a Store that doesn't send git objects,
+/// still shows its files: read from its archive, held to the registry's
+/// record of it.
+#[::core::prelude::v1::test]
+fn a_release_on_a_store_without_objects_shows_its_files_from_its_archive() {
+    let f = fixture_with(Arc::new(Mutex::new(Account {
+        no_objects: true,
+        ..Account::default()
+    })));
     let mut cx = TestAppContext::single();
     let (_view, cx) = open(&mut cx, services(&f, true));
     shown(cx, "store-row-soft-glow");
@@ -1598,7 +1692,8 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
-            permissions: Some(&["network".to_owned()]),
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1665,22 +1760,17 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
-    {
+    let health = |record: &str| {
         use pm_compat_runner::StoreAuthority;
         let kernel = f.kernel.as_ref();
         let mut entry = kernel.state().extensions["soft-glow"].clone();
         if let Some(source) = entry.source.as_object_mut() {
-            source.insert(
-                "hostRecord",
-                pm_model::json::parse(
-                    r#"{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Store registration backend not attached for this kind\\\")\")"}}"#,
-                )
-                .unwrap(),
-            );
+            source.insert("hostRecord", pm_model::json::parse(record).unwrap());
         }
         kernel
             .transact(pm_kernel::state::StateTransaction {
@@ -1688,7 +1778,10 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
                 ..Default::default()
             })
             .unwrap();
-    }
+    };
+    health(
+        r#"{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Store registration backend not attached for this kind\\\")\")"}}"#,
+    );
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
     view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
@@ -1696,6 +1789,13 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
     assert_eq!(
         view.read_with(cx, |v, _| v.start_problem("soft-glow")).as_deref(),
         Some("It uses something Store extensions can’t do yet.")
+    );
+    // Files that don't build say so in plain words; the compiler's are for
+    // the log.
+    health(r#"{"health":{"state":"build-error","error":"index.ts:3:4: ERROR: Expected \";\" but found \"}\""}}"#);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.start_problem("soft-glow")).as_deref(),
+        Some("Its code couldn’t be built, so it can’t start.")
     );
     // Made by You: a folder added since the window opened is listed when
     // the page is shown again.
@@ -1795,7 +1895,8 @@ fn turning_an_extension_off_never_waits_on_the_kernel_where_it_is_asked() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
-            permissions: Some(&["network".to_owned()]),
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1841,7 +1942,8 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1927,7 +2029,8 @@ fn capture_utility_store() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -2121,7 +2224,8 @@ fn the_library_lists_installs_before_the_store_answers() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -2279,6 +2383,7 @@ fn words_publish_with_no_account_service_has_no_dead_sign_in_button() {
 #[::core::prelude::v1::test]
 fn store_window_populates_listing_detail_and_library_sizes() {
     let f = fixture();
+    crate::store_window::consent_answer::set(Some(true));
     let folder = f.profile.path().join("extensions/made-here");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -2405,7 +2510,8 @@ fn an_extension_made_here_with_the_same_id_is_not_the_listing_and_blocks_install
                 extension: "soft-glow".into(),
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
-                permissions: Some(vec![]),
+                declared: Some(vec![]),
+                approved: vec![],
                 handle: None,
                 replace: false,
             },
@@ -2437,7 +2543,8 @@ fn already_installed_store_extension_blocks_reinstall() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
-            permissions: Some(&["network".to_owned()]),
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -2476,7 +2583,8 @@ fn already_installed_store_extension_blocks_reinstall() {
                 extension: "soft-glow".into(),
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
-                permissions: Some(vec![]),
+                declared: Some(vec![]),
+                approved: vec![],
                 handle: None,
                 replace: false,
             },
@@ -2556,7 +2664,8 @@ fn capture_store_redesign() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -2840,7 +2949,8 @@ fn a_fork_is_not_installed_because_its_original_is_and_replacing_it_asks_first()
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -2871,7 +2981,8 @@ fn a_fork_is_not_installed_because_its_original_is_and_replacing_it_asks_first()
         extension: "soft-glow".into(),
         version: "1.1.0".into(),
         name: "Soft Glow".into(),
-        permissions: Some(vec!["network".into()]),
+        declared: Some(vec!["network".into()]),
+        approved: vec!["network".into()],
         handle: Some("forker".into()),
         replace,
     };
@@ -2949,7 +3060,8 @@ fn updates_offline_with_installs_shows_the_offline_state() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();

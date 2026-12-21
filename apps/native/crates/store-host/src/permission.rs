@@ -79,6 +79,10 @@ pub enum Decision {
 pub struct PermissionDecision {
     pub publisher: String,
     pub decision: Decision,
+    /// Full access only: the one release it was allowed for. Each release
+    /// that asks for full access asks again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
@@ -115,14 +119,10 @@ pub fn request<K: StoreKernel>(
 ) -> Result<Admission> {
     let state = kernel.load(id)?.ok_or(Error::NotInstalled)?;
     let active = state.active.as_ref().ok_or(Error::NotInstalled)?;
-    if !active.manifest.permissions.contains(&permission) {
+    if !active.effective().permissions.contains(&permission) {
         return Ok(Admission::Denied);
     }
-    if let Some(d) = state
-        .permissions
-        .get(&permission)
-        .filter(|d| d.publisher == active.publisher)
-    {
+    if let Some(d) = decided(&state, &active.publisher, &active.generation(), permission) {
         return Ok(match (d.decision, permission) {
             (Decision::Deny, _) => Admission::Denied,
             (Decision::Allow, Permission::FullAccess) => Admission::RequiresTrustedRealm,
@@ -132,61 +132,79 @@ pub fn request<K: StoreKernel>(
     Ok(Admission::Prompt(Box::new(pending_request(&state)?)))
 }
 
-/// What `manifest` declares that `publisher` has no decision on yet in
-/// `state` (none: nothing installed before): what installing it would ask.
-/// Full access stays with the trust flow and is never among them.
-pub fn undecided(
+/// The decision `publisher` has on `permission` in `state`, when it is one
+/// that holds for release `release`: full access only for the release it
+/// was allowed for, the rest for the publisher.
+fn decided<'a>(
+    state: &'a ExtensionState,
+    publisher: &str,
+    release: &str,
+    permission: Permission,
+) -> Option<&'a PermissionDecision> {
+    state.permissions.get(&permission).filter(|d| {
+        d.publisher == publisher
+            && (permission != Permission::FullAccess || d.release.as_deref() == Some(release))
+    })
+}
+
+/// What installing `manifest` as `publisher`'s release `release` asks the
+/// person, given `state` (none: nothing installed before): every declared
+/// permission this publisher has no decision on, and full access unless it
+/// was allowed for exactly this release. A Deny is a decision: it stays.
+pub fn asks(
     state: Option<&ExtensionState>,
     publisher: &str,
+    release: &str,
     manifest: &Manifest,
 ) -> BTreeSet<Permission> {
     manifest
         .permissions
         .iter()
         .copied()
-        .filter(|p| *p != Permission::FullAccess)
-        .filter(|p| {
-            state
-                .and_then(|state| state.permissions.get(p))
-                .is_none_or(|d| d.publisher != publisher)
-        })
+        .filter(|p| state.is_none_or(|state| decided(state, publisher, release, *p).is_none()))
         .collect()
 }
 
-/// The person allowed what the page they installed or updated from showed
-/// them (`shown`): only those of the active release's undecided permissions
-/// are granted, never one the page didn't list. A decision already made for
-/// this publisher stands (a Deny stays a Deny); full access stays with the
-/// trust flow and is never granted here. `expected` is the state's revision.
-pub fn consent<K: StoreKernel>(
-    kernel: &mut K,
-    id: &ExtensionId,
-    expected: u64,
-    shown: &BTreeSet<Permission>,
-) -> Result<()> {
-    let mut state = kernel.load(id)?.ok_or(Error::NotInstalled)?;
-    let active = state.active.as_ref().ok_or(Error::NotInstalled)?;
-    let publisher = active.publisher.clone();
-    let undecided: Vec<Permission> = undecided(Some(&state), &publisher, &active.manifest)
-        .into_iter()
-        .filter(|p| shown.contains(p))
-        .collect();
-    if undecided.is_empty() {
-        return Ok(());
+/// Whether the active release runs with full access: it asks for it and
+/// the person allowed it for this publisher and exactly this release.
+pub fn full_access(state: &ExtensionState) -> bool {
+    state.active.as_ref().is_some_and(|active| {
+        active.effective().permissions.contains(&Permission::FullAccess)
+            && decided(state, &active.publisher, &active.generation(), Permission::FullAccess)
+                .is_some_and(|d| d.decision == Decision::Allow)
+    })
+}
+
+/// The person's approvals for the active release, written into `state`
+/// before the one write that activates it (or the one that records them):
+/// each permission the release asks for and `approved` names is allowed for
+/// its publisher, full access for this release only. Decisions already made
+/// stand (a Deny stays a Deny); nothing `approved` names beyond what the
+/// release asks for is granted; full access allowed for any other release
+/// ends here.
+pub fn grant(state: &mut ExtensionState, approved: &BTreeSet<Permission>) {
+    let Some(active) = state.active.as_ref() else {
+        return;
+    };
+    let (publisher, release) = (active.publisher.clone(), active.generation());
+    let asked = asks(Some(state), &publisher, &release, active.effective());
+    if state
+        .permissions
+        .get(&Permission::FullAccess)
+        .is_some_and(|d| d.publisher != publisher || d.release.as_deref() != Some(&release))
+    {
+        state.permissions.remove(&Permission::FullAccess);
     }
-    for permission in undecided {
+    for permission in asked.intersection(approved) {
         state.permissions.insert(
-            permission,
+            *permission,
             PermissionDecision {
                 publisher: publisher.clone(),
                 decision: Decision::Allow,
+                release: (*permission == Permission::FullAccess).then(|| release.clone()),
             },
         );
     }
-    state.revision = expected
-        .checked_add(1)
-        .ok_or(Error::Invalid("revision exhausted"))?;
-    kernel.compare_exchange(id, Some(expected), &state)
 }
 
 fn pending_request(state: &ExtensionState) -> Result<PermissionRequest> {
@@ -194,11 +212,8 @@ fn pending_request(state: &ExtensionState) -> Result<PermissionRequest> {
     let permissions: Vec<_> = PERMISSION_ORDER
         .into_iter()
         .filter(|p| {
-            active.manifest.permissions.contains(p)
-                && state
-                    .permissions
-                    .get(p)
-                    .is_none_or(|d| d.publisher != active.publisher)
+            active.effective().permissions.contains(p)
+                && decided(state, &active.publisher, &active.generation(), *p).is_none()
         })
         .collect();
     let id = &active.manifest.id;

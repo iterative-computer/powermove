@@ -28,7 +28,7 @@ impl StoreSession {
         }
         state.data_store.webkit_uuid()?;
         let mut grants = BTreeSet::new();
-        for permission in &release.manifest.permissions {
+        for permission in &release.effective().permissions {
             if *permission == Permission::FullAccess {
                 return Err(Error::Invalid("full access requires trusted realm"));
             }

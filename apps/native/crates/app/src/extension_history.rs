@@ -95,7 +95,7 @@ fn keep(
     let folders = pm_ext_history::folders(roots);
     seen.retain(|id, _| folders.contains_key(id));
     failed.retain(|id, _| folders.contains_key(id));
-    for (id, folder) in folders {
+    for (id, folder) in folders.clone() {
         let stamp = pm_ext_history::stamp(&folder);
         if seen.get(&id) == Some(&stamp) {
             continue;
@@ -106,10 +106,14 @@ fn keep(
         {
             continue;
         }
-        let key = pm_ext_history::key(&folder, &id);
-        let Ok(_guard) = history.lock() else {
+        let Ok(guard) = history.lock() else {
             continue;
         };
+        // Read under the lock: the folder may have been replaced meanwhile.
+        let key = pm_ext_history::key(&folder, &id);
+        if history.head(&key).is_ok_and(|head| head.is_none()) {
+            relink_renamed(history, &guard, &folders, &key, &folder);
+        }
         let (author, message) = match history.head(&key) {
             Ok(None) => first,
             _ => edit,
@@ -120,6 +124,40 @@ fn keep(
         } else {
             failed.insert(id, (stamp, Instant::now()));
         }
+    }
+}
+
+/// A local extension renamed (folder and id) keeps its history: a new local
+/// history `key` continues the one local history whose extension is gone
+/// and whose newest version is these files but for manifest.json.
+fn relink_renamed(
+    history: &History,
+    held: &pm_ext_history::Lock,
+    folders: &BTreeMap<String, PathBuf>,
+    key: &str,
+    folder: &Path,
+) {
+    if !key.starts_with("local~") {
+        return;
+    }
+    let Ok(mut now) = pm_ext_history::read_folder(folder) else {
+        return;
+    };
+    now.remove("manifest.json");
+    let same = |from: &String| {
+        let gone = from
+            .strip_prefix("local~")
+            .is_some_and(|id| !folders.contains_key(id));
+        gone && history.head(from).ok().flatten().is_some_and(|head| {
+            history.files(from, head.tree).is_ok_and(|mut files| {
+                files.remove("manifest.json");
+                files == now
+            })
+        })
+    };
+    let from: Vec<String> = history.keys().into_iter().filter(same).collect();
+    if let [from] = from.as_slice() {
+        let _ = history.relink(held, from, key);
     }
 }
 
@@ -184,6 +222,7 @@ fn link(profile: &Path, origin: &'static str, links: &mut Links) {
 const SHOWN: usize = 100;
 /// The folder was saved while a version was being restored.
 const SAVED_MEANWHILE: &str = "The extension was saved while it was being restored.";
+const RESTORE_FAILED: &str = "That version couldn’t be restored. Try again.";
 
 fn folder(profile: &Path, id: &str) -> Option<PathBuf> {
     pm_ext_history::folders(&crate::extensions::roots(profile)).remove(id)
@@ -218,18 +257,51 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
                 "at": version.time.saturating_mul(1000),
                 "releases": releases.get(&version.tree).cloned().unwrap_or_default(),
                 "current": at == 0,
+                // A deletion: listed, but there's nothing to restore.
+                "deleted": history.files(&key, version.tree).is_ok_and(|files| files.is_empty()),
             })
         })
         .collect()
+}
+
+/// The manifest.json of version `version` of extension `id`.
+fn manifest_of(profile: &Path, id: &str, version: &str) -> Option<Vec<u8>> {
+    let folder = folder(profile, id)?;
+    let history = History::new(profile);
+    let key = pm_ext_history::key(&folder, id);
+    let wanted = pm_ext_history::ObjectId::from_hex(version.as_bytes()).ok()?;
+    let tree = history.version(&key, wanted).ok()?.tree;
+    Some(history.files(&key, tree).ok()?.remove("manifest.json")?.data)
+}
+/// The access restoring version `version` of Store install `id` asks the
+/// person for (permission names): what it declares that they haven't
+/// decided on. Empty for a local extension.
+pub(crate) fn restore_asks(
+    profile: &Path,
+    kernel: &dyn pm_compat_runner::StoreAuthority,
+    id: &str,
+    version: &str,
+) -> Vec<String> {
+    manifest_of(profile, id, version)
+        .map(|manifest| pm_compat_runner::store_install::restore_asks(kernel, id, &manifest))
+        .unwrap_or_default()
 }
 
 /// Puts version `version` of extension `id` back as its newest version. The
 /// files as they are first become a version of their own, so nothing is
 /// lost; the folder is swapped whole through the journaled write, keeping
 /// what History leaves out, and a save made meanwhile is kept and the
-/// restore tried again.
-pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), String> {
+/// restore tried again. `approved`: what the person allowed of what it asks
+/// ([`restore_asks`]), saved once it is back.
+pub(crate) fn restore(
+    profile: &Path,
+    kernel: &dyn pm_compat_runner::StoreAuthority,
+    id: &str,
+    version: &str,
+    approved: &[String],
+) -> Result<(), String> {
     use pm_compat_runner::ext_write::{self, After, Commit, Version, Who};
+    use pm_compat_runner::store_install::said;
     let failed = |e: pm_ext_history::Error| e.0;
     let folder = folder(profile, id).ok_or("This extension’s folder can’t be found.")?;
     let root = folder
@@ -238,12 +310,28 @@ pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), Str
     let wanted = pm_ext_history::ObjectId::from_hex(version.as_bytes())
         .map_err(|_| "That version isn’t in this extension’s history.")?;
     let history = History::new(profile);
-    let key = pm_ext_history::key(&folder, id);
     let held = history.lock().map_err(failed)?;
+    // Read under the lock, and the folder's again before each try: a folder
+    // replaced meanwhile is another extension's history.
+    let key = pm_ext_history::key(&folder, id);
     let chosen = history
         .version(&key, wanted)
         .map_err(|_| "That version isn’t in this extension’s history.")?;
+    // Only a version that is this extension: never a deletion, or files
+    // that would be found as no extension or another one.
+    let whole = history
+        .files(&key, chosen.tree)
+        .ok()
+        .and_then(|mut files| files.remove("manifest.json"))
+        .and_then(|manifest| serde_json::from_slice::<serde_json::Value>(&manifest.data).ok())
+        .is_some_and(|manifest| manifest["id"] == id);
+    if !whole {
+        return Err("That version can’t be restored: it isn’t a whole extension.".into());
+    }
     for _ in 0..3 {
+        if pm_ext_history::key(&folder, id) != key {
+            return Err("This extension changed while it was being restored. Try again.".into());
+        }
         history
             .record(&key, &folder, &Author::person(None), EDITED)
             .map_err(failed)?;
@@ -285,7 +373,7 @@ pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), Str
             Some(&fill),
             Some(after),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| said(ext_write::unchanged(e), RESTORE_FAILED))?;
         // The folder replaced must be the one just recorded.
         let unchanged = |replaced: Option<&Path>| -> pm_runtime_v8::Result<()> {
             let now = replaced
@@ -298,12 +386,23 @@ pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), Str
             }
         };
         match write.complete(&held, unchanged) {
-            Ok(()) => {
+            Ok(_) => {
+                // What the person allowed for it when they chose it, before
+                // it starts again.
+                if !approved.is_empty()
+                    && let Some(manifest) = history
+                        .files(&key, chosen.tree)
+                        .ok()
+                        .and_then(|mut files| files.remove("manifest.json"))
+                {
+                    pm_compat_runner::store_install::allow_restored(kernel, id, &manifest.data, approved)
+                        .map_err(|_| "Its access couldn’t be saved. Restore it again.")?;
+                }
                 pm_compat_runner::host::reload_all(id);
                 return Ok(());
             }
             Err(pm_runtime_v8::Error::Host(message)) if message == SAVED_MEANWHILE => continue,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(said(error, RESTORE_FAILED)),
         }
     }
     Err("The extension kept changing while it was being restored. Try again.".into())
@@ -313,6 +412,9 @@ pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), Str
 mod tests {
     use super::*;
     use std::fs;
+    fn kernel() -> std::sync::Mutex<pm_kernel::Kernel> {
+        std::sync::Mutex::new(pm_kernel::Kernel::new(pm_kernel::KernelConfig::default()))
+    }
 
     #[test]
     fn saved_edits_become_the_persons_versions_and_new_folders_start_history() {
@@ -491,6 +593,70 @@ mod tests {
         assert_eq!(history.head("local~tool").unwrap().unwrap().message, EDITED);
     }
 
+    /// Final review 13: a deletion is recorded in its own history only, is
+    /// listed as one, and is never restored over the folder.
+    #[test]
+    fn a_deletion_is_listed_but_never_restored_and_stays_in_its_history() {
+        use pm_compat_runner::ext_write::{self, After, Commit, Version, Who};
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().join("extensions");
+        let tool = root.join("tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        let history = History::new(profile.path());
+        let held = history.lock().unwrap();
+        history.record("local~tool", &tool, &Author::app(), FIRST).unwrap();
+        // Another history sharing the id (an earlier Store install).
+        history.record("store-r~tool", &tool, &Author::app(), FIRST).unwrap();
+        let after = After {
+            key: "local~tool".into(),
+            version: Some(Version::Folder { who: Who::Person, message: "Deleted".into(), always: true }),
+            ..After::default()
+        };
+        let write = ext_write::stage(&history, &held, &root, "tool", Commit::Removed, None, Some(after)).unwrap();
+        let _ = write.complete(&held, |_| Ok(())).unwrap();
+        drop(held);
+        assert_eq!(history.head("store-r~tool").unwrap().unwrap().message, FIRST);
+        let deleted = history.head("local~tool").unwrap().unwrap();
+        assert_eq!(deleted.message, "Deleted");
+        // Installed again: the deletion is in its History, and can't come back.
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        let listed = versions(profile.path(), "tool");
+        let entry = listed.as_array().unwrap().iter().find(|v| v["id"] == deleted.id.to_string()).unwrap();
+        assert_eq!(entry["deleted"], true);
+        let refused = restore(profile.path(), &kernel(), "tool", &deleted.id.to_string(), &[]);
+        assert!(refused.unwrap_err().contains("isn’t a whole extension"));
+        assert!(tool.join("manifest.json").is_file());
+    }
+
+    /// Final review 18: a local extension renamed (folder and id) keeps
+    /// its History.
+    #[test]
+    fn a_renamed_local_extension_keeps_its_history() {
+        let profile = tempfile::tempdir().unwrap();
+        let roots = vec![profile.path().join("extensions")];
+        let tool = roots[0].join("tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        fs::write(tool.join("index.ts"), "one").unwrap();
+        let history = History::new(profile.path());
+        let (app, you) = (Author::app(), Author::person(None));
+        let mut pass = || {
+            keep(&history, &roots, &mut BTreeMap::new(), &mut BTreeMap::new(), (&app, FIRST), (&you, EDITED))
+        };
+        pass();
+        fs::write(tool.join("index.ts"), "two").unwrap();
+        pass();
+        let renamed = roots[0].join("better-tool");
+        fs::rename(&tool, &renamed).unwrap();
+        fs::write(renamed.join("manifest.json"), r#"{"id":"better-tool"}"#).unwrap();
+        pass();
+        let listed = versions(profile.path(), "better-tool");
+        assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+        assert!(history.head("local~tool").unwrap().is_none());
+    }
+
     #[test]
     fn quietly_keeps_a_panic_away_from_the_change() {
         assert_eq!(pm_ext_history::quietly(|| 1), Some(1));
@@ -548,7 +714,7 @@ mod tests {
         assert_eq!(listed[1]["summary"], FIRST);
         assert_eq!(listed[1]["author"], "Powermove");
 
-        restore(profile.path(), "tool", &first.to_string()).unwrap();
+        restore(profile.path(), &kernel(), "tool", &first.to_string(), &[]).unwrap();
         assert_eq!(fs::read_to_string(tool.join("index.ts")).unwrap(), "one");
         assert_eq!(
             fs::read_to_string(tool.join("node_modules/dep/index.js")).unwrap(),
@@ -573,6 +739,6 @@ mod tests {
             ]
         );
         assert!(log[0].message.starts_with("Restored the version"));
-        assert!(restore(profile.path(), "tool", &"0".repeat(40)).is_err());
+        assert!(restore(profile.path(), &kernel(), "tool", &"0".repeat(40), &[]).is_err());
     }
 }

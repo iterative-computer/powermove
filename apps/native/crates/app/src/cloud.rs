@@ -750,20 +750,25 @@ impl Http {
             .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "support_ticket"))
     }
     /// Remember Installs: what the Store installed or removed on this Mac.
-    pub fn record_install(&mut self, repo: &str, release: Option<&str>) -> pm_services::Result<()> {
-        match release {
-            Some(release) => self
-                .call(
-                    "POST",
-                    "/v1/installs",
-                    Some(json!({"repoId":repo,"releaseId":release})),
-                    true,
-                )
-                .map(drop),
-            None => self
-                .call("DELETE", &format!("/v1/installs/{repo}"), None, true)
-                .map(drop),
-        }
+    /// Reports an install (`release`) or uninstall of listing `repo`, held to
+    /// this app's API as the Store holds it; the listing's install count as
+    /// the Store answers with it.
+    pub fn record_install(
+        &mut self,
+        repo: &str,
+        release: Option<&str>,
+    ) -> pm_services::Result<Option<u64>> {
+        let api = pm_services::store::EXTENSION_API;
+        let reply = match release {
+            Some(release) => self.call(
+                "POST",
+                &format!("/v1/installs?api={api}"),
+                Some(json!({"repoId":repo,"releaseId":release})),
+                true,
+            ),
+            None => self.call("DELETE", &format!("/v1/installs/{repo}?api={api}"), None, true),
+        }?;
+        Ok(reply["installCount"].as_u64())
     }
 }
 impl CloudHost for Http {
@@ -2243,13 +2248,14 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
 }
 /// A Store install or uninstall on an account that remembers installs (v1
 /// `addInstall`/`deleteInstall`). Worker threads only; quiet on failure.
-/// Signed in as the account service is (`account_http`). `true` once the
-/// Store has it.
-pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) -> bool {
+/// Signed in as the account service is (`account_http`). The listing's
+/// install count once the Store has it.
+pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) -> Option<u64> {
     let mut http = account_http(profile);
-    remembers_installs(profile, store_install::origin())
-        && http.signed_in()
-        && http.record_install(repo, release).is_ok()
+    if !remembers_installs(profile, store_install::origin()) || !http.signed_in() {
+        return None;
+    }
+    http.record_install(repo, release).ok().flatten()
 }
 /// Installs are remembered (and counted) unless the person said no: the
 /// registry applies their choice too, so an account this Mac hasn't read

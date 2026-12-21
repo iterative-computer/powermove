@@ -71,15 +71,51 @@ fn stat_json(path: &Path) -> Result<Value, String> {
     }))
 }
 
-fn storage_file(profile: &Path, extension_id: &str) -> Result<PathBuf, String> {
-    let clean: String = extension_id
+/// Whose storage a Store extension's values are: its publisher's, apart
+/// from another publisher's extension of the same id. `sole`: every release
+/// this Mac recorded for it is this publisher's, so what it saved before
+/// storage was kept apart is its own and moves with it.
+pub struct StorageOwner {
+    pub publisher: String,
+    pub sole: bool,
+}
+impl StorageOwner {
+    /// Store install `id`'s, by the kernel's record of it; `None` for an
+    /// extension the Store didn't install.
+    pub fn of(kernel: &dyn pm_compat_runner::StoreAuthority, id: &str) -> Option<Self> {
+        let (publisher, sole) = pm_compat_runner::store_install::publisher_of(kernel, id)?;
+        Some(Self { publisher, sole })
+    }
+}
+/// One read-modify-write of any extension's storage at a time.
+static STORAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn safe_name(name: &str) -> Option<String> {
+    let clean: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .collect();
-    if clean.is_empty() || clean == "." || clean == ".." {
-        return Err("Invalid extension storage id".into());
+    (!clean.is_empty() && clean != "." && clean != "..").then_some(clean)
+}
+fn storage_file(
+    profile: &Path,
+    extension_id: &str,
+    owner: Option<&StorageOwner>,
+) -> Result<PathBuf, String> {
+    let id = safe_name(extension_id).ok_or("Invalid extension storage id")?;
+    let root = profile.join("extension-storage");
+    let local = root.join(format!("{id}.json"));
+    let Some(owner) = owner else {
+        return Ok(local);
+    };
+    let publisher = safe_name(&owner.publisher).ok_or("Invalid extension storage id")?;
+    let file = root.join("store").join(publisher).join(format!("{id}.json"));
+    if owner.sole && !file.exists() && local.is_file() {
+        fs::create_dir_all(file.parent().ok_or("Invalid extension storage id")?)
+            .map_err(|e| e.to_string())?;
+        fs::rename(&local, &file).map_err(|e| e.to_string())?;
     }
-    Ok(profile.join("extension-storage").join(format!("{clean}.json")))
+    Ok(file)
 }
 
 fn load_storage(path: &Path) -> Map<String, Value> {
@@ -94,7 +130,9 @@ fn save_storage(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(&Value::Object(map.clone())).map_err(|e| e.to_string())?;
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| {
@@ -104,13 +142,18 @@ fn save_storage(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
 }
 
 /// Dispatches any worker-safe Layer 6 extension capability (`ext.fs.*`,
-/// `ext.storage.*`, `ext.net.*`, `ext.shell.exec`).
+/// `ext.storage.*`, `ext.net.*`, `ext.shell.exec`). `owner`: a Store
+/// extension's ([`StorageOwner::of`]), whose storage is its publisher's.
 pub fn run_worker_op(
     profile: &Path,
     panel: &str,
+    owner: Option<&StorageOwner>,
     operation: &str,
     input: &Value,
 ) -> Result<Value, String> {
+    let _held = operation
+        .starts_with("ext.storage.")
+        .then(|| STORAGE.lock().unwrap_or_else(|e| e.into_inner()));
     match operation {
         "ext.fs.homeDir" => Ok(json!(home_dir()?.to_string_lossy())),
         "ext.fs.listDir" => {
@@ -239,13 +282,13 @@ pub fn run_worker_op(
 
         "ext.storage.get" => {
             let key = input["key"].as_str().ok_or("storage.get needs a key")?;
-            let file = storage_file(profile, panel)?;
+            let file = storage_file(profile, panel, owner)?;
             let map = load_storage(&file);
             Ok(map.get(key).cloned().unwrap_or(Value::Null))
         }
         "ext.storage.set" => {
             let key = input["key"].as_str().ok_or("storage.set needs a key")?;
-            let file = storage_file(profile, panel)?;
+            let file = storage_file(profile, panel, owner)?;
             let mut map = load_storage(&file);
             if input["value"].is_null() {
                 map.remove(key);
@@ -257,24 +300,24 @@ pub fn run_worker_op(
         }
         "ext.storage.delete" => {
             let key = input["key"].as_str().ok_or("storage.delete needs a key")?;
-            let file = storage_file(profile, panel)?;
+            let file = storage_file(profile, panel, owner)?;
             let mut map = load_storage(&file);
             map.remove(key);
             save_storage(&file, &map)?;
             Ok(Value::Null)
         }
         "ext.storage.keys" => {
-            let file = storage_file(profile, panel)?;
+            let file = storage_file(profile, panel, owner)?;
             let map = load_storage(&file);
             let keys: Vec<Value> = map.keys().cloned().map(Value::String).collect();
             Ok(Value::Array(keys))
         }
         "ext.storage.getAll" => {
-            let file = storage_file(profile, panel)?;
+            let file = storage_file(profile, panel, owner)?;
             Ok(Value::Object(load_storage(&file)))
         }
         "ext.storage.clear" => {
-            let file = storage_file(profile, panel)?;
+            let file = storage_file(profile, panel, owner)?;
             if file.exists() {
                 let _ = fs::remove_file(&file);
             }
@@ -591,6 +634,7 @@ mod tests {
         run_worker_op(
             &profile,
             "file-browser",
+            None,
             "ext.fs.writeText",
             &json!({"path": file.to_string_lossy(), "content": "hi powermove"}),
         )
@@ -598,6 +642,7 @@ mod tests {
         run_worker_op(
             &profile,
             "file-browser",
+            None,
             "ext.fs.writeText",
             &json!({"path": hidden.to_string_lossy(), "content": "dotfile"}),
         )
@@ -606,6 +651,7 @@ mod tests {
         let text = run_worker_op(
             &profile,
             "file-browser",
+            None,
             "ext.fs.readText",
             &json!({"path": file.to_string_lossy()}),
         )
@@ -615,6 +661,7 @@ mod tests {
         let listed = run_worker_op(
             &profile,
             "file-browser",
+            None,
             "ext.fs.listDir",
             &json!({"path": work.to_string_lossy(), "includeHidden": true}),
         )
@@ -630,6 +677,7 @@ mod tests {
         let visible_only = run_worker_op(
             &profile,
             "file-browser",
+            None,
             "ext.fs.listDir",
             &json!({"path": work.to_string_lossy(), "includeHidden": false}),
         )
@@ -647,36 +695,65 @@ mod tests {
     fn persistent_storage_round_trips_and_clears() {
         let tmp = tempfile::tempdir().unwrap();
         let profile = tmp.path();
-        run_worker_op(
-            profile,
-            "my-ext",
+        run_worker_op(profile, "my-ext", None,
             "ext.storage.set",
             &json!({"key": "lastFolder", "value": "/Users/test"}),
         )
         .unwrap();
         assert_eq!(
-            run_worker_op(profile, "my-ext", "ext.storage.get", &json!({"key": "lastFolder"}))
+            run_worker_op(profile, "my-ext", None, "ext.storage.get", &json!({"key": "lastFolder"}))
                 .unwrap(),
             json!("/Users/test")
         );
         assert_eq!(
-            run_worker_op(profile, "my-ext", "ext.storage.keys", &json!({})).unwrap(),
+            run_worker_op(profile, "my-ext", None, "ext.storage.keys", &json!({})).unwrap(),
             json!(["lastFolder"])
         );
-        run_worker_op(profile, "my-ext", "ext.storage.clear", &json!({})).unwrap();
+        run_worker_op(profile, "my-ext", None, "ext.storage.clear", &json!({})).unwrap();
         assert_eq!(
-            run_worker_op(profile, "my-ext", "ext.storage.get", &json!({"key": "lastFolder"}))
+            run_worker_op(profile, "my-ext", None, "ext.storage.get", &json!({"key": "lastFolder"}))
                 .unwrap(),
             Value::Null
         );
     }
 
+    /// Final review 11: two publishers' extensions of one id keep their
+    /// own values; what was saved before belongs to a sole publisher; and
+    /// saves made at once all land.
+    #[test]
+    fn store_storage_is_the_publishers_and_concurrent_saves_all_land() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path();
+        let owner = |publisher: &str, sole| StorageOwner { publisher: publisher.into(), sole };
+        let set = |owner: Option<&StorageOwner>, key: &str, value: Value| {
+            run_worker_op(profile, "clock", owner, "ext.storage.set", &json!({"key": key, "value": value}))
+                .unwrap();
+        };
+        let get = |owner: Option<&StorageOwner>, key: &str| {
+            run_worker_op(profile, "clock", owner, "ext.storage.get", &json!({"key": key})).unwrap()
+        };
+        set(None, "before", json!(1));
+        let (a, b) = (owner("publisher-a", true), owner("publisher-b", false));
+        assert_eq!(get(Some(&a), "before"), json!(1));
+        set(Some(&a), "secret", json!("a"));
+        assert_eq!(get(Some(&b), "secret"), Value::Null);
+        assert_eq!(get(Some(&b), "before"), Value::Null);
+        set(Some(&b), "secret", json!("b"));
+        assert_eq!(get(Some(&a), "secret"), json!("a"));
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let a = &a;
+                scope.spawn(move || set(Some(a), &format!("k{n}"), json!(n)));
+            }
+        });
+        let keys = run_worker_op(profile, "clock", Some(&a), "ext.storage.keys", &json!({})).unwrap();
+        assert_eq!(keys.as_array().unwrap().len(), 18);
+    }
+
     #[test]
     fn shell_exec_runs_commands_with_stdout() {
         let tmp = tempfile::tempdir().unwrap();
-        let out = run_worker_op(
-            tmp.path(),
-            "my-ext",
+        let out = run_worker_op(tmp.path(), "my-ext", None,
             "ext.shell.exec",
             &json!({"program": "/bin/echo", "args": ["hello"]}),
         )

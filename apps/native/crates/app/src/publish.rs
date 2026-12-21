@@ -32,6 +32,15 @@ pub struct Prepared {
     /// new listing's first commit descends from it, and its manifest names
     /// it in `forkedFrom`.
     origin: Option<Origin>,
+    /// What every release of this listing names in `forkedFrom`.
+    forked_from: Option<String>,
+    /// The folder is another publisher's install, published as the
+    /// person's fork: it stays the working copy of what it was installed
+    /// from (it updates from there), so the fork's version and lineage go
+    /// only into what uploads, never into its manifest.
+    fork: bool,
+    /// The folder's files as read, as a tree: what it holds after publishing.
+    folder_tree: String,
     /// Why it didn't start in the sandbox, in plain words.
     pub sandbox_problem: Option<String>,
 }
@@ -323,26 +332,6 @@ pub(crate) fn provenance(profile: &Path) -> Value {
 }
 use pm_compat_runner::provenance::change as change_provenance;
 
-pub(crate) fn trust_store_extension(profile: &Path, id: &str) -> Result<(), String> {
-    if !pm_compat_runner::manifest::extension_id(id) {
-        return Err("That extension isn’t on this Mac.".into());
-    }
-    let folder = open_folder(profile, id)?;
-    let marker = open_at(
-        &folder,
-        &name(pm_compat_runner::store_host::STORE_MARKER).map_err(|_| UNREADABLE)?,
-        libc::O_RDONLY | libc::O_NONBLOCK,
-    )
-    .ok()
-    .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
-    .ok_or("That Store extension isn’t on this Mac.")?;
-    // Full access goes to this publisher's code, never to the id.
-    pm_compat_runner::provenance::trust(profile, id, &marker)
-        .map_err(|_| "Powermove couldn’t save your choice.".to_owned())?;
-    pm_compat_runner::host::reload_all(id);
-    Ok(())
-}
-
 fn bump(version: &str) -> String {
     let mut parts: Vec<u64> = version.split('.').filter_map(|p| p.parse().ok()).collect();
     if parts.len() != 3 {
@@ -407,9 +396,10 @@ pub fn prepare(
         .as_ref()
         .filter(|marker| marker["publisher"].as_str() != Some(publisher_id));
     let record = &provenance(profile)[id]["published"];
-    // Every release this app could publish over, apiVersion 4 ones too.
+    // Every release this app could publish over, apiVersion 4 ones too, read
+    // as their owner: withdrawn ones and the listing's head included.
     let api = pm_services::store::EXTENSION_API;
-    let detail = match http.call("GET", &format!("/v1/store/x/{handle}/{id}?api={api}"), None, false) {
+    let detail = match http.call("GET", &format!("/v1/store/x/{handle}/{id}?api={api}"), None, true) {
         Ok(detail) => Some(detail),
         Err(e) if e.code == pm_services::ServiceErrorCode::NotFound => None,
         Err(_) => return Err("Can’t reach the Store. Check your connection and try again.".into()),
@@ -429,6 +419,11 @@ pub fn prepare(
         (None, Some(marker)) => Some(installed_origin(http, marker, &snapshot.tree_sha)?),
         (None, None) => store_origin(http, &manifest)?,
     };
+    let forked_from = match (&detail, &origin) {
+        (Some(detail), _) => lineage(detail),
+        (None, Some(origin)) => Some(origin.forked_from.clone()),
+        (None, None) => None,
+    };
     let checks = check(&inputs, &manifest);
     let full_access = manifest["permissions"]
         .as_array()
@@ -445,8 +440,8 @@ pub fn prepare(
     let plan = Plan {
         local_id: id.into(),
         coordinate: format!("{handle}/{id}"),
-        suggested_version: match &last_version {
-            Some(last) => bump(last),
+        suggested_version: match detail.as_ref().and_then(highest_version) {
+            Some(highest) => bump(&highest),
             None => manifest["version"].as_str().unwrap_or("1.0.0").to_owned(),
         },
         last_version,
@@ -484,8 +479,36 @@ pub fn prepare(
         inputs,
         existing,
         origin,
+        forked_from,
+        fork: forked.is_some(),
+        folder_tree: snapshot.tree_sha,
         sandbox_problem,
     })
+}
+/// The release a listing's lineage names, as `forkedFrom` writes it.
+fn lineage(detail: &Value) -> Option<String> {
+    let from = &detail["forkedFrom"];
+    Some(format!(
+        "{}/{}@{}",
+        from["handle"].as_str()?,
+        from["slug"].as_str()?,
+        from["version"].as_str()?
+    ))
+}
+/// The highest version a listing ever published, withdrawn ones too: no
+/// later release may reuse or go under it.
+fn highest_version(detail: &Value) -> Option<String> {
+    detail["releases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain([&detail["latest"]])
+        .filter_map(|release| release["version"].as_str())
+        .fold(None, |highest: Option<&str>, version| match highest {
+            Some(h) if !pm_compat_runner::store_install::newer(version, h) => Some(h),
+            _ => Some(version),
+        })
+        .map(str::to_owned)
 }
 fn read_marker(root: &File) -> Option<Value> {
     let file = open_at(
@@ -688,13 +711,9 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
             bytes: i.bytes.clone(),
         })
         .collect();
-    // A fork's first release names where it started: the folder is the
-    // person's own from then on, and keeps that lineage.
-    let forked_from = prepared
-        .origin
-        .as_ref()
-        .filter(|_| prepared.existing.is_none())
-        .map(|origin| origin.forked_from.as_str());
+    // A fork's releases name where it started. Its folder keeps what it
+    // was installed from in its manifest: only what uploads says so.
+    let forked_from = prepared.forked_from.as_deref();
     let mut local_manifest = None;
     if let Some(input) = inputs.iter_mut().find(|i| i.path == "manifest.json") {
         let mut raw: Value = serde_json::from_slice(&input.bytes)
@@ -706,7 +725,9 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
                 raw["forkedFrom"] = json!(from);
             }
             let text = publish_tree::manifest_text(&raw).into_bytes();
-            local_manifest = Some((input.bytes.clone(), text.clone()));
+            if !prepared.fork {
+                local_manifest = Some((input.bytes.clone(), text.clone()));
+            }
             input.bytes = text;
         }
     }
@@ -876,12 +897,20 @@ pub(crate) fn upload_with_progress(
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    let repo = release["repo"]["repoId"].as_str().unwrap_or_default().to_owned();
+    // The folder's files as they are after this: what changes since show
+    // against (a fork's folder kept its own manifest).
+    let folder_tree = if prepared.fork {
+        &prepared.folder_tree
+    } else {
+        &frozen.tree_sha
+    };
     let _ = change_provenance(profile, |record| {
         record[&prepared.plan.local_id]["published"] = json!({
-            "repoId": release["repo"]["repoId"], "releaseId": release_id,
+            "repoId": repo, "releaseId": release_id,
             "version": frozen.version, "commitSha": frozen.commit_sha,
             "ownerPublisherId": prepared.publisher_id, "coordinate": frozen.coordinate,
-            "publishedTreeSha": frozen.tree_sha
+            "publishedTreeSha": folder_tree
         });
     });
     // Under the lock every write to an extension folder holds: the
@@ -889,11 +918,12 @@ pub(crate) fn upload_with_progress(
     // meanwhile (an edit wins), and History links the release.
     let history = pm_ext_history::History::new(profile);
     let held = history.lock();
-    if let Some((before, after)) = frozen.local_manifest {
-        write_back_manifest(&prepared.root, &before, &after);
-    }
-
+    let kept = match frozen.local_manifest {
+        Some((before, after)) => write_back_manifest(&prepared.root, &before, &after).1,
+        None => vec![],
+    };
     if let Ok(held) = &held {
+        keep_saves(&history, held, profile, &prepared.plan.local_id, &kept);
         link_published(
             &history,
             held,
@@ -901,13 +931,16 @@ pub(crate) fn upload_with_progress(
             &prepared.plan.local_id,
             &frozen.objects,
             &frozen.version,
+            prepared.fork.then_some(repo.as_str()),
         );
     }
     Ok(format!("Published {} {}.", frozen.name, frozen.version))
 }
 /// A publish is a push: the release's objects (built here) join the
-/// extension's history as the Store's newest release and its version, and
-/// the history is linked to it, so later updates and publishes share it.
+/// extension's history as its listing's newest release and its version, and
+/// the history is linked to it, so later updates and publishes share it. A
+/// fork's (`fork`: its listing) are named apart from the releases of the
+/// listing its folder was installed from, which its updates merge against.
 /// Best effort, as every recording is: the release is already on the Store.
 fn link_published(
     history: &pm_ext_history::History,
@@ -916,6 +949,7 @@ fn link_published(
     id: &str,
     objects: &[publish_tree::Object],
     version: &str,
+    fork: Option<&str>,
 ) {
     use pm_ext_history::{Author, ObjectId};
     pm_ext_history::quietly(|| -> pm_ext_history::Result<()> {
@@ -933,15 +967,46 @@ fn link_published(
         let commit = history.import(held, &key, &frames)?.commit;
         let message = format!("Published {version} to the Store");
         history.link(held, &key, &folder, commit, &Author::person(None), &message)?;
+        if let Some(repo) = fork {
+            return history.set_published(&key, repo, version, commit);
+        }
         history.set_tag(&key, version, commit)?;
         history.set_remote_head(&key, commit).map(drop)
     });
 }
+/// Saves a write-back displaced (`write_back_manifest`) become versions in
+/// History, in the order they were made, so none is lost.
+fn keep_saves(
+    history: &pm_ext_history::History,
+    _held: &pm_ext_history::Lock,
+    profile: &Path,
+    id: &str,
+    saves: &[Vec<u8>],
+) {
+    let folder = profile.join("extensions").join(id);
+    let key = pm_ext_history::key(&folder, id);
+    for save in saves {
+        pm_ext_history::quietly(|| -> pm_ext_history::Result<()> {
+            let mut files = pm_ext_history::read_folder(&folder)?;
+            files.insert(
+                "manifest.json".into(),
+                pm_ext_history::File { data: save.clone(), executable: false },
+            );
+            let tree = history.store(&key, &folder, &files)?;
+            history
+                .commit(&key, &folder, tree, &pm_ext_history::Author::person(None), "Saved on this Mac", false)
+                .map(drop)
+        });
+    }
+}
 /// manifest.json in the held folder becomes `after` only if it still reads
 /// `before` when it is replaced: the new file, written under a name of its
-/// own, trades places with it in one step, and if what it replaced isn't
-/// `before` (saved meanwhile) they trade back, so the edit wins.
-fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> bool {
+/// own, trades places with it in one step. If what it replaced isn't
+/// `before` (saved meanwhile) they trade back, so the save wins; if another
+/// save landed on `after` in between, that newer save stays in place. Every
+/// save displaced on the way is returned, never unlinked: the caller keeps
+/// it in History. True when `after` is in place.
+fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> (bool, Vec<Vec<u8>>) {
     use std::io::Write;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -953,7 +1018,7 @@ fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> bool {
             std::process::id()
         )),
     ) else {
-        return false;
+        return (false, vec![]);
     };
     let read = |file: &CString| {
         let mut bytes = Vec::new();
@@ -962,7 +1027,7 @@ fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> bool {
             .map(|_| bytes)
     };
     if read(&target).ok().as_deref() != Some(before) {
-        return false;
+        return (false, vec![]);
     }
     let written = open_at(
         root,
@@ -982,19 +1047,49 @@ fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> bool {
     };
     // SAFETY: as above.
     let remove = || unsafe { libc::unlinkat(root.as_raw_fd(), temporary.as_ptr(), 0) };
+    between("checked");
     if written.is_err() || !swap() {
         remove();
-        return false;
+        return (false, vec![]);
     }
-    if read(&temporary).ok().as_deref() == Some(before) {
+    let ours = |bytes: &[u8]| bytes == before || bytes == after;
+    let displaced = read(&temporary).unwrap_or_default();
+    if displaced == before {
         remove();
-        return true;
+        return (true, vec![]);
     }
-    // Saved meanwhile: the edit goes back (and stays beside it if it can't).
+    // Saved meanwhile: the save goes back in place.
+    between("swapped");
+    let mut kept = Vec::new();
     if swap() {
-        remove();
+        let second = read(&temporary).unwrap_or_default();
+        if !ours(&second) {
+            // A newer save landed on `after`: it stays in place, and the
+            // one before it is kept.
+            kept.push(displaced.clone());
+            if swap() {
+                let last = read(&temporary).unwrap_or_default();
+                if !ours(&last) && last != displaced {
+                    kept.push(last);
+                }
+            }
+        }
+    } else if !ours(&displaced) {
+        kept.push(displaced);
     }
-    false
+    remove();
+    (false, kept)
+}
+// Where a test lands a save in the middle of a write-back.
+#[cfg(test)]
+thread_local!(static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) });
+fn between(_step: &str) {
+    #[cfg(test)]
+    BETWEEN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(_step)
+        }
+    });
 }
 /// At most 64 parts and 24 MB per request (the registry's upload envelope).
 fn batches(parts: Vec<(String, Vec<u8>)>) -> Vec<Vec<(String, Vec<u8>)>> {
@@ -1224,7 +1319,7 @@ mod write_back_tests {
     #[test]
     fn an_unchanged_manifest_takes_the_published_version() {
         let (dir, root) = folder();
-        assert!(write_back_manifest(&root, b"before", b"after"));
+        assert_eq!(write_back_manifest(&root, b"before", b"after"), (true, vec![]));
         assert_eq!(
             std::fs::read(dir.path().join("manifest.json")).unwrap(),
             b"after"
@@ -1235,7 +1330,7 @@ mod write_back_tests {
     fn a_saved_manifest_wins() {
         let (dir, root) = folder();
         std::fs::write(dir.path().join("manifest.json"), b"saved").unwrap();
-        assert!(!write_back_manifest(&root, b"before", b"after"));
+        assert_eq!(write_back_manifest(&root, b"before", b"after"), (false, vec![]));
         assert_eq!(
             std::fs::read(dir.path().join("manifest.json")).unwrap(),
             b"saved"
@@ -1247,12 +1342,33 @@ mod write_back_tests {
     fn writes_at_once_never_share_a_temporary_file() {
         let (dir, root) = folder();
         let root2 = root.try_clone().unwrap();
-        let other = std::thread::spawn(move || write_back_manifest(&root2, b"before", b"other"));
-        let mine = write_back_manifest(&root, b"before", b"mine");
+        let other = std::thread::spawn(move || write_back_manifest(&root2, b"before", b"other").0);
+        let mine = write_back_manifest(&root, b"before", b"mine").0;
         let theirs = other.join().unwrap();
         let now = std::fs::read(dir.path().join("manifest.json")).unwrap();
         assert!(mine || theirs);
         assert!(now == b"mine" || now == b"other");
+        assert!(leftovers(dir.path()).is_empty());
+    }
+    /// Final review 15: a save just before the write-back's swap, then
+    /// another before its swap back: the newest stays in place and the
+    /// first is returned to be kept, never unlinked.
+    #[test]
+    fn two_saves_across_the_swaps_both_survive() {
+        let (dir, root) = folder();
+        let manifest = dir.path().join("manifest.json");
+        let hooked = manifest.clone();
+        BETWEEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |step: &str| {
+                let save: &[u8] = if step == "checked" { b"first save" } else { b"second save" };
+                std::fs::write(&hooked, save).unwrap();
+            }))
+        });
+        let (written, kept) = write_back_manifest(&root, b"before", b"after");
+        BETWEEN.with(|hook| *hook.borrow_mut() = None);
+        assert!(!written);
+        assert_eq!(std::fs::read(&manifest).unwrap(), b"second save");
+        assert_eq!(kept, [b"first save".to_vec()]);
         assert!(leftovers(dir.path()).is_empty());
     }
 }
@@ -1502,6 +1618,9 @@ pub(crate) fn store_publish_fixture(profile: &Path, needs_fix: bool) -> Prepared
         }],
         existing: None,
         origin: None,
+        forked_from: None,
+        fork: false,
+        folder_tree: String::new(),
         sandbox_problem: needs_fix.then(|| "It uses something Store extensions can’t do yet.".into()),
     }
 }

@@ -156,6 +156,12 @@ struct Detail {
 struct SourceRelease {
     #[serde(default)]
     commit_sha: Option<String>,
+    #[serde(default)]
+    tree_sha: String,
+    #[serde(default)]
+    tar_sha256: String,
+    #[serde(default)]
+    manifest: Value,
 }
 
 pub fn search(host: &dyn StoreRead, args: &Value) -> Result<Value> {
@@ -211,9 +217,63 @@ pub fn source(host: &dyn StoreRead, args: &Value) -> Result<Value> {
         return Err(Error::invalid("Invalid Store source path"));
     }
     let named: SourceRelease = read(host, base.clone(), vec![])?;
-    let frames = get(host, format!("{base}/objects"), vec![], OBJECTS_LIMIT)?;
+    let (tree, files) = release_files(host, &base, args["releaseId"].as_str().unwrap(), named)?;
+    let Some(path) = path else {
+        return Ok(json!({
+            "treeSha": tree,
+            "files": files.iter().map(|(path, data)| json!({"path": path, "size": data.len()})).collect::<Vec<_>>(),
+        }));
+    };
+    let data = files
+        .get(path)
+        .ok_or_else(|| Error::invalid("This release has no file at that path"))?;
+    if data.len() > FILE_LIMIT {
+        return Err(upstream("Store response exceeds the byte limit"));
+    }
+    let text = String::from_utf8_lossy(data);
+    Ok(json!({"path":path,"text":text.strip_prefix('\u{feff}').unwrap_or(&text)}))
+}
+/// A release's tree and files: from its git objects, each checked and the
+/// commit the one the Store names; or, from a Store that doesn't send
+/// objects, its archive held to the registry's record of it (archive hash,
+/// tree and manifest id) as installing it is.
+fn release_files(
+    host: &dyn StoreRead,
+    base: &str,
+    release: &str,
+    named: SourceRelease,
+) -> Result<(String, std::collections::BTreeMap<String, Vec<u8>>)> {
     let unreadable = || upstream("The Store sent this release's files damaged");
-    let parsed = pm_ext_history::Release::parse(&frames).map_err(|_| unreadable())?;
+    let objects = host.get(Request {
+        path: format!("{base}/objects"),
+        query: vec![],
+        max_bytes: OBJECTS_LIMIT,
+    })?;
+    if objects.status == 404 {
+        use pm_store_host::{artifact, identity::ExtensionId};
+        let archive = get(host, format!("{base}/tar"), vec![], OBJECTS_LIMIT)?;
+        let record = artifact::RegistryRelease {
+            release_id: release.to_owned(),
+            extension: named.manifest["id"]
+                .as_str()
+                .and_then(|id| ExtensionId::new(id).ok())
+                .ok_or_else(unreadable)?,
+            // Only its files are read: nothing is claimed about who published it.
+            publisher: "store".into(),
+            tar_sha256: named.tar_sha256,
+            tree_sha: named.tree_sha.clone(),
+        };
+        let admitted = artifact::admit_registry(&record, &archive, artifact::Limits::default())
+            .map_err(|_| unreadable())?;
+        return Ok((named.tree_sha, admitted.files().clone()));
+    }
+    if objects.body.len() > OBJECTS_LIMIT {
+        return Err(upstream("Store response exceeds the byte limit"));
+    }
+    if objects.status != 200 {
+        return Err(upstream(&format!("Store request failed (HTTP {})", objects.status)));
+    }
+    let parsed = pm_ext_history::Release::parse(&objects.body).map_err(|_| unreadable())?;
     if named
         .commit_sha
         .is_some_and(|commit| parsed.imported.commit.to_string() != commit)
@@ -221,18 +281,8 @@ pub fn source(host: &dyn StoreRead, args: &Value) -> Result<Value> {
         return Err(unreadable());
     }
     let files = parsed.files().map_err(|_| unreadable())?;
-    let Some(path) = path else {
-        return Ok(json!({
-            "treeSha": parsed.imported.tree.to_string(),
-            "files": files.iter().map(|(path, f)| json!({"path": path, "size": f.data.len()})).collect::<Vec<_>>(),
-        }));
-    };
-    let file = files
-        .get(path)
-        .ok_or_else(|| Error::invalid("This release has no file at that path"))?;
-    if file.data.len() > FILE_LIMIT {
-        return Err(upstream("Store response exceeds the byte limit"));
-    }
-    let text = String::from_utf8_lossy(&file.data);
-    Ok(json!({"path":path,"text":text.strip_prefix('\u{feff}').unwrap_or(&text)}))
+    Ok((
+        parsed.imported.tree.to_string(),
+        files.into_iter().map(|(path, file)| (path, file.data)).collect(),
+    ))
 }

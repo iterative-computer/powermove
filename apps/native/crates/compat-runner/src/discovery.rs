@@ -123,25 +123,10 @@ pub(crate) fn project_origin(directory: &Path) -> Option<String> {
     value["project"].as_str().map(str::to_owned)
 }
 
-/// Who wrote it, from the shipped app's provenance file beside the extensions
-/// folder. An unreadable file must not promote someone else's code.
+/// Who wrote it: this Mac, or the Store. Whether a Store release runs with
+/// full access is the kernel's to say ([`crate::store_install::full_access`]).
 fn trust(found: &Discovered) -> &'static str {
-    if found.store.is_none() {
-        return "local";
-    }
-    if project_origin(&found.directory).is_some() {
-        return "store";
-    }
-    let record = found
-        .directory
-        .parent()
-        .and_then(|root| root.parent())
-        .map(crate::provenance::read)
-        .unwrap_or_default();
-    match &found.store {
-        Some(marker) if crate::provenance::trusted(&record, &found.id, marker) => "store-trusted",
-        _ => "store",
-    }
+    if found.store.is_none() { "local" } else { "store" }
 }
 
 /// The record the realm's loader plans from.

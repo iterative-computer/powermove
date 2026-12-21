@@ -459,21 +459,6 @@ pub fn trial_confined(
     use pm_kernel::{KernelActor, KernelConfig, OpenSource};
     let couldnt = "Powermove couldn’t try it in the sandbox. Try again.";
     let root = tempfile::tempdir().map_err(|_| couldnt.to_owned())?;
-    let folder = root.path().join("extensions").join(id);
-    let written = (|| -> std::io::Result<()> {
-        for (path, bytes) in files {
-            let path = folder.join(path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(path, bytes)?;
-        }
-        fs::write(
-            folder.join(crate::store_host::STORE_MARKER),
-            json!({"repoId":"trial","releaseId":"trial","publisher":"trial"}).to_string(),
-        )
-    })();
-    written.map_err(|_| couldnt.to_owned())?;
     let actor = KernelActor::spawn(KernelConfig::default());
     let kernel = actor.handle();
     let document = pm_model::json::parse(&crate::initial()["document"].to_string())
@@ -482,6 +467,11 @@ pub fn trial_confined(
     if !matches!(opened, Some(Ok(_))) {
         actor.shutdown();
         return Err(couldnt.into());
+    }
+    // Installed as the Store installs a release, admission and all.
+    if let Err(why) = crate::store_install::trial(&kernel, root.path(), "native", id, files) {
+        actor.shutdown();
+        return Err(why);
     }
     let mut host = ExtensionHost::start(HostConfig {
         kernel: kernel.clone(),
@@ -2749,27 +2739,6 @@ impl Owner {
         self.realm = Some(live);
         records
     }
-    /// Whether the Store record's active release is by the publisher the
-    /// folder's marker names (full access was given to that publisher).
-    fn admitted_publisher(&self, found: &Discovered) -> bool {
-        let Some(marker) = &found.store else {
-            return false;
-        };
-        let state = self.config.kernel.state();
-        let active = state
-            .extensions
-            .get(&found.id)
-            .and_then(|entry| entry.source.get(crate::store_kernel::SLOT))
-            .map(pm_model::json::to_canonical_string)
-            .and_then(|slot| serde_json::from_str::<Value>(&slot).ok())
-            .map(|slot| slot["active"]["publisher"].clone());
-        match active.as_ref().and_then(Value::as_str) {
-            // Not admitted yet (the shipped app's install): the marker decides.
-            None => true,
-            Some(publisher) => crate::provenance::publisher(marker)
-                .is_some_and(|named| named == publisher || named.starts_with(&format!("{publisher}:"))),
-        }
-    }
     /// The record alone. Whether a Store extension's helper runs is `sync_stores`.
     fn compile(&mut self, compiler: &compile::LazySvelte, found: &Discovered) -> Value {
         let enabled = self.scope.installed.contains(&found.id) || self.enabled(&found.id);
@@ -2789,10 +2758,27 @@ impl Owner {
             graph.as_ref().map(|g| g.to_json()).map_err(Clone::clone),
         );
         let surface = record["manifest"]["apiVersion"].as_u64() >= Some(4);
-        if (self.scope.installed.contains(&found.id) && found.store.is_some())
-            || (record["trust"] == "store-trusted" && !self.admitted_publisher(found))
+        // The kernel's record follows the files that run (a version restored
+        // from History, edits made here) before anything reads its grants.
+        if record["trust"] == "store"
+            && record["health"]["state"] == "ok"
+            && let (Ok(graph), Some(marker)) = (&graph, &found.store)
         {
-            record["trust"] = json!("store");
+            let authority = self.store_authority(&found.id, found);
+            if let Err(error) =
+                crate::store_host::adopt_folder(&*authority, "native", found, &graph.hash, marker)
+            {
+                let error = self.shared.hide(&plain_error(&error.to_string()));
+                record["health"] = json!({"state":"activation-error","error":error});
+            }
+        }
+        // Full access only for the files the person allowed it for, and
+        // never in a project's own scope.
+        if record["trust"] == "store"
+            && !self.scope.installed.contains(&found.id)
+            && crate::store_install::full_access(&self.config.kernel, found)
+        {
+            record["trust"] = json!("store-trusted");
         }
         if record["trust"] != "store" {
             // Surface extensions get their own realm from the panel host.
@@ -4993,6 +4979,34 @@ mod tests {
             ),
             Err("No project open.".into())
         );
+        // Metadata the Store admits (a short reason, an icon, a field this
+        // app doesn't read) runs as admitted: one manifest for both.
+        let run = "export default function(api: any){api.commands.register({id:'go',label:'Go',run(){}})}";
+        let manifest = |extra: &str| {
+            format!(r#"{{"id":"synthetic-trial","name":"Trial","version":"1.0.0","apiVersion":3,"permissions":["network","clipboard"]{extra}}}"#)
+        };
+        let with = |manifest: String, icon: bool| {
+            let mut files = vec![
+                ("manifest.json".to_owned(), manifest.into_bytes()),
+                ("index.ts".to_owned(), run.as_bytes().to_vec()),
+            ];
+            if icon {
+                files.push(("icon.png".to_owned(), b"png".to_vec()));
+            }
+            files
+        };
+        let none = &|_: &pm_kernel::KernelHandle, _: &ExtensionHost, _: &Value| -> std::result::Result<(), String> {
+            unreachable!("a v3 extension has no surface")
+        };
+        let admitted = with(manifest(r#","reason":"Fetch","icon":"icon.png","later":{"x":1}"#), true);
+        assert_eq!(trial_confined("synthetic-trial", &admitted, within, none), Ok(()));
+        // What release admission refuses, the trial refuses: an icon that
+        // isn't among its files.
+        let refused = with(manifest(r#","icon":"icon.png""#), false);
+        assert_eq!(
+            trial_confined("synthetic-trial", &refused, within, none),
+            Err("The Store wouldn’t install it: its manifest or files aren’t valid.".into())
+        );
     }
     #[test]
     fn a_store_install_runs_confined_and_contributes_like_a_local_one() {
@@ -5212,11 +5226,14 @@ mod tests {
         );
         // Allow Full Access: the host reads trust again, without a relaunch.
         let root = fixture._root.path();
-        let marker: Value = serde_json::from_slice(
-            &fs::read(root.join("extensions/synthetic-v4-full/.powermove-store.json")).unwrap(),
+        crate::store_install::allow_full_access(
+            &fixture.kernel,
+            root,
+            "native",
+            "synthetic-v4-full",
+            "synthetic",
         )
         .unwrap();
-        crate::provenance::trust(root, "synthetic-v4-full", &marker).unwrap();
         reload_all("synthetic-v4-full");
         fixture.until("full access reaches the host", |host| {
             host.surfaces()

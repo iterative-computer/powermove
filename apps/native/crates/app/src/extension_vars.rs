@@ -74,13 +74,22 @@ fn publisher(profile: &Path, id: &str) -> Option<String> {
 /// extension in `id`'s folder now: always for one made on this Mac; for a
 /// Store release, only if its publisher is the one they were tied to.
 fn older_values_apply(profile: &Path, id: &str) -> bool {
+    let record = pm_compat_runner::provenance::read(profile);
+    let owns = |publisher: &str| pm_compat_runner::provenance::owns_older_values(&record, id, publisher);
     publisher(profile, id).is_none_or(|publisher| {
-        pm_compat_runner::provenance::owns_older_values(
-            &pm_compat_runner::provenance::read(profile),
-            id,
-            &publisher,
-        )
+        owns(&publisher) || listing(profile, id).is_some_and(|listing| owns(&listing))
     })
+}
+
+/// The identity the shipped app's install of Store extension `id`'s listing
+/// had: its settings are this listing's owner's, and carry on into the
+/// owner's releases of it (never another listing's under the same id).
+fn listing(profile: &Path, id: &str) -> Option<String> {
+    if !pm_compat_runner::manifest::extension_id(id) {
+        return None;
+    }
+    let marker = pm_compat_runner::store_host::marker(&profile.join("extensions").join(id))?;
+    pm_compat_runner::provenance::listing(&marker)
 }
 
 /// Keychain keys for Store settings written on this Mac. The profile hash
@@ -114,8 +123,13 @@ pub(crate) fn store_values(
     } else {
         BTreeMap::new()
     };
-    if publisher.is_some() {
-        values.extend(read(store_account(profile, id, publisher.as_deref())));
+    if let Some(publisher) = &publisher {
+        // Saved by the shipped app's install of this listing, then by its
+        // owner's releases: the newer wins.
+        if let Some(listing) = listing(profile, id).filter(|listing| listing != publisher) {
+            values.extend(read(store_account(profile, id, Some(&listing))));
+        }
+        values.extend(read(store_account(profile, id, Some(publisher))));
     }
     values
 }
@@ -379,6 +393,42 @@ mod tests {
     /// Settings saved for one publisher's release never reach another
     /// publisher's under the same id; ones saved before settings were kept
     /// per publisher stay with the publisher installed when they were tied.
+    /// Final review 14: what the shipped app's install of a listing saved
+    /// carries on into its owner's releases of that listing, and only those.
+    #[test]
+    fn a_listings_older_settings_carry_on_into_its_owners_releases() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let folder = root.join("extensions/glow");
+        fs::create_dir_all(&folder).unwrap();
+        let marker = |value: serde_json::Value| {
+            fs::write(folder.join(pm_compat_runner::store_host::STORE_MARKER), value.to_string()).unwrap();
+        };
+        let keychain: &'static std::sync::Mutex<BTreeMap<String, Vec<u8>>> = Box::leak(Box::default());
+        let put = |account: String, values: &[(&str, &str)]| {
+            let map: BTreeMap<_, _> = values.iter().copied().collect();
+            keychain.lock().unwrap().insert(account, serde_json::to_vec(&map).unwrap());
+        };
+        let items = |_: &str, account: &str| keychain.lock().unwrap().get(account).cloned();
+        // Installed by the shipped app: no publisher, tied to its listing.
+        marker(serde_json::json!({"repoId": "r"}));
+        put(store_account(root, "glow", None), &[("OLDEST", "1")]);
+        let listing = "powermove-store-v1:r";
+        put(store_account(root, "glow", Some(listing)), &[("KEY", "legacy")]);
+        pm_compat_runner::provenance::change(root, |record| {
+            record["glow"]["valuesPublisher"] = serde_json::json!(listing);
+        })
+        .unwrap();
+        // Updated to its owner's release of the same listing.
+        marker(serde_json::json!({"repoId": "r", "publisher": "owner"}));
+        let values = store_values(root, "glow", "svc", &items);
+        assert_eq!(values.get("KEY").map(String::as_str), Some("legacy"));
+        assert_eq!(values.get("OLDEST").map(String::as_str), Some("1"));
+        // Another listing's release under the same id sees none of it.
+        marker(serde_json::json!({"repoId": "s", "publisher": "owner"}));
+        assert!(store_values(root, "glow", "svc", &items).is_empty());
+    }
+
     #[test]
     fn settings_belong_to_the_publisher_they_were_saved_for() {
         let profile = tempfile::tempdir().unwrap();

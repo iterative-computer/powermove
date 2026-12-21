@@ -131,12 +131,14 @@ fn grant(k: &mut impl StoreKernel, p: Permission) {
     let mut next = state(k);
     let rev = next.revision;
     let publisher = next.active.as_ref().unwrap().publisher.clone();
+    let release = next.active.as_ref().unwrap().release_id.clone();
     let perms: Vec<_> = next.active.as_ref().unwrap().manifest.permissions.iter().copied().collect();
     assert!(perms.contains(&p));
     for perm in perms {
         next.permissions.entry(perm).or_insert(PermissionDecision {
             publisher: publisher.clone(),
             decision: Decision::Allow,
+            release: (perm == Permission::FullAccess).then(|| release.clone()),
         });
     }
     next.revision += 1;
@@ -243,6 +245,7 @@ fn platform_session_requires_persisted_decisions_and_rechecks_revocation() {
             PermissionDecision {
                 publisher: next.active.as_ref().unwrap().publisher.clone(),
                 decision: Decision::Deny,
+                release: None,
             },
         );
     });
@@ -689,29 +692,44 @@ fn replace_publisher_switches_identity_and_clears_previous_permissions() {
     ));
 }
 #[test]
-fn local_edits_keep_running_and_remote_candidate_stays_alongside() {
-    let (mut k, _dir, mut a) = installed(&[]);
+fn other_files_running_hold_only_what_they_declare_and_full_access_is_theirs_alone() {
+    let (mut k, _dir, mut a) = installed(&[Permission::Network, Permission::Clipboard]);
+    grant(&mut k, Permission::Network);
+    let ext = id("sample-ext");
+    assert_eq!(request(&k, &ext, Permission::Clipboard).unwrap(), Admission::Granted);
+    // An earlier version restored in its place declares less: only that.
     let mut s = state(&k);
-    s.revision = 2;
-    s.active.as_mut().unwrap().local_overlay = Some("preserved-overlay-id".into());
-    k.compare_exchange(&id("sample-ext"), Some(1), &s).unwrap();
-    assert_eq!(
-        install(
-            &mut k,
-            &mut a,
-            "test-profile",
-            &verified("2.0.0", &[]),
-            Some(2)
-        )
-        .unwrap(),
-        InstallOutcome::ConflictPreserved {
-            revision: 3,
-            archive: 3
-        }
+    let mut earlier = s.active.as_ref().unwrap().manifest.clone();
+    earlier.permissions = BTreeSet::from([Permission::Network, Permission::FullAccess]);
+    s.active.as_mut().unwrap().running = Some(Running {
+        manifest: earlier,
+        graph: "restored".into(),
+    });
+    s.revision += 1;
+    k.compare_exchange(&ext, Some(s.revision - 1), &s).unwrap();
+    assert_eq!(request(&k, &ext, Permission::Clipboard).unwrap(), Admission::Denied);
+    assert_eq!(request(&k, &ext, Permission::Network).unwrap(), Admission::Granted);
+    // Full access allowed for the release isn't allowed for other files.
+    let mut s = state(&k);
+    s.permissions.insert(
+        Permission::FullAccess,
+        PermissionDecision {
+            publisher: s.active.as_ref().unwrap().publisher.clone(),
+            decision: Decision::Allow,
+            release: Some(s.active.as_ref().unwrap().release_id.clone()),
+        },
     );
+    assert!(!pm_store_host::permission::full_access(&s));
+    pm_store_host::permission::grant(&mut s, &BTreeSet::from([Permission::FullAccess]));
+    assert!(pm_store_host::permission::full_access(&s));
+    // An update installs over what ran in its place.
+    s.revision += 1;
+    k.compare_exchange(&ext, Some(s.revision - 1), &s).unwrap();
+    let rev = s.revision;
+    install(&mut k, &mut a, "test-profile", &verified("2.0.0", &[Permission::Network]), Some(rev)).unwrap();
     let s = state(&k);
-    assert_eq!(s.active.unwrap().manifest.version, "1.0.0");
-    assert_eq!(s.archives[0].reason, ArchiveReason::ConflictCandidate);
+    assert!(s.active.as_ref().unwrap().running.is_none());
+    assert!(!pm_store_host::permission::full_access(&s));
 }
 #[test]
 fn reinstall_reuses_archived_data_and_decisions() {
@@ -850,10 +868,20 @@ fn added_permission_needs_new_consent_and_removed_permission_is_inactive() {
     assert!(state(&k).permissions.contains_key(&Permission::Assets));
 }
 
-/// Installing from a page that listed the permissions is consent to them; a
-/// Deny already made stands, and full access is never granted this way.
+/// The person's approvals, recorded in one write as an install records them.
+fn approve(k: &mut impl StoreKernel, approved: &BTreeSet<Permission>) {
+    let mut next = state(k);
+    let expected = next.revision;
+    pm_store_host::permission::grant(&mut next, approved);
+    next.revision += 1;
+    k.compare_exchange(&id("sample-ext"), Some(expected), &next)
+        .unwrap();
+}
+
+/// Approving what the release asks for allows it; a Deny already made
+/// stands, and full access holds for exactly the release it was allowed for.
 #[test]
-fn consent_allows_what_the_release_declares_but_keeps_a_deny_and_full_access() {
+fn approvals_allow_what_the_release_asks_but_keep_a_deny_and_bind_full_access() {
     let (mut k, _dir, _a) = installed(&[
         Permission::Network,
         Permission::Clipboard,
@@ -866,18 +894,17 @@ fn consent_allows_what_the_release_declares_but_keeps_a_deny_and_full_access() {
         PermissionDecision {
             publisher,
             decision: Decision::Deny,
+            release: None,
         },
     );
     next.revision += 1;
     k.compare_exchange(&id("sample-ext"), Some(1), &next)
         .unwrap();
-    let shown: std::collections::BTreeSet<_> = [
-        Permission::Network,
-        Permission::Clipboard,
-        Permission::FullAccess,
-    ]
-    .into();
-    consent(&mut k, &id("sample-ext"), 2, &shown).unwrap();
+    let release = state(&k).active.unwrap().release_id;
+    approve(
+        &mut k,
+        &[Permission::Network, Permission::Clipboard, Permission::FullAccess].into(),
+    );
     assert_eq!(
         request(&k, &id("sample-ext"), Permission::Network).unwrap(),
         Admission::Granted
@@ -886,27 +913,39 @@ fn consent_allows_what_the_release_declares_but_keeps_a_deny_and_full_access() {
         request(&k, &id("sample-ext"), Permission::Clipboard).unwrap(),
         Admission::Denied
     );
-    assert!(matches!(
+    assert_eq!(
         request(&k, &id("sample-ext"), Permission::FullAccess).unwrap(),
-        Admission::Prompt(_)
-    ));
-    // Nothing left to decide: no new revision.
-    consent(&mut k, &id("sample-ext"), 3, &shown).unwrap();
-    assert_eq!(state(&k).revision, 3);
+        Admission::RequiresTrustedRealm
+    );
+    assert!(full_access(&state(&k)));
+    assert_eq!(
+        state(&k).permissions[&Permission::FullAccess].release,
+        Some(release.clone())
+    );
+    // Another release of the same publisher: full access asks again.
+    let mut next = state(&k);
+    next.active.as_mut().unwrap().release_id = "another-release".into();
+    let active = next.active.clone().unwrap();
+    assert_eq!(
+        asks(Some(&next), &active.publisher, "another-release", &active.manifest),
+        [Permission::FullAccess].into()
+    );
+    assert!(!full_access(&next));
+    pm_store_host::permission::grant(&mut next, &BTreeSet::new());
+    assert!(!next.permissions.contains_key(&Permission::FullAccess));
 }
 
-/// Audit 2: consent covers only what the page showed. A permission the
-/// manifest declares that the page didn't list is never granted.
+/// Only what was approved is granted: a permission the release declares
+/// that the person wasn't asked about is never granted.
 #[test]
-fn consent_grants_only_what_the_page_showed() {
+fn approvals_grant_only_what_was_approved() {
     let (mut k, _dir, _a) = installed(&[Permission::Network, Permission::Clipboard]);
-    let publisher = state(&k).active.as_ref().unwrap().publisher.clone();
     let active = state(&k).active.unwrap();
     assert_eq!(
-        undecided(Some(&state(&k)), &publisher, &active.manifest),
+        asks(Some(&state(&k)), &active.publisher, &active.release_id, &active.manifest),
         [Permission::Network, Permission::Clipboard].into()
     );
-    consent(&mut k, &id("sample-ext"), 1, &[Permission::Network].into()).unwrap();
+    approve(&mut k, &[Permission::Network, Permission::Assets].into());
     assert_eq!(
         request(&k, &id("sample-ext"), Permission::Network).unwrap(),
         Admission::Granted
@@ -915,9 +954,10 @@ fn consent_grants_only_what_the_page_showed() {
         request(&k, &id("sample-ext"), Permission::Clipboard).unwrap(),
         Admission::Prompt(_)
     ));
+    assert!(!state(&k).permissions.contains_key(&Permission::Assets));
     // Another publisher's decisions are no decision for this one.
     assert_eq!(
-        undecided(Some(&state(&k)), "someone-else", &active.manifest),
+        asks(Some(&state(&k)), "someone-else", &active.release_id, &active.manifest),
         [Permission::Network, Permission::Clipboard].into()
     );
 }

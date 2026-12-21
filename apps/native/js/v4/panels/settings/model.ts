@@ -103,6 +103,8 @@ export interface ExtensionVersion {
   releases: readonly string[];
   /** The version the folder holds now. */
   current: boolean;
+  /** The extension was deleted here: shown, never restored. */
+  deleted?: boolean;
 }
 export interface SpeechModel {
   id: string;
@@ -889,7 +891,7 @@ export class SettingsModel {
         !extension ||
         (action.type === "extension.archive" && !extension.canArchive) ||
         (action.type === "extension.restore" &&
-          !extension.history?.some((v) => v.id === action.version && !v.current))
+          !extension.history?.some((v) => v.id === action.version && !v.current && !v.deleted))
       )
         return false;
     }

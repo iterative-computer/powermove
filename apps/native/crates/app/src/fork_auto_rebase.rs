@@ -201,7 +201,7 @@ fn follow(
             history
                 .write_tree(&key, merged_tree, staging)
                 .map_err(|e| std::io::Error::other(e.0))?;
-            pm_ext_history::carry_untracked(folder, staging).map_err(|e| std::io::Error::other(e.0))
+            pm_ext_history::carry_untracked(folder, staging).map(drop).map_err(|e| std::io::Error::other(e.0))
         };
         let after = After {
             key: key.clone(),
@@ -239,7 +239,7 @@ fn follow(
             }
         };
         match write.complete(&held, unchanged) {
-            Ok(()) => {
+            Ok(_) => {
                 tried.remove(id);
                 return Ok(Some(Outcome::Followed(format!("{origin} {version}"))));
             }

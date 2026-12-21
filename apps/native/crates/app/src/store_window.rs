@@ -175,7 +175,7 @@ fn kind_counts(items: &[Listing]) -> [usize; KINDS.len()] {
     counts
 }
 
-fn access_list(items: &[String]) -> String {
+pub(crate) fn access_list(items: &[String]) -> String {
     match items.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         Some((only, _)) => only.clone(),
@@ -184,7 +184,7 @@ fn access_list(items: &[String]) -> String {
 }
 
 /// What a permission lets an extension do, to follow "It wants to".
-fn access_sentence(permission: &str) -> String {
+pub(crate) fn access_sentence(permission: &str) -> String {
     match permission {
         "full-access" => "use full access to Powermove".to_owned(),
         "project:write" => "edit your project".to_owned(),
@@ -199,22 +199,38 @@ fn access_sentence(permission: &str) -> String {
 /// line, the button that allows it and whether Return presses that button.
 /// Return installs what stays in its sandbox; full access is never the
 /// default answer.
-fn consent_words(name: &str, asks: &[String]) -> (String, String, &'static str, bool) {
+fn consent_words(name: &str, asks: &[String], updating: bool) -> (String, String, &'static str, bool) {
     if asks.iter().any(|p| p == "full-access") {
         return (
             format!("Give {name} full access?"),
-            "It runs outside its sandbox with Powermove’s access to your projects, files and network. Only install it if you trust its maker.".into(),
-            "Allow and Install",
+            format!(
+                "{} outside its sandbox with Powermove’s access to your projects, files and network. Only continue if you trust its maker.",
+                if updating { "This version runs" } else { "It runs" }
+            ),
+            if updating { "Allow and Update" } else { "Allow and Install" },
             false,
         );
     }
     let sentences: Vec<String> = asks.iter().map(|p| access_sentence(p)).collect();
     (
-        format!("Install {name}?"),
+        format!("{} {name}?", if updating { "Update" } else { "Install" }),
         format!("It will be able to {}.", access_list(&sentences)),
-        "Install",
+        if updating { "Allow and Update" } else { "Install" },
         true,
     )
+}
+
+/// How a test answers the consent alert, which a window with no AppKit
+/// window behind it can't show (`None`: nobody answers, as in the app).
+#[cfg(test)]
+pub(crate) mod consent_answer {
+    thread_local!(static ANSWER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+    pub fn set(answer: Option<bool>) {
+        ANSWER.with(|a| a.set(answer));
+    }
+    pub(super) fn get() -> Option<bool> {
+        ANSWER.with(std::cell::Cell::get)
+    }
 }
 
 /// "1 install", "12 installs", "1.2k installs".
@@ -244,7 +260,8 @@ fn listing_pick(listing: &Listing) -> Option<Pick> {
         extension: listing.slug.clone(),
         version: version.clone(),
         name: listing.name.clone(),
-        permissions: Some(listing.permissions.clone()),
+        declared: Some(listing.permissions.clone()),
+        approved: listing.permissions.clone(),
         handle: Some(listing.handle.clone()),
         replace: false,
     })
@@ -276,7 +293,11 @@ pub struct Installed {
     /// (version, release id) of a newer release the Store has.
     pub update: Option<(String, String)>,
     update_facts: UpdateFacts,
+    /// What its manifest asks for.
     permissions: Option<Vec<String>>,
+    /// What the person already decided on for this install, by this Mac's
+    /// record of the release installed (`None`: no record of it).
+    decided: Option<Vec<String>>,
     links: Option<Vec<String>>,
     category: String,
     tagline: String,
@@ -290,8 +311,10 @@ pub struct Installed {
 struct UpdateFacts {
     notes: Option<String>,
     access: Vec<String>,
-    /// The access the update asks for, when both it and the installed
-    /// release's are known (what its Update or Allow and Update accepts).
+    /// The permissions among it the person is asked to allow.
+    asks: Vec<String>,
+    /// What the update declares, when both it and the decisions already
+    /// made are known.
     shown: Option<Vec<String>>,
 }
 
@@ -315,7 +338,8 @@ impl Installed {
             extension: self.id.clone(),
             version: version.clone(),
             name: self.name.clone(),
-            permissions: self.update_facts.shown.clone(),
+            declared: self.update_facts.shown.clone(),
+            approved: self.update_facts.asks.clone(),
             handle: None,
             replace: false,
         })
@@ -334,7 +358,7 @@ impl Installed {
             notes: release.notes.clone(),
             ..Default::default()
         };
-        let (Some(before), Some(after)) = (&self.permissions, &release.permissions) else {
+        let (Some(before), Some(after)) = (&self.decided, &release.permissions) else {
             return facts;
         };
         facts.shown = Some(after.clone());
@@ -352,6 +376,7 @@ impl Installed {
             .collect();
         let new_links = !hosts.is_empty() && after.iter().any(|p| p == "network");
         for permission in after.iter().filter(|p| !before.contains(p)) {
+            facts.asks.push(permission.clone());
             facts.access.push(access_sentence(permission));
         }
         if new_links {
@@ -373,8 +398,10 @@ pub struct Pick {
     pub version: String,
     pub name: String,
     /// The access the page listed for this release (`None`: it couldn't
-    /// say). Installing consents to exactly these.
-    pub permissions: Option<Vec<String>>,
+    /// say): the release must declare exactly these.
+    pub declared: Option<Vec<String>>,
+    /// What the person was asked about and allowed: only these are granted.
+    pub approved: Vec<String>,
     /// The listing's publisher, as people see it (`@handle`).
     pub handle: Option<String>,
     /// The person agreed to replace another listing's install of the same
@@ -423,11 +450,10 @@ enum Reply {
     IconUpdated(Result<String, String>),
     IconLoaded(String, Option<Arc<Image>>),
     Done(String),
-    /// An install or update finished: its message, and the extension whose
-    /// History holds edits that clashed with it.
-    /// The message, the extension whose clash leads to its History, and
-    /// the listing a first install was counted for.
-    Installed(String, Option<String>, Option<String>),
+    /// An install, update or uninstall finished: its message, the extension
+    /// whose History to offer, and the listing's install count as the Store
+    /// answered the report (repo, count).
+    Installed(String, Option<String>, Option<(String, u64)>),
 }
 
 pub struct StoreWindow {
@@ -818,13 +844,13 @@ impl StoreWindow {
         self.checking_updates = true;
         self.library_generation += 1;
         let generation = self.library_generation;
-        let profile = self.services.profile.clone();
+        let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         let tx = self.tx.clone();
         // Updates and Made by You say when the Store can't be reached, even
         // with nothing installed from it to ask about.
         let probe = matches!(self.page, Page::Updates | Page::MadeByYou);
         self.run(move |client| {
-            let mut installed = scan(&profile);
+            let mut installed = scan(kernel.as_ref(), &profile);
             let yours = yours(&profile);
             // What is on this Mac shows at once; updates fill in.
             let _ = tx.send_blocking(Reply::Library(
@@ -1183,29 +1209,19 @@ impl StoreWindow {
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
             match install_pick(&source, kernel.as_ref(), &profile, &pick, updating) {
-                Ok((edits, recorded)) => {
-                    // The person allowed exactly what the page or alert
-                    // listed: full access among it goes to this publisher.
-                    let allowed = pick
-                        .permissions
-                        .as_ref()
-                        .is_some_and(|p| p.iter().any(|p| p == "full-access"));
-                    let trusted = !allowed
-                        || crate::publish::trust_store_extension(&profile, &pick.extension)
-                            .is_ok();
-                    let mut said = installed_text(&pick.name, updating, &edits);
+                Ok((installed, counted)) => {
+                    // The person allowed exactly what they were asked about,
+                    // recorded with the install itself.
+                    let mut said = installed_text(&pick.name, updating, &installed);
                     if pick.replace
                         && let Some(handle) = &pick.handle
                     {
                         said = format!("{} by @{handle} is installed.", pick.name);
                     }
-                    if !trusted {
-                        said.push_str(" Allow full access from Installed to start it.");
-                    }
                     Reply::Installed(
                         said,
-                        matches!(edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
-                        (recorded && !updating).then(|| pick.repo.clone()),
+                        matches!(installed.edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
+                        counted.map(|count| (pick.repo.clone(), count)),
                     )
                 }
                 Err(error) => Reply::Done(format!(
@@ -1262,12 +1278,13 @@ impl StoreWindow {
             move |_| match store_install::uninstall(kernel.as_ref(), &profile, &id) {
                 Ok(()) => {
                     pm_compat_runner::host::rescan_all();
-                    if let Some(repo) = &repo {
+                    let mut counted = None;
+                    if let Some(repo) = repo {
                         // Named only if this app installed it from the Store.
                         pm_telemetry::store_removed(&id);
-                        crate::cloud::remember_install(&profile, repo, None);
+                        counted = crate::cloud::remember_install(&profile, &repo, None).map(|count| (repo, count));
                     }
-                    Reply::Done(format!("{name} is uninstalled."))
+                    Reply::Installed(format!("{name} is uninstalled."), None, counted)
                 }
                 Err(error) => Reply::Done(refusal(error)),
             },
@@ -1513,8 +1530,8 @@ impl StoreWindow {
                 }
             }
             Reply::Installed(message, history, counted) => {
-                if let Some(repo) = counted {
-                    self.counted_install(&repo);
+                if let Some((repo, count)) = counted {
+                    self.counted(&repo, count);
                 }
                 self.message_history = history.map(|id| (message.clone(), id));
                 self.message = Some(message);
@@ -1526,9 +1543,10 @@ impl StoreWindow {
         }
         cx.notify();
     }
-    /// The Store counted a first install: every copy of its listing this
-    /// window holds says so now, not after the cached pages expire.
-    pub(crate) fn counted_install(&mut self, repo: &str) {
+    /// The Store's install count for a listing, as it answered an install
+    /// or uninstall report: every copy of it this window holds says so now,
+    /// not after the cached pages expire.
+    pub(crate) fn counted(&mut self, repo: &str, count: u64) {
         let listings = self
             .all_listings
             .iter_mut()
@@ -1544,11 +1562,10 @@ impl StoreWindow {
                 _ => vec![],
             });
         for listing in listings.filter(|l| l.repo_id == repo) {
-            listing.install_count += 1;
+            listing.install_count = count;
         }
         for item in self.catalog.items.iter_mut().filter(|i| i["repoId"] == repo) {
-            let count = item["installCount"].as_u64().unwrap_or(0);
-            item["installCount"] = json!(count + 1);
+            item["installCount"] = json!(count);
         }
     }
     /// The kind or search page's rows once its request answered.
@@ -1934,7 +1951,7 @@ fn install_pick(
     profile: &Path,
     pick: &Pick,
     updating: bool,
-) -> Result<(Edits, bool), String> {
+) -> Result<(store_install::Installed, Option<u64>), String> {
     let installed = store_install::install_from(
         source,
         kernel,
@@ -1945,32 +1962,51 @@ fn install_pick(
             repo: &pick.repo,
             extension: &pick.extension,
             version: &pick.version,
-            permissions: pick.permissions.as_deref(),
+            declared: pick.declared.as_deref(),
+            approved: &pick.approved,
         },
     )
     .map_err(refusal)?;
     pm_compat_runner::host::rescan_all();
     pm_telemetry::store_installed(&pick.extension, !updating);
-    let recorded = crate::cloud::remember_install(profile, &pick.repo, Some(&pick.release));
-    Ok((installed.edits, recorded))
+    let counted = crate::cloud::remember_install(profile, &pick.repo, Some(&pick.release));
+    Ok((installed, counted))
 }
 /// The message line after an install or update: what became of edits made
-/// on this Mac, in one sentence.
-fn installed_text(name: &str, updating: bool, edits: &Edits) -> String {
-    match edits {
+/// on this Mac, in one sentence, and whether History has caught up.
+fn installed_text(name: &str, updating: bool, installed: &store_install::Installed) -> String {
+    let said = match &installed.edits {
         _ if !updating => format!("{name} is installed."),
         Edits::None => format!("{name} is updated."),
         Edits::Kept => format!("{name} is updated, and your edits are kept."),
-        Edits::Clashed(files) => {
-            let files = match files.as_slice() {
-                [one] => one.clone(),
-                [one, two] => format!("{one} and {two}"),
-                more => format!("{} files", more.len()),
-            };
+        Edits::Clashed(files) if installed.history_pending => {
             format!(
-                "{name} is updated. Your edits to {files} clashed with it, so they’re in History, one version back."
+                "{name} is updated. Your edits to {} clashed with it; they’re kept, and History shows them once it catches up.",
+                files_text(files)
             )
         }
+        Edits::Clashed(files) => format!(
+            "{name} is updated. Your edits to {} clashed with it, so they’re in History, one version back.",
+            files_text(files)
+        ),
+    };
+    let mut said = said;
+    if !installed.set_aside.is_empty() {
+        said.push_str(&format!(
+            " This version has its own {}, so yours stayed with the earlier files in the archive in your Powermove profile.",
+            files_text(&installed.set_aside)
+        ));
+    }
+    if installed.history_pending && !matches!(installed.edits, Edits::Clashed(_)) {
+        return format!("{said} History couldn’t be updated yet; Powermove tries again when it next opens.");
+    }
+    said
+}
+fn files_text(files: &[String]) -> String {
+    match files {
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        more => format!("{} files", more.len()),
     }
 }
 
@@ -2022,10 +2058,7 @@ fn now_seconds() -> u64 {
 }
 /// An install or uninstall failure as the sentence the Store gave for it.
 fn refusal(error: pm_runtime_v8::Error) -> String {
-    match error {
-        pm_runtime_v8::Error::Host(message) => message,
-        _ => "Powermove couldn’t change this extension. Try again.".into(),
-    }
+    store_install::said(error, "Powermove couldn’t change this extension. Try again.")
 }
 /// A publish form's first problem, as one sentence.
 fn problem_text(
@@ -2221,8 +2254,13 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
             let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
             let size_bytes = directory_size(&found.directory);
             let record = &provenance[&found.id]["published"];
-            let version = text(manifest.and_then(|m| m.get("version"))).unwrap_or_default();
             let published = text(record.get("version"));
+            // A fork's folder keeps the version it was installed as; its
+            // own listing's is the one it published.
+            let version = match (&found.store, &published) {
+                (Some(_), Some(published)) => published.clone(),
+                _ => text(manifest.and_then(|m| m.get("version"))).unwrap_or_default(),
+            };
             let changed = record["publishedTreeSha"].as_str().map_or_else(
                 || published.as_ref().is_some_and(|last| last != &version),
                 |tree| crate::publish::local_tree_changed(profile, &found.id, tree),
@@ -2245,8 +2283,7 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
         .collect()
 }
 /// The Store installs in this profile's extensions folder.
-pub fn scan(profile: &std::path::Path) -> Vec<Installed> {
-    let provenance = pm_compat_runner::provenance::read(profile);
+pub fn scan(kernel: &dyn StoreAuthority, profile: &std::path::Path) -> Vec<Installed> {
     discovery::scan(&[profile.join("extensions")])
         .into_iter()
         .filter_map(|found| {
@@ -2254,8 +2291,8 @@ pub fn scan(profile: &std::path::Path) -> Vec<Installed> {
             let manifest = found.manifest.as_ref().ok();
             let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
             let size_bytes = directory_size(&found.directory);
-            let full_access_allowed =
-                pm_compat_runner::provenance::trusted(&provenance, &found.id, &marker);
+            let full_access_allowed = store_install::full_access(kernel, &found);
+            let decided = store_install::decided(kernel, &found);
             Some(Installed {
                 name: text(manifest.and_then(|m| m.get("name"))).unwrap_or(found.id.clone()),
                 version: text(manifest.and_then(|m| m.get("version"))).unwrap_or_default(),
@@ -2266,6 +2303,7 @@ pub fn scan(profile: &std::path::Path) -> Vec<Installed> {
                 update: None,
                 update_facts: UpdateFacts::default(),
                 permissions: manifest.map(|m| manifest_strings(m, "permissions")),
+                decided,
                 links: manifest.map(|m| manifest_strings(m, "links")),
                 category: manifest
                     .map(crate::publish::category)
@@ -3460,7 +3498,7 @@ impl StoreWindow {
             "This lets the extension run outside its sandbox with Powermove’s access. Only continue if you trust its maker.",
             vec![Button::new("Cancel", false).default().cancel(), Button::new("Allow Full Access", true)],
         ).sheet(&owner);
-        let id = item.id.clone();
+        let (id, release) = (item.id.clone(), item.release.clone().unwrap_or_default());
         cx.spawn(async move |this, cx| {
             if rx.recv().await == Ok(Some(true)) {
                 let _ = this.update(cx, |v, cx| {
@@ -3468,12 +3506,16 @@ impl StoreWindow {
                         return;
                     }
                     v.busy = Some(id.clone());
-                    let profile = v.services.profile.clone();
+                    let (kernel, profile) = (v.services.kernel.clone(), v.services.profile.clone());
                     v.run(move |_| {
                         Reply::Done(
-                            crate::publish::trust_store_extension(&profile, &id)
-                                .map(|()| "Full access allowed.".to_owned())
-                                .unwrap_or_else(|error| error),
+                            match store_install::allow_full_access(kernel.as_ref(), &profile, "native", &id, &release) {
+                                Ok(()) => {
+                                    pm_compat_runner::host::reload_all(&id);
+                                    "Full access allowed.".to_owned()
+                                }
+                                Err(error) => refusal(error),
+                            },
                         )
                     });
                     cx.notify();
@@ -3507,9 +3549,10 @@ impl StoreWindow {
             v.setup_values(&item, &declarations, window, cx)
         });
     }
-    /// What it may do is shown first, in the app's alert, and installing
-    /// consents to exactly that; full access is allowed for its publisher
-    /// once the install lands. Nothing to show: it installs at once.
+    /// What it asks for is shown first, in the app's alert, and installing
+    /// consents to exactly that, recorded with the install (full access for
+    /// this release only). Nothing to ask: it installs at once. When the
+    /// alert can't be shown, nothing installs.
     fn consent_then_install(
         &mut self,
         pick: Pick,
@@ -3556,14 +3599,30 @@ impl StoreWindow {
             .detach();
             return;
         }
-        let asks = pick.permissions.clone().unwrap_or_default();
-        let owner = pm_shell::appkit::ns_window(window);
-        let (Some(owner), false) = (owner, asks.is_empty()) else {
+        let asks = pick.approved.clone();
+        if asks.is_empty() {
             self.setup_after = set_up;
             self.install(pick, cx);
             return;
+        }
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+            #[cfg(test)]
+            if let Some(allowed) = consent_answer::get() {
+                if allowed {
+                    self.setup_after = set_up;
+                    self.install(pick, cx);
+                }
+                return;
+            }
+            self.message = Some(format!(
+                "Powermove couldn’t ask you about the access {} needs, so nothing changed. Try again.",
+                pick.name
+            ));
+            cx.notify();
+            return;
         };
-        let (title, body, allow, allow_is_default) = consent_words(&pick.name, &asks);
+        let updating = self.installed_repo(&pick.repo);
+        let (title, body, allow, allow_is_default) = consent_words(&pick.name, &asks, updating);
         let buttons = if allow_is_default {
             vec![Button::new("Cancel", false).cancel(), Button::new(allow, true).default()]
         } else {
@@ -3602,6 +3661,8 @@ impl StoreWindow {
         let state = self.services.kernel.state();
         let health = state.extensions.get(id)?.source.get("hostRecord")?.get("health")?;
         match health.get("state")?.as_str()? {
+            // The compiler's words are for its author, in the log.
+            "build-error" => Some("Its code couldn’t be built, so it can’t start.".into()),
             "activation-error" | "runtime-error" => Some(
                 health
                     .get("error")
@@ -3804,7 +3865,14 @@ impl StoreWindow {
                         added,
                     )
                     .rounded_full()
-                    .on_click(cx.listener(move |v, _, _, cx| v.install(pick.clone(), cx))),
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        // Full access asks in an alert, for each release.
+                        if pick.approved.iter().any(|p| p == "full-access") {
+                            v.consent_then_install(pick.clone(), None, window, cx)
+                        } else {
+                            v.install(pick.clone(), cx)
+                        }
+                    })),
                 )
                 .children(added.then(|| dismiss(&format!("Stay on {}", item.version))));
         }
@@ -3848,12 +3916,12 @@ impl StoreWindow {
             let (mut notes, mut clashed) = (Vec::new(), Vec::new());
             for pick in &picks {
                 match install_pick(&source, kernel.as_ref(), &profile, pick, true) {
-                    Ok((Edits::None, _)) => {}
-                    Ok((edits, _)) => {
-                        if matches!(edits, Edits::Clashed(_)) {
+                    Ok((installed, _)) if installed.edits == Edits::None && !installed.history_pending => {}
+                    Ok((installed, _)) => {
+                        if matches!(installed.edits, Edits::Clashed(_)) {
                             clashed.push(pick.extension.clone());
                         }
-                        notes.push(installed_text(&pick.name, true, &edits))
+                        notes.push(installed_text(&pick.name, true, &installed))
                     }
                     Err(error) => notes.push(format!("{} — {error}", pick.name)),
                 }
@@ -5044,13 +5112,19 @@ impl StoreWindow {
         }
         self.source_paths = Some(Load::Loading);
         let profile = self.services.profile.clone();
+        let origin = self.services.source.as_ref().map(|source| source.origin);
         self.run(move |client| {
+            // Its git objects; else the copy installed here; else, on a
+            // Store that doesn't send objects, its archive checked against
+            // the registry's record.
             let files = client
                 .and_then(|mut c| c.objects(&release))
                 .map_err(load_error)
                 .and_then(|frames| source_files(&frames, commit.as_deref()))
                 .or_else(|error| {
-                    installed_source(&profile, &here, &release, commit.as_deref()).ok_or(error)
+                    installed_source(&profile, &here, &release, commit.as_deref())
+                        .or_else(|| store_install::archived_files(origin?, &release).ok())
+                        .ok_or(error)
                 });
             Reply::SourceRelease(generation, release, files.map(Arc::new))
         });
@@ -5878,17 +5952,22 @@ mod redesign_tests {
     fn the_install_alert_names_what_it_asks_for() {
         let asks = |p: &[&str]| p.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
         let (title, body, allow, default) =
-            consent_words("Home Peek", &asks(&["network", "full-access"]));
+            consent_words("Home Peek", &asks(&["network", "full-access"]), false);
         assert_eq!(title, "Give Home Peek full access?");
         assert!(body.contains("outside its sandbox"));
         assert_eq!(allow, "Allow and Install");
         assert!(!default, "Return never gives full access");
         let (title, body, allow, default) =
-            consent_words("Soft Glow", &asks(&["network", "clipboard"]));
+            consent_words("Soft Glow", &asks(&["network", "clipboard"]), false);
         assert_eq!(title, "Install Soft Glow?");
         assert_eq!(body, "It will be able to use the internet and use the clipboard.");
         assert_eq!(allow, "Install");
         assert!(default, "Return installs what stays in its sandbox");
+        // An update that asks for full access asks again, as an update.
+        let (title, _, allow, default) = consent_words("Home Peek", &asks(&["full-access"]), true);
+        assert_eq!(title, "Give Home Peek full access?");
+        assert_eq!(allow, "Allow and Update");
+        assert!(!default);
     }
 
     /// A Store whose newer release was pulled can name an older latest: that
@@ -5917,6 +5996,7 @@ mod redesign_tests {
             update: None,
             update_facts: UpdateFacts::default(),
             permissions: Some(vec!["network".into()]),
+            decided: Some(vec!["network".into()]),
             links: Some(vec!["https://already.example".into()]),
             category: "tools".into(),
             tagline: String::new(),
@@ -5942,9 +6022,58 @@ mod redesign_tests {
                     "use the clipboard".into(),
                     "open new.example in your browser".into()
                 ],
+                asks: vec!["clipboard".into()],
                 shown: Some(vec!["network".into(), "clipboard".into()]),
             }
         );
+        let pick = Installed {
+            repo: Some("repo".into()),
+            update: Some(("1.1.0".into(), "next".into())),
+            update_facts: installed.update_facts(&detail.releases[0]),
+            ..installed.clone()
+        }
+        .pick()
+        .unwrap();
+        assert_eq!(pick.approved, ["clipboard"]);
+        assert_eq!(pick.declared, Some(vec!["network".into(), "clipboard".into()]));
+    }
+
+    /// Final review 2: an update's delta is this Mac's record of the
+    /// person's decisions, not the folder's manifest: a permission an edit
+    /// or Restore put in the manifest was never decided, so it is asked.
+    /// Full access asks with every release that wants it: such an update
+    /// is never one Update All takes.
+    #[::core::prelude::v1::test]
+    fn an_update_asks_by_decisions_not_the_folder_and_full_access_every_release() {
+        let installed = Installed {
+            id: "demo".into(),
+            name: "Demo".into(),
+            version: "1.0.0".into(),
+            size_bytes: 0,
+            repo: Some("repo".into()),
+            release: Some("one".into()),
+            update: None,
+            update_facts: UpdateFacts::default(),
+            permissions: Some(vec!["clipboard".into(), "full-access".into()]),
+            decided: Some(vec![]),
+            links: None,
+            category: "tools".into(),
+            tagline: String::new(),
+            broken: false,
+            full_access_allowed: true,
+            removed: false,
+        };
+        let detail = Detail::from_value(&json!({
+            "repoId": "repo", "owner": {"handle": "maker"}, "slug": "demo",
+            "releases": [{"id": "next", "version": "1.1.0",
+                "manifest": {"permissions": ["clipboard", "full-access"]}}]
+        }))
+        .unwrap();
+        let facts = installed.update_facts(&detail.releases[0]);
+        assert_eq!(facts.asks, ["clipboard", "full-access"]);
+        assert!(!facts.plain(), "Update All never takes it");
+        let unknown = Installed { decided: None, ..installed };
+        assert!(!unknown.update_facts(&detail.releases[0]).plain());
     }
 
     #[::core::prelude::v1::test]
