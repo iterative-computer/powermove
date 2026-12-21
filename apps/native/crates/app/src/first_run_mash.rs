@@ -671,7 +671,10 @@ pub(crate) fn mashup_frame(
         "aero" => aero_ready,
         p => accounts.contains_key(p),
     };
-    let ready = connected(split(&chosen).0);
+    let provider = split(&chosen).0;
+    // A sign-in out in the browser takes the code its page may show.
+    let in_browser = accounts.get(provider).is_some_and(|line| line == crate::first_run::IN_BROWSER);
+    let ready = connected(provider) && !in_browser;
     let effort = mash.effort_for(agent);
     let sendable = ready && mash.has_answers();
     let examples: Vec<String> = mash
@@ -798,7 +801,10 @@ pub(crate) fn mashup_frame(
         // first (its row's Connect).
         buttons: if !ready {
             vec![
-                Button::new(&format!("pill:{chosen}"), picked.connect),
+                Button::new(
+                    &format!("pill:{chosen}"),
+                    if in_browser { "Enter Code…" } else { picked.connect },
+                ),
                 Button::new("skip", "Skip"),
             ]
         } else if sendable {
@@ -826,7 +832,9 @@ pub(crate) fn can_run(
 ) -> bool {
     match split(&mash.model_for(agent)).0 {
         "aero" => aero_ready,
-        provider => accounts.contains_key(provider),
+        provider => accounts
+            .get(provider)
+            .is_some_and(|line| line != crate::first_run::IN_BROWSER),
     }
 }
 

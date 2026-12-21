@@ -2753,6 +2753,17 @@ test("a harness waiting on the browser or restoring a saved sign-in never reads 
       "signInPage:",
       { type: "openSignInPage" },
     ],
+    // Claude's page may show a code: its menu takes one too.
+    [
+      "waiting",
+      [
+        ["status", "Finish signing in to Claude in your browser."],
+        ["action", "Open Sign-In Page"],
+        ["action", "Enter Code…"],
+      ],
+      "signInCode:",
+      { type: "enterSignInCode" },
+    ],
     [
       "checking",
       [["status", "Checking your Claude sign-in…"], ["action", "Connect a provider…"]],
@@ -2768,6 +2779,7 @@ test("a harness waiting on the browser or restoring a saved sign-in never reads 
     p.snapshot.settings.model = "";
     p.native.connection = connection;
     p.native.signInPage = connection === "waiting";
+    p.native.signInCode = action === "signInCode:";
     const asked: Parameters<Menu>[0][] = [];
     await root.render(
       <AgentView

@@ -148,6 +148,11 @@ impl Backend {
                 row["secondaryAction"] = json!(open);
                 row["secondaryActionLabel"] = json!("Open Sign-In Page");
             }
+            // The page may show a code instead of coming back here.
+            if status.code.is_some() {
+                row["codeAction"] = json!("providers.claude.enter-code");
+                row["codeActionLabel"] = json!("Enter Code…");
+            }
             row
         };
         let mut rows = self.powermove_provider_rows(&row, &action);
@@ -875,7 +880,7 @@ impl Backend {
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == action["id"]))
             .is_some_and(|row| {
-                (row["action"] == action["action"] || row["secondaryAction"] == action["action"])
+                ["action", "secondaryAction", "codeAction"].iter().any(|k| row[*k] == action["action"])
                     && row["disabled"] != true
                     && row["busy"] != true
             });
@@ -892,7 +897,7 @@ impl Backend {
             && match seen.and_then(target) {
                 Some(then) => {
                     let offers = |row: &Value| {
-                        row["action"] == action["action"] || row["secondary"] == action["action"]
+                        ["action", "secondary", "code"].iter().any(|k| row[*k] == action["action"])
                     };
                     offers(&then)
                         && now.is_some_and(|now| offers(&now) && now["target"] == then["target"])
@@ -1411,6 +1416,10 @@ impl Backend {
                     "providers.claude.cancel" => accounts.cancel(Provider::Claude),
                     "providers.openai.open-sign-in" => accounts.open_sign_in(Provider::Chatgpt)?,
                     "providers.claude.open-sign-in" => accounts.open_sign_in(Provider::Claude)?,
+                    // The app's native sheet takes the code.
+                    "providers.claude.enter-code" => {
+                        self.native.platform.push(("command".into(), json!({"name": "signInCode.claude"})));
+                    }
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {

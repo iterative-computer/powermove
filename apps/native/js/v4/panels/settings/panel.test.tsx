@@ -61,6 +61,33 @@ const MEMORY_LIMIT = [
   'ComboBox "Preview Memory Limit" = "256 MB": Off | 128 MB | 256 MB | 512 MB | 1 GB | 2 GB',
 ];
 
+test("Providers: a sign-in waiting on the browser takes its code, reopens its page or stops", async () => {
+  const waiting: Row = {
+    id: "providers.claude",
+    section: "providers",
+    group: "Anthropic (Claude Code)",
+    label: "Sign in with Claude",
+    detail: "Finish signing in in your browser.",
+    control: "action",
+    action: "providers.claude.cancel",
+    actionLabel: "Cancel",
+    secondaryAction: "providers.claude.open-sign-in",
+    secondaryActionLabel: "Open Sign-In Page",
+  };
+  const buttons = async (row: Row) =>
+    (await show("providers", { rows: [row] })).lines.filter((line) =>
+      /"(Enter Code…|Open Sign-In Page|Cancel)"/.test(line),
+    );
+  expect(await buttons(waiting)).toEqual(['Button "Open Sign-In Page"', 'Button "Cancel"']);
+  expect(
+    await buttons({
+      ...waiting,
+      codeAction: "providers.claude.enter-code",
+      codeActionLabel: "Enter Code…",
+    }),
+  ).toEqual(['Button "Enter Code…"', 'Button "Open Sign-In Page"', 'Button "Cancel"']);
+});
+
 test("General: each choice with its value, in groups", async () => {
   const general = await show("general");
   // The sections and the search field are AppKit's, beside the page.

@@ -926,6 +926,7 @@ impl Backend {
         // stopped says why (a download that couldn't finish, say).
         let status = self.native.agent_link.accounts().map(|a| a.status(provider));
         let sign_in_page = status.as_ref().is_some_and(|s| s.sign_in_url.is_some());
+        let sign_in_code = status.as_ref().is_some_and(|s| s.code.is_some());
         let sign_in_failure = status
             .filter(|s| s.state == pm_agents::account::State::Disconnected)
             .and_then(|s| s.detail);
@@ -1000,7 +1001,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInCode":sign_in_code,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -1248,7 +1249,7 @@ impl Backend {
             if let Some(id) = row["id"].as_str() {
                 targets.insert(
                     id.to_owned(),
-                    json!({"action":row["action"],"secondary":row["secondaryAction"],"target":target}),
+                    json!({"action":row["action"],"secondary":row["secondaryAction"],"code":row["codeAction"],"target":target}),
                 );
             }
         }
@@ -2823,6 +2824,12 @@ impl Backend {
                         }
                         drop(state);
                         link.touch();
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if action["type"] == "enterSignInCode" {
+                        // The app's native sheet takes the code.
+                        drop(state);
+                        self.native.platform.push(("command".into(), json!({"name": "signInCode.claude"})));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "retryConnection" {
