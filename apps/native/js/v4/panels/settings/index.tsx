@@ -682,8 +682,14 @@ function ExtensionRows({
                   />
                   {item.attention || item.waiting ? (
                     // The status takes the subtitle's line: the row keeps one
-                    // height and its switch stays in the trailing column.
-                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
+                    // height and its switch stays in the trailing column. A
+                    // wait for the person's OK is no error: it reads as the
+                    // page's status does, quiet, with Allow… on the page.
+                    <text
+                      role="status"
+                      metadata={{ settingsLayout: item.waiting ? "secondary" : "error" }}
+                      style={{ whiteSpace: "nowrap" }}
+                    >
                       {item.waiting ??
                         (item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item))}
                     </text>
