@@ -4362,3 +4362,40 @@ fn a_long_reply_is_not_walked_again_for_every_block(cx: &mut TestAppContext) {
     println!("a {BLOCKS}-block reply draws in {frame:?}");
     assert!(frame < Duration::from_secs(1), "a frame took {frame:?}");
 }
+/// An extension's panel taller than the dock gives it scrolls inside its
+/// inset, so its last rows (a button under a long status line) are reached,
+/// never cut off.
+#[gpui::test]
+fn an_extension_panel_taller_than_its_dock_scrolls(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"display":"flex","flexDirection":"column"}}), &[]);
+    ops.extend(node_ops(2, 1, "div", json!({"style":{"height":500,"flexShrink":0}}), &[]));
+    ops.extend(node_ops(3, 1, "div", json!({"style":{"height":20,"flexShrink":0}}), &[]));
+    let first = synthetic(&rig, ops);
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let (_view, mut vcx) = cx.add_window_view(|window, cx| {
+        let mut v = SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx);
+        v.inset_body = true;
+        v
+    });
+    vcx.simulate_resize(size(px(300.), px(200.)));
+    vcx.run_until_parked();
+    let body = bounds(&mut vcx, "v4-extension-body");
+    assert!(body.bottom() <= px(200.), "the body stays in the panel: {body:?}");
+    let last = bounds(&mut vcx, "n3");
+    assert!(last.top() > body.bottom(), "the last row starts below the panel");
+    for _ in 0..4 {
+        vcx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    let last = bounds(&mut vcx, "n3");
+    assert!(last.bottom() <= body.bottom(), "wheeled to the end, it shows: {last:?} {body:?}");
+}

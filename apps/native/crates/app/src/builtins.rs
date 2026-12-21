@@ -2772,6 +2772,9 @@ impl Controller {
             if !matches!(id, "viewer" | "timeline" | "agent") {
                 view.update(cx, |v, _| v.grows = true);
             }
+            if !BUILTIN_PANELS.iter().any(|panel| panel.id == id) {
+                view.update(cx, |v, _| v.inset_body = true);
+            }
             if id == "timeline" {
                 outline.bind(view.downgrade());
                 if let Some(timeline) = &self.builtins.timeline {

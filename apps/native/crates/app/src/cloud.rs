@@ -960,6 +960,19 @@ pub fn init(profile: PathBuf, cx: &mut App) {
         cx,
     );
 }
+/// The account's client for publishing to the Store: a local development
+/// stack's session (`PM_CLOUD_SESSION`) in memory, as the account service
+/// has it, otherwise the Keychain's.
+pub(crate) fn account_http(profile: &Path) -> Http {
+    let origin = store_install::origin();
+    let vault: Box<dyn Vault> = match local_session(origin) {
+        Some(sealed) => Box::new(Memory(Some(sealed))),
+        // A test never reads the login Keychain: signed out.
+        None if cfg!(test) => Box::new(Memory(None)),
+        None => Box::new(Keychain::for_app(profile)),
+    };
+    Http::new(origin, vault, profile.to_owned())
+}
 /// `init` on the host `host` makes (on the worker) for `origin`.
 pub(crate) fn init_with(
     profile: PathBuf,
@@ -2197,16 +2210,46 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
 }
 /// A Store install or uninstall on an account that remembers installs (v1
 /// `addInstall`/`deleteInstall`). Worker threads only; quiet on failure.
-pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) {
-    let mut http = Http::new(
-        store_install::origin(),
-        Box::new(Keychain::for_app(profile)),
-        profile.to_owned(),
-    );
-    let remember = cached(profile, store_install::origin()).is_some_and(|a| a.remember_installs);
-    if remember && http.signed_in() {
-        let _ = http.record_install(repo, release);
-    }
+/// Signed in as the account service is (`account_http`). `true` once the
+/// Store has it.
+pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) -> bool {
+    let mut http = account_http(profile);
+    remembers_installs(profile, store_install::origin())
+        && http.signed_in()
+        && http.record_install(repo, release).is_ok()
+}
+/// Installs are remembered (and counted) unless the person said no: the
+/// registry applies their choice too, so an account this Mac hasn't read
+/// yet still counts.
+fn remembers_installs(profile: &Path, origin: &str) -> bool {
+    cached(profile, origin).is_none_or(|a| a.remember_installs)
+}
+
+#[cfg(test)]
+#[test]
+fn an_install_counts_unless_the_person_said_no() {
+    let profile = tempfile::tempdir().unwrap();
+    let origin = "https://store.example";
+    // Not read on this Mac yet: counted (the registry applies the choice).
+    assert!(remembers_installs(profile.path(), origin));
+    std::fs::create_dir_all(profile.path().join("cloud")).unwrap();
+    let write = |remember: bool| {
+        let account = Account {
+            email: "person@example.com".into(),
+            handle: None,
+            image: None,
+            remember_installs: remember,
+        };
+        std::fs::write(
+            profile.path().join("cloud/account.json"),
+            serde_json::to_vec(&json!({"origin":origin,"account":account})).unwrap(),
+        )
+        .unwrap();
+    };
+    write(false);
+    assert!(!remembers_installs(profile.path(), origin));
+    write(true);
+    assert!(remembers_installs(profile.path(), origin));
 }
 
 #[cfg(test)]

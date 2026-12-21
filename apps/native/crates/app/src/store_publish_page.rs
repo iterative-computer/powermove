@@ -123,8 +123,6 @@ pub(super) struct PublishPage {
     #[cfg(test)]
     pub(super) test_agent_view: Option<Entity<crate::v4_view::SurfaceView>>,
     opened_at: std::time::Instant,
-    list_preview: bool,
-    segments: Option<Entity<NativeControl>>,
     issues_expanded: bool,
 }
 
@@ -145,8 +143,6 @@ impl PublishPage {
             #[cfg(test)]
             test_agent_view: None,
             opened_at: std::time::Instant::now(),
-            list_preview: false,
-            segments: None,
             issues_expanded: false,
         }
     }
@@ -155,12 +151,16 @@ impl PublishPage {
 pub(super) fn publish_fix_prompt(
     name: &str,
     id: &str,
-    plan: &Plan,
+    prepared: &crate::publish::Prepared,
     problems: &[FieldProblem],
 ) -> String {
+    let plan = &prepared.plan;
     let mut items = Vec::new();
     if Check::Sandbox.failures(plan, problems) > 0 {
-        items.push("Doesn’t run in the sandbox yet — make sure it loads and runs cleanly.".into());
+        items.push(format!(
+            "It doesn’t start in the sandbox, where Store extensions run: {}",
+            prepared.sandbox_problem.as_deref().unwrap_or("it didn’t start.")
+        ));
     }
     for finding in &plan.permission_findings {
         let path = finding["path"].as_str().unwrap_or_default();
@@ -227,42 +227,6 @@ impl StoreWindow {
         };
         if !pm_shell::text::available(window) {
             return;
-        }
-        if page.segments.is_none() {
-            let options = vec![json!("Your page"), json!("In the list")];
-            let value = json!(usize::from(page.list_preview));
-            let segments = cx.new(|cx| {
-                NativeControl::new(
-                    ControlSpec {
-                        kind: Kind::Segmented,
-                        label: "Live preview",
-                        identifier: "store.publish.preview",
-                        value: &value,
-                        options,
-                        disabled: false,
-                        default: false,
-                        destructive: false,
-                        inline: false,
-                        quiet: false,
-                        pull: false,
-                        tint: None,
-                        symbol: None,
-                        glass: false,
-                        well: false,
-                    },
-                    &self.tokens,
-                    window,
-                    cx,
-                )
-            });
-            cx.subscribe(&segments, |v: &mut Self, _, value: &Value, cx| {
-                if let Some(page) = &mut v.publishing {
-                    page.list_preview = value.as_u64() == Some(1);
-                    cx.notify();
-                }
-            })
-            .detach();
-            page.segments = Some(segments);
         }
         let Some(prepared) = &page.prepared else {
             return;
@@ -356,7 +320,7 @@ impl StoreWindow {
             };
             let prompt = if let Some(prepared) = &page.prepared {
                 let problems = page.draft.problems(&prepared.plan);
-                publish_fix_prompt(&name, &page.id, &prepared.plan, &problems)
+                publish_fix_prompt(&name, &page.id, prepared, &problems)
             } else {
                 format!("Fix the publish check issues in my \"{name}\" extension.")
             };
@@ -491,7 +455,7 @@ impl StoreWindow {
                         .child(footer),
                 )
                 .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
-                .child(self.publish_preview(page, prepared, preview_width, cx))
+                .child(self.publish_preview(page, prepared, preview_width))
                 .children(agent_sidebar)
         } else {
             div().flex_1().flex().items_center().justify_center().child(
@@ -905,7 +869,7 @@ impl StoreWindow {
         } else {
             match check {
                 Check::Sandbox if full => "This extension declares full access.".into(),
-                Check::Sandbox => "This extension ran on this Mac.".into(),
+                Check::Sandbox => "It started in the sandbox, as it will for people who install it.".into(),
                 Check::Access => {
                     let lines = permission_lines(&prepared.permissions());
                     if lines.is_empty() {
@@ -1048,10 +1012,15 @@ impl StoreWindow {
 
         let mut detail_items: Vec<AnyElement> = Vec::new();
         if failed.contains(&Check::Sandbox) {
+            // What the confined run said, as it will say it to installers.
+            let why = prepared
+                .sandbox_problem
+                .as_deref()
+                .unwrap_or("It didn’t start.");
             let line = if failed.len() == 1 {
-                "Turn this extension on and make sure it runs before you publish it."
+                why.to_owned()
             } else {
-                "Sandbox — turn this extension on and make sure it runs."
+                format!("Sandbox: {why}")
             };
             detail_items.push(
                 div()
@@ -1312,7 +1281,6 @@ impl StoreWindow {
         page: &PublishPage,
         prepared: &crate::publish::Prepared,
         width: f32,
-        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = &self.tokens;
         let c = &t.colors;
@@ -1330,159 +1298,22 @@ impl StoreWindow {
         } else {
             &draft.name
         };
-        let mock_get = self
-            .button("store-preview-get", "Get", true, !page.list_preview)
-            .rounded_full();
-        let preview = if page.list_preview {
-            let tile_width = self
-                .row_preview_width()
-                .min((content_width * 0.35).max(80.));
-            self.list_row(
-                "store-publish-preview-row",
-                self.preview_tile(&page.id, page.icon.clone(), tile_width),
-                name,
-                &draft.tagline,
-                div().child(format!("{kind} · {maker}")),
-                div().child("0 installs"),
-                mock_get.into_any_element(),
-            )
-            .into_any_element()
-        } else {
-            let (trust, symbol, color, passed) = match prepared.plan.sandbox {
-                SandboxState::Passed => ("Runs in the sandbox", "checkmark.shield", c.success, true),
-                SandboxState::FullAccess => {
-                    ("Needs full access", "exclamationmark.shield", c.warning, true)
-                }
-                _ => (
-                    "Sandbox check needs a fix. Nobody sees this page until it passes.",
-                    "exclamationmark.shield",
-                    c.danger,
-                    false,
-                ),
-            };
-            let about = prepared
-                .plan
-                .first_publish
-                .then_some(draft.notes.as_str())
-                .filter(|notes| !notes.trim().is_empty() && notes.trim() != draft.tagline.trim());
-            let hero_size = self.hero_size().min((content_width * 0.22).max(48.));
-            let head = div()
-                .flex()
-                .items_center()
-                .gap(px(t.space.xl))
-                .pb(px(t.space.xxl))
-                .child(self.icon_well(&page.id, page.icon.clone(), hero_size))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(t.space.hair))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_role(t, Text::Display)
-                                .child(name.to_owned()),
-                        )
-                        .when(!draft.tagline.trim().is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .truncate()
-                                    .text_role(t, Text::Reading)
-                                    .text_color(rgb(c.secondary))
-                                    .child(draft.tagline.clone()),
-                            )
-                        })
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(rgb(c.muted))
-                                .child(format!("by {maker} · {kind}")),
-                        ),
-                )
-                .child(mock_get);
-            let left = div()
-                .flex()
-                .flex_col()
-                .gap(px(t.space.xl))
-                .child(self.preview_tile(&page.id, page.icon.clone(), content_width))
-                .children(about.map(|notes| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(t.space.xs))
-                        .child(div().text_role(t, Text::Heading).child("About"))
-                        .child(
-                            div()
-                                .text_role(t, Text::Reading)
-                                .text_color(rgb(c.secondary))
-                                .child(notes.to_owned()),
-                        )
-                }));
-            let trust_row = div()
-                .flex()
-                .items_center()
-                .gap(px(t.space.sm))
-                .min_w(px(0.))
-                .child(
-                    div()
-                        .size(px(t.metrics.control))
-                        .flex_none()
-                        .corner(t, t.radius.md)
-                        .bg(ink(color, t.ink.tint))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(self.kit().symbol(
-                            symbol,
-                            t.metrics.symbol_inline,
-                            Weight::Semibold,
-                            color,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .when(passed, |d| d.text_role(t, Text::Label))
-                        .when(!passed, |d| d.text_color(rgb(c.muted)))
-                        .child(trust),
-                );
-            div()
-                .flex()
-                .flex_col()
-                .child(head)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(t.space.xxl))
-                        .child(left)
-                        .child(trust_row),
-                )
-                .into_any_element()
-        };
-        let segments = if let Some(segments) = &page.segments {
-            segments.clone().into_any_element()
-        } else {
-            div()
-                .flex()
-                .children(
-                    [("Your page", false), ("In the list", true)].map(|(label, list)| {
-                        self.kit()
-                            .button(label, label, Button::Quiet, None, None)
-                            .when(page.list_preview == list, |d| d.bg(rgb(c.fill_strong)))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if let Some(page) = &mut v.publishing {
-                                    page.list_preview = list;
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-                )
-                .into_any_element()
-        };
+        // Its row as the Store's lists will show it. (The page itself is the
+        // repository page, which only the Store draws once it's published.)
+        let tile_width = self
+            .row_preview_width()
+            .min((content_width * 0.35).max(80.));
+        let preview = self.list_row(
+            "store-publish-preview-row",
+            self.preview_tile(&page.id, page.icon.clone(), tile_width),
+            name,
+            &draft.tagline,
+            div().child(format!("{kind} · {maker}")),
+            div().child(installs_text(0)),
+            self.button("store-preview-get", "Get", true, false)
+                .rounded_full()
+                .into_any_element(),
+        );
         div()
             .id("store-publish-preview")
             .flex_1()
@@ -1494,11 +1325,10 @@ impl StoreWindow {
             .bg(rgb(c.window))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .pb(px(t.space.xl))
-                    .child(segments),
+                    .pb(px(t.space.md))
+                    .text_role(t, Text::Caption)
+                    .text_color(rgb(c.muted))
+                    .child("In the list"),
             )
             .child(preview)
     }
@@ -1506,14 +1336,13 @@ impl StoreWindow {
 
 #[cfg(test)]
 impl PublishPage {
-    pub(super) fn fixture(profile: &Path, failed: bool, in_list: bool, progress: bool) -> Self {
+    pub(super) fn fixture(profile: &Path, failed: bool, progress: bool) -> Self {
         let prepared = Arc::new(crate::publish::store_publish_fixture(profile, failed));
         let mut page = Self::new("spectrum".into(), "Spectrum".into());
         page.draft = Draft::for_plan(&prepared.plan);
         page.draft.notes = "Apply it to a layer to spread edges into a spectrum.".into();
         page.prepared = Some(prepared);
         page.saved = true;
-        page.list_preview = in_list;
         page.phase = if progress {
             PublishPhase::Publishing
         } else {
@@ -1527,7 +1356,7 @@ impl PublishPage {
 #[::core::prelude::v1::test]
 fn store_publish_check_count_controls_submission() {
     let root = tempfile::tempdir().unwrap();
-    let page = PublishPage::fixture(root.path(), true, false, false);
+    let page = PublishPage::fixture(root.path(), true, false);
     let plan = &page.prepared.as_ref().unwrap().plan;
     let problems = page.draft.problems(plan);
     assert!(page.draft.form(plan).is_err());
@@ -1536,8 +1365,14 @@ fn store_publish_check_count_controls_submission() {
     assert_eq!(Check::Secrets.failures(plan, &problems), 0);
     assert!(PublishPhase::Editing.closable());
     assert!(!PublishPhase::Publishing.closable());
-    let prompt = publish_fix_prompt("Spectrum", "spectrum", plan, &problems);
+    let prompt = publish_fix_prompt(
+        "Spectrum",
+        "spectrum",
+        page.prepared.as_ref().unwrap(),
+        &problems,
+    );
     assert!(prompt.contains("Spectrum"));
-    assert!(prompt.contains("sandbox"));
+    // The confined run's own reason, not a guess.
+    assert!(prompt.contains("in the sandbox, where Store extensions run: It uses something"));
     assert!(prompt.contains("index.ts:1"));
 }

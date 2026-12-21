@@ -1036,8 +1036,14 @@ impl Backend {
                         .and_then(pm_model::Value::as_str)
                         .map(str::to_owned)
                 };
+                let slot_manifest = e
+                    .source
+                    .get("storeHostV1")
+                    .and_then(|slot| slot.get("active"))
+                    .and_then(|active| active.get("manifest"));
                 let includes = host
                     .and_then(|h| h.get("contributes"))
+                    .or_else(|| slot_manifest.and_then(|manifest| manifest.get("contributes")))
                     .and_then(pm_model::Value::as_array)
                     .map(|kinds| {
                         kinds
@@ -1079,17 +1085,29 @@ impl Backend {
                 } else {
                     extension_kind(&includes)
                 };
-                json!({"id":e.id,"name":text("name").unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
+                // Before any window ran it, its name is the one its Store
+                // release was admitted with: never the bare id when there is one.
+                let name = text("name").or_else(|| {
+                    slot_manifest
+                        .and_then(|manifest| manifest.get("name"))
+                        .and_then(pm_model::Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                });
+                let friendly: Vec<String> = includes
+                    .iter()
+                    .map(|kind| pm_services::surfaces::store::includes_text(std::slice::from_ref(kind)))
+                    .collect();
+                json!({"id":e.id,"name":name.unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
                     // A D11 Stop turns it off for this run, not in the saved choice.
-                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":includes,
+                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
                     "isFork":is_fork,"replaces":replaces,
                     "attention":attention,
                     "attentionError":(attention == Some("error")).then(|| host
                         .and_then(|h| h.get("health"))
                         .and_then(|h| h.get("error"))
                         .and_then(pm_model::Value::as_str)
-                        // `Host("…")`: the host's own wrapper, not the reason.
-                        .map(|e| e.strip_prefix("Host(\"").and_then(|e| e.strip_suffix("\")")).unwrap_or(e)))
+                        .map(pm_runtime_v8::plain_error))
                         .flatten(),"author":author.filter(|name| name != "agent"),
                     "shortcuts":[],"files":[],"variables":[],"canArchive":can_archive})
             })

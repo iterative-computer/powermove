@@ -443,6 +443,101 @@ impl Published {
         }
     }
 }
+pub use pm_runtime_v8::plain_error;
+/// Starts an extension's files once the way a Store install runs them:
+/// in a throwaway kernel and host of their own, confined in the helper,
+/// never in this profile. `Ok` once it started; otherwise why it didn't,
+/// as one plain sentence (the publish check's honest answer). A v4 surface
+/// only compiles here: `mount` starts it the way the app's panel host does,
+/// given the trial's kernel, this host and its surface record.
+pub fn trial_confined(
+    id: &str,
+    files: &[(String, Vec<u8>)],
+    within: Duration,
+    mount: &dyn Fn(&pm_kernel::KernelHandle, &ExtensionHost, &Value) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    use pm_kernel::{KernelActor, KernelConfig, OpenSource};
+    let couldnt = "Powermove couldn’t try it in the sandbox. Try again.";
+    let root = tempfile::tempdir().map_err(|_| couldnt.to_owned())?;
+    let folder = root.path().join("extensions").join(id);
+    let written = (|| -> std::io::Result<()> {
+        for (path, bytes) in files {
+            let path = folder.join(path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, bytes)?;
+        }
+        fs::write(
+            folder.join(crate::store_host::STORE_MARKER),
+            json!({"repoId":"trial","releaseId":"trial","publisher":"trial"}).to_string(),
+        )
+    })();
+    written.map_err(|_| couldnt.to_owned())?;
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let document = pm_model::json::parse(&crate::initial()["document"].to_string())
+        .map_err(|_| couldnt.to_owned())?;
+    let opened = kernel.open("trial", OpenSource::Untitled(document)).wait();
+    if !matches!(opened, Some(Ok(_))) {
+        actor.shutdown();
+        return Err(couldnt.into());
+    }
+    let mut host = ExtensionHost::start(HostConfig {
+        kernel: kernel.clone(),
+        project: "trial".into(),
+        roots: vec![root.path().join("extensions")],
+        cache: root.path().join("cache"),
+        owner: None,
+        text: None,
+        frames: None,
+        rasters: None,
+        clipboard: None,
+        vars: None,
+        wake: Arc::new(|| ()),
+    });
+    let deadline = std::time::Instant::now() + within;
+    let health = loop {
+        let settled = host.is_ready() && host.publication().settled;
+        let health = host
+            .records()
+            .into_iter()
+            .find(|record| record["id"] == id)
+            .map(|record| record["health"].clone());
+        if settled && health.is_some() {
+            break health;
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mounted = match &health {
+        Some(health) if health["state"] == "ok" => host
+            .surfaces()
+            .into_iter()
+            .find(|record| record["id"] == id)
+            .map_or(Ok(()), |record| mount(&kernel, &host, &record)),
+        _ => Ok(()),
+    };
+    // Its owner thread (and the helper it drove) end before the kernel does.
+    let worker = host.worker.take();
+    host.close();
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+    actor.shutdown();
+    let Some(health) = health else {
+        return Err("It didn’t finish starting in the sandbox.".into());
+    };
+    match health["state"].as_str().unwrap_or_default() {
+        "ok" => mounted,
+        state => Err(health["error"]
+            .as_str()
+            .map(plain_error)
+            .unwrap_or_else(|| plain_error(state))),
+    }
+}
 /// An installed extension that provides nothing now, as (id, name, why),
 /// with `why` read after its name; `None` while it runs or loads.
 fn unavailable(record: &Value) -> Option<(String, String, String)> {
@@ -451,7 +546,9 @@ fn unavailable(record: &Value) -> Option<(String, String, String)> {
     let health = &record["health"];
     let why = match health["state"].as_str().unwrap_or("ok") {
         // A D11 Stop: off for this run, whatever the saved preference.
-        _ if record["enabled"] == false && health["error"] == "Stopped responding" => {
+        _ if record["enabled"] == false
+            && health["error"].as_str().map(plain_error) == Some(plain_error("Stopped responding")) =>
+        {
             "is off until Powermove restarts"
         }
         _ if record["enabled"] == false => "is turned off",
@@ -580,6 +677,9 @@ impl Shared {
             if let Some(text) = value.as_str() {
                 *value = Value::String(self.hide(text));
             }
+        }
+        if let Some(error) = health["error"].as_str() {
+            health["error"] = Value::String(plain_error(error));
         }
         health
     }
@@ -2076,6 +2176,7 @@ impl Owner {
                 ("effects", "effects"),
                 ("transitions", "transitions"),
                 ("layers", "layerTypes"),
+                ("keybindings", "keybindings"),
             ] {
                 let items: Vec<Value> = state
                     .registries
@@ -2462,7 +2563,19 @@ impl Owner {
                             }
                         }
                     }
-                    let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":record["manifest"]["author"],
+                    // Who made it, as a person reads it: the Store publisher
+                    // it came from, You for your own, the agent for its own.
+                    let author = match (record["trust"].as_str(), record["manifest"]["author"].as_str()) {
+                        (_, Some("agent")) => json!("agent"),
+                        (Some("local"), _) => json!("You"),
+                        _ => self
+                            .folders
+                            .get(id)
+                            .and_then(|folder| folder.parent()?.parent().map(crate::provenance::read))
+                            .and_then(|record| record[id]["publisherHandle"].as_str().map(|h| format!("@{h}")))
+                            .map_or(record["manifest"]["author"].clone(), Value::String),
+                    };
+                    let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":author,
                     "health":record["health"],"trust":record["trust"],"contributes":contributes});
                     if !replaces.is_empty() {
                         summary["replaces"] = json!(replaces);
@@ -2794,7 +2907,7 @@ impl Owner {
                         .insert(id, (hash, Arc::new(gate)));
                 }
                 Err(error) => {
-                    let error = self.shared.hide(&error.to_string());
+                    let error = self.shared.hide(&plain_error(&error.to_string()));
                     for record in &mut self.records {
                         if record["id"] == id.as_str() {
                             record["health"] = json!({"state":"activation-error","error":error});
@@ -2846,7 +2959,8 @@ impl Owner {
             return;
         }
         match record["health"]["state"].as_str() {
-            Some("build-error" | "manifest-error") => self.rescan(),
+            // Trust is read when records are made: given now, it is read again.
+            Some("build-error" | "manifest-error" | "needs-trust") => self.rescan(),
             Some("activation-error" | "runtime-error") if record["confined"] == true => {
                 record["health"] = json!({"state":"ok"});
                 self.reload_store(id, None);
@@ -2915,7 +3029,7 @@ impl Owner {
                 self.reopen_panels(Some(owner));
             }
             Err(error) => {
-                let error = self.shared.hide(&error.to_string());
+                let error = self.shared.hide(&plain_error(&error.to_string()));
                 for record in &mut self.records {
                     if record["id"] == id {
                         record["health"] = json!({"state":"activation-error","error":error});
@@ -3150,7 +3264,9 @@ impl Owner {
             .iter()
             .filter(|next| {
                 !self.records.iter().any(|old| {
-                    old["id"] == next["id"] && old["graph"]["hash"] == next["graph"]["hash"]
+                    old["id"] == next["id"]
+                        && old["graph"]["hash"] == next["graph"]["hash"]
+                        && old["trust"] == next["trust"]
                 })
             })
             .map(|record| record["id"].clone())
@@ -4682,7 +4798,7 @@ mod tests {
             assert!(Instant::now() < deadline, "{:?}", host.records());
             thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(error, "The service refused key [hidden value] (401)");
+        assert_eq!(error, "The service refused key [hidden value] (401).");
         thread::sleep(Duration::from_millis(100));
         let toasts = host.take_toasts();
         assert!(
@@ -4831,6 +4947,53 @@ mod tests {
         drop(host);
         drop(actor);
     }
+    /// The audit's raw `JavaScript("Host(…)")` never reaches a person.
+    #[test]
+    fn failures_read_as_one_plain_sentence() {
+        assert_eq!(
+            plain_error(r#"JavaScript("Host(\"Store registration backend not attached for this kind\")")"#),
+            "It uses something Store extensions can’t do yet."
+        );
+        assert_eq!(
+            plain_error(r#"JavaScript("Error: ctx.fs is not available")"#),
+            "ctx.fs is not available."
+        );
+        assert_eq!(plain_error(r#"Quota("heap")"#), "It ran out of memory.");
+        assert_eq!(plain_error("Missing activation export"), "Missing activation export.");
+        assert_eq!(plain_error("Terminated"), "It stopped before it finished starting.");
+    }
+    #[test]
+    fn the_publish_trial_runs_code_confined_and_says_why_it_failed() {
+        let files = |source: &str| {
+            vec![
+                (
+                    "manifest.json".to_owned(),
+                    br#"{"id":"synthetic-trial","name":"Trial","version":"1.0.0","apiVersion":3}"#
+                        .to_vec(),
+                ),
+                ("index.ts".to_owned(), source.as_bytes().to_vec()),
+            ]
+        };
+        let within = Duration::from_secs(20);
+        assert_eq!(
+            trial_confined(
+                "synthetic-trial",
+                &files("export default function(api: any){api.commands.register({id:'go',label:'Go',run(){}})}"),
+                within,
+                &|_, _, _| unreachable!("a v3 extension has no surface"),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            trial_confined(
+                "synthetic-trial",
+                &files("export default function(){throw new Error('no project open')}"),
+                within,
+                &|_, _, _| unreachable!("a v3 extension has no surface"),
+            ),
+            Err("No project open.".into())
+        );
+    }
     #[test]
     fn a_store_install_runs_confined_and_contributes_like_a_local_one() {
         let root = tempfile::tempdir().unwrap();
@@ -4844,6 +5007,7 @@ mod tests {
                     "export default function(api: any){
                        api.effects.register({id:'tint',label:'Store tint',group:'Stylize',params:[{k:'amount',label:'Amount',min:0,max:1,def:1}],frag:'o = src(v_uv) * u_amount;'});
                        api.commands.register({id:'mark',label:'Mark',run(){globalThis.ran=(typeof document)+':'+(typeof PM)}});
+                       api.keybindings.bind({key:'alt+shift+m',command:'synthetic-store.mark'});
                        api.events.on('project:changed',()=>{api.storage.set('seen',true)});
                      }",
                 ),
@@ -4877,6 +5041,15 @@ mod tests {
         assert_eq!(definitions[0]["origin"], "store");
         assert_eq!(definitions[0]["id"], "synthetic-store.tint");
         assert!(command(&fixture, "synthetic-store.mark"));
+        // Its key reaches the app as a local binding's would, naming its command.
+        let binding = contributions["keybindings"]
+            .as_array()
+            .and_then(|all| all.iter().find(|b| b["chord"] == "alt+shift+m"))
+            .cloned();
+        assert_eq!(
+            binding.map(|b| b["command"].clone()),
+            Some(json!("synthetic-store.mark"))
+        );
         // A listener in the helper hears a project change and writes through its
         // own storage, proving the delivery end to end.
         fixture
@@ -4967,7 +5140,7 @@ mod tests {
             "{\"repoId\":\"r\",\"releaseId\":\"synthetic\"}",
         )
         .unwrap();
-        // One that wants full access waits for trust and never reaches it.
+        // One that wants full access waits for trust, and runs once given it.
         fs::create_dir_all(extensions.join("synthetic-v4-full")).unwrap();
         fs::write(
             extensions.join("synthetic-v4-full/manifest.json"),
@@ -5037,6 +5210,20 @@ mod tests {
             graph["edges"]["panel.tsx"]["powermove/hooks"],
             "runtime:powermove/hooks"
         );
+        // Allow Full Access: the host reads trust again, without a relaunch.
+        let root = fixture._root.path();
+        let marker: Value = serde_json::from_slice(
+            &fs::read(root.join("extensions/synthetic-v4-full/.powermove-store.json")).unwrap(),
+        )
+        .unwrap();
+        crate::provenance::trust(root, "synthetic-v4-full", &marker).unwrap();
+        reload_all("synthetic-v4-full");
+        fixture.until("full access reaches the host", |host| {
+            host.surfaces()
+                .iter()
+                .any(|s| s["id"] == "synthetic-v4-full" && s["graph"].get("confined").is_none())
+        });
+        assert_eq!(fixture.health("synthetic-v4-full"), "ok");
     }
     #[test]
     fn settings_toggles_and_disk_edits_reach_the_live_realm() {

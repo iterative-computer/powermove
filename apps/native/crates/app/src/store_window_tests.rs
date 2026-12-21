@@ -1,7 +1,7 @@
 //! Window ▸ Store against a fixture Store on this Mac that follows the
 //! registry's wire contract (packages/registry/src/wire) and signs its
 //! releases with a test key, driven by clicks as a person would.
-use crate::store_window::{Page, Services, StoreWindow};
+use crate::store_window::{Load, Page, Services, StoreWindow};
 use pm_services::surfaces::store::KINDS;
 use ed25519_dalek::{Signer, SigningKey};
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -223,6 +223,11 @@ fn signed(release: &Release) -> (SignedRelease, Vec<u8>) {
 /// A release as the Store keeps it in Git: its commit (after the release
 /// before it in its listing), its tree, and its objects as `/objects`
 /// frames them.
+/// A fixture release's files and commit, as the Store serves them.
+pub fn release_files(id: &str) -> (Vec<(String, Vec<u8>)>, String) {
+    let release = RELEASES.iter().find(|r| r.0 == id).unwrap();
+    (files(release), git(release).0)
+}
 fn git(release: &Release) -> (String, String, Vec<u8>) {
     use pm_services::surfaces::publish_tree::{self, Input, Kind};
     let inputs: Vec<Input> = files(release)
@@ -716,7 +721,8 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                     let (commit, tree, _) = git(r);
                     json(
                         json!({"id":r.0,"repoId":r.1,"version":r.4,"commitSha":commit,"treeSha":tree,
-                        "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"manifest":{"id":r.2}}),
+                        "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"manifest":{"id":r.2},
+                        "handle":"fixture","slug":r.2}),
                     )
                 }
                 Some((release, "signature")) => {
@@ -1332,8 +1338,50 @@ fn kinds_and_search_narrow_the_catalog() {
     view.update(cx, |v, cx| v.set_query("glow", cx));
     settle(&view, cx, "search", |v| cx_rows(v) == ["soft-glow"]);
     assert!(cx.debug_bounds("store-row-soft-glow").is_some());
+    assert!(cx.debug_bounds("store-count").is_some());
     view.update(cx, |v, cx| v.set_query("nothing like it", cx));
     settle(&view, cx, "no results", |v| cx_rows(v).is_empty());
+    // "No extensions found." says it: no "0 extensions" above it.
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-count").is_none());
+}
+/// A first install the Store counted shows at once in every copy of its
+/// listing, not after the cached pages expire.
+#[::core::prelude::v1::test]
+fn a_counted_install_shows_at_once() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves));
+    let counts = |v: &StoreWindow, repo: &str| -> Vec<u64> {
+        let Load::Ready(shelves) = &v.shelves else { return vec![] };
+        shelves
+            .iter()
+            .flat_map(|s| &s.listings)
+            .filter(|l| l.repo_id == repo)
+            .map(|l| l.install_count)
+            .collect()
+    };
+    let (repo, before) = view.read_with(cx, |v, _| {
+        let Load::Ready(shelves) = &v.shelves else { unreachable!() };
+        let listing = &shelves[0].listings[0];
+        (listing.repo_id.clone(), counts(v, &listing.repo_id))
+    });
+    assert!(!before.is_empty());
+    view.update(cx, |v, _| v.counted_install(&repo));
+    let after = view.read_with(cx, |v, _| counts(v, &repo));
+    assert_eq!(after, before.iter().map(|n| n + 1).collect::<Vec<_>>());
+    // Its page, too: the count there is the page's own copy.
+    let glow = pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+    view.update(cx, |v, cx| v.open_detail(glow, cx));
+    settle(&view, cx, "detail", |v| v.detail.as_ref().is_some_and(|d| ready(&d.1)));
+    let page = |v: &StoreWindow| match &v.detail {
+        Some((_, Load::Ready(detail))) => detail.listing.install_count,
+        _ => unreachable!(),
+    };
+    let before = view.read_with(cx, |v, _| page(v));
+    view.update(cx, |v, _| v.counted_install(GLOW_REPO));
+    assert_eq!(view.read_with(cx, |v, _| page(v)), before + 1);
 }
 fn cx_rows(v: &StoreWindow) -> Vec<String> {
     v.rows_for_tests()
@@ -1585,6 +1633,8 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         .map(|r| r.0)
         .collect();
     assert_eq!(rows[0], "Check for Updates", "{rows:?}");
+    // Edited here, it can be published as the person's own version.
+    assert_eq!(rows[1], "Publish Your Version…", "{rows:?}");
     assert_eq!(rows[rows.len() - 2..], ["", "Uninstall…"], "{rows:?}");
     assert!(
         !rows.iter().any(|r| r.starts_with("Turn")),
@@ -1595,6 +1645,119 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         "closed unchosen"
     );
     assert!(running(&f));
+}
+
+/// An install that couldn't start says so where it's listed, in plain
+/// words, with the way to its details; and Made by You reads this Mac again
+/// each time it's shown.
+#[::core::prelude::v1::test]
+fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            permissions: Some(&[]),
+        },
+    )
+    .unwrap();
+    {
+        use pm_compat_runner::StoreAuthority;
+        let kernel = f.kernel.as_ref();
+        let mut entry = kernel.state().extensions["soft-glow"].clone();
+        if let Some(source) = entry.source.as_object_mut() {
+            source.insert(
+                "hostRecord",
+                pm_model::json::parse(
+                    r#"{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Store registration backend not attached for this kind\\\")\")"}}"#,
+                )
+                .unwrap(),
+            );
+        }
+        kernel
+            .transact(pm_kernel::state::StateTransaction {
+                ops: vec![pm_kernel::state::StateOp::Extension(entry)],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-details-soft-glow");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.start_problem("soft-glow")).as_deref(),
+        Some("It uses something Store extensions can’t do yet.")
+    );
+    // Made by You: a folder added since the window opened is listed when
+    // the page is shown again.
+    let folder = profile.join("extensions/made-later");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"made-later","name":"Made Later","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
+    settle(&view, cx, "made by you", |v| {
+        v.yours.iter().any(|item| item.id == "made-later")
+    });
+    shown(cx, "store-yours-made-later");
+    // What an action said floats over the page's foot: nothing under it moves.
+    let before = cx.debug_bounds("store-yours-made-later").unwrap();
+    view.update(cx, |v, cx| {
+        v.message = Some("Made Later is ready in Made by You.".into());
+        cx.notify();
+    });
+    shown(cx, "store-message");
+    assert_eq!(cx.debug_bounds("store-yours-made-later").unwrap(), before);
+    // Back from a page opened over Made by You reads this Mac again too.
+    let glow = pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+    view.update(cx, |v, cx| v.open_detail(glow, cx));
+    let folder = profile.join("extensions/made-on-back");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"made-on-back","name":"Made On Back","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    view.update(cx, |v, cx| v.back(cx));
+    settle(&view, cx, "made by you after back", |v| {
+        v.yours.iter().any(|item| item.id == "made-on-back")
+    });
+}
+
+/// The Safety row's permissions open on a press and stay open until
+/// pressed again; hovering only peeks.
+#[::core::prelude::v1::test]
+fn the_permissions_popover_opens_on_a_press_and_stays() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
+    click(cx, "store-row-soft-glow");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    click(cx, "store-trust-info");
+    let back = cx.debug_bounds("store-back").expect("breadcrumb");
+    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-trust-popover").is_some(), "pinned");
+    click(cx, "store-trust-info");
+    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-trust-popover").is_none(), "closed again");
 }
 
 /// PM-503: Turn Off / Turn On (the card menu's rows, the switch) never waits
@@ -1698,7 +1861,7 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
     });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
-        Some("This release isn't the one the Store page offered, so it wasn't installed.")
+        Some("Couldn’t update Soft Glow. This release isn't the one the Store page offered, so it wasn't installed.")
     );
     assert!(!profile.join("extensions/.archive").exists());
     let manifest =
@@ -1936,7 +2099,8 @@ fn the_storefront_last_seen_draws_at_once_and_stays_up_offline() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(cx.debug_bounds("store-retry").is_none());
+    // The storefront stays; under it, the one offline state with Try Again.
+    shown(cx, "store-retry");
     assert_eq!(view.read_with(cx, |v, _| shelf_titles(v)), Some(seen));
 }
 
@@ -2478,16 +2642,15 @@ fn capture_store_redesign() {
         });
     }
 
-    for (name, failed, in_list, progress) in [
-        ("store-redesign-publish-open", false, false, false),
-        ("store-redesign-publish-list-preview", false, true, false),
-        ("store-redesign-publish-check-expanded", true, false, false),
-        ("store-redesign-publishing", false, false, true),
+    for (name, failed, progress) in [
+        ("store-redesign-publish-open", false, false),
+        ("store-redesign-publish-check-expanded", true, false),
+        ("store-redesign-publishing", false, true),
     ] {
         capture(name, |_, cx| {
             cx.new(|cx| {
                 let mut view = StoreWindow::new(services(&f, false), pm_shell::tokens(), cx);
-                view.store_capture_publish(failed, in_list, progress);
+                view.store_capture_publish(failed, progress);
                 view
             })
         });
@@ -2620,7 +2783,7 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
         let mut tokens = pm_shell::tokens();
         tokens.accessibility.reduce_motion = true;
         v.set_tokens(tokens, cx);
-        v.store_capture_publish(true, false, false);
+        v.store_capture_publish(true, false);
         cx.notify();
     });
     cx.run_until_parked();

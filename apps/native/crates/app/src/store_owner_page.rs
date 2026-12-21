@@ -152,7 +152,7 @@ impl StoreWindow {
             .flex()
             .items_center()
             .gap(px(t.space.lg))
-            .child(self.icon_well(&listing.repo_id, icon, self.hero_size()))
+            .child(self.icon_well(&listing.slug, icon, self.hero_size()))
             .child(
                 div()
                     .flex()
@@ -215,7 +215,6 @@ impl StoreWindow {
                 }));
         Some(div().flex().flex_col().gap(px(t.space.xl))
             .children(banner)
-            .children(self.message_line(cx))
             .child(head)
             .child(self.kit().separator())
             .child(stats)
@@ -374,7 +373,15 @@ impl StoreWindow {
                             .justify_end()
                             .w(px(t.metrics.value_column))
                             .child(if release.withdrawn {
+                                // Set as the quiet Withdraw button's label is,
+                                // so the column's words line up.
                                 div()
+                                    .debug_selector(|| "store-withdrawn".into())
+                                    .flex()
+                                    .items_center()
+                                    .h(px(t.metrics.control))
+                                    .px(px(t.space.md))
+                                    .text_role(t, Text::Label)
                                     .text_color(rgb(t.colors.muted))
                                     .child("Withdrawn")
                                     .into_any_element()
@@ -503,10 +510,12 @@ impl StoreWindow {
             vec![
                 value("name", "Name", &listing.name),
                 value("tagline", "Tagline", &listing.tagline),
-                value(
+                // Several lines, as the publish form's About.
+                Field::new(
                     "about",
                     "About",
-                    detail.about.as_deref().unwrap_or_default(),
+                    NativePiece::TextArea,
+                    vec![detail.about.clone().unwrap_or_default()],
                 ),
             ],
             "Save",

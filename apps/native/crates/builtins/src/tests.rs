@@ -5752,6 +5752,18 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
                     )
                     .unwrap(),
                 }),
+                // A Store install that failed before its window ever ran it.
+                pm_kernel::state::StateOp::Extension(pm_kernel::state::ExtensionEntry {
+                    id: "com.example.store".into(),
+                    installed: true,
+                    enabled: true,
+                    version: "1.0.0".into(),
+                    source: pm_model::json::parse(
+                        r#"{"hostRecord":{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Uncaught Error: ctx.fs is not available\\\")\")"}},
+                            "storeHostV1":{"active":{"manifest":{"name":"Store Glow","contributes":["keybindings","palette"]}}}}"#,
+                    )
+                    .unwrap(),
+                }),
             ],
         })
         .wait()
@@ -5783,6 +5795,12 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
     );
     assert_eq!(listed("com.example.glow")["canArchive"], true);
     assert_eq!(listed("builtin.panel")["canArchive"], false);
+    // Its admitted name, friendly kinds and one plain sentence: never the id
+    // or the runtime's wrapper.
+    let store = listed("com.example.store");
+    assert_eq!(store["name"], "Store Glow");
+    assert_eq!(store["includes"], json!(["Shortcuts", "Command palette"]));
+    assert_eq!(store["attentionError"], "ctx.fs is not available.");
     // Its folder can't be reached (an unmounted volume): listed, and said so.
     assert_eq!(
         listed("com.example.away")["about"],

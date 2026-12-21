@@ -461,6 +461,16 @@ fn write_marker(staging: &Path, repo: &str, release: &str, publisher: &str) -> s
         json!({"repoId":repo,"releaseId":release,"publisher":publisher}).to_string(),
     )
 }
+/// The Store couldn't be reached (the transport's own words, a timeout):
+/// said the way every Store page says it. Limits keep their own reason.
+fn unreachable_store(error: Error) -> Error {
+    match error {
+        Error::Host(_) => {
+            Error::Host("Can’t reach the Store. Check your connection and try again.".into())
+        }
+        other => other,
+    }
+}
 fn host(error: impl std::fmt::Display) -> Error {
     Error::Host(error.to_string())
 }
@@ -830,7 +840,9 @@ fn uninstall_held(
             Ok(())
         }
         None => Ok(()),
-    })
+    })?;
+    crate::provenance::forget_trust(profile, id)
+        .map_err(|_| Error::Host("Powermove couldn’t forget its full access.".into()))
 }
 /// The history a deletion ends with: the extension is gone.
 fn deleted(folder: &Path, id: &str) -> After {
@@ -915,7 +927,7 @@ pub fn install_from(
         &format!("{base}/v1/store/releases/{release_id}/signature?api={STORE_API}"),
         MAX_ENVELOPE,
         30,
-    )?;
+    ).map_err(unreachable_store)?;
     if envelope.status != 200 {
         return Err(Error::Host(
             "This release has no signed envelope, so it can't be verified.".into(),
@@ -928,7 +940,7 @@ pub fn install_from(
         &format!("{base}/v1/store/releases/{release_id}/tar?api={STORE_API}"),
         MAX_ARCHIVE,
         120,
-    )?;
+    ).map_err(unreachable_store)?;
     if archive.status != 200 {
         return Err(Error::Host("The release archive is unavailable.".into()));
     }
@@ -979,7 +991,7 @@ fn release_record(origin: &'static str, release: &str) -> Result<serde_json::Val
         &format!("{base}/v1/store/releases/{release}?api={STORE_API}"),
         1 << 20,
         30,
-    )?)
+    ).map_err(unreachable_store)?)
 }
 /// A release's git objects as the Store sends them (`None`: this Store
 /// doesn't serve them).
@@ -990,7 +1002,7 @@ fn fetch_objects(origin: &'static str, release: &str) -> Result<Option<Vec<u8>>>
         &format!("{base}/v1/store/releases/{release}/objects?api={STORE_API}"),
         MAX_ARCHIVE,
         120,
-    )?;
+    ).map_err(unreachable_store)?;
     match response.status {
         200 => Ok(Some(response.body)),
         404 => Ok(None),
@@ -1052,7 +1064,7 @@ fn install_registered(
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
         },
         net::Reach::Origin(origin),
-    )?)?;
+    ).map_err(unreachable_store)?)?;
     let owner = &versions["items"][0];
     if text(owner, "repoId") != request.repo || text(owner, "state") != "ok" {
         return Err(mismatch());
@@ -1072,7 +1084,7 @@ fn install_registered(
             &format!("{base}/v1/store/releases/{}/tar?api={STORE_API}", request.release),
             MAX_ARCHIVE,
             120,
-        )?;
+        ).map_err(unreachable_store)?;
         if archive.status != 200 {
             return Err(Error::Host("The release archive is unavailable.".into()));
         }
@@ -1082,7 +1094,8 @@ fn install_registered(
         if verified.manifest().version != request.version {
             return Err(mismatch());
         }
-        return commit(Some(origin), kernel, profile, namespace, request, &verified);
+        let installed = commit(Some(origin), kernel, profile, namespace, request, &verified);
+        return remember_publisher(profile, request.extension, owner, installed);
     };
     let objects = release_objects(&frames, &release)?;
     let files = objects
@@ -1096,9 +1109,21 @@ fn install_registered(
     if verified.manifest().version != request.version {
         return Err(mismatch());
     }
-    commit_git(
+    let installed = commit_git(
         origin, kernel, profile, namespace, request, &verified, &objects,
-    )
+    );
+    remember_publisher(profile, request.extension, owner, installed)
+}
+/// Who the person installed it from, as the Store names them (`@handle`),
+/// for Settings › Extensions. Best effort: the install stands without it.
+fn remember_publisher<T>(profile: &Path, id: &str, owner: &serde_json::Value, installed: Result<T>) -> Result<T> {
+    let handle = text(owner, "handle");
+    if installed.is_ok() && !handle.is_empty() {
+        let _ = crate::provenance::change(profile, |record| {
+            record[id]["publisherHandle"] = json!(handle);
+        });
+    }
+    installed
 }
 
 /// Ties an extension whose history doesn't know its Store release yet to
@@ -2822,7 +2847,8 @@ mod tests {
         }
         /// Item 1: full access and saved data belong to one publisher's
         /// code: another publisher's release under the same id gets
-        /// neither, and the first publisher's come back with it.
+        /// neither. Saved data comes back with the first publisher; full
+        /// access ends with the install it was given to.
         #[test]
         fn trust_and_saved_data_stay_with_their_publisher() {
             let root = tempfile::tempdir().unwrap();
@@ -2926,7 +2952,8 @@ mod tests {
                 &trust,
             )
             .unwrap();
-            assert_eq!(trust_of(), "store-trusted");
+            assert_eq!(trust_of(), "store");
+            assert_eq!(crate::provenance::read(&profile)[ID].get("trustedPublisher"), None);
             assert_eq!(storage(&kernel).as_deref(), Some(r#"{"k":"a"}"#));
         }
         /// Item 1: full access saved before it was tied to a publisher is

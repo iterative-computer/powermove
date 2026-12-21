@@ -85,6 +85,18 @@ pub fn trust(profile: &Path, id: &str, marker: &Value) -> std::io::Result<()> {
         }
     })
 }
+/// Full access ends with the install: a later install of the same id asks again.
+pub fn forget_trust(profile: &Path, id: &str) -> std::io::Result<()> {
+    const KEYS: [&str; 2] = ["trustedPublisher", "trusted"];
+    if !KEYS.iter().any(|key| read(profile)[id].get(key).is_some()) {
+        return Ok(());
+    }
+    change(profile, |record| {
+        if let Some(entry) = record.get_mut(id).and_then(Value::as_object_mut) {
+            KEYS.iter().for_each(|key| drop(entry.remove(*key)));
+        }
+    })
+}
 /// After an install from listing `repo` by `publisher`: full access given to
 /// the shipped app's install from the same listing (one listing has one
 /// owner) follows it to its publisher. Nothing else carries over.

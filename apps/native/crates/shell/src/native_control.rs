@@ -249,8 +249,51 @@ define_class!(
             }
             centered_text_rect(rect, self.font())
         }
+        /// The field editor takes the rect the text draws in (after the
+        /// magnifier, centred): unbezeled, AppKit gave it the whole field and
+        /// typed text sat over the magnifier.
+        #[unsafe(method(editWithFrame:inView:editor:delegate:event:))]
+        fn edit_with_frame(
+            &self,
+            rect: NSRect,
+            view: &NSView,
+            editor: &NSText,
+            delegate: Option<&AnyObject>,
+            event: Option<&NSEvent>,
+        ) {
+            let rect = self.editing_rect(rect);
+            unsafe {
+                let _: () = msg_send![super(self), editWithFrame: rect, inView: view,
+                    editor: editor, delegate: delegate, event: event];
+            }
+        }
+        #[unsafe(method(selectWithFrame:inView:editor:delegate:start:length:))]
+        fn select_with_frame(
+            &self,
+            rect: NSRect,
+            view: &NSView,
+            editor: &NSText,
+            delegate: Option<&AnyObject>,
+            start: isize,
+            length: isize,
+        ) {
+            let rect = self.editing_rect(rect);
+            unsafe {
+                let _: () = msg_send![super(self), selectWithFrame: rect, inView: view,
+                    editor: editor, delegate: delegate, start: start, length: length];
+            }
+        }
     }
 );
+impl PMCenteredSearchFieldCell {
+    fn editing_rect(&self, rect: NSRect) -> NSRect {
+        if self.isBezeled() || self.isBordered() {
+            return rect;
+        }
+        let text: NSRect = unsafe { msg_send![super(self), searchTextRectForBounds: rect] };
+        centered_text_rect(text, self.font())
+    }
+}
 
 define_class!(
     /// `NSSearchField` with [`PMCenteredSearchFieldCell`] as its cell.

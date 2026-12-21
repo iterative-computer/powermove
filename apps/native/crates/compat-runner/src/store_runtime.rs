@@ -521,6 +521,7 @@ pub fn store_method_policy() -> pm_store_host::Result<MethodPolicy> {
         "storage.set",
         "storage.delete",
         "commands.run",
+        "keybindings.unbind",
         "panels.open",
         "panels.close",
         "panels.refresh",
@@ -844,6 +845,95 @@ mod tests {
                 .provider("commands", "synthetic-store.calculate")
                 .is_none()
         );
+        assert!(dispatch.failures().is_empty());
+    }
+    /// The audit's blocker: an extension that binds a key, contributes a menu
+    /// or a palette provider, or sets import defaults starts confined, and
+    /// its binding names its own command in the realm's chord form.
+    #[test]
+    fn every_contribution_kind_starts_confined_and_bindings_reach_the_kernel() {
+        let (kernel, original, _, init) = fixture();
+        let dispatch = Arc::new(
+            crate::KernelStoreDispatch::new(
+                pm_kernel::tx::Writer {
+                    realm: 72,
+                    generation: 1,
+                },
+                original.session.clone(),
+            )
+            .unwrap(),
+        );
+        let host = Arc::new(StoreRuntimeHost::new(
+            kernel.clone(),
+            "synthetic-project".into(),
+            original.session.clone(),
+            store_method_policy().unwrap(),
+            dispatch.clone(),
+        ));
+        let executable = std::env::var_os("PM_STORE_HELPER_BIN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("pm-store-helper")
+            });
+        let runner =
+            StoreCompatRunner::new(&executable, host.clone(), crate::STORE_BUNDLE, &init).unwrap();
+        let result = runner
+            .activate(
+                "var ExtCheckModule={async default(api){
+                api.commands.register({id:`${api.id}.apply`,label:'Apply',run:()=>1});
+                api.keybindings.bind({key:'Shift+Option+E',command:`${api.id}.apply`});
+                api.keybindings.bind({key:'cmd+k',command:'apply'});
+                api.palette.registerProvider(()=>[]);
+                api.menus.contribute('panel:context',()=>[]);
+                api.status.register({id:'state',text:()=>'Ready'});
+                api.theme.register({id:'dusk',name:'Dusk',tokens:{}});
+                api.effects.register({id:'soft',name:'Soft'});
+                api.media.registerImportDefaults({anchor:{x:0.5,y:1}});
+                api.events.on('project:changed',()=>{});}}",
+            )
+            .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        let bindings = || {
+            let kernel = kernel.lock().unwrap();
+            kernel
+                .state()
+                .registries
+                .get("keybindings")
+                .into_iter()
+                .flatten()
+                .map(|entry| pm_model::json::to_canonical_string(&entry.definition))
+                .collect::<Vec<_>>()
+        };
+        let all = bindings().join(",");
+        assert!(
+            all.contains(r#""chord":"alt+shift+e""#)
+                && all.contains(r#""command":"synthetic-store.apply""#)
+                && all.contains(r#"cmd+k::synthetic-store.apply""#),
+            "{all}"
+        );
+        for registry in ["palette", "menus", "status", "themes", "effects", "services"] {
+            let kernel = kernel.lock().unwrap();
+            assert!(
+                kernel.state().registries.get(registry).is_some_and(|r| !r.is_empty()),
+                "{registry}"
+            );
+        }
+        runner
+            .eval("__storeCheck.api.keybindings.unbind('cmd+k')")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bindings().len() != 1 {
+            assert!(Instant::now() < deadline, "{:?}", bindings());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        runner.dispose().unwrap();
+        assert!(bindings().is_empty());
         assert!(dispatch.failures().is_empty());
     }
     #[test]

@@ -51,7 +51,7 @@ impl Controller {
                     move |cx| {
                         let _ = this.update(cx, |v, cx| {
                             if let Some(store) = v.store.clone() {
-                                store.update(cx, |store, cx| store.show_made_library(cx));
+                                store.update(cx, |store, cx| store.set_page(crate::store_window::Page::MadeByYou, cx));
                             }
                             v.note(
                                 "Extension created. Find it in Store Library under Made by You."
