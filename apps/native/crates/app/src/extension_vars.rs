@@ -32,6 +32,9 @@ pub(crate) fn values(
     service: &str,
     items: &Items,
 ) -> BTreeMap<String, String> {
+    if !older_values_apply(profile, id) {
+        return BTreeMap::new();
+    }
     let Some(file) = env_key(profile, id).and_then(|key| env_file(&key)) else {
         return BTreeMap::new();
     };
@@ -56,14 +59,42 @@ pub(crate) fn values(
     values
 }
 
+/// Who the settings saved for Store extension `id` belong to: the publisher
+/// of the release in its folder. Settings are kept per publisher, so another
+/// publisher's release under the same id never sees them.
+fn publisher(profile: &Path, id: &str) -> Option<String> {
+    if !pm_compat_runner::manifest::extension_id(id) {
+        return None;
+    }
+    let marker = pm_compat_runner::store_host::marker(&profile.join("extensions").join(id))?;
+    pm_compat_runner::provenance::publisher(&marker)
+}
+
+/// Whether settings saved before they were tied to a publisher are for the
+/// extension in `id`'s folder now: always for one made on this Mac; for a
+/// Store release, only if its publisher is the one they were tied to.
+fn older_values_apply(profile: &Path, id: &str) -> bool {
+    publisher(profile, id).is_none_or(|publisher| {
+        pm_compat_runner::provenance::owns_older_values(
+            &pm_compat_runner::provenance::read(profile),
+            id,
+            &publisher,
+        )
+    })
+}
+
 /// Keychain keys for Store settings written on this Mac. The profile hash
-/// keeps Scratch and the normal library from sharing each other's values.
-fn store_account(profile: &Path, id: &str) -> String {
+/// keeps Scratch and the normal library from sharing each other's values;
+/// the publisher's keeps one publisher's from another's under the same id.
+fn store_account(profile: &Path, id: &str, publisher: Option<&str>) -> String {
     let profile = profile
         .canonicalize()
         .unwrap_or_else(|_| profile.to_owned());
     let digest = blake3::hash(profile.as_os_str().as_encoded_bytes());
-    format!("store:{digest}:{id}")
+    match publisher {
+        Some(publisher) => format!("store:{digest}:{id}:{}", blake3::hash(publisher.as_bytes())),
+        None => format!("store:{digest}:{id}"),
+    }
 }
 
 pub(crate) fn store_values(
@@ -72,9 +103,21 @@ pub(crate) fn store_values(
     service: &str,
     items: &Items,
 ) -> BTreeMap<String, String> {
-    items(service, &store_account(profile, id))
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    let read = |account: String| -> BTreeMap<String, String> {
+        items(service, &account)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    };
+    let publisher = publisher(profile, id);
+    let mut values = if older_values_apply(profile, id) {
+        read(store_account(profile, id, None))
+    } else {
+        BTreeMap::new()
+    };
+    if publisher.is_some() {
+        values.extend(read(store_account(profile, id, publisher.as_deref())));
+    }
+    values
 }
 
 pub(crate) fn save_store_values(
@@ -82,14 +125,34 @@ pub(crate) fn save_store_values(
     id: &str,
     values: Vec<(String, String)>,
 ) -> Result<(), String> {
+    let service = own_service();
+    save_with(
+        profile,
+        id,
+        values,
+        |account| crate::cloud::keychain::read(&service, account).map_err(drop),
+        |account, bytes| crate::cloud::keychain::write(&service, account, bytes).map_err(drop),
+    )?;
+    pm_compat_runner::host::reload_all(id);
+    Ok(())
+}
+
+/// Saves `values` for `id` under its publisher's account, through `read` and
+/// `write` (the Keychain in the app).
+fn save_with(
+    profile: &Path,
+    id: &str,
+    values: Vec<(String, String)>,
+    read: impl Fn(&str) -> Result<Option<Vec<u8>>, ()>,
+    write: impl Fn(&str, &[u8]) -> Result<(), ()>,
+) -> Result<(), String> {
     static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITES
         .lock()
         .map_err(|_| "Powermove couldn’t save extension settings.")?;
-    let service = own_service();
-    let account = store_account(profile, id);
-    let read = crate::cloud::keychain::read(&service, &account)
-        .map_err(|_| "Powermove couldn’t open extension settings in Keychain.")?;
+    let account = store_account(profile, id, publisher(profile, id).as_deref());
+    let read =
+        read(&account).map_err(|()| "Powermove couldn’t open extension settings in Keychain.")?;
     let mut saved: BTreeMap<String, String> = match read {
         Some(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| "Powermove couldn’t read extension settings.")?,
@@ -98,9 +161,8 @@ pub(crate) fn save_store_values(
     saved.extend(values);
     let bytes =
         serde_json::to_vec(&saved).map_err(|_| "Powermove couldn’t read extension settings.")?;
-    crate::cloud::keychain::write(&service, &account, &bytes)
-        .map_err(|_| "Powermove couldn’t save extension settings in Keychain.")?;
-    pm_compat_runner::host::reload_all(id);
+    write(&account, &bytes)
+        .map_err(|()| "Powermove couldn’t save extension settings in Keychain.")?;
     Ok(())
 }
 
@@ -312,5 +374,75 @@ mod tests {
             Some("sk-production")
         );
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// Settings saved for one publisher's release never reach another
+    /// publisher's under the same id; ones saved before settings were kept
+    /// per publisher stay with the publisher installed when they were tied.
+    #[test]
+    fn settings_belong_to_the_publisher_they_were_saved_for() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let folder = root.join("extensions/glow");
+        fs::create_dir_all(&folder).unwrap();
+        let install = |publisher: &str| {
+            fs::write(
+                folder.join(pm_compat_runner::store_host::STORE_MARKER),
+                serde_json::json!({"publisher": publisher, "repoId": "r"}).to_string(),
+            )
+            .unwrap();
+        };
+        let keychain: &'static std::sync::Mutex<BTreeMap<String, Vec<u8>>> =
+            Box::leak(Box::default());
+        let older = |values: &[(&str, &str)]| {
+            let map: BTreeMap<_, _> = values.iter().copied().collect();
+            keychain.lock().unwrap().insert(
+                store_account(root, "glow", None),
+                serde_json::to_vec(&map).unwrap(),
+            );
+        };
+        let items = |_: &str, account: &str| keychain.lock().unwrap().get(account).cloned();
+        let save = |values: &[(&str, &str)]| {
+            save_with(
+                root,
+                "glow",
+                values
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                |account| Ok(keychain.lock().unwrap().get(account).cloned()),
+                |account, bytes| {
+                    keychain
+                        .lock()
+                        .unwrap()
+                        .insert(account.to_owned(), bytes.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        let read = || store_values(root, "glow", "svc", &items);
+        let pairs = |values: &[(&str, &str)]| -> BTreeMap<String, String> {
+            values
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+
+        install("alice");
+        older(&[("API_KEY", "alice-old")]);
+        pm_compat_runner::provenance::migrate(root);
+        assert_eq!(read(), pairs(&[("API_KEY", "alice-old")]));
+        save(&[("MODEL", "a")]);
+        assert_eq!(read(), pairs(&[("API_KEY", "alice-old"), ("MODEL", "a")]));
+
+        install("mallory");
+        pm_compat_runner::provenance::migrate(root);
+        assert_eq!(read(), BTreeMap::new(), "another publisher sees nothing");
+        save(&[("MODEL", "m")]);
+        assert_eq!(read(), pairs(&[("MODEL", "m")]));
+
+        install("alice");
+        assert_eq!(read(), pairs(&[("API_KEY", "alice-old"), ("MODEL", "a")]));
     }
 }

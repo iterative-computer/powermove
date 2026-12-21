@@ -1447,6 +1447,34 @@ impl Backend {
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            // History (its versions, read by the app when the page opens)
+            // and Restore… (the app asks first) are the app's.
+            Some("extension.history") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionHistory.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("extension.restore") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                let version = action["version"]
+                    .as_str()
+                    .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or("Extension version")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionRestore.{version}.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             // Mods (S105): Show in Finder and Delete… are the app's (Finder,
             // a confirmation, then the archive), for what the row allows.
             Some(kind @ ("extension.finder" | "extension.archive")) => {

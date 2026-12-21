@@ -13,11 +13,13 @@ use std::{
 pub mod adapter;
 pub mod compile;
 pub mod discovery;
+pub mod ext_write;
 pub mod files;
 pub mod host;
 mod image;
 pub mod manifest;
 pub mod net;
+pub mod provenance;
 mod recorder;
 mod store_dispatch;
 pub mod store_host;

@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, ops::Range};
 const MAX_EDITS: usize = 2_000;
 
 /// `ours` and `theirs` merged against `base`, or the paths that clash.
-pub(crate) fn files(
+pub fn files(
     base: &Files,
     ours: &Files,
     theirs: &Files,
@@ -50,6 +50,8 @@ pub(crate) fn files(
             }
         }
     }
+    // Two names this Mac takes for one (`Note.ts` here, `note.ts` there).
+    clashes.extend(crate::case_clashes(out.keys().map(String::as_str)));
     if clashes.is_empty() {
         Ok(out)
     } else {

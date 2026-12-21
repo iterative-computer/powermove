@@ -28,6 +28,10 @@ pub struct Prepared {
     inputs: Vec<Input>,
     /// The repository and its latest commit, when updating a listing.
     existing: Option<(String, Option<String>)>,
+    /// The Store release a fork started from (its id and commit), named by
+    /// its manifest's `forkedFrom`, on its first publish: the new listing's
+    /// first commit descends from it.
+    origin: Option<(String, String)>,
 }
 /// The frozen release a confirmation names.
 pub struct Frozen {
@@ -265,49 +269,25 @@ fn manifest_of(inputs: &[Input]) -> Option<Value> {
         .and_then(|i| serde_json::from_slice(&i.bytes).ok())
 }
 pub(crate) fn provenance(profile: &Path) -> Value {
-    std::fs::read(profile.join("extensions-provenance.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| json!({}))
+    pm_compat_runner::provenance::read(profile)
 }
-fn change_provenance(profile: &Path, change: impl FnOnce(&mut Value)) -> std::io::Result<()> {
-    use std::io::Write as _;
-    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = WRITES
-        .lock()
-        .map_err(|_| std::io::Error::other("extension provenance is busy"))?;
-    let path = profile.join("extensions-provenance.json");
-    let mut value = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(error),
-    };
-    if !value.is_object() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid extension provenance",
-        ));
-    }
-    change(&mut value);
-    let mut file = tempfile::NamedTempFile::new_in(profile)?;
-    serde_json::to_writer_pretty(&mut file, &value)?;
-    file.flush()?;
-    file.persist(path)?;
-    Ok(())
-}
+use pm_compat_runner::provenance::change as change_provenance;
 
 pub(crate) fn trust_store_extension(profile: &Path, id: &str) -> Result<(), String> {
     if !pm_compat_runner::manifest::extension_id(id) {
         return Err("That extension isn’t on this Mac.".into());
     }
     let folder = open_folder(profile, id)?;
-    open_at(
+    let marker = open_at(
         &folder,
         &name(pm_compat_runner::store_host::STORE_MARKER).map_err(|_| UNREADABLE)?,
         libc::O_RDONLY | libc::O_NONBLOCK,
     )
-    .map_err(|_| "That Store extension isn’t on this Mac.")?;
-    change_provenance(profile, |record| record[id]["trusted"] = json!(true))
+    .ok()
+    .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
+    .ok_or("That Store extension isn’t on this Mac.")?;
+    // Full access goes to this publisher's code, never to the id.
+    pm_compat_runner::provenance::trust(profile, id, &marker)
         .map_err(|_| "Powermove couldn’t save your choice.".to_owned())?;
     pm_compat_runner::host::reload_all(id);
     Ok(())
@@ -392,6 +372,10 @@ pub fn prepare(
                 .or_else(|| d["releases"][0]["version"].as_str())
         })
         .map(str::to_owned);
+    let origin = match &detail {
+        None => store_origin(http, &manifest)?,
+        Some(_) => None,
+    };
     publish_tree::snapshot(&inputs).map_err(|(p, path)| p.text(&path))?;
     let checks = check(&inputs, &manifest);
     let plan = Plan {
@@ -438,7 +422,60 @@ pub fn prepare(
         root,
         inputs,
         existing,
+        origin,
     })
+}
+/// The Store release a manifest's `forkedFrom` (`handle/id@version`) names:
+/// its id and commit. `None` for an extension that isn't a Store fork.
+fn store_origin(http: &mut Http, manifest: &Value) -> Result<Option<(String, String)>, String> {
+    let Some((origin, version)) = manifest["forkedFrom"]
+        .as_str()
+        .and_then(|from| from.rsplit_once('@'))
+        .filter(|(_, version)| pm_compat_runner::store_install::release_version(version).is_some())
+    else {
+        return Ok(None);
+    };
+    let Some((handle, slug)) = origin.split_once('/') else {
+        return Ok(None);
+    };
+    let named = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if !named(handle) || !named(slug) {
+        return Ok(None);
+    }
+    let missing = || {
+        format!(
+            "This extension started from {handle}/{slug} {version}, which isn’t on the Store. Fix forkedFrom in manifest.json and try again."
+        )
+    };
+    let api = pm_services::store::EXTENSION_API;
+    let detail = http
+        .call(
+            "GET",
+            &format!("/v1/store/x/{handle}/{slug}?api={api}"),
+            None,
+            false,
+        )
+        .map_err(|e| match e.code {
+            pm_services::ServiceErrorCode::NotFound => missing(),
+            _ => "Can’t reach the Store. Check your connection and try again.".into(),
+        })?;
+    detail["releases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|release| release["version"] == version)
+        .and_then(|release| {
+            Some((
+                release["id"].as_str()?.to_owned(),
+                release["commitSha"].as_str()?.to_owned(),
+            ))
+        })
+        .map(Some)
+        .ok_or_else(missing)
 }
 pub(crate) fn local_tree_changed(profile: &Path, id: &str, published_tree: &str) -> bool {
     open_folder(profile, id)
@@ -566,7 +603,10 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
     }
     let snap = publish_tree::snapshot(&inputs).map_err(|(p, path)| p.text(&path))?;
     let coordinate = prepared.plan.coordinate.clone();
-    let parent = prepared.existing.as_ref().and_then(|e| e.1.as_deref());
+    let parent = match &prepared.existing {
+        Some(existing) => existing.1.as_deref(),
+        None => prepared.origin.as_ref().map(|(_, commit)| commit.as_str()),
+    };
     let commit = publish_tree::encode_commit(
         &snap.tree_sha,
         parent,
@@ -583,6 +623,13 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
     });
     let mut body = form.clone();
     body["commitSha"] = json!(commit_sha);
+    if let Some((release, _)) = prepared
+        .origin
+        .as_ref()
+        .filter(|_| prepared.existing.is_none())
+    {
+        body["originReleaseId"] = json!(release);
+    }
     if !prepared.plan.first_publish {
         let plan = &prepared.plan.listing;
         body["listing"] = json!({
@@ -712,17 +759,24 @@ pub(crate) fn upload_with_progress(
             "publishedTreeSha": frozen.tree_sha
         });
     });
-    // The published version goes back into manifest.json, unless it was
-    // edited meanwhile (an edit wins).
+    // Under the lock every write to an extension folder holds: the
+    // published version goes back into manifest.json, unless it was edited
+    // meanwhile (an edit wins), and History links the release.
+    let history = pm_ext_history::History::new(profile);
+    let held = history.lock();
     if let Some((before, after)) = frozen.local_manifest {
         write_back_manifest(&prepared.root, &before, &after);
     }
-    link_published(
-        profile,
-        &prepared.plan.local_id,
-        &frozen.objects,
-        &frozen.version,
-    );
+    if let Ok(held) = &held {
+        link_published(
+            &history,
+            held,
+            profile,
+            &prepared.plan.local_id,
+            &frozen.objects,
+            &frozen.version,
+        );
+    }
     Ok(format!(
         "Published {} {}.",
         frozen.coordinate, frozen.version
@@ -732,8 +786,15 @@ pub(crate) fn upload_with_progress(
 /// extension's history as the Store's newest release and its version, and
 /// the history is linked to it, so later updates and publishes share it.
 /// Best effort, as every recording is: the release is already on the Store.
-fn link_published(profile: &Path, id: &str, objects: &[publish_tree::Object], version: &str) {
-    use pm_ext_history::{Author, History, ObjectId};
+fn link_published(
+    history: &pm_ext_history::History,
+    held: &pm_ext_history::Lock,
+    profile: &Path,
+    id: &str,
+    objects: &[publish_tree::Object],
+    version: &str,
+) {
+    use pm_ext_history::{Author, ObjectId};
     pm_ext_history::quietly(|| -> pm_ext_history::Result<()> {
         let mut frames = Vec::new();
         for object in objects {
@@ -745,49 +806,72 @@ fn link_published(profile: &Path, id: &str, objects: &[publish_tree::Object], ve
             frames.extend_from_slice(&loose);
         }
         let folder = profile.join("extensions").join(id);
-        let history = History::new(profile);
         let key = pm_ext_history::key(&folder, id);
-        let commit = history.import(&key, &frames)?.commit;
+        let commit = history.import(held, &key, &frames)?.commit;
         let message = format!("Published {version} to the Store");
-        history.link(&key, &folder, commit, &Author::person(None), &message)?;
-        let _lock = history.lock()?;
+        history.link(held, &key, &folder, commit, &Author::person(None), &message)?;
         history.set_tag(&key, version, commit)?;
-        history.set_remote_head(&key, commit)
+        history.set_remote_head(&key, commit).map(drop)
     });
 }
-/// manifest.json in the held folder becomes `after` when it still reads
-/// `before`, through a temporary file renamed in that same folder.
+/// manifest.json in the held folder becomes `after` only if it still reads
+/// `before` when it is replaced: the new file, written under a name of its
+/// own, trades places with it in one step, and if what it replaced isn't
+/// `before` (saved meanwhile) they trade back, so the edit wins.
 fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> bool {
     use std::io::Write;
-    let (Ok(target), Ok(temporary)) = (name("manifest.json"), name(".manifest.json.publish"))
-    else {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let (Ok(target), Ok(temporary)) = (
+        name("manifest.json"),
+        name(&format!(
+            ".manifest.json.publish-{}-{nanos}",
+            std::process::id()
+        )),
+    ) else {
         return false;
     };
-    let mut current = Vec::new();
-    let unchanged = open_at(root, &target, libc::O_RDONLY | libc::O_NONBLOCK)
-        .and_then(|mut f| f.read_to_end(&mut current))
-        .is_ok()
-        && current == before;
-    if !unchanged {
+    let read = |file: &CString| {
+        let mut bytes = Vec::new();
+        open_at(root, file, libc::O_RDONLY | libc::O_NONBLOCK)
+            .and_then(|mut f| f.read_to_end(&mut bytes))
+            .map(|_| bytes)
+    };
+    if read(&target).ok().as_deref() != Some(before) {
         return false;
     }
-    // SAFETY: names are NUL-terminated; both are relative to the held folder.
-    unsafe { libc::unlinkat(root.as_raw_fd(), temporary.as_ptr(), 0) };
     let written = open_at(
         root,
         &temporary,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
     )
-    .and_then(|mut f| f.write_all(after));
-    written.is_ok()
-        && unsafe {
-            libc::renameat(
-                root.as_raw_fd(),
-                temporary.as_ptr(),
-                root.as_raw_fd(),
-                target.as_ptr(),
-            )
-        } == 0
+    .and_then(|mut f| f.write_all(after).and_then(|()| f.sync_all()));
+    // SAFETY: names are NUL-terminated; both are relative to the held folder.
+    let swap = || unsafe {
+        libc::renameatx_np(
+            root.as_raw_fd(),
+            temporary.as_ptr(),
+            root.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_SWAP,
+        ) == 0
+    };
+    // SAFETY: as above.
+    let remove = || unsafe { libc::unlinkat(root.as_raw_fd(), temporary.as_ptr(), 0) };
+    if written.is_err() || !swap() {
+        remove();
+        return false;
+    }
+    if read(&temporary).ok().as_deref() == Some(before) {
+        remove();
+        return true;
+    }
+    // Saved meanwhile: the edit goes back (and stays beside it if it can't).
+    if swap() {
+        remove();
+    }
+    false
 }
 /// At most 64 parts and 24 MB per request (the registry's upload envelope).
 fn batches(parts: Vec<(String, Vec<u8>)>) -> Vec<Vec<(String, Vec<u8>)>> {
@@ -942,6 +1026,88 @@ fn existing_repo(detail: &Value, record: &Value) -> (String, Option<String>) {
         .or(record["commitSha"].as_str())
         .map(str::to_owned);
     (detail["repoId"].as_str().unwrap_or_default().to_owned(), commit)
+}
+
+/// Publishing, the Store's reads and the installer read a version by one rule.
+#[test]
+fn every_release_version_is_read_by_one_rule() {
+    for version in [
+        "1.0.0",
+        "01.0.0",
+        "0.0.0",
+        "999999.1.2",
+        "1000000.0.0",
+        "1.0",
+        "1.0.0.0",
+        "1.0.0-beta",
+        "",
+        "1..0",
+        "a.b.c",
+        "+1.0.0",
+        " 1.0.0",
+        "1.0.0 ",
+        "１.0.0",
+    ] {
+        assert_eq!(
+            pm_services::surfaces::publishing::release_version(version),
+            pm_compat_runner::store_install::release_version(version),
+            "{version:?}"
+        );
+    }
+}
+
+/// The manifest written back after a publish never replaces a save.
+#[cfg(test)]
+mod write_back_tests {
+    use super::*;
+    fn folder() -> (tempfile::TempDir, File) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("manifest.json"), b"before").unwrap();
+        let root = File::open(dir.path()).unwrap();
+        (dir, root)
+    }
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "manifest.json")
+            .collect()
+    }
+    #[test]
+    fn an_unchanged_manifest_takes_the_published_version() {
+        let (dir, root) = folder();
+        assert!(write_back_manifest(&root, b"before", b"after"));
+        assert_eq!(
+            std::fs::read(dir.path().join("manifest.json")).unwrap(),
+            b"after"
+        );
+        assert!(leftovers(dir.path()).is_empty());
+    }
+    #[test]
+    fn a_saved_manifest_wins() {
+        let (dir, root) = folder();
+        std::fs::write(dir.path().join("manifest.json"), b"saved").unwrap();
+        assert!(!write_back_manifest(&root, b"before", b"after"));
+        assert_eq!(
+            std::fs::read(dir.path().join("manifest.json")).unwrap(),
+            b"saved"
+        );
+        assert!(leftovers(dir.path()).is_empty());
+    }
+    /// Two writes at once each use a name of their own; one wins.
+    #[test]
+    fn writes_at_once_never_share_a_temporary_file() {
+        let (dir, root) = folder();
+        let root2 = root.try_clone().unwrap();
+        let other = std::thread::spawn(move || write_back_manifest(&root2, b"before", b"other"));
+        let mine = write_back_manifest(&root, b"before", b"mine");
+        let theirs = other.join().unwrap();
+        let now = std::fs::read(dir.path().join("manifest.json")).unwrap();
+        assert!(mine || theirs);
+        assert!(now == b"mine" || now == b"other");
+        assert!(leftovers(dir.path()).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1188,5 +1354,6 @@ pub(crate) fn store_publish_fixture(profile: &Path, needs_fix: bool) -> Prepared
             bytes: b"// Extension fixture".to_vec(),
         }],
         existing: None,
+        origin: None,
     }
 }

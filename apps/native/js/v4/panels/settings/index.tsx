@@ -14,6 +14,7 @@ import {
   SettingsModel,
   type Extension,
   type ExtensionCategory,
+  type ExtensionVersion,
   type ExtensionFilter,
   type SpeechModel,
 } from "./model";
@@ -827,6 +828,35 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             </div>
           </div>
         </Group>
+        {detail.history && detail.history.length > 0 && (
+          <Group title="History">
+            {detail.history.map((version) => (
+              <div
+                key={version.id}
+                role="group"
+                label={version.summary}
+                metadata={{ settingsLayout: "row" }}
+              >
+                <RowCopy title={version.summary} detail={versionMeta(version)} />
+                {!version.current && (
+                  <div metadata={{ settingsLayout: "line" }}>
+                    <Button
+                      label="Restore…"
+                      disabled={!model.services || model.pending.has(detail.id)}
+                      onClick={() => {
+                        void model.perform({
+                          type: "extension.restore",
+                          id: detail.id,
+                          version: version.id,
+                        });
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            ))}
+          </Group>
+        )}
         {detail.variables.length > 0 && (
           <Group title="Setup">
             {detail.variables.map((row) => (
@@ -1065,6 +1095,22 @@ const memoryGroups = [
   ["feedback", "Feedback"],
   ["rejected", "Rejected Ideas"],
 ] as const;
+/** A version's quiet line: who made it and when, the release it is, and
+ * whether the extension is that version now. */
+export function versionMeta(
+  version: Pick<ExtensionVersion, "author" | "at" | "releases" | "current">,
+  now = Date.now(),
+  offset: Offset = hostOffset,
+): string {
+  return [
+    version.author,
+    noteDate(version.at, now, offset),
+    ...version.releases.map((release) => `Version ${release}`),
+    version.current ? "Current" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 /** When a note was kept: today's by the time, so the one an agent just kept
  * reads apart from the rest; earlier ones by the date. */
 export function noteDate(updatedAt: unknown, now = Date.now(), offset: Offset = hostOffset): string {

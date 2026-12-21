@@ -195,31 +195,57 @@ fn store_extension_matches_tag_with_full_release_history() {
     );
     mock.done();
 }
-#[test]
-fn store_source_tree_matches_tag_without_exposing_hashes_or_extra_metadata() {
-    let args = json!({"releaseId":"release-1"});
-    let tree = json!({"treeSha":"tree","files":[{"path":"index.ts","size":42,"sha":"not in tool result"}]});
-    let mock = Mock::new(vec![(
-        request("/v1/store/releases/release-1/tree"),
-        tree.clone(),
-    )]);
-    assert_eq!(
-        store::source(&mock, &args).unwrap(),
-        oracle(json!({"tool":"store_source","arguments":args,"tree":tree}))["result"]
-    );
-    mock.done();
+/// A release as `/objects` frames it, commit first: (commit, tree, frames).
+fn release_objects(files: &[(&str, &str)]) -> (String, String, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("synthetic");
+    for (path, text) in files {
+        let path = folder.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let history = pm_ext_history::History::new(&dir.path().join("profile"));
+    let read = pm_ext_history::read_folder(&folder).unwrap();
+    let tree = history.store("release", &folder, &read).unwrap();
+    let commit = history
+        .commit(
+            "release",
+            &folder,
+            tree,
+            &pm_ext_history::Author::app(),
+            "1.2.3",
+            true,
+        )
+        .unwrap()
+        .unwrap()
+        .to_string();
+    let objects = history.root().join("release/objects");
+    let mut loose: Vec<(String, Vec<u8>)> = std::fs::read_dir(&objects)
+        .unwrap()
+        .flatten()
+        .filter(|d| d.file_name().len() == 2)
+        .flat_map(|d| {
+            let prefix = d.file_name().to_string_lossy().into_owned();
+            std::fs::read_dir(d.path())
+                .unwrap()
+                .flatten()
+                .map(move |f| {
+                    let id = format!("{prefix}{}", f.file_name().to_string_lossy());
+                    (id, std::fs::read(f.path()).unwrap())
+                })
+        })
+        .collect();
+    loose.sort_by_key(|(id, _)| *id != commit);
+    let mut frames = vec![];
+    for (id, bytes) in loose {
+        frames.extend((0..20).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
+        frames.extend((bytes.len() as u32).to_be_bytes());
+        frames.extend(bytes);
+    }
+    (commit, tree.to_string(), frames)
 }
-#[test]
-fn store_source_file_resolves_release_coordinate_and_encodes_path_segments() {
-    let args = json!({"releaseId":"release-1","path":"src/space #?.ts"});
-    let release = json!({"handle":"synthetic-owner","slug":"synthetic","version":"1.2.3"});
-    let text = "// synthetic source\nexport const x = 1;\n";
-    let file_request = store::Request {
-        path: "/v1/store/x/synthetic-owner/synthetic/r/1.2.3/file/src/space%20%23%3F.ts".into(),
-        query: vec![],
-        max_bytes: store::FILE_LIMIT,
-    };
-    let mock = Mock(Mutex::new(VecDeque::from([
+fn objects_mock(release: Value, frames: Vec<u8>) -> Mock {
+    Mock(Mutex::new(VecDeque::from([
         (
             request("/v1/store/releases/release-1"),
             store::Response {
@@ -228,17 +254,57 @@ fn store_source_file_resolves_release_coordinate_and_encodes_path_segments() {
             },
         ),
         (
-            file_request,
+            store::Request {
+                path: "/v1/store/releases/release-1/objects".into(),
+                query: vec![],
+                max_bytes: store::OBJECTS_LIMIT,
+            },
             store::Response {
                 status: 200,
-                body: text.as_bytes().to_vec(),
+                body: frames,
             },
         ),
-    ])));
-    assert_eq!(
-        store::source(&mock, &args).unwrap(),
-        oracle(json!({"tool":"store_source","arguments":args,"release":release,"text":text}))["result"]
+    ])))
+}
+#[test]
+fn store_source_lists_a_release_from_its_checked_objects() {
+    let (commit, tree, frames) =
+        release_objects(&[("index.ts", "export {};\n"), ("src/space #?.ts", "// x\n")]);
+    let mock = objects_mock(
+        json!({"commitSha": commit, "handle": "synthetic-owner"}),
+        frames,
     );
+    assert_eq!(
+        store::source(&mock, &json!({"releaseId":"release-1"})).unwrap(),
+        json!({"treeSha": tree, "files": [
+            {"path": "index.ts", "size": 11},
+            {"path": "src/space #?.ts", "size": 5},
+        ]})
+    );
+    mock.done();
+}
+#[test]
+fn store_source_reads_a_file_from_the_release_objects() {
+    let text = "\u{feff}// synthetic source\nexport const x = 1;\n";
+    let (commit, _, frames) = release_objects(&[("src/space #?.ts", text)]);
+    let mock = objects_mock(json!({"commitSha": commit}), frames);
+    assert_eq!(
+        store::source(
+            &mock,
+            &json!({"releaseId":"release-1","path":"src/space #?.ts"})
+        )
+        .unwrap(),
+        json!({"path": "src/space #?.ts", "text": text.trim_start_matches('\u{feff}')})
+    );
+    mock.done();
+}
+/// Objects that aren't the commit the Store names are refused.
+#[test]
+fn store_source_refuses_objects_of_another_commit() {
+    let (_, _, frames) = release_objects(&[("index.ts", "export {};\n")]);
+    let mock = objects_mock(json!({"commitSha": "0".repeat(40)}), frames);
+    let error = store::source(&mock, &json!({"releaseId":"release-1"})).unwrap_err();
+    assert_eq!(error.code, "store_error");
     mock.done();
 }
 #[test]

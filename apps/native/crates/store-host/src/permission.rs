@@ -132,26 +132,44 @@ pub fn request<K: StoreKernel>(
     Ok(Admission::Prompt(Box::new(pending_request(&state)?)))
 }
 
-/// The person allowed what the active release declares: they installed or
-/// updated it from a page that listed its permissions. A decision already made
-/// for this publisher stands (a Deny stays a Deny); full access stays with the
-/// trust flow and is never granted here. `expected` is the state's revision.
-pub fn consent<K: StoreKernel>(kernel: &mut K, id: &ExtensionId, expected: u64) -> Result<()> {
-    let mut state = kernel.load(id)?.ok_or(Error::NotInstalled)?;
-    let active = state.active.as_ref().ok_or(Error::NotInstalled)?;
-    let publisher = active.publisher.clone();
-    let undecided: Vec<Permission> = active
-        .manifest
+/// What `manifest` declares that `publisher` has no decision on yet in
+/// `state` (none: nothing installed before): what installing it would ask.
+/// Full access stays with the trust flow and is never among them.
+pub fn undecided(
+    state: Option<&ExtensionState>,
+    publisher: &str,
+    manifest: &Manifest,
+) -> BTreeSet<Permission> {
+    manifest
         .permissions
         .iter()
         .copied()
         .filter(|p| *p != Permission::FullAccess)
         .filter(|p| {
             state
-                .permissions
-                .get(p)
+                .and_then(|state| state.permissions.get(p))
                 .is_none_or(|d| d.publisher != publisher)
         })
+        .collect()
+}
+
+/// The person allowed what the page they installed or updated from showed
+/// them (`shown`): only those of the active release's undecided permissions
+/// are granted, never one the page didn't list. A decision already made for
+/// this publisher stands (a Deny stays a Deny); full access stays with the
+/// trust flow and is never granted here. `expected` is the state's revision.
+pub fn consent<K: StoreKernel>(
+    kernel: &mut K,
+    id: &ExtensionId,
+    expected: u64,
+    shown: &BTreeSet<Permission>,
+) -> Result<()> {
+    let mut state = kernel.load(id)?.ok_or(Error::NotInstalled)?;
+    let active = state.active.as_ref().ok_or(Error::NotInstalled)?;
+    let publisher = active.publisher.clone();
+    let undecided: Vec<Permission> = undecided(Some(&state), &publisher, &active.manifest)
+        .into_iter()
+        .filter(|p| shown.contains(p))
         .collect();
     if undecided.is_empty() {
         return Ok(());

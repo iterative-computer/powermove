@@ -871,7 +871,13 @@ fn consent_allows_what_the_release_declares_but_keeps_a_deny_and_full_access() {
     next.revision += 1;
     k.compare_exchange(&id("sample-ext"), Some(1), &next)
         .unwrap();
-    consent(&mut k, &id("sample-ext"), 2).unwrap();
+    let shown: std::collections::BTreeSet<_> = [
+        Permission::Network,
+        Permission::Clipboard,
+        Permission::FullAccess,
+    ]
+    .into();
+    consent(&mut k, &id("sample-ext"), 2, &shown).unwrap();
     assert_eq!(
         request(&k, &id("sample-ext"), Permission::Network).unwrap(),
         Admission::Granted
@@ -885,8 +891,35 @@ fn consent_allows_what_the_release_declares_but_keeps_a_deny_and_full_access() {
         Admission::Prompt(_)
     ));
     // Nothing left to decide: no new revision.
-    consent(&mut k, &id("sample-ext"), 3).unwrap();
+    consent(&mut k, &id("sample-ext"), 3, &shown).unwrap();
     assert_eq!(state(&k).revision, 3);
+}
+
+/// Audit 2: consent covers only what the page showed. A permission the
+/// manifest declares that the page didn't list is never granted.
+#[test]
+fn consent_grants_only_what_the_page_showed() {
+    let (mut k, _dir, _a) = installed(&[Permission::Network, Permission::Clipboard]);
+    let publisher = state(&k).active.as_ref().unwrap().publisher.clone();
+    let active = state(&k).active.unwrap();
+    assert_eq!(
+        undecided(Some(&state(&k)), &publisher, &active.manifest),
+        [Permission::Network, Permission::Clipboard].into()
+    );
+    consent(&mut k, &id("sample-ext"), 1, &[Permission::Network].into()).unwrap();
+    assert_eq!(
+        request(&k, &id("sample-ext"), Permission::Network).unwrap(),
+        Admission::Granted
+    );
+    assert!(matches!(
+        request(&k, &id("sample-ext"), Permission::Clipboard).unwrap(),
+        Admission::Prompt(_)
+    ));
+    // Another publisher's decisions are no decision for this one.
+    assert_eq!(
+        undecided(Some(&state(&k)), "someone-else", &active.manifest),
+        [Permission::Network, Permission::Clipboard].into()
+    );
 }
 
 /// Durable trait double: exercises actual state/decision serialization across
@@ -1180,4 +1213,55 @@ fn a_registry_release_is_admitted_by_its_hashes_alone() {
         )
         .is_err()
     );
+    // Audit 6: the name rule is history's, case included, so a release file
+    // admitted here is never dropped at checkout.
+    assert!(
+        admit_tree(
+            &record,
+            tree(&[("Node_Modules/needed.ts", b"1")]),
+            Limits::default()
+        )
+        .is_err()
+    );
+    // Audit 14: a folder spelled two ways would collapse into one.
+    assert!(admit_tree(&record, tree(&[("Lib/x.ts", b"1")]), Limits::default()).is_err());
+}
+
+/// Audit 14: the signed path refuses two spellings of one file, which would
+/// be written to the same place.
+#[test]
+fn a_signed_release_with_names_that_differ_only_in_case_is_refused() {
+    let mut list = entries("1.0.0", &[]);
+    list.push(("Index.js".into(), b"export default () => 1".to_vec(), b'0'));
+    let (signed, bytes) = from_entries(&list);
+    assert!(matches!(
+        verify(&signed, &bytes, &trust(), Limits::default()),
+        Err(Error::Integrity("duplicate or unsafe path"))
+    ));
+    let (signed, bytes) = from_entries(&entries("1.0.0", &[]));
+    assert!(verify(&signed, &bytes, &trust(), Limits::default()).is_ok());
+}
+
+/// One version rule, the registry's: three numbers of up to six digits,
+/// compared as numbers (a release published as `01.0.0` is 1.0.0).
+#[test]
+fn release_versions_follow_the_registry_rule_and_compare_as_numbers() {
+    use pm_store_host::identity::{newer, release_version};
+    assert_eq!(release_version("01.0.0"), Some([1, 0, 0]));
+    assert_eq!(release_version("999999.0.1"), Some([999_999, 0, 1]));
+    for bad in [
+        "1.0",
+        "1.0.0.0",
+        "1.0.0-beta",
+        "1000000.0.0",
+        "v1.0.0",
+        "1..0",
+        "",
+    ] {
+        assert_eq!(release_version(bad), None, "{bad}");
+    }
+    assert!(newer("2.0.0", "01.0.0"));
+    assert!(newer("1.10.0", "1.9.0"));
+    assert!(!newer("1.0.0", "01.0.0"));
+    assert!(!newer("bad", "1.0.0"));
 }

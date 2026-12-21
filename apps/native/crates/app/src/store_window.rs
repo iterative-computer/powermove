@@ -210,6 +210,7 @@ fn listing_pick(listing: &Listing) -> Option<Pick> {
         extension: listing.slug.clone(),
         version: version.clone(),
         name: listing.name.clone(),
+        permissions: Some(listing.permissions.clone()),
     })
 }
 
@@ -251,6 +252,17 @@ pub struct Installed {
 struct UpdateFacts {
     notes: Option<String>,
     access: Vec<String>,
+    /// The access the update asks for, when both it and the installed
+    /// release's are known (what its Update or Allow and Update accepts).
+    shown: Option<Vec<String>>,
+}
+
+impl UpdateFacts {
+    /// An update Update All may take: what it asks for is known, and
+    /// nothing in it is new.
+    fn plain(&self) -> bool {
+        self.shown.is_some() && self.access.is_empty()
+    }
 }
 
 impl Installed {
@@ -265,6 +277,7 @@ impl Installed {
             extension: self.id.clone(),
             version: version.clone(),
             name: self.name.clone(),
+            permissions: self.update_facts.shown.clone(),
         })
     }
 
@@ -284,6 +297,7 @@ impl Installed {
         let (Some(before), Some(after)) = (&self.permissions, &release.permissions) else {
             return facts;
         };
+        facts.shown = Some(after.clone());
         let hosts: Vec<_> = release
             .link_hosts
             .as_deref()
@@ -326,6 +340,9 @@ pub struct Pick {
     pub extension: String,
     pub version: String,
     pub name: String,
+    /// The access the page listed for this release (`None`: it couldn't
+    /// say). Installing consents to exactly these.
+    pub permissions: Option<Vec<String>>,
 }
 /// An extension made on this Mac (no Store marker): it can be published.
 #[derive(Clone, Debug, PartialEq)]
@@ -369,6 +386,9 @@ enum Reply {
     IconUpdated(Result<String, String>),
     IconLoaded(String, Option<Arc<Image>>),
     Done(String),
+    /// An install or update finished: its message, and the extension whose
+    /// History holds edits that clashed with it.
+    Installed(String, Option<String>),
 }
 
 pub struct StoreWindow {
@@ -421,6 +441,9 @@ pub struct StoreWindow {
     /// The extension or repository an install, update or uninstall is running for.
     pub busy: Option<String>,
     pub message: Option<String>,
+    /// The message that points to an extension's History (edits that
+    /// clashed with an update are there), and that extension.
+    message_history: Option<(String, String)>,
     /// Shown as a page of the editor window, under its toolbar: the sidebar
     /// keeps no room for window buttons.
     pub embedded: bool,
@@ -530,6 +553,7 @@ impl StoreWindow {
             fork_changes: None,
             owner: None,
             slot_owner: None,
+            message_history: None,
             busy: None,
             message: None,
             embedded: false,
@@ -774,7 +798,12 @@ impl StoreWindow {
                             || (version.current.yanked && version.latest.is_none());
                         item.update = version
                             .latest
-                            .filter(|l| item.release.as_deref() != Some(l.release_id.as_str()))
+                            .filter(|l| {
+                                is_update(
+                                    (&item.version, item.release.as_deref()),
+                                    (&l.version, &l.release_id),
+                                )
+                            })
                             .map(|l| (l.version, l.release_id));
                         if let (Some((_, release)), Some(handle), Some(slug), Ok(client)) =
                             (&item.update, &version.handle, &version.slug, &mut client)
@@ -1036,11 +1065,13 @@ impl StoreWindow {
         self.message = None;
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
-            Reply::Done(
-                install_pick(&source, kernel.as_ref(), &profile, &pick, updating)
-                    .map(|edits| installed_text(&pick.name, updating, &edits))
-                    .unwrap_or_else(|error| error),
-            )
+            match install_pick(&source, kernel.as_ref(), &profile, &pick, updating) {
+                Ok(edits) => Reply::Installed(
+                    installed_text(&pick.name, updating, &edits),
+                    matches!(edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
+                ),
+                Err(error) => Reply::Done(error),
+            }
         });
         cx.notify();
     }
@@ -1330,6 +1361,13 @@ impl StoreWindow {
                 self.icons.insert(url, image);
             }
             Reply::Done(message) => {
+                self.message = Some(message);
+                if self.busy.take().is_some() {
+                    self.load_library();
+                }
+            }
+            Reply::Installed(message, history) => {
+                self.message_history = history.map(|id| (message.clone(), id));
                 self.message = Some(message);
                 if self.busy.take().is_some() {
                     self.load_library();
@@ -1721,6 +1759,7 @@ fn install_pick(
             repo: &pick.repo,
             extension: &pick.extension,
             version: &pick.version,
+            permissions: pick.permissions.as_deref(),
         },
     )
     .map_err(refusal)?;
@@ -1816,6 +1855,55 @@ fn source_files(frames: &[u8], commit: Option<&str>) -> Result<SourceFiles, Stri
         .into_iter()
         .map(|(path, file)| (path, file.data))
         .collect())
+}
+/// The listing's extension as it would be installed here.
+#[derive(Clone)]
+struct Here {
+    id: String,
+    repo: String,
+    version: String,
+}
+/// Release `release`'s files from this Mac's history, when it is the release
+/// installed here: the Store's commit when history holds it (an install
+/// from objects), else the version tagged with its number, else the version
+/// its install recorded (an install from its archive). History checks every
+/// object and bounds the expansion.
+fn installed_source(
+    profile: &std::path::Path,
+    here: &Here,
+    release: &str,
+    commit: Option<&str>,
+) -> Option<SourceFiles> {
+    if !pm_ext_history::extension_id(&here.id) {
+        return None;
+    }
+    let marker = pm_compat_runner::store_host::marker(&profile.join("extensions").join(&here.id))?;
+    if marker["releaseId"] != release || marker["repoId"] != here.repo.as_str() {
+        return None;
+    }
+    let history = pm_ext_history::History::new(profile);
+    let key = pm_ext_history::store_key(&here.repo, &here.id);
+    let held = commit
+        .and_then(|c| pm_ext_history::ObjectId::from_hex(c.as_bytes()).ok())
+        .and_then(|c| history.version(&key, c).ok())
+        .or_else(|| {
+            let release = history.release(&key, &here.version).ok()??;
+            history.version(&key, release).ok()
+        })
+        .or_else(|| {
+            history
+                .log(&key, 1000)
+                .ok()?
+                .into_iter()
+                .find(|v| v.trailer("Release") == Some(release))
+        })?;
+    let files = history.files(&key, held.tree).ok()?;
+    Some(
+        files
+            .into_iter()
+            .map(|(path, file)| (path, file.data))
+            .collect(),
+    )
 }
 /// A file as text for its preview: UTF-8, up to 512 KB.
 fn source_text(bytes: &[u8]) -> Option<String> {
@@ -3172,7 +3260,7 @@ impl StoreWindow {
         let enabled = self.busy.is_none() && !self.checking_updates;
         let plain = self
             .waiting_updates()
-            .filter(|item| item.update_facts.access.is_empty() && item.pick().is_some())
+            .filter(|item| item.update_facts.plain() && item.pick().is_some())
             .count();
         div()
             .flex()
@@ -3296,6 +3384,11 @@ impl StoreWindow {
                     access_list(&item.update_facts.access)
                 )));
             }
+            if item.update_facts.shown.is_none() {
+                summary = summary.child(div().text_color(rgb(c.secondary)).child(
+                    "Its details didn’t load. If it asks for anything new, it won’t update until they do.",
+                ));
+            }
             if let Some(notes) = &item.update_facts.notes {
                 summary = summary.child(div().text_color(rgb(c.secondary)).child(notes.clone()));
             }
@@ -3347,7 +3440,7 @@ impl StoreWindow {
         };
         let picks: Vec<_> = self
             .waiting_updates()
-            .filter(|item| item.update_facts.access.is_empty())
+            .filter(|item| item.update_facts.plain())
             .filter_map(Installed::pick)
             .collect();
         if picks.is_empty() {
@@ -3357,19 +3450,26 @@ impl StoreWindow {
         self.message = Some("Updating extensions…".into());
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
-            let mut notes = Vec::new();
+            let (mut notes, mut clashed) = (Vec::new(), Vec::new());
             for pick in &picks {
                 match install_pick(&source, kernel.as_ref(), &profile, pick, true) {
                     Ok(Edits::None) => {}
-                    Ok(edits) => notes.push(installed_text(&pick.name, true, &edits)),
+                    Ok(edits) => {
+                        if matches!(edits, Edits::Clashed(_)) {
+                            clashed.push(pick.extension.clone());
+                        }
+                        notes.push(installed_text(&pick.name, true, &edits))
+                    }
                     Err(error) => notes.push(format!("{} — {error}", pick.name)),
                 }
             }
-            Reply::Done(if notes.is_empty() {
+            let message = if notes.is_empty() {
                 format!("Updated {} extensions.", picks.len())
             } else {
                 notes.join("\n")
-            })
+            };
+            // One extension's clash leads to its History.
+            Reply::Installed(message, (clashed.len() == 1).then(|| clashed.remove(0)))
         });
         cx.notify();
     }
@@ -4003,6 +4103,11 @@ impl StoreWindow {
         }
         if let Some(release) = latest.filter(|r| r.file_count.is_some_and(|n| n > 0)) {
             let (id, commit) = (release.id.clone(), release.commit.clone());
+            let here = Here {
+                id: listing.slug.clone(),
+                repo: listing.repo_id.clone(),
+                version: release.version.clone(),
+            };
             let count = release.file_count.unwrap_or_default();
             let noun = if count == 1 { "File" } else { "Files" };
             facts.push(
@@ -4016,9 +4121,9 @@ impl StoreWindow {
                         "chevron.right",
                         false,
                     )
-                    .on_click(
-                        cx.listener(move |v, _, _, cx| v.open_source(&id, commit.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.open_source(&id, commit.clone(), here.clone(), cx)
+                    })),
                 )
                 .into_any_element(),
             );
@@ -4301,6 +4406,7 @@ impl StoreWindow {
                             extension: listing.slug.clone(),
                             version: version.clone(),
                             name: listing.name.clone(),
+                            permissions: Some(listing.permissions.clone()),
                         },
                         cx,
                     );
@@ -4460,8 +4566,15 @@ impl StoreWindow {
 
     /// Shows the release's files in the listing's table. They come from
     /// its objects, fetched once and checked: each object by its hash, and
-    /// the commit the Store names for the release.
-    fn open_source(&mut self, release: &str, commit: Option<String>, cx: &mut Context<Self>) {
+    /// the commit the Store names for the release. When the Store can't send
+    /// them and the release is installed here, from this Mac's history.
+    fn open_source(
+        &mut self,
+        release: &str,
+        commit: Option<String>,
+        here: Here,
+        cx: &mut Context<Self>,
+    ) {
         self.source_generation += 1;
         let generation = self.source_generation;
         let release = release.to_owned();
@@ -4477,11 +4590,15 @@ impl StoreWindow {
             return;
         }
         self.source_paths = Some(Load::Loading);
+        let profile = self.services.profile.clone();
         self.run(move |client| {
             let files = client
                 .and_then(|mut c| c.objects(&release))
                 .map_err(load_error)
-                .and_then(|frames| source_files(&frames, commit.as_deref()));
+                .and_then(|frames| source_files(&frames, commit.as_deref()))
+                .or_else(|error| {
+                    installed_source(&profile, &here, &release, commit.as_deref()).ok_or(error)
+                });
             Reply::SourceRelease(generation, release, files.map(Arc::new))
         });
         cx.notify();
@@ -4757,6 +4874,27 @@ impl StoreWindow {
         let line = self
             .status(message)
             .debug_selector(|| "store-message".into());
+        // Edits that clashed with an update: their versions are a click away.
+        if let Some((_, id)) = self
+            .message_history
+            .clone()
+            .filter(|(said, _)| said == message)
+        {
+            let history = self
+                .button("store-show-history", "Show History", true, false)
+                .debug_selector(|| "store-show-history".into())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    crate::settings_window::show_page(format!("extension:{id}"), cx)
+                }));
+            return Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(self.tokens.space.xs))
+                    .child(line)
+                    .child(history),
+            );
+        }
         // The same account sheet is available from Settings and the Store.
         if offer_sign_in {
             let owner = self.owner.clone();
@@ -5227,6 +5365,20 @@ fn cached_shelves(profile: &std::path::Path) -> Option<Vec<Shelf>> {
 mod redesign_tests {
     use super::*;
 
+    /// A Store whose newer release was pulled can name an older latest: that
+    /// is never offered as an update (installing it is refused anyway).
+    #[::core::prelude::v1::test]
+    fn only_a_newer_release_is_an_update() {
+        assert!(is_update(("1.0.0", Some("a")), ("1.1.0", "b")));
+        assert!(!is_update(("1.1.0", Some("b")), ("1.0.0", "a")));
+        assert!(!is_update(("1.1.0", Some("b")), ("1.1.0", "b")));
+        assert!(!is_update(("1.1.0", Some("b")), ("1.1.0", "c")));
+        assert!(is_update(("1.10.0", None), ("1.11.0", "c")));
+        assert!(!is_update(("1.10.0", None), ("1.9.0", "c")));
+        // An install whose version this Mac can't read keeps the Store's word.
+        assert!(is_update(("draft", Some("a")), ("1.0.0", "b")));
+    }
+
     #[::core::prelude::v1::test]
     fn store_update_reports_only_new_permissions_and_hosts() {
         let installed = Installed {
@@ -5263,6 +5415,7 @@ mod redesign_tests {
                     "use the clipboard".into(),
                     "open new.example in your browser".into()
                 ],
+                shown: Some(vec!["network".into(), "clipboard".into()]),
             }
         );
     }
@@ -5375,6 +5528,15 @@ impl StoreWindow {
         self.just_published = Some(listing.coordinate());
         self.open_detail(listing, cx);
     }
+}
+
+/// Whether the Store's latest release is an update to the installed one:
+/// another release, and newer (a pulled release can leave an older latest).
+/// An installed version this Mac can't read keeps the Store's word.
+fn is_update(installed: (&str, Option<&str>), latest: (&str, &str)) -> bool {
+    installed.1 != Some(latest.1)
+        && (store_install::release_version(installed.0).is_none()
+            || store_install::newer(latest.0, installed.0))
 }
 
 /// The detail page's action title: the Store says Get for a first install.

@@ -475,6 +475,36 @@ fn publishing_links_the_extensions_history_to_the_release() {
     );
 }
 
+/// The first publish of a fork of a Store extension names the release it
+/// started from, and its first commit descends from that release's.
+#[test]
+fn a_store_forks_first_publish_names_its_origin_release_and_descends_from_it() {
+    let (mut s, profile) = maker();
+    let origin_commit = "1".repeat(40);
+    s.fixture.lock().unwrap().releases.insert(
+        "other/soft-glow".into(),
+        vec![("1.0.0".into(), origin_commit.clone(), "2".repeat(40), None)],
+    );
+    let manifest = profile.join("extensions/my-glow/manifest.json");
+    let forked = |from: &str| {
+        format!(
+            "{{\n  \"id\": \"my-glow\",\n  \"name\": \"My Glow\",\n  \"version\": \"0.9.0\",\n  \"apiVersion\": 3,\n  \"permissions\": [],\n  \"forkedFrom\": \"{from}\"\n}}\n"
+        )
+    };
+    std::fs::write(&manifest, forked("other/soft-glow@9.9.9")).unwrap();
+    let error = publish(&mut s, &profile, "0.9.0").unwrap_err();
+    assert!(error.contains("isn’t on the Store"), "{error}");
+    std::fs::write(&manifest, forked("other/soft-glow@1.0.0")).unwrap();
+    publish(&mut s, &profile, "0.9.0").unwrap();
+    let fixture = s.fixture.lock().unwrap();
+    let release = &fixture.releases["maker/my-glow"][0];
+    assert_eq!(release.3.as_deref(), Some(origin_commit.as_str()));
+    assert_eq!(
+        fixture.origins["maker/my-glow"],
+        "5a1c0000-0000-4000-8000-000000000100"
+    );
+}
+
 /// Publishes `prepared` as `version` the way the sheet and confirmation do.
 fn finish(
     s: &mut Setup,

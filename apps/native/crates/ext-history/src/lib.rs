@@ -51,15 +51,52 @@ const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL: u64 = 256 * 1024 * 1024;
 /// Files an extension may have and still be recorded.
 const MAX_FILES: usize = 20_000;
+/// Folders a path may be nested in.
+const MAX_DEPTH: usize = 64;
+/// Shipped built-in a fork follows: the version of it merged in last.
+const BUILTIN: &str = "refs/remotes/builtin/main";
 
 /// Names that are never recorded and never touched, at any depth: a
 /// developer's own repository, installed packages and Finder litter. Compared
-/// ignoring case, as this Mac's filesystem does (`.GIT` is `.git`).
+/// ignoring case, as this Mac's filesystem does (`.GIT` is `.git`). This is
+/// the one rule: publishing leaves these out and Store admission refuses a
+/// release that holds one, so checkout never meets one.
 pub fn ignored(name: &str) -> bool {
     [".git", "node_modules", ".ds_store"]
         .iter()
         .any(|n| name.eq_ignore_ascii_case(n))
 }
+
+/// Paths this Mac's filesystem would take for one another: two spellings
+/// of one file or folder that differ only in case (`Lib/b` and `lib/a`
+/// share a folder; `Note.ts` and `note.ts` are one file). Every spelling
+/// involved is named.
+pub fn case_clashes<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen: BTreeMap<String, &'a str> = BTreeMap::new();
+    let mut out = BTreeSet::new();
+    for path in paths {
+        let ends = path
+            .match_indices('/')
+            .map(|(at, _)| at)
+            .chain([path.len()]);
+        for end in ends {
+            let spelled = &path[..end];
+            let folded = spelled.to_lowercase();
+            match seen.get(&folded) {
+                Some(other) if *other != spelled => {
+                    out.insert(other.to_string());
+                    out.insert(spelled.to_owned());
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(folded, spelled);
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+pub use merge::files as merge_files;
 
 #[derive(Debug)]
 pub struct Error(pub String);
@@ -86,8 +123,11 @@ fn too_large() -> Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Held while a history is written: one per profile, across every process
-/// (the app, a headless host) and thread, so two recorders never interleave.
+/// Held while a history or an extension folder is written: one per profile,
+/// across every process (the app, a headless host) and thread. Store
+/// installs, updates and uninstalls, fork updates, Restore, publishing's
+/// manifest write and the recorder all hold it, so none of them ever reads
+/// a folder another is swapping. Calls that need it take it as a parameter.
 pub struct Lock(#[allow(dead_code)] fs::File);
 
 /// Who made a change.
@@ -215,6 +255,65 @@ pub fn stamp(folder: &Path) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     walk(folder, &mut hasher);
     hasher.finish()
+}
+
+/// Copies into `staging` what [`read_folder`] leaves out of `live` (a
+/// developer's `.git`, installed packages, files over the size limit,
+/// links, special names), each at the same place and unchanged, so writing
+/// a version in place of a folder never drops them. The Store marker is the
+/// caller's. A path the staged version already has is left as staged.
+pub fn carry_untracked(live: &Path, staging: &Path) -> Result<()> {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        let meta = fs::symlink_metadata(from)?;
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if meta.file_type().is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(from)?, to)
+        } else if meta.is_dir() {
+            fs::create_dir(to)?;
+            fs::set_permissions(to, meta.permissions())?;
+            for entry in fs::read_dir(from)? {
+                let entry = entry?;
+                copy(&entry.path(), &to.join(entry.file_name()))?;
+            }
+            Ok(())
+        } else if meta.is_file() {
+            // A clone on APFS: no second copy of the bytes.
+            fs::copy(from, to).map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+    fn walk(live: &Path, staging: &Path, top: bool) -> Result<()> {
+        let entries = match fs::read_dir(live) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if top && name == STORE_MARKER {
+                continue;
+            }
+            let (from, to) = (entry.path(), staging.join(&name));
+            let meta = fs::symlink_metadata(&from)?;
+            let left_out = name.to_str().is_none_or(ignored)
+                || meta.file_type().is_symlink()
+                || (meta.is_file() && meta.len() > MAX_FILE)
+                || !(meta.is_file() || meta.is_dir());
+            if left_out {
+                if fs::symlink_metadata(&to).is_err() {
+                    copy(&from, &to)?;
+                }
+            } else if meta.is_dir() {
+                walk(&from, &to, false)?;
+            }
+        }
+        Ok(())
+    }
+    walk(live, staging, true)
 }
 
 /// The owner + id an extension folder's history is kept under: a Store install
@@ -429,9 +528,11 @@ impl History {
     ) -> Result<Option<ObjectId>> {
         let repo = self.repo(key, Some(folder))?;
         let parent = head_id(&repo)?;
+        // Versions recorded before the Store marker left versions still hold
+        // it: a folder that differs from one only by the marker is unedited.
         if !always
             && let Some(parent) = parent
-            && version(&repo, parent)?.tree == tree
+            && without_marker(&repo, version(&repo, parent)?.tree)? == tree
         {
             return Ok(None);
         }
@@ -455,15 +556,15 @@ impl History {
 impl History {
     /// After a change finished on disk, records each named extension as it now
     /// is (`(id, message)`; one that is gone records as removed), under the
-    /// profile lock. Reads extension folders only.
+    /// profile lock the caller holds. Reads extension folders only.
     pub fn record_extensions(
         &self,
+        _held: &Lock,
         roots: &[PathBuf],
         changes: &[(String, String)],
         author: &Author,
         always: bool,
     ) -> Result<()> {
-        let _lock = self.lock()?;
         let found = folders(roots);
         for (id, message) in changes.iter().filter(|(id, _)| extension_id(id)) {
             if let Some(folder) = found.get(id) {
@@ -521,29 +622,28 @@ pub struct Merge {
 }
 
 /// The Store as origin: fetched releases, the names they're kept under, and
-/// merging them with edits made here. [`History::import`] and
-/// [`History::link`] take the profile lock themselves; hold
-/// [`History::lock`] around the others, as around [`History::commit`].
+/// merging them with edits made here. Hold [`History::lock`] around all of
+/// them, as around [`History::commit`]; [`History::import`] and
+/// [`History::link`] take it as a parameter.
 impl History {
     /// Stores a release's objects as the Store sends them: frames of
     /// `[20-byte sha1][u32 big-endian length][loose object]`. Each object is
     /// inflated within the recording limits and hashed again; there must be
     /// exactly one commit, and its whole tree must be in the frames or
-    /// already here. Nothing is stored unless all of that holds. Takes the
-    /// profile lock itself, so never call it while holding [`History::lock`].
-    pub fn import(&self, key: &str, frames: &[u8]) -> Result<Imported> {
+    /// already here (an object already here is hashed again before it is
+    /// relied on). Nothing is stored unless all of that holds.
+    pub fn import(&self, _held: &Lock, key: &str, frames: &[u8]) -> Result<Imported> {
         let objects = parse_frames(frames)?;
         let release = the_commit(&objects)?;
         self.keep(key, &objects, release)
     }
     /// Stores a [`Release`] already read and checked, as [`History::import`]
-    /// does. Takes the profile lock itself.
-    pub fn import_release(&self, key: &str, release: &Release) -> Result<Imported> {
+    /// does.
+    pub fn import_release(&self, _held: &Lock, key: &str, release: &Release) -> Result<Imported> {
         self.keep(key, &release.objects, release.imported.clone())
     }
     fn keep(&self, key: &str, objects: &Objects, release: Imported) -> Result<Imported> {
         let Imported { commit, tree, .. } = release;
-        let _lock = self.lock()?;
         let here = self.open(key)?;
         let mut keep = Vec::new();
         let mut seen = HashSet::new();
@@ -562,9 +662,13 @@ impl History {
         use gix::objs::Write as _;
         // Files and folders before the commit: a commit is never here
         // without its tree.
+        // An object already here is used only if it is what its id says:
+        // anything else at its place (a damaged or planted file) is replaced
+        // by the checked bytes that arrived.
         for id in keep.into_iter().chain([commit]) {
             let (kind, body) = &objects[&id];
-            if !repo.has_object(id) {
+            if !sound(&repo, id) {
+                remove_loose(&repo, id)?;
                 repo.objects
                     .write_buf_with_known_id(*kind, body, id)
                     .map_err(fail)?;
@@ -572,9 +676,65 @@ impl History {
         }
         Ok(release)
     }
-    /// Names `commit` the Store's newest release this Mac has seen.
-    pub fn set_remote_head(&self, key: &str, commit: ObjectId) -> Result<()> {
-        self.name_commit(key, REMOTE, commit)
+    /// Names `commit` the Store's newest release this Mac has seen, only
+    /// ever forward: when the release named now isn't in `commit`'s past (an
+    /// older release fetched late), the name stays. True when `commit` is
+    /// the name's release afterwards.
+    pub fn set_remote_head(&self, key: &str, commit: ObjectId) -> Result<bool> {
+        use gix::refs::{Target, transaction::PreviousValue};
+        let repo = self.existing(key)?;
+        repo.find_commit(commit).map_err(fail)?;
+        let expected = match ref_id(&repo, REMOTE)? {
+            Some(named) if named == commit => return Ok(true),
+            Some(named) if !ancestors(&repo, [commit])?.contains(&named) => return Ok(false),
+            Some(named) => PreviousValue::MustExistAndMatch(Target::Object(named)),
+            None => PreviousValue::MustNotExist,
+        };
+        set_ref(&repo, REMOTE, commit, expected)?;
+        Ok(true)
+    }
+    /// Whether `ancestor` is `of` or in its past.
+    pub fn contains(&self, key: &str, of: ObjectId, ancestor: ObjectId) -> Result<bool> {
+        let Some(repo) = self.open(key)? else {
+            return Ok(false);
+        };
+        Ok(repo.has_object(of) && ancestors(&repo, [of])?.contains(&ancestor))
+    }
+    /// Names `commit` the shipped built-in a fork follows.
+    pub fn set_builtin_head(&self, key: &str, commit: ObjectId) -> Result<()> {
+        self.name_commit(key, BUILTIN, commit)
+    }
+    /// The shipped built-in a fork follows, as merged in last.
+    pub fn builtin_head(&self, key: &str) -> Result<Option<ObjectId>> {
+        self.named(key, BUILTIN)
+    }
+    /// Stores a version of `tree` with `parents` without making it the
+    /// newest (a shipped built-in's files, which a fork follows).
+    pub fn commit_aside(
+        &self,
+        key: &str,
+        folder: &Path,
+        tree: ObjectId,
+        parents: &[ObjectId],
+        author: &Author,
+        message: &str,
+    ) -> Result<ObjectId> {
+        let repo = self.repo(key, Some(folder))?;
+        let author = signature_of(author);
+        let committer = gix::actor::Signature {
+            time: author.time,
+            ..signature_of(&Author::app())
+        };
+        let commit = gix::objs::Commit {
+            tree,
+            parents: parents.iter().copied().collect(),
+            author,
+            committer,
+            encoding: None,
+            message: message.into(),
+            extra_headers: vec![],
+        };
+        Ok(repo.write_object(&commit).map_err(fail)?.detach())
     }
     /// The Store's newest release this Mac has seen.
     pub fn remote_head(&self, key: &str) -> Result<Option<ObjectId>> {
@@ -587,6 +747,44 @@ impl History {
     /// The release named `version`.
     pub fn tag(&self, key: &str, version: &str) -> Result<Option<ObjectId>> {
         self.named(key, &format!("refs/tags/{version}"))
+    }
+    /// Names `commit` as release `version` as installed from its files (an
+    /// archive or a signed release), apart from the Store's own commits:
+    /// the Store's commit for `version` can still be linked and tagged.
+    pub fn set_release_here(&self, key: &str, version: &str, commit: ObjectId) -> Result<()> {
+        self.name_commit(key, &format!("refs/releases-here/{version}"), commit)
+    }
+    /// The release `version`: the Store's commit, else the one made here
+    /// from its files.
+    pub fn release(&self, key: &str, version: &str) -> Result<Option<ObjectId>> {
+        match self.tag(key, version)? {
+            Some(tagged) => Ok(Some(tagged)),
+            None => self.named(key, &format!("refs/releases-here/{version}")),
+        }
+    }
+    /// Every release's files (their tree), with the release versions that
+    /// are exactly those files: the Store's and those made here.
+    pub fn release_trees(&self, key: &str) -> Result<BTreeMap<ObjectId, BTreeSet<String>>> {
+        let mut out = BTreeMap::<ObjectId, BTreeSet<String>>::new();
+        let Some(repo) = self.open(key)? else {
+            return Ok(out);
+        };
+        let platform = repo.references().map_err(fail)?;
+        for reference in platform.all().map_err(fail)?.flatten() {
+            let name = reference.name().as_bstr().to_string();
+            let Some(version) = name
+                .strip_prefix("refs/tags/")
+                .or_else(|| name.strip_prefix("refs/releases-here/"))
+            else {
+                continue;
+            };
+            if let Some(id) = reference.target().try_id() {
+                out.entry(tree_of(&repo, id.to_owned())?)
+                    .or_default()
+                    .insert(version.to_owned());
+            }
+        }
+        Ok(out)
     }
     fn name_commit(&self, key: &str, name: &str, commit: ObjectId) -> Result<()> {
         let repo = self.existing(key)?;
@@ -609,16 +807,16 @@ impl History {
     /// the folder on top when the folder differs. When the history already
     /// holds the release, nothing changes. Otherwise a version with parents
     /// `[newest, release]` holds the folder as it is now. Takes the profile
-    /// lock itself, so never call it while holding [`History::lock`].
+    /// lock as a parameter.
     pub fn link(
         &self,
+        _held: &Lock,
         key: &str,
         folder: &Path,
         commit: ObjectId,
         author: &Author,
         message: &str,
     ) -> Result<Linked> {
-        let _lock = self.lock()?;
         let repo = self.repo(key, Some(folder))?;
         let release = version(&repo, commit)?.tree;
         let tree = put_tree(&repo, &read_folder(folder)?)?;
@@ -728,8 +926,10 @@ impl History {
     }
     /// Writes the files of `tree` (or of a version) into `dest`, an empty
     /// folder the caller made for staging. Executable files stay executable.
-    /// Ignored names and the Store marker are never written: the caller adds
-    /// its own marker. Nothing outside `dest` is touched.
+    /// The Store marker is never written: the caller adds its own. A tree
+    /// holding an ignored name, or two paths this Mac would take for one
+    /// (`Note.ts` and `note.ts`), is refused, never written in part. Nothing
+    /// outside `dest` is touched.
     pub fn write_tree(&self, key: &str, tree: ObjectId, dest: &Path) -> Result<()> {
         let repo = self.existing(key)?;
         if fs::read_dir(dest)?.next().is_some() {
@@ -737,7 +937,15 @@ impl History {
         }
         let mut files = Files::new();
         read_tree(&repo, tree_of(&repo, tree)?, "", &mut files)?;
-        for (path, file) in files.iter().filter(|(p, _)| !p.split('/').any(ignored)) {
+        if files.keys().any(|p| p.split('/').any(ignored))
+            || !case_clashes(files.keys().map(String::as_str)).is_empty()
+        {
+            return Err(Error(
+                "This version has file names this Mac can't keep apart. Nothing was changed."
+                    .into(),
+            ));
+        }
+        for (path, file) in &files {
             let target = dest.join(path);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
@@ -890,8 +1098,31 @@ fn needed(
             keep.push(id);
             Ok(())
         }
-        None if here.is_some_and(|repo| repo.has_object(id)) => Ok(()),
+        None if here.is_some_and(|repo| sound(repo, id)) => Ok(()),
         _ => Err(damaged()),
+    }
+}
+/// Whether the object kept as `id` is here and hashes to `id`.
+fn sound(repo: &gix::Repository, id: ObjectId) -> bool {
+    repo.try_find_object(id)
+        .ok()
+        .flatten()
+        .is_some_and(|object| {
+            gix::objs::compute_hash(gix::hash::Kind::Sha1, object.kind, &object.data)
+                .is_ok_and(|hash| hash == id)
+        })
+}
+/// Removes the loose file kept as `id`, if any.
+fn remove_loose(repo: &gix::Repository, id: ObjectId) -> Result<()> {
+    let hex = id.to_string();
+    let path = repo
+        .git_dir()
+        .join("objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -996,6 +1227,20 @@ fn ancestors(
     }
     Ok(seen)
 }
+/// `tree` without the Store marker at its top (older versions hold it).
+fn without_marker(repo: &gix::Repository, tree: ObjectId) -> Result<ObjectId> {
+    let object = repo.find_object(tree).map_err(fail)?;
+    let decoded =
+        gix::objs::TreeRef::from_bytes(&object.data, gix::hash::Kind::Sha1).map_err(fail)?;
+    if !decoded.entries.iter().any(|e| e.filename == STORE_MARKER) {
+        return Ok(tree);
+    }
+    let mut owned = gix::objs::Tree::from(decoded);
+    owned.entries.retain(|e| e.filename != STORE_MARKER);
+    let mut buf = Vec::new();
+    gix::objs::WriteTo::write_to(&owned, &mut buf)?;
+    gix::objs::compute_hash(gix::hash::Kind::Sha1, Kind::Tree, &buf).map_err(fail)
+}
 /// The tree of a version, or the tree itself.
 fn tree_of(repo: &gix::Repository, id: ObjectId) -> Result<ObjectId> {
     let object = repo.find_object(id).map_err(fail)?;
@@ -1076,10 +1321,17 @@ fn put_tree(repo: &gix::Repository, files: &Files) -> Result<ObjectId> {
     write(repo, &top)
 }
 /// The files of a tree. The Store marker older versions hold is left out.
+/// Every object read is hashed again: a file that isn't what its id says
+/// is never handed on.
 fn read_tree(repo: &gix::Repository, id: ObjectId, prefix: &str, out: &mut Files) -> Result<()> {
     walk_tree(
         &|id| {
             let object = repo.find_object(id).map_err(fail)?;
+            let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, object.kind, &object.data)
+                .map_err(fail)?;
+            if hash != id {
+                return Err(fail("damaged object"));
+            }
             Ok((object.kind, object.data.clone()))
         },
         id,
@@ -1087,13 +1339,28 @@ fn read_tree(repo: &gix::Repository, id: ObjectId, prefix: &str, out: &mut Files
         out,
     )
 }
-/// The files of a tree whose objects `find` gives.
+/// The files of a tree whose objects `find` gives, within the recording
+/// limits however often the tree repeats a folder: expanded bytes, paths
+/// and depth are all counted.
 fn walk_tree(
     find: &dyn Fn(ObjectId) -> Result<(Kind, Vec<u8>)>,
     id: ObjectId,
     prefix: &str,
     out: &mut Files,
 ) -> Result<()> {
+    walk_within(find, id, prefix, 0, out, &mut 0)
+}
+fn walk_within(
+    find: &dyn Fn(ObjectId) -> Result<(Kind, Vec<u8>)>,
+    id: ObjectId,
+    prefix: &str,
+    depth: usize,
+    out: &mut Files,
+    total: &mut u64,
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(too_large());
+    }
     let (kind, body) = find(id)?;
     if kind != Kind::Tree {
         return Err(fail("not a folder"));
@@ -1109,9 +1376,23 @@ fn walk_tree(
             continue;
         }
         match entry.mode.kind() {
-            EntryKind::Tree => walk_tree(find, entry.oid.to_owned(), &format!("{path}/"), out)?,
+            EntryKind::Tree => walk_within(
+                find,
+                entry.oid.to_owned(),
+                &format!("{path}/"),
+                depth + 1,
+                out,
+                total,
+            )?,
             EntryKind::Blob | EntryKind::BlobExecutable => {
+                if out.len() >= MAX_FILES {
+                    return Err(too_large());
+                }
                 let (_, data) = find(entry.oid.to_owned())?;
+                *total += data.len() as u64;
+                if *total > MAX_TOTAL {
+                    return Err(too_large());
+                }
                 out.insert(
                     path,
                     File {

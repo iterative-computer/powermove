@@ -468,12 +468,14 @@ fn a_release_is_imported_whole_and_anything_damaged_is_refused() {
         ("cut short", cut),
         ("no commit", frames(&good[1..])),
     ] {
-        let error = mac.import(key, &bad).expect_err(what);
+        let error = mac.import(&mac.lock().unwrap(), key, &bad).expect_err(what);
         assert!(!error.0.contains("git"), "{what}: {error}");
     }
     assert!(mac.open(key).unwrap().is_none(), "nothing was stored");
 
-    let imported = mac.import(key, &frames(&good)).unwrap();
+    let imported = mac
+        .import(&mac.lock().unwrap(), key, &frames(&good))
+        .unwrap();
     assert_eq!(imported.commit, first);
     assert_eq!(imported.tree, version(&repo, first).unwrap().tree);
     assert!(imported.parents.is_empty());
@@ -487,10 +489,13 @@ fn a_release_is_imported_whole_and_anything_damaged_is_refused() {
         .into_iter()
         .filter(|(id, _)| !known.contains(id))
         .collect();
-    let imported = mac.import(key, &frames(&new)).unwrap();
+    let imported = mac
+        .import(&mac.lock().unwrap(), key, &frames(&new))
+        .unwrap();
     assert_eq!((imported.commit, imported.parents), (second, vec![first]));
     // Importing the same release again changes nothing.
-    mac.import(key, &frames(&good)).unwrap();
+    mac.import(&mac.lock().unwrap(), key, &frames(&good))
+        .unwrap();
     assert!(
         mac.head(key).unwrap().is_none(),
         "importing records no version"
@@ -512,7 +517,9 @@ fn a_release_read_in_memory_is_checked_whole_and_makes_no_history() {
     assert!(Release::parse(&frames(&good[..good.len() - 1])).is_err());
     assert!(!dir.path().join("mac").exists(), "no history was made");
     // Stored as an import stores it.
-    let imported = mac.import_release("store-r~tool", &release).unwrap();
+    let imported = mac
+        .import_release(&mac.lock().unwrap(), "store-r~tool", &release)
+        .unwrap();
     assert_eq!(imported, release.imported);
     assert!(mac.head("store-r~tool").unwrap().is_none());
     // A Store install's key is known before its folder has a marker.
@@ -526,7 +533,8 @@ fn the_stores_head_and_releases_are_named() {
     let (_dir, server, _folder, first, mac) = store_and_mac();
     let key = "store-r~tool";
     assert_eq!(mac.remote_head(key).unwrap(), None);
-    mac.import(key, &frames(&objects(&server, first))).unwrap();
+    mac.import(&mac.lock().unwrap(), key, &frames(&objects(&server, first)))
+        .unwrap();
     mac.set_remote_head(key, first).unwrap();
     mac.set_tag(key, "1.0.0", first).unwrap();
     assert_eq!(mac.remote_head(key).unwrap(), Some(first));
@@ -547,25 +555,48 @@ fn linking_adopts_starts_on_merges_with_or_leaves_a_release() {
     let (dir, server, folder, first, mac) = store_and_mac();
     let installed = dir.path().join("extensions");
     let you = Author::person(None);
-    mac.import("store-r~tool", &frames(&objects(&server, first)))
-        .unwrap();
+    mac.import(
+        &mac.lock().unwrap(),
+        "store-r~tool",
+        &frames(&objects(&server, first)),
+    )
+    .unwrap();
 
     // No history, the folder is the release: the release is the history.
     let tool = checkout(&mac, "store-r~tool", first, &installed, "tool");
-    let linked = mac.link("store-r~tool", &tool, first, &you, "Linked to the Store");
+    let linked = mac.link(
+        &mac.lock().unwrap(),
+        "store-r~tool",
+        &tool,
+        first,
+        &you,
+        "Linked to the Store",
+    );
     assert_eq!(linked.unwrap(), Linked::Adopted);
     assert_eq!(mac.head("store-r~tool").unwrap().unwrap().id, first);
     // Linking again changes nothing.
-    let linked = mac.link("store-r~tool", &tool, first, &you, "Linked to the Store");
+    let linked = mac.link(
+        &mac.lock().unwrap(),
+        "store-r~tool",
+        &tool,
+        first,
+        &you,
+        "Linked to the Store",
+    );
     assert_eq!(linked.unwrap(), Linked::Already);
 
     // No history, the folder was edited: a version on top of the release.
-    mac.import("store-r~edited", &frames(&objects(&server, first)))
-        .unwrap();
+    mac.import(
+        &mac.lock().unwrap(),
+        "store-r~edited",
+        &frames(&objects(&server, first)),
+    )
+    .unwrap();
     let edited = checkout(&mac, "store-r~edited", first, &installed, "edited");
     fs::write(edited.join("notes.txt"), "mine").unwrap();
     let Linked::Started(started) = mac
         .link(
+            &mac.lock().unwrap(),
             "store-r~edited",
             &edited,
             first,
@@ -586,10 +617,21 @@ fn linking_adopts_starts_on_merges_with_or_leaves_a_release() {
         .unwrap();
     fs::write(folder.join("index.tsx"), "1\n2\n3\n4\nfive\n").unwrap();
     let second = release(&server, &folder);
-    mac.import("store-r~tool", &frames(&objects(&server, second)))
-        .unwrap();
+    mac.import(
+        &mac.lock().unwrap(),
+        "store-r~tool",
+        &frames(&objects(&server, second)),
+    )
+    .unwrap();
     let Linked::Merged(merged) = mac
-        .link("store-r~tool", &tool, second, &you, "Linked to the Store")
+        .link(
+            &mac.lock().unwrap(),
+            "store-r~tool",
+            &tool,
+            second,
+            &you,
+            "Linked to the Store",
+        )
         .unwrap()
     else {
         panic!("merged")
@@ -609,14 +651,22 @@ fn linking_adopts_starts_on_merges_with_or_leaves_a_release() {
 #[test]
 fn a_new_release_fast_forwards_only_without_edits() {
     let (dir, server, folder, first, mac) = store_and_mac();
-    mac.import("store-r~tool", &frames(&objects(&server, first)))
-        .unwrap();
+    mac.import(
+        &mac.lock().unwrap(),
+        "store-r~tool",
+        &frames(&objects(&server, first)),
+    )
+    .unwrap();
     assert!(mac.fast_forward("store-r~tool", first).unwrap());
     assert!(mac.fast_forward("store-r~tool", first).unwrap());
     fs::write(folder.join("index.tsx"), "1\n2\n3\n4\nfive\n").unwrap();
     let second = release(&server, &folder);
-    mac.import("store-r~tool", &frames(&objects(&server, second)))
-        .unwrap();
+    mac.import(
+        &mac.lock().unwrap(),
+        "store-r~tool",
+        &frames(&objects(&server, second)),
+    )
+    .unwrap();
     assert!(mac.fast_forward("store-r~tool", second).unwrap());
     assert_eq!(mac.head("store-r~tool").unwrap().unwrap().id, second);
     // Back to an older release, or past edits made here: never.
@@ -629,8 +679,12 @@ fn a_new_release_fast_forwards_only_without_edits() {
         .unwrap();
     fs::write(folder.join("index.tsx"), "1\n2\n3\n4\n6\n").unwrap();
     let third = release(&server, &folder);
-    mac.import("store-r~tool", &frames(&objects(&server, third)))
-        .unwrap();
+    mac.import(
+        &mac.lock().unwrap(),
+        "store-r~tool",
+        &frames(&objects(&server, third)),
+    )
+    .unwrap();
     assert!(!mac.fast_forward("store-r~tool", third).unwrap());
     assert_eq!(mac.head("store-r~tool").unwrap().unwrap().id, edit);
 }
@@ -641,7 +695,11 @@ fn history_begins_where_a_fetched_release_has_no_past() {
     fs::write(folder.join("index.tsx"), "1\n2\n3\n4\nfive\n").unwrap();
     let second = release(&server, &folder);
     let imported = mac
-        .import("store-r~tool", &frames(&objects(&server, second)))
+        .import(
+            &mac.lock().unwrap(),
+            "store-r~tool",
+            &frames(&objects(&server, second)),
+        )
         .unwrap();
     assert_eq!(imported.parents.len(), 1, "names a parent that isn't here");
     assert!(mac.fast_forward("store-r~tool", second).unwrap());
@@ -665,7 +723,8 @@ fn history_begins_where_a_fetched_release_has_no_past() {
 fn an_update_merges_edits_made_here_with_the_new_release() {
     let (dir, server, folder, first, mac) = store_and_mac();
     let key = "store-r~tool";
-    mac.import(key, &frames(&objects(&server, first))).unwrap();
+    mac.import(&mac.lock().unwrap(), key, &frames(&objects(&server, first)))
+        .unwrap();
     mac.fast_forward(key, first).unwrap();
     let tool = checkout(&mac, key, first, &dir.path().join("x"), "tool");
     fs::write(tool.join("index.tsx"), "one\n2\n3\n4\n5\n").unwrap();
@@ -675,7 +734,12 @@ fn an_update_merges_edits_made_here_with_the_new_release() {
         .unwrap();
     fs::write(folder.join("index.tsx"), "1\n2\n3\n4\nfive\n").unwrap();
     let theirs = release(&server, &folder);
-    mac.import(key, &frames(&objects(&server, theirs))).unwrap();
+    mac.import(
+        &mac.lock().unwrap(),
+        key,
+        &frames(&objects(&server, theirs)),
+    )
+    .unwrap();
 
     let base = mac.merge_base(key, ours, theirs).unwrap();
     assert_eq!(base, Some(first));
@@ -892,23 +956,27 @@ fn the_store_marker_never_enters_a_version_and_writers_keep_their_own() {
             .contains_key(STORE_MARKER)
     );
 
-    // The next recording leaves it out; only a marker deeper in is source.
-    history
-        .record(&key, &tool, &Author::app(), "Recorded")
-        .unwrap();
-    let head = history.head(&key).unwrap().unwrap();
-    assert_ne!(head.tree, old_tree);
-    assert!(!names(head.tree).contains(&STORE_MARKER.to_owned()));
-    let files = history.files(&key, head.tree).unwrap();
-    assert_eq!(files["src/deep/.powermove-store.json"].data, b"source");
-    assert_eq!(fs::read_to_string(tool.join(STORE_MARKER)).unwrap(), marker);
-    // Recording again is a no-op: the marker isn't a difference.
+    // The marker leaving the recorded files is nobody's edit: recording
+    // the unchanged folder makes no version, so no one is named for it.
     assert_eq!(
         history
-            .record(&key, &tool, &Author::app(), "Again")
+            .record(&key, &tool, &Author::person(None), "Edited on this Mac")
             .unwrap(),
         None
     );
+    assert_eq!(history.head(&key).unwrap().unwrap().tree, old_tree);
+    // A real edit is recorded without the marker; only one deeper in is source.
+    fs::write(tool.join("index.tsx"), "b\n").unwrap();
+    history
+        .record(&key, &tool, &Author::app(), "Recorded")
+        .unwrap()
+        .unwrap();
+    let head = history.head(&key).unwrap().unwrap();
+    assert!(!names(head.tree).contains(&STORE_MARKER.to_owned()));
+    fs::write(tool.join("index.tsx"), "a\n").unwrap();
+    let files = history.files(&key, old_tree).unwrap();
+    assert_eq!(files["src/deep/.powermove-store.json"].data, b"source");
+    assert_eq!(fs::read_to_string(tool.join(STORE_MARKER)).unwrap(), marker);
 
     // Writing out the old version never writes its stale marker: the caller
     // adds its own, which recording leaves out again.
@@ -922,4 +990,207 @@ fn the_store_marker_never_enters_a_version_and_writers_keep_their_own() {
     )
     .unwrap();
     assert_eq!(read_folder(&staging).unwrap(), files);
+}
+
+/// Audit 5: an object already here is hashed again before it is reused,
+/// and a checkout never hands on bytes that aren't what their id says.
+#[test]
+fn an_import_never_reuses_a_wrong_object_already_here() {
+    let (_dir, server, _folder, first, mac) = store_and_mac();
+    let key = "store-r~tool";
+    let good = objects(&server, first);
+    // A different, valid object planted where one of the release's blobs goes.
+    let (blob, _) = good
+        .iter()
+        .find(|(id, _)| {
+            server
+                .open(SERVER)
+                .unwrap()
+                .unwrap()
+                .find_object(*id)
+                .unwrap()
+                .kind
+                == Kind::Blob
+        })
+        .cloned()
+        .unwrap();
+    let planted = mac
+        .store(key, &mac.root().join("x"), &files(&[("a", "planted\n")]))
+        .unwrap();
+    let repo = mac.open(key).unwrap().unwrap();
+    let planted_blob = repo.find_tree(planted).unwrap().decode().unwrap().entries[0]
+        .oid
+        .to_owned();
+    let path = |id: ObjectId| {
+        let hex = id.to_string();
+        repo.git_dir()
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..])
+    };
+    fs::create_dir_all(path(blob).parent().unwrap()).unwrap();
+    fs::copy(path(planted_blob), path(blob)).unwrap();
+    let imported = mac
+        .import(&mac.lock().unwrap(), key, &frames(&good))
+        .unwrap();
+    assert_eq!(
+        mac.files(key, imported.tree).unwrap(),
+        server.files(SERVER, imported.tree).unwrap(),
+        "the genuine bytes, not the planted ones"
+    );
+    // Damage after import: checkout refuses instead of writing it.
+    fs::remove_file(path(blob)).unwrap();
+    fs::copy(path(planted_blob), path(blob)).unwrap();
+    assert!(mac.files(key, imported.tree).is_err());
+    let out = mac.root().join("out");
+    fs::create_dir_all(&out).unwrap();
+    assert!(mac.write_tree(key, imported.tree, &out).is_err());
+}
+
+/// Audit 6: what history leaves out of a folder is carried into a staged
+/// version unchanged.
+#[test]
+fn files_history_leaves_out_are_carried_into_a_staged_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = extension(dir.path(), "tool", "a\n");
+    fs::create_dir_all(live.join(".git/refs")).unwrap();
+    fs::write(live.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(live.join("src/node_modules/dep")).unwrap();
+    fs::write(live.join("src/node_modules/dep/index.js"), "x").unwrap();
+    fs::write(live.join("big.bin"), vec![7u8; (MAX_FILE + 1) as usize]).unwrap();
+    std::os::unix::fs::symlink("index.tsx", live.join("alias")).unwrap();
+    fs::write(live.join(STORE_MARKER), "{}").unwrap();
+    let staging = dir.path().join(".tool.stage");
+    fs::create_dir_all(staging.join("src")).unwrap();
+    fs::write(staging.join("index.tsx"), "b\n").unwrap();
+    carry_untracked(&live, &staging).unwrap();
+    assert_eq!(
+        fs::read(staging.join(".git/HEAD")).unwrap(),
+        b"ref: refs/heads/main\n"
+    );
+    assert_eq!(
+        fs::read(staging.join("src/node_modules/dep/index.js")).unwrap(),
+        b"x"
+    );
+    assert_eq!(
+        fs::metadata(staging.join("big.bin")).unwrap().len(),
+        MAX_FILE + 1
+    );
+    assert_eq!(
+        fs::read_link(staging.join("alias")).unwrap(),
+        Path::new("index.tsx")
+    );
+    // What the version holds stays as staged; the marker is the caller's.
+    assert_eq!(fs::read(staging.join("index.tsx")).unwrap(), b"b\n");
+    assert!(!staging.join("src/rows.tsx").exists());
+    assert!(!staging.join(STORE_MARKER).exists());
+}
+
+/// Audit 14: names this Mac takes for one never merge or check out silently.
+#[test]
+fn names_that_differ_only_in_case_clash() {
+    assert_eq!(case_clashes(["Lib/b", "lib/a", "x"]), ["Lib", "lib"]);
+    assert_eq!(case_clashes(["Note.ts", "note.ts"]), ["Note.ts", "note.ts"]);
+    assert!(case_clashes(["a/b", "a/c", "ab"]).is_empty());
+    let base = files(&[("index.ts", "1\n")]);
+    let ours = files(&[("index.ts", "1\n"), ("Note.ts", "mine\n")]);
+    let theirs = files(&[("index.ts", "1\n"), ("note.ts", "theirs\n")]);
+    let clashes = three_way(&base, &ours, &theirs).unwrap_err();
+    assert_eq!(clashes, ["Note.ts", "note.ts"]);
+    // A tree holding both spellings is refused at checkout, nothing written.
+    let profile = tempfile::tempdir().unwrap();
+    let history = History::new(profile.path());
+    let both = files(&[("Lib/b", "b"), ("lib/a", "a")]);
+    let tree = history
+        .store("local~tool", &profile.path().join("tool"), &both)
+        .unwrap();
+    let out = profile.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    assert!(history.write_tree("local~tool", tree, &out).is_err());
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+}
+
+/// Audit 16: a tree that repeats folders can't expand past the limits.
+#[test]
+fn a_tree_of_repeated_folders_expands_within_the_limits() {
+    let (_dir, server, _folder, _first, _mac) = store_and_mac();
+    let repo = server.open(SERVER).unwrap().unwrap();
+    let blob = repo.write_blob(b"x").unwrap().detach();
+    let mut tree = gix::objs::Tree::empty();
+    for i in 0..200 {
+        tree.entries.push(Entry {
+            mode: EntryKind::Blob.into(),
+            filename: format!("f{i:03}").into(),
+            oid: blob,
+        });
+    }
+    tree.entries.sort();
+    let leaf = repo.write_object(&tree).unwrap().detach();
+    let mut top = gix::objs::Tree::empty();
+    for i in 0..200 {
+        top.entries.push(Entry {
+            mode: EntryKind::Tree.into(),
+            filename: format!("d{i:03}").into(),
+            oid: leaf,
+        });
+    }
+    top.entries.sort();
+    let wide = repo.write_object(&top).unwrap().detach();
+    // 40,000 paths from a few kilobytes.
+    assert!(server.files(SERVER, wide).is_err());
+    // And nesting deeper than any extension needs.
+    let mut deep = leaf;
+    for _ in 0..=MAX_DEPTH {
+        let mut t = gix::objs::Tree::empty();
+        t.entries.push(Entry {
+            mode: EntryKind::Tree.into(),
+            filename: "d".into(),
+            oid: deep,
+        });
+        deep = repo.write_object(&t).unwrap().detach();
+    }
+    assert!(server.files(SERVER, deep).is_err());
+    assert_eq!(server.files(SERVER, leaf).unwrap().len(), 200);
+}
+
+/// Audit 13: the Store's newest release this Mac has seen only moves forward.
+#[test]
+fn the_stores_newest_release_never_moves_back() {
+    let (_dir, server, folder, first, mac) = store_and_mac();
+    let key = "store-r~tool";
+    fs::write(folder.join("index.tsx"), "two\n").unwrap();
+    let second = release(&server, &folder);
+    let lock = mac.lock().unwrap();
+    mac.import(&lock, key, &frames(&objects(&server, first)))
+        .unwrap();
+    mac.import(&lock, key, &frames(&objects(&server, second)))
+        .unwrap();
+    assert!(mac.set_remote_head(key, second).unwrap());
+    assert!(!mac.set_remote_head(key, first).unwrap());
+    assert_eq!(mac.remote_head(key).unwrap(), Some(second));
+    assert!(mac.contains(key, second, first).unwrap());
+    assert!(!mac.contains(key, first, second).unwrap());
+}
+
+/// A shipped built-in's version is kept aside, named, without becoming the
+/// newest version.
+#[test]
+fn a_version_kept_aside_is_named_but_not_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = History::new(dir.path());
+    let folder = extension(dir.path(), "tool", "a\n");
+    let mine = history
+        .record("local~tool", &folder, &Author::app(), "First")
+        .unwrap()
+        .unwrap();
+    let tree = history
+        .store("local~tool", &folder, &files(&[("x", "1")]))
+        .unwrap();
+    let aside = history
+        .commit_aside("local~tool", &folder, tree, &[], &Author::app(), "Shipped")
+        .unwrap();
+    history.set_builtin_head("local~tool", aside).unwrap();
+    assert_eq!(history.builtin_head("local~tool").unwrap(), Some(aside));
+    assert_eq!(history.head("local~tool").unwrap().unwrap().id, mine);
+    assert_eq!(history.version("local~tool", aside).unwrap().tree, tree);
 }

@@ -6,18 +6,28 @@
 //! must hash to the registry's record and its files to the record's git tree.
 //! Either way it must name the extension, release and version the person
 //! chose, and an update must be newer than the one installed.
-use crate::{KernelStoreAdapter, StoreAuthority, net, store_host::STORE_MARKER};
+use crate::{
+    KernelStoreAdapter, StoreAuthority,
+    ext_write::{self, After, Commit, Version, Who},
+    net,
+    store_host::STORE_MARKER,
+};
 use pm_ext_history::{Author, History, ObjectId};
 use pm_runtime_v8::{Error, Result};
 use pm_store_host::{
     artifact::{ArtifactStore, FileArtifacts, SignedRelease, TrustStore, VerifiedRelease},
     install::{ExtensionState, InstallOutcome},
+    permission::Permission,
 };
 use serde_json::json;
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
+
+/// The one release version rule (the registry's), compared as numbers.
+pub use pm_store_host::identity::{newer, release_version};
 
 pub const ORIGIN: &str = "https://cloud.trypowermove.com";
 /// The extension API this app runs (`pm_services::store::EXTENSION_API`), named on every Store request.
@@ -175,23 +185,18 @@ pub fn pinned() -> Result<TrustStore> {
     Ok(trust)
 }
 
-/// What a person chose on a Store page: the release and its repository, and
-/// the extension and version that page names for it.
+/// What a person chose on a Store page: the release and its repository, the
+/// extension and version that page names for it, and the access it showed.
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub release: &'a str,
     pub repo: &'a str,
     pub extension: &'a str,
     pub version: &'a str,
-}
-/// Whether `next` is a newer version than `installed` (both semver).
-fn newer(next: &str, installed: &str) -> bool {
-    match (
-        semver::Version::parse(next),
-        semver::Version::parse(installed),
-    ) {
-        (Ok(next), Ok(installed)) => next > installed,
-        _ => false,
-    }
+    /// The access the page listed for this release (manifest permission
+    /// names), which the person accepted with Get or Allow and Update.
+    /// `None`: the page had none to show (its details didn't load).
+    pub permissions: Option<&'a [String]>,
 }
 /// What an install did with edits made on this Mac to the folder it replaced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,12 +215,13 @@ pub struct Installed {
     pub id: String,
     pub edits: Edits,
 }
-/// Verifies the release against the pins and the request, commits it
-/// through the kernel, then writes exactly its sealed files, so discovery
+/// Verifies the release against the pins and the request, then installs
+/// exactly its sealed files and commits it through the kernel, so discovery
 /// finds it as it finds any installed extension. A valid envelope for
 /// another extension, release or version, or one not newer than the release
 /// installed now, is refused before anything changes.
-pub fn install_verified(
+#[cfg(test)]
+pub(crate) fn install_verified(
     kernel: &dyn StoreAuthority,
     profile: &Path,
     namespace: &str,
@@ -231,7 +237,7 @@ pub fn install_verified(
         pm_store_host::artifact::Limits::default(),
     )
     .map_err(refusal)?;
-    commit(kernel, profile, namespace, request, &verified)
+    commit(None, kernel, profile, namespace, request, &verified).map(|installed| installed.id)
 }
 /// Where a verified release goes and what it replaces, once it is known to
 /// be the release the person chose and allowed to replace what's there.
@@ -241,13 +247,18 @@ struct Place {
     folder_present: bool,
     current: Option<ExtensionState>,
     switching_publisher: bool,
+    /// The access the page showed, which covers all the install grants.
+    shown: BTreeSet<Permission>,
 }
 /// Refuses a release for another extension, release or version than the
-/// request, one over a local extension, and one not newer than the release
-/// installed now (unless it is another publisher's), before anything changes.
+/// request, one over a local extension, one not newer than the release
+/// installed now (unless it is another publisher's), and one that would be
+/// allowed access its page didn't show, before anything changes. Hold the
+/// lock: the folder is read.
 fn place(
     kernel: &dyn StoreAuthority,
     profile: &Path,
+    namespace: &str,
     request: &Request,
     verified: &VerifiedRelease,
 ) -> Result<Place> {
@@ -265,11 +276,14 @@ fn place(
     let root = profile.join("extensions");
     let target = root.join(id);
     let folder_present = fs::symlink_metadata(&target).is_ok();
+    let marked = folder_present && crate::store_host::marker(&target).is_some();
+    if marked {
+        claim_legacy(kernel, namespace, &root, id)?;
+    }
     let local_in_kernel = kernel.state().extensions.get(id).is_some_and(|entry| {
         entry.installed && entry.source.get(crate::store_kernel::SLOT).is_none()
     });
-    let local_on_disk = folder_present && fs::symlink_metadata(target.join(STORE_MARKER)).is_err();
-    if local_in_kernel || local_on_disk {
+    if local_in_kernel || (folder_present && !marked) {
         return Err(Error::Host(
             "This extension is already installed locally. Delete it in Settings › Extensions before installing from the Store.".into(),
         ));
@@ -297,13 +311,57 @@ fn place(
             request.version
         )));
     }
+    let shown = shown(&current, verified, request)?;
     Ok(Place {
         id: id.to_owned(),
         root,
         folder_present,
         current,
         switching_publisher,
+        shown,
     })
+}
+/// The access the page showed, when it covers everything installing this
+/// release would allow; otherwise nothing is installed and the person is
+/// sent back to the page. Nothing is granted that wasn't shown.
+fn shown(
+    current: &Option<ExtensionState>,
+    verified: &VerifiedRelease,
+    request: &Request,
+) -> Result<BTreeSet<Permission>> {
+    let asked = pm_store_host::permission::undecided(
+        current.as_ref(),
+        &verified.statement().publisher,
+        verified.manifest(),
+    );
+    let shown: BTreeSet<Permission> = request
+        .permissions
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| serde_json::from_value(serde_json::Value::String(p.clone())).ok())
+        .collect();
+    let unshown: Vec<&str> = asked
+        .iter()
+        .filter(|p| request.permissions.is_none() || !shown.contains(p))
+        .map(|p| access(*p))
+        .collect();
+    if unshown.is_empty() {
+        return Ok(shown);
+    }
+    Err(Error::Host(format!(
+        "This version asks to {}, which its Store page didn't show. Nothing was installed. Open its page to review the access it asks for.",
+        unshown.join(" and ")
+    )))
+}
+/// What a permission lets an extension do, in the page's words.
+fn access(permission: Permission) -> &'static str {
+    match permission {
+        Permission::FullAccess => "use full access to Powermove",
+        Permission::ProjectWrite => "edit your project",
+        Permission::Assets => "import files",
+        Permission::Network => "use the internet",
+        Permission::Clipboard => "use the clipboard",
+    }
 }
 fn installed_version(current: &Option<ExtensionState>) -> Option<&str> {
     current
@@ -311,18 +369,47 @@ fn installed_version(current: &Option<ExtensionState>) -> Option<&str> {
         .and_then(|state| state.active.as_ref())
         .map(|active| active.manifest.version.as_str())
 }
+/// A folder carrying the Store marker whose kernel entry has no Store record
+/// (the shipped app installed it, and its host record came first, so it
+/// read as local) gets the record it lacks, as starting it would give it.
+fn claim_legacy(kernel: &dyn StoreAuthority, namespace: &str, root: &Path, id: &str) -> Result<()> {
+    let lacking = kernel.state().extensions.get(id).is_some_and(|entry| {
+        entry.installed && entry.source.get(crate::store_kernel::SLOT).is_none()
+    });
+    if !lacking {
+        return Ok(());
+    }
+    let found = crate::discovery::scan(&[root.to_owned()])
+        .into_iter()
+        .find(|found| found.id == id && found.store.is_some())
+        .ok_or_else(|| Error::Host("This Store extension's folder can't be read.".into()))?;
+    let marker = found.store.clone().unwrap_or_default();
+    crate::store_host::adopt_folder(kernel, namespace, &found, "", &marker)
+}
+/// Every Store install on this Mac whose kernel entry lacks its Store
+/// record gets it (enabled or not, trusted or not, healthy or not), so it
+/// can update. Run on launch, before extensions start.
+pub fn claim_legacy_installs(kernel: &dyn StoreAuthority, profile: &Path, namespace: &str) {
+    let root = profile.join("extensions");
+    for found in crate::discovery::scan(&[root.clone()]) {
+        if found.store.is_some() {
+            let _ = claim_legacy(kernel, namespace, &root, &found.id);
+        }
+    }
+}
 /// Commits the release in the kernel's Store record. An update replaces the
 /// release this app installed before, at its revision. Switching to another
 /// publisher's extension sharing the same manifest id (for example, between
 /// a fork and its upstream) uses replace_publisher so the previous
-/// publisher's permissions are cleared.
+/// publisher's permissions are cleared. Returns the record's revision once
+/// the release is active.
 fn admit(
     kernel: &dyn StoreAuthority,
     namespace: &str,
     verified: &VerifiedRelease,
     place: &Place,
     artifacts: &mut impl ArtifactStore,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let mut adapter = KernelStoreAdapter::new(kernel);
     let expected = place.current.as_ref().map(|state| state.revision);
     let outcome = if place.switching_publisher {
@@ -337,12 +424,28 @@ fn admit(
         pm_store_host::install::install(&mut adapter, artifacts, namespace, verified, expected)
     }
     .map_err(refusal)?;
-    // The page the person installed or updated from listed what it declares.
-    if let InstallOutcome::Activated { revision } = outcome {
-        pm_store_host::permission::consent(&mut adapter, &verified.manifest().id, revision)
-            .map_err(refusal)?;
+    Ok(match outcome {
+        InstallOutcome::Activated { revision } => Some(revision),
+        InstallOutcome::ConflictPreserved { .. } => None,
+    })
+}
+/// The person allowed what the page they installed or updated from showed
+/// them, and only that. When this can't be saved, the extension asks when
+/// it runs instead.
+fn consent(
+    kernel: &dyn StoreAuthority,
+    verified: &VerifiedRelease,
+    revision: Option<u64>,
+    shown: &BTreeSet<Permission>,
+) {
+    if let Some(revision) = revision {
+        let _ = pm_store_host::permission::consent(
+            &mut KernelStoreAdapter::new(kernel),
+            &verified.manifest().id,
+            revision,
+            shown,
+        );
     }
-    Ok(())
 }
 /// A release that arrived as git objects is kept as them, in its extension's
 /// history: they are stored there before the kernel is asked.
@@ -352,95 +455,113 @@ impl ArtifactStore for InHistory {
         Ok(())
     }
 }
-/// An empty staging folder.
-fn fresh(staging: &Path) -> std::io::Result<()> {
-    let _ = fs::remove_dir_all(staging);
-    fs::create_dir_all(staging)
-}
-fn write_marker(staging: &Path, repo: &str, release: &str) -> std::io::Result<()> {
+fn write_marker(staging: &Path, repo: &str, release: &str, publisher: &str) -> std::io::Result<()> {
     fs::write(
         staging.join(STORE_MARKER),
-        json!({"repoId":repo,"releaseId":release}).to_string(),
+        json!({"repoId":repo,"releaseId":release,"publisher":publisher}).to_string(),
     )
-}
-/// Puts the staged folder in place. The folder it replaces (with any edits
-/// made on this Mac) goes to the archive; nothing is deleted.
-fn swap(root: &Path, id: &str, staging: &Path) -> std::io::Result<()> {
-    let target = root.join(id);
-    let archived = archive_folder(root, id)?;
-    if let Err(error) = fs::rename(staging, &target) {
-        if let Some(archived) = archived {
-            let _ = fs::rename(archived, &target);
-        }
-        return Err(error);
-    }
-    Ok(())
 }
 fn host(error: impl std::fmt::Display) -> Error {
     Error::Host(error.to_string())
 }
-/// Commits a verified release through the kernel, then writes exactly its
-/// files, so discovery finds it as it finds any installed extension.
-/// History observes only: edits made on this Mac to the release being
-/// replaced are a version before; the release is the Store's version after.
+fn failed(error: pm_ext_history::Error) -> Error {
+    Error::Host(error.0)
+}
+/// The profile's history and its lock, held for a whole write, with any
+/// write to `id` a crash cut off settled first (so a retry starts clean).
+fn locked<'a>(
+    history: &'a History,
+    kernel: &dyn StoreAuthority,
+    id: &str,
+) -> Result<pm_ext_history::Lock> {
+    let held = history.lock().map_err(failed)?;
+    crate::ext_write::recover(history, &held, Some(kernel), Some(id));
+    Ok(held)
+}
+/// Before an update replaces the folder, edits made on this Mac become a
+/// version of their own. When that fails, nothing is updated: the edits
+/// would have no version to come back to.
+fn record_edits(history: &History, key: &str, folder: &Path) -> Result<()> {
+    history
+        .record(key, folder, &Author::person(None), "Edited on this Mac")
+        .map(drop)
+        .map_err(|error| {
+            Error::Host(format!(
+                "Your edits couldn't be saved to History before updating, so nothing was changed. {}",
+                error.0
+            ))
+        })
+}
+/// Installs a verified release from its files (a signed release, or the
+/// archive while the Store can't send git objects). Its files become a
+/// version in History, after the release the folder came from, and from
+/// there it installs as a release that came as git objects does: edits
+/// merge with it, or stay one version back when they clash.
 fn commit(
+    origin: Option<&'static str>,
     kernel: &dyn StoreAuthority,
     profile: &Path,
     namespace: &str,
     request: &Request,
     verified: &VerifiedRelease,
-) -> Result<String> {
-    let place = place(kernel, profile, request, verified)?;
-    let mut artifacts = FileArtifacts::new(profile.join("store-artifacts")).map_err(refusal)?;
-    admit(kernel, namespace, verified, &place, &mut artifacts)?;
-    let statement = verified.statement();
-    let Place {
-        id,
-        root,
-        folder_present,
-        ..
-    } = place;
+) -> Result<Installed> {
     let history = History::new(profile);
-    let roots = [root.clone()];
-    if folder_present {
-        pm_ext_history::quietly(|| {
-            history.record_extensions(
-                &roots,
-                &[(id.clone(), "Edited on this Mac".into())],
-                &Author::person(None),
-                false,
-            )
-        });
-    }
-    let staging = root.join(format!(".{id}.install"));
-    let write = || -> std::io::Result<()> {
-        fresh(&staging)?;
-        for path in statement.files.keys() {
-            let target = staging.join(path);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(target, verified.file(path).unwrap_or_default())?;
-        }
-        write_marker(&staging, request.repo, &statement.release_id)?;
-        swap(&root, &id, &staging)
-    };
-    write().map_err(host)?;
-    pm_ext_history::quietly(|| {
-        history.record_extensions(
-            &roots,
-            &[(
-                id.clone(),
-                trailers(
-                    &format!("Installed {} from the Store", request.version),
-                    request,
-                ),
-            )],
+    let statement = verified.statement();
+    let held = locked(&history, kernel, statement.extension.as_str())?;
+    let place = place(kernel, profile, namespace, request, verified)?;
+    let mut artifacts = FileArtifacts::new(profile.join("store-artifacts")).map_err(refusal)?;
+    let key = pm_ext_history::store_key(request.repo, &place.id);
+    let target = place.root.join(&place.id);
+    let files: pm_ext_history::Files = statement
+        .files
+        .keys()
+        .map(|path| {
+            let data = verified.file(path).unwrap_or_default().to_vec();
+            let file = pm_ext_history::File {
+                data,
+                executable: false,
+            };
+            (path.clone(), file)
+        })
+        .collect();
+    let tree = history.store(&key, &target, &files).map_err(failed)?;
+    // After the release the folder came from, when History has it.
+    let before = installed_version(&place.current)
+        .filter(|_| !place.switching_publisher)
+        .and_then(|version| history.release(&key, version).ok().flatten());
+    let release = history
+        .commit_aside(
+            &key,
+            &target,
+            tree,
+            before.as_slice(),
             &Author::store(),
-            true,
+            &trailers(
+                &format!("Release {} from the Store", request.version),
+                request,
+            ),
         )
-    });
-    Ok(id)
+        .map_err(failed)?;
+    history
+        .set_release_here(&key, request.version, release)
+        .map_err(failed)?;
+    install_commit(
+        origin,
+        kernel,
+        profile,
+        namespace,
+        request,
+        verified,
+        Arrived {
+            history: &history,
+            held: &held,
+            place,
+            commit: release,
+            tree,
+            stores: false,
+        },
+        &mut artifacts,
+    )
 }
 /// A history message naming the release and version it came with.
 fn trailers(summary: &str, request: &Request) -> String {
@@ -464,7 +585,9 @@ enum Plan {
 /// the newest version. An update without edits made here moves on to the
 /// new release; with edits, they merge with it against the release they were
 /// made to, and when they clash the release is installed as it is and the
-/// edited version stays one step back in History.
+/// edited version stays one step back in History. The folder is staged,
+/// swapped in, committed by the kernel and then named in History, under the
+/// lock, journaled: a crash anywhere finishes or undoes it on launch.
 fn commit_git(
     origin: &'static str,
     kernel: &dyn StoreAuthority,
@@ -474,39 +597,93 @@ fn commit_git(
     verified: &VerifiedRelease,
     release: &pm_ext_history::Release,
 ) -> Result<Installed> {
-    let place = place(kernel, profile, request, verified)?;
+    let history = History::new(profile);
+    let held = locked(&history, kernel, verified.statement().extension.as_str())?;
+    let place = place(kernel, profile, namespace, request, verified)?;
+    let key = pm_ext_history::store_key(request.repo, &place.id);
+    history
+        .import_release(&held, &key, release)
+        .map_err(failed)?;
+    let arrived = Arrived {
+        history: &history,
+        held: &held,
+        place,
+        commit: release.imported.commit,
+        tree: release.imported.tree,
+        stores: true,
+    };
+    install_commit(
+        Some(origin),
+        kernel,
+        profile,
+        namespace,
+        request,
+        verified,
+        arrived,
+        &mut InHistory,
+    )
+}
+/// A release in History, ready to install: the commit and tree it is, and
+/// whether that commit is the Store's own (it came as git objects) rather
+/// than one made here from its files.
+struct Arrived<'a> {
+    history: &'a History,
+    held: &'a pm_ext_history::Lock,
+    place: Place,
+    commit: ObjectId,
+    tree: ObjectId,
+    stores: bool,
+}
+/// Installs a release that is a commit in History. A first install makes
+/// it the newest version. An update without edits made here moves on to
+/// it; with edits, they merge with it against the release they were made
+/// to, and when they clash the release is installed as it is and the edited
+/// version stays one step back in History. The folder is staged, swapped
+/// in, committed by the kernel and then named in History, under the lock,
+/// journaled: a crash anywhere finishes or undoes it on launch.
+#[allow(clippy::too_many_arguments)]
+fn install_commit(
+    origin: Option<&'static str>,
+    kernel: &dyn StoreAuthority,
+    profile: &Path,
+    namespace: &str,
+    request: &Request,
+    verified: &VerifiedRelease,
+    arrived: Arrived,
+    artifacts: &mut impl ArtifactStore,
+) -> Result<Installed> {
+    let Arrived {
+        history,
+        held,
+        place,
+        commit: new,
+        tree: new_tree,
+        stores,
+    } = arrived;
     let id = place.id.clone();
     let target = place.root.join(&id);
-    let history = History::new(profile);
     let key = pm_ext_history::store_key(request.repo, &id);
-    let failed = |error: pm_ext_history::Error| Error::Host(error.0);
-    let (new, new_tree) = (release.imported.commit, release.imported.tree);
-    history.import_release(&key, release).map_err(failed)?;
     // An update merges against the release the folder came from, under the
     // same listing; another listing's release starts over.
     let updating = place.folder_present && pm_ext_history::key(&target, &id) == key;
-    if updating && history.remote_head(&key).ok().flatten().is_none() {
-        // Installed before installs came through Git: linked first.
-        let _ = pm_ext_history::quietly(|| link_release(origin, profile, &id, None));
+    let installed = installed_version(&place.current).filter(|_| !place.switching_publisher);
+    if let Some(origin) = origin
+        && updating
+        && installed.is_some_and(|version| history.tag(&key, version).ok().flatten().is_none())
+    {
+        // The release the folder came from isn't in History yet (installed
+        // before installs came through Git, or from the archive): linked
+        // first, so the merge starts from it.
+        let _ = pm_ext_history::quietly(|| link_held(origin, profile, &id, None, held));
     }
-    let _lock = history.lock().map_err(failed)?;
     if place.folder_present {
-        let edited = pm_ext_history::key(&target, &id);
-        pm_ext_history::quietly(|| {
-            history.record(
-                &edited,
-                &target,
-                &Author::person(None),
-                "Edited on this Mac",
-            )
-        });
+        record_edits(history, &pm_ext_history::key(&target, &id), &target)?;
     }
     let main = history.head(&key).map_err(failed)?.map(|v| (v.id, v.tree));
     let plan = match main {
         Some((main, tree)) if updating && tree != new_tree => {
-            let base = installed_version(&place.current)
-                .filter(|_| !place.switching_publisher)
-                .and_then(|version| history.tag(&key, version).ok().flatten())
+            let base = installed
+                .and_then(|version| history.release(&key, version).ok().flatten())
                 .or_else(|| history.remote_head(&key).ok().flatten());
             let unedited = base.is_some_and(|base| {
                 history
@@ -526,54 +703,64 @@ fn commit_git(
         }
         _ => Plan::Release,
     };
-    let staging = place.root.join(format!(".{id}.install"));
-    let stage = || -> Result<()> {
-        fresh(&staging).map_err(host)?;
-        let tree = match &plan {
-            Plan::Kept(merged) => *merged,
-            _ => new_tree,
-        };
-        history.write_tree(&key, tree, &staging).map_err(failed)?;
-        write_marker(&staging, request.repo, request.release).map_err(host)?;
-        admit(kernel, namespace, verified, &place, &mut InHistory)
+    let tree = match &plan {
+        Plan::Kept(merged) => *merged,
+        _ => new_tree,
     };
-    if let Err(error) = stage() {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-    swap(&place.root, &id, &staging).map_err(host)?;
-    // The names and the newest version follow the folder, best effort as
-    // every recording is: the folder is already in place.
-    pm_ext_history::quietly(|| -> pm_ext_history::Result<()> {
-        history.set_tag(&key, request.version, new)?;
-        history.set_remote_head(&key, new)?;
-        let version = request.version;
-        let (tree, summary) = match &plan {
-            Plan::Release if history.fast_forward(&key, new)? => return Ok(()),
-            Plan::Release => (new_tree, format!("Installed {version} from the Store")),
-            Plan::Kept(merged) => (*merged, format!("Updated to {version}, kept your edits")),
-            Plan::Clashed(files) => (
-                new_tree,
-                format!(
-                    "Updated to {version}; your edits to {} are in the version before",
-                    files.join(", ")
-                ),
-            ),
-        };
-        let parents: Vec<ObjectId> = main
-            .map(|(main, _)| main)
-            .into_iter()
-            .chain([new])
-            .collect();
-        history.commit_with_parents(
-            &key,
+    let publisher = &verified.statement().publisher;
+    let fill = |staging: &Path| -> std::io::Result<()> {
+        history
+            .write_tree(&key, tree, staging)
+            .map_err(|e| std::io::Error::other(e.0))?;
+        if place.folder_present {
+            pm_ext_history::carry_untracked(&target, staging)
+                .map_err(|e| std::io::Error::other(e.0))?;
+        }
+        write_marker(staging, request.repo, request.release, publisher)
+    };
+    let version = request.version;
+    let summary = match &plan {
+        Plan::Release => format!("Installed {version} from the Store"),
+        Plan::Kept(_) => format!("Updated to {version}, kept your edits"),
+        Plan::Clashed(files) => format!(
+            "Updated to {version}; your edits to {} are in the version before",
+            files.join(", ")
+        ),
+    };
+    let from = main.map(|(main, _)| main);
+    let after = After {
+        key: key.clone(),
+        // The release's version and the Store's newest release, when this
+        // is the Store's own commit.
+        tag: stores.then(|| (version.to_owned(), new)),
+        remote: stores.then_some(new),
+        builtin: None,
+        version: Some(Version::Release {
+            commit: new,
             tree,
-            &parents,
-            &Author::store(),
-            &trailers(&summary, request),
-        )?;
+            parents: from.into_iter().chain([new]).collect(),
+            from,
+            who: Who::Store,
+            message: trailers(&summary, request),
+        }),
+    };
+    let write = ext_write::stage(
+        history,
+        held,
+        &place.root,
+        &id,
+        Commit::Release(request.release.to_owned()),
+        Some(&fill),
+        Some(after),
+    )
+    .map_err(host)?;
+    let mut revision = None;
+    write.complete(held, |_| {
+        revision = admit(kernel, namespace, verified, &place, artifacts)?;
         Ok(())
-    });
+    })?;
+    consent(kernel, verified, revision, &place.shown);
+    crate::provenance::follow_listing(profile, &id, request.repo, publisher);
     Ok(Installed {
         id,
         edits: match plan {
@@ -583,86 +770,109 @@ fn commit_git(
         },
     })
 }
-/// After a person deleted `id` (its folder went to the archive), its history
-/// records that it is gone. Observes only.
-fn record_deleted(profile: &Path, id: &str) {
-    pm_ext_history::quietly(|| {
-        pm_ext_history::History::new(profile).record_extensions(
-            &[profile.join("extensions")],
-            &[(id.to_owned(), "Deleted".into())],
-            &pm_ext_history::Author::person(None),
-            false,
-        )
-    });
-}
-
-/// Moves `<root>/<id>` into `<root>/.archive/<id>-<seconds>` (dot folders are
-/// never discovered), returning where it went; `None` when there was none.
-fn archive_folder(root: &Path, id: &str) -> std::io::Result<Option<std::path::PathBuf>> {
-    let target = root.join(id);
-    if fs::symlink_metadata(&target).is_err() {
-        return Ok(None);
-    }
-    let archive = root.join(".archive");
-    fs::create_dir_all(&archive)?;
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let mut place = archive.join(format!("{id}-{seconds}"));
-    let mut n = 1;
-    while fs::symlink_metadata(&place).is_ok() {
-        place = archive.join(format!("{id}-{seconds}-{n}"));
-        n += 1;
-    }
-    fs::rename(&target, &place)?;
-    Ok(Some(place))
-}
 
 /// Uninstalls a Store extension: its folder moves to the archive (with its
 /// files and any edits), and a release this app installed is archived in the
 /// kernel's Store record too, keeping its identity, decisions and values.
 /// Only Store installs (folders with the marker) can be removed this way.
 pub fn uninstall(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<()> {
+    if !crate::manifest::extension_id(id) {
+        return Err(Error::Invalid("extension id"));
+    }
+    let history = History::new(profile);
+    let held = locked(&history, kernel, id)?;
+    uninstall_held(kernel, profile, id, &history, &held)
+}
+fn uninstall_held(
+    kernel: &dyn StoreAuthority,
+    profile: &Path,
+    id: &str,
+    history: &History,
+    held: &pm_ext_history::Lock,
+) -> Result<()> {
     let root = profile.join("extensions");
-    if !crate::manifest::extension_id(id) || crate::store_host::marker(&root.join(id)).is_none() {
+    let folder = root.join(id);
+    if crate::store_host::marker(&folder).is_none() {
         return Err(Error::Host(
             "Only extensions installed from the Store can be uninstalled here.".into(),
         ));
     }
     let extension = pm_store_host::identity::ExtensionId::new(id)
         .map_err(|_| Error::Invalid("extension id"))?;
-    let mut adapter = KernelStoreAdapter::new(kernel);
     use pm_store_host::install::StoreKernel;
-    if let Some(state) = adapter.load(&extension).ok().flatten()
-        && state.active.is_some()
-    {
-        pm_store_host::install::uninstall(&mut adapter, &extension, state.revision)
+    let active = KernelStoreAdapter::new(kernel)
+        .load(&extension)
+        .ok()
+        .flatten()
+        .filter(|state| state.active.is_some());
+    let write = ext_write::stage(
+        history,
+        held,
+        &root,
+        id,
+        if active.is_some() {
+            Commit::Removed
+        } else {
+            Commit::Swap
+        },
+        None,
+        Some(deleted(&folder, id)),
+    )
+    .map_err(host)?;
+    write.complete(held, |_| match &active {
+        Some(state) => {
+            pm_store_host::install::uninstall(
+                &mut KernelStoreAdapter::new(kernel),
+                &extension,
+                state.revision,
+            )
             .map_err(refusal)?;
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+/// The history a deletion ends with: the extension is gone.
+fn deleted(folder: &Path, id: &str) -> After {
+    After {
+        key: pm_ext_history::key(folder, id),
+        version: Some(Version::Folder {
+            who: Who::Person,
+            message: "Deleted".into(),
+            always: false,
+        }),
+        ..After::default()
     }
-    archive_folder(&root, id).map_err(|e| Error::Host(e.to_string()))?;
-    record_deleted(profile, id);
-    Ok(())
 }
 
 /// Settings › Extensions › Delete…: a Store install is uninstalled as the
 /// Store does; any other extension folder moves to the archive with its files
 /// (manifest, source, fork provenance). Saved values stay in the profile.
 pub fn archive(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<()> {
-    let root = profile.join("extensions");
     if !crate::manifest::extension_id(id) {
         return Err(Error::Invalid("extension id"));
     }
-    if crate::store_host::marker(&root.join(id)).is_some() {
-        return uninstall(kernel, profile, id);
+    let history = History::new(profile);
+    let held = locked(&history, kernel, id)?;
+    let root = profile.join("extensions");
+    let folder = root.join(id);
+    if crate::store_host::marker(&folder).is_some() {
+        return uninstall_held(kernel, profile, id, &history, &held);
     }
-    match archive_folder(&root, id) {
-        Ok(Some(_)) => {
-            record_deleted(profile, id);
-            Ok(())
-        }
-        Ok(None) => Err(Error::Host("That extension isn’t on this Mac.".into())),
-        Err(e) => Err(Error::Host(e.to_string())),
+    if fs::symlink_metadata(&folder).is_err() {
+        return Err(Error::Host("That extension isn’t on this Mac.".into()));
     }
+    ext_write::stage(
+        &history,
+        &held,
+        &root,
+        id,
+        Commit::Swap,
+        None,
+        Some(deleted(&folder, id)),
+    )
+    .map_err(host)?
+    .complete(&held, |_| Ok(()))
 }
 
 /// Where releases come from and the keys that may sign them.
@@ -722,19 +932,14 @@ pub fn install_from(
     if archive.status != 200 {
         return Err(Error::Host("The release archive is unavailable.".into()));
     }
-    let id = install_verified(
-        kernel,
-        profile,
-        namespace,
-        request,
+    let verified = pm_store_host::artifact::verify(
         &signed,
         &archive.body,
         trust,
-    )?;
-    Ok(Installed {
-        id,
-        edits: Edits::None,
-    })
+        pm_store_host::artifact::Limits::default(),
+    )
+    .map_err(refusal)?;
+    commit(Some(origin), kernel, profile, namespace, request, &verified)
 }
 /// Release ids are UUIDs; nothing else is ever put in a Store path.
 fn uuid(id: &str) -> bool {
@@ -877,11 +1082,7 @@ fn install_registered(
         if verified.manifest().version != request.version {
             return Err(mismatch());
         }
-        let id = commit(kernel, profile, namespace, request, &verified)?;
-        return Ok(Installed {
-            id,
-            edits: Edits::None,
-        });
+        return commit(Some(origin), kernel, profile, namespace, request, &verified);
     };
     let objects = release_objects(&frames, &release)?;
     let files = objects
@@ -906,13 +1107,27 @@ fn install_registered(
 /// the folder's marker; or an extension this Mac published, its release and
 /// commit named by `published`. The release's objects are fetched and
 /// checked, the history is linked to them ("Linked to the Store"), and the
-/// release is named. The folder is only read. False when there's nothing to
-/// do; an error (offline, a damaged download) changes nothing, to try again.
+/// release is named (the Store's newest only ever moves forward). A history
+/// that already holds the release changes nothing, even when it knows a
+/// Store release already. The folder is only read. False when there's
+/// nothing to do; an error (offline, a damaged download) changes nothing, to
+/// try again.
 pub fn link_release(
     origin: &'static str,
     profile: &Path,
     id: &str,
     published: Option<(&str, &str, &str)>,
+) -> Result<bool> {
+    let history = History::new(profile);
+    let held = history.lock().map_err(failed)?;
+    link_held(origin, profile, id, published, &held)
+}
+fn link_held(
+    origin: &'static str,
+    profile: &Path,
+    id: &str,
+    published: Option<(&str, &str, &str)>,
+    held: &pm_ext_history::Lock,
 ) -> Result<bool> {
     let folder = profile.join("extensions").join(id);
     if !crate::manifest::extension_id(id)
@@ -928,28 +1143,66 @@ pub fn link_release(
         }
         (None, None) => return Ok(false),
     };
+    if !uuid(&release) {
+        return Ok(false);
+    }
     let history = History::new(profile);
     let key = pm_ext_history::key(&folder, id);
-    let failed = |error: pm_ext_history::Error| Error::Host(error.0);
-    if !uuid(&release) || history.remote_head(&key).map_err(failed)?.is_some() {
+    let head = history.head(&key).map_err(failed)?.map(|v| v.id);
+    let holds = |commit: ObjectId| -> bool {
+        head.is_some_and(|head| history.contains(&key, head, commit).unwrap_or(false))
+    };
+    // Known already, by its commit or by the folder's version's tag.
+    let known = match commit {
+        Some(commit) => ObjectId::from_hex(commit.as_bytes()).ok(),
+        None => fs::read(folder.join("manifest.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|manifest| {
+                history
+                    .tag(&key, manifest["version"].as_str()?)
+                    .ok()
+                    .flatten()
+            }),
+    };
+    if known.is_some_and(holds) {
         return Ok(false);
     }
     let record = release_record(origin, &release)?;
     if text(&record, "repoId") != repo || commit.is_some_and(|c| c != text(&record, "commitSha")) {
         return Err(mismatch());
     }
+    let version = text(&record, "version");
+    if let Ok(commit) = ObjectId::from_hex(text(&record, "commitSha").as_bytes())
+        && holds(commit)
+    {
+        history.set_tag(&key, &version, commit).map_err(failed)?;
+        history.set_remote_head(&key, commit).map_err(failed)?;
+        return Ok(false);
+    }
     let frames = fetch_objects(origin, &release)?
         .ok_or_else(|| Error::Host("The Store can't send this release yet.".into()))?;
     let objects = release_objects(&frames, &record)?;
     let commit = objects.imported.commit;
-    history.import_release(&key, &objects).map_err(failed)?;
     history
-        .link(&key, &folder, commit, &Author::app(), "Linked to the Store")
+        .import_release(held, &key, &objects)
         .map_err(failed)?;
-    let _lock = history.lock().map_err(failed)?;
+    // Edits in the folder are the person's: recorded as theirs before the
+    // link, which then adds only the Store's release. With no history yet,
+    // the only version the link makes is the folder's difference from the
+    // release, which is those edits.
+    let (author, message) = if head.is_some() {
+        history
+            .record(&key, &folder, &Author::person(None), "Edited on this Mac")
+            .map_err(failed)?;
+        (Author::app(), "Linked to the Store")
+    } else {
+        (Author::person(None), "Edited on this Mac")
+    };
     history
-        .set_tag(&key, &text(&record, "version"), commit)
+        .link(held, &key, &folder, commit, &author, message)
         .map_err(failed)?;
+    history.set_tag(&key, &version, commit).map_err(failed)?;
     history.set_remote_head(&key, commit).map_err(failed)?;
     Ok(true)
 }
@@ -1001,6 +1254,7 @@ mod tests {
             repo: "repo",
             extension: "synthetic-store",
             version,
+            permissions: Some(&[]),
         }
     }
     use ed25519_dalek::{Signer, SigningKey};
@@ -1164,7 +1418,8 @@ mod tests {
         )
         .unwrap();
         let folder = profile.join("extensions/synthetic-store");
-        // A person's edit on this Mac must survive the update, in the archive.
+        // A person's file on this Mac survives the update: kept in the folder
+        // (it merges with the release) and in the archive.
         fs::write(folder.join("notes.txt"), "mine").unwrap();
         let (second, bytes) = signed("1.1.0", "release-two", b"export default 2");
         install_verified(
@@ -1181,7 +1436,7 @@ mod tests {
             fs::read(folder.join("index.ts")).unwrap(),
             b"export default 2"
         );
-        assert!(!folder.join("notes.txt").exists());
+        assert_eq!(fs::read(folder.join("notes.txt")).unwrap(), b"mine");
         let archived: Vec<_> = fs::read_dir(profile.join("extensions/.archive"))
             .unwrap()
             .flatten()
@@ -1284,6 +1539,7 @@ mod tests {
         pub const REPO: &str = "5a1c0000-0000-4000-8000-000000000001";
         pub const ONE: &str = "5a1c0000-0000-4000-8000-0000000000a1";
         pub const TWO: &str = "5a1c0000-0000-4000-8000-0000000000a2";
+        pub const THREE: &str = "5a1c0000-0000-4000-8000-0000000000a3";
         const SERVER: &str = "store~synthetic-store";
         pub struct Served {
             pub record: serde_json::Value,
@@ -1378,10 +1634,20 @@ mod tests {
             /// Publishes `files` (and a manifest of `version`) as release `id`,
             /// after the releases before it. Returns its commit.
             pub fn publish(&self, id: &str, version: &str, files: &[(&str, &str)]) -> ObjectId {
+                self.publish_asking(id, version, files, &[])
+            }
+            /// [`Store::publish`] with a manifest asking for `permissions`.
+            pub fn publish_asking(
+                &self,
+                id: &str,
+                version: &str,
+                files: &[(&str, &str)],
+                permissions: &[&str],
+            ) -> ObjectId {
                 let folder = self.dir.path().join("published");
                 let _ = fs::remove_dir_all(&folder);
                 fs::create_dir_all(&folder).unwrap();
-                let manifest = json!({"id":"synthetic-store","name":"Synthetic","version":version,"apiVersion":3,"permissions":[]}).to_string();
+                let manifest = json!({"id":"synthetic-store","name":"Synthetic","version":version,"apiVersion":3,"permissions":permissions}).to_string();
                 let mut all = vec![("manifest.json".to_owned(), manifest.into_bytes())];
                 all.extend(
                     files
@@ -1466,10 +1732,21 @@ mod tests {
     }
     fn install_git(
         store: &git::Store,
-        kernel: &Mutex<Kernel>,
+        kernel: &dyn StoreAuthority,
         profile: &Path,
         release: &str,
         version: &str,
+    ) -> Result<Installed> {
+        install_showing(store, kernel, profile, release, version, Some(&[]))
+    }
+    /// [`install_git`] from a page that showed `permissions`.
+    fn install_showing(
+        store: &git::Store,
+        kernel: &dyn StoreAuthority,
+        profile: &Path,
+        release: &str,
+        version: &str,
+        permissions: Option<&[String]>,
     ) -> Result<Installed> {
         install_from(
             &store.source(),
@@ -1481,6 +1758,7 @@ mod tests {
                 repo: git::REPO,
                 extension: "synthetic-store",
                 version,
+                permissions,
             },
         )
     }
@@ -1683,6 +1961,9 @@ mod tests {
         let head = history.head(&key).unwrap().unwrap().id;
         assert!(link_release(store.origin, &profile, "synthetic-store", None).is_err());
         assert_eq!(history.head(&key).unwrap().unwrap().id, head);
+        // Edited meanwhile: the edits stay the person's, and the link adds
+        // only the Store's release.
+        fs::write(folder.join("notes.txt"), "mine").unwrap();
         store.objects.store(true, Ordering::SeqCst);
         assert!(link_release(store.origin, &profile, "synthetic-store", None).unwrap());
         assert_eq!(history.remote_head(&key).unwrap(), Some(commit));
@@ -1691,6 +1972,20 @@ mod tests {
         assert_eq!(
             history.merge_base(&key, head.id, commit).unwrap(),
             Some(commit)
+        );
+        assert_eq!(
+            (head.author.as_str(), head.message.as_str()),
+            ("Powermove", "Linked to the Store")
+        );
+        let edited = history.version(&key, head.parent.unwrap()).unwrap();
+        assert_eq!(
+            (edited.author.as_str(), edited.message.as_str()),
+            ("You", "Edited on this Mac")
+        );
+        assert_eq!(edited.tree, head.tree);
+        assert_eq!(
+            history.files(&key, edited.tree).unwrap()["notes.txt"].data,
+            b"mine"
         );
         assert!(!link_release(store.origin, &profile, "synthetic-store", None).unwrap());
     }
@@ -1730,8 +2025,10 @@ mod tests {
         assert_eq!(fingerprint(&folder), before);
         let history = pm_ext_history::History::new(&profile);
         let key = pm_ext_history::key(&folder, "synthetic-store");
+        // The folder's difference from the release is the person's edits.
         let head = history.head(&key).unwrap().unwrap();
-        assert_eq!(head.message, "Linked to the Store");
+        assert_eq!(head.message, "Edited on this Mac");
+        assert_eq!(head.author, "You");
         assert_eq!(head.parent, Some(commit));
         assert_eq!(
             history.files(&key, head.tree).unwrap()["notes.txt"].data,
@@ -1894,12 +2191,14 @@ mod tests {
             repo: "fork-repo",
             extension: "synthetic-store",
             version: "2.0.8",
+            permissions: Some(&[]),
         };
         let origin_req = Request {
             release: "origin-release",
             repo: "origin-repo",
             extension: "synthetic-store",
             version: "2.0.1",
+            permissions: Some(&[]),
         };
         install_verified(
             &kernel,
@@ -2064,6 +2363,599 @@ mod tests {
             fs::read(folder.join("index.ts")).unwrap(),
             b"export default 'local'"
         );
+    }
+    /// The Mac install, update and history audit: one test per finding.
+    mod audit {
+        use super::*;
+        use crate::ext_write::{KILLED, crash};
+        use pm_store_host::install::StoreKernel;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// A signed release (how every update arrives in a release build)
+        /// meets edits made on this Mac as one that came as git objects
+        /// does: edits that fit are kept, and ones that clash are said and
+        /// stay one version back in History.
+        #[test]
+        fn a_signed_update_keeps_edits_that_fit_and_says_where_clashing_ones_are() {
+            let root = tempfile::tempdir().unwrap();
+            let profile = root.path().canonicalize().unwrap();
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            let mut trust = TrustStore::default();
+            let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
+            trust
+                .trust("synthetic-publisher".into(), "synthetic-key".into(), key)
+                .unwrap();
+            let install = |version: &str, release: &str, source: &[u8]| {
+                let (signed, bytes) = signed(version, release, source);
+                let verified = pm_store_host::artifact::verify(
+                    &signed,
+                    &bytes,
+                    &trust,
+                    pm_store_host::artifact::Limits::default(),
+                )
+                .unwrap();
+                commit(
+                    None,
+                    &kernel,
+                    &profile,
+                    "synthetic",
+                    &request(release, version),
+                    &verified,
+                )
+                .unwrap()
+            };
+            let index = || fs::read_to_string(folder(&profile).join("index.ts")).unwrap();
+            install("1.0.0", "release-one", b"1\n2\n3\n4\n5\n");
+            fs::write(folder(&profile).join("index.ts"), "one\n2\n3\n4\n5\n").unwrap();
+            fs::write(folder(&profile).join("notes.txt"), "mine").unwrap();
+            let kept = install("1.1.0", "release-two", b"1\n2\n3\n4\nfive\n");
+            assert_eq!(kept.edits, Edits::Kept);
+            assert_eq!(index(), "one\n2\n3\n4\nfive\n");
+            assert!(folder(&profile).join("notes.txt").is_file());
+
+            fs::write(folder(&profile).join("index.ts"), "one\n2\n3\n4\nFIVE\n").unwrap();
+            let clashed = install("1.2.0", "release-three", b"1\n2\n3\n4\n5!\n");
+            assert_eq!(clashed.edits, Edits::Clashed(vec!["index.ts".into()]));
+            assert_eq!(index(), "1\n2\n3\n4\n5!\n");
+            let history = History::new(&profile);
+            let key = pm_ext_history::store_key("repo", ID);
+            let log = history.log(&key, 10).unwrap();
+            let before = history.files(&key, log[1].tree).unwrap();
+            assert_eq!(before["index.ts"].data, b"one\n2\n3\n4\nFIVE\n");
+            // Each release is named by its version, apart from the Store's
+            // own commits (which can still be linked and tagged).
+            assert!(history.release(&key, "1.2.0").unwrap().is_some());
+            assert_eq!(history.tag(&key, "1.2.0").unwrap(), None);
+            assert_eq!(history.remote_head(&key).unwrap(), None);
+        }
+
+        const ID: &str = "synthetic-store";
+        fn folder(profile: &Path) -> PathBuf {
+            profile.join("extensions").join(ID)
+        }
+        fn kernel_version(kernel: &dyn StoreAuthority) -> String {
+            kernel.state().extensions[ID].version.clone()
+        }
+        fn marker_release(profile: &Path) -> String {
+            text(
+                &crate::store_host::marker(&folder(profile)).unwrap(),
+                "releaseId",
+            )
+        }
+        fn launch(profile: &Path, kernel: &dyn StoreAuthority) {
+            let history = History::new(profile);
+            let held = history.lock().unwrap();
+            crate::ext_write::recover(&history, &held, Some(kernel), None);
+        }
+        fn journals(profile: &Path) -> usize {
+            fs::read_dir(profile.join("extension-history/.journal")).map_or(0, |d| d.count())
+        }
+        /// Nothing but the extension and the archive: no staging left behind.
+        fn only_live_folders(profile: &Path) {
+            let names: BTreeSet<String> = fs::read_dir(profile.join("extensions"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != ".archive")
+                .collect();
+            assert!(names.iter().all(|n| n == ID), "{names:?}");
+        }
+        fn shown(permissions: &[&str]) -> Vec<String> {
+            permissions.iter().map(|p| p.to_string()).collect()
+        }
+        /// A kernel that refuses every write while `refuse` is set.
+        struct Refusing {
+            kernel: Mutex<Kernel>,
+            refuse: AtomicBool,
+        }
+        impl StoreAuthority for Refusing {
+            fn state(&self) -> std::sync::Arc<pm_kernel::state::StateSnapshot> {
+                self.kernel.state()
+            }
+            fn transact(
+                &self,
+                tx: pm_kernel::state::StateTransaction,
+            ) -> std::result::Result<(), String> {
+                if self.refuse.load(Ordering::SeqCst) {
+                    return Err("refused".into());
+                }
+                self.kernel.transact(tx)
+            }
+            fn project(&self, project: &str) -> Option<(u64, pm_model::Value)> {
+                self.kernel.project(project)
+            }
+        }
+        fn two_releases() -> git::Store {
+            let store = git::Store::new();
+            store.publish(git::ONE, "1.0.0", &V1);
+            store.publish(
+                git::TWO,
+                "1.1.0",
+                &[("index.ts", "export default 2\n"), V1[1]],
+            );
+            store
+        }
+
+        /// Item 3: killed after the folders traded places, after the swap,
+        /// or after the kernel took the release: the next launch finishes or
+        /// undoes it, the folder and the kernel agree, a folder is always in
+        /// place, and a retry succeeds.
+        #[test]
+        fn an_update_killed_at_any_step_settles_on_launch_with_folder_and_kernel_agreeing() {
+            for (step, counts) in [
+                ("exchanged", false),
+                ("swapped", false),
+                ("committed", true),
+            ] {
+                let store = two_releases();
+                let profile = store.dir.path().join("profile");
+                let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+                install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+                crash::at(Some(step));
+                let error = install_git(&store, &kernel, &profile, git::TWO, "1.1.0");
+                crash::at(None);
+                assert_eq!(
+                    error.unwrap_err().to_string(),
+                    Error::Host(KILLED.into()).to_string()
+                );
+                assert!(folder(&profile).join("manifest.json").is_file(), "{step}");
+                assert_eq!(journals(&profile), 1, "{step}");
+                launch(&profile, &kernel);
+                assert_eq!(journals(&profile), 0, "{step}");
+                only_live_folders(&profile);
+                let (release, version) = if counts {
+                    (git::TWO, "1.1.0")
+                } else {
+                    (git::ONE, "1.0.0")
+                };
+                assert_eq!(marker_release(&profile), release, "{step}");
+                assert_eq!(kernel_version(&kernel), version, "{step}");
+                if !counts {
+                    install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+                    assert_eq!(marker_release(&profile), git::TWO);
+                }
+                let history = History::new(&profile);
+                let key = pm_ext_history::store_key(git::REPO, ID);
+                assert_eq!(
+                    history.tag(&key, "1.1.0").unwrap(),
+                    history.remote_head(&key).unwrap()
+                );
+                assert_eq!(
+                    history
+                        .record(&key, &folder(&profile), &Author::person(None), "x")
+                        .unwrap(),
+                    None,
+                    "{step}: History's newest version is the folder"
+                );
+            }
+        }
+        /// Item 3: when the kernel refuses, the folder goes back as it was,
+        /// and a retry succeeds; an uninstall the kernel refuses keeps the
+        /// folder.
+        #[test]
+        fn a_refused_kernel_write_puts_the_folder_back_and_a_retry_succeeds() {
+            let store = two_releases();
+            let profile = store.dir.path().join("profile");
+            let kernel = Refusing {
+                kernel: Mutex::new(Kernel::new(KernelConfig::default())),
+                refuse: AtomicBool::new(false),
+            };
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            fs::write(folder(&profile).join("notes.txt"), "mine").unwrap();
+            let before = fingerprint(&folder(&profile));
+            kernel.refuse.store(true, Ordering::SeqCst);
+            assert!(install_git(&store, &kernel, &profile, git::TWO, "1.1.0").is_err());
+            assert_eq!(fingerprint(&folder(&profile)), before);
+            assert_eq!(kernel_version(&kernel), "1.0.0");
+            assert!(uninstall(&kernel, &profile, ID).is_err());
+            assert_eq!(fingerprint(&folder(&profile)), before);
+            assert!(kernel.state().extensions[ID].installed);
+            only_live_folders(&profile);
+            assert_eq!(journals(&profile), 0);
+            kernel.refuse.store(false, Ordering::SeqCst);
+            assert_eq!(
+                install_git(&store, &kernel, &profile, git::TWO, "1.1.0")
+                    .unwrap()
+                    .edits,
+                Edits::Kept
+            );
+            assert_eq!(kernel_version(&kernel), "1.1.0");
+            uninstall(&kernel, &profile, ID).unwrap();
+            assert!(!folder(&profile).exists());
+            assert!(!kernel.state().extensions[ID].installed);
+        }
+        /// Item 3: an uninstall killed after the folder left, or after the
+        /// kernel took it, settles on launch.
+        #[test]
+        fn an_uninstall_killed_midway_settles_on_launch() {
+            for (step, gone) in [("swapped", false), ("committed", true)] {
+                let store = two_releases();
+                let profile = store.dir.path().join("profile");
+                let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+                install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+                crash::at(Some(step));
+                assert!(uninstall(&kernel, &profile, ID).is_err());
+                crash::at(None);
+                launch(&profile, &kernel);
+                assert_eq!(folder(&profile).exists(), !gone, "{step}");
+                assert_eq!(kernel.state().extensions[ID].installed, !gone, "{step}");
+                assert_eq!(journals(&profile), 0);
+            }
+        }
+        /// Item 3: the code a Store extension starts with is the release the
+        /// kernel admitted.
+        #[test]
+        fn a_folder_that_isnt_the_admitted_release_doesnt_start() {
+            let store = two_releases();
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
+            let marker = found.store.clone().unwrap();
+            crate::store_host::adopt_folder(&kernel, "synthetic", &found, "", &marker).unwrap();
+            let other = json!({"repoId": git::REPO, "releaseId": git::TWO});
+            let error = crate::store_host::adopt_folder(&kernel, "synthetic", &found, "", &other)
+                .unwrap_err();
+            assert!(error.to_string().contains("aren't the release"), "{error}");
+        }
+        /// Item 2: access the page didn't show is never granted: the update
+        /// is refused and nothing changes, and with the page's list it is
+        /// granted exactly that.
+        #[test]
+        fn an_update_asking_for_access_its_page_didnt_show_is_refused() {
+            let store = git::Store::new();
+            store.publish(git::ONE, "1.0.0", &V1);
+            store.publish_asking(git::TWO, "1.1.0", &V1, &["clipboard"]);
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            let before = fingerprint(&folder(&profile));
+            for page in [None, Some(shown(&[])), Some(shown(&["network"]))] {
+                let error = install_showing(
+                    &store,
+                    &kernel,
+                    &profile,
+                    git::TWO,
+                    "1.1.0",
+                    page.as_deref(),
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("use the clipboard"), "{error}");
+                assert_eq!(fingerprint(&folder(&profile)), before);
+                assert_eq!(kernel_version(&kernel), "1.0.0");
+            }
+            let page = shown(&["clipboard", "network"]);
+            install_showing(&store, &kernel, &profile, git::TWO, "1.1.0", Some(&page)).unwrap();
+            let state = KernelStoreAdapter::new(&kernel)
+                .load(&pm_store_host::identity::ExtensionId::new(ID).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                state.permissions.keys().copied().collect::<Vec<_>>(),
+                [Permission::Clipboard]
+            );
+        }
+        /// Item 6: files History leaves out (`.git`, `node_modules`, very
+        /// large files) stay in the folder through an update.
+        #[test]
+        fn an_update_keeps_the_files_history_leaves_out() {
+            let store = two_releases();
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            let live = folder(&profile);
+            fs::create_dir_all(live.join(".git")).unwrap();
+            fs::write(live.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::create_dir_all(live.join("node_modules/x")).unwrap();
+            fs::write(live.join("node_modules/x/index.js"), "x").unwrap();
+            fs::File::create(live.join("big.bin"))
+                .unwrap()
+                .set_len(33 * 1024 * 1024)
+                .unwrap();
+            let installed = install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+            assert_eq!(installed.edits, Edits::None);
+            assert_eq!(
+                fs::read_to_string(live.join("index.ts")).unwrap(),
+                "export default 2\n"
+            );
+            assert_eq!(
+                fs::read(live.join(".git/HEAD")).unwrap(),
+                b"ref: refs/heads/main\n"
+            );
+            assert_eq!(
+                fs::read(live.join("node_modules/x/index.js")).unwrap(),
+                b"x"
+            );
+            assert_eq!(
+                fs::metadata(live.join("big.bin")).unwrap().len(),
+                33 * 1024 * 1024
+            );
+        }
+        /// Item 7: when the edits can't be saved to History first, the
+        /// update changes nothing.
+        #[test]
+        fn an_update_stops_when_edits_cant_be_saved_to_history_first() {
+            let store = two_releases();
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            fs::write(folder(&profile).join("lib/util.ts"), "mine\n").unwrap();
+            let before = fingerprint(&folder(&profile));
+            let stuck = profile
+                .join("extension-history")
+                .join(pm_ext_history::store_key(git::REPO, ID))
+                .join("refs/heads/main.lock");
+            fs::write(&stuck, "").unwrap();
+            let error = install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap_err();
+            assert!(
+                error.to_string().contains("couldn't be saved to History"),
+                "{error}"
+            );
+            assert_eq!(fingerprint(&folder(&profile)), before);
+            assert_eq!(kernel_version(&kernel), "1.0.0");
+            fs::remove_file(stuck).unwrap();
+            install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+            assert_eq!(
+                fs::read_to_string(folder(&profile).join("lib/util.ts")).unwrap(),
+                "mine\n"
+            );
+        }
+        /// Item 9: an install the shipped app made, whose host record came
+        /// before any Store record (disabled here), gets its Store record and
+        /// updates.
+        #[test]
+        fn a_shipped_app_install_with_only_a_host_record_updates() {
+            let store = two_releases();
+            let profile = store.dir.path().join("profile");
+            let live = folder(&profile);
+            fs::create_dir_all(live.join("lib")).unwrap();
+            for (path, data) in V1 {
+                fs::write(live.join(path), data).unwrap();
+            }
+            fs::write(
+                live.join("manifest.json"),
+                json!({"id":ID,"name":"Synthetic","version":"1.0.0","apiVersion":3,"permissions":[]}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                live.join(STORE_MARKER),
+                json!({"repoId":git::REPO,"releaseId":git::ONE}).to_string(),
+            )
+            .unwrap();
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            kernel
+                .transact(pm_kernel::state::StateTransaction {
+                    ops: vec![pm_kernel::state::StateOp::Extension(
+                        pm_kernel::state::ExtensionEntry {
+                            id: ID.into(),
+                            installed: true,
+                            enabled: false,
+                            version: "1.0.0".into(),
+                            source: pm_model::json::parse(r#"{"hostRecord":{"trust":"store"}}"#)
+                                .unwrap(),
+                        },
+                    )],
+                    ..Default::default()
+                })
+                .unwrap();
+            claim_legacy_installs(&kernel, &profile, "synthetic");
+            assert!(
+                kernel.state().extensions[ID]
+                    .source
+                    .get(crate::store_kernel::SLOT)
+                    .is_some()
+            );
+            install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+            assert_eq!(kernel_version(&kernel), "1.1.0");
+            assert_eq!(marker_release(&profile), git::TWO);
+        }
+        /// Item 15: versions compare by number, as the registry allows them.
+        #[test]
+        fn a_version_with_leading_zeros_updates() {
+            let store = git::Store::new();
+            store.publish(git::ONE, "01.0.0", &V1);
+            store.publish(
+                git::TWO,
+                "1.10.0",
+                &[("index.ts", "export default 2\n"), V1[1]],
+            );
+            store.publish(git::THREE, "1.9.0", &V1);
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "01.0.0").unwrap();
+            install_git(&store, &kernel, &profile, git::TWO, "1.10.0").unwrap();
+            assert!(install_git(&store, &kernel, &profile, git::THREE, "1.9.0").is_err());
+            assert_eq!(kernel_version(&kernel), "1.10.0");
+        }
+        /// Item 13: a release installed from the archive is linked before
+        /// the next update even though History knows an older release, so
+        /// an untouched extension updates without a false clash.
+        #[test]
+        fn a_release_installed_from_the_archive_is_the_next_updates_starting_point() {
+            let store = two_releases();
+            store.publish(
+                git::THREE,
+                "1.2.0",
+                &[
+                    ("index.ts", "export default 2\n"),
+                    ("lib/util.ts", "three\n"),
+                ],
+            );
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            store.objects.store(false, Ordering::SeqCst);
+            install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+            store.objects.store(true, Ordering::SeqCst);
+            let installed = install_git(&store, &kernel, &profile, git::THREE, "1.2.0").unwrap();
+            assert_eq!(installed.edits, Edits::None);
+            assert_eq!(
+                fs::read_to_string(folder(&profile).join("lib/util.ts")).unwrap(),
+                "three\n"
+            );
+            let history = History::new(&profile);
+            let key = pm_ext_history::store_key(git::REPO, ID);
+            let three = history.tag(&key, "1.2.0").unwrap().unwrap();
+            assert_eq!(history.remote_head(&key).unwrap(), Some(three));
+            assert!(history.tag(&key, "1.1.0").unwrap().is_some());
+        }
+        /// Item 1: full access and saved data belong to one publisher's
+        /// code: another publisher's release under the same id gets
+        /// neither, and the first publisher's come back with it.
+        #[test]
+        fn trust_and_saved_data_stay_with_their_publisher() {
+            let root = tempfile::tempdir().unwrap();
+            let profile = root.path().canonicalize().unwrap();
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            let mut trust = TrustStore::default();
+            for (publisher, key, seed) in [
+                ("publisher-a", "key-a", [7; 32]),
+                ("publisher-b", "key-b", [8; 32]),
+            ] {
+                trust
+                    .trust(
+                        publisher.into(),
+                        key.into(),
+                        SigningKey::from_bytes(&seed).verifying_key(),
+                    )
+                    .unwrap();
+            }
+            let trust_of = || {
+                let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
+                crate::discovery::record(&found, true, Ok(json!({})))["trust"].clone()
+            };
+            let (a, bytes_a) = signed_by(
+                "publisher-a",
+                "key-a",
+                [7; 32],
+                "1.0.0",
+                "release-a",
+                b"export default 'a'",
+            );
+            install_verified(
+                &kernel,
+                &profile,
+                "synthetic",
+                &request("release-a", "1.0.0"),
+                &a,
+                &bytes_a,
+                &trust,
+            )
+            .unwrap();
+            let marker = crate::store_host::marker(&folder(&profile)).unwrap();
+            crate::provenance::trust(&profile, ID, &marker).unwrap();
+            assert_eq!(trust_of(), "store-trusted");
+            // Data publisher A's code saved.
+            let mut entry = kernel.state().extensions[ID].clone();
+            if let Some(source) = entry.source.as_object_mut() {
+                source.insert(
+                    "storeRuntimeStorageV1",
+                    pm_model::json::parse(r#"{"k":"a"}"#).unwrap(),
+                );
+            }
+            kernel
+                .transact(pm_kernel::state::StateTransaction {
+                    ops: vec![pm_kernel::state::StateOp::Extension(entry)],
+                    ..Default::default()
+                })
+                .unwrap();
+            uninstall(&kernel, &profile, ID).unwrap();
+            let (b, bytes_b) = signed_by(
+                "publisher-b",
+                "key-b",
+                [8; 32],
+                "1.0.0",
+                "release-b",
+                b"export default 'b'",
+            );
+            install_verified(
+                &kernel,
+                &profile,
+                "synthetic",
+                &request("release-b", "1.0.0"),
+                &b,
+                &bytes_b,
+                &trust,
+            )
+            .unwrap();
+            assert_eq!(trust_of(), "store");
+            let storage = |kernel: &Mutex<Kernel>| {
+                kernel.state().extensions[ID]
+                    .source
+                    .get("storeRuntimeStorageV1")
+                    .map(pm_model::json::to_canonical_string)
+            };
+            assert_eq!(storage(&kernel), None);
+            uninstall(&kernel, &profile, ID).unwrap();
+            let (a2, bytes_a2) = signed_by(
+                "publisher-a",
+                "key-a",
+                [7; 32],
+                "1.0.1",
+                "release-a2",
+                b"export default 'a2'",
+            );
+            install_verified(
+                &kernel,
+                &profile,
+                "synthetic",
+                &request("release-a2", "1.0.1"),
+                &a2,
+                &bytes_a2,
+                &trust,
+            )
+            .unwrap();
+            assert_eq!(trust_of(), "store-trusted");
+            assert_eq!(storage(&kernel).as_deref(), Some(r#"{"k":"a"}"#));
+        }
+        /// Item 1: full access saved before it was tied to a publisher is
+        /// tied to the one installed now, or dropped.
+        #[test]
+        fn old_full_access_is_tied_to_the_publisher_installed_now() {
+            let root = tempfile::tempdir().unwrap();
+            let profile = root.path();
+            fs::create_dir_all(folder(profile)).unwrap();
+            fs::write(
+                folder(profile).join(STORE_MARKER),
+                json!({"repoId":"repo-a","releaseId":"r","publisher":"publisher-a"}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                profile.join("extensions-provenance.json"),
+                json!({ID:{"trusted":true},"gone-one":{"trusted":true,"envKey":"local:1"}})
+                    .to_string(),
+            )
+            .unwrap();
+            crate::provenance::migrate(profile);
+            let record = crate::provenance::read(profile);
+            // Its saved settings are tied to that publisher too (item 1).
+            assert_eq!(
+                record[ID],
+                json!({"trustedPublisher":"publisher-a","valuesPublisher":"publisher-a"})
+            );
+            assert_eq!(record["gone-one"], json!({"envKey":"local:1"}));
+        }
     }
 }
 

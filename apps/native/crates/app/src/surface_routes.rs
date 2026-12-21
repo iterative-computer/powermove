@@ -254,6 +254,15 @@ impl Controller {
                 let id = command["extensionArchive.".len()..].to_owned();
                 self.archive_extension(id, cx)
             }
+            command if command.starts_with("extensionHistory.") => {
+                let id = command["extensionHistory.".len()..].to_owned();
+                self.load_extension_history(id, cx)
+            }
+            command if command.starts_with("extensionRestore.") => {
+                if let Some((version, id)) = command["extensionRestore.".len()..].split_once('.') {
+                    self.restore_extension(id.to_owned(), version.to_owned(), cx)
+                }
+            }
             // Settings › General › Timeline › Hover to Scrub.
             "skimmingOn" => self.set_skimming(true, cx),
             "skimmingOff" => self.set_skimming(false, cx),
@@ -285,6 +294,74 @@ impl Controller {
             if let Some(folder) = found.await {
                 crate::platform::reveal(&folder);
             }
+        })
+        .detach();
+    }
+    /// Settings › Extensions › History: reads the extension's versions off
+    /// the main thread, then Settings shows them.
+    pub(crate) fn load_extension_history(&mut self, id: String, cx: &mut Context<Self>) {
+        let profile = self.profile.clone();
+        cx.spawn(async move |this, cx| {
+            let read = id.clone();
+            let versions = cx
+                .background_spawn(
+                    async move { crate::extension_history::versions(&profile, &read) },
+                )
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.builtins.extension_history = Some((id, versions));
+                v.update_builtins(cx);
+            });
+        })
+        .detach();
+    }
+    /// Settings › Extensions › History › Restore…: asks first (default
+    /// Cancel), then the version comes back as the newest one; the files as
+    /// they are stay in History.
+    fn restore_extension(&mut self, id: String, version: String, cx: &mut Context<Self>) {
+        use crate::alert::{Alert, Button};
+        let window = self.account_window(cx);
+        let name = self
+            .kernel
+            .state()
+            .extensions
+            .get(&id)
+            .and_then(|e| e.source.get("hostRecord"))
+            .and_then(|r| r.get("name"))
+            .and_then(pm_model::Value::as_str)
+            .map_or_else(|| id.clone(), str::to_owned);
+        let rx = Alert::new(
+            format!("Restore this version of {name}?"),
+            "It becomes the newest version. Its files as they are now stay in History, so you can go back to them.",
+            vec![
+                Button::new("Cancel", false).default().cancel(),
+                Button::new("Restore", true),
+            ],
+        )
+        .sheet(&window);
+        let profile = self.profile.clone();
+        cx.spawn(async move |this, cx| {
+            if rx.recv().await != Ok(Some(true)) {
+                return;
+            }
+            let (restoring, at) = (id.clone(), profile.clone());
+            let done = cx
+                .background_spawn(async move {
+                    crate::extension_history::restore(&at, &restoring, &version)
+                })
+                .await;
+            if let Err(error) = done {
+                cx.update(|_| {
+                    let rx = Alert::new(
+                        format!("{name} couldn’t be restored."),
+                        error,
+                        vec![Button::new("OK", ()).default()],
+                    )
+                    .sheet(&window);
+                    drop(rx);
+                });
+            }
+            let _ = this.update(cx, |v, cx| v.load_extension_history(id, cx));
         })
         .detach();
     }
