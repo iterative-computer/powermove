@@ -223,7 +223,11 @@ pub(crate) fn connect_engine_with_executable(
         let profile = &tools.host.profile;
         let history = pm_ext_history::History::new(profile);
         if let Ok(held) = history.lock() {
-            pm_compat_runner::ext_write::recover(&history, &held, Some(&tools.host.kernel), None);
+            for id in
+                pm_compat_runner::ext_write::recover(&history, &held, Some(&tools.host.kernel), None)
+            {
+                eprintln!("powermove: a change to extension {id} needs recovery; it is kept and tried again next launch");
+            }
         }
         pm_compat_runner::provenance::migrate(profile);
         pm_compat_runner::store_install::claim_legacy_installs(

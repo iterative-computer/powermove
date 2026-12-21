@@ -219,6 +219,9 @@ pub enum Edits {
 pub struct Installed {
     pub id: String,
     pub edits: Edits,
+    /// Installed, but its History couldn't be written yet: the next launch
+    /// finishes it, and until then History may not show this version.
+    pub history_pending: bool,
 }
 /// Verifies the release against the pins and the request, then installs
 /// exactly its sealed files and commits it through the kernel, so discovery
@@ -617,7 +620,7 @@ fn locked<'a>(
     id: &str,
 ) -> Result<pm_ext_history::Lock> {
     let held = history.lock().map_err(failed)?;
-    crate::ext_write::recover(history, &held, Some(kernel), Some(id));
+    let _ = crate::ext_write::recover(history, &held, Some(kernel), Some(id));
     Ok(held)
 }
 /// Before an update replaces the folder, edits made on this Mac become a
@@ -896,12 +899,13 @@ fn install_commit(
         Some(after),
     )
     .map_err(host)?;
-    write.complete(held, |_| {
+    let finished = write.complete(held, |_| {
         admit(kernel, namespace, verified, &place, artifacts)?;
         Ok(())
     })?;
     Ok(Installed {
         id,
+        history_pending: finished == ext_write::Finished::HistoryPending,
         edits: match plan {
             Plan::Release => Edits::None,
             Plan::Kept(_) => Edits::Kept,
@@ -970,6 +974,7 @@ fn uninstall_held(
         }
         None => Ok(()),
     })
+    .map(drop)
 }
 /// The history a deletion ends with: the extension is gone.
 fn deleted(folder: &Path, id: &str) -> After {
@@ -1012,6 +1017,7 @@ pub fn archive(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<
     )
     .map_err(host)?
     .complete(&held, |_| Ok(()))
+    .map(drop)
 }
 
 /// Where releases come from and the keys that may sign them.
@@ -2601,7 +2607,7 @@ mod tests {
         fn launch(profile: &Path, kernel: &dyn StoreAuthority) {
             let history = History::new(profile);
             let held = history.lock().unwrap();
-            crate::ext_write::recover(&history, &held, Some(kernel), None);
+            let _ = crate::ext_write::recover(&history, &held, Some(kernel), None);
         }
         fn journals(profile: &Path) -> usize {
             fs::read_dir(profile.join("extension-history/.journal")).map_or(0, |d| d.count())
@@ -3089,6 +3095,93 @@ mod tests {
             .unwrap();
             assert!(!trust_of());
             assert_eq!(storage(&kernel).as_deref(), Some(r#"{"k":"a"}"#));
+        }
+        fn archived_with(profile: &Path, file: &str) -> usize {
+            fs::read_dir(profile.join("extensions/.archive"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().join(file).is_file())
+                .count()
+        }
+        /// Final review 4: a write undone after its folder went live keeps
+        /// any save made in that folder (in the archive); an untouched one
+        /// is removed. On a first install too. When the folder it replaced
+        /// is gone, nothing is removed and the write waits for recovery.
+        #[test]
+        fn undoing_a_write_never_deletes_a_save_made_in_the_live_folder() {
+            for edited in [true, false] {
+                let store = two_releases();
+                let profile = store.dir.path().join("profile");
+                let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+                // A first install, killed once its folder is live.
+                crash::at(Some("swapped"));
+                assert!(install_git(&store, &kernel, &profile, git::ONE, "1.0.0").is_err());
+                crash::at(None);
+                if edited {
+                    fs::write(folder(&profile).join("saved.ts"), "first").unwrap();
+                }
+                launch(&profile, &kernel);
+                assert!(!folder(&profile).exists());
+                assert_eq!(archived_with(&profile, "saved.ts"), usize::from(edited));
+                // An update, killed the same way.
+                install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+                crash::at(Some("swapped"));
+                assert!(install_git(&store, &kernel, &profile, git::TWO, "1.1.0").is_err());
+                crash::at(None);
+                if edited {
+                    fs::write(folder(&profile).join("saved.ts"), "second").unwrap();
+                }
+                launch(&profile, &kernel);
+                assert_eq!(marker_release(&profile), git::ONE);
+                assert!(!folder(&profile).join("saved.ts").exists());
+                assert_eq!(archived_with(&profile, "saved.ts"), 2 * usize::from(edited));
+                assert_eq!(journals(&profile), 0);
+            }
+            // The folder it replaced went missing: the live one stays.
+            let store = two_releases();
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            crash::at(Some("swapped"));
+            assert!(install_git(&store, &kernel, &profile, git::TWO, "1.1.0").is_err());
+            crash::at(None);
+            fs::remove_dir_all(profile.join("extensions/.archive")).unwrap();
+            let history = History::new(&profile);
+            let held = history.lock().unwrap();
+            let left = crate::ext_write::recover(&history, &held, Some(&kernel), None);
+            assert_eq!(left, [ID]);
+            drop(held);
+            assert_eq!(marker_release(&profile), git::TWO);
+            assert_eq!(journals(&profile), 1);
+        }
+        /// Final review 16: once the kernel took a release, a failure to
+        /// write its history doesn't undo it: the install stands, says so,
+        /// and the next launch finishes the history.
+        #[test]
+        fn a_history_failure_after_admission_keeps_the_install_and_finishes_on_launch() {
+            let store = two_releases();
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            crash::at(Some("history"));
+            let installed = install_git(&store, &kernel, &profile, git::TWO, "1.1.0");
+            crash::at(None);
+            assert!(installed.unwrap().history_pending);
+            assert_eq!(marker_release(&profile), git::TWO);
+            assert_eq!(kernel_version(&kernel), "1.1.0");
+            assert_eq!(journals(&profile), 1);
+            let key = pm_ext_history::store_key(git::REPO, ID);
+            let history = History::new(&profile);
+            assert_eq!(history.tag(&key, "1.1.0").unwrap(), None);
+            launch(&profile, &kernel);
+            assert_eq!(journals(&profile), 0);
+            assert!(history.tag(&key, "1.1.0").unwrap().is_some());
+            assert_eq!(
+                history.record(&key, &folder(&profile), &Author::person(None), "x").unwrap(),
+                None,
+                "History's newest version is the folder"
+            );
         }
         /// Final review 1: full access saved before it was bound to a
         /// release is never passed to what is installed now: dropped, so it

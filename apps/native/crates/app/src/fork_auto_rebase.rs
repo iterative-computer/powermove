@@ -239,7 +239,7 @@ fn follow(
             }
         };
         match write.complete(&held, unchanged) {
-            Ok(()) => {
+            Ok(_) => {
                 tried.remove(id);
                 return Ok(Some(Outcome::Followed(format!("{origin} {version}"))));
             }

@@ -1210,10 +1210,10 @@ impl StoreWindow {
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
             match install_pick(&source, kernel.as_ref(), &profile, &pick, updating) {
-                Ok((edits, recorded)) => {
+                Ok((installed, recorded)) => {
                     // The person allowed exactly what they were asked about,
                     // recorded with the install itself.
-                    let mut said = installed_text(&pick.name, updating, &edits);
+                    let mut said = installed_text(&pick.name, updating, &installed);
                     if pick.replace
                         && let Some(handle) = &pick.handle
                     {
@@ -1221,7 +1221,7 @@ impl StoreWindow {
                     }
                     Reply::Installed(
                         said,
-                        matches!(edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
+                        matches!(installed.edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
                         (recorded && !updating).then(|| pick.repo.clone()),
                     )
                 }
@@ -1951,7 +1951,7 @@ fn install_pick(
     profile: &Path,
     pick: &Pick,
     updating: bool,
-) -> Result<(Edits, bool), String> {
+) -> Result<(store_install::Installed, bool), String> {
     let installed = store_install::install_from(
         source,
         kernel,
@@ -1970,25 +1970,36 @@ fn install_pick(
     pm_compat_runner::host::rescan_all();
     pm_telemetry::store_installed(&pick.extension, !updating);
     let recorded = crate::cloud::remember_install(profile, &pick.repo, Some(&pick.release));
-    Ok((installed.edits, recorded))
+    Ok((installed, recorded))
 }
 /// The message line after an install or update: what became of edits made
-/// on this Mac, in one sentence.
-fn installed_text(name: &str, updating: bool, edits: &Edits) -> String {
-    match edits {
+/// on this Mac, in one sentence, and whether History has caught up.
+fn installed_text(name: &str, updating: bool, installed: &store_install::Installed) -> String {
+    let said = match &installed.edits {
         _ if !updating => format!("{name} is installed."),
         Edits::None => format!("{name} is updated."),
         Edits::Kept => format!("{name} is updated, and your edits are kept."),
-        Edits::Clashed(files) => {
-            let files = match files.as_slice() {
-                [one] => one.clone(),
-                [one, two] => format!("{one} and {two}"),
-                more => format!("{} files", more.len()),
-            };
+        Edits::Clashed(files) if installed.history_pending => {
             format!(
-                "{name} is updated. Your edits to {files} clashed with it, so they’re in History, one version back."
+                "{name} is updated. Your edits to {} clashed with it; they’re kept, and History shows them once it catches up.",
+                files_text(files)
             )
         }
+        Edits::Clashed(files) => format!(
+            "{name} is updated. Your edits to {} clashed with it, so they’re in History, one version back.",
+            files_text(files)
+        ),
+    };
+    if installed.history_pending && !matches!(installed.edits, Edits::Clashed(_)) {
+        return format!("{said} History couldn’t be updated yet; Powermove tries again when it next opens.");
+    }
+    said
+}
+fn files_text(files: &[String]) -> String {
+    match files {
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        more => format!("{} files", more.len()),
     }
 }
 
@@ -3894,12 +3905,12 @@ impl StoreWindow {
             let (mut notes, mut clashed) = (Vec::new(), Vec::new());
             for pick in &picks {
                 match install_pick(&source, kernel.as_ref(), &profile, pick, true) {
-                    Ok((Edits::None, _)) => {}
-                    Ok((edits, _)) => {
-                        if matches!(edits, Edits::Clashed(_)) {
+                    Ok((installed, _)) if installed.edits == Edits::None && !installed.history_pending => {}
+                    Ok((installed, _)) => {
+                        if matches!(installed.edits, Edits::Clashed(_)) {
                             clashed.push(pick.extension.clone());
                         }
-                        notes.push(installed_text(&pick.name, true, &edits))
+                        notes.push(installed_text(&pick.name, true, &installed))
                     }
                     Err(error) => notes.push(format!("{} — {error}", pick.name)),
                 }

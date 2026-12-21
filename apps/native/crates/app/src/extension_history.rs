@@ -298,7 +298,7 @@ pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), Str
             }
         };
         match write.complete(&held, unchanged) {
-            Ok(()) => {
+            Ok(_) => {
                 pm_compat_runner::host::reload_all(id);
                 return Ok(());
             }
