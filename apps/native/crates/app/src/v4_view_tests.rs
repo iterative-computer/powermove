@@ -4234,6 +4234,45 @@ fn panel_layout_inputs_follow_the_published_tree() {
     assert!(after.native_subtrees.is_empty());
 }
 
+/// Hand run 2: `<text>Marked {count} clips</text>` arrives as one text node
+/// per piece. They draw as one run (not a line each), 0 included; a text
+/// holding anything but words keeps its children.
+#[test]
+fn words_around_a_value_are_one_run() {
+    let piece = |id: u64, parent: u64, words: &str| {
+        let mut ops = node_ops(id, parent, "text", json!({}), &[]);
+        ops.push(Op::SetText {
+            id,
+            text: words.into(),
+        });
+        ops
+    };
+    let mut ops = node_ops(1, 0, "div", json!({}), &[]);
+    ops.extend(node_ops(2, 1, "text", json!({"id":"marked"}), &[]));
+    ops.extend(piece(3, 2, "Marked "));
+    ops.extend(piece(4, 2, "0"));
+    ops.extend(piece(5, 2, " clips"));
+    ops.extend(node_ops(6, 1, "text", json!({"id":"mixed"}), &[]));
+    ops.extend(piece(7, 6, "Deleted "));
+    ops.extend(node_ops(8, 6, "div", json!({}), &[]));
+    let mut surface = Surface::default();
+    surface
+        .apply(Commit {
+            base_revision: 0,
+            ops,
+        })
+        .unwrap();
+    let table = crate::v4_compile::TokenTable::with_controls(tokens(), Default::default());
+    let prepared =
+        crate::v4_compile::Prepared::new_for_panel(Arc::new(surface), "inspector", &table);
+    let marked = prepared.node(2).unwrap();
+    assert_eq!(marked.text.as_deref(), Some("Marked 0 clips"));
+    assert!(marked.children.is_empty());
+    let mixed = prepared.node(6).unwrap();
+    assert_eq!(mixed.text, None);
+    assert_eq!(mixed.children, vec![7, 8]);
+}
+
 /// Where each text block of a transcript starts in its message's quoted text:
 /// controls hold no quotable words, `quoteText` stands for the drawn words,
 /// and a message inside a message is part of both.
