@@ -683,6 +683,9 @@ pub struct SurfaceView {
     /// whose height (`natural`) sizes the body's content, so the body has
     /// something to scroll. The viewer and the timeline fit their slot.
     pub(crate) grows: bool,
+    /// An extension's panel: its content sits the panel's inset in from
+    /// the edges, as the built-in panels lay theirs out.
+    pub(crate) inset_body: bool,
     fit: Cell<f32>,
     natural: Rc<Cell<f32>>,
     column_natural: Rc<Cell<f32>>,
@@ -918,6 +921,7 @@ impl SurfaceView {
             header_hidden: false,
             hidden: BTreeSet::new(),
             grows: false,
+            inset_body: false,
             fit: Cell::new(0.),
             natural: Rc::new(Cell::new(0.)),
             column_natural: Rc::new(Cell::new(0.)),
@@ -2041,10 +2045,9 @@ impl SurfaceView {
                     v.popup_width(popup_width, popup_minimum);
                 }
             });
-            if matches!(kind, crate::v4_control::Kind::Push)
-                && let Some(label) = node.props.get("label").and_then(Value::as_str)
-            {
-                control.update(cx, |v, cx| v.retitle(label, cx));
+            if matches!(kind, crate::v4_control::Kind::Push) {
+                let label = pm_surface::kit::accessible_label(&self.publication.surface, node);
+                control.update(cx, |v, cx| v.retitle(&label, cx));
             }
             let options = match &segmented {
                 Some((options, _, _)) => options.clone(),
@@ -2069,11 +2072,13 @@ impl SurfaceView {
             }
             return;
         }
-        let label = node
-            .props
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        // A push button without a `label` is titled with its text.
+        let label = if matches!(kind, crate::v4_control::Kind::Push) {
+            pm_surface::kit::accessible_label(&self.publication.surface, node)
+        } else {
+            node.props.get("label").and_then(Value::as_str).unwrap_or("").to_owned()
+        };
+        let label = label.as_str();
         let placeholder = node
             .props
             .get("metadata")
@@ -8076,7 +8081,23 @@ impl Render for SurfaceView {
             .text_color(rgb(t.colors.text))
             .text_size(px(t.typography.body))
             .font_family(pm_design::TEXT_FONT)
-            .child(self.element(0, window, cx, self.prepared.header))
+            .child({
+                let body = self.element(0, window, cx, self.prepared.header);
+                if self.inset_body {
+                    let inset = px(self.table.tokens.metrics.inset);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .when(!self.grows, |d| d.flex_1().min_h(px(0.)))
+                        .px(inset)
+                        .pb(inset)
+                        .child(body)
+                        .into_any_element()
+                } else {
+                    body
+                }
+            })
             .child(Self::tracking(cx, self.origin.clone()))
             .children(self.colour.as_ref().map(|(id, picker, _)| {
                 let bounds = self.anchors.borrow().get(id).copied().unwrap_or_default();
