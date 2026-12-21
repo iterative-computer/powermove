@@ -5218,6 +5218,85 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    /// Hand run blocker C: a Store install whose folder holds an older
+    /// version's manifest (a version restored from History) still starts
+    /// with what that manifest declares, and its commands act. Files that
+    /// would ask for more than was allowed say so in a plain sentence.
+    #[test]
+    fn a_store_install_restored_to_an_older_manifest_starts_or_says_why_not() {
+        use pm_store_host::{install::StoreKernel, permission::{Decision, Permission}};
+        let root = tempfile::tempdir().unwrap();
+        let extensions = root.path().join("extensions");
+        let manifest = |version: &str, permissions: &[&str]| {
+            json!({"id":"store-restored","name":"Restored","version":version,"apiVersion":3,
+                "permissions":permissions})
+            .to_string()
+        };
+        extension(
+            &extensions,
+            "store-restored",
+            &[
+                (
+                    "index.ts",
+                    "export default function activate(api: any){
+                       api.commands.register({id:`${api.id}.go`,label:'Go',run(){api.ui.toast('Restored ran')}});
+                     }",
+                ),
+                (".powermove-store.json", "{\"repoId\":\"r\",\"releaseId\":\"rel-102\"}"),
+            ],
+        );
+        let folder = extensions.join("store-restored");
+        fs::write(folder.join("manifest.json"), manifest("1.0.2", &["project:write"])).unwrap();
+        let fixture = Fixture::start(root);
+        fixture.until("activation", |host| {
+            host.is_ready() && command(&fixture, "store-restored.go")
+        });
+        // As the Store installed it: its publisher's release, with what the
+        // person allowed for it.
+        let id = pm_store_host::identity::ExtensionId::new("store-restored").unwrap();
+        let mut store = crate::KernelStoreAdapter::new(&fixture.kernel);
+        let mut state = store.load(&id).unwrap().unwrap();
+        let revision = state.revision;
+        state.revision += 1;
+        let active = state.active.as_mut().unwrap();
+        active.publisher = "synthetic-publisher".into();
+        active.release_id = "rel-102".into();
+        for decision in state.permissions.values_mut() {
+            decision.publisher = "synthetic-publisher".into();
+            decision.decision = Decision::Allow;
+        }
+        assert!(state.permissions.contains_key(&Permission::ProjectWrite));
+        store.compare_exchange(&id, Some(revision), &state).unwrap();
+        // Restore brings back 1.0.1's manifest.
+        fs::write(folder.join("manifest.json"), manifest("1.0.1", &["project:write"])).unwrap();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
+        fixture.until("restarted on the restored files", |host| {
+            host.records().iter().any(|r| r["id"] == "store-restored" && r["manifest"]["version"] == "1.0.1")
+                && fixture.health("store-restored") == "ok"
+                && command(&fixture, "store-restored.go")
+        });
+        fixture.host.run_command("store-restored.go", json!([]));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut toasts = Vec::new();
+        while !toasts.contains(&"Restored ran".to_owned()) {
+            toasts.extend(fixture.host.take_toasts());
+            assert!(Instant::now() < deadline, "{toasts:?} {:?}", fixture.host.records());
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Files asking for access that wasn't allowed don't start, and say why.
+        fs::write(folder.join("manifest.json"), manifest("1.0.0", &["project:write", "clipboard"])).unwrap();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
+        fixture.until("refused", |_| fixture.health("store-restored") == "activation-error");
+        let record = fixture
+            .host
+            .records()
+            .into_iter()
+            .find(|r| r["id"] == "store-restored")
+            .unwrap();
+        let error = record["health"]["error"].as_str().unwrap_or_default().to_owned();
+        assert!(error.contains("which you haven’t allowed") || error.contains("which you haven't allowed"), "{error}");
+        assert!(!error.contains("facade") && !error.contains("Invalid"), "{error}");
+    }
     #[test]
     fn a_v4_extension_compiles_as_a_surface_and_stays_out_of_the_trusted_realm() {
         let root = tempfile::tempdir().unwrap();
