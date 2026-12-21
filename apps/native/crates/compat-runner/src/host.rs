@@ -348,6 +348,11 @@ enum Input {
     Menu(String, Value, u64),
     StorePage(String, u64, Value),
     StoreDom(String),
+    /// A confined helper's brokered call for the realm: `(extension, its
+    /// helper's writer, call, {method, args})`.
+    StoreCall(String, Writer, u64, Value),
+    /// The realm's answer to a brokered call: `{id, owner, call, ok, …}`.
+    StoreSettled(Value),
     ReloadStore(String, Writer),
     ReloadExtension(String),
     Dom,
@@ -815,6 +820,9 @@ impl RealmEvents for Arc<Events> {
         let text = self.shared.hide(text);
         self.shared.update(|p| p.toasts.push(text));
     }
+    fn store_settled(&self, outcome: Value) {
+        let _ = self.inbox.send(Input::StoreSettled(outcome));
+    }
     fn request(&self, request: Value) {
         self.shared.update(|p| p.requests.push(request));
     }
@@ -938,8 +946,15 @@ struct ViewEvents {
     pending: Mutex<VecDeque<Value>>,
     /// A batch was refused; the helper's document holds it until asked again.
     refused: AtomicBool,
+    /// The last brokered call's number.
+    calls: AtomicU64,
 }
 impl StoreViews for ViewEvents {
+    fn broker(&self, request: Value) -> Option<u64> {
+        let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let input = Input::StoreCall(self.id.clone(), self.owner, call, request);
+        self.inbox.send(input).ok().map(|()| call)
+    }
     fn batch(&self, batch: Value) -> bool {
         let mut pending = self.pending.lock().unwrap();
         if pending.len() >= 64 {
@@ -1897,6 +1912,22 @@ impl Owner {
                 self.drain_store_dom(&id);
             }
             Input::StoreDom(id) => self.drain_store_dom(&id),
+            Input::StoreCall(id, owner, call, request) => {
+                let manifest = self
+                    .confined
+                    .get(&id)
+                    .and_then(|(found, _)| found.manifest.as_ref().ok().cloned())
+                    .unwrap_or(Value::Null);
+                let call = json!({"id":id,"owner":owner.realm,"call":call,"manifest":manifest,
+                    "method":request["method"],"args":request["args"]});
+                if self.realm.is_none() {
+                    let error = json!({"message":"The window isn’t ready yet. Try again."});
+                    self.settle_store(&call, json!({"ok":false,"error":error}));
+                } else {
+                    self.eval(&format!("__compat.storeCall({call})"));
+                }
+            }
+            Input::StoreSettled(outcome) => self.settle_store(&outcome, outcome.clone()),
             Input::ReloadStore(id, owner) => {
                 self.reload_store(&id, Some(owner));
             }
@@ -2973,6 +3004,7 @@ impl Owner {
             inbox: self.inbox.clone(),
             pending: Mutex::default(),
             refused: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
         });
         // As the shipped app's sandbox init: the values for its declared keys.
         let keys = found
@@ -3024,10 +3056,22 @@ impl Owner {
             }
         }
     }
+    /// The realm's answer (`outcome`) to brokered call `call` reaches the
+    /// helper that asked, if it still runs.
+    fn settle_store(&self, call: &Value, outcome: Value) {
+        let live = self.stores.iter().find(|store| {
+            store.extension.id == call["id"].as_str().unwrap_or_default()
+                && call["owner"] == u64::from(store.owner.realm)
+        });
+        if let (Some(store), Some(number)) = (live, call["call"].as_u64()) {
+            store.extension.settle(number, &outcome);
+        }
+    }
     /// Disposing the helper revokes its grants; the registrations go with its writer.
     fn stop_store(&mut self, store: StoreLive) {
         let (id, owner) = (store.extension.id.clone(), store.owner);
         drop(store);
+        self.eval(&format!("__compat.storeStopped({})", json!(id)));
         self.shared.sessions.lock().unwrap().remove(&id);
         drop(self.config.kernel.state_transaction(StateTransaction {
             expected_revision: None,
@@ -5119,6 +5163,60 @@ mod tests {
             owner.token.starts_with("store:synthetic-store:"),
             "{owner:?}"
         );
+    }
+    /// Hand run blocker A: a Store v1–3 extension's command, run the way the
+    /// palette and its key run it, acts: it changes the project and says so.
+    #[test]
+    fn a_confined_store_command_runs_and_changes_the_project() {
+        let root = tempfile::tempdir().unwrap();
+        let extensions = root.path().join("extensions");
+        extension(
+            &extensions,
+            "store-notes",
+            &[
+                (
+                    "index.ts",
+                    "export default function activate(api: any){
+                       api.commands.register({id:`${api.id}.apply`,label:'Apply',category:'Notes',
+                         run: async () => {
+                           await api.project.apply([{type:'add_layer',id:'noted',layerType:'solid',name:'Noted',from:0,duration:1}]);
+                           api.ui.toast('Applied');
+                         }});
+                       api.keybindings.bind({key:'alt+shift+n',command:`${api.id}.apply`});
+                     }",
+                ),
+                (".powermove-store.json", "{\"repoId\":\"r\",\"releaseId\":\"synthetic\"}"),
+            ],
+        );
+        fs::write(
+            extensions.join("store-notes/manifest.json"),
+            json!({"id":"store-notes","name":"Store Notes","version":"1.0.0","apiVersion":3,
+                "permissions":["project:write"]})
+            .to_string(),
+        )
+        .unwrap();
+        let fixture = Fixture::start(root);
+        fixture.until("activation", |host| {
+            host.is_ready() && command(&fixture, "store-notes.apply")
+        });
+        assert_eq!(fixture.health("store-notes"), "ok", "{:?}", fixture.host.records());
+        fixture.host.run_command("store-notes.apply", json!([]));
+        let noted = || {
+            let published = fixture.kernel.published("window").unwrap();
+            published.snapshot.layers(None).iter().any(|l| l.id == "noted")
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut toasts = Vec::new();
+        while !noted() || !toasts.contains(&"Applied".to_owned()) {
+            toasts.extend(fixture.host.take_toasts());
+            assert!(
+                Instant::now() < deadline,
+                "layer added {}, toasts {toasts:?}, records {:?}",
+                noted(),
+                fixture.host.records()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     #[test]
     fn a_v4_extension_compiles_as_a_surface_and_stays_out_of_the_trusted_realm() {
