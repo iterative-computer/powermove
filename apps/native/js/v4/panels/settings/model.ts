@@ -50,7 +50,7 @@ export const extensionFilterLabels: Record<ExtensionFilter, string> = {
   all: "All",
   enabled: "Enabled",
   off: "Off",
-  attention: "Needs attention",
+  attention: "Needs Attention",
 };
 function provides(extension: Extension, category: ExtensionCategory) {
   return extension.type === category ||

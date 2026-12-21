@@ -771,9 +771,11 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           </div>
         </Group>
         <Group title="Details">
-          <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
-            <RowCopy title="About" detail={detail.about} />
-          </div>
+          {detail.about && (
+            <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
+              <RowCopy title="About" detail={detail.about} />
+            </div>
+          )}
           {detail.attention && (
             <div role="group" label="Extension status" metadata={{ settingsLayout: "row" }}>
               <RowCopy
@@ -933,7 +935,8 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         </div>
       ) : null}
       {/* Search on its own full-width line, the type beside it; the status
-          filter under them. "Needs attention" appears only while something does. */}
+          filter under them, quiet: the list shows what is there. "Needs Attention"
+          appears only while something does. */}
       <div metadata={{ settingsLayout: "line" }}>
         <UI.TextField
           label="Search mods & extensions"
@@ -965,24 +968,27 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           />
         ) : null}
       </div>
-      <div metadata={{ settingsLayout: "line" }}>
-        <UI.SegmentedControl
-          label="Extension status"
-          value={model.extensionFilter}
-          options={extensionFilters
-            .filter(
-              (filter) =>
-                filter !== "attention" ||
-                counts.attention > 0 ||
-                model.extensionFilter === "attention",
-            )
-            .map((filter) => ({
-              id: filter,
-              label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
-            }))}
-          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
-        />
-      </div>
+      {/* Nothing installed: nothing to filter. */}
+      {counts.all > 0 || model.extensionFilter !== "all" ? (
+        <div metadata={{ settingsLayout: "line" }}>
+          <UI.SegmentedControl
+            label="Extension status"
+            value={model.extensionFilter}
+            options={extensionFilters
+              .filter(
+                (filter) =>
+                  filter !== "attention" ||
+                  counts.attention > 0 ||
+                  model.extensionFilter === "attention",
+              )
+              .map((filter) => ({
+                id: filter,
+                label: extensionFilterLabels[filter],
+              }))}
+            onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
+          />
+        </div>
+      ) : null}
       {/* Interface Mods collapsible disclosure group (matches extension categories) */}
       {showInterfaceModsList ? (() => {
         const modsOpen = model.interfaceModsGroupOpen();
@@ -1454,30 +1460,30 @@ function Shortcuts({
   );
   return (
     <>
-      {/* The first group's header carries Search Commands; it keeps one key
-       * so the field stays put (and focused) while typing changes which menu
-       * comes first, and it stays when nothing matches so the search can be
-       * cleared. */}
-      {(menus.length || !own ? menus : [null]).map((menu, i) => (
+      {/* Search Commands on its own full-width line, as Mods & Extensions'
+       * search; it stays when nothing matches so the search can be cleared. */}
+      {bindings.commandSearch ? (
+        <div metadata={{ settingsLayout: "line" }}>
+          <UI.TextField
+            label="Search Commands"
+            binding={bindings.commandSearch}
+            value={filter}
+            metadata={{ placeholder: "Search Commands", search: true, settingsLayout: "filterField" }}
+            onInput={(event) => {
+              if (typeof event.value === "string") setFilter(event.value);
+            }}
+          />
+        </div>
+      ) : null}
+      {(menus.length || !own ? menus : [null]).map((menu) => (
         <div
-          key={i === 0 ? "first" : menu!}
+          key={menu ?? "none"}
           role="group"
-          label={menu ?? "Search Commands"}
+          label={menu ?? "No Matching Commands"}
           metadata={{ settingsLayout: "group" }}
         >
           <div metadata={{ settingsLayout: "headingLine" }}>
             <text role="heading">{menu ?? "No Matching Commands"}</text>
-            {i === 0 && bindings.commandSearch ? (
-              <UI.TextField
-                label="Search Commands"
-                binding={bindings.commandSearch}
-                value={filter}
-                metadata={{ placeholder: "Search Commands", search: true }}
-                onInput={(event) => {
-                  if (typeof event.value === "string") setFilter(event.value);
-                }}
-              />
-            ) : null}
           </div>
           {menu === null ? null : (
             <UI.FormGroup label={menu}>

@@ -185,14 +185,20 @@ test("Project: the composition, the colour depth and the export defaults of the 
   );
 });
 
-const extensionsPage = (counts: [number, number, number], ...rest: string[]) =>
+// The status filter reads its names alone (the list shows what is there),
+// and only while something is installed.
+const extensionsPage = (installed: boolean, ...rest: string[]) =>
   page(
     "Mods & Extensions",
     'TextInput "Search mods & extensions" = ""',
-    'RadioGroup "Extension status"',
-    `RadioButton "All ${counts[0]}" on`,
-    `RadioButton "Enabled ${counts[1]}" off`,
-    `RadioButton "Off ${counts[2]}" off`,
+    ...(installed
+      ? [
+          'RadioGroup "Extension status"',
+          'RadioButton "All" on',
+          'RadioButton "Enabled" off',
+          'RadioButton "Off" off',
+        ]
+      : []),
     ...rest,
     'Group "Store"',
     'Group "Powermove Store"',
@@ -206,7 +212,7 @@ test.each<[NonNullable<Publication["extensionsState"]>, string[]]>([
   ["unavailable", ['Group "Extensions are unavailable in this session."']],
 ])("Extensions, %s: the Store stays below", async (extensionsState, middle) => {
   const extensions = await show("extensions", { extensionsState });
-  expect(extensions.lines).toEqual(extensionsPage([0, 0, 0], ...middle));
+  expect(extensions.lines).toEqual(extensionsPage(false, ...middle));
 });
 
 test("60,000 extensions: an open category draws the rows around the ones in view", async () => {
@@ -220,7 +226,7 @@ test("60,000 extensions: an open category draws the rows around the ones in view
   );
   expect(many.lines).toEqual(
     extensionsPage(
-      [60_000, 60_000, 0],
+      true,
       'Button "Effects, 60000 extensions"',
       '"Effects · 60000"',
       'GenericContainer "Effects"',
@@ -322,8 +328,8 @@ test("Shortcuts: a changed command, one taking a key, a menu bar key, one with n
   expect(shortcuts.lines).toEqual(
     page(
       "Shortcuts",
-      'Group "Layer"',
       'TextInput "Search Commands" = ""',
+      'Group "Layer"',
       `Button "${TRIM}"`,
       'Button "Reset"',
       ...key(TRIM, "Q"),
@@ -359,8 +365,8 @@ test("Shortcuts: a command given another's key asks before moving it", async () 
   expect(shortcuts.lines).toEqual(
     page(
       "Shortcuts",
-      'Group "Layer"',
       'TextInput "Search Commands" = ""',
+      'Group "Layer"',
       `Button "${TRIM}"`,
       ...key(TRIM, "Q"),
       ...recording(EXTEND),
