@@ -247,6 +247,66 @@ pub(crate) fn install_verified(
     .map_err(refusal)?;
     commit(None, kernel, profile, namespace, request, &verified).map(|installed| installed.id)
 }
+/// Installs `files` into a throwaway `profile` the way the Store installs a
+/// release of them: admitted from its tree as the registry would record it
+/// ([`pm_store_host::artifact::admit_tree`]), everything it asks for
+/// approved, then written and committed through the kernel. What the publish
+/// check runs, so a release that passes it installs. `Err`: why it wouldn't,
+/// as one plain sentence.
+pub fn trial(
+    kernel: &dyn StoreAuthority,
+    profile: &Path,
+    namespace: &str,
+    id: &str,
+    files: &[(String, Vec<u8>)],
+) -> std::result::Result<(), String> {
+    use pm_store_host::artifact::{Limits, RegistryRelease};
+    let wouldnt = |_| "The Store wouldn’t install it: its manifest or files aren’t valid.".to_owned();
+    let couldnt = |_| "Powermove couldn’t try it in the sandbox. Try again.".to_owned();
+    let files: std::collections::BTreeMap<String, Vec<u8>> = files.iter().cloned().collect();
+    let tree = History::new(profile)
+        .store(
+            "trial",
+            &profile.join("extensions").join(id),
+            &files
+                .iter()
+                .map(|(path, data)| {
+                    let file = pm_ext_history::File { data: data.clone(), executable: false };
+                    (path.clone(), file)
+                })
+                .collect(),
+        )
+        .map_err(couldnt)?;
+    let record = RegistryRelease {
+        release_id: "trial".into(),
+        extension: ExtensionId::new(id).map_err(|_| wouldnt(()))?,
+        publisher: "trial".into(),
+        tar_sha256: "0".repeat(64),
+        tree_sha: tree.to_string(),
+    };
+    let verified = pm_store_host::artifact::admit_tree(&record, files, Limits::default())
+        .map_err(|_| wouldnt(()))?;
+    let manifest = verified.manifest();
+    let asks: Vec<String> = manifest
+        .permissions
+        .iter()
+        .filter_map(|p| serde_json::to_value(p).ok()?.as_str().map(str::to_owned))
+        .collect();
+    let request = Request {
+        release: "trial",
+        repo: "trial",
+        extension: id,
+        version: &manifest.version,
+        declared: Some(&asks),
+        approved: &asks,
+    };
+    commit(None, kernel, profile, namespace, &request, &verified)
+        .map(drop)
+        .map_err(|e| match e {
+            Error::Host(message) => message,
+            _ => wouldnt(()),
+        })
+}
 /// Where a verified release goes and what it replaces, once it is known to
 /// be the release the person chose and allowed to replace what's there.
 struct Place {

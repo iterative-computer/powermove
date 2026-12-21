@@ -459,21 +459,6 @@ pub fn trial_confined(
     use pm_kernel::{KernelActor, KernelConfig, OpenSource};
     let couldnt = "Powermove couldn’t try it in the sandbox. Try again.";
     let root = tempfile::tempdir().map_err(|_| couldnt.to_owned())?;
-    let folder = root.path().join("extensions").join(id);
-    let written = (|| -> std::io::Result<()> {
-        for (path, bytes) in files {
-            let path = folder.join(path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(path, bytes)?;
-        }
-        fs::write(
-            folder.join(crate::store_host::STORE_MARKER),
-            json!({"repoId":"trial","releaseId":"trial","publisher":"trial"}).to_string(),
-        )
-    })();
-    written.map_err(|_| couldnt.to_owned())?;
     let actor = KernelActor::spawn(KernelConfig::default());
     let kernel = actor.handle();
     let document = pm_model::json::parse(&crate::initial()["document"].to_string())
@@ -482,6 +467,11 @@ pub fn trial_confined(
     if !matches!(opened, Some(Ok(_))) {
         actor.shutdown();
         return Err(couldnt.into());
+    }
+    // Installed as the Store installs a release, admission and all.
+    if let Err(why) = crate::store_install::trial(&kernel, root.path(), "native", id, files) {
+        actor.shutdown();
+        return Err(why);
     }
     let mut host = ExtensionHost::start(HostConfig {
         kernel: kernel.clone(),
@@ -4974,6 +4964,34 @@ mod tests {
                 &|_, _, _| unreachable!("a v3 extension has no surface"),
             ),
             Err("No project open.".into())
+        );
+        // Metadata the Store admits (a short reason, an icon, a field this
+        // app doesn't read) runs as admitted: one manifest for both.
+        let run = "export default function(api: any){api.commands.register({id:'go',label:'Go',run(){}})}";
+        let manifest = |extra: &str| {
+            format!(r#"{{"id":"synthetic-trial","name":"Trial","version":"1.0.0","apiVersion":3,"permissions":["network","clipboard"]{extra}}}"#)
+        };
+        let with = |manifest: String, icon: bool| {
+            let mut files = vec![
+                ("manifest.json".to_owned(), manifest.into_bytes()),
+                ("index.ts".to_owned(), run.as_bytes().to_vec()),
+            ];
+            if icon {
+                files.push(("icon.png".to_owned(), b"png".to_vec()));
+            }
+            files
+        };
+        let none = &|_: &pm_kernel::KernelHandle, _: &ExtensionHost, _: &Value| -> std::result::Result<(), String> {
+            unreachable!("a v3 extension has no surface")
+        };
+        let admitted = with(manifest(r#","reason":"Fetch","icon":"icon.png","later":{"x":1}"#), true);
+        assert_eq!(trial_confined("synthetic-trial", &admitted, within, none), Ok(()));
+        // What release admission refuses, the trial refuses: an icon that
+        // isn't among its files.
+        let refused = with(manifest(r#","icon":"icon.png""#), false);
+        assert_eq!(
+            trial_confined("synthetic-trial", &refused, within, none),
+            Err("The Store wouldn’t install it: its manifest or files aren’t valid.".into())
         );
     }
     #[test]

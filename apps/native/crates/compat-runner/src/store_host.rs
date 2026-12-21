@@ -255,6 +255,19 @@ impl StoreExtension {
         let id = ExtensionId::new(found.id.clone()).map_err(|_| Error::Invalid("Store id"))?;
         let session = StoreSession::admit(&KernelStoreAdapter::new(&*kernel), &id)
             .map_err(|e| Error::Host(format!("{e:?}")))?;
+        // It runs with the manifest its release was admitted with.
+        let admitted = KernelStoreAdapter::new(&*kernel)
+            .load(&id)
+            .map_err(|e| Error::Host(format!("{e:?}")))?
+            .and_then(|state| state.active)
+            .ok_or(Error::Invalid("Store release"))?;
+        let name = found
+            .manifest
+            .as_ref()
+            .ok()
+            .and_then(|manifest| manifest["name"].as_str())
+            .unwrap_or_default();
+        let manifest = &crate::store_runtime::running_manifest(&admitted.manifest, name)?;
         let dispatch =
             Arc::new(KernelStoreDispatch::new(owner, session.clone())?.for_project(project));
         let host = Arc::new(
@@ -275,10 +288,6 @@ impl StoreExtension {
             },
         )
         .map_err(|e| Error::Host(format!("{e:?}")))?;
-        let manifest = found
-            .manifest
-            .as_ref()
-            .map_err(|_| Error::Invalid("Store manifest"))?;
         let init = json!({"id":found.id,"apiVersion":manifest["apiVersion"],"manifest":manifest,
             "vars":vars,"theme":{"scheme":"light","tokens":{}},"bundleUrl":found.id,
             "state":{"time":0,"playing":false,"revision":0,"generation":1,

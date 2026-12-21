@@ -405,6 +405,23 @@ impl WatchdogHooks for StoreRuntimeHost {
     }
 }
 
+/// The manifest a Store extension runs with: the one its release was
+/// admitted with, read the way discovery reads every manifest
+/// ([`crate::manifest::parse`]), so admission and execution hold one
+/// representation. `name` stands in only for a record admitted before
+/// display names were kept.
+pub(crate) fn running_manifest(
+    admitted: &pm_store_host::permission::Manifest,
+    name: &str,
+) -> Result<Value> {
+    let mut value =
+        serde_json::to_value(admitted).map_err(|_| Error::Invalid("Store release"))?;
+    if admitted.name.is_empty() {
+        value["name"] = json!(name);
+    }
+    crate::manifest::parse(&value).map_err(|_| Error::Invalid("Store release"))
+}
+
 /// The frozen asynchronous facade runs in a real confined helper, never a
 /// trusted Compat realm. Only copied JSON and callback ids cross its IPC.
 pub struct StoreCompatRunner {
@@ -433,10 +450,8 @@ impl StoreCompatRunner {
                 .active
                 .ok_or(Error::Invalid("Store release"))?
                 .manifest;
-            let provided: pm_store_host::permission::Manifest =
-                serde_json::from_value(init["manifest"].clone())
-                    .map_err(|_| Error::Invalid("Store facade manifest"))?;
-            if provided != manifest
+            let name = init["manifest"]["name"].as_str().unwrap_or_default();
+            if init["manifest"] != running_manifest(&manifest, name)?
                 || init["apiVersion"] != manifest.api_version
                 || !(1..=3).contains(&manifest.api_version)
             {
