@@ -2572,7 +2572,7 @@ impl Owner {
                             .folders
                             .get(id)
                             .and_then(|folder| folder.parent()?.parent().map(crate::provenance::read))
-                            .and_then(|record| record[id]["publisherHandle"].as_str().map(|h| format!("@{h}")))
+                            .and_then(|record| crate::provenance::author(&record, id))
                             .map_or(record["manifest"]["author"].clone(), Value::String),
                     };
                     let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":author,

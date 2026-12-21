@@ -60,6 +60,20 @@ pub fn change(profile: &Path, change: impl FnOnce(&mut Value)) -> std::io::Resul
 
 /// Who a Store folder's code comes from, by its marker: the publisher whose
 /// release it is, or, for an install the shipped app made, its listing.
+/// Who an installed Store extension is by, as its row says it: the
+/// publisher of the listing this Mac published it as (a fork published as
+/// one's own version), else the one it was installed from.
+pub fn author(record: &Value, id: &str) -> Option<String> {
+    let entry = &record[id];
+    entry["published"]["coordinate"]
+        .as_str()
+        .and_then(|coordinate| coordinate.split_once('/'))
+        .map(|(handle, _)| handle)
+        .or_else(|| entry["publisherHandle"].as_str())
+        .filter(|handle| !handle.is_empty())
+        .map(|handle| format!("@{handle}"))
+}
+
 pub fn publisher(marker: &Value) -> Option<String> {
     marker["publisher"]
         .as_str()
@@ -182,4 +196,17 @@ fn tie_older_values(profile: &Path) {
     if tied {
         let _ = std::fs::write(flag, b"");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_fork_published_as_ones_own_is_by_its_new_publisher() {
+    let installed = json!({"shot-notes": {"publisherHandle": "mara"}});
+    assert_eq!(author(&installed, "shot-notes").as_deref(), Some("@mara"));
+    let published = json!({"shot-notes": {
+        "publisherHandle": "mara",
+        "published": {"coordinate": "theo/shot-notes"}
+    }});
+    assert_eq!(author(&published, "shot-notes").as_deref(), Some("@theo"));
+    assert_eq!(author(&json!({}), "shot-notes"), None);
 }
