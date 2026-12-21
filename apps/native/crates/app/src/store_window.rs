@@ -3443,7 +3443,7 @@ impl StoreWindow {
             "Save",
         );
         surface.line = Some(
-            "Enter the optional values you want to change. Blank fields keep their current values."
+            "Enter the values you want to change. Blank fields keep their current values."
                 .into(),
         );
         surface.buttons = vec![Button::cancel(false), Button::action("Save")];
