@@ -612,6 +612,61 @@ fn an_edited_store_install_publishes_as_a_fork_of_its_release() {
     assert_eq!(fixture.releases["maker/soft-glow"].len(), 2);
 }
 
+/// Hand run blocker B: a fork published under the same version as the
+/// release it was installed from, then updated from the original, keeps its
+/// edits. The merge base is the original's release, never the fork's own
+/// release of the same version (whose files are the edited folder's).
+#[test]
+fn a_fork_published_at_its_originals_version_keeps_its_edits_through_the_originals_update() {
+    use crate::store_window_tests::{GLOW_NEW, GLOW_OLD, GLOW_REPO};
+    use pm_compat_runner::store_install;
+    let (mut s, profile) = maker();
+    let kernel = Mutex::new(pm_kernel::Kernel::new(pm_kernel::KernelConfig::default()));
+    let source = store_install::Source {
+        origin: s.origin,
+        trust: pm_store_host::artifact::TrustStore::default(),
+        signed: false,
+    };
+    let install = |release: &str, version: &str, asks: &[String]| {
+        store_install::install_from(
+            &source,
+            &kernel,
+            &profile,
+            "native",
+            &store_install::Request {
+                release,
+                repo: GLOW_REPO,
+                extension: "soft-glow",
+                version,
+                declared: Some(asks),
+                approved: asks,
+            },
+        )
+    };
+    install(GLOW_OLD, "1.0.0", &[]).unwrap();
+    let folder = profile.join("extensions/soft-glow");
+    std::fs::write(folder.join("README.md"), "Forked line\n").unwrap();
+    let ok = &|_: &str, _: &[(String, Vec<u8>)]| Ok(());
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok).unwrap();
+    assert!(prepared.plan.first_publish);
+    let mut draft = pm_services::surfaces::publishing::Draft::for_plan(&prepared.plan);
+    draft.version = "1.0.0".into();
+    draft.name = "Soft Glow".into();
+    draft.category = "effects".into();
+    crate::publish::draft_reasons(&prepared, &mut draft);
+    let form = draft.form(&prepared.plan).unwrap();
+    let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000).unwrap();
+    crate::publish::upload(&mut s.host, &profile, &prepared, frozen).unwrap();
+    let updated = install(GLOW_NEW, "1.1.0", &["network".to_owned()]).unwrap();
+    assert_eq!(updated.edits, store_install::Edits::Kept);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("README.md")).unwrap(),
+        "Forked line\n"
+    );
+    let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+    assert!(manifest.contains("1.1.0"), "{manifest}");
+}
+
 /// Publishes `prepared` as `version` the way the sheet and confirmation do.
 fn finish(
     s: &mut Setup,
