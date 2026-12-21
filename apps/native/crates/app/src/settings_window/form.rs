@@ -2352,6 +2352,12 @@ impl Row {
                 row.app_copy.set(&views);
                 let mut views = vec![Retained::into_super(row.app_copy.stack.clone())];
                 for view in &trailing {
+                    // The controls' holder hugs them too: stretched, it kept
+                    // them at its leading edge, against the name.
+                    view.setContentHuggingPriority_forOrientation(
+                        NSLayoutPriorityDefaultHigh,
+                        NSLayoutConstraintOrientation::Horizontal,
+                    );
                     if let Some(stack) = view.downcast_ref::<NSStackView>() {
                         for control in stack.arrangedSubviews().iter() {
                             control.setContentHuggingPriority_forOrientation(
