@@ -444,6 +444,89 @@ impl Published {
     }
 }
 pub use pm_runtime_v8::plain_error;
+/// Starts an extension's files once the way a Store install runs them:
+/// in a throwaway kernel and host of their own, confined in the helper,
+/// never in this profile. `Ok` once it started; otherwise why it didn't,
+/// as one plain sentence (the publish check's honest answer).
+pub fn trial_confined(
+    id: &str,
+    files: &[(String, Vec<u8>)],
+    within: Duration,
+) -> std::result::Result<(), String> {
+    use pm_kernel::{KernelActor, KernelConfig, OpenSource};
+    let couldnt = "Powermove couldn’t try it in the sandbox. Try again.";
+    let root = tempfile::tempdir().map_err(|_| couldnt.to_owned())?;
+    let folder = root.path().join("extensions").join(id);
+    let written = (|| -> std::io::Result<()> {
+        for (path, bytes) in files {
+            let path = folder.join(path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, bytes)?;
+        }
+        fs::write(
+            folder.join(crate::store_host::STORE_MARKER),
+            json!({"repoId":"trial","releaseId":"trial","publisher":"trial"}).to_string(),
+        )
+    })();
+    written.map_err(|_| couldnt.to_owned())?;
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let document = pm_model::json::parse(&crate::initial()["document"].to_string())
+        .map_err(|_| couldnt.to_owned())?;
+    let opened = kernel.open("trial", OpenSource::Untitled(document)).wait();
+    if !matches!(opened, Some(Ok(_))) {
+        actor.shutdown();
+        return Err(couldnt.into());
+    }
+    let mut host = ExtensionHost::start(HostConfig {
+        kernel: kernel.clone(),
+        project: "trial".into(),
+        roots: vec![root.path().join("extensions")],
+        cache: root.path().join("cache"),
+        owner: None,
+        text: None,
+        frames: None,
+        rasters: None,
+        clipboard: None,
+        vars: None,
+        wake: Arc::new(|| ()),
+    });
+    let deadline = std::time::Instant::now() + within;
+    let health = loop {
+        let settled = host.is_ready() && host.publication().settled;
+        let health = host
+            .records()
+            .into_iter()
+            .find(|record| record["id"] == id)
+            .map(|record| record["health"].clone());
+        if settled && health.is_some() {
+            break health;
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    // Its owner thread (and the helper it drove) end before the kernel does.
+    let worker = host.worker.take();
+    host.close();
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+    actor.shutdown();
+    let Some(health) = health else {
+        return Err("It didn’t finish starting in the sandbox.".into());
+    };
+    match health["state"].as_str().unwrap_or_default() {
+        "ok" => Ok(()),
+        state => Err(health["error"]
+            .as_str()
+            .map(plain_error)
+            .unwrap_or_else(|| plain_error(state))),
+    }
+}
 /// An installed extension that provides nothing now, as (id, name, why),
 /// with `why` read after its name; `None` while it runs or loads.
 fn unavailable(record: &Value) -> Option<(String, String, String)> {
@@ -4865,6 +4948,36 @@ mod tests {
         assert_eq!(plain_error(r#"Quota("heap")"#), "It ran out of memory.");
         assert_eq!(plain_error("Missing activation export"), "Missing activation export.");
         assert_eq!(plain_error("Terminated"), "It stopped before it finished starting.");
+    }
+    #[test]
+    fn the_publish_trial_runs_code_confined_and_says_why_it_failed() {
+        let files = |source: &str| {
+            vec![
+                (
+                    "manifest.json".to_owned(),
+                    br#"{"id":"synthetic-trial","name":"Trial","version":"1.0.0","apiVersion":3}"#
+                        .to_vec(),
+                ),
+                ("index.ts".to_owned(), source.as_bytes().to_vec()),
+            ]
+        };
+        let within = Duration::from_secs(20);
+        assert_eq!(
+            trial_confined(
+                "synthetic-trial",
+                &files("export default function(api: any){api.commands.register({id:'go',label:'Go',run(){}})}"),
+                within,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            trial_confined(
+                "synthetic-trial",
+                &files("export default function(){throw new Error('no project open')}"),
+                within,
+            ),
+            Err("No project open.".into())
+        );
     }
     #[test]
     fn a_store_install_runs_confined_and_contributes_like_a_local_one() {

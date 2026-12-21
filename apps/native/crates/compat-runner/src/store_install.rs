@@ -461,6 +461,16 @@ fn write_marker(staging: &Path, repo: &str, release: &str, publisher: &str) -> s
         json!({"repoId":repo,"releaseId":release,"publisher":publisher}).to_string(),
     )
 }
+/// The Store couldn't be reached (the transport's own words, a timeout):
+/// said the way every Store page says it. Limits keep their own reason.
+fn unreachable_store(error: Error) -> Error {
+    match error {
+        Error::Host(_) => {
+            Error::Host("Can’t reach the Store. Check your connection and try again.".into())
+        }
+        other => other,
+    }
+}
 fn host(error: impl std::fmt::Display) -> Error {
     Error::Host(error.to_string())
 }
@@ -917,7 +927,7 @@ pub fn install_from(
         &format!("{base}/v1/store/releases/{release_id}/signature?api={STORE_API}"),
         MAX_ENVELOPE,
         30,
-    )?;
+    ).map_err(unreachable_store)?;
     if envelope.status != 200 {
         return Err(Error::Host(
             "This release has no signed envelope, so it can't be verified.".into(),
@@ -930,7 +940,7 @@ pub fn install_from(
         &format!("{base}/v1/store/releases/{release_id}/tar?api={STORE_API}"),
         MAX_ARCHIVE,
         120,
-    )?;
+    ).map_err(unreachable_store)?;
     if archive.status != 200 {
         return Err(Error::Host("The release archive is unavailable.".into()));
     }
@@ -981,7 +991,7 @@ fn release_record(origin: &'static str, release: &str) -> Result<serde_json::Val
         &format!("{base}/v1/store/releases/{release}?api={STORE_API}"),
         1 << 20,
         30,
-    )?)
+    ).map_err(unreachable_store)?)
 }
 /// A release's git objects as the Store sends them (`None`: this Store
 /// doesn't serve them).
@@ -992,7 +1002,7 @@ fn fetch_objects(origin: &'static str, release: &str) -> Result<Option<Vec<u8>>>
         &format!("{base}/v1/store/releases/{release}/objects?api={STORE_API}"),
         MAX_ARCHIVE,
         120,
-    )?;
+    ).map_err(unreachable_store)?;
     match response.status {
         200 => Ok(Some(response.body)),
         404 => Ok(None),
@@ -1054,7 +1064,7 @@ fn install_registered(
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
         },
         net::Reach::Origin(origin),
-    )?)?;
+    ).map_err(unreachable_store)?)?;
     let owner = &versions["items"][0];
     if text(owner, "repoId") != request.repo || text(owner, "state") != "ok" {
         return Err(mismatch());
@@ -1074,7 +1084,7 @@ fn install_registered(
             &format!("{base}/v1/store/releases/{}/tar?api={STORE_API}", request.release),
             MAX_ARCHIVE,
             120,
-        )?;
+        ).map_err(unreachable_store)?;
         if archive.status != 200 {
             return Err(Error::Host("The release archive is unavailable.".into()));
         }
