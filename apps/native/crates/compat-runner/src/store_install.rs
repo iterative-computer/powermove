@@ -962,6 +962,38 @@ fn install_commit(
         }
     }
 }
+/// Whether `tree` is exactly the files of the release the kernel recorded
+/// for `place` (each by its SHA-256), apart from History.
+fn is_installed_release(place: &Place, history: &History, key: &str, tree: ObjectId) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some(active) = place.current.as_ref().and_then(|state| state.active.as_ref()) else {
+        return false;
+    };
+    let seals = &active.proof.statement.files;
+    let Ok(files) = history.files(key, tree) else {
+        return false;
+    };
+    !seals.is_empty()
+        && files.len() == seals.len()
+        && files.iter().all(|(path, file)| {
+            seals.get(path).is_some_and(|seal| {
+                let digest = Sha256::digest(&file.data);
+                seal.sha256 == digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            })
+        })
+}
+/// The files that differ between two trees of history `key`.
+fn changed(history: &History, key: &str, a: ObjectId, b: ObjectId) -> Vec<String> {
+    let (Ok(a), Ok(b)) = (history.files(key, a), history.files(key, b)) else {
+        return vec![];
+    };
+    let paths: BTreeSet<&String> = a
+        .keys()
+        .chain(b.keys())
+        .filter(|path| a.get(*path).map(|f| &f.data) != b.get(*path).map(|f| &f.data))
+        .collect();
+    paths.into_iter().cloned().collect()
+}
 /// What a test does between staging an install and swapping it in (once).
 #[cfg(test)]
 pub(crate) mod between {
@@ -1004,24 +1036,26 @@ fn install_once(
     let recorded = history.head(&edited_key).ok().flatten().map(|v| v.tree);
     let main = history.head(&key).map_err(failed)?.map(|v| (v.id, v.tree));
     let plan = match main {
+        // Edits merge against exactly the release the folder was installed
+        // as, never another version's tree.
         Some((main, tree)) if updating && tree != new_tree => {
-            let base = installed
-                .and_then(|version| history.release(&key, version).ok().flatten())
-                .or_else(|| history.remote_head(&key).ok().flatten());
-            let unedited = base.is_some_and(|base| {
-                history
-                    .version(&key, base)
-                    .is_ok_and(|base| base.tree == tree)
-            });
-            if unedited {
-                Plan::Release
-            } else {
-                let merge = history.merge(&key, base, main, new).map_err(failed)?;
-                match merge.tree {
-                    Some(merged) if merged != new_tree => Plan::Kept(merged),
-                    Some(_) => Plan::Release,
-                    None => Plan::Clashed(merge.conflicts),
+            match installed.and_then(|version| history.release(&key, version).ok().flatten()) {
+                Some(base) if history.version(&key, base).is_ok_and(|base| base.tree == tree) => {
+                    Plan::Release
                 }
+                Some(base) => {
+                    let merge = history.merge(&key, Some(base), main, new).map_err(failed)?;
+                    match merge.tree {
+                        Some(merged) if merged != new_tree => Plan::Kept(merged),
+                        Some(_) => Plan::Release,
+                        None => Plan::Clashed(merge.conflicts),
+                    }
+                }
+                // That release isn't in History: the kernel's record of its
+                // files says whether the folder is still it. If not, the
+                // merge is declined and the edits stay a version back.
+                None if is_installed_release(place, history, &key, tree) => Plan::Release,
+                None => Plan::Clashed(changed(history, &key, tree, new_tree)),
             }
         }
         _ => Plan::Release,
@@ -2199,6 +2233,41 @@ mod tests {
         assert_eq!((head.id, head.parent), (two, Some(one)));
         assert_eq!(history.tag(&key, "1.1.0").unwrap(), Some(two));
         assert_eq!(history.remote_head(&key).unwrap(), Some(two));
+    }
+    /// Final review 17: when History lacks the release the folder was
+    /// installed as, an update never merges against another version's
+    /// files: the kernel's record says whether the folder is still that
+    /// release, and edits stay a version back.
+    #[test]
+    fn a_missing_base_never_borrows_another_versions_files() {
+        let store = git::Store::new();
+        store.publish(git::ONE, "1.0.0", &V1);
+        store.publish(git::TWO, "1.1.0", &[("index.ts", "export default 2\n"), V1[1]]);
+        store.publish(git::THREE, "1.2.0", &[("index.ts", "export default 3\n"), V1[1]]);
+        let profile = store.dir.path().join("profile");
+        let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+        let one = install_git(&store, &kernel, &profile, git::ONE, "1.0.0");
+        one.unwrap();
+        install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+        let history = pm_ext_history::History::new(&profile);
+        let key = pm_ext_history::store_key(git::REPO, "synthetic-store");
+        let first = history.tag(&key, "1.0.0").unwrap().unwrap();
+        // 1.1.0 came without its tag, the Store's newest stayed 1.0.0, and
+        // 1.1.0 can't be fetched again.
+        store.releases.lock().unwrap().remove(git::TWO);
+        let repo = history.root().join(&key);
+        let _ = fs::remove_file(repo.join("refs/tags/1.1.0"));
+        let _ = fs::remove_file(repo.join("packed-refs"));
+        fs::write(repo.join("refs/remotes/store/main"), format!("{first}\n")).unwrap();
+        assert!(history.tag(&key, "1.1.0").unwrap().is_none());
+        let folder = profile.join("extensions/synthetic-store");
+        fs::write(folder.join("lib/util.ts"), "mine\n").unwrap();
+        let installed = install_git(&store, &kernel, &profile, git::THREE, "1.2.0").unwrap();
+        assert!(matches!(installed.edits, Edits::Clashed(ref files) if files.contains(&"lib/util.ts".to_owned())), "{installed:?}");
+        assert_eq!(fs::read_to_string(folder.join("index.ts")).unwrap(), "export default 3\n");
+        let log = history.log(&key, 3).unwrap();
+        let edited = history.files(&key, log[1].tree).unwrap();
+        assert_eq!(edited["lib/util.ts"].data, b"mine\n");
     }
     #[test]
     /// Final review 12: a save that lands while an update is staged is
