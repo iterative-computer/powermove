@@ -11,6 +11,7 @@ pub mod captions;
 pub mod client_consent;
 pub mod copy;
 pub mod easing;
+pub mod publish_scan;
 pub mod publish_tree;
 pub mod publishing;
 pub mod shader;

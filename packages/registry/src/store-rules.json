@@ -1,9 +1,10 @@
 {
-  "$comment": "What a Store release must meet for the native app to admit it. Native admission (pm-store-host `rules`, used by artifact.rs and permission.rs) and the Store's publish check (rules.ts) both read this file, so publish refuses whatever admission would. test/fixtures/store-rules-cases.json is the shared case list both sides test. `pathForbiddenChars`: characters no path may hold; control characters (U+0000-U+001F, U+007F-U+009F) and segments starting with `.` are refused too. `jsonDepth`: the deepest manifest nesting the native JSON reader takes (serde_json's recursion limit).",
+  "$comment": "What a Store release must meet for the native app to admit it. Native admission (pm-store-host `rules`, used by artifact.rs and permission.rs) and the Store's publish check (rules.ts) both read this file, so publish refuses whatever admission would. test/fixtures/store-rules-cases.json is the shared case list both sides test. `pathForbiddenChars`: characters no path may hold; control characters (U+0000-U+001F, U+007F-U+009F) and segments starting with `.` are refused too. `jsonDepth`: the deepest manifest nesting the native JSON reader takes (serde_json's recursion limit). `treeDepth`: the most folders a path may be nested in, the depth History walks (pm-ext-history `MAX_DEPTH`). Paths also may not name a `node_modules` folder in any case, nor two spellings of one file or folder that differ only in case.",
   "manifestBytes": 1048576,
   "permissionReasonChars": 140,
   "pathBytes": 1024,
   "pathForbiddenChars": "\\:\u0000",
   "jsonDepth": 127,
+  "treeDepth": 64,
   "defaultEntry": "index.ts"
 }

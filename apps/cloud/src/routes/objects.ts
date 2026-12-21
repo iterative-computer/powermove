@@ -11,7 +11,7 @@ import { presentShas } from '../objects/presence';
 import { requireSession } from './session';
 import { enforce, rateLimited } from '../abuse';
 
-/** R2 metadata of an object stored as this server's re-deflate; `scripts/noncanonical-objects.ts` lists those without it. */
+/** R2 metadata of an object stored as this server's re-deflate; `scripts/release-closure.ts` finds (and with `--apply` rewrites) those without it. */
 export const CANONICAL = 'canonical-v1';
 const leaseExpiry = () => new Date(Date.now() + UPLOAD_ENVELOPE.leaseHours * 3_600_000);
 const envelope = () => new ApiError({ error: 'too_large', limit: 'envelope' });

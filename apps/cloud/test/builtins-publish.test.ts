@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
-import { readdir } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { walkDir } from '@powermove/registry/node';
-import { type BuiltinPlan, publishBuiltins } from '../scripts/lib/publish-builtins';
+import { type BuiltinPlan, publishBuiltins, publishExtensions } from '../scripts/lib/publish-builtins';
 import { v1Desktop, v1Missing } from '../scripts/lib/v1-ref';
 
 /** The built-ins come from a v1 checkout; without one these tests are skipped, saying why. */
@@ -74,4 +75,35 @@ test.skipIf(v1 !== null)('publishes ten built-ins, skips unchanged versions, and
       },
     })).rejects.toThrow('bump the version in manifest.json');
     expect(await data.db.select().from(releases)).toHaveLength(10);
+  }));
+
+/** A v1 built-in as the v1 app shipped them: apiVersion 1, no permissions, writing to the project. */
+test('a legacy built-in publishes as apiVersion 3, declaring the permissions its code uses', () =>
+  withData(async (data) => {
+    const env = makeEnv(data);
+    const actor = await publisher(data, env, 'powermove');
+    const app = createApp({ data: () => data });
+    const fetcher = async (input: string | URL | Request, init?: RequestInit) => app.request(new URL(String(input)).pathname, init, env);
+    const root = await mkdtemp(join(tmpdir(), 'pm-builtins-'));
+    try {
+      const dir = join(root, 'legacy-layers');
+      await mkdir(dir);
+      await writeFile(join(dir, 'manifest.json'), JSON.stringify({ id: 'legacy-layers', name: 'Legacy Layers', version: '1.0.0', apiVersion: 1, entry: 'index.ts', contributes: ['layers', 'commands'], author: 'powermove' }));
+      await writeFile(join(dir, 'index.ts'), "export function activate(api: any) {\n  api.commands.register({ id: 'add', run: () => api.project.apply({ type: 'add_layer' }) });\n}\n");
+      const options = { fetch: fetcher, dirs: [dir], token: actor.token, origin: 'https://cloud.test' };
+      // The rule stands: the same tree, unmigrated, is refused before anything is sent.
+      await expect(publishExtensions({ ...options, handle: 'powermove' })).rejects.toThrow('needs the project:write permission');
+      const plans = await publishBuiltins({ ...options, appVersion: '1.0.1' });
+      expect(plans.map((plan) => plan.status)).toEqual(['published']);
+      const [release] = await data.db.select().from(releases);
+      expect(release!.apiVersion).toBe(3);
+      const response = await app.request(`/v1/store/x/powermove/legacy-layers/r/${release!.version}/file/manifest.json?api=3`, {}, env);
+      expect(response.status).toBe(200);
+      const manifest = await response.json() as { apiVersion: number; permissions: string[]; contributes: string[] };
+      expect(manifest).toMatchObject({ apiVersion: 3, permissions: ['project:write'], contributes: ['layers', 'commands'] });
+      expect(release!.permissions).toEqual(['project:write']);
+      expect(release!.files.map((file) => file.path)).toEqual(['index.ts', 'manifest.json']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }));

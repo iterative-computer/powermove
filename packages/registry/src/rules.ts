@@ -9,24 +9,47 @@ export type ReleaseCheck =
   | { ok: false; error: 'manifest_invalid' | 'tree_invalid'; detail: string };
 
 const encoder = new TextEncoder();
+const NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const control = /[\u0000-\u001f\u007f-\u009f]/;
 const loneSurrogate = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
-/** A path native admission takes: within its byte limit, no forbidden or control character, no empty or dot segment. */
+/**
+ * A path native admission takes: within its byte limit and `treeDepth` folders, no forbidden or control character, no
+ * empty or dot segment, and no `node_modules` folder in any ASCII case (History never records one, so checkout never
+ * writes one: pm-ext-history `ignored`).
+ */
 export function admissiblePath(path: string): boolean {
-  return encoder.encode(path).length <= RULES.pathBytes && ![...RULES.pathForbiddenChars].some((char) => path.includes(char)) &&
-    !control.test(path) && path.split('/').every((segment) => segment && !segment.startsWith('.'));
+  const segments = path.split('/');
+  return encoder.encode(path).length <= RULES.pathBytes && segments.length - 1 <= RULES.treeDepth &&
+    ![...RULES.pathForbiddenChars].some((char) => path.includes(char)) && !control.test(path) &&
+    segments.every((segment) => segment && !segment.startsWith('.') && segment.replace(/[A-Z]/g, (c) => c.toLowerCase()) !== 'node_modules');
+}
+
+/** Two spellings the Mac's filesystem takes for one file or folder (`Lib/a.ts` and `lib/b.ts`), as pm-ext-history `case_clashes` finds them. */
+function caseClash(paths: string[]): string | null {
+  const seen = new Map<string, string>();
+  for (const path of paths) {
+    for (let end = path.indexOf('/'); ; end = path.indexOf('/', end + 1)) {
+      const spelled = end < 0 ? path : path.slice(0, end);
+      const other = seen.get(spelled.toLowerCase());
+      if (other === undefined) seen.set(spelled.toLowerCase(), spelled);
+      else if (other !== spelled) return `"${other}" and "${spelled}"`;
+      if (end < 0) break;
+    }
+  }
+  return null;
 }
 
 /**
  * What JSON.parse accepts but the native reader refuses, in text JSON.parse already took: a key twice in one object,
- * or nesting deeper than `RULES.jsonDepth`.
+ * nesting deeper than `RULES.jsonDepth`, a number past the finite range (`1e400`), or an `apiVersion` not written as
+ * an integer (`3.0`: the native reader takes it as an unsigned integer).
  */
 function jsonShapeProblem(text: string): string | null {
   const objects: (Set<string> | null)[] = [];
-  let key = false;
+  let key = false, topKey = '';
   for (let i = 0; i < text.length; i++) {
-    const char = text[i];
+    const char = text[i]!;
     if (char === '"') {
       let end = i + 1;
       while (text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
@@ -35,9 +58,16 @@ function jsonShapeProblem(text: string): string | null {
         const name = JSON.parse(text.slice(i, end + 1)) as string;
         if (keys.has(name)) return `"${name}" appears twice`;
         keys.add(name);
+        if (objects.length === 1) topKey = name;
         key = false;
       }
       i = end;
+    } else if (char === '-' || (char >= '0' && char <= '9')) {
+      NUMBER.lastIndex = i;
+      const number = NUMBER.exec(text)![0];
+      if (!Number.isFinite(Number(number))) return `${number} is out of range`;
+      if (objects.length === 1 && topKey === 'apiVersion' && !/^\d+$/.test(number)) return '"apiVersion" must be written as a whole number';
+      i += number.length - 1;
     } else if (char === '{' || char === '[') {
       objects.push(char === '{' ? new Set() : null);
       if (objects.length > RULES.jsonDepth) return 'it is nested too deeply';
@@ -67,7 +97,9 @@ export function checkRelease(files: { path: string; bytes: Uint8Array }[]): Rele
   const tree = (detail: string) => ({ ok: false, error: 'tree_invalid', detail }) as const;
   const invalid = (detail: string) => ({ ok: false, error: 'manifest_invalid', detail }) as const;
   const bad = files.find((file) => !admissiblePath(file.path));
-  if (bad) return tree(`"${bad.path}" is not a path the app takes (no ${JSON.stringify(RULES.pathForbiddenChars.replace('\0', ''))} or control characters)`);
+  if (bad) return tree(`"${bad.path}" is not a path the app takes (no ${JSON.stringify(RULES.pathForbiddenChars.replace('\0', ''))} or control characters, node_modules or more than ${RULES.treeDepth} folders deep)`);
+  const clash = caseClash(files.map((file) => file.path));
+  if (clash) return tree(`${clash} differ only in case, which the Mac takes for one name`);
   const bytes = files.find((file) => file.path === 'manifest.json')?.bytes;
   if (!bytes) return invalid('manifest.json is missing');
   if (bytes.length > RULES.manifestBytes) return invalid(`manifest.json is over ${RULES.manifestBytes} bytes`);

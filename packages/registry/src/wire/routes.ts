@@ -64,10 +64,17 @@ export const Store = {
   Icon: { Req: Req(z.object({ key: z.string() })), Res: z.instanceof(Uint8Array) },
   Report: { Req: Req(Coordinate, Empty, z.object({ reason: z.string().max(1000) })), Res: NoContent }
 } as const;
+/**
+ * What an install report did: `changed` when it added the account's install (Add) or removed it (Delete), false when it
+ * moved the install to another release, the account doesn't remember installs, or there was nothing to remove;
+ * `installCount` is then the extension's count. An app is held to its `api`: it can't add a release it can't run,
+ * nor move or remove an install of one (an install it isn't listed).
+ */
+const InstallReport = z.object({ changed: z.boolean(), installCount: z.number().int().nonnegative() });
 export const Installs = {
   List: { Req: Req(Empty, Api), Res: z.object({ items: z.array(InstallDto) }) },
-  Add: { Req: Req(Empty, Empty, z.object({ repoId: Uuid, releaseId: Uuid })), Res: NoContent },
-  Delete: { Req: Req(z.object({ repoId: Uuid })), Res: NoContent }
+  Add: { Req: Req(Empty, Api, z.object({ repoId: Uuid, releaseId: Uuid })), Res: InstallReport },
+  Delete: { Req: Req(z.object({ repoId: Uuid }), Api), Res: InstallReport }
 } as const;
 export const Publish = {
   PutRelease: { Req: Req(Coordinate, Empty, z.object({ version: Version, commitSha: Sha1, notes: z.string().max(4000).optional(), listing: listingInput, visibility: Visibility.optional(), iconPng, originReleaseId: Uuid.optional(), basedOnReleaseId: Uuid.optional(), waivers: z.array(z.object({ path: z.string(), line: z.number().int().positive(), reason: z.string().min(3).max(200) })) })), Res: z.object({ repo: ListingDto, release: ReleaseDto }) },

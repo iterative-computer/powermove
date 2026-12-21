@@ -16,6 +16,7 @@ describe('snapshot', () => {
     const base = [input('src/main.ts', 'code')];
     const extras = [input('.env', 'secret'), input('src/.cache/x', 'junk'), input('node_modules/a', 'pkg')];
     expect(isExcludedPath('x/.hidden/y')).toBe(true);
+    expect(isExcludedPath('lib/Node_Modules/y.js')).toBe(true);
     expect(isExcludedPath('src/node_modules/x')).toBe(true);
     expect((await snapshot([...base, ...extras])).treeSha).toBe((await snapshot(base)).treeSha);
     await code(extras, 'empty_tree');

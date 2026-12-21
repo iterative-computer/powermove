@@ -97,10 +97,11 @@ pub struct Snapshot {
     pub objects: Vec<Object>,
     pub total_bytes: usize,
 }
-/// Dot-segments and `node_modules` never publish.
+/// Dot-segments and `node_modules` in any ASCII case never publish (History
+/// leaves them out too: pm-ext-history `ignored`).
 pub fn excluded(path: &str) -> bool {
     path.split('/')
-        .any(|s| s.starts_with('.') || s == "node_modules")
+        .any(|s| s.starts_with('.') || s.eq_ignore_ascii_case("node_modules"))
 }
 #[derive(Default)]
 struct Node {
@@ -389,94 +390,7 @@ pub fn scan_secrets(path: &str, text: &str) -> Vec<Finding> {
     }
     out
 }
-/// Code that needs a permission the manifest doesn't declare (v1
-/// `permissionFindings`): (path, line, permission, sentence).
-pub fn permission_findings(
-    files: &[(String, String)],
-    manifest: &Value,
-) -> Vec<(String, u32, &'static str, String)> {
-    static SOURCE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\.(?:[cm]?[jt]sx?|svelte)$").unwrap());
-    static NETWORK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:fetch\s*\(|new\s+WebSocket\s*\(|XMLHttpRequest\b|new\s+EventSource\s*\(|navigator\s*\.\s*sendBeacon\b)").unwrap()
-    });
-    static CLIPBOARD: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bnavigator\s*\.\s*clipboard\b").unwrap());
-    static TRUSTED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\bapi\s*\.\s*(?:render|host|services|inspector|anim|model|history|edit|groups|uiState|dnd|workspace|ui\s*\.\s*(?:controls|modal|menu|drag|gesture|mount)|media\s*\.\s*(?:importFiles|assets|audio|fonts))\b").unwrap()
-    });
-    // apiVersion 4: the members its confined runtime gates, from the table
-    // the Store's scan reads (`packages/registry/src/v4-permissions.json`).
-    static V4: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-        let table: BTreeMap<String, Value> = serde_json::from_str(include_str!(
-            "../../../../../../packages/registry/src/v4-permissions.json"
-        ))
-        .unwrap();
-        ["network", "clipboard", "project:write", "full-access"]
-            .into_iter()
-            .flat_map(|permission| {
-                let members = table[permission].as_array().cloned().unwrap_or_default();
-                members.into_iter().filter_map(move |member| {
-                    let parts: Vec<String> = member.as_str()?.split('.').map(regex::escape).collect();
-                    let pattern = format!(r"\b{}\b", parts.join(r"\s*\.\s*"));
-                    Some((permission, Regex::new(&pattern).unwrap()))
-                })
-            })
-            .collect()
-    });
-    let api = manifest["apiVersion"].as_u64().unwrap_or(1);
-    let declared: Vec<&str> = if api < 3 {
-        Vec::new()
-    } else {
-        manifest["permissions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect()
-    };
-    let hint = |permission: &str| {
-        let list = format!("`permissions: [\"{permission}\"]`");
-        if api < 3 {
-            format!("Set `apiVersion: 3` and add {list} to manifest.json.")
-        } else {
-            format!("Add {list} to manifest.json.")
-        }
-    };
-    let mut out = Vec::new();
-    for (path, text) in files.iter().filter(|(p, _)| SOURCE.is_match(p)) {
-        for (i, line) in text.split('\n').enumerate() {
-            let number = i as u32 + 1;
-            let mut found: Vec<&str> = Vec::new();
-            let v4 = V4.iter().filter(|_| api >= 4).map(|(p, r)| (*p, r));
-            for (permission, pattern) in
-                [("network", &*NETWORK), ("clipboard", &*CLIPBOARD)].into_iter().chain(v4)
-            {
-                if declared.contains(&permission) || found.contains(&permission) {
-                    continue;
-                }
-                if let Some(m) = pattern.find(line) {
-                    found.push(permission);
-                    let name = m.as_str().split_whitespace().collect::<Vec<_>>().join(" ");
-                    let name = name.trim_end_matches('(').trim_end().to_owned()
-                        + if name.ends_with('(') { "()" } else { "" };
-                    out.push((path.clone(), number, permission,
-                        format!("Uses {name} at {path}:{number} but doesn't declare the {permission} permission. {}", hint(permission))));
-                }
-            }
-            // apiVersion 4 names its trusted-only members in the table above.
-            if api < 4 && !declared.contains(&"full-access") {
-                for m in TRUSTED.find_iter(line) {
-                    let name: String = m.as_str().chars().filter(|c| !c.is_whitespace()).collect();
-                    out.push((path.clone(), number, "full-access",
-                        format!("Uses {name} (full access) at {path}:{number} but doesn't declare the full-access permission. {}", hint("full-access"))));
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
-    out
-}
+pub use super::publish_scan::{dynamic_imports, permission_findings};
 
 #[cfg(test)]
 mod tests {
@@ -511,6 +425,7 @@ mod tests {
             input("src/index.ts", b"export {}"),
             input(".git/HEAD", b"x"),
             input("node_modules/a.js", b"x"),
+            input("lib/Node_Modules/a.js", b"x"),
         ])
         .unwrap();
         assert_eq!(snap.files.len(), 2);
@@ -549,7 +464,7 @@ mod tests {
         )));
     }
     #[test]
-    fn scans_find_secrets_waivers_and_undeclared_permissions() {
+    fn scans_find_secrets_and_waivers() {
         let key = format!("const k = \"sk-ant-{}\";", "a".repeat(20));
         assert_eq!(scan_secrets("index.ts", &key)[0].kind, "anthropic_key");
         assert!(scan_secrets("image.png", &key).is_empty());
@@ -564,36 +479,5 @@ mod tests {
             scan_secrets("index.ts", &waived)[0].waived.as_deref(),
             Some("test fixture id")
         );
-        let files = vec![(
-            "index.ts".to_owned(),
-            "await fetch(url)\nnavigator.clipboard.writeText(x)\napi.render.raster()".to_owned(),
-        )];
-        let manifest = serde_json::json!({"apiVersion":3,"permissions":["clipboard"]});
-        let findings = permission_findings(&files, &manifest);
-        assert_eq!(findings.len(), 2);
-        assert_eq!(findings[0].2, "network");
-        assert!(findings[0].3.starts_with("Uses fetch() at index.ts:1"));
-        assert_eq!(findings[1].2, "full-access");
-    }
-    #[test]
-    fn apiversion_4_members_need_what_their_confined_runtime_checks() {
-        let source = "const r = await net.fetch(url);\nhost.query(\"project\");\nhost.apply(\"Nudge\", []);\nawait fs.readText(\"~/a\");\nclipboard.writeText(x);\n";
-        let files = vec![("index.tsx".to_owned(), source.to_owned())];
-        let named = |manifest: Value| -> Vec<(u32, &'static str)> {
-            permission_findings(&files, &manifest)
-                .into_iter()
-                .map(|(_, line, permission, _)| (line, permission))
-                .collect()
-        };
-        assert_eq!(
-            named(serde_json::json!({"apiVersion":4})),
-            [(1, "network"), (3, "project:write"), (4, "full-access"), (5, "clipboard")]
-        );
-        assert_eq!(
-            named(serde_json::json!({"apiVersion":4,"permissions":["network","project:write"]})),
-            [(4, "full-access"), (5, "clipboard")]
-        );
-        // The same names below apiVersion 4 are not that API.
-        assert_eq!(named(serde_json::json!({"apiVersion":3})), [(1, "network")]);
     }
 }

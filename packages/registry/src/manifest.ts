@@ -70,7 +70,14 @@ export interface ExtensionManifest {
   features?: string[];
   /** Built-in release metadata: custom extensions whose functionality is now included. */
   integrates?: string[];
+  /** How much of the app's own styling a panel takes. */
+  nativeStyle?: ExtensionNativeStyle;
 }
+
+export const EXTENSION_NATIVE_STYLES = ['full', 'tokens-only', 'none'] as const;
+export type ExtensionNativeStyle = (typeof EXTENSION_NATIVE_STYLES)[number];
+/** Nothing but white space, as the native parser reads it (Rust `char::is_whitespace`, Unicode White_Space): not JavaScript's `trim`. */
+const BLANK = /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
 
 export interface ExtensionVarDecl {
   key: string;
@@ -117,12 +124,14 @@ export function parseManifest(raw: unknown): ManifestParse {
   const id = str('id', 64, true);
   if (id === null || id === undefined || !EXTENSION_ID.test(id)) return { ok: false, error: 'invalid "id" (a-z, 0-9, -; 2–64 chars)' };
   const name = str('name', MANIFEST_LIMITS.nameChars, true);
-  if (!name) return { ok: false, error: 'invalid "name"' };
+  if (!name || BLANK.test(name)) return { ok: false, error: 'invalid "name"' };
   const version = str('version', 20, true);
   if (!version || !EXTENSION_VERSION.test(version)) return { ok: false, error: 'invalid "version" (x.y.z)' };
   const apiVersion = m.apiVersion;
   if (typeof apiVersion !== 'number' || !Number.isInteger(apiVersion) || apiVersion < 1) return { ok: false, error: 'invalid "apiVersion"' };
   if (apiVersion > EXTENSION_API_VERSION) return { ok: false, error: `apiVersion ${apiVersion} is newer than this app (${EXTENSION_API_VERSION})` };
+  const nativeStyle = m.nativeStyle;
+  if (nativeStyle !== undefined && !(EXTENSION_NATIVE_STYLES as readonly unknown[]).includes(nativeStyle)) return { ok: false, error: 'invalid "nativeStyle"' };
   const description = str('description', MANIFEST_LIMITS.descriptionChars, false);
   if (description === null) return { ok: false, error: 'invalid "description"' };
   const entry = str('entry', 200, false);
@@ -193,6 +202,7 @@ export function parseManifest(raw: unknown): ManifestParse {
   if (permissions) manifest.permissions = permissions as ExtensionPermission[];
   if (links) manifest.links = links as string[];
   if (author) manifest.author = author as ExtensionAuthor;
+  if (nativeStyle !== undefined) manifest.nativeStyle = nativeStyle as ExtensionNativeStyle;
   if (features) manifest.features = [...new Set(features)];
   if (integrates) manifest.integrates = [...new Set(integrates)];
   return { ok: true, manifest };
