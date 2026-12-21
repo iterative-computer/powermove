@@ -3766,52 +3766,45 @@ impl StoreWindow {
             .as_ref()
             .filter(|about| !about.trim().is_empty() && about.trim() != listing.tagline.trim())
             .map(|about| {
-                self.page_section("About", None).child(
+                self.page_section("About").child(
                     div()
                         .text_role(t, Text::Reading)
-                        .text_color(rgb(c.secondary))
+                        .text_color(rgb(c.text))
                         .child(about.clone()),
                 )
             });
+        // What's New: the version and date as a quiet line over the notes;
+        // the history opens under it.
         let whats_new = latest.map(|release| {
             let history = self
-                .kit()
-                .wash(
-                    div()
-                        .id("store-version-history")
-                        .debug_selector(|| "store-version-history".into())
-                        .flex()
-                        .items_center()
-                        .h(px(m.control))
-                        .px(px(t.space.sm))
-                        .mr(px(-t.space.sm))
-                        .role(Role::Button)
-                        .aria_label("Version History")
-                        .text_role(t, Text::Body)
-                        .text_color(rgb(c.muted))
-                        .child(if self.show_versions {
-                            "Hide History"
-                        } else {
-                            "Version History"
-                        }),
-                    kit::key("store-version-history"),
-                    t.radius.md,
+                .inline_action(
+                    "store-version-history",
+                    if self.show_versions {
+                        "Hide Version History".into()
+                    } else {
+                        "Version History".into()
+                    },
+                    if self.show_versions {
+                        "chevron.up"
+                    } else {
+                        "chevron.down"
+                    },
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.show_versions = !v.show_versions;
                     cx.notify();
                 }));
             let mut section = self
-                .page_section("What's New", Some(history.into_any_element()))
-                .child(self.release_note(release));
+                .page_section("What's New")
+                .child(self.release_note(release, true));
             if self.show_versions {
                 for older in detail.releases.iter().filter(|r| r.id != release.id) {
-                    section = section.child(self.release_note(older));
+                    section = section.child(self.release_note(older, false).pt(px(t.space.md)));
                 }
             }
-            section
+            section.child(history.mt(px(t.space.xs)))
         });
-        // Information: label over value, in columns.
+        // Information: a label column and a value column.
         let mut info: Vec<AnyElement> = Vec::new();
         if !detail.contributes.is_empty() {
             info.push(
@@ -3839,7 +3832,8 @@ impl StoreWindow {
         }
         if let Some(release) = latest.filter(|r| r.file_count.is_some_and(|n| n > 0)) {
             let id = release.id.clone();
-            let label = if self.source_paths.is_some() {
+            let open = self.source_paths.is_some();
+            let label = if open {
                 "Hide Source".into()
             } else {
                 let count = release.file_count.unwrap_or_default();
@@ -3849,8 +3843,12 @@ impl StoreWindow {
             info.push(
                 self.info_cell(
                     "Source",
-                    self.inline_action("store-source-toggle", label)
-                        .on_click(cx.listener(move |v, _, _, cx| v.toggle_source(&id, cx))),
+                    self.inline_action(
+                        "store-source-toggle",
+                        label,
+                        if open { "chevron.up" } else { "chevron.right" },
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| v.toggle_source(&id, cx))),
                 )
                 .into_any_element(),
             );
@@ -3862,32 +3860,35 @@ impl StoreWindow {
             info.push(
                 self.info_cell(
                     "Setup values",
-                    self.inline_action("store-setup", "Set Up…".into()).on_click(cx.listener(
-                        move |v, _, window, cx| {
+                    self.inline_action("store-setup", "Set Up…".into(), "chevron.right")
+                        .on_click(cx.listener(move |v, _, window, cx| {
                             v.setup_values(&item, &declarations, window, cx);
-                        },
-                    )),
+                        })),
                 )
                 .into_any_element(),
             );
         }
-        let information = self.page_section("Information", None).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_y(px(t.space.lg))
-                .children(info),
+        let information = self
+            .page_section("Information")
+            .child(div().flex().flex_col().gap(px(t.space.xs)).children(info));
+        // Sections are told apart by a hairline and room around it; inside a
+        // section the title sits close to what it names.
+        let sections: Vec<Div> = about
+            .into_iter()
+            .chain(whats_new)
+            .chain(std::iter::once(information))
+            .collect();
+        let mut reading = div().flex().flex_col().w_full();
+        for (i, section) in sections.into_iter().enumerate() {
+            if i > 0 {
+                reading = reading.child(self.kit().separator().my(px(t.space.xl)));
+            }
+            reading = reading.child(section.max_w(px(t.metrics.value_column * 6.)));
+        }
+        let reading = reading.children(
+            self.source_view(listing, latest, cx)
+                .map(|source| source.mt(px(t.space.xxl))),
         );
-        let reading = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .max_w(px(t.metrics.value_column * 6.))
-            .gap(px(t.space.xxl))
-            .children(about)
-            .children(whats_new)
-            .child(information)
-            .children(self.source_view(listing, latest, cx));
         out.push(
             div()
                 .flex()
@@ -3912,17 +3913,15 @@ impl StoreWindow {
         ]
     }
 
-    /// A page section: its title (and a trailing action) over its content.
-    fn page_section(&self, title: &'static str, action: Option<AnyElement>) -> Div {
+    /// A page section: its title close over its content.
+    fn page_section(&self, title: &'static str) -> Div {
         let t = &self.tokens;
         div().flex().flex_col().gap(px(t.space.sm)).child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .min_h(px(t.metrics.control))
-                .child(div().text_role(t, Text::Heading).child(title))
-                .children(action),
+                .text_role(t, Text::Title)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(t.colors.text))
+                .child(title),
         )
     }
 
@@ -3959,39 +3958,60 @@ impl StoreWindow {
             )
     }
 
-    /// One cell of the Information grid: the label over its value.
+    /// One row of Information: the label in a fixed column, then its value.
     fn info_cell(&self, label: &'static str, value: impl IntoElement) -> Div {
         let t = &self.tokens;
         div()
             .flex()
-            .flex_col()
-            .gap(px(t.space.hair))
-            .w(px(t.metrics.value_column * 2.))
-            .pr(px(t.space.lg))
+            .items_baseline()
+            .gap(px(t.space.lg))
+            .text_role(t, Text::Body)
             .child(
                 div()
-                    .text_role(t, Text::Body)
+                    .flex_none()
+                    .w(px(t.metrics.value_column))
                     .text_color(rgb(t.colors.muted))
                     .child(label),
             )
-            .child(div().text_role(t, Text::Body).child(value))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_color(rgb(t.colors.text))
+                    .child(value),
+            )
     }
 
-    /// A quiet text action inside a sentence-like value (Read 2 Files).
-    fn inline_action(&self, id: &'static str, label: String) -> Stateful<Div> {
+    /// A text action: a medium-weight label and a small trailing chevron.
+    fn inline_action(&self, id: &'static str, label: String, chevron: &str) -> Stateful<Div> {
         let t = &self.tokens;
         div()
             .id(id)
             .debug_selector(move || id.into())
+            .flex()
+            .items_center()
+            .gap(px(t.space.xs))
             .role(Role::Button)
             .aria_label(label.clone())
+            .text_role(t, Text::Label)
             .text_color(rgb(t.colors.text))
-            .hover_style(|d| d.underline())
+            .hover_style(|d| d.opacity(0.75))
             .child(label)
+            .child(self.kit().symbol(
+                chevron,
+                t.metrics.symbol_inline * 0.75,
+                Weight::Semibold,
+                t.colors.muted,
+            ))
     }
 
-    /// A release under What's New: its notes, then its version and date.
-    fn release_note(&self, release: &pm_services::surfaces::store::Release) -> Stateful<Div> {
+    /// A release under What's New: its version and date as a quiet line,
+    /// then its notes.
+    fn release_note(
+        &self,
+        release: &pm_services::surfaces::store::Release,
+        latest: bool,
+    ) -> Stateful<Div> {
         let t = &self.tokens;
         let c = &t.colors;
         let id = release.version.clone();
@@ -4006,7 +4026,18 @@ impl StoreWindow {
             .debug_selector(move || format!("store-version-{id}"))
             .flex()
             .flex_col()
-            .gap(px(t.space.hair))
+            .gap(px(t.space.xs))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(t.space.sm))
+                    .text_role(t, Text::Body)
+                    .text_color(rgb(c.muted))
+                    .child(line)
+                    .when(release.withdrawn, |d| {
+                        d.child(div().text_color(rgb(c.warning)).child("Withdrawn"))
+                    }),
+            )
             .children(
                 release
                     .notes
@@ -4015,20 +4046,8 @@ impl StoreWindow {
                     .map(|notes| {
                         div()
                             .text_role(t, Text::Reading)
-                            .text_color(rgb(c.secondary))
+                            .text_color(rgb(if latest { c.text } else { c.secondary }))
                             .child(notes)
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(t.space.sm))
-                    .text_role(t, Text::Body)
-                    .text_color(rgb(c.muted))
-                    .font_features(kit::tabular())
-                    .child(line)
-                    .when(release.withdrawn, |d| {
-                        d.child(div().text_color(rgb(c.warning)).child("Withdrawn"))
                     }),
             )
     }
