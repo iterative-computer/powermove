@@ -209,8 +209,16 @@ fn summary(release: &Release) -> Value {
     let size = archive(&files).len();
     json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":3,"sizeBytes":size,"fileCount":files.len(),"yankedAt":null})
 }
+/// A fixture Store from before Soft Glow 1.1.0 (`serve_fixture_store`, for
+/// installing the older release on screen and then updating it).
+static BEFORE_UPDATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn released() -> impl DoubleEndedIterator<Item = &'static Release> {
+    let before = BEFORE_UPDATE.load(std::sync::atomic::Ordering::Relaxed);
+    RELEASES.iter().filter(move |r| !(before && r.0 == GLOW_NEW))
+}
 fn listing(repo: &str) -> Value {
-    let latest = RELEASES.iter().rev().find(|r| r.1 == repo).unwrap();
+    let latest = released().rev().find(|r| r.1 == repo).unwrap();
     let (category, tagline, permissions) = if repo == GLOW_REPO {
         (
             "effects",
@@ -234,8 +242,7 @@ fn detail(repo: &str) -> Value {
     let mut value = listing(repo);
     value["about"] = Value::Null;
     value["moderation"] = json!("none");
-    value["releases"] = RELEASES
-        .iter()
+    value["releases"] = released()
         .rev()
         .filter(|r| r.1 == repo)
         .map(|r| {
@@ -600,7 +607,7 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                 .flatten()
                 .map(|item| {
                     let repo = item["repoId"].as_str().unwrap_or_default();
-                    let latest = RELEASES.iter().rev().find(|r| r.1 == repo);
+                    let latest = released().rev().find(|r| r.1 == repo);
                     json!({"repoId":repo,"state":if latest.is_some() {"ok"} else {"removed"},
                         "ownerPublisherId":"5a1c0000-0000-4000-8000-0000000000ff","current":{"yanked":false},
                         "latest":latest.map(|r| json!({"releaseId":r.0,"version":r.4,"treeSha":"a".repeat(40),
@@ -749,6 +756,10 @@ fn serve_fixture_store() {
         .ok()
         .and_then(|ms| ms.parse().ok())
         .map_or(Duration::ZERO, Duration::from_millis);
+    BEFORE_UPDATE.store(
+        std::env::var_os("PM_FIXTURE_STORE_BEFORE_UPDATE").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let origin = serve_delayed(port, Arc::default(), delay);
     println!("--dev-store-origin {origin} --dev-store-key {}", key_spec());
     println!("emailed sign-in code: {CODE}");
