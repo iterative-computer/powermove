@@ -523,8 +523,9 @@ pub struct StoreWindow {
     /// The Library's own loads: a later load's answer wins.
     library_generation: u64,
     checking_updates: bool,
-    /// The Library's last check couldn't reach the Store: Updates and Made
-    /// by You show the offline state with Try Again, never "up to date".
+    /// The Library's last check couldn't reach the Store: Installed, Updates
+    /// and Made by You show the offline state with Try Again at their top,
+    /// never "up to date".
     store_unreachable: bool,
     dismissed_updates: HashSet<(String, Option<String>)>,
     tx: async_channel::Sender<Reply>,
@@ -1422,11 +1423,6 @@ impl StoreWindow {
                 }
                 self.library = Load::Ready(items);
                 self.yours = yours;
-                // Updates and Made by You show the offline state in the page;
-                // Installed works offline, and says so once.
-                if note.is_some() && self.page == Page::Installed {
-                    self.message = note;
-                }
             }
             Reply::Prepared(generation, result) if generation == self.publish_generation => {
                 match *result {
@@ -2614,17 +2610,17 @@ impl StoreWindow {
         let t = &self.tokens;
         let items = self.display_listings();
         let mut body = div().flex().flex_col().gap(px(t.space.xs));
+        // One offline pattern on every page: the state with Try Again at the
+        // top, where it's seen without scrolling, above what was shown.
+        if let CatalogState::Failed(_) = self.catalog.state {
+            body = body.child(self.load_failed(cx));
+        }
         body = body.children(
             items
                 .iter()
                 .map(|listing| self.catalog_row(listing, window, cx)),
         );
         match self.catalog.state {
-            // One offline pattern on every page: the state with Try Again,
-            // under whatever was already shown.
-            CatalogState::Failed(_) => {
-                body = body.child(self.load_failed(cx));
-            }
             CatalogState::Ready if items.is_empty() => {
                 body = body.child(
                     div()
@@ -3375,6 +3371,11 @@ impl StoreWindow {
                 .collect::<Vec<_>>()
         };
         let mut sections = Vec::new();
+        // Installed works offline; the Store's state still leads the page.
+        if self.store_unreachable && !self.checking_updates {
+            sections.push(self.load_failed(cx).into_any_element());
+        }
+        let offline = sections.len();
         if !attention.is_empty() {
             sections.push(self.section(
                 self.heading("Needs attention"),
@@ -3384,7 +3385,7 @@ impl StoreWindow {
         if !installed.is_empty() {
             sections.extend(rows(&installed, cx));
         }
-        if sections.is_empty() {
+        if sections.len() == offline {
             sections.push(
                 self.empty_card(
                     "Nothing installed yet",
@@ -3808,8 +3809,8 @@ impl StoreWindow {
 
     fn updates_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let items: Vec<_> = self.waiting_updates().collect();
-        // One offline pattern on every page: the state with Try Again,
-        // under whatever was already shown; never "up to date".
+        // One offline pattern on every page: the state with Try Again at the
+        // top, above whatever was already shown; never "up to date".
         let offline = (self.store_unreachable && !self.checking_updates)
             .then(|| self.load_failed(cx).into_any_element());
         if items.is_empty() {
@@ -3826,17 +3827,15 @@ impl StoreWindow {
             ];
         }
         let t = &self.tokens;
-        vec![
-            div()
+        offline
+            .into_iter()
+            .chain([div()
                 .flex()
                 .flex_col()
                 .gap(px(t.space.md))
                 .children(items.into_iter().map(|item| self.update_card(item, cx)))
-                .into_any_element(),
-        ]
-        .into_iter()
-        .chain(offline)
-        .collect()
+                .into_any_element()])
+            .collect()
     }
 
     fn update_card(&self, item: &Installed, cx: &mut Context<Self>) -> Div {
@@ -4199,9 +4198,9 @@ impl StoreWindow {
             );
         let offline = (self.store_unreachable && !self.checking_updates)
             .then(|| self.load_failed(cx).into_any_element());
-        std::iter::once(rows.into_any_element())
-            .chain(offline)
-            .chain([drop.into_any_element(), steps.into_any_element()])
+        offline
+            .into_iter()
+            .chain([rows.into_any_element(), drop.into_any_element(), steps.into_any_element()])
             .collect()
     }
 

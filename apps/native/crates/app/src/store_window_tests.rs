@@ -2263,9 +2263,13 @@ fn the_storefront_last_seen_draws_at_once_and_stays_up_offline() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    // The storefront stays; under it, the one offline state with Try Again.
+    // The storefront stays; the one offline state with Try Again leads the
+    // list, seen without scrolling (hand run 2: it sat under the last row).
     shown(cx, "store-retry");
     assert_eq!(view.read_with(cx, |v, _| shelf_titles(v)), Some(seen));
+    if let Some(row) = cx.debug_bounds("store-row-soft-glow") {
+        assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+    }
 }
 
 /// What the Store installed here is listed before the Store has answered
@@ -3149,6 +3153,13 @@ fn updates_offline_with_installs_shows_the_offline_state() {
     let (view, cx) = open(&mut cx, offline_services(&f));
     view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     shown(cx, "store-retry");
+    // Installed works offline: the same state leads its page, above the
+    // installs, and no toast says it again.
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-retry");
+    let row = cx.debug_bounds("store-installed-soft-glow").unwrap();
+    assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+    assert_eq!(view.read_with(cx, |v, _| v.message.clone()), None);
 }
 
 #[::core::prelude::v1::test]
@@ -3165,8 +3176,9 @@ fn made_by_you_offline_shows_the_offline_state() {
     let (view, cx) = open(&mut cx, offline_services(&f));
     view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
     shown(cx, "store-retry");
-    // What was made here still shows above it.
-    assert!(cx.debug_bounds("store-yours-my-ext").is_some());
+    // What was made here still shows, under it.
+    let row = cx.debug_bounds("store-yours-my-ext").unwrap();
+    assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
 }
 
 /// Leaving the catalogue clears its search: no other page filters by it.
