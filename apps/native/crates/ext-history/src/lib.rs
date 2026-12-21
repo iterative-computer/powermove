@@ -748,6 +748,21 @@ impl History {
     pub fn tag(&self, key: &str, version: &str) -> Result<Option<ObjectId>> {
         self.named(key, &format!("refs/tags/{version}"))
     }
+    /// Every release name, by the version it names.
+    pub fn tags(&self, key: &str) -> Result<BTreeMap<ObjectId, Vec<String>>> {
+        let mut out = BTreeMap::<ObjectId, Vec<String>>::new();
+        let Some(repo) = self.open(key)? else {
+            return Ok(out);
+        };
+        let platform = repo.references().map_err(fail)?;
+        for reference in platform.tags().map_err(fail)?.flatten() {
+            let name = reference.name().shorten().to_string();
+            if let Some(id) = reference.target().try_id() {
+                out.entry(id.to_owned()).or_default().push(name);
+            }
+        }
+        Ok(out)
+    }
     fn name_commit(&self, key: &str, name: &str, commit: ObjectId) -> Result<()> {
         let repo = self.existing(key)?;
         repo.find_commit(commit).map_err(fail)?;

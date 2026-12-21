@@ -5811,6 +5811,44 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
         let (_, platform) = perform(json!({"type":kind,"id":"builtin.panel"}));
         assert!(platform.is_empty());
     }
+    // History: the page asks the app for the versions; Restore… names one.
+    let version = "a".repeat(40);
+    for (action, command) in [
+        (
+            json!({"type":"extension.history","id":"com.example.glow"}),
+            "extensionHistory.com.example.glow".to_owned(),
+        ),
+        (
+            json!({"type":"extension.restore","id":"com.example.glow","version":version}),
+            format!("extensionRestore.{version}.com.example.glow"),
+        ),
+    ] {
+        let (ok, platform) = perform(action);
+        assert!(ok);
+        assert_eq!(platform, [("command".to_owned(), json!({ "name": command }))]);
+    }
+    for bad in ["../x", "a.b", ""] {
+        let (ok, platform) =
+            perform(json!({"type":"extension.restore","id":"com.example.glow","version":bad}));
+        assert!(!ok && platform.is_empty());
+    }
+    // The versions the app read show on that extension only.
+    std::sync::Arc::make_mut(&mut backend.native.facts)["extensionHistory"] = json!({
+        "id": "com.example.glow",
+        "versions": [{"id": version, "summary": "Edited on this Mac"}],
+    });
+    let publication = backend.settings_snapshot().unwrap();
+    let history = |id: &str| {
+        publication["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap()["history"]
+            .clone()
+    };
+    assert_eq!(history("com.example.glow")[0]["summary"], "Edited on this Mac");
+    assert_eq!(history("builtin.panel"), Value::Null);
 }
 
 /// The Color panel, mounted as the app mounts it: it lists the layer's grade

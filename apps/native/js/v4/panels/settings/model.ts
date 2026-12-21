@@ -88,6 +88,21 @@ export interface Extension {
   canArchive: boolean;
   /** The host's lease for the row's on/off switch. */
   binding?: string;
+  /** Its versions, newest first, once its page has asked for them. */
+  history?: readonly ExtensionVersion[];
+}
+/** One version in an extension's History. */
+export interface ExtensionVersion {
+  id: string;
+  /** What the version was ("Edited on this Mac", "Installed 1.2.0 from the Store"). */
+  summary: string;
+  author: string;
+  /** Milliseconds since 1970. */
+  at: number;
+  /** The release numbers that name it. */
+  releases: readonly string[];
+  /** The version the folder holds now. */
+  current: boolean;
 }
 export interface SpeechModel {
   id: string;
@@ -179,6 +194,8 @@ export type Action =
   | { type: "extension.reload"; id: string }
   | { type: "extensions.retry" }
   | { type: "extension.finder"; id: string }
+  | { type: "extension.history"; id: string }
+  | { type: "extension.restore"; id: string; version: string }
   | { type: "store.open" }
   | { type: "mod.toggle"; id: string; enabled: boolean }
   | {
@@ -707,10 +724,22 @@ export class SettingsModel {
     this.detailId = undefined;
     this.changed();
   }
+  /** Settings comes forward on extension `id`'s page, whatever the list's
+   * filter hides. */
+  openExtension(id: string) {
+    this.show("extensions");
+    if (!this.publication.extensions.some((e) => e.id === id)) return;
+    this.extensionFilter = "all";
+    this.extensionType = "All Types";
+    this.reindex();
+    this.viewExtension(id);
+  }
   viewExtension(id: string) {
     if (!this.filtered.some((e) => e.id === id)) return;
     this.detailId = id;
     this.changed();
+    // Its History, read by the host for the page now open.
+    void this.perform({ type: "extension.history", id });
   }
   publish(publication: Publication) {
     if (!this.alive || publication.revision <= this.publication.revision)
@@ -858,7 +887,9 @@ export class SettingsModel {
       const extension = this.publication.extensions.find((e) => e.id === id);
       if (
         !extension ||
-        (action.type === "extension.archive" && !extension.canArchive)
+        (action.type === "extension.archive" && !extension.canArchive) ||
+        (action.type === "extension.restore" &&
+          !extension.history?.some((v) => v.id === action.version && !v.current))
       )
         return false;
     }

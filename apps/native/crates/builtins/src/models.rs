@@ -1097,6 +1097,11 @@ impl Backend {
         // Like kinds together, in the order the page lists them, then by name.
         // Each row's switch is a local control: its lease only names it.
         let mut extensions = extensions;
+        // History, for the extension whose page asked for it.
+        let history = &self.native.facts["extensionHistory"];
+        if let Some(e) = extensions.iter_mut().find(|e| e["id"] == history["id"]) {
+            e["history"] = history["versions"].clone();
+        }
         for e in &mut extensions {
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));
             let lease = self.fields(&json!([name]))?;

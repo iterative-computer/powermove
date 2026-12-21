@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { fileURLToPath } from "node:url";
 import { createRoot, type Commit, type SnapshotNode } from "../../src/index";
 import type { SurfaceRoot } from "../../src/renderer";
-import { SettingsPanel } from "./index";
+import { SettingsPanel, versionMeta } from "./index";
 import { fixture, extension, bindings } from "./fixtures";
 import type {
   Publication,
@@ -520,13 +520,52 @@ test("extension row enters details, back returns without clearing search, Delete
   await render();
   await event(root, find(root, "Delete…", "push-button").id, "click");
   await Promise.resolve();
-  expect(f.actions).toEqual([{ type: "extension.archive", id: "fixture-0" }]);
+  expect(f.actions).toEqual([
+    { type: "extension.history", id: "fixture-0" },
+    { type: "extension.archive", id: "fixture-0" },
+  ]);
   await f.model.search("Fixture");
   await render();
   await event(root, find(root, "Extensions", "push-button").id, "click");
   expect(f.model.detailId).toBeUndefined();
   expect(f.model.query).toBe("Fixture");
   read(commits);
+  root.dispose();
+  f.model.dispose();
+});
+test("an extension's History lists its versions and restores an earlier one", async () => {
+  const at = Date.UTC(2026, 0, 2, 12);
+  const f = fixture({
+    extensions: [
+      {
+        ...extension(),
+        history: [
+          { id: "b".repeat(40), summary: "Edited on this Mac", author: "You", at, releases: [], current: true },
+          { id: "a".repeat(40), summary: "Installed 1.0.0 from the Store", author: "Powermove Store", at, releases: ["1.0.0"], current: false },
+        ],
+      },
+    ],
+  });
+  f.model.show("extensions");
+  f.model.viewExtension("fixture-0");
+  await Promise.resolve();
+  f.actions.length = 0;
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  find(root, "Edited on this Mac");
+  const restores = root
+    .inspect()
+    .nodes.filter((n) => n.props.label === "Restore…" && n.props["data-pm-component"] === "push-button");
+  expect(restores.length).toBe(1);
+  await event(root, restores[0]!.id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "extension.restore", id: "fixture-0", version: "a".repeat(40) }]);
+  // The version it is now, or one it never had, isn't restored.
+  for (const version of ["b".repeat(40), "c".repeat(40)])
+    expect(await f.model.perform({ type: "extension.restore", id: "fixture-0", version })).toBe(false);
+  expect(
+    versionMeta({ author: "Powermove Store", at, releases: ["1.0.0"], current: false }, at + 86_400_000 * 3, () => 0),
+  ).toBe("Powermove Store · Jan 2, 2026 · Version 1.0.0");
   root.dispose();
   f.model.dispose();
 });
@@ -683,7 +722,11 @@ test.each<[Section, Partial<Publication>, string, object]>([
   async (section, patch, label, action) => {
     const f = fixture(patch);
     f.model.show(section);
-    if (patch.extensions) f.model.viewExtension("fixture-0");
+    if (patch.extensions) {
+      f.model.viewExtension("fixture-0");
+      await Promise.resolve();
+      f.actions.length = 0;
+    }
     const { root } = recorder();
     await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
     await event(root, find(root, label, "push-button").id, "click");

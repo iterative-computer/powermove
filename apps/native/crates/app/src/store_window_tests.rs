@@ -1419,6 +1419,13 @@ fn update_with_an_edit(edit: (&str, &str), said: &str, then: impl FnOnce(&std::p
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
         Some(said)
     );
+    // Edits that clashed are a click away, in the extension's History.
+    if said.contains("History") {
+        shown(cx, "store-show-history");
+    } else {
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("store-show-history").is_none());
+    }
     let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
     assert!(manifest.contains("1.1.0"), "{manifest}");
     assert_eq!(

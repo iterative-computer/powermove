@@ -386,6 +386,9 @@ enum Reply {
     IconUpdated(Result<String, String>),
     IconLoaded(String, Option<Arc<Image>>),
     Done(String),
+    /// An install or update finished: its message, and the extension whose
+    /// History holds edits that clashed with it.
+    Installed(String, Option<String>),
 }
 
 pub struct StoreWindow {
@@ -438,6 +441,9 @@ pub struct StoreWindow {
     /// The extension or repository an install, update or uninstall is running for.
     pub busy: Option<String>,
     pub message: Option<String>,
+    /// The message that points to an extension's History (edits that
+    /// clashed with an update are there), and that extension.
+    message_history: Option<(String, String)>,
     /// Shown as a page of the editor window, under its toolbar: the sidebar
     /// keeps no room for window buttons.
     pub embedded: bool,
@@ -547,6 +553,7 @@ impl StoreWindow {
             fork_changes: None,
             owner: None,
             slot_owner: None,
+            message_history: None,
             busy: None,
             message: None,
             embedded: false,
@@ -1053,11 +1060,13 @@ impl StoreWindow {
         self.message = None;
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
-            Reply::Done(
-                install_pick(&source, kernel.as_ref(), &profile, &pick, updating)
-                    .map(|edits| installed_text(&pick.name, updating, &edits))
-                    .unwrap_or_else(|error| error),
-            )
+            match install_pick(&source, kernel.as_ref(), &profile, &pick, updating) {
+                Ok(edits) => Reply::Installed(
+                    installed_text(&pick.name, updating, &edits),
+                    matches!(edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
+                ),
+                Err(error) => Reply::Done(error),
+            }
         });
         cx.notify();
     }
@@ -1347,6 +1356,13 @@ impl StoreWindow {
                 self.icons.insert(url, image);
             }
             Reply::Done(message) => {
+                self.message = Some(message);
+                if self.busy.take().is_some() {
+                    self.load_library();
+                }
+            }
+            Reply::Installed(message, history) => {
+                self.message_history = history.map(|id| (message.clone(), id));
                 self.message = Some(message);
                 if self.busy.take().is_some() {
                     self.load_library();
@@ -3429,19 +3445,26 @@ impl StoreWindow {
         self.message = Some("Updating extensions…".into());
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
-            let mut notes = Vec::new();
+            let (mut notes, mut clashed) = (Vec::new(), Vec::new());
             for pick in &picks {
                 match install_pick(&source, kernel.as_ref(), &profile, pick, true) {
                     Ok(Edits::None) => {}
-                    Ok(edits) => notes.push(installed_text(&pick.name, true, &edits)),
+                    Ok(edits) => {
+                        if matches!(edits, Edits::Clashed(_)) {
+                            clashed.push(pick.extension.clone());
+                        }
+                        notes.push(installed_text(&pick.name, true, &edits))
+                    }
                     Err(error) => notes.push(format!("{} — {error}", pick.name)),
                 }
             }
-            Reply::Done(if notes.is_empty() {
+            let message = if notes.is_empty() {
                 format!("Updated {} extensions.", picks.len())
             } else {
                 notes.join("\n")
-            })
+            };
+            // One extension's clash leads to its History.
+            Reply::Installed(message, (clashed.len() == 1).then(|| clashed.remove(0)))
         });
         cx.notify();
     }
@@ -4846,6 +4869,27 @@ impl StoreWindow {
         let line = self
             .status(message)
             .debug_selector(|| "store-message".into());
+        // Edits that clashed with an update: their versions are a click away.
+        if let Some((_, id)) = self
+            .message_history
+            .clone()
+            .filter(|(said, _)| said == message)
+        {
+            let history = self
+                .button("store-show-history", "Show History", false, true)
+                .debug_selector(|| "store-show-history".into())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    crate::settings_window::show_page(format!("extension:{id}"), cx)
+                }));
+            return Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(self.tokens.space.xs))
+                    .child(line)
+                    .child(history),
+            );
+        }
         // The same account sheet is available from Settings and the Store.
         if offer_sign_in {
             let owner = self.owner.clone();

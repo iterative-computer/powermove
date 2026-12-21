@@ -4,7 +4,8 @@
 //! person saves (in any editor) as their version. The backups older releases
 //! kept in `agent-change-history` are left as they are (storage maintenance
 //! ages them out). Agents, the Store and Powermove record their own versions
-//! where they write. Nothing here is shown, and no extension file is written.
+//! where they write. Settings › Extensions shows an extension's versions
+//! ([`versions`]) and puts one back ([`restore`]) as a new version.
 //! A second thread links, once, each Store install and published extension
 //! whose history doesn't know its Store release yet (made before installs
 //! and publishes went through Git).
@@ -177,6 +178,127 @@ fn link(profile: &Path, origin: &'static str, links: &mut Links) {
             }
         }
     }
+}
+
+/// How many versions Settings › Extensions › History lists.
+const SHOWN: usize = 100;
+/// The folder was saved while a version was being restored.
+const SAVED_MEANWHILE: &str = "The extension was saved while it was being restored.";
+
+fn folder(profile: &Path, id: &str) -> Option<PathBuf> {
+    pm_ext_history::folders(&crate::extensions::roots(profile)).remove(id)
+}
+
+/// Extension `id`'s versions, newest first, for Settings › Extensions ›
+/// History: what each was, who made it and when (milliseconds), and the
+/// release numbers it carries.
+pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
+    let Some(folder) = folder(profile, id) else {
+        return serde_json::json!([]);
+    };
+    let history = History::new(profile);
+    let key = pm_ext_history::key(&folder, id);
+    let tags = history.tags(&key).unwrap_or_default();
+    let log = history.log(&key, SHOWN).unwrap_or_default();
+    log.iter()
+        .enumerate()
+        .map(|(at, version)| {
+            serde_json::json!({
+                "id": version.id.to_string(),
+                "summary": version.message.lines().next().unwrap_or_default(),
+                "author": version.author,
+                "at": version.time.saturating_mul(1000),
+                "releases": tags.get(&version.id).cloned().unwrap_or_default(),
+                "current": at == 0,
+            })
+        })
+        .collect()
+}
+
+/// Puts version `version` of extension `id` back as its newest version. The
+/// files as they are first become a version of their own, so nothing is
+/// lost; the folder is swapped whole through the journaled write, keeping
+/// what History leaves out, and a save made meanwhile is kept and the
+/// restore tried again.
+pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), String> {
+    use pm_compat_runner::ext_write::{self, After, Commit, Version, Who};
+    let failed = |e: pm_ext_history::Error| e.0;
+    let folder = folder(profile, id).ok_or("This extension’s folder can’t be found.")?;
+    let root = folder
+        .parent()
+        .ok_or("This extension’s folder can’t be found.")?;
+    let wanted = pm_ext_history::ObjectId::from_hex(version.as_bytes())
+        .map_err(|_| "That version isn’t in this extension’s history.")?;
+    let history = History::new(profile);
+    let key = pm_ext_history::key(&folder, id);
+    let held = history.lock().map_err(failed)?;
+    let chosen = history
+        .version(&key, wanted)
+        .map_err(|_| "That version isn’t in this extension’s history.")?;
+    for _ in 0..3 {
+        history
+            .record(&key, &folder, &Author::person(None), EDITED)
+            .map_err(failed)?;
+        let head = history
+            .head(&key)
+            .map_err(failed)?
+            .ok_or("This extension has no history.")?;
+        if head.tree == chosen.tree {
+            return Ok(());
+        }
+        let fill = |staging: &Path| -> std::io::Result<()> {
+            let other = |e: pm_ext_history::Error| std::io::Error::other(e.0);
+            history
+                .write_tree(&key, chosen.tree, staging)
+                .map_err(other)?;
+            pm_ext_history::carry_untracked(&folder, staging).map_err(other)?;
+            let marker = folder.join(pm_ext_history::STORE_MARKER);
+            if marker.is_file() {
+                std::fs::copy(&marker, staging.join(pm_ext_history::STORE_MARKER))?;
+            }
+            Ok(())
+        };
+        let summary = chosen.message.lines().next().unwrap_or_default();
+        let after = After {
+            key: key.clone(),
+            version: Some(Version::Folder {
+                who: Who::Person,
+                message: format!("Restored the version “{summary}”"),
+                always: true,
+            }),
+            ..After::default()
+        };
+        let write = ext_write::stage(
+            &history,
+            &held,
+            root,
+            id,
+            Commit::Swap,
+            Some(&fill),
+            Some(after),
+        )
+        .map_err(|e| e.to_string())?;
+        // The folder replaced must be the one just recorded.
+        let unchanged = |replaced: Option<&Path>| -> pm_runtime_v8::Result<()> {
+            let now = replaced
+                .and_then(|f| pm_ext_history::read_folder(f).ok())
+                .and_then(|files| history.store(&key, &folder, &files).ok());
+            if now == Some(head.tree) {
+                Ok(())
+            } else {
+                Err(pm_runtime_v8::Error::Host(SAVED_MEANWHILE.into()))
+            }
+        };
+        match write.complete(&held, unchanged) {
+            Ok(()) => {
+                pm_compat_runner::host::reload_all(id);
+                return Ok(());
+            }
+            Err(pm_runtime_v8::Error::Host(message)) if message == SAVED_MEANWHILE => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("The extension kept changing while it was being restored. Try again.".into())
 }
 
 #[cfg(test)]
@@ -368,5 +490,69 @@ mod tests {
             pm_ext_history::quietly(|| -> u8 { panic!("history") }),
             None
         );
+    }
+
+    /// Restore puts an earlier version back as the newest one. The files as
+    /// they were (an edit not yet recorded included) stay in History, and what
+    /// History leaves out of the folder stays in it.
+    #[test]
+    fn restore_puts_a_version_back_and_keeps_everything_else() {
+        let profile = tempfile::tempdir().unwrap();
+        let tool = profile.path().join("extensions/tool");
+        fs::create_dir_all(tool.join("node_modules/dep")).unwrap();
+        fs::write(tool.join("node_modules/dep/index.js"), "dep").unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        fs::write(tool.join("index.ts"), "one").unwrap();
+        let history = History::new(profile.path());
+        let (app, you) = (Author::app(), Author::person(None));
+        let first = {
+            let _held = history.lock().unwrap();
+            history.record("local~tool", &tool, &app, FIRST).unwrap();
+            history
+                .set_tag(
+                    "local~tool",
+                    "1.0.0",
+                    history.head("local~tool").unwrap().unwrap().id,
+                )
+                .unwrap();
+            fs::write(tool.join("index.ts"), "two").unwrap();
+            history.record("local~tool", &tool, &you, EDITED).unwrap();
+            history.log("local~tool", 10).unwrap()[1].id
+        };
+        // An edit the keeper hasn't recorded yet.
+        fs::write(tool.join("index.ts"), "three").unwrap();
+
+        let listed = versions(profile.path(), "tool");
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+        assert_eq!(listed[0]["current"], true);
+        assert_eq!(listed[1]["releases"], serde_json::json!(["1.0.0"]));
+        assert_eq!(listed[1]["summary"], FIRST);
+        assert_eq!(listed[1]["author"], "Powermove");
+
+        restore(profile.path(), "tool", &first.to_string()).unwrap();
+        assert_eq!(fs::read_to_string(tool.join("index.ts")).unwrap(), "one");
+        assert_eq!(
+            fs::read_to_string(tool.join("node_modules/dep/index.js")).unwrap(),
+            "dep"
+        );
+        let log = history.log("local~tool", 10).unwrap();
+        let read = |v: &pm_ext_history::Version| {
+            history.files("local~tool", v.tree).unwrap()["index.ts"]
+                .data
+                .clone()
+        };
+        assert_eq!(
+            log.iter()
+                .map(|v| (v.author.as_str(), read(v)))
+                .collect::<Vec<_>>(),
+            [
+                ("You", b"one".to_vec()),
+                ("You", b"three".to_vec()),
+                ("You", b"two".to_vec()),
+                ("Powermove", b"one".to_vec()),
+            ]
+        );
+        assert!(log[0].message.starts_with("Restored the version"));
+        assert!(restore(profile.path(), "tool", &"0".repeat(40)).is_err());
     }
 }
