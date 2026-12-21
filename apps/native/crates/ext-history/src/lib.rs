@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod merge;
+
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";
 /// A Store install's marker, whose `repoId` names the extension's owner.
