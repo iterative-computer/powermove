@@ -960,6 +960,17 @@ pub fn init(profile: PathBuf, cx: &mut App) {
         cx,
     );
 }
+/// The account's client for publishing to the Store: a local development
+/// stack's session (`PM_CLOUD_SESSION`) in memory, as the account service
+/// has it, otherwise the Keychain's.
+pub(crate) fn account_http(profile: &Path) -> Http {
+    let origin = store_install::origin();
+    let vault: Box<dyn Vault> = match local_session(origin) {
+        Some(sealed) => Box::new(Memory(Some(sealed))),
+        None => Box::new(Keychain::for_app(profile)),
+    };
+    Http::new(origin, vault, profile.to_owned())
+}
 /// `init` on the host `host` makes (on the worker) for `origin`.
 pub(crate) fn init_with(
     profile: PathBuf,
