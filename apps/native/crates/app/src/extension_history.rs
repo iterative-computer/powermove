@@ -95,7 +95,7 @@ fn keep(
     let folders = pm_ext_history::folders(roots);
     seen.retain(|id, _| folders.contains_key(id));
     failed.retain(|id, _| folders.contains_key(id));
-    for (id, folder) in folders {
+    for (id, folder) in folders.clone() {
         let stamp = pm_ext_history::stamp(&folder);
         if seen.get(&id) == Some(&stamp) {
             continue;
@@ -106,10 +106,14 @@ fn keep(
         {
             continue;
         }
-        let key = pm_ext_history::key(&folder, &id);
-        let Ok(_guard) = history.lock() else {
+        let Ok(guard) = history.lock() else {
             continue;
         };
+        // Read under the lock: the folder may have been replaced meanwhile.
+        let key = pm_ext_history::key(&folder, &id);
+        if history.head(&key).is_ok_and(|head| head.is_none()) {
+            relink_renamed(history, &guard, &folders, &key, &folder);
+        }
         let (author, message) = match history.head(&key) {
             Ok(None) => first,
             _ => edit,
@@ -120,6 +124,40 @@ fn keep(
         } else {
             failed.insert(id, (stamp, Instant::now()));
         }
+    }
+}
+
+/// A local extension renamed (folder and id) keeps its history: a new local
+/// history `key` continues the one local history whose extension is gone
+/// and whose newest version is these files but for manifest.json.
+fn relink_renamed(
+    history: &History,
+    held: &pm_ext_history::Lock,
+    folders: &BTreeMap<String, PathBuf>,
+    key: &str,
+    folder: &Path,
+) {
+    if !key.starts_with("local~") {
+        return;
+    }
+    let Ok(mut now) = pm_ext_history::read_folder(folder) else {
+        return;
+    };
+    now.remove("manifest.json");
+    let same = |from: &String| {
+        let gone = from
+            .strip_prefix("local~")
+            .is_some_and(|id| !folders.contains_key(id));
+        gone && history.head(from).ok().flatten().is_some_and(|head| {
+            history.files(from, head.tree).is_ok_and(|mut files| {
+                files.remove("manifest.json");
+                files == now
+            })
+        })
+    };
+    let from: Vec<String> = history.keys().into_iter().filter(same).collect();
+    if let [from] = from.as_slice() {
+        let _ = history.relink(held, from, key);
     }
 }
 
@@ -270,8 +308,10 @@ pub(crate) fn restore(
     let wanted = pm_ext_history::ObjectId::from_hex(version.as_bytes())
         .map_err(|_| "That version isn’t in this extension’s history.")?;
     let history = History::new(profile);
-    let key = pm_ext_history::key(&folder, id);
     let held = history.lock().map_err(failed)?;
+    // Read under the lock, and the folder's again before each try: a folder
+    // replaced meanwhile is another extension's history.
+    let key = pm_ext_history::key(&folder, id);
     let chosen = history
         .version(&key, wanted)
         .map_err(|_| "That version isn’t in this extension’s history.")?;
@@ -287,6 +327,9 @@ pub(crate) fn restore(
         return Err("That version can’t be restored: it isn’t a whole extension.".into());
     }
     for _ in 0..3 {
+        if pm_ext_history::key(&folder, id) != key {
+            return Err("This extension changed while it was being restored. Try again.".into());
+        }
         history
             .record(&key, &folder, &Author::person(None), EDITED)
             .map_err(failed)?;
@@ -583,6 +626,33 @@ mod tests {
         let refused = restore(profile.path(), &kernel(), "tool", &deleted.id.to_string(), &[]);
         assert!(refused.unwrap_err().contains("isn’t a whole extension"));
         assert!(tool.join("manifest.json").is_file());
+    }
+
+    /// Final review 18: a local extension renamed (folder and id) keeps
+    /// its History.
+    #[test]
+    fn a_renamed_local_extension_keeps_its_history() {
+        let profile = tempfile::tempdir().unwrap();
+        let roots = vec![profile.path().join("extensions")];
+        let tool = roots[0].join("tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        fs::write(tool.join("index.ts"), "one").unwrap();
+        let history = History::new(profile.path());
+        let (app, you) = (Author::app(), Author::person(None));
+        let mut pass = || {
+            keep(&history, &roots, &mut BTreeMap::new(), &mut BTreeMap::new(), (&app, FIRST), (&you, EDITED))
+        };
+        pass();
+        fs::write(tool.join("index.ts"), "two").unwrap();
+        pass();
+        let renamed = roots[0].join("better-tool");
+        fs::rename(&tool, &renamed).unwrap();
+        fs::write(renamed.join("manifest.json"), r#"{"id":"better-tool"}"#).unwrap();
+        pass();
+        let listed = versions(profile.path(), "better-tool");
+        assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+        assert!(history.head("local~tool").unwrap().is_none());
     }
 
     #[test]

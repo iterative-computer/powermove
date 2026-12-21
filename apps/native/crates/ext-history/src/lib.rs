@@ -415,6 +415,15 @@ impl History {
         keys.sort();
         keys
     }
+    /// Continues history `from` as `to` (a local extension renamed, folder
+    /// and id): `to` must have no history yet. Under the profile lock.
+    pub fn relink(&self, _held: &Lock, from: &str, to: &str) -> Result<()> {
+        if self.open(from)?.is_none() || fs::symlink_metadata(self.dir(to)).is_ok() {
+            return Err(fail("history can't be relinked"));
+        }
+        fs::rename(self.dir(from), self.dir(to))?;
+        Ok(())
+    }
     fn open(&self, key: &str) -> Result<Option<gix::Repository>> {
         let dir = self.dir(key);
         if !dir.join("HEAD").is_file() {
