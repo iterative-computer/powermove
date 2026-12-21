@@ -2203,10 +2203,42 @@ pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) {
         Box::new(Keychain::for_app(profile)),
         profile.to_owned(),
     );
-    let remember = cached(profile, store_install::origin()).is_some_and(|a| a.remember_installs);
-    if remember && http.signed_in() {
+    if remembers_installs(profile, store_install::origin()) && http.signed_in() {
         let _ = http.record_install(repo, release);
     }
+}
+/// Installs are remembered (and counted) unless the person said no: the
+/// registry applies their choice too, so an account this Mac hasn't read
+/// yet still counts.
+fn remembers_installs(profile: &Path, origin: &str) -> bool {
+    cached(profile, origin).is_none_or(|a| a.remember_installs)
+}
+
+#[cfg(test)]
+#[test]
+fn an_install_counts_unless_the_person_said_no() {
+    let profile = tempfile::tempdir().unwrap();
+    let origin = "https://store.example";
+    // Not read on this Mac yet: counted (the registry applies the choice).
+    assert!(remembers_installs(profile.path(), origin));
+    std::fs::create_dir_all(profile.path().join("cloud")).unwrap();
+    let write = |remember: bool| {
+        let account = Account {
+            email: "person@example.com".into(),
+            handle: None,
+            image: None,
+            remember_installs: remember,
+        };
+        std::fs::write(
+            profile.path().join("cloud/account.json"),
+            serde_json::to_vec(&json!({"origin":origin,"account":account})).unwrap(),
+        )
+        .unwrap();
+    };
+    write(false);
+    assert!(!remembers_installs(profile.path(), origin));
+    write(true);
+    assert!(remembers_installs(profile.path(), origin));
 }
 
 #[cfg(test)]
