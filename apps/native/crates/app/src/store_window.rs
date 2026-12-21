@@ -798,7 +798,12 @@ impl StoreWindow {
                             || (version.current.yanked && version.latest.is_none());
                         item.update = version
                             .latest
-                            .filter(|l| item.release.as_deref() != Some(l.release_id.as_str()))
+                            .filter(|l| {
+                                is_update(
+                                    (&item.version, item.release.as_deref()),
+                                    (&l.version, &l.release_id),
+                                )
+                            })
                             .map(|l| (l.version, l.release_id));
                         if let (Some((_, release)), Some(handle), Some(slug), Ok(client)) =
                             (&item.update, &version.handle, &version.slug, &mut client)
@@ -5360,6 +5365,20 @@ fn cached_shelves(profile: &std::path::Path) -> Option<Vec<Shelf>> {
 mod redesign_tests {
     use super::*;
 
+    /// A Store whose newer release was pulled can name an older latest: that
+    /// is never offered as an update (installing it is refused anyway).
+    #[::core::prelude::v1::test]
+    fn only_a_newer_release_is_an_update() {
+        assert!(is_update(("1.0.0", Some("a")), ("1.1.0", "b")));
+        assert!(!is_update(("1.1.0", Some("b")), ("1.0.0", "a")));
+        assert!(!is_update(("1.1.0", Some("b")), ("1.1.0", "b")));
+        assert!(!is_update(("1.1.0", Some("b")), ("1.1.0", "c")));
+        assert!(is_update(("1.10.0", None), ("1.11.0", "c")));
+        assert!(!is_update(("1.10.0", None), ("1.9.0", "c")));
+        // An install whose version this Mac can't read keeps the Store's word.
+        assert!(is_update(("draft", Some("a")), ("1.0.0", "b")));
+    }
+
     #[::core::prelude::v1::test]
     fn store_update_reports_only_new_permissions_and_hosts() {
         let installed = Installed {
@@ -5509,6 +5528,15 @@ impl StoreWindow {
         self.just_published = Some(listing.coordinate());
         self.open_detail(listing, cx);
     }
+}
+
+/// Whether the Store's latest release is an update to the installed one:
+/// another release, and newer (a pulled release can leave an older latest).
+/// An installed version this Mac can't read keeps the Store's word.
+fn is_update(installed: (&str, Option<&str>), latest: (&str, &str)) -> bool {
+    installed.1 != Some(latest.1)
+        && (store_install::release_version(installed.0).is_none()
+            || store_install::newer(latest.0, installed.0))
 }
 
 /// The detail page's action title: the Store says Get for a first install.
