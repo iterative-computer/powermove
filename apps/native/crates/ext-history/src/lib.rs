@@ -109,11 +109,13 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Self(e.to_string())
+        fail(e)
     }
 }
-/// History storage errors never reach people or agents in its own words.
-fn fail(_: impl std::fmt::Display) -> Error {
+/// History storage errors never reach people or agents in its own words:
+/// the details go to the log.
+fn fail(error: impl std::fmt::Display) -> Error {
+    eprintln!("[history] {error}");
     Error("The extension's history couldn't be read or saved. Nothing was changed.".into())
 }
 fn damaged() -> Error {

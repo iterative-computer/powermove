@@ -160,10 +160,10 @@ fn refusal(error: pm_store_host::Error) -> Error {
         Store::Conflict | Store::Stale => {
             "Another change to this extension happened first. Try installing again.".into()
         }
-        Store::Io(message) | Store::Platform(message) => {
-            format!("The release couldn't be saved: {message}")
+        other => {
+            eprintln!("[store] install refused: {other}");
+            "The release couldn't be saved on this Mac, so it wasn't installed. Try again.".into()
         }
-        other => format!("The release wasn't installed ({other})."),
     })
 }
 
@@ -739,10 +739,21 @@ fn unreachable_store(error: Error) -> Error {
     }
 }
 fn host(error: impl std::fmt::Display) -> Error {
-    Error::Host(error.to_string())
+    ext_write::unchanged(error)
 }
 fn failed(error: pm_ext_history::Error) -> Error {
     Error::Host(error.0)
+}
+/// A failure as the sentence a person reads: the Store's own sentence, or
+/// `otherwise` for anything else, whose details go to the log.
+pub fn said(error: Error, otherwise: &str) -> String {
+    match error {
+        Error::Host(message) => message,
+        other => {
+            eprintln!("[store] {other:?}");
+            otherwise.into()
+        }
+    }
 }
 /// The profile's history and its lock, held for a whole write, with any
 /// write to `id` a crash cut off settled first (so a retry starts clean).
@@ -1601,6 +1612,22 @@ fn link_held(
 
 #[cfg(test)]
 mod tests {
+    /// Failures read as sentences a person can act on: what the file system,
+    /// History or the Store's checks said goes to the log, never the window.
+    #[test]
+    fn failures_read_as_sentences_and_their_details_stay_in_the_log() {
+        use super::{Error, ext_write, host, refusal, said};
+        let os = std::io::Error::other("Operation not permitted (os error 1): /Users/someone/x");
+        assert_eq!(said(host(os), "Try again."), ext_write::FILES_UNCHANGED);
+        let full = refusal(pm_store_host::Error::Io("No space left on device (os error 28)".into()));
+        assert_eq!(
+            said(full, "Try again."),
+            "The release couldn't be saved on this Mac, so it wasn't installed. Try again."
+        );
+        assert_eq!(said(Error::Closed, "Try again."), "Try again.");
+        let history: pm_ext_history::Error = std::io::Error::other("Permission denied (os error 13)").into();
+        assert!(!history.0.contains("os error"), "{}", history.0);
+    }
     /// A development or lane build never resolves the production cloud: no
     /// fixture means the offline loopback; only a plain release build of the
     /// product reaches it.

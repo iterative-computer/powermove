@@ -442,7 +442,9 @@ impl Controller {
                             crate::cloud::remember_install(&profile, repo, None);
                         }
                     }
-                    result.map_err(|e| e.to_string())
+                    result.map_err(|e| {
+                        pm_compat_runner::store_install::said(e, "Its files couldn’t be moved to the archive. Try again.")
+                    })
                 })
                 .await;
             if let Err(error) = done {

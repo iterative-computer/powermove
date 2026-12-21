@@ -222,6 +222,7 @@ fn link(profile: &Path, origin: &'static str, links: &mut Links) {
 const SHOWN: usize = 100;
 /// The folder was saved while a version was being restored.
 const SAVED_MEANWHILE: &str = "The extension was saved while it was being restored.";
+const RESTORE_FAILED: &str = "That version couldn’t be restored. Try again.";
 
 fn folder(profile: &Path, id: &str) -> Option<PathBuf> {
     pm_ext_history::folders(&crate::extensions::roots(profile)).remove(id)
@@ -300,6 +301,7 @@ pub(crate) fn restore(
     approved: &[String],
 ) -> Result<(), String> {
     use pm_compat_runner::ext_write::{self, After, Commit, Version, Who};
+    use pm_compat_runner::store_install::said;
     let failed = |e: pm_ext_history::Error| e.0;
     let folder = folder(profile, id).ok_or("This extension’s folder can’t be found.")?;
     let root = folder
@@ -371,7 +373,7 @@ pub(crate) fn restore(
             Some(&fill),
             Some(after),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| said(ext_write::unchanged(e), RESTORE_FAILED))?;
         // The folder replaced must be the one just recorded.
         let unchanged = |replaced: Option<&Path>| -> pm_runtime_v8::Result<()> {
             let now = replaced
@@ -400,7 +402,7 @@ pub(crate) fn restore(
                 return Ok(());
             }
             Err(pm_runtime_v8::Error::Host(message)) if message == SAVED_MEANWHILE => continue,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(said(error, RESTORE_FAILED)),
         }
     }
     Err("The extension kept changing while it was being restored. Try again.".into())

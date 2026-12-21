@@ -1747,18 +1747,12 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
         },
     )
     .unwrap();
-    {
+    let health = |record: &str| {
         use pm_compat_runner::StoreAuthority;
         let kernel = f.kernel.as_ref();
         let mut entry = kernel.state().extensions["soft-glow"].clone();
         if let Some(source) = entry.source.as_object_mut() {
-            source.insert(
-                "hostRecord",
-                pm_model::json::parse(
-                    r#"{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Store registration backend not attached for this kind\\\")\")"}}"#,
-                )
-                .unwrap(),
-            );
+            source.insert("hostRecord", pm_model::json::parse(record).unwrap());
         }
         kernel
             .transact(pm_kernel::state::StateTransaction {
@@ -1766,7 +1760,10 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
                 ..Default::default()
             })
             .unwrap();
-    }
+    };
+    health(
+        r#"{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Store registration backend not attached for this kind\\\")\")"}}"#,
+    );
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
     view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
@@ -1774,6 +1771,13 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
     assert_eq!(
         view.read_with(cx, |v, _| v.start_problem("soft-glow")).as_deref(),
         Some("It uses something Store extensions can’t do yet.")
+    );
+    // Files that don't build say so in plain words; the compiler's are for
+    // the log.
+    health(r#"{"health":{"state":"build-error","error":"index.ts:3:4: ERROR: Expected \";\" but found \"}\""}}"#);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.start_problem("soft-glow")).as_deref(),
+        Some("Its code couldn’t be built, so it can’t start.")
     );
     // Made by You: a folder added since the window opened is listed when
     // the page is shown again.

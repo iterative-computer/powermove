@@ -2082,10 +2082,7 @@ fn now_seconds() -> u64 {
 }
 /// An install or uninstall failure as the sentence the Store gave for it.
 fn refusal(error: pm_runtime_v8::Error) -> String {
-    match error {
-        pm_runtime_v8::Error::Host(message) => message,
-        _ => "Powermove couldn’t change this extension. Try again.".into(),
-    }
+    store_install::said(error, "Powermove couldn’t change this extension. Try again.")
 }
 /// A publish form's first problem, as one sentence.
 fn problem_text(
@@ -3688,6 +3685,8 @@ impl StoreWindow {
         let state = self.services.kernel.state();
         let health = state.extensions.get(id)?.source.get("hostRecord")?.get("health")?;
         match health.get("state")?.as_str()? {
+            // The compiler's words are for its author, in the log.
+            "build-error" => Some("Its code couldn’t be built, so it can’t start.".into()),
             "activation-error" | "runtime-error" => Some(
                 health
                     .get("error")

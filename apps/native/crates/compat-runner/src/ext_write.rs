@@ -201,6 +201,18 @@ pub struct Write<'a> {
     phase: &'static str,
     after: Option<After>,
 }
+/// A file-system failure while an extension's folder changes: the details
+/// go to the log, and the person reads what it means for them.
+pub fn unchanged(error: impl std::fmt::Display) -> pm_runtime_v8::Error {
+    let error = error.to_string();
+    if cfg!(test) && error == KILLED {
+        return pm_runtime_v8::Error::Host(error);
+    }
+    eprintln!("[extensions] folder change failed: {error}");
+    pm_runtime_v8::Error::Host(FILES_UNCHANGED.into())
+}
+pub const FILES_UNCHANGED: &str =
+    "Its files on this Mac couldn’t be changed, so it was left as it was. Try again.";
 /// How a write that counted ended.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,8 +303,7 @@ impl Write<'_> {
     /// live one in the archive, for a removal). The folder it replaces goes
     /// to the archive with every file it had.
     fn swap(&mut self) -> pm_runtime_v8::Result<()> {
-        self.swap_inner()
-            .map_err(|e| pm_runtime_v8::Error::Host(e.to_string()))?;
+        self.swap_inner().map_err(unchanged)?;
         if killed("swapped") {
             return Err(pm_runtime_v8::Error::Host(KILLED.into()));
         }
@@ -349,8 +360,7 @@ impl Write<'_> {
     /// The change counts (the kernel took it): from here a crash finishes it.
     fn committed(&mut self) -> pm_runtime_v8::Result<()> {
         self.phase = "committed";
-        self.save()
-            .map_err(|e| pm_runtime_v8::Error::Host(e.to_string()))?;
+        self.save().map_err(unchanged)?;
         if killed("committed") {
             return Err(pm_runtime_v8::Error::Host(KILLED.into()));
         }
