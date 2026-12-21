@@ -5,8 +5,8 @@
 //! frozen when the sheet opens: the checks, the confirmation's snapshot and
 //! the upload all use those bytes, and the folder isn't read again. Secrets
 //! block, waived random strings carry their reasons, undeclared permissions
-//! refuse, and an extension must have run cleanly here (the native stand-in
-//! for v1's sandbox check). Upload is the registry's git protocol: ask which
+//! refuse, and an extension must start the way a Store install runs it:
+//! confined, in a throwaway host (`trial_confined`). Upload is the registry's git protocol: ask which
 //! objects it lacks, send them as loose objects, then put the release.
 //! Worker threads only.
 use crate::cloud::Http;
@@ -32,6 +32,15 @@ pub struct Prepared {
     /// its manifest's `forkedFrom`, on its first publish: the new listing's
     /// first commit descends from it.
     origin: Option<(String, String)>,
+    /// Why it didn't start in the sandbox, in plain words.
+    pub sandbox_problem: Option<String>,
+}
+/// How the publish check starts an extension's files: confined, as a
+/// Store install runs (`pm_compat_runner::host::trial_confined`).
+pub type Trial<'a> = &'a dyn Fn(&str, &[(String, Vec<u8>)]) -> Result<(), String>;
+/// The check as the app runs it.
+pub fn trial(id: &str, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    pm_compat_runner::host::trial_confined(id, files, std::time::Duration::from_secs(20))
 }
 /// The frozen release a confirmation names.
 pub struct Frozen {
@@ -46,13 +55,12 @@ pub struct Frozen {
     local_manifest: Option<(Vec<u8>, Vec<u8>)>,
 }
 impl Frozen {
-    /// v1's confirmation: `Publish maker/x 1.2.0?`, then the snapshot.
+    /// `Publish maker/x 1.2.0?`, then what goes live, in plain words.
     pub fn confirmation(&self) -> (String, String) {
         (
             format!("Publish {} {}?", self.coordinate, self.version),
             format!(
-                "Snapshot {}. {} {}, {}.",
-                &self.tree_sha[..12],
+                "Anyone on the Store can install this version. It has {} {}, {}.",
                 self.files,
                 if self.files == 1 { "file" } else { "files" },
                 size_text(self.bytes)
@@ -302,26 +310,15 @@ fn bump(version: &str) -> String {
     format!("{}.{}.{}", parts[0], parts[1], parts[2])
 }
 
-/// The extension built and activated in this app (its last host record).
-pub fn healthy(kernel: &dyn pm_compat_runner::StoreAuthority, id: &str) -> bool {
-    kernel
-        .state()
-        .extensions
-        .get(id)
-        .and_then(|e| e.source.get("hostRecord"))
-        .and_then(|r| r.get("health"))
-        .and_then(|h| h.get("state"))
-        == Some(&pm_model::Value::from("ok"))
-}
-/// Reads the folder, the account and the Store's page for this extension.
-/// `healthy`: the extension built and activated in this app.
+/// Reads the folder, the account and the Store's page for this extension,
+/// and starts it confined with `trial`.
 /// Publishing while signed out: the Store shows it with a Sign In button.
 pub const SIGN_IN: &str = "Sign in to publish.";
 pub fn prepare(
     http: &mut Http,
     profile: &Path,
     id: &str,
-    healthy: bool,
+    trial: Trial,
 ) -> Result<Prepared, String> {
     if !pm_compat_runner::manifest::extension_id(id) {
         return Err("That extension isn’t on this Mac.".into());
@@ -329,15 +326,7 @@ pub fn prepare(
     let root = open_folder(profile, id)?;
     let inputs = read_folder(&root)?;
     // The Store's install marker is a dot file, so it isn't among the inputs.
-    if open_at(
-        &root,
-        &name(pm_compat_runner::store_host::STORE_MARKER).map_err(|_| UNREADABLE)?,
-        libc::O_RDONLY,
-    )
-    .is_ok()
-    {
-        return Err("Only extensions made on this Mac can be published.".into());
-    }
+    let marker = read_marker(&root);
     let me = http
         .call("GET", "/v1/me", None, true)
         .map_err(|_| SIGN_IN.to_owned())?;
@@ -355,6 +344,13 @@ pub fn prepare(
             manifest["id"].as_str().unwrap_or("")
         ));
     }
+    // An install of someone else's listing, edited here, publishes as the
+    // person's own listing that records where it started (a fork). The
+    // folder still updates from the original (an update merges with these
+    // edits through History) and publishes its next versions to theirs.
+    let forked = marker
+        .as_ref()
+        .filter(|marker| marker["publisher"].as_str() != Some(publisher_id));
     let record = &provenance(profile)[id]["published"];
     // Every release this app could publish over, apiVersion 4 ones too.
     let api = pm_services::store::EXTENSION_API;
@@ -372,12 +368,25 @@ pub fn prepare(
                 .or_else(|| d["releases"][0]["version"].as_str())
         })
         .map(str::to_owned);
-    let origin = match &detail {
-        None => store_origin(http, &manifest)?,
-        Some(_) => None,
+    let snapshot = publish_tree::snapshot(&inputs).map_err(|(p, path)| p.text(&path))?;
+    let origin = match (&detail, forked) {
+        (Some(_), _) => None,
+        (None, Some(marker)) => Some(installed_origin(http, marker, &snapshot.tree_sha)?),
+        (None, None) => store_origin(http, &manifest)?,
     };
-    publish_tree::snapshot(&inputs).map_err(|(p, path)| p.text(&path))?;
     let checks = check(&inputs, &manifest);
+    let full_access = manifest["permissions"]
+        .as_array()
+        .is_some_and(|p| p.iter().any(|p| p == "full-access"));
+    let sandbox_problem = if full_access {
+        None
+    } else {
+        let files: Vec<(String, Vec<u8>)> = inputs
+            .iter()
+            .map(|input| (input.path.clone(), input.bytes.clone()))
+            .collect();
+        trial(id, &files).err()
+    };
     let plan = Plan {
         local_id: id.into(),
         coordinate: format!("{handle}/{id}"),
@@ -404,15 +413,12 @@ pub fn prepare(
         blocked_findings: checks.blocked,
         permission_findings: checks.permissions,
         waivable_findings: checks.waivable,
-        sandbox: if manifest["permissions"]
-            .as_array()
-            .is_some_and(|p| p.iter().any(|p| p == "full-access"))
-        {
+        sandbox: if full_access {
             SandboxState::FullAccess
-        } else if healthy {
+        } else if sandbox_problem.is_none() {
             SandboxState::Passed
         } else {
-            SandboxState::CouldNotRun
+            SandboxState::Failed
         },
     };
     Ok(Prepared {
@@ -423,7 +429,52 @@ pub fn prepare(
         inputs,
         existing,
         origin,
+        sandbox_problem,
     })
+}
+fn read_marker(root: &File) -> Option<Value> {
+    let file = open_at(
+        root,
+        &name(pm_compat_runner::store_host::STORE_MARKER).ok()?,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    )
+    .ok()?;
+    serde_json::from_reader::<_, Value>(file.take(64 * 1024)).ok()
+}
+/// The Store release an installed folder came from (its id and commit): a
+/// fork's first commit descends from it. Unedited, there's nothing to share.
+fn installed_origin(
+    http: &mut Http,
+    marker: &Value,
+    tree_sha: &str,
+) -> Result<(String, String), String> {
+    let release = marker["releaseId"]
+        .as_str()
+        .filter(|release| uuid_like(release))
+        .ok_or("This extension’s Store record can’t be read.")?;
+    let api = pm_services::store::EXTENSION_API;
+    let record = http
+        .call("GET", &format!("/v1/store/releases/{release}?api={api}"), None, false)
+        .map_err(|e| match e.code {
+            pm_services::ServiceErrorCode::NotFound => {
+                "The version this started from isn’t on the Store anymore.".to_owned()
+            }
+            _ => "Can’t reach the Store. Check your connection and try again.".to_owned(),
+        })?;
+    if record["treeSha"].as_str() == Some(tree_sha) {
+        return Err(format!(
+            "This is {} {} as its maker published it. Change it first, then publish your version.",
+            record["manifest"]["name"].as_str().unwrap_or("the extension"),
+            record["version"].as_str().unwrap_or_default()
+        ));
+    }
+    let commit = record["commitSha"]
+        .as_str()
+        .ok_or("The version this started from can’t be read.")?;
+    Ok((release.to_owned(), commit.to_owned()))
+}
+fn uuid_like(s: &str) -> bool {
+    s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
 /// The Store release a manifest's `forkedFrom` (`handle/id@version`) names:
 /// its id and commit. `None` for an extension that isn't a Store fork.
@@ -767,6 +818,7 @@ pub(crate) fn upload_with_progress(
     if let Some((before, after)) = frozen.local_manifest {
         write_back_manifest(&prepared.root, &before, &after);
     }
+
     if let Ok(held) = &held {
         link_published(
             &history,
@@ -925,8 +977,8 @@ pub fn plan_problem(plan: &Plan) -> Option<String> {
     if let Some(finding) = plan.permission_findings.first() {
         return finding["text"].as_str().map(str::to_owned);
     }
-    if plan.sandbox == SandboxState::CouldNotRun {
-        return Some("Turn this extension on and make sure it runs before you publish it.".into());
+    if !matches!(plan.sandbox, SandboxState::Passed | SandboxState::FullAccess) {
+        return Some("It doesn’t start in the sandbox yet. Fix it, then publish.".into());
     }
     None
 }
@@ -1355,5 +1407,6 @@ pub(crate) fn store_publish_fixture(profile: &Path, needs_fix: bool) -> Prepared
         }],
         existing: None,
         origin: None,
+        sandbox_problem: needs_fix.then(|| "It uses something Store extensions can’t do yet.".into()),
     }
 }

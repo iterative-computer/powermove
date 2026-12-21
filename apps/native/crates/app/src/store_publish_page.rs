@@ -155,12 +155,16 @@ impl PublishPage {
 pub(super) fn publish_fix_prompt(
     name: &str,
     id: &str,
-    plan: &Plan,
+    prepared: &crate::publish::Prepared,
     problems: &[FieldProblem],
 ) -> String {
+    let plan = &prepared.plan;
     let mut items = Vec::new();
     if Check::Sandbox.failures(plan, problems) > 0 {
-        items.push("Doesn’t run in the sandbox yet — make sure it loads and runs cleanly.".into());
+        items.push(format!(
+            "It doesn’t start in the sandbox, where Store extensions run: {}",
+            prepared.sandbox_problem.as_deref().unwrap_or("it didn’t start.")
+        ));
     }
     for finding in &plan.permission_findings {
         let path = finding["path"].as_str().unwrap_or_default();
@@ -356,7 +360,7 @@ impl StoreWindow {
             };
             let prompt = if let Some(prepared) = &page.prepared {
                 let problems = page.draft.problems(&prepared.plan);
-                publish_fix_prompt(&name, &page.id, &prepared.plan, &problems)
+                publish_fix_prompt(&name, &page.id, prepared, &problems)
             } else {
                 format!("Fix the publish check issues in my \"{name}\" extension.")
             };
@@ -905,7 +909,7 @@ impl StoreWindow {
         } else {
             match check {
                 Check::Sandbox if full => "This extension declares full access.".into(),
-                Check::Sandbox => "This extension ran on this Mac.".into(),
+                Check::Sandbox => "It started in the sandbox, as it will for people who install it.".into(),
                 Check::Access => {
                     let lines = permission_lines(&prepared.permissions());
                     if lines.is_empty() {
@@ -1048,10 +1052,15 @@ impl StoreWindow {
 
         let mut detail_items: Vec<AnyElement> = Vec::new();
         if failed.contains(&Check::Sandbox) {
+            // What the confined run said, as it will say it to installers.
+            let why = prepared
+                .sandbox_problem
+                .as_deref()
+                .unwrap_or("It didn’t start.");
             let line = if failed.len() == 1 {
-                "Turn this extension on and make sure it runs before you publish it."
+                why.to_owned()
             } else {
-                "Sandbox — turn this extension on and make sure it runs."
+                format!("Sandbox: {why}")
             };
             detail_items.push(
                 div()
@@ -1536,8 +1545,14 @@ fn store_publish_check_count_controls_submission() {
     assert_eq!(Check::Secrets.failures(plan, &problems), 0);
     assert!(PublishPhase::Editing.closable());
     assert!(!PublishPhase::Publishing.closable());
-    let prompt = publish_fix_prompt("Spectrum", "spectrum", plan, &problems);
+    let prompt = publish_fix_prompt(
+        "Spectrum",
+        "spectrum",
+        page.prepared.as_ref().unwrap(),
+        &problems,
+    );
     assert!(prompt.contains("Spectrum"));
-    assert!(prompt.contains("sandbox"));
+    // The confined run's own reason, not a guess.
+    assert!(prompt.contains("in the sandbox, where Store extensions run: It uses something"));
     assert!(prompt.contains("index.ts:1"));
 }

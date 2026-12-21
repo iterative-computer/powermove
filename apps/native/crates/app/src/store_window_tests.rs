@@ -223,6 +223,11 @@ fn signed(release: &Release) -> (SignedRelease, Vec<u8>) {
 /// A release as the Store keeps it in Git: its commit (after the release
 /// before it in its listing), its tree, and its objects as `/objects`
 /// frames them.
+/// A fixture release's files and commit, as the Store serves them.
+pub fn release_files(id: &str) -> (Vec<(String, Vec<u8>)>, String) {
+    let release = RELEASES.iter().find(|r| r.0 == id).unwrap();
+    (files(release), git(release).0)
+}
 fn git(release: &Release) -> (String, String, Vec<u8>) {
     use pm_services::surfaces::publish_tree::{self, Input, Kind};
     let inputs: Vec<Input> = files(release)

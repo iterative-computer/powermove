@@ -351,7 +351,7 @@ fn maker() -> (Setup, std::path::PathBuf) {
 }
 fn publish(s: &mut Setup, profile: &std::path::Path, version: &str) -> Result<String, String> {
     use pm_services::surfaces::publishing::Draft;
-    let prepared = crate::publish::prepare(&mut s.host, profile, "my-glow", true)?;
+    let prepared = crate::publish::prepare(&mut s.host, profile, "my-glow", &|_, _| Ok(()))?;
     let mut draft = Draft::for_plan(&prepared.plan);
     draft.version = version.into();
     draft.name = "My Glow".into();
@@ -371,7 +371,7 @@ fn publish(s: &mut Setup, profile: &std::path::Path, version: &str) -> Result<St
 #[test]
 fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
     let (mut s, profile) = maker();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert!(plan.first_publish);
@@ -405,7 +405,7 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
         "export default 2;\n",
     )
     .unwrap();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert!(!plan.first_publish);
@@ -505,6 +505,63 @@ fn a_store_forks_first_publish_names_its_origin_release_and_descends_from_it() {
     );
 }
 
+/// An installed Store extension edited here publishes as the person's own
+/// listing, a fork: it names the release it was installed from, its first
+/// commit descends from that release's, and the folder lists in Made by You.
+/// Unedited, or failing in the sandbox, it says why and publishes nothing.
+#[test]
+fn an_edited_store_install_publishes_as_a_fork_of_its_release() {
+    use crate::store_window_tests::{GLOW_OLD, GLOW_REPO, release_files};
+    let (mut s, profile) = maker();
+    let folder = profile.join("extensions/soft-glow");
+    let (files, origin_commit) = release_files(GLOW_OLD);
+    std::fs::create_dir_all(&folder).unwrap();
+    for (path, bytes) in &files {
+        let path = folder.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    std::fs::write(
+        folder.join(".powermove-store.json"),
+        serde_json::json!({"repoId":GLOW_REPO,"releaseId":GLOW_OLD,
+            "publisher":"5a1c0000-0000-4000-8000-0000000000ff"})
+        .to_string(),
+    )
+    .unwrap();
+    let ok = &|_: &str, _: &[(String, Vec<u8>)]| Ok(());
+    let unedited = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok)
+        .err()
+        .unwrap();
+    assert!(unedited.contains("Change it first"), "{unedited}");
+    // The edit: its shader is gone and its code is new.
+    std::fs::remove_dir_all(folder.join("shaders")).unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    // The confined run's reason is the check's, and it blocks the publish.
+    let failing = &|_: &str, _: &[(String, Vec<u8>)]| Err("It ran out of memory.".to_owned());
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "soft-glow", failing).unwrap();
+    assert_eq!(prepared.sandbox_problem.as_deref(), Some("It ran out of memory."));
+    assert!(crate::publish::plan_problem(&prepared.plan).is_some());
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok).unwrap();
+    assert!(prepared.plan.first_publish);
+    finish(&mut s, &profile, &prepared, "1.0.0").unwrap();
+    {
+        let fixture = s.fixture.lock().unwrap();
+        let release = &fixture.releases["maker/soft-glow"][0];
+        assert_eq!(release.3.as_deref(), Some(origin_commit.as_str()));
+        assert_eq!(fixture.origins["maker/soft-glow"], GLOW_OLD);
+    }
+    // Its folder is the person's now: Made by You lists it, and its next
+    // version updates their listing, not a second fork.
+    let yours = crate::store_window::yours(&profile);
+    assert!(yours.iter().any(|item| item.id == "soft-glow" && item.published.is_some()));
+    std::fs::write(folder.join("index.ts"), "export default function () { }\n").unwrap();
+    let next = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok).unwrap();
+    assert!(!next.plan.first_publish);
+    finish(&mut s, &profile, &next, "1.0.1").unwrap();
+    let fixture = s.fixture.lock().unwrap();
+    assert_eq!(fixture.releases["maker/soft-glow"].len(), 2);
+}
+
 /// Publishes `prepared` as `version` the way the sheet and confirmation do.
 fn finish(
     s: &mut Setup,
@@ -520,7 +577,10 @@ fn finish(
     crate::publish::draft_reasons(prepared, &mut draft);
     let form = draft.form(&prepared.plan).unwrap();
     let frozen = crate::publish::freeze(prepared, &form, 1_800_000_000)?;
-    assert!(frozen.confirmation().1.contains("2 files"));
+    let (_, detail) = frozen.confirmation();
+    assert!(detail.contains("2 files"));
+    // Plain words: no hashes or history jargon.
+    assert!(!detail.contains(&frozen.tree_sha[..12]) && !detail.contains("Snapshot"));
     crate::publish::upload(&mut s.host, profile, prepared, frozen)
 }
 fn uploaded(s: &Setup, needle: &[u8]) -> bool {
@@ -536,7 +596,7 @@ fn uploaded(s: &Setup, needle: &[u8]) -> bool {
 fn publish_uploads_the_files_it_checked_not_ones_added_while_the_sheet_was_open() {
     let (mut s, profile) = maker();
     let folder = profile.join("extensions/my-glow");
-    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", true).unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap();
     assert_eq!(crate::publish::plan_problem(&prepared.plan), None);
     // While the sheet is open, a credential lands in a new file and an old one.
     let key = format!("AKIA{}", "B".repeat(16));
@@ -567,7 +627,7 @@ fn publish_refuses_a_linked_folder_and_never_follows_a_swapped_one() {
     std::fs::rename(&folder, &real).unwrap();
     std::os::unix::fs::symlink(&outside, &folder).unwrap();
     assert_eq!(
-        crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+        crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
             .err()
             .as_deref(),
         Some("This extension’s folder is a link. Only a real folder can be published.")
@@ -576,7 +636,7 @@ fn publish_refuses_a_linked_folder_and_never_follows_a_swapped_one() {
     // and the version goes back into it, not into what the link names.
     std::fs::remove_file(&folder).unwrap();
     std::fs::rename(&real, &folder).unwrap();
-    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", true).unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap();
     std::fs::rename(&folder, &real).unwrap();
     std::os::unix::fs::symlink(&outside, &folder).unwrap();
     assert!(finish(&mut s, &profile, &prepared, "1.0.0").is_ok());
@@ -611,7 +671,7 @@ fn a_v4_extension_publishes_with_the_permissions_its_calls_need() {
         "export function activate(ctx) {\n  ctx.commands.register({ id: 'reset', title: 'Reset' }, () => {});\n  ctx.clipboard.writeText('tally');\n  ctx.fs.homeDir();\n}\nexport const view = () => <text>Tally</text>;\n",
     )
     .unwrap();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-tally", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-tally", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert_eq!(plan.listing["category"], "panels");
@@ -628,7 +688,7 @@ fn a_v4_extension_publishes_with_the_permissions_its_calls_need() {
         manifest("[\"clipboard\",\"full-access\"]"),
     )
     .unwrap();
-    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-tally", true).unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-tally", &|_, _| Ok(())).unwrap();
     assert!(crate::publish::plan_problem(&prepared.plan).is_none());
     assert_eq!(
         prepared.plan.sandbox,
@@ -648,7 +708,7 @@ fn a_v4_extension_publishes_with_the_permissions_its_calls_need() {
 }
 
 #[test]
-fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_out_mac() {
+fn publish_refuses_secrets_undeclared_permissions_and_a_signed_out_mac() {
     let (mut s, profile) = maker();
     let folder = profile.join("extensions/my-glow");
     std::fs::write(
@@ -656,7 +716,7 @@ fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_ou
         format!("const k = \"AKIA{}\";\n", "A".repeat(16)),
     )
     .unwrap();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert!(
@@ -665,7 +725,7 @@ fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_ou
             .contains("looks like a secret")
     );
     std::fs::write(folder.join("src/key.ts"), "await fetch(url)\n").unwrap();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert!(
@@ -680,17 +740,13 @@ fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_ou
     )
     .unwrap();
     assert!(publish(&mut s, &profile, "0.9.0").is_ok());
-    // Never an extension the Store installed, and never signed out.
-    let store = profile.join("extensions/from-store");
-    std::fs::create_dir_all(&store).unwrap();
-    std::fs::write(store.join(".powermove-store.json"), "{}").unwrap();
-    assert!(crate::publish::prepare(&mut s.host, &profile, "from-store", true).is_err());
+    // Never signed out.
     assert!(matches!(
         run(&mut s, CloudWork::SignOut),
         Ok(CloudReply::SignedOut)
     ));
     assert_eq!(
-        crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+        crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
             .err()
             .as_deref(),
         Some("Sign in to publish.")

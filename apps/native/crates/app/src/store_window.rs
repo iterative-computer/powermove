@@ -486,6 +486,8 @@ enum CardAct {
     Turn(bool),
     ChangeIcon,
     CheckForUpdates,
+    /// A Store install edited here, published as the person's own listing.
+    PublishYours,
     ShowInFinder,
     Uninstall,
 }
@@ -1390,11 +1392,17 @@ impl StoreWindow {
         if self.busy.is_some() || self.publishing.is_some() {
             return;
         }
+        let installed = match &self.library {
+            Load::Ready(items) => items.iter().find(|item| item.id == id).map(|item| &item.name),
+            _ => None,
+        };
         let name = self
             .yours
             .iter()
             .find(|item| item.id == id)
-            .map_or_else(|| id.clone(), |item| item.name.clone());
+            .map(|item| &item.name)
+            .or(installed)
+            .map_or_else(|| id.clone(), Clone::clone);
         self.detail = None;
         self.page = Page::MadeByYou;
         self.message = None;
@@ -1412,11 +1420,10 @@ impl StoreWindow {
         page.phase = PublishPhase::Preparing;
         page.problem = None;
         let (account, profile) = (self.services.account.clone(), self.services.profile.clone());
-        let healthy = crate::publish::healthy(self.services.kernel.as_ref(), &id);
         self.run(move |_| {
             let mut http = account();
-            let result =
-                crate::publish::prepare(&mut http, &profile, &id, healthy).map(|prepared| {
+            let result = crate::publish::prepare(&mut http, &profile, &id, &crate::publish::trial)
+                .map(|prepared| {
                     let mut draft = Draft::for_plan(&prepared.plan);
                     if prepared.plan.first_publish {
                         draft.icon_png = crate::publish::default_icon_png(&prepared);
@@ -1987,7 +1994,8 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
         .unwrap_or_default();
     discovery::scan(&[profile.join("extensions")])
         .into_iter()
-        .filter(|found| found.store.is_none())
+        // Made here, or a Store install the person published as their own.
+        .filter(|found| found.store.is_none() || provenance[&found.id]["published"].is_object())
         .map(|found| {
             let manifest = found.manifest.as_ref().ok();
             let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
@@ -2846,6 +2854,10 @@ impl StoreWindow {
         }
         if !menu.yours {
             rows.push(("Check for Updates".to_owned(), CardAct::CheckForUpdates));
+            // Once published it's in Made by You, with Publish Update….
+            if !self.yours.iter().any(|item| item.id == menu.id) {
+                rows.push(("Publish Your Version…".to_owned(), CardAct::PublishYours));
+            }
         }
         if self.folder(&menu.id).is_some() {
             rows.push(("Show in Finder".to_owned(), CardAct::ShowInFinder));
@@ -2979,6 +2991,7 @@ impl StoreWindow {
                     self.load_library();
                 }
             }
+            CardAct::PublishYours => self.publish(menu.id, window, cx),
             CardAct::ShowInFinder => {
                 if let Some(folder) = self.folder(&menu.id) {
                     crate::platform::reveal(&folder);
