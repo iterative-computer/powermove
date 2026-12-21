@@ -175,7 +175,7 @@ pub fn compatibility(api: Option<u32>) -> Compatibility {
     match api {
         None => Compatibility::Unavailable,
         Some(1..=3) => Compatibility::SupportedLegacy,
-        Some(4) => Compatibility::NativeV4,
+        Some(crate::store::EXTENSION_API) => Compatibility::NativeV4,
         Some(0) => Compatibility::InvalidVersion,
         Some(_) => Compatibility::NewerHostRequired,
     }

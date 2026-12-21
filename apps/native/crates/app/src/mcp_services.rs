@@ -364,9 +364,9 @@ impl pm_mcp::store::StoreRead for StoreHttp {
         {
             return Err(Error::invalid("Invalid native Store read request"));
         }
-        if !request.query.is_empty() {
-            url.query_pairs_mut().extend_pairs(request.query);
-        }
+        url.query_pairs_mut()
+            .extend_pairs(request.query)
+            .append_pair("api", &pm_services::store::EXTENSION_API.to_string());
         // Never leaves the Store's origin, even by redirect. Transport errors
         // can carry hosts and system detail: none crosses MCP.
         let response = pm_compat_runner::net::get_within(

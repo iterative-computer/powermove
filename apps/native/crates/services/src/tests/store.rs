@@ -81,6 +81,13 @@ fn search_uses_frozen_route_categories_and_encoded_query() {
             .query_pairs()
             .any(|(key, value)| key == "q" && value == "noise & colour/日本語")
     );
+    // The Store offers an app only releases its extension API runs.
+    assert!(
+        request
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "api" && value == "4")
+    );
 }
 #[test]
 fn unsafe_icon_is_replaced_with_null() {
@@ -363,7 +370,7 @@ fn source_comparison_reads_the_two_release_ids() {
     assert_eq!(request.url.path(), "/v1/store/compare");
     assert_eq!(
         request.url.query().unwrap(),
-        format!("base={OLD}&head={NEW}")
+        format!("base={OLD}&head={NEW}&api=4")
     );
     assert_eq!(client.transport.requests.len(), 1);
 }

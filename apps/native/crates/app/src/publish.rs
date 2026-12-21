@@ -376,7 +376,9 @@ pub fn prepare(
         ));
     }
     let record = &provenance(profile)[id]["published"];
-    let detail = match http.call("GET", &format!("/v1/store/x/{handle}/{id}"), None, false) {
+    // Every release this app could publish over, apiVersion 4 ones too.
+    let api = pm_services::store::EXTENSION_API;
+    let detail = match http.call("GET", &format!("/v1/store/x/{handle}/{id}?api={api}"), None, false) {
         Ok(detail) => Some(detail),
         Err(e) if e.code == pm_services::ServiceErrorCode::NotFound => None,
         Err(_) => return Err("Can’t reach the Store. Check your connection and try again.".into()),
