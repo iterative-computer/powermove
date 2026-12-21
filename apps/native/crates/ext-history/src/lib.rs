@@ -355,6 +355,9 @@ pub struct Version {
     /// The first parent, when it is here (a release arrives without its past).
     pub parent: Option<ObjectId>,
     pub author: String,
+    /// Written on this Mac (the person, an agent, the Store's install,
+    /// Powermove), not by a release's publisher.
+    pub local: bool,
     /// Seconds since 1970.
     pub time: i64,
     pub message: String,
@@ -1299,6 +1302,7 @@ fn version(repo: &gix::Repository, id: ObjectId) -> Result<Version> {
         tree: decoded.tree(),
         parent: decoded.parents().next().filter(|p| repo.has_object(p)),
         author: author.name.to_string(),
+        local: author.email.ends_with(b"@local.powermove"),
         time: author.seconds(),
         message: decoded.message.to_str_lossy().into_owned(),
     })

@@ -224,7 +224,37 @@ const SHOWN: usize = 100;
 const SAVED_MEANWHILE: &str = "The extension was saved while it was being restored.";
 const RESTORE_FAILED: &str = "That version couldn’t be restored. Try again.";
 
-fn folder(profile: &Path, id: &str) -> Option<PathBuf> {
+/// The newest of the release numbers that name one version.
+fn newest(releases: &BTreeSet<String>) -> Option<&String> {
+    releases.iter().max_by_key(|release| {
+        release
+            .split(['.', '-', '+'])
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    })
+}
+/// What restoring `chosen` is called in History: the release it is, else
+/// when it was made. Never the title of the version restored, so titles
+/// don't nest.
+fn restored_title(history: &History, key: &str, chosen: &pm_ext_history::Version) -> String {
+    let releases = history.release_trees(key).unwrap_or_default();
+    match releases.get(&chosen.tree).and_then(newest) {
+        Some(release) => format!("Restored {release}"),
+        None => format!("Restored the version from {}", date_text(chosen.time)),
+    }
+}
+/// A moment as the system writes a date and time ("Dec 21, 2026 at 5:50 AM").
+fn date_text(seconds: i64) -> String {
+    use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
+    let formatter = NSDateFormatter::new();
+    formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
+    formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
+    formatter
+        .stringFromDate(&NSDate::dateWithTimeIntervalSince1970(seconds as f64))
+        .to_string()
+}
+
+pub(crate) fn folder(profile: &Path, id: &str) -> Option<PathBuf> {
     pm_ext_history::folders(&crate::extensions::roots(profile)).remove(id)
 }
 
@@ -250,12 +280,19 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
         .filter(|version| !unchanged(version))
         .enumerate()
         .map(|(at, version)| {
+            let names = releases.get(&version.tree);
+            // A publisher's release reads as one, never by its commit line
+            // (`handle/id 1.0.0`).
+            let summary = match names.and_then(newest) {
+                Some(release) if !version.local => format!("Released {release}"),
+                _ => version.message.lines().next().unwrap_or_default().to_owned(),
+            };
             serde_json::json!({
                 "id": version.id.to_string(),
-                "summary": version.message.lines().next().unwrap_or_default(),
+                "summary": summary,
                 "author": version.author,
                 "at": version.time.saturating_mul(1000),
-                "releases": releases.get(&version.tree).cloned().unwrap_or_default(),
+                "releases": names.cloned().unwrap_or_default(),
                 "current": at == 0,
                 // A deletion: listed, but there's nothing to restore.
                 "deleted": history.files(&key, version.tree).is_ok_and(|files| files.is_empty()),
@@ -354,12 +391,11 @@ pub(crate) fn restore(
             }
             Ok(())
         };
-        let summary = chosen.message.lines().next().unwrap_or_default();
         let after = After {
             key: key.clone(),
             version: Some(Version::Folder {
                 who: Who::Person,
-                message: format!("Restored the version “{summary}”"),
+                message: restored_title(&history, &key, &chosen),
                 always: true,
             }),
             ..After::default()
@@ -666,6 +702,28 @@ mod tests {
         );
     }
 
+    /// A publisher's release reads as the release it is, never by its
+    /// commit line (`handle/id 1.1.0`); what this Mac wrote keeps its title.
+    #[test]
+    fn a_publishers_release_reads_as_released() {
+        let profile = tempfile::tempdir().unwrap();
+        let tool = profile.path().join("extensions/tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        let history = History::new(profile.path());
+        let _held = history.lock().unwrap();
+        let mara = Author { name: "mara".into(), email: "mara@store.example".into() };
+        history.record("local~tool", &tool, &mara, "mara/tool 1.0.0").unwrap();
+        let release = history.head("local~tool").unwrap().unwrap().id;
+        history.set_tag("local~tool", "1.0.0", release).unwrap();
+        fs::write(tool.join("index.ts"), "edit").unwrap();
+        history.record("local~tool", &tool, &Author::person(None), EDITED).unwrap();
+        let listed = versions(profile.path(), "tool");
+        assert_eq!(listed[0]["summary"], EDITED);
+        assert_eq!(listed[1]["summary"], "Released 1.0.0");
+        assert_eq!(listed[1]["author"], "mara");
+    }
+
     /// Restore puts an earlier version back as the newest one. The files as
     /// they were (an edit not yet recorded included) stay in History, and what
     /// History leaves out of the folder stays in it.
@@ -738,7 +796,13 @@ mod tests {
                 ("Powermove", b"one".to_vec()),
             ]
         );
-        assert!(log[0].message.starts_with("Restored the version"));
+        // The release it was, never the title of the version restored.
+        assert_eq!(log[0].message.lines().next(), Some("Restored 1.0.0"));
+        // A version no release names: when it was made.
+        restore(profile.path(), &kernel(), "tool", &log[1].id.to_string(), &[]).unwrap();
+        let head = history.head("local~tool").unwrap().unwrap();
+        assert!(head.message.starts_with("Restored the version from "), "{}", head.message);
+        assert!(!head.message.contains('“'));
         assert!(restore(profile.path(), &kernel(), "tool", &"0".repeat(40), &[]).is_err());
     }
 }
