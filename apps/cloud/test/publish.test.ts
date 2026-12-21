@@ -8,7 +8,7 @@ import { presentShas } from '../src/objects/presence';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { seedAdmin } from './helpers';
-import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
+import { files, publisher, publishRequest, uploadTree, v4Files } from './publish-fixture';
 const txt = (s: string) => new TextEncoder().encode(s);
 test('rejects a reserved extension slug at publish', () =>
   withData(async data => {
@@ -70,6 +70,25 @@ test('apiVersion 2 code that uses a capability is told to move to apiVersion 3 a
       error: 'permission_undeclared', findings: [{ path: 'panel.ts', line: 1, capability: 'network' }],
       detail: 'panel.ts:1 needs the network permission, which manifest.json doesn\'t declare. Set `apiVersion: 3` and add `permissions: ["network"]` to manifest.json.'
     });
+  }));
+test('apiVersion 4 publishes a TSX surface and declares what its pm calls need', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), a = await publisher(data, env, 'alice');
+    const source = 'export function activate(api) {\n  api.commands.register("hi", () => {});\n  api.fs.readText("/etc/hosts");\n  api.clipboard.writeText("x");\n};\n';
+    const undeclared = await uploadTree(data, env, a, v4Files('panel', '1.0.0', source));
+    const rejected = await publishRequest(data, env, a, 'panel', undeclared.commitSha);
+    expect(rejected.status).toBe(422);
+    expect((await rejected.json() as any).findings).toEqual([
+      { path: 'index.tsx', line: 3, capability: 'full-access' },
+      { path: 'index.tsx', line: 4, capability: 'clipboard' },
+    ]);
+    const declared = await uploadTree(data, env, a, v4Files('panel', '1.0.0', source, ['clipboard', 'full-access']));
+    const accepted = await publishRequest(data, env, a, 'panel', declared.commitSha);
+    expect(accepted.status).toBe(201);
+    const body = await accepted.json() as any;
+    expect(body.release.apiVersion).toBe(4);
+    expect(body.release.manifest.contributes).toEqual(['panels']);
+    expect(body.repo.permissions).toEqual(['clipboard', 'full-access']);
   }));
 test('reading the project needs no permission, at any apiVersion', () =>
   withData(async (data) => {

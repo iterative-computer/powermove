@@ -4,7 +4,7 @@ import { ApiError, Publish } from '@powermove/registry/wire';
 import { decodeLoose, hashObject, parseCommit, parseTree, sha256Hex } from '@powermove/registry/git';
 import { snapshot, SnapshotError, type SnapshotInput } from '@powermove/registry/snapshot';
 import { REGISTRY_LIMITS } from '@powermove/registry/limits';
-import { EXTENSION_API_VERSION, parseForkedFrom, parseManifest } from '@powermove/registry/manifest';
+import { parseForkedFrom, parseManifest } from '@powermove/registry/manifest';
 import { scanFiles, undeclaredCapabilities, undeclaredCapabilitiesText } from '@powermove/registry/scan';
 import { writeTarGz } from '@powermove/registry/tar';
 import type { Env } from '../env';
@@ -233,9 +233,6 @@ export function publishRoutes(deps: PublishDeps = {}) {
         throw new ApiError({ error: 'manifest_invalid', detail: parsed.error });
       }
       const manifest = parsed.manifest;
-      if (manifest.apiVersion > EXTENSION_API_VERSION) {
-        throw new ApiError({ error: 'manifest_invalid', detail: `apiVersion ${manifest.apiVersion} is newer than this app (${EXTENSION_API_VERSION})` });
-      }
       if (!origin && manifest.forkedFrom && parseForkedFrom(manifest.forkedFrom)?.kind === 'store' && !existing) {
         throw new ApiError({ error: 'manifest_invalid', detail: 'store fork requires originReleaseId' });
       }
@@ -296,7 +293,8 @@ export function publishRoutes(deps: PublishDeps = {}) {
           return [];
         }
       });
-      // Permissions need apiVersion 3, so older code that uses a capability can't publish.
+      // Permissions need apiVersion 3, so older code that uses a capability can't publish. For apiVersion 4
+      // this is the confined runtime's own table (v4-permissions.json): what it refuses, publish refuses.
       const undeclared = undeclaredCapabilities(textFiles, manifest);
       if (undeclared.length) {
         throw new ApiError({ error: 'permission_undeclared', findings: undeclared, detail: undeclaredCapabilitiesText(undeclared, manifest.apiVersion) });

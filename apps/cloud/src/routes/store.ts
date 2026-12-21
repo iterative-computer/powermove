@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
-import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
-import { ApiError, Category, Store } from '@powermove/registry/wire';
+import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, lte, or, sql } from 'drizzle-orm';
+import { ApiError, Category, clientApi, Store } from '@powermove/registry/wire';
 import { decodeLoose, hashObject, hexToBytes, parseCommit, parseTree } from '@powermove/registry/git';
 import { diffTrees } from '@powermove/registry/diff';
 import { normalizePath, SnapshotError } from '@powermove/registry/snapshot';
@@ -53,14 +53,20 @@ function listingQuery(db: Db) {
 async function listing(db: Db, row: ListingRow) {
   return toListing(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo));
 }
-function browseFilter(v: Viewer) {
+/** Listings an app is offered: none whose latest release needs a newer extension API than it runs. */
+function browseFilter(v: Viewer, api: number) {
   return and(
     eq(repos.visibility, 'public'),
     eq(repos.moderation, 'none'),
     sql`${repos.tombstonedAt} is null`,
     isNotNull(extensions.latestReleaseId),
+    lte(releases.apiVersion, api),
   );
 }
+/** The app's extension API (`api` query); an app that sends none predates apiVersion 4. */
+const apiOf = (c: Context<Env>) => clientApi(c.req.query('api'));
+/** A latest release this app can't run is no latest for it: nothing to install or update to. */
+const runnable = (latest: Release | null, api: number) => latest && latest.apiVersion <= api ? latest : null;
 function encodeCursor(value: string | number, id: string) {
   return btoa(JSON.stringify([value, id])).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
@@ -288,7 +294,7 @@ export const storeRoutes = new Hono<Env>()
   .get('/browse', async (c) => {
     const db = c.var.data.db, v = await viewer(c);
     // Browse still loads the catalog; a later windowed section query can cap this at the database.
-    const base = await listingQuery(db).where(browseFilter(v));
+    const base = await listingQuery(db).where(browseFilter(v, apiOf(c)));
     const available = new Map(
       base.filter((row) => canBrowse(row.repo, v) && row.latest).map((row) => [row.repo.id, row]),
     );
@@ -361,7 +367,7 @@ export const storeRoutes = new Hono<Env>()
       )
       : undefined;
     const rows = await listingQuery(db).where(
-      and(browseFilter(v), query.category ? eq(extensions.category, query.category) : undefined, search, keyset),
+      and(browseFilter(v, apiOf(c)), query.category ? eq(extensions.category, query.category) : undefined, search, keyset),
     )
       .orderBy(sort === 'name' ? asc(extensions.name) : desc(column), sort === 'name' ? asc(repos.id) : desc(repos.id))
       .limit(limit + 1);
@@ -381,13 +387,15 @@ export const storeRoutes = new Hono<Env>()
   })
   .get('/x/:handle/:slug', async (c) => {
     const { handle, slug } = Store.Detail.Req.shape.params.parse(c.req.param());
-    const db = c.var.data.db, row = await coordinate(db, handle, slug, await viewer(c));
-    const releaseRows = await db.select().from(releases).where(eq(releases.repoId, row.repo.id)).orderBy(
+    const db = c.var.data.db, row = await coordinate(db, handle, slug, await viewer(c)), api = apiOf(c);
+    const releaseRows = await db.select().from(releases).where(
+      and(eq(releases.repoId, row.repo.id), lte(releases.apiVersion, api)),
+    ).orderBy(
       desc(releases.publishedAt),
       desc(releases.id),
     );
     return c.json(
-      toDetail(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo), releaseRows),
+      toDetail(row.repo, row.extension, row.owner, runnable(row.latest, api), await lineageFor(db, row.repo), releaseRows),
     );
   })
   .get('/x/:handle/:slug/r/:version', async (c) => {
@@ -441,7 +449,7 @@ export const storeRoutes = new Hono<Env>()
     if (!items.length) {
       return c.json({ items: [] });
     }
-    const db = c.var.data.db, v = await viewer(c);
+    const db = c.var.data.db, v = await viewer(c), api = apiOf(c);
     const rows = await listingQuery(db).where(inArray(repos.id, [...new Set(items.map((item) => item.repoId))]));
     const byRepo = new Map(rows.map((row) => [row.repo.id, row]));
     const current = await db.select({ id: releases.id, repoId: releases.repoId, yankedAt: releases.yankedAt }).from(
@@ -470,7 +478,7 @@ export const storeRoutes = new Hono<Env>()
           : row.repo.moderation === 'hidden'
           ? 'hidden' as const
           : 'ok' as const;
-        const latest = row.latest && updateOffered(row.repo, row.latest)
+        const latest = row.latest && row.latest.apiVersion <= api && updateOffered(row.repo, row.latest)
           ? {
             releaseId: row.latest.id,
             version: row.latest.version,
