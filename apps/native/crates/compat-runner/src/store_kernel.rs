@@ -251,7 +251,7 @@ impl StoreKernel for KernelStoreAdapter<'_> {
             {
                 keep_storage_apart(&mut source, before, after);
             }
-            Ok(Some(vec![StateOp::Extension(ExtensionEntry {
+            let entry = ExtensionEntry {
                 id: id.as_str().into(),
                 installed: next.active.is_some(),
                 enabled: previous.is_none_or(|entry| entry.enabled),
@@ -261,7 +261,14 @@ impl StoreKernel for KernelStoreAdapter<'_> {
                     .map(|release| release.manifest.version.clone())
                     .unwrap_or_default(),
                 source: pm_model::Value::Object(source),
-            })]))
+            };
+            // A delete ends the person's on/off choice with the install, in
+            // this same write, as it ends full access: installing it again
+            // starts on, as a fresh install does. Saved values stay.
+            let deleted = current.as_ref().is_some_and(|state| state.active.is_some())
+                && next.active.is_none();
+            let entry = if deleted { entry.switched(true) } else { entry };
+            Ok(Some(vec![StateOp::Extension(entry)]))
         })
         .map_err(|error| match error {
             StoreWrite::Refused(error) => error,
