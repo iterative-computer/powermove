@@ -26,6 +26,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The one release version rule (the registry's), compared as numbers.
+pub use pm_store_host::identity::{newer, release_version};
+
 pub const ORIGIN: &str = "https://cloud.trypowermove.com";
 const MAX_ENVELOPE: usize = 8 * 1024 * 1024;
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
@@ -298,7 +301,7 @@ fn place(
     if !switching_publisher
         && folder_present
         && let Some(installed) = installed_version(&current)
-        && !pm_store_host::identity::newer(request.version, installed)
+        && !newer(request.version, installed)
     {
         return Err(Error::Host(format!(
             "{installed} is installed, and this release ({}) isn't newer, so it wasn't installed.",
@@ -550,7 +553,7 @@ fn commit(
     )
     .map_err(host)?;
     let mut revision = None;
-    write.complete(&held, || {
+    write.complete(&held, |_| {
         revision = admit(kernel, namespace, verified, &place, &mut artifacts)?;
         Ok(())
     })?;
@@ -691,7 +694,7 @@ fn commit_git(
     )
     .map_err(host)?;
     let mut revision = None;
-    write.complete(&held, || {
+    write.complete(&held, |_| {
         revision = admit(kernel, namespace, verified, &place, &mut InHistory)?;
         Ok(())
     })?;
@@ -755,7 +758,7 @@ fn uninstall_held(
         Some(deleted(&folder, id)),
     )
     .map_err(host)?;
-    write.complete(held, || match &active {
+    write.complete(held, |_| match &active {
         Some(state) => {
             pm_store_host::install::uninstall(
                 &mut KernelStoreAdapter::new(kernel),
@@ -808,7 +811,7 @@ pub fn archive(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<
         Some(deleted(&folder, id)),
     )
     .map_err(host)?
-    .complete(&held, || Ok(()))
+    .complete(&held, |_| Ok(()))
 }
 
 /// Where releases come from and the keys that may sign them.

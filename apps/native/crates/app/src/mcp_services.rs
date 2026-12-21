@@ -215,27 +215,27 @@ pub(crate) fn connect_engine_with_executable(
     automation.media_registry = Some(jobs.clone());
     automation.threads = Some(jobs.clone());
     automation.engine = Some(jobs.clone());
+    // Before any window scans: Store installs and fork updates a crash cut
+    // off are finished or undone, full access saved before it was tied to a
+    // publisher is tied to the one installed now, and the shipped app's Store
+    // installs get the Store record they need to update.
+    {
+        let profile = &tools.host.profile;
+        let history = pm_ext_history::History::new(profile);
+        if let Ok(held) = history.lock() {
+            pm_compat_runner::ext_write::recover(&history, &held, Some(&tools.host.kernel), None);
+        }
+        pm_compat_runner::provenance::migrate(profile);
+        pm_compat_runner::store_install::claim_legacy_installs(
+            &tools.host.kernel,
+            profile,
+            "native",
+        );
+    }
     let extensions = crate::extension_authoring::AppExtensions::new(tools.host.profile.clone());
-    // Before any window scans: finish or undo a promotion a crash interrupted.
+    // Then finish or undo a promotion a crash interrupted.
     if let Err(error) = pm_mcp::extensions::recover_all(&extensions) {
         eprintln!("Extension change recovery failed: {error}");
-    }
-    // Forks of built-in panels follow the shipped built-ins quietly: only a
-    // launch after an update that changed one does any work, and only a clean
-    // merge that builds replaces the fork (no prompt either way).
-    {
-        let profile = tools.host.profile.clone();
-        std::thread::spawn(move || {
-            let extensions = crate::extension_authoring::AppExtensions::new(profile);
-            match pm_mcp::extensions::follow_shipped(&extensions) {
-                Ok(outcomes) => {
-                    for outcome in outcomes {
-                        eprintln!("Fork follows the shipped built-in: {outcome}");
-                    }
-                }
-                Err(error) => eprintln!("Following the shipped built-ins failed: {error}"),
-            }
-        });
     }
     // Then every extension's history: first versions, then the person's saves.
     crate::extension_history::start(tools.host.profile.clone());

@@ -305,15 +305,18 @@ impl Write<'_> {
         self.save()
     }
     /// Swaps, then makes the change count with `commit` (one kernel write, or
-    /// nothing for [`Commit::Swap`]), then finishes. A failure before the
-    /// change counts undoes the swap, so a retry starts from the folder as
-    /// it was; once it counts, the write is finished whatever follows.
+    /// nothing for [`Commit::Swap`]), then finishes. `commit` is handed the
+    /// folder that was replaced (`None` for a first install), so it can also
+    /// refuse when that folder changed since it was read. A failure before
+    /// the change counts undoes the swap, so a retry starts from the folder
+    /// as it was; once it counts, the write is finished whatever follows.
     pub fn complete(
         mut self,
         held: &Lock,
-        commit: impl FnOnce() -> pm_runtime_v8::Result<()>,
+        commit: impl FnOnce(Option<&Path>) -> pm_runtime_v8::Result<()>,
     ) -> pm_runtime_v8::Result<()> {
-        if let Err(error) = self.swap().and_then(|()| commit()) {
+        let replaced = self.old.map(|_| self.displaced.clone());
+        if let Err(error) = self.swap().and_then(|()| commit(replaced.as_deref())) {
             if !was_killed(&error) {
                 self.undo();
             }
