@@ -361,10 +361,10 @@ fn publish(s: &mut Setup, profile: &std::path::Path, version: &str) -> Result<St
         .form(&prepared.plan)
         .map_err(|p| format!("{:?}", p[0].problem))?;
     let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000)?;
-    assert_eq!(
-        frozen.confirmation().0,
-        format!("Publish maker/my-glow {version}?")
-    );
+    // The listing's name (the fixture Store names its listing by its slug
+    // once published), never `handle/slug`.
+    let name = if version == "0.9.0" { "My Glow" } else { "my-glow" };
+    assert_eq!(frozen.confirmation().0, format!("Publish {name} {version}?"));
     crate::publish::upload(&mut s.host, profile, &prepared, frozen)
 }
 
@@ -379,7 +379,7 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
     assert_eq!(plan.suggested_version, "0.9.0");
     assert_eq!(
         publish(&mut s, &profile, "0.9.0").unwrap(),
-        "Published maker/my-glow 0.9.0."
+        "Published My Glow 0.9.0."
     );
     {
         let fixture = s.fixture.lock().unwrap();
@@ -417,7 +417,7 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
     );
     assert_eq!(
         publish(&mut s, &profile, "0.9.1").unwrap(),
-        "Published maker/my-glow 0.9.1."
+        "Published my-glow 0.9.1."
     );
     let fixture = s.fixture.lock().unwrap();
     let releases = &fixture.releases["maker/my-glow"];
@@ -609,7 +609,7 @@ fn publish_uploads_the_files_it_checked_not_ones_added_while_the_sheet_was_open(
     std::fs::write(folder.join("src/index.ts"), format!("// {key}\n")).unwrap();
     assert_eq!(
         finish(&mut s, &profile, &prepared, "0.9.0").unwrap(),
-        "Published maker/my-glow 0.9.0."
+        "Published My Glow 0.9.0."
     );
     assert!(!uploaded(&s, key.as_bytes()));
     assert!(uploaded(&s, b"export default function () {}"));
@@ -706,7 +706,7 @@ fn a_v4_extension_publishes_with_the_permissions_its_calls_need() {
     let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000).unwrap();
     assert_eq!(
         crate::publish::upload(&mut s.host, &profile, &prepared, frozen).unwrap(),
-        "Published maker/my-tally 1.0.0."
+        "Published My Tally 1.0.0."
     );
     let fixture = s.fixture.lock().unwrap();
     assert_eq!(fixture.releases["maker/my-tally"].len(), 1);
