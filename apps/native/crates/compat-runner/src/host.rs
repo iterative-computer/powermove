@@ -546,7 +546,9 @@ fn unavailable(record: &Value) -> Option<(String, String, String)> {
     let health = &record["health"];
     let why = match health["state"].as_str().unwrap_or("ok") {
         // A D11 Stop: off for this run, whatever the saved preference.
-        _ if record["enabled"] == false && health["error"] == "Stopped responding" => {
+        _ if record["enabled"] == false
+            && health["error"].as_str().map(plain_error) == Some(plain_error("Stopped responding")) =>
+        {
             "is off until Powermove restarts"
         }
         _ if record["enabled"] == false => "is turned off",
@@ -4796,7 +4798,7 @@ mod tests {
             assert!(Instant::now() < deadline, "{:?}", host.records());
             thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(error, "The service refused key [hidden value] (401)");
+        assert_eq!(error, "The service refused key [hidden value] (401).");
         thread::sleep(Duration::from_millis(100));
         let toasts = host.take_toasts();
         assert!(
