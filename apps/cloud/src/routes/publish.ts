@@ -451,10 +451,15 @@ export function publishRoutes(deps: PublishDeps = {}) {
             return { repo: updatedRepo!, extension: ext!, release };
           });
         } catch (e) {
+          // A failed commit can still have committed (a lost acknowledgement): the tar goes only once a fresh read
+          // shows no release row, and stays when that read fails too.
           try {
-            await c.env.TARS.delete(tarKey);
+            const [committed] = await db.select({ id: releases.id }).from(releases).where(eq(releases.id, releaseId)).limit(1);
+            if (!committed) {
+              await c.env.TARS.delete(tarKey);
+            }
           } catch (cleanup) {
-            console.error('tar cleanup failed', cleanup);
+            console.error('tar cleanup skipped', cleanup);
           }
           if (e instanceof ApiError && e.body.error === 'head_moved' && e.body.head === '0'.repeat(40) && !existing) {
             const [winner] = await db.select({ sha: refs.sha }).from(repos).innerJoin(

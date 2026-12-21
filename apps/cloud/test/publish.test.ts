@@ -556,3 +556,36 @@ test('later release cannot invent store lineage', () =>
     expect(response.status).toBe(400);
     expect((await response.json() as any).error).toBe('manifest_invalid');
   }));
+test('a commit whose acknowledgement is lost keeps its tar; a failed one with no readable outcome keeps it too', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), a = await publisher(data, env, 'alice'), built = await uploadTree(data, env, a, files());
+    let armed = false, unreadable = false;
+    const db = new Proxy(data.db, {
+      get: (target, key, receiver) => key === 'select' && unreadable && armed
+        ? () => { throw new Error('connection lost'); }
+        : Reflect.get(target, key, receiver),
+    });
+    const flaky = { ...data, db, tx: async <T>(fn: (tx: typeof data.db) => Promise<T>) => {
+      if (armed && unreadable) throw new Error('connection lost');
+      const result = await data.tx(fn);
+      if (armed) throw new Error('acknowledgement lost');
+      return result;
+    } };
+    const app = createApp({ data: () => flaky, beforeCommit: async () => { armed = true; } });
+    const put = (version: string, commitSha: string) => app.request(`/v1/repos/alice/demo/releases`, {
+      method: 'PUT', headers: { ...a.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version, commitSha, listing: { name: 'Demo', tagline: 'Example', category: 'tools' }, waivers: [] }),
+    }, env);
+    // Committed, then the acknowledgement is lost: the release row exists, so its tar stays and installs work.
+    expect((await put('1.0.0', built.commitSha)).status).toBe(500);
+    armed = false;
+    const [release] = await data.db.select().from(releases);
+    expect(release).toBeDefined();
+    expect((await createApp({ data: () => data }).request(`/v1/store/releases/${release!.id}/tar`, {}, env)).status).toBe(200);
+    // The commit fails and the check can't read: nothing is known, so the tar stays.
+    const next = await uploadTree(data, env, a, files('demo', '1.0.1'), { parents: [built.commitSha] });
+    unreadable = true;
+    expect((await put('1.0.1', next.commitSha)).status).toBe(500);
+    expect(await data.db.select().from(releases)).toHaveLength(1);
+    expect((await env.TARS.list()).objects).toHaveLength(2);
+  }));
