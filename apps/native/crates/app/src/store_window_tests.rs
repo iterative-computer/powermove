@@ -557,12 +557,15 @@ fn cloud(
                     }
                     json(json!({"ok":true}))
                 }
-                ("POST", "/v1/installs") => {
-                    a.installs.push((
-                        request["repoId"].as_str()?.to_owned(),
-                        request["releaseId"].as_str()?.to_owned(),
-                    ));
-                    Some((204, vec![]))
+                // Held to the app's API, as the Store holds every install
+                // route: it answers with the listing's count as it stands.
+                ("POST", "/v1/installs") if query.contains("api=4") => {
+                    let repo = request["repoId"].as_str()?.to_owned();
+                    let changed = !a.installs.iter().any(|(r, _)| *r == repo);
+                    a.installs.retain(|(r, _)| *r != repo);
+                    a.installs.push((repo.clone(), request["releaseId"].as_str()?.to_owned()));
+                    let count = a.installs.iter().filter(|(r, _)| *r == repo).count();
+                    json(json!({"changed":changed,"installCount":count}))
                 }
                 ("POST", "/v1/objects/missing") => {
                     let missing: Vec<&str> = request["shas"]
@@ -676,10 +679,11 @@ fn cloud(
                         "release":{"id":id,"version":version,"commitSha":commit,"treeSha":tree}}),
                     )
                 }
-                ("DELETE", p) => {
+                ("DELETE", p) if query.contains("api=4") => {
                     let repo = p.strip_prefix("/v1/installs/")?;
+                    let before = a.installs.len();
                     a.installs.retain(|(r, _)| r != repo);
-                    Some((204, vec![]))
+                    json(json!({"changed":a.installs.len() < before,"installCount":0}))
                 }
                 _ => None,
             }
@@ -1411,9 +1415,9 @@ fn kinds_and_search_narrow_the_catalog() {
     assert!(cx.debug_bounds("store-count").is_none());
 }
 /// The Store's count after an install or uninstall shows at once in every
-/// copy of its listing, not after the cached pages expire: the count read
-/// again, never one added here (an update, or a report the Store had
-/// already, counts nothing).
+/// copy of its listing, not after the cached pages expire: the count it
+/// answered with, never one added here (an update, or a report the Store
+/// had already, counts nothing).
 #[::core::prelude::v1::test]
 fn a_counted_install_shows_at_once() {
     let f = fixture();
@@ -1435,11 +1439,7 @@ fn a_counted_install_shows_at_once() {
         (listing.repo_id.clone(), counts(v, &listing.repo_id))
     });
     assert!(!before.is_empty());
-    // The Store says how many there are now, read from its page.
-    let client = (services(&f, true).client)();
-    let coordinate = view.read_with(cx, |v, _| v.coordinate_of(&repo));
-    let (counted, now) = crate::store_window::count_now(client, &repo, coordinate).expect("count read");
-    assert_eq!((counted.as_str(), now), (repo.as_str(), 3));
+    // The count the Store answered with, as it is: never one added here.
     for _ in 0..2 {
         view.update(cx, |v, _| v.counted(&repo, 7));
     }

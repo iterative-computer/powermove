@@ -109,16 +109,19 @@ fn email_sign_in_handle_remember_and_sign_out() {
     assert_eq!(named.identity(), "@maker");
     let remembered = account(run(&mut s, CloudWork::RememberInstalls(true))).unwrap();
     assert!(remembered.remember_installs);
-    s.host
-        .record_install(
-            "5a1c0000-0000-4000-8000-000000000001",
-            Some("5a1c0000-0000-4000-8000-0000000000a2"),
-        )
-        .unwrap();
+    // Reported with the app's API, as the Store holds every install route
+    // to it; what shows is the count the Store answers with. An update is
+    // reported too and counts nothing.
+    for release in ["5a1c0000-0000-4000-8000-0000000000a2", "5a1c0000-0000-4000-8000-0000000000a3"] {
+        let count = s
+            .host
+            .record_install("5a1c0000-0000-4000-8000-000000000001", Some(release))
+            .unwrap();
+        assert_eq!(count, Some(1));
+    }
     assert_eq!(s.fixture.lock().unwrap().installs.len(), 1);
-    s.host
-        .record_install("5a1c0000-0000-4000-8000-000000000001", None)
-        .unwrap();
+    let count = s.host.record_install("5a1c0000-0000-4000-8000-000000000001", None).unwrap();
+    assert_eq!(count, Some(0));
     assert!(s.fixture.lock().unwrap().installs.is_empty());
     assert!(matches!(
         run(&mut s, CloudWork::SignOut),

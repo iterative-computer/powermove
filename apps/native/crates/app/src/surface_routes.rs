@@ -439,7 +439,7 @@ impl Controller {
                         pm_compat_runner::host::rescan_all();
                         if let Some(repo) = &repo {
                             pm_telemetry::store_removed(&id);
-                            crate::cloud::remember_install(&profile, repo, None);
+                            let _ = crate::cloud::remember_install(&profile, repo, None);
                         }
                     }
                     result.map_err(|e| {
