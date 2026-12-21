@@ -575,16 +575,26 @@ impl History {
                 self.commit(&key, folder, tree, author, message, always)?;
                 continue;
             }
+            // Gone: removed from the history of a folder without the Store's
+            // marker (a Store install's removal names its own, below).
             let gone = roots.last().map(|r| r.join(id)).unwrap_or_default();
-            for key in self.keys() {
-                if key.rsplit_once('~').map(|(_, k)| k) != Some(id.as_str()) {
-                    continue;
-                }
-                let empty = self.store(&key, &gone, &Files::new())?;
-                if self.head(&key)?.is_some_and(|v| v.tree != empty) {
-                    self.commit(&key, &gone, empty, author, message, always)?;
-                }
-            }
+            self.record_removed(&key(&gone, id), &gone, author, message, always)?;
+        }
+        Ok(())
+    }
+    /// Records the extension of history `key`, whose folder `gone` is, as
+    /// removed: only that history, not another sharing its id.
+    pub fn record_removed(
+        &self,
+        key: &str,
+        gone: &Path,
+        author: &Author,
+        message: &str,
+        always: bool,
+    ) -> Result<()> {
+        let empty = self.store(key, gone, &Files::new())?;
+        if self.head(key)?.is_some_and(|v| v.tree != empty) {
+            self.commit(key, gone, empty, author, message, always)?;
         }
         Ok(())
     }

@@ -218,6 +218,8 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
                 "at": version.time.saturating_mul(1000),
                 "releases": releases.get(&version.tree).cloned().unwrap_or_default(),
                 "current": at == 0,
+                // A deletion: listed, but there's nothing to restore.
+                "deleted": history.files(&key, version.tree).is_ok_and(|files| files.is_empty()),
             })
         })
         .collect()
@@ -273,6 +275,17 @@ pub(crate) fn restore(
     let chosen = history
         .version(&key, wanted)
         .map_err(|_| "That version isn’t in this extension’s history.")?;
+    // Only a version that is this extension: never a deletion, or files
+    // that would be found as no extension or another one.
+    let whole = history
+        .files(&key, chosen.tree)
+        .ok()
+        .and_then(|mut files| files.remove("manifest.json"))
+        .and_then(|manifest| serde_json::from_slice::<serde_json::Value>(&manifest.data).ok())
+        .is_some_and(|manifest| manifest["id"] == id);
+    if !whole {
+        return Err("That version can’t be restored: it isn’t a whole extension.".into());
+    }
     for _ in 0..3 {
         history
             .record(&key, &folder, &Author::person(None), EDITED)
@@ -533,6 +546,43 @@ mod tests {
         );
         assert!(failed.is_empty());
         assert_eq!(history.head("local~tool").unwrap().unwrap().message, EDITED);
+    }
+
+    /// Final review 13: a deletion is recorded in its own history only, is
+    /// listed as one, and is never restored over the folder.
+    #[test]
+    fn a_deletion_is_listed_but_never_restored_and_stays_in_its_history() {
+        use pm_compat_runner::ext_write::{self, After, Commit, Version, Who};
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().join("extensions");
+        let tool = root.join("tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        let history = History::new(profile.path());
+        let held = history.lock().unwrap();
+        history.record("local~tool", &tool, &Author::app(), FIRST).unwrap();
+        // Another history sharing the id (an earlier Store install).
+        history.record("store-r~tool", &tool, &Author::app(), FIRST).unwrap();
+        let after = After {
+            key: "local~tool".into(),
+            version: Some(Version::Folder { who: Who::Person, message: "Deleted".into(), always: true }),
+            ..After::default()
+        };
+        let write = ext_write::stage(&history, &held, &root, "tool", Commit::Removed, None, Some(after)).unwrap();
+        let _ = write.complete(&held, |_| Ok(())).unwrap();
+        drop(held);
+        assert_eq!(history.head("store-r~tool").unwrap().unwrap().message, FIRST);
+        let deleted = history.head("local~tool").unwrap().unwrap();
+        assert_eq!(deleted.message, "Deleted");
+        // Installed again: the deletion is in its History, and can't come back.
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        let listed = versions(profile.path(), "tool");
+        let entry = listed.as_array().unwrap().iter().find(|v| v["id"] == deleted.id.to_string()).unwrap();
+        assert_eq!(entry["deleted"], true);
+        let refused = restore(profile.path(), &kernel(), "tool", &deleted.id.to_string(), &[]);
+        assert!(refused.unwrap_err().contains("isn’t a whole extension"));
+        assert!(tool.join("manifest.json").is_file());
     }
 
     #[test]

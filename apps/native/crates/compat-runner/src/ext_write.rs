@@ -466,6 +466,13 @@ fn finish_after(
             who,
             message,
             always,
+        }) if fs::symlink_metadata(root.join(id)).is_err() => {
+            history.record_removed(key, &root.join(id), &who.author(), message, *always)
+        }
+        Some(Version::Folder {
+            who,
+            message,
+            always,
         }) => history.record_extensions(
             held,
             &[root.to_owned()],

@@ -542,6 +542,7 @@ test("an extension's History lists its versions and restores an earlier one", as
         history: [
           { id: "b".repeat(40), summary: "Edited on this Mac", author: "You", at, releases: [], current: true },
           { id: "a".repeat(40), summary: "Installed 1.0.0 from the Store", author: "Powermove Store", at, releases: ["1.0.0"], current: false },
+          { id: "d".repeat(40), summary: "Deleted", author: "You", at, releases: [], current: false, deleted: true },
         ],
       },
     ],
@@ -560,8 +561,9 @@ test("an extension's History lists its versions and restores an earlier one", as
   await event(root, restores[0]!.id, "click");
   await Promise.resolve();
   expect(f.actions).toEqual([{ type: "extension.restore", id: "fixture-0", version: "a".repeat(40) }]);
-  // The version it is now, or one it never had, isn't restored.
-  for (const version of ["b".repeat(40), "c".repeat(40)])
+  // The version it is now, a deletion, or one it never had, isn't restored.
+  find(root, "Deleted");
+  for (const version of ["b".repeat(40), "c".repeat(40), "d".repeat(40)])
     expect(await f.model.perform({ type: "extension.restore", id: "fixture-0", version })).toBe(false);
   expect(
     versionMeta({ author: "Powermove Store", at, releases: ["1.0.0"], current: false }, at + 86_400_000 * 3, () => 0),

@@ -838,7 +838,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
                 metadata={{ settingsLayout: "row" }}
               >
                 <RowCopy title={version.summary} detail={versionMeta(version)} />
-                {!version.current && (
+                {!version.current && !version.deleted && (
                   <div metadata={{ settingsLayout: "line" }}>
                     <Button
                       label="Restore…"
