@@ -803,6 +803,45 @@ fn added_permission_needs_new_consent_and_removed_permission_is_inactive() {
     assert!(state(&k).permissions.contains_key(&Permission::Assets));
 }
 
+/// Installing from a page that listed the permissions is consent to them; a
+/// Deny already made stands, and full access is never granted this way.
+#[test]
+fn consent_allows_what_the_release_declares_but_keeps_a_deny_and_full_access() {
+    let (mut k, _dir, _a) = installed(&[
+        Permission::Network,
+        Permission::Clipboard,
+        Permission::FullAccess,
+    ]);
+    let mut next = state(&k);
+    let publisher = next.active.as_ref().unwrap().publisher.clone();
+    next.permissions.insert(
+        Permission::Clipboard,
+        PermissionDecision {
+            publisher,
+            decision: Decision::Deny,
+        },
+    );
+    next.revision += 1;
+    k.compare_exchange(&id("sample-ext"), Some(1), &next)
+        .unwrap();
+    consent(&mut k, &id("sample-ext"), 2).unwrap();
+    assert_eq!(
+        request(&k, &id("sample-ext"), Permission::Network).unwrap(),
+        Admission::Granted
+    );
+    assert_eq!(
+        request(&k, &id("sample-ext"), Permission::Clipboard).unwrap(),
+        Admission::Denied
+    );
+    assert!(matches!(
+        request(&k, &id("sample-ext"), Permission::FullAccess).unwrap(),
+        Admission::Prompt(_)
+    ));
+    // Nothing left to decide: no new revision.
+    consent(&mut k, &id("sample-ext"), 3).unwrap();
+    assert_eq!(state(&k).revision, 3);
+}
+
 /// Durable trait double: exercises actual state/decision serialization across
 /// process-like reopening, without claiming pm-kernel journal integration.
 struct DiskKernel {

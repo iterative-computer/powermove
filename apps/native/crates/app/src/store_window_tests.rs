@@ -89,7 +89,8 @@ fn api_version(release: &Release) -> u64 {
     if release.1 == TALLY_REPO { 4 } else { 3 }
 }
 /// Tally: a v4 panel that counts clicks, offers a command, and asks for the
-/// home folder, which a Store extension is refused (it needs full access).
+/// home folder, which a Store extension is refused (it needs full access). It
+/// declares the clipboard, which installing it grants.
 const TALLY_TSX: &str = "import { Section } from 'powermove/ui';
 import { useState } from 'powermove/hooks';
 
@@ -118,7 +119,7 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     let (_, _, id, name, version, _) = *release;
     if id == "tally-panel" {
         let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":4,
-            "entry":"index.tsx","permissions":[]});
+            "entry":"index.tsx","permissions":["clipboard"]});
         return vec![
             ("manifest.json".into(), manifest.to_string().into_bytes()),
             ("index.tsx".into(), TALLY_TSX.as_bytes().to_vec()),
@@ -273,7 +274,11 @@ fn listing(repo: &str) -> Value {
             "A soft bloom for highlights.",
             json!(["network"]),
         ),
-        TALLY_REPO => ("panels", "Count anything, one click at a time.", json!([])),
+        TALLY_REPO => (
+            "panels",
+            "Count anything, one click at a time.",
+            json!(["clipboard"]),
+        ),
         _ => ("panels", "Notes beside every shot.", json!([])),
     };
     let icon_url = if repo == GLOW_REPO {
@@ -306,7 +311,7 @@ fn detail(repo: &str) -> Value {
             });
             release["manifest"] = json!({"id":r.2,"name":r.3,"version":r.4,"apiVersion":api_version(r),
                 "contributes":[match repo { GLOW_REPO => "effects", TALLY_REPO => "panels", _ => "commands" }],
-                "vars":[],"permissions": if r.0 == GLOW_NEW { vec!["network"] } else { Vec::new() },"links": if r.0 == GLOW_NEW { vec!["https://preview.example"] } else { Vec::new() },"forkedFrom":null,
+                "vars":[],"permissions": match r.0 { GLOW_NEW => vec!["network"], TALLY_ONE => vec!["clipboard"], _ => Vec::new() },"links": if r.0 == GLOW_NEW { vec!["https://preview.example"] } else { Vec::new() },"forkedFrom":null,
                 "description":"Synthetic fixture extension."});
             release
         })
@@ -1146,7 +1151,9 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
         v.detail.as_ref().is_some_and(|(_, load)| ready(load))
     });
     click(cx, "store-action");
-    settle(&view, cx, "install", |v| v.busy.is_none() && v.message.is_some());
+    settle(&view, cx, "install", |v| {
+        v.busy.is_none() && v.message.is_some()
+    });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
         Some("Tally is installed.")
@@ -1180,13 +1187,21 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     let surface = loop {
-        if let Some(surface) = host.surfaces().into_iter().find(|s| s["id"] == "tally-panel") {
+        if let Some(surface) = host
+            .surfaces()
+            .into_iter()
+            .find(|s| s["id"] == "tally-panel")
+        {
             break surface;
         }
         assert!(Instant::now() < deadline, "{:?}", host.records());
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(surface["graph"]["confined"], true);
+    // Installing from the page that listed its permissions granted them.
+    let admit = host.store_admission()("tally-panel").unwrap();
+    admit("clipboard.writeText").unwrap();
+    assert!(admit("net.fetch").is_err());
     let mut panels = pm_builtins::Builtins::new(kernel.clone(), "tally", || {}).unwrap();
     panels.confine_store(host.store_admission());
     let finish = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
@@ -1199,17 +1214,28 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
             std::thread::sleep(Duration::from_millis(1));
         }
     };
-    finish(panels.mount_extension("tally-panel", &surface["graph"], None).unwrap());
+    finish(
+        panels
+            .mount_extension("tally-panel", &surface["graph"], None)
+            .unwrap(),
+    );
     let until = |panels: &mut pm_builtins::Builtins, wanted: &str| {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let found = panels.take_publications().into_iter().rev().find(|p| {
-                p.surface.nodes().values().any(|node| node.text.contains(wanted))
+                p.surface
+                    .nodes()
+                    .values()
+                    .any(|node| node.text.contains(wanted))
             });
             if let Some(found) = found {
                 return found;
             }
-            assert!(Instant::now() < deadline, "{wanted}: {:?}", panels.take_errors());
+            assert!(
+                Instant::now() < deadline,
+                "{wanted}: {:?}",
+                panels.take_errors()
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     };
@@ -1224,7 +1250,14 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
         let event = "click";
         finish(
             panels
-                .event("tally-panel", p.generation, p.surface.revision(), node, event, Default::default())
+                .event(
+                    "tally-panel",
+                    p.generation,
+                    p.surface.revision(),
+                    node,
+                    event,
+                    Default::default(),
+                )
                 .unwrap(),
         );
     };

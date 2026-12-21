@@ -11,7 +11,7 @@ use pm_ext_history::{Author, History, ObjectId};
 use pm_runtime_v8::{Error, Result};
 use pm_store_host::{
     artifact::{ArtifactStore, FileArtifacts, SignedRelease, TrustStore, VerifiedRelease},
-    install::ExtensionState,
+    install::{ExtensionState, InstallOutcome},
 };
 use serde_json::json;
 use std::{
@@ -323,7 +323,7 @@ fn admit(
 ) -> Result<()> {
     let mut adapter = KernelStoreAdapter::new(kernel);
     let expected = place.current.as_ref().map(|state| state.revision);
-    if place.switching_publisher {
+    let outcome = if place.switching_publisher {
         pm_store_host::install::replace_publisher(
             &mut adapter,
             artifacts,
@@ -334,8 +334,13 @@ fn admit(
     } else {
         pm_store_host::install::install(&mut adapter, artifacts, namespace, verified, expected)
     }
-    .map(|_| ())
-    .map_err(refusal)
+    .map_err(refusal)?;
+    // The page the person installed or updated from listed what it declares.
+    if let InstallOutcome::Activated { revision } = outcome {
+        pm_store_host::permission::consent(&mut adapter, &verified.manifest().id, revision)
+            .map_err(refusal)?;
+    }
+    Ok(())
 }
 /// A release that arrived as git objects is kept as them, in its extension's
 /// history: they are stored there before the kernel is asked.
