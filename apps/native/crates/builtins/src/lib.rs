@@ -378,6 +378,13 @@ pub struct Builtins {
     store_admission: Mutex<Option<StoreAdmissions>>,
 }
 type StoreAdmissions = Arc<dyn Fn(&str) -> Option<StoreAdmission> + Send + Sync>;
+/// How an extension's web `fetch()` reaches the network: `true` for a Store
+/// extension, which reaches public HTTPS hosts only (`set_fetch`).
+pub type WebFetch = Arc<
+    dyn Fn(FetchRequest, bool, Cancellation) -> Result<Box<dyn pm_runtime_v8::HostRequest>>
+        + Send
+        + Sync,
+>;
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
 struct Broker {
@@ -385,6 +392,8 @@ struct Broker {
     extensions: Mutex<std::collections::BTreeSet<String>>,
     /// Those of them from the Store, running confined.
     confined: Mutex<std::collections::BTreeSet<String>>,
+    /// Extensions' web `fetch()`; none refuses it.
+    web_fetch: Mutex<Option<WebFetch>>,
     project: String,
     application: bool,
     kernel: KernelHandle,
@@ -1900,6 +1909,7 @@ impl Builtins {
         let broker = Arc::new(Broker {
             extensions: Default::default(),
             confined: Default::default(),
+            web_fetch: Default::default(),
             project: project.into(),
             application,
             kernel,
@@ -2260,6 +2270,19 @@ impl Builtins {
         admission: impl Fn(&str) -> Option<StoreAdmission> + Send + Sync + 'static,
     ) {
         *self.store_admission.shared() = Some(Arc::new(admission));
+    }
+    /// How extensions' web `fetch()` reaches the network. A local extension
+    /// keeps full freedom; a Store one's calls pass its grants first
+    /// (`network`) and are asked for public HTTPS only. Built-in panels
+    /// never fetch.
+    pub fn set_fetch(
+        &self,
+        fetch: impl Fn(FetchRequest, bool, Cancellation) -> Result<Box<dyn pm_runtime_v8::HostRequest>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.broker.web_fetch.shared() = Some(Arc::new(fetch));
     }
     /// Whether `panel` is a Store extension running confined.
     pub fn is_confined(&self, panel: &str) -> bool {
@@ -4774,15 +4797,24 @@ impl Broker {
     }
 }
 impl HostProxy for Broker {
+    /// An extension's web `fetch()`. A Store extension's reached here past its
+    /// grants (`network`, op `fetch`).
     fn fetch(
         &self,
-        _: &Generation,
-        _: FetchRequest,
-        _: Cancellation,
+        generation: &Generation,
+        request: FetchRequest,
+        cancel: Cancellation,
     ) -> Result<Box<dyn pm_runtime_v8::HostRequest>> {
-        Err(Error::Host(
-            "built-in network access requires service permission".into(),
-        ))
+        let panel = self.panel(generation)?;
+        let fetch = self.web_fetch.shared().clone();
+        match fetch {
+            Some(fetch) if builtin_panel(panel).is_none() => {
+                fetch(request, self.confined.shared().contains(panel), cancel)
+            }
+            _ => Err(Error::Host(
+                "built-in network access requires service permission".into(),
+            )),
+        }
     }
     fn console(&self, _: &Generation, level: &str, message: &str) {
         self.report(format!("{level}: {message}"));

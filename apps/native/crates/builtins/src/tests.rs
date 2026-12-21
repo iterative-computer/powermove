@@ -9788,3 +9788,106 @@ fn a_confined_extension_without_grants_reaches_only_allowlisted_routes() {
     panels.close();
     actor.shutdown();
 }
+
+/// The web's `fetch()` in a v4 extension: a local one's goes out as asked;
+/// a Store one's needs `network` and is asked for public hosts only.
+#[test]
+fn web_fetch_works_locally_and_confined_under_network() {
+    struct Answered(Option<Result<FetchResponse>>);
+    impl pm_runtime_v8::HostRequest for Answered {
+        fn poll(&mut self) -> Option<Result<FetchResponse>> {
+            self.0.take()
+        }
+        fn cancel(&mut self) {}
+    }
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let heard = asked.clone();
+    panels.set_fetch(move |request, confined, _| {
+        heard.lock().unwrap().push((request.url.clone(), confined));
+        Ok(Box::new(Answered(Some(Ok(FetchResponse {
+            status: 200,
+            url: request.url,
+            headers: vec![],
+            body: b"pong".to_vec(),
+        })))))
+    });
+    let network = Arc::new(Mutex::new(true));
+    let granted = network.clone();
+    panels.confine_store(move |_| {
+        let granted = granted.clone();
+        Some(Arc::new(
+            move |op: &str| match op == "fetch" && !*granted.lock().unwrap() {
+                true => Err(Error::Host("fetch needs the network permission".into())),
+                false => Ok(()),
+            },
+        ) as StoreAdmission)
+    });
+    let graph = |confined: bool| {
+        json!({
+            "confined": confined,
+            "sources": {
+                "powermove:bundle": "export * from './index.tsx';",
+                "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
+                    import { useState, useEffect } from 'powermove/hooks';
+                    export function view() {
+                        const [note, setNote] = useState('waiting');
+                        useEffect(() => {
+                            fetch('https://example.com/ping').then(r => r.text())
+                                .then(t => setNote('fetched ' + t), e => setNote('failed ' + String(e.message ?? e)));
+                        }, []);
+                        return jsx('text', { children: note });
+                    }"
+            },
+            "edges": {
+                "powermove:bundle": {"./index.tsx":"index.tsx"},
+                "index.tsx": {
+                    "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                    "powermove/hooks":"runtime:powermove/hooks"
+                }
+            }
+        })
+    };
+    let note = |panels: &mut Builtins, confined: bool| -> String {
+        finish(
+            panels
+                .mount_extension("pinger", &graph(confined), None)
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let note = loop {
+            let found = panels.take_publications().into_iter().rev().find_map(|p| {
+                p.surface
+                    .nodes()
+                    .values()
+                    .map(|node| node.text.clone())
+                    .find(|text| text.starts_with("fetched") || text.starts_with("failed"))
+            });
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        };
+        panels.unmount_extension("pinger");
+        note
+    };
+    assert_eq!(note(&mut panels, false), "fetched pong");
+    assert_eq!(note(&mut panels, true), "fetched pong");
+    *network.lock().unwrap() = false;
+    let refused = note(&mut panels, true);
+    assert!(
+        refused.contains("fetch needs the network permission"),
+        "{refused}"
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            ("https://example.com/ping".to_owned(), false),
+            ("https://example.com/ping".to_owned(), true)
+        ]
+    );
+    panels.close();
+    actor.shutdown();
+}
