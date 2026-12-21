@@ -25,6 +25,9 @@ pub const GLOW_REPO: &str = "5a1c0000-0000-4000-8000-000000000001";
 pub const NOTES_REPO: &str = "5a1c0000-0000-4000-8000-000000000002";
 pub const GLOW_OLD: &str = "5a1c0000-0000-4000-8000-0000000000a1";
 pub const GLOW_NEW: &str = "5a1c0000-0000-4000-8000-0000000000a2";
+/// Soft Glow 1.2.0: served by id only, never listed, for a test that needs
+/// the original's next release after 1.1.0.
+pub const GLOW_NEXT: &str = "5a1c0000-0000-4000-8000-0000000000a3";
 pub const NOTES_ONE: &str = "5a1c0000-0000-4000-8000-0000000000b1";
 pub const TALLY_REPO: &str = "5a1c0000-0000-4000-8000-000000000003";
 pub const TALLY_ONE: &str = "5a1c0000-0000-4000-8000-0000000000c1";
@@ -50,7 +53,7 @@ type Release = (
     &'static str,
     &'static str,
 );
-const RELEASES: [Release; 4] = [
+const RELEASES: [Release; 5] = [
     (
         GLOW_OLD,
         GLOW_REPO,
@@ -82,6 +85,14 @@ const RELEASES: [Release; 4] = [
         "Tally",
         "1.0.0",
         "2026-10-20T09:00:00Z",
+    ),
+    (
+        GLOW_NEXT,
+        GLOW_REPO,
+        "soft-glow",
+        "Soft Glow",
+        "1.2.0",
+        "2026-12-01T09:00:00Z",
     ),
 ];
 /// The extension API a release is written for: Tally is a v4 surface.
@@ -132,7 +143,7 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
             ("index.tsx".into(), TALLY_TSX.as_bytes().to_vec()),
         ];
     }
-    let network = release.0 == GLOW_NEW;
+    let network = release.0 == GLOW_NEW || release.0 == GLOW_NEXT;
     let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":3,
         "permissions": if network { vec!["network"] } else { Vec::new() },
         "links": if network { vec!["https://preview.example"] } else { Vec::new() }});
@@ -276,7 +287,9 @@ static BEFORE_UPDATE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 fn released() -> impl DoubleEndedIterator<Item = &'static Release> {
     let before = BEFORE_UPDATE.load(std::sync::atomic::Ordering::Relaxed);
-    RELEASES.iter().filter(move |r| !(before && r.0 == GLOW_NEW))
+    RELEASES
+        .iter()
+        .filter(move |r| r.0 != GLOW_NEXT && !(before && r.0 == GLOW_NEW))
 }
 fn listing(repo: &str) -> Value {
     let latest = released().rev().find(|r| r.1 == repo).unwrap();

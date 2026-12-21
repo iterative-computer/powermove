@@ -2290,9 +2290,14 @@ pub fn scan(kernel: &dyn StoreAuthority, profile: &std::path::Path) -> Vec<Insta
             let full_access_allowed = store_install::full_access(kernel, &found);
             let decided = store_install::decided(kernel, &found);
             let waiting = store_install::waiting(kernel, &found);
+            // The release it was installed as, whatever its folder's
+            // manifest names now.
+            let version = store_install::installed_release_version(kernel, &found)
+                .or_else(|| text(manifest.and_then(|m| m.get("version"))))
+                .unwrap_or_default();
             Some(Installed {
                 name: text(manifest.and_then(|m| m.get("name"))).unwrap_or(found.id.clone()),
-                version: text(manifest.and_then(|m| m.get("version"))).unwrap_or_default(),
+                version,
                 size_bytes,
                 repo: text(marker.get("repoId")),
                 release: text(marker.get("releaseId")),

@@ -595,6 +595,18 @@ pub fn decided(kernel: &dyn StoreAuthority, found: &crate::discovery::Discovered
             .collect()
     })
 }
+/// The version of the Store release a folder was installed as: what an
+/// update merges against and Updates offers to update from. The folder's
+/// own manifest can name another (a restored version, or a fork published
+/// at its own version keeps the release's working copy).
+pub fn installed_release_version(kernel: &dyn StoreAuthority, found: &crate::discovery::Discovered) -> Option<String> {
+    use pm_store_host::install::StoreKernel;
+    let marker = found.store.as_ref()?;
+    let id = ExtensionId::new(found.id.clone()).ok()?;
+    let state = KernelStoreAdapter::new(kernel).load(&id).ok()??;
+    let active = state.active.as_ref()?;
+    (marker["releaseId"] == active.release_id.as_str()).then(|| active.manifest.version.clone())
+}
 /// What files declaring `manifest` (a manifest.json's bytes), restored in
 /// place of Store install `id`, would ask the person: the access they
 /// declare that its publisher has no decision on. Full access isn't among
