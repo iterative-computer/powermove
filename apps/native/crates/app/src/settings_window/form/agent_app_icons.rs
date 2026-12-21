@@ -109,11 +109,16 @@ fn app_squircle(icon: Retained<NSImage>) -> Retained<NSImage> {
 /// An app with no mark of its own: Settings' lit tile with a glyph standing
 /// for its kind, in the appearance it is drawn in.
 fn lit_tile(symbol: &str) -> Option<Retained<NSImage>> {
-    let glyph = match symbol {
+    tile(match symbol {
         "terminal" => "terminal",
         "desktopcomputer" => "window",
         _ => "extensions",
-    };
+    })
+}
+
+/// Settings' lit tile (the sidebar's) with `glyph`, a mark's size, in the
+/// appearance it is drawn in.
+pub(super) fn tile(glyph: &str) -> Option<Retained<NSImage>> {
     let light = pm_shell::settings_window::tile_image(glyph, false, size())?;
     let dark = pm_shell::settings_window::tile_image(glyph, true, size())?;
     let draw = block2::RcBlock::new(move |rect: NSRect| -> Bool {
