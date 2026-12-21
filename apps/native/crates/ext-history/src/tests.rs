@@ -1026,7 +1026,7 @@ fn an_import_never_reuses_a_wrong_object_already_here() {
         repo.git_dir()
             .join("objects")
             .join(&hex[..2])
-            .join(hex[2..].to_string())
+            .join(&hex[2..])
     };
     fs::create_dir_all(path(blob).parent().unwrap()).unwrap();
     fs::copy(path(planted_blob), path(blob)).unwrap();

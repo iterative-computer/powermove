@@ -1235,7 +1235,7 @@ fn without_marker(repo: &gix::Repository, tree: ObjectId) -> Result<ObjectId> {
     if !decoded.entries.iter().any(|e| e.filename == STORE_MARKER) {
         return Ok(tree);
     }
-    let mut owned = gix::objs::Tree::try_from(decoded).map_err(fail)?;
+    let mut owned = gix::objs::Tree::from(decoded);
     owned.entries.retain(|e| e.filename != STORE_MARKER);
     let mut buf = Vec::new();
     gix::objs::WriteTo::write_to(&owned, &mut buf)?;
