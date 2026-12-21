@@ -164,6 +164,46 @@ fn signed(release: &Release) -> (SignedRelease, Vec<u8>) {
         bytes,
     )
 }
+/// A release as the Store keeps it in Git: its commit (after the release
+/// before it in its listing), its tree, and its objects as `/objects`
+/// frames them.
+fn git(release: &Release) -> (String, String, Vec<u8>) {
+    use pm_services::surfaces::publish_tree::{self, Input, Kind};
+    let inputs: Vec<Input> = files(release)
+        .into_iter()
+        .map(|(path, bytes)| Input { path, bytes })
+        .collect();
+    let snapshot = publish_tree::snapshot(&inputs).unwrap();
+    let parent = RELEASES
+        .iter()
+        .take_while(|r| r.0 != release.0)
+        .filter(|r| r.1 == release.1)
+        .last()
+        .map(|r| git(r).0);
+    let message = format!("fixture/{} {}", release.2, release.4);
+    let commit = publish_tree::encode_commit(
+        &snapshot.tree_sha,
+        parent.as_deref(),
+        "fixture",
+        1_790_000_000,
+        &message,
+    );
+    let sha = publish_tree::hash_object(Kind::Commit, &commit);
+    let mut frames = Vec::new();
+    let all = std::iter::once((sha.clone(), Kind::Commit, commit)).chain(
+        snapshot
+            .objects
+            .into_iter()
+            .map(|o| (o.sha, o.kind, o.body)),
+    );
+    for (id, kind, body) in all {
+        let loose = publish_tree::encode_loose(kind, &body);
+        frames.extend((0..20).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
+        frames.extend((loose.len() as u32).to_be_bytes());
+        frames.extend(loose);
+    }
+    (sha, snapshot.tree_sha, frames)
+}
 fn summary(release: &Release) -> Value {
     let files = files(release);
     let size = archive(&files).len();
@@ -200,7 +240,10 @@ fn detail(repo: &str) -> Value {
         .filter(|r| r.1 == repo)
         .map(|r| {
             let mut release = summary(r);
+            let (commit, tree, _) = git(r);
             release["repoId"] = json!(repo);
+            release["commitSha"] = json!(commit);
+            release["treeSha"] = json!(tree);
             release["notes"] = json!(if r.4 == "1.1.0" {
                 "Smoother falloff."
             } else {
@@ -233,6 +276,8 @@ pub struct Account {
     pub releases: std::collections::BTreeMap<String, Vec<Published>>,
     /// A Store that answers for one release with another's envelope and archive.
     pub replay: Option<(&'static str, &'static str)>,
+    /// A Store from before releases were served as git objects.
+    pub no_objects: bool,
 }
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -570,35 +615,29 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                 return (200, TINY_PNG.to_vec());
             }
             if let Some(rest) = path.strip_prefix("/v1/store/x/fixture/") {
-                // A release's file as text: `<slug>/r/<version>/file/<path>`.
-                if let Some((slug, rest)) = rest.split_once("/r/") {
-                    let file = rest.split_once("/file/").and_then(|(version, file)| {
-                        let release = RELEASES.iter().find(|r| r.2 == slug && r.4 == version)?;
-                        files(release).into_iter().find(|(name, _)| name == file)
-                    });
-                    return file.map_or_else(
-                        || (404, br#"{"error":"not_found"}"#.to_vec()),
-                        |(_, bytes)| (200, bytes),
-                    );
-                }
                 return match all.iter().find(|repo| listing(repo)["slug"] == rest) {
                     Some(repo) => json(detail(repo)),
                     None => (404, br#"{"error":"not_found"}"#.to_vec()),
                 };
             }
-            let release = path
-                .strip_prefix("/v1/store/releases/")
-                .and_then(|rest| rest.split_once('/'))
-                .and_then(|(id, what)| Some((RELEASES.iter().find(|r| r.0 == id)?, what)));
+            let release = path.strip_prefix("/v1/store/releases/").and_then(|rest| {
+                let (id, what) = rest.split_once('/').unwrap_or((rest, ""));
+                Some((RELEASES.iter().find(|r| r.0 == id)?, what))
+            });
             match release {
+                // The registry's record of a release.
+                Some((r, "")) => {
+                    let (commit, tree, _) = git(r);
+                    json(
+                        json!({"id":r.0,"repoId":r.1,"version":r.4,"commitSha":commit,"treeSha":tree,
+                        "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"manifest":{"id":r.2}}),
+                    )
+                }
                 Some((release, "signature")) => {
                     json(serde_json::to_value(signed(release).0).unwrap())
                 }
                 Some((release, "tar")) => (200, signed(release).1),
-                Some((release, "tree")) => json(json!({"files": files(release)
-                    .into_iter()
-                    .map(|(path, _)| json!({"path": path}))
-                    .collect::<Vec<_>>()})),
+                Some((release, "objects")) => (200, git(release).2),
                 _ => (404, br#"{"error":"not_found"}"#.to_vec()),
             }
         }
@@ -659,8 +698,13 @@ fn serve_delayed(port: u16, account: Arc<Mutex<Account>>, delay: Duration) -> St
                     Some((asked, served)) => path.replace(asked, served),
                     None => path.to_owned(),
                 };
-                let (status, reply) = cloud(method, path, &head, &body, &account)
-                    .unwrap_or_else(|| route(method, path, &body));
+                let no_objects = account.lock().unwrap().no_objects;
+                let (status, reply) = if no_objects && path.ends_with("/objects") {
+                    (404, br#"{"error":"not_found"}"#.to_vec())
+                } else {
+                    cloud(method, path, &head, &body, &account)
+                        .unwrap_or_else(|| route(method, path, &body))
+                };
                 // A redirect's body is where it goes.
                 let location = if status == 302 {
                     format!("Location: {}\r\n", String::from_utf8_lossy(&reply))
@@ -758,6 +802,17 @@ fn services(f: &Fixture, signed: bool) -> Services {
                 signed: true,
             })
         }),
+    }
+}
+/// A build without a Store key: releases install by the registry's record.
+fn registry(f: &Fixture) -> Services {
+    Services {
+        source: Some(Arc::new(store_install::Source {
+            origin: f.origin,
+            trust: TrustStore::default(),
+            signed: false,
+        })),
+        ..services(f, true)
     }
 }
 struct NoVault;
@@ -1087,6 +1142,119 @@ fn library_shows_an_update_notice_and_updates_then_uninstall_archives() {
             .count(),
         2
     );
+}
+
+/// An update through the Store's git objects merges edits made on this Mac,
+/// and the message line says what became of them.
+fn update_with_an_edit(edit: (&str, &str), said: &str, then: impl FnOnce(&std::path::Path)) {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = registry(&f).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+        },
+    )
+    .unwrap();
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    let release = Some(git(&RELEASES[0]).0);
+    let named = |id: Option<pm_ext_history::ObjectId>| id.map(|id| id.to_string());
+    assert_eq!(named(history.head(&key).unwrap().map(|v| v.id)), release);
+    assert_eq!(named(history.tag(&key, "1.0.0").unwrap()), release);
+    let folder = profile.join("extensions/soft-glow");
+    std::fs::write(folder.join(edit.0), edit.1).unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, registry(&f));
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
+    settle(&view, cx, "update notice", |v| {
+        matches!(&v.library, crate::store_window::Load::Ready(items)
+            if items.len() == 1 && items[0].update.as_ref().is_some_and(|u| u.0 == "1.1.0"))
+    });
+    click(cx, "store-update-soft-glow");
+    settle(&view, cx, "update", |v| {
+        v.busy.is_none() && v.message.is_some()
+    });
+    assert_eq!(
+        view.read_with(cx, |v, _| v.message.clone()).as_deref(),
+        Some(said)
+    );
+    let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+    assert!(manifest.contains("1.1.0"), "{manifest}");
+    assert_eq!(
+        named(history.remote_head(&key).unwrap()),
+        Some(git(&RELEASES[1]).0)
+    );
+    then(&folder);
+}
+
+#[::core::prelude::v1::test]
+fn an_update_keeps_an_edit_that_fits_the_new_release_and_says_so() {
+    let edited = GLOW_FRAG.replace("KNEE = 0.62", "KNEE = 0.5");
+    update_with_an_edit(
+        ("shaders/glow.frag", &edited),
+        "Soft Glow is updated, and your edits are kept.",
+        |folder| {
+            assert_eq!(
+                std::fs::read_to_string(folder.join("shaders/glow.frag")).unwrap(),
+                edited
+            );
+        },
+    );
+}
+
+#[::core::prelude::v1::test]
+fn a_clashing_edit_installs_the_update_and_says_where_the_edit_is() {
+    update_with_an_edit(
+        (
+            "manifest.json",
+            r#"{"id":"soft-glow","name":"Soft Glow","version":"1.0.0","apiVersion":3,"description":"Mine"}"#,
+        ),
+        "Soft Glow is updated. Your edits to manifest.json clashed with it, so they’re in History, one version back.",
+        |folder| {
+            let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+            assert!(!manifest.contains("Mine"));
+        },
+    );
+}
+
+#[::core::prelude::v1::test]
+fn a_store_without_release_objects_still_installs_from_its_archive() {
+    let account = Arc::new(Mutex::new(Account {
+        no_objects: true,
+        ..Account::default()
+    }));
+    let f = fixture_with(account);
+    let profile = f.profile.path().canonicalize().unwrap();
+    let installed = store_install::install_from(
+        &registry(&f).source.unwrap(),
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_NEW,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.1.0",
+        },
+    )
+    .unwrap();
+    assert_eq!(installed.id, "soft-glow");
+    assert!(
+        profile
+            .join("extensions/soft-glow/shaders/glow.frag")
+            .is_file()
+    );
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    assert_eq!(history.remote_head(&key).unwrap(), None);
 }
 
 /// PM-435: a Library card that just runs has its switch in the corner and

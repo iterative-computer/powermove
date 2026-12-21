@@ -27,8 +27,8 @@ impl TransportDouble {
 }
 impl store::StoreTransport for TransportDouble {
     fn send(&mut self, request: store::Request, max: usize) -> Result<store::Response> {
-        let expected = if request.url.path().contains("/file/") {
-            512 * 1024
+        let expected = if request.url.path().ends_with("/objects") {
+            64 * 1024 * 1024
         } else {
             4 * 1024 * 1024
         };
@@ -328,40 +328,23 @@ fn development_builds_take_a_loopback_fixture_store_only() {
 }
 
 #[test]
-fn source_previews_remain_in_the_release_and_use_encoded_file_segments() {
-    let mut client = store_client(vec![
-        json!({"files":[{"path":"src/Soft Glow.ts","size":14}]}),
-    ]);
+fn a_releases_objects_come_whole_from_its_route() {
+    let mut client = store_client(vec![]);
     client.transport.responses.push_back(store::Response {
         status: 200,
-        body: b"// sample text".to_vec(),
+        body: b"frames".to_vec(),
     });
-    assert_eq!(client.source_paths(NEW).unwrap(), ["src/Soft Glow.ts"]);
-    assert_eq!(
-        client
-            .source_text(
-                "synthetic",
-                "synthetic-extension",
-                "1.2.3",
-                "src/Soft Glow.ts"
-            )
-            .unwrap(),
-        "// sample text"
-    );
-    assert!(
-        client
-            .source_text(
-                "synthetic",
-                "synthetic-extension",
-                "1.2.3",
-                "../manifest.json"
-            )
-            .is_err()
-    );
+    assert_eq!(client.objects(NEW).unwrap(), b"frames");
+    assert!(client.objects("../x").is_err());
+    client.transport.responses.push_back(store::Response {
+        status: 404,
+        body: vec![],
+    });
+    assert!(client.objects(NEW).is_err());
     assert_eq!(client.transport.requests.len(), 2);
     assert_eq!(
-        client.transport.requests[1].url.path(),
-        "/v1/store/x/synthetic/synthetic-extension/r/1.2.3/file/src/Soft%20Glow.ts"
+        client.transport.requests[0].url.path(),
+        format!("/v1/store/releases/{NEW}/objects")
     );
 }
 

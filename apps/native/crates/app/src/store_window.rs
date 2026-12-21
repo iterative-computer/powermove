@@ -14,7 +14,7 @@ use publish_page::{PublishPage, PublishPhase};
 
 use crate::store_motion::{Skeleton, StoreMotion, Swap};
 use gpui::{prelude::*, *};
-use pm_compat_runner::{StoreAuthority, discovery, store_install};
+use pm_compat_runner::{StoreAuthority, discovery, store_install, store_install::Edits};
 use pm_design::Text;
 use pm_design::Tokens;
 use pm_services::surfaces::publishing::{Draft, Problem};
@@ -352,8 +352,8 @@ enum Reply {
     OwnerChanged(u64, Listing, Result<String, String>),
     OwnerForks(u64, Result<Vec<Listing>, String>),
     ForkChanges(u64, String, Result<Vec<SourceChange>, String>),
-    SourcePaths(u64, Result<Vec<String>, String>),
-    SourceFile(u64, String, Result<String, String>),
+    /// A release's files, read from its objects (by release id).
+    SourceRelease(u64, String, Result<Arc<SourceFiles>, String>),
     /// What is installed, what was made here, a note, and whether the Store
     /// was asked about updates (the first, local reply was not).
     /// From load `u64` (an older load's late answer is dropped).
@@ -387,6 +387,8 @@ pub struct StoreWindow {
     show_trust_info: bool,
     source_paths: Option<Load<Vec<String>>>,
     source_file: Option<(String, Load<String>)>,
+    /// The last release whose files were read, by id: read once per release.
+    source_release: Option<(String, Arc<SourceFiles>)>,
     /// The folder of the release's files the table shows (`""` is the top).
     source_folder: String,
     source_generation: u64,
@@ -501,6 +503,7 @@ impl StoreWindow {
             show_trust_info: false,
             source_paths: None,
             source_file: None,
+            source_release: None,
             source_folder: String::new(),
             source_generation: 0,
             frame_kit: None,
@@ -1035,13 +1038,7 @@ impl StoreWindow {
         self.run(move |_| {
             Reply::Done(
                 install_pick(&source, kernel.as_ref(), &profile, &pick, updating)
-                    .map(|()| {
-                        if updating {
-                            format!("{} is updated.", pick.name)
-                        } else {
-                            format!("{} is installed.", pick.name)
-                        }
-                    })
+                    .map(|edits| installed_text(&pick.name, updating, &edits))
                     .unwrap_or_else(|error| error),
             )
         });
@@ -1202,11 +1199,17 @@ impl StoreWindow {
                 }
                 self.message = Some(result.unwrap_or_else(|error| error));
             }
-            Reply::SourcePaths(generation, result) if generation == self.source_generation => {
-                self.source_paths = Some(result.map_or_else(Load::Failed, Load::Ready));
-            }
-            Reply::SourceFile(generation, path, result) if generation == self.source_generation => {
-                self.source_file = Some((path, result.map_or_else(Load::Failed, Load::Ready)));
+            Reply::SourceRelease(generation, release, result)
+                if generation == self.source_generation =>
+            {
+                self.source_paths = Some(match result {
+                    Ok(files) => {
+                        let paths = files.keys().cloned().collect();
+                        self.source_release = Some((release, files));
+                        Load::Ready(paths)
+                    }
+                    Err(error) => Load::Failed(error),
+                });
             }
             Reply::Library(generation, mut items, yours, note, checked)
                 if generation == self.library_generation =>
@@ -1707,8 +1710,8 @@ fn install_pick(
     profile: &Path,
     pick: &Pick,
     updating: bool,
-) -> Result<(), String> {
-    store_install::install_from(
+) -> Result<Edits, String> {
+    let installed = store_install::install_from(
         source,
         kernel,
         profile,
@@ -1724,7 +1727,26 @@ fn install_pick(
     pm_compat_runner::host::rescan_all();
     pm_telemetry::store_installed(&pick.extension, !updating);
     crate::cloud::remember_install(profile, &pick.repo, Some(&pick.release));
-    Ok(())
+    Ok(installed.edits)
+}
+/// The message line after an install or update: what became of edits made
+/// on this Mac, in one sentence.
+fn installed_text(name: &str, updating: bool, edits: &Edits) -> String {
+    match edits {
+        _ if !updating => format!("{name} is installed."),
+        Edits::None => format!("{name} is updated."),
+        Edits::Kept => format!("{name} is updated, and your edits are kept."),
+        Edits::Clashed(files) => {
+            let files = match files.as_slice() {
+                [one] => one.clone(),
+                [one, two] => format!("{one} and {two}"),
+                more => format!("{} files", more.len()),
+            };
+            format!(
+                "{name} is updated. Your edits to {files} clashed with it, so they’re in History, one version back."
+            )
+        }
+    }
 }
 
 fn now_seconds() -> u64 {
@@ -1778,6 +1800,30 @@ pub(crate) fn publish_sign_in_message(service: bool, window: bool) -> (&'static 
     }
 }
 
+/// A release's files by path.
+type SourceFiles = std::collections::BTreeMap<String, Vec<u8>>;
+/// A release's files from its objects: every object must hash to its id, the
+/// tree must be whole, and the commit the one the Store names (when it does).
+fn source_files(frames: &[u8], commit: Option<&str>) -> Result<SourceFiles, String> {
+    let unreadable = || "Powermove couldn't read this release's files.".to_owned();
+    let release = pm_ext_history::Release::parse(frames).map_err(|_| unreadable())?;
+    if commit.is_some_and(|commit| release.imported.commit.to_string() != commit) {
+        return Err(unreadable());
+    }
+    Ok(release
+        .files()
+        .map_err(|_| unreadable())?
+        .into_iter()
+        .map(|(path, file)| (path, file.data))
+        .collect())
+}
+/// A file as text for its preview: UTF-8, up to 512 KB.
+fn source_text(bytes: &[u8]) -> Option<String> {
+    (bytes.len() <= 512 * 1024)
+        .then(|| std::str::from_utf8(bytes).ok())
+        .flatten()
+        .map(|text| text.trim_start_matches('\u{feff}').to_owned())
+}
 const GENERIC: &str = "Something went wrong. Try again.";
 const SIGNING: &str = "Installing from the Store isn't available in this build.";
 /// One folder of a release's files: its folders, then its files, each by
@@ -3311,16 +3357,18 @@ impl StoreWindow {
         self.message = Some("Updating extensions…".into());
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
-            let mut failures = Vec::new();
+            let mut notes = Vec::new();
             for pick in &picks {
-                if let Err(error) = install_pick(&source, kernel.as_ref(), &profile, pick, true) {
-                    failures.push(format!("{} — {error}", pick.name));
+                match install_pick(&source, kernel.as_ref(), &profile, pick, true) {
+                    Ok(Edits::None) => {}
+                    Ok(edits) => notes.push(installed_text(&pick.name, true, &edits)),
+                    Err(error) => notes.push(format!("{} — {error}", pick.name)),
                 }
             }
-            Reply::Done(if failures.is_empty() {
+            Reply::Done(if notes.is_empty() {
                 format!("Updated {} extensions.", picks.len())
             } else {
-                failures.join("\n")
+                notes.join("\n")
             })
         });
         cx.notify();
@@ -3954,7 +4002,7 @@ impl StoreWindow {
             );
         }
         if let Some(release) = latest.filter(|r| r.file_count.is_some_and(|n| n > 0)) {
-            let id = release.id.clone();
+            let (id, commit) = (release.id.clone(), release.commit.clone());
             let count = release.file_count.unwrap_or_default();
             let noun = if count == 1 { "File" } else { "Files" };
             facts.push(
@@ -3968,7 +4016,9 @@ impl StoreWindow {
                         "chevron.right",
                         false,
                     )
-                    .on_click(cx.listener(move |v, _, _, cx| v.open_source(&id, cx))),
+                    .on_click(
+                        cx.listener(move |v, _, _, cx| v.open_source(&id, commit.clone(), cx)),
+                    ),
                 )
                 .into_any_element(),
             );
@@ -3992,7 +4042,7 @@ impl StoreWindow {
         }
         // Read N Files turns the facts into the release's files, in place.
         let body = match (&self.source_paths, latest) {
-            (Some(paths), Some(release)) => self.source_rows(listing, &release.version, paths, cx),
+            (Some(paths), Some(_)) => self.source_rows(listing, paths, cx),
             _ => facts,
         };
         out.push(
@@ -4408,21 +4458,31 @@ impl StoreWindow {
             .children(popover)
     }
 
-    /// Shows the release's files in the listing's table.
-    fn open_source(&mut self, release: &str, cx: &mut Context<Self>) {
+    /// Shows the release's files in the listing's table. They come from
+    /// its objects, fetched once and checked: each object by its hash, and
+    /// the commit the Store names for the release.
+    fn open_source(&mut self, release: &str, commit: Option<String>, cx: &mut Context<Self>) {
         self.source_generation += 1;
         let generation = self.source_generation;
         let release = release.to_owned();
-        self.source_paths = Some(Load::Loading);
         self.source_folder.clear();
         self.transitions.swap(Swap::Rows, &self.tokens);
+        if let Some((_, files)) = self
+            .source_release
+            .as_ref()
+            .filter(|(id, _)| *id == release)
+        {
+            self.source_paths = Some(Load::Ready(files.keys().cloned().collect()));
+            cx.notify();
+            return;
+        }
+        self.source_paths = Some(Load::Loading);
         self.run(move |client| {
-            Reply::SourcePaths(
-                generation,
-                client
-                    .and_then(|mut c| c.source_paths(&release))
-                    .map_err(load_error),
-            )
+            let files = client
+                .and_then(|mut c| c.objects(&release))
+                .map_err(load_error)
+                .and_then(|frames| source_files(&frames, commit.as_deref()));
+            Reply::SourceRelease(generation, release, files.map(Arc::new))
         });
         cx.notify();
     }
@@ -4446,28 +4506,16 @@ impl StoreWindow {
     }
 
     /// Opens one of the release's files in place of About.
-    fn read_source(
-        &mut self,
-        listing: &Listing,
-        version: &str,
-        path: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn read_source(&mut self, path: String, cx: &mut Context<Self>) {
         self.source_generation += 1;
-        let generation = self.source_generation;
-        let (handle, slug, version) = (
-            listing.handle.clone(),
-            listing.slug.clone(),
-            version.to_owned(),
-        );
-        self.source_file = Some((path.clone(), Load::Loading));
+        let text = self
+            .source_release
+            .as_ref()
+            .and_then(|(_, files)| files.get(&path))
+            .and_then(|bytes| source_text(bytes))
+            .ok_or_else(|| "Powermove couldn't preview this file as text.".to_owned());
+        self.source_file = Some((path, text.map_or_else(Load::Failed, Load::Ready)));
         self.transitions.swap(Swap::Card, &self.tokens);
-        self.run(move |client| {
-            let result = client
-                .and_then(|mut c| c.source_text(&handle, &slug, &version, &path))
-                .map_err(|_| "Powermove couldn't preview this file as text.".into());
-            Reply::SourceFile(generation, path, result)
-        });
         cx.notify();
     }
 
@@ -4483,7 +4531,6 @@ impl StoreWindow {
     fn source_rows(
         &self,
         listing: &Listing,
-        version: &str,
         paths: &Load<Vec<String>>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -4581,10 +4628,7 @@ impl StoreWindow {
                         .child(name.to_owned()),
                 );
             let row = if file.is_some() {
-                let (listing, version) = (listing.clone(), version.to_owned());
-                row.on_click(cx.listener(move |v, _, _, cx| {
-                    v.read_source(&listing, &version, path.clone(), cx)
-                }))
+                row.on_click(cx.listener(move |v, _, _, cx| v.read_source(path.clone(), cx)))
             } else {
                 row.on_click(cx.listener(move |v, _, _, cx| v.open_source_folder(path.clone(), cx)))
             };
