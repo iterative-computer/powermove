@@ -5832,11 +5832,16 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
             perform(json!({"type":"extension.restore","id":"com.example.glow","version":bad}));
         assert!(!ok && platform.is_empty());
     }
-    // The versions the app read show on that extension only.
+    // The versions the app read show on that extension only, in a newer
+    // publication (the page keeps only newer ones).
+    backend.sync().unwrap();
+    let before = backend.native.settings_sequence;
     std::sync::Arc::make_mut(&mut backend.native.facts)["extensionHistory"] = json!({
         "id": "com.example.glow",
         "versions": [{"id": version, "summary": "Edited on this Mac"}],
     });
+    backend.sync().unwrap();
+    assert!(backend.native.settings_sequence > before);
     let publication = backend.settings_snapshot().unwrap();
     let history = |id: &str| {
         publication["extensions"]
