@@ -1337,8 +1337,12 @@ fn kinds_and_search_narrow_the_catalog() {
     view.update(cx, |v, cx| v.set_query("glow", cx));
     settle(&view, cx, "search", |v| cx_rows(v) == ["soft-glow"]);
     assert!(cx.debug_bounds("store-row-soft-glow").is_some());
+    assert!(cx.debug_bounds("store-count").is_some());
     view.update(cx, |v, cx| v.set_query("nothing like it", cx));
     settle(&view, cx, "no results", |v| cx_rows(v).is_empty());
+    // "No extensions found." says it: no "0 extensions" above it.
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-count").is_none());
 }
 fn cx_rows(v: &StoreWindow) -> Vec<String> {
     v.rows_for_tests()

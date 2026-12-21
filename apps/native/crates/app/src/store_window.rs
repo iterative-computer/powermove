@@ -5407,31 +5407,33 @@ impl StoreWindow {
             );
         kit.wash(action, kit::key(id), t.radius.md)
     }
-    /// The header's second row: how many the page lists, then (in the
-    /// catalogue) what kind it shows and its order, as Home's sort.
+    /// The header's second row: how many the page lists (nothing when the
+    /// empty state below already says so), then what kind it shows and its
+    /// order, as Home's sort.
     fn controls_row(&self, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
         let (c, m) = (&t.colors, &t.metrics);
-        let plural = |n: usize, one: &str, many: &str| {
-            format!("{n} {}", if n == 1 { one } else { many })
-        };
-        let count = plural(self.display_listings().len(), "extension", "extensions");
+        let listed = self.display_listings().len();
+        let count = format!("{listed} {}", if listed == 1 { "extension" } else { "extensions" });
         let mut row = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(t.space.md))
             .h(px(m.control))
-            .child(
-                div()
-                    .id("store-count")
-                    .flex_none()
-                    .text_role(t, Text::Body)
-                    .font_features(kit::tabular())
-                    .text_color(rgb(c.muted))
-                    .aria_label(count.clone())
-                    .child(count),
-            )
+            .when(listed > 0, |row| {
+                row.child(
+                    div()
+                        .id("store-count")
+                        .debug_selector(|| "store-count".into())
+                        .flex_none()
+                        .text_role(t, Text::Body)
+                        .font_features(kit::tabular())
+                        .text_color(rgb(c.muted))
+                        .aria_label(count.clone())
+                        .child(count),
+                )
+            })
             .child(div().flex_1());
         {
             let kind = self.kind_filter.map_or("All Kinds", |i| KINDS[i].1);
