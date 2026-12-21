@@ -4052,7 +4052,7 @@ impl StoreWindow {
             .flex()
             .items_center()
             .gap(px(t.space.md))
-            .min_h(px(m.form_row + t.space.md))
+            .min_h(px(m.control + t.space.sm))
             .px(px(t.space.lg))
             .child(self.kit().symbol(symbol, m.symbol_inline, Weight::Regular, tint))
             .child(
