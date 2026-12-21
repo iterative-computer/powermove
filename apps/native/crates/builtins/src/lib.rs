@@ -13,7 +13,7 @@ pub use agent_host::NoticeSink;
 mod agent_tasks;
 mod chrome;
 mod confined;
-pub use confined::StoreAdmission;
+pub use confined::{StoreAdmission, V4_COMMAND, V4_TOOL};
 mod cut_review;
 pub use agent_host::AgentCarry;
 pub use models::APPLICATION_AGENT_STORE;
@@ -378,11 +378,22 @@ pub struct Builtins {
     store_admission: Mutex<Option<StoreAdmissions>>,
 }
 type StoreAdmissions = Arc<dyn Fn(&str) -> Option<StoreAdmission> + Send + Sync>;
+/// How an extension's web `fetch()` reaches the network: `true` for a Store
+/// extension, which reaches public HTTPS hosts only (`set_fetch`).
+pub type WebFetch = Arc<
+    dyn Fn(FetchRequest, bool, Cancellation) -> Result<Box<dyn pm_runtime_v8::HostRequest>>
+        + Send
+        + Sync,
+>;
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
 struct Broker {
     /// Third-party v4 surface extensions mounted in this window.
     extensions: Mutex<std::collections::BTreeSet<String>>,
+    /// Those of them from the Store, running confined.
+    confined: Mutex<std::collections::BTreeSet<String>>,
+    /// Extensions' web `fetch()`; none refuses it.
+    web_fetch: Mutex<Option<WebFetch>>,
     project: String,
     application: bool,
     kernel: KernelHandle,
@@ -1897,6 +1908,8 @@ impl Builtins {
         agent.set_wake(wake.clone());
         let broker = Arc::new(Broker {
             extensions: Default::default(),
+            confined: Default::default(),
+            web_fetch: Default::default(),
             project: project.into(),
             application,
             kernel,
@@ -2258,6 +2271,23 @@ impl Builtins {
     ) {
         *self.store_admission.shared() = Some(Arc::new(admission));
     }
+    /// How extensions' web `fetch()` reaches the network. A local extension
+    /// keeps full freedom; a Store one's calls pass its grants first
+    /// (`network`) and are asked for public HTTPS only. Built-in panels
+    /// never fetch.
+    pub fn set_fetch(
+        &self,
+        fetch: impl Fn(FetchRequest, bool, Cancellation) -> Result<Box<dyn pm_runtime_v8::HostRequest>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.broker.web_fetch.shared() = Some(Arc::new(fetch));
+    }
+    /// Whether `panel` is a Store extension running confined.
+    pub fn is_confined(&self, panel: &str) -> bool {
+        self.broker.confined.shared().contains(panel)
+    }
     /// A third-party v4 extension: its own isolate, the same host and native
     /// surface path as a built-in, and a module graph from the native compiler.
     /// `hot` is what the previous version left in `api.hot.data` (`hot()`).
@@ -2280,17 +2310,17 @@ impl Builtins {
                 .as_ref()
                 .and_then(|admission| admission(id))
                 .ok_or(Error::Invalid("Store extension is not admitted"))?;
-            let confinement: Confinement = Arc::new(move |operation, input| {
-                match confined::member(operation, input)? {
-                    Some(member) => admission(&member),
-                    None => Ok(()),
-                }
-            });
+            let guard = confined::Guard::new(id, admission);
+            let confinement: Confinement =
+                Arc::new(move |operation, input| guard.check(operation, input));
             Some(confinement)
         } else {
             None
         };
         self.broker.extensions.shared().insert(id.into());
+        if confinement.is_some() {
+            self.broker.confined.shared().insert(id.into());
+        }
         let realm = match confinement {
             Some(confinement) => {
                 self.pool
@@ -2302,6 +2332,7 @@ impl Builtins {
         }
         .inspect_err(|_| {
             self.broker.extensions.shared().remove(id);
+            self.broker.confined.shared().remove(id);
         })?;
         let _bundle = realm.eval(BUNDLE)?;
         let ticket = realm.eval(format!(
@@ -2325,6 +2356,7 @@ impl Builtins {
             realm.close();
         }
         self.broker.extensions.shared().remove(id);
+        self.broker.confined.shared().remove(id);
         // Its surface and router go too; a late call from it is a stale generation.
         self.broker.forget_effects(id);
         self.broker.remove_entry(id);
@@ -4765,15 +4797,24 @@ impl Broker {
     }
 }
 impl HostProxy for Broker {
+    /// An extension's web `fetch()`. A Store extension's reached here past its
+    /// grants (`network`, op `fetch`).
     fn fetch(
         &self,
-        _: &Generation,
-        _: FetchRequest,
-        _: Cancellation,
+        generation: &Generation,
+        request: FetchRequest,
+        cancel: Cancellation,
     ) -> Result<Box<dyn pm_runtime_v8::HostRequest>> {
-        Err(Error::Host(
-            "built-in network access requires service permission".into(),
-        ))
+        let panel = self.panel(generation)?;
+        let fetch = self.web_fetch.shared().clone();
+        match fetch {
+            Some(fetch) if builtin_panel(panel).is_none() => {
+                fetch(request, self.confined.shared().contains(panel), cancel)
+            }
+            _ => Err(Error::Host(
+                "built-in network access requires service permission".into(),
+            )),
+        }
     }
     fn console(&self, _: &Generation, level: &str, message: &str) {
         self.report(format!("{level}: {message}"));

@@ -408,15 +408,87 @@ fn run_fetch(input: &Value) -> Result<Value, String> {
     if body.len() > MAX_READ_BYTES {
         return Err("Response body exceeded 16 MiB limit".into());
     }
-    let text = String::from_utf8_lossy(&body).into_owned();
-    Ok(json!({
+    Ok(fetch_reply(status, &status_text, headers, &body))
+}
+
+fn fetch_reply(status: u16, status_text: &str, headers: Map<String, Value>, body: &[u8]) -> Value {
+    json!({
         "ok": (200..300).contains(&status),
         "status": status,
         "statusText": status_text,
         "headers": headers,
-        "text": text,
-        "bodyBase64": BASE64.encode(&body),
-    }))
+        "text": String::from_utf8_lossy(body),
+        "bodyBase64": BASE64.encode(body),
+    })
+}
+
+/// A Store extension's `net.fetch`, held to the rules its v1–3 code has
+/// (`net::Reach::Public`): public HTTPS hosts only, at the request and at every
+/// redirect hop, never this Mac, its network or a link-local address, and the
+/// 16 MiB cap kept while the body arrives.
+pub fn run_public_fetch(input: &Value) -> Result<Value, String> {
+    use pm_compat_runner::net::{Reach, send};
+    let url = input["url"].as_str().ok_or("net.fetch needs a url")?;
+    let timeout_ms = input["timeoutMs"]
+        .as_u64()
+        .map(|ms| ms.clamp(1000, 120_000))
+        .unwrap_or(30_000);
+    let headers = input["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .filter(|(name, value)| !(name.contains(['\r', '\n']) || value.contains(['\r', '\n'])))
+        .collect();
+    let body = match input["bodyBase64"].as_str() {
+        Some(b64) => BASE64.decode(b64).map_err(|e| e.to_string())?,
+        None => input["body"]
+            .as_str()
+            .unwrap_or_default()
+            .as_bytes()
+            .to_vec(),
+    };
+    let response = send(
+        pm_runtime_v8::FetchRequest {
+            url: url.to_owned(),
+            method: input["method"]
+                .as_str()
+                .unwrap_or("GET")
+                .to_ascii_uppercase(),
+            headers,
+            body,
+            max_response_bytes: MAX_READ_BYTES,
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms),
+        },
+        Reach::Public,
+    )
+    .map_err(|error| match error {
+        pm_runtime_v8::Error::Host(message) => message,
+        pm_runtime_v8::Error::Quota(_) => "Response body exceeded 16 MiB limit".into(),
+        other => other.to_string(),
+    })?;
+    let headers = response
+        .headers
+        .into_iter()
+        .map(|(name, value)| (name.to_lowercase(), json!(value)))
+        .collect();
+    Ok(fetch_reply(response.status, "", headers, &response.body))
+}
+
+/// Extensions' web `fetch()` (`pm_builtins::Builtins::set_fetch`): a local
+/// extension's goes anywhere; a Store extension's, past its `network` grant,
+/// only to public HTTPS hosts, as its `net.fetch` does.
+pub fn web_fetch(
+    request: pm_runtime_v8::FetchRequest,
+    confined: bool,
+    cancel: pm_runtime_v8::Cancellation,
+) -> pm_runtime_v8::Result<Box<dyn pm_runtime_v8::HostRequest>> {
+    use pm_compat_runner::net::{Reach, fetch};
+    fetch(
+        request,
+        if confined { Reach::Public } else { Reach::Open },
+        cancel,
+    )
 }
 
 fn run_exec(input: &Value) -> Result<Value, String> {
@@ -612,5 +684,80 @@ mod tests {
         assert_eq!(out["code"], 0);
         assert_eq!(out["stdout"], "hello\n");
         assert_eq!(out["timedOut"], false);
+    }
+
+    /// One reply from a loopback server, and whether anything connected.
+    fn serve_once() -> (u16, std::thread::JoinHandle<bool>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream.set_nonblocking(false).unwrap();
+                    let _ = stream.read(&mut [0; 2048]);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong",
+                    );
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        });
+        (port, server)
+    }
+
+    /// A Store extension's `net.fetch` keeps v1–3's rules: never this Mac or
+    /// a private address, before anything connects.
+    #[test]
+    fn a_store_extensions_net_fetch_reaches_public_https_only() {
+        let (port, server) = serve_once();
+        for url in [
+            format!("http://127.0.0.1:{port}/"),
+            format!("https://127.0.0.1:{port}/"),
+            "https://192.168.1.1/".to_owned(),
+            "https://10.0.0.1/".to_owned(),
+            "https://169.254.169.254/latest/meta-data".to_owned(),
+        ] {
+            let refused = run_public_fetch(&json!({ "url": url })).unwrap_err();
+            assert!(
+                refused.contains("Extensions cannot reach"),
+                "{url}: {refused}"
+            );
+        }
+        assert!(!server.join().unwrap(), "a refused fetch connected");
+    }
+
+    /// The web's `fetch()`: a local extension reaches this Mac; a Store one
+    /// (`confined`) does not.
+    #[test]
+    fn store_and_local_web_fetch_take_their_own_reach() {
+        let request = |url: String| pm_runtime_v8::FetchRequest {
+            url,
+            method: "GET".into(),
+            headers: vec![],
+            body: vec![],
+            max_response_bytes: 1024,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+        let settle = |mut request: Box<dyn pm_runtime_v8::HostRequest>| loop {
+            if let Some(result) = request.poll() {
+                break result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let (port, server) = serve_once();
+        let url = format!("http://127.0.0.1:{port}/ping");
+        let confined = settle(web_fetch(request(url.clone()), true, Default::default()).unwrap());
+        assert!(
+            matches!(&confined, Err(pm_runtime_v8::Error::Host(m)) if m.contains("Extensions cannot reach")),
+            "{confined:?}"
+        );
+        let local = settle(web_fetch(request(url), false, Default::default()).unwrap()).unwrap();
+        assert_eq!((local.status, &local.body[..]), (200, &b"pong"[..]));
+        assert!(server.join().unwrap());
     }
 }

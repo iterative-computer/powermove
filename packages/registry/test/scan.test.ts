@@ -94,11 +94,15 @@ test('apiVersion 4 members need the permissions their confined runtime checks', 
     'index.tsx:2 and 2 more places need the clipboard, project:write, full-access permissions, which manifest.json doesn\'t declare. Add `permissions: ["clipboard", "project:write", "full-access"]` to manifest.json.'
   );
 });
-test('the v4 table names every permission but assets, and no member twice', async () => {
-  const table = (await import('../src/v4-permissions.json')).default as Record<string, string[] | string>;
-  const members = Object.entries(table).filter(([key]) => key !== '$comment').flatMap(([, list]) => list as string[]);
+test('the v4 table names every permission but assets, and no member or op twice', async () => {
+  const { $comment: _, ops, ...lists } = (await import('../src/v4-permissions.json')).default;
+  const members: string[] = Object.values(lists).flat();
   expect(new Set(members).size).toBe(members.length);
-  expect(Object.keys(table).filter((key) => key !== '$comment').sort()).toEqual(['clipboard', 'full-access', 'network', 'none', 'project:write']);
+  expect(Object.keys(lists).sort()).toEqual(['clipboard', 'full-access', 'network', 'project:write']);
+  // `ops` is the confined runtime's exact allowlist, under the same permissions plus `none`.
+  const allowlist: string[] = Object.values(ops).flat();
+  expect(new Set(allowlist).size).toBe(allowlist.length);
+  expect(Object.keys(ops).sort()).toEqual(['clipboard', 'full-access', 'network', 'none', 'project:write']);
 });
 test('secrets in TSX are scanned', () => {
   expect(scanText('panel.tsx', `const key = '${samples.github_token}'`).some((f) => f.kind === 'github_token')).toBe(true);

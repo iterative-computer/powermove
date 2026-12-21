@@ -5824,6 +5824,7 @@ dependencies = [
  "pm-runtime-v8",
  "pm-scene3d",
  "pm-services",
+ "pm-store-host",
  "pm-surface",
  "pm-telemetry",
  "pm-text",
