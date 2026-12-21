@@ -418,7 +418,7 @@ impl Controller {
             .sheet(&window)
         });
         let (kernel, profile) = (self.kernel.clone(), self.profile.clone());
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             if let Some(rx) = rx {
                 if rx.recv().await != Ok(Some(true)) {
                     return;
@@ -458,6 +458,8 @@ impl Controller {
                     drop(rx);
                 });
             }
+            // Settings lists what the kernel now says: a deleted one goes.
+            let _ = this.update(cx, |v, cx| v.update_builtins(cx));
         })
         .detach();
     }
