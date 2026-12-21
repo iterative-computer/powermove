@@ -638,6 +638,15 @@ impl StoreWindow {
         window.load_library();
         window
     }
+    /// Back to the Store from elsewhere (an editor, Finder, Settings): what
+    /// is on this Mac may have changed, so its pages read it again, and an
+    /// owner page offers Publish Update for an edit made meanwhile.
+    pub(crate) fn returned(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Extensions && self.busy.is_none() && self.publishing.is_none() {
+            self.load_library();
+            cx.notify();
+        }
+    }
     /// The window's tokens now (Settings › Appearance switched while the
     /// Store was open): its page, sidebar and search field follow.
     pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<Self>) {
@@ -2515,7 +2524,7 @@ impl StoreWindow {
         }
     }
 
-    fn known_listings(&self) -> Vec<Listing> {
+    pub(crate) fn known_listings(&self) -> Vec<Listing> {
         let shelves = match &self.shelves {
             Load::Ready(shelves) => shelves.as_slice(),
             _ => &[],

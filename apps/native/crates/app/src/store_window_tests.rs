@@ -3004,3 +3004,52 @@ fn a_pinned_permissions_popover_closes_on_a_click_elsewhere() {
     click(cx, "store-about");
     assert!(cx.debug_bounds("store-trust-popover").is_none(), "closed");
 }
+
+/// Back from an editor or Finder: the page that is open reads this Mac again
+/// (an edit made meanwhile shows without leaving the page), and a busy
+/// Store doesn't.
+#[::core::prelude::v1::test]
+fn returning_to_the_store_reads_this_mac_again() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
+    settle(&view, cx, "made by you", |v| matches!(v.library, Load::Ready(_)));
+    let folder = profile.join("extensions/made-elsewhere");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"made-elsewhere","name":"Made Elsewhere","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    view.update(cx, |v, cx| v.returned(cx));
+    settle(&view, cx, "made by you", |v| {
+        v.yours.iter().any(|item| item.id == "made-elsewhere")
+    });
+    shown(cx, "store-yours-made-elsewhere");
+}
+
+/// The publish preview's row counts the listing's installs when it updates
+/// one, and none before the first release.
+#[::core::prelude::v1::test]
+fn the_publish_preview_counts_the_listings_installs() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "catalogue", |v| {
+        v.known_listings().iter().any(|l| l.repo_id == TALLY_REPO)
+    });
+    let (coordinate, count) = view.read_with(cx, |v, _| {
+        let tally = v
+            .known_listings()
+            .into_iter()
+            .find(|l| l.repo_id == TALLY_REPO)
+            .unwrap();
+        (tally.coordinate(), tally.install_count)
+    });
+    assert!(count > 0);
+    assert_eq!(view.read_with(cx, |v, _| v.published_installs(&coordinate)), count);
+    assert_eq!(view.read_with(cx, |v, _| v.published_installs("mara/never-published")), 0);
+}
