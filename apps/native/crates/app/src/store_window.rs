@@ -5136,13 +5136,19 @@ impl StoreWindow {
         }
         self.source_paths = Some(Load::Loading);
         let profile = self.services.profile.clone();
+        let origin = self.services.source.as_ref().map(|source| source.origin);
         self.run(move |client| {
+            // Its git objects; else the copy installed here; else, on a
+            // Store that doesn't send objects, its archive checked against
+            // the registry's record.
             let files = client
                 .and_then(|mut c| c.objects(&release))
                 .map_err(load_error)
                 .and_then(|frames| source_files(&frames, commit.as_deref()))
                 .or_else(|error| {
-                    installed_source(&profile, &here, &release, commit.as_deref()).ok_or(error)
+                    installed_source(&profile, &here, &release, commit.as_deref())
+                        .or_else(|| store_install::archived_files(origin?, &release).ok())
+                        .ok_or(error)
                 });
             Reply::SourceRelease(generation, release, files.map(Arc::new))
         });

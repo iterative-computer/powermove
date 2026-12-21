@@ -6172,6 +6172,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
+ "flate2",
  "icu_collator",
  "image",
  "libc",
@@ -6188,12 +6189,14 @@ dependencies = [
  "pm-runtime-v8",
  "pm-scene3d",
  "pm-shell",
+ "pm-store-host",
  "pm-text",
  "png",
  "regex",
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
 ]
 

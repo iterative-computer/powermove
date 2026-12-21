@@ -1313,18 +1313,10 @@ pub fn install_from(
     }
     let signed: SignedRelease = serde_json::from_slice(&envelope.body)
         .map_err(|_| Error::Invalid("Store signed envelope"))?;
-    let archive = net::get_within(
-        origin,
-        &format!("{base}/v1/store/releases/{release_id}/tar?api={STORE_API}"),
-        MAX_ARCHIVE,
-        120,
-    ).map_err(unreachable_store)?;
-    if archive.status != 200 {
-        return Err(Error::Host("The release archive is unavailable.".into()));
-    }
+    let archive = fetch_archive(origin, release_id)?;
     let verified = pm_store_host::artifact::verify(
         &signed,
-        &archive.body,
+        &archive,
         trust,
         pm_store_host::artifact::Limits::default(),
     )
@@ -1370,6 +1362,49 @@ fn release_record(origin: &'static str, release: &str) -> Result<serde_json::Val
         1 << 20,
         30,
     ).map_err(unreachable_store)?)
+}
+/// A release's archive as the Store sends it; the caller checks it.
+fn fetch_archive(origin: &'static str, release: &str) -> Result<Vec<u8>> {
+    let base = origin.trim_end_matches('/');
+    let archive = net::get_within(
+        origin,
+        &format!("{base}/v1/store/releases/{release}/tar?api={STORE_API}"),
+        MAX_ARCHIVE,
+        120,
+    )
+    .map_err(unreachable_store)?;
+    if archive.status != 200 {
+        return Err(Error::Host("The release archive is unavailable.".into()));
+    }
+    Ok(archive.body)
+}
+/// A release's files read from its archive, for a Store that doesn't send
+/// git objects: held to the registry's record of the release (archive hash,
+/// tree and manifest id) as installing it is. Only its files are read, so
+/// nothing is claimed about who published it.
+pub fn archived_files(
+    origin: &'static str,
+    release: &str,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    use pm_store_host::{
+        artifact::{Limits, RegistryRelease},
+        identity::ExtensionId,
+    };
+    if !uuid(release) {
+        return Err(Error::Invalid("Store release id"));
+    }
+    let record = release_record(origin, release)?;
+    let registry = RegistryRelease {
+        release_id: release.to_owned(),
+        extension: ExtensionId::new(text(&record["manifest"], "id")).map_err(|_| mismatch())?,
+        publisher: "store".into(),
+        tar_sha256: text(&record, "tarSha256"),
+        tree_sha: text(&record, "treeSha"),
+    };
+    let archive = fetch_archive(origin, release)?;
+    let verified = pm_store_host::artifact::admit_registry(&registry, &archive, Limits::default())
+        .map_err(refusal)?;
+    Ok(verified.files().clone())
 }
 /// A release's git objects as the Store sends them (`None`: this Store
 /// doesn't serve them).
@@ -1457,18 +1492,9 @@ fn install_registered(
     let Some(frames) = fetch_objects(origin, request.release)? else {
         // Until the Store's `/objects` route has shipped (then this goes):
         // the archive, as before; the background pass links it later.
-        let archive = net::get_within(
-            origin,
-            &format!("{base}/v1/store/releases/{}/tar?api={STORE_API}", request.release),
-            MAX_ARCHIVE,
-            120,
-        ).map_err(unreachable_store)?;
-        if archive.status != 200 {
-            return Err(Error::Host("The release archive is unavailable.".into()));
-        }
-        let verified =
-            pm_store_host::artifact::admit_registry(&record, &archive.body, Limits::default())
-                .map_err(refusal)?;
+        let archive = fetch_archive(origin, request.release)?;
+        let verified = pm_store_host::artifact::admit_registry(&record, &archive, Limits::default())
+            .map_err(refusal)?;
         if verified.manifest().version != request.version {
             return Err(mismatch());
         }

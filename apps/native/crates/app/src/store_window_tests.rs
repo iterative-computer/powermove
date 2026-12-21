@@ -1656,6 +1656,24 @@ fn a_store_without_release_objects_still_installs_from_its_archive() {
     shown(cx, "store-folder-shaders");
 }
 
+/// A release not installed here, on a Store that doesn't send git objects,
+/// still shows its files: read from its archive, held to the registry's
+/// record of it.
+#[::core::prelude::v1::test]
+fn a_release_on_a_store_without_objects_shows_its_files_from_its_archive() {
+    let f = fixture_with(Arc::new(Mutex::new(Account {
+        no_objects: true,
+        ..Account::default()
+    })));
+    let mut cx = TestAppContext::single();
+    let (_view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    click(cx, "store-source-toggle");
+    shown(cx, "store-folder-shaders");
+}
+
 /// PM-435: a Library card that just runs has its switch in the corner and
 /// turns the extension off and on without uninstalling it; its "…" menu has
 /// v1.2.0's rest (Check for Updates, Show in Finder, Uninstall…).

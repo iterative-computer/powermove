@@ -131,6 +131,10 @@ impl VerifiedRelease {
     pub fn file(&self, path: &str) -> Option<&[u8]> {
         self.files.get(path).map(Vec::as_slice)
     }
+    /// Every file, by its exact virtual path.
+    pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.files
+    }
 }
 
 pub fn verify(
