@@ -5760,7 +5760,7 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
                     version: "1.0.0".into(),
                     source: pm_model::json::parse(
                         r#"{"hostRecord":{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Uncaught Error: ctx.fs is not available\\\")\")"}},
-                            "storeHostV1":{"active":{"manifest":{"name":"Store Glow","contributes":["keybindings","palette"]}}}}"#,
+                            "storeHostV1":{"active":{"manifest":{"name":"Store Glow","description":"Glows on cue.","contributes":["keybindings","palette"]}}}}"#,
                     )
                     .unwrap(),
                 }),
@@ -5801,6 +5801,10 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
     assert_eq!(store["name"], "Store Glow");
     assert_eq!(store["includes"], json!(["Shortcuts", "Command palette"]));
     assert_eq!(store["attentionError"], "ctx.fs is not available.");
+    // Its row shows the Store's picture of it and what its release says it does.
+    assert_eq!(store["store"], true);
+    assert_eq!(store["about"], "Glows on cue.");
+    assert_eq!(listed("com.example.glow")["store"], false);
     // Its folder can't be reached (an unmounted volume): listed, and said so.
     assert_eq!(
         listed("com.example.away")["about"],

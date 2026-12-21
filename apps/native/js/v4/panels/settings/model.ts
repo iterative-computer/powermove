@@ -78,6 +78,8 @@ export interface Extension {
    * ("Waiting for your OK to use the clipboard"): Allow… asks. */
   waiting?: string | null;
   source: "Built in" | "Installed" | "AI-created" | "Custom" | `From project ${string}`;
+  /** Installed from the Store: its row shows the Store's picture of it. */
+  store?: boolean;
   enabled: boolean;
   about: string;
   includes: string[];

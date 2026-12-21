@@ -1066,7 +1066,15 @@ impl Backend {
                 let about = if missing {
                     "Unavailable: its folder can't be reached.".to_owned()
                 } else {
-                    text("about").unwrap_or_default()
+                    // Before any window ran it, the admitted release says what it does.
+                    text("about")
+                        .or_else(|| {
+                            slot_manifest
+                                .and_then(|manifest| manifest.get("description"))
+                                .and_then(pm_model::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default()
                 };
                 let replaces = host
                     .and_then(|h| h.get("replaces"))
@@ -1094,6 +1102,8 @@ impl Backend {
                     // A D11 Stop turns it off for this run, not in the saved choice.
                     "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
                     "isFork":is_fork,"replaces":replaces,
+                    // From the Store: its row shows the Store's picture of it.
+                    "store":slot_manifest.is_some(),
                     "attention":attention,
                     // Access its files ask for that the person hasn't
                     // allowed, as the window that tried to start it said.

@@ -596,6 +596,31 @@ test("an extension waiting on the person's OK says so and asks with Allow…", a
   root.dispose();
   f.model.dispose();
 });
+test("a Store extension's row shows the Store's picture of it and what it does, else who made it", async () => {
+  const f = fixture({
+    extensions: [
+      { ...extension(), type: "Effects", store: true, about: "Adds a note layer at the playhead.", author: "@mara" },
+      { ...extension(), id: "fixture-1", name: "Quiet", type: "Effects", store: true, about: "", author: "@mara" },
+      { ...extension(), id: "fixture-2", name: "Local", type: "Effects", author: "You", source: "Custom" },
+    ],
+  });
+  f.model.show();
+  f.model.select("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
+  f.model.viewport("Effects", 0, 10);
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const nodes = root.inspect().nodes;
+  const row = (id: string) => nodes.find((node: any) => node.props?.id === `settings.extension.${id}`) as any;
+  expect(row("fixture-0").props.metadata.extensionArt).toBe("fixture-0");
+  expect(row("fixture-2").props.metadata.extensionArt).toBeUndefined();
+  const text = JSON.stringify(nodes);
+  expect(text).toContain("Adds a note layer at the playhead.");
+  expect(text).not.toContain("@mara · Installed");
+  expect(text).toContain("You · Custom");
+  root.dispose();
+  f.model.dispose();
+});
 test("an extension's row turns it on or off with its own switch, without opening its page", async () => {
   const f = fixture({
     extensions: [

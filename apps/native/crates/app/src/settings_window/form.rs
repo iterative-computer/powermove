@@ -1753,11 +1753,35 @@ fn extension_badge_colors(category: &str) -> (u32, u32) {
     }
 }
 
+/// A Store extension's tile: the Store's own generated picture for it
+/// (`store_window::art` of its id), a diagonal ramp of two hues.
+fn store_art_tile(mtm: objc2::MainThreadMarker, seed: &str, radius: f64) -> Retained<NSView> {
+    let (from, to) = crate::store_window::art(seed);
+    let stop = |rgb: u32| -> Retained<objc2::runtime::AnyObject> {
+        let color = native_color(rgb).CGColor();
+        unsafe { Retained::retain((&*color as *const _ as *mut objc2::runtime::AnyObject).cast()) }
+            .unwrap()
+    };
+    let gradient = objc2_quartz_core::CAGradientLayer::new();
+    unsafe { gradient.setColors(Some(&NSArray::from_retained_slice(&[stop(from), stop(to)]))) };
+    // 135°, as the Store draws it: top left to bottom right.
+    gradient.setStartPoint(NSPoint::new(0., 1.));
+    gradient.setEndPoint(NSPoint::new(1., 0.));
+    gradient.setCornerRadius(radius);
+    gradient.setMasksToBounds(true);
+    let view = NSView::new(mtm);
+    view.setLayer(Some(&gradient));
+    view.setWantsLayer(true);
+    view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view
+}
+
 fn extension_badge_container(
     mtm: objc2::MainThreadMarker,
     letter: &str,
     category: &str,
     hero: bool,
+    art: Option<&str>,
     body: &NSView,
     inset: f64,
 ) -> Retained<NSView> {
@@ -1776,6 +1800,13 @@ fn extension_badge_container(
 
     let container = NSView::new(mtm);
     container.setTranslatesAutoresizingMaskIntoConstraints(false);
+    if let Some(seed) = art {
+        let tile = store_art_tile(mtm, seed, radius);
+        container.addSubview(&tile);
+        container.addSubview(body);
+        constraints(&tile_constraints(&tile, &container, body, side, gap, inset));
+        return container;
+    }
 
     let tile = NSBox::new(mtm);
     tile.setBoxType(NSBoxType::Custom);
@@ -1811,6 +1842,21 @@ fn extension_badge_container(
         label
             .centerYAnchor()
             .constraintEqualToAnchor(&content.centerYAnchor()),
+    ]);
+    constraints(&tile_constraints(&tile, &container, body, side, gap, inset));
+    container
+}
+
+/// A badge's tile at the row's leading inset, its text after it.
+fn tile_constraints(
+    tile: &NSView,
+    container: &NSView,
+    body: &NSView,
+    side: f64,
+    gap: f64,
+    inset: f64,
+) -> [Retained<NSLayoutConstraint>; 8] {
+    [
         tile.leadingAnchor()
             .constraintEqualToAnchor_constant(&container.leadingAnchor(), inset),
         tile.widthAnchor().constraintEqualToConstant(side),
@@ -1825,8 +1871,7 @@ fn extension_badge_container(
             .constraintEqualToAnchor(&container.topAnchor()),
         body.bottomAnchor()
             .constraintEqualToAnchor(&container.bottomAnchor()),
-    ]);
-    container
+    ]
 }
 
 struct FastRowState {
@@ -2306,10 +2351,10 @@ impl Row {
     fn new(
         mtm: objc2::MainThreadMarker,
         agent_app: Option<&str>,
-        extension_badge: Option<(&str, &str, bool)>,
+        extension_badge: Option<(&str, &str, bool, Option<&str>)>,
         app_icon: agent_app_icons::AppIcon,
     ) -> Self {
-        let (padding, gap, line_height) = if let Some((_, _, hero)) = extension_badge {
+        let (padding, gap, line_height) = if let Some((_, _, hero, _)) = extension_badge {
             let space = pm_shell::scale().space;
             if hero {
                 (row_inset(), space.md as f64, 32.)
@@ -2342,8 +2387,8 @@ impl Row {
             .heightAnchor()
             .constraintGreaterThanOrEqualToConstant(line_height)
             .setActive(true);
-        let leading_container = if let Some((letter, category, hero)) = extension_badge {
-            extension_badge_container(mtm, letter, category, hero, &body.stack, row_inset())
+        let leading_container = if let Some((letter, category, hero, art)) = extension_badge {
+            extension_badge_container(mtm, letter, category, hero, art, &body.stack, row_inset())
         } else {
             agent_app_icons::LeadingIcon::new(
                 mtm,
@@ -3414,6 +3459,7 @@ impl Render<'_, '_> {
                         letter,
                         meta["extensionCategory"].as_str().unwrap_or(""),
                         meta["extensionHero"].as_bool().unwrap_or(false),
+                        meta["extensionArt"].as_str(),
                     )
                 });
                 Widget::Row(Row::new(

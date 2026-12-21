@@ -655,7 +655,10 @@ function ExtensionRows({
             }}
           >
             {rows.slice(...range).map((item) => {
-              const subtitle = [item.author, item.source].filter(Boolean).join(" · ");
+              // A Store extension says what it does, else who made it.
+              const subtitle = item.store
+                ? item.about || item.author || ""
+                : [item.author, item.source].filter(Boolean).join(" · ");
               const badge = item.name.trim().slice(0, 1).toUpperCase() || "E";
               return (
                 <div
@@ -667,6 +670,7 @@ function ExtensionRows({
                     settingsLayout: "row",
                     extensionBadge: badge,
                     extensionCategory: category,
+                    ...(item.store ? { extensionArt: item.id } : {}),
                   }}
                 >
                   <UI.PushButton
@@ -751,6 +755,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               extensionBadge: detailBadge,
               extensionCategory: detail.type,
               extensionHero: true,
+              ...(detail.store ? { extensionArt: detail.id } : {}),
             }}
           >
             <RowCopy title={detail.name} detail={detailMeta || undefined} />
