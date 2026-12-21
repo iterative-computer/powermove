@@ -3773,8 +3773,8 @@ impl StoreWindow {
                         .child(about.clone()),
                 )
             });
-        // What's New: the version and date as a quiet line over the notes;
-        // the history opens under it.
+        // What's New: the latest notes (its version and date are in the
+        // strip), and a quiet way into the older ones.
         let whats_new = latest.map(|release| {
             let history = self
                 .inline_action(
@@ -3789,6 +3789,7 @@ impl StoreWindow {
                     } else {
                         "chevron.down"
                     },
+                    true,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.show_versions = !v.show_versions;
@@ -3799,10 +3800,10 @@ impl StoreWindow {
                 .child(self.release_note(release, true));
             if self.show_versions {
                 for older in detail.releases.iter().filter(|r| r.id != release.id) {
-                    section = section.child(self.release_note(older, false).pt(px(t.space.md)));
+                    section = section.child(self.release_note(older, false).pt(px(t.space.lg)));
                 }
             }
-            section.child(history.mt(px(t.space.xs)))
+            section.child(history.mt(px(t.space.sm)))
         });
         // Information: a label column and a value column.
         let mut info: Vec<AnyElement> = Vec::new();
@@ -3847,6 +3848,7 @@ impl StoreWindow {
                         "store-source-toggle",
                         label,
                         if open { "chevron.up" } else { "chevron.right" },
+                        false,
                     )
                     .on_click(cx.listener(move |v, _, _, cx| v.toggle_source(&id, cx))),
                 )
@@ -3860,7 +3862,7 @@ impl StoreWindow {
             info.push(
                 self.info_cell(
                     "Setup values",
-                    self.inline_action("store-setup", "Set Up…".into(), "chevron.right")
+                    self.inline_action("store-setup", "Set Up…".into(), "chevron.right", false)
                         .on_click(cx.listener(move |v, _, window, cx| {
                             v.setup_values(&item, &declarations, window, cx);
                         })),
@@ -3871,33 +3873,25 @@ impl StoreWindow {
         let information = self
             .page_section("Information")
             .child(div().flex().flex_col().gap(px(t.space.xs)).children(info));
-        // Sections are told apart by a hairline and room around it; inside a
-        // section the title sits close to what it names.
+        // Sections are told apart by room alone; inside a section the title
+        // sits close to what it names.
         let sections: Vec<Div> = about
             .into_iter()
             .chain(whats_new)
             .chain(std::iter::once(information))
             .collect();
-        let mut reading = div().flex().flex_col().w_full();
-        for (i, section) in sections.into_iter().enumerate() {
-            if i > 0 {
-                reading = reading.child(self.kit().separator().my(px(t.space.xl)));
-            }
-            reading = reading.child(section.max_w(px(t.metrics.value_column * 6.)));
-        }
+        let reading = div()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.section))
+            .w_full()
+            .max_w(px(t.metrics.value_column * 6.))
+            .children(sections);
         let reading = reading.children(
             self.source_view(listing, latest, cx)
                 .map(|source| source.mt(px(t.space.xxl))),
         );
-        out.push(
-            div()
-                .flex()
-                .flex_col()
-                .child(self.kit().separator())
-                .child(strip)
-                .child(self.kit().separator())
-                .into_any_element(),
-        );
+        out.push(strip.into_any_element());
         out.push(reading.into_any_element());
         vec![
             back.into_any_element(),
@@ -3982,8 +3976,15 @@ impl StoreWindow {
             )
     }
 
-    /// A text action: a medium-weight label and a small trailing chevron.
-    fn inline_action(&self, id: &'static str, label: String, chevron: &str) -> Stateful<Div> {
+    /// A text action with a small trailing chevron: a medium-weight label,
+    /// or a quiet muted one under a section's content.
+    fn inline_action(
+        &self,
+        id: &'static str,
+        label: String,
+        chevron: &str,
+        quiet: bool,
+    ) -> Stateful<Div> {
         let t = &self.tokens;
         div()
             .id(id)
@@ -3993,8 +3994,8 @@ impl StoreWindow {
             .gap(px(t.space.xs))
             .role(Role::Button)
             .aria_label(label.clone())
-            .text_role(t, Text::Label)
-            .text_color(rgb(t.colors.text))
+            .text_role(t, if quiet { Text::Body } else { Text::Label })
+            .text_color(rgb(if quiet { t.colors.muted } else { t.colors.text }))
             .hover_style(|d| d.opacity(0.75))
             .child(label)
             .child(self.kit().symbol(
@@ -4005,8 +4006,8 @@ impl StoreWindow {
             ))
     }
 
-    /// A release under What's New: its version and date as a quiet line,
-    /// then its notes.
+    /// A release under What's New: the latest is its notes alone; an older
+    /// one has its version and date as a quiet line over its notes.
     fn release_note(
         &self,
         release: &pm_services::surfaces::store::Release,
@@ -4017,39 +4018,39 @@ impl StoreWindow {
         let id = release.version.clone();
         let date = relative_date(&release.published_at, today());
         let line = if date.is_empty() {
-            format!("Version {}", release.version)
+            release.version.clone()
         } else {
-            format!("Version {} · {date}", release.version)
+            format!("{} · {date}", release.version)
         };
+        let notes = release
+            .notes
+            .clone()
+            .filter(|notes| !notes.trim().is_empty());
         div()
             .id(SharedString::from(format!("store-version-{id}")))
             .debug_selector(move || format!("store-version-{id}"))
             .flex()
             .flex_col()
-            .gap(px(t.space.xs))
-            .child(
+            .gap(px(t.space.hair))
+            .when(!latest || release.withdrawn, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(t.space.sm))
+                        .text_role(t, Text::Body)
+                        .text_color(rgb(c.muted))
+                        .when(!latest, |d| d.child(line))
+                        .when(release.withdrawn, |d| {
+                            d.child(div().text_color(rgb(c.warning)).child("Withdrawn"))
+                        }),
+                )
+            })
+            .children(notes.map(|notes| {
                 div()
-                    .flex()
-                    .gap(px(t.space.sm))
-                    .text_role(t, Text::Body)
-                    .text_color(rgb(c.muted))
-                    .child(line)
-                    .when(release.withdrawn, |d| {
-                        d.child(div().text_color(rgb(c.warning)).child("Withdrawn"))
-                    }),
-            )
-            .children(
-                release
-                    .notes
-                    .clone()
-                    .filter(|notes| !notes.trim().is_empty())
-                    .map(|notes| {
-                        div()
-                            .text_role(t, Text::Reading)
-                            .text_color(rgb(if latest { c.text } else { c.secondary }))
-                            .child(notes)
-                    }),
-            )
+                    .text_role(t, if latest { Text::Reading } else { Text::Body })
+                    .text_color(rgb(if latest { c.text } else { c.secondary }))
+                    .child(notes)
+            }))
     }
 
     /// A hairline between a card's rows, inset like Settings'.
