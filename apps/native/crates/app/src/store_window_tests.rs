@@ -1677,6 +1677,21 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
     });
     shown(cx, "store-message");
     assert_eq!(cx.debug_bounds("store-yours-made-later").unwrap(), before);
+    // Back from a page opened over Made by You reads this Mac again too.
+    let glow = pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+    view.update(cx, |v, cx| v.open_detail(glow, cx));
+    let folder = profile.join("extensions/made-on-back");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"made-on-back","name":"Made On Back","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    view.update(cx, |v, cx| v.back(cx));
+    settle(&view, cx, "made by you after back", |v| {
+        v.yours.iter().any(|item| item.id == "made-on-back")
+    });
 }
 
 /// The Safety row's permissions open on a press and stay open until

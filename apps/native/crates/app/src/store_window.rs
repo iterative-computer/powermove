@@ -68,13 +68,7 @@ impl Services {
             kernel: Arc::new(kernel),
             account: {
                 let profile = profile.clone();
-                Arc::new(move || {
-                    crate::cloud::Http::new(
-                        store_install::origin(),
-                        Box::new(crate::cloud::Keychain::for_app(&profile)),
-                        profile.clone(),
-                    )
-                })
+                Arc::new(move || crate::cloud::account_http(&profile))
             },
             profile,
             source: store_install::source().ok().flatten().map(Arc::new),
@@ -986,6 +980,11 @@ impl StoreWindow {
                 .navigate(-1., self.tokens.accessibility.reduce_motion);
             self.scroll.set_offset(self.listing_scroll);
             self.message = None;
+            // Back on a page of this Mac's extensions: read them again, as
+            // choosing the page does.
+            if self.page != Page::Extensions && self.busy.is_none() {
+                self.load_library();
+            }
             cx.notify();
         }
     }
