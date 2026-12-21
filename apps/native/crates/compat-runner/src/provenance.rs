@@ -98,10 +98,20 @@ pub fn follow_listing(profile: &Path, id: &str, repo: &str, publisher: &str) {
         });
     }
 }
+/// Whether settings saved for `id` before they were tied to a publisher
+/// belong to `publisher`: the one installed when they were tied, once.
+pub fn owns_older_values(record: &Value, id: &str, publisher: &str) -> bool {
+    record[id]["valuesPublisher"] == publisher
+}
+/// The file whose presence says older settings were tied to publishers.
+const VALUES_TIED: &str = ".extension-values-tied";
+
 /// On launch: full access saved before it was tied to a publisher
 /// (`trusted: true`) is tied to the publisher of the Store install there now,
-/// or dropped when there is none.
+/// or dropped when there is none. Settings saved before they were tied are
+/// tied the same way, once: a publisher installed later never gets them.
 pub fn migrate(profile: &Path) {
+    tie_older_values(profile);
     let record = read(profile);
     let Some(entries) = record.as_object() else {
         return;
@@ -129,4 +139,35 @@ pub fn migrate(profile: &Path) {
             }
         }
     });
+}
+
+fn tie_older_values(profile: &Path) {
+    let flag = profile.join(VALUES_TIED);
+    if flag.exists() {
+        return;
+    }
+    let root = profile.join("extensions");
+    let installed: Vec<(String, String)> = std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_str()?.to_owned();
+            let marker = crate::manifest::extension_id(&id)
+                .then(|| crate::store_host::marker(&entry.path()))??;
+            Some((id, publisher(&marker)?))
+        })
+        .collect();
+    let tied = installed.is_empty()
+        || change(profile, |record| {
+            for (id, publisher) in &installed {
+                if record[id].get("valuesPublisher").is_none() {
+                    record[id]["valuesPublisher"] = json!(publisher);
+                }
+            }
+        })
+        .is_ok();
+    if tied {
+        let _ = std::fs::write(flag, b"");
+    }
 }
