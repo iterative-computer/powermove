@@ -1751,7 +1751,7 @@ fn offline_store_and_catalog_retry_without_exposing_transport_details() {
     blocked.store(false, Ordering::SeqCst);
     click(cx, "store-retry");
     settle(&view, cx, "retried catalog", |v| {
-        cx_rows(v) == ["shot-notes"]
+        cx_rows(v) == ["shot-notes", "tally-panel"]
     });
 }
 
