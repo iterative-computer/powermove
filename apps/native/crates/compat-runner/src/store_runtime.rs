@@ -11,7 +11,7 @@ use pm_store_host::{
 use serde_json::{Value, json};
 use std::io::Read;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -528,21 +528,21 @@ pub fn store_method_policy() -> pm_store_host::Result<MethodPolicy> {
     ] {
         policy.register(name.into(), BTreeSet::new())?;
     }
-    for name in [
-        "project.apply",
-        "project.select",
-        "project.setTime",
-        "project.play",
-        "project.pause",
-        "project.undo",
-        "project.redo",
-        "transport.step",
-    ] {
-        policy.register(name.into(), [Permission::ProjectWrite].into())?;
+    for (permission, methods) in v3_gated_methods() {
+        for name in methods {
+            policy.register(name, [permission].into())?;
+        }
     }
-    policy.register("fetch".into(), [Permission::Network].into())?;
-    policy.register("ui.copy".into(), [Permission::Clipboard].into())?;
     Ok(policy)
+}
+
+/// The gated methods by permission, from the table the Store's publish scan reads too.
+fn v3_gated_methods() -> BTreeMap<Permission, Vec<String>> {
+    let table: Value = serde_json::from_str(include_str!(
+        "../../../../../packages/registry/src/v3-permissions.json"
+    ))
+    .expect("v3-permissions.json is JSON");
+    serde_json::from_value(table["methods"].clone()).expect("v3-permissions.json methods")
 }
 
 #[cfg(test)]
@@ -559,6 +559,20 @@ mod tests {
         collections::BTreeMap,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn the_v3_gate_reads_the_shared_table() {
+        let methods = v3_gated_methods();
+        assert_eq!(methods[&Permission::Network], ["fetch"]);
+        assert_eq!(methods[&Permission::Clipboard], ["ui.copy"]);
+        assert!(
+            methods[&Permission::ProjectWrite]
+                .iter()
+                .any(|m| m == "transport.step")
+        );
+        assert_eq!(methods.len(), 3);
+        store_method_policy().unwrap();
+    }
 
     #[derive(Default)]
     struct Dispatch {
