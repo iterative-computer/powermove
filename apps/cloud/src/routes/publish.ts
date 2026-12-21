@@ -4,7 +4,8 @@ import { ApiError, Publish } from '@powermove/registry/wire';
 import { decodeLoose, hashObject, parseCommit, parseTree, sha256Hex } from '@powermove/registry/git';
 import { snapshot, SnapshotError, type SnapshotInput } from '@powermove/registry/snapshot';
 import { REGISTRY_LIMITS } from '@powermove/registry/limits';
-import { parseForkedFrom, parseManifest } from '@powermove/registry/manifest';
+import { parseForkedFrom } from '@powermove/registry/manifest';
+import { checkRelease } from '@powermove/registry/rules';
 import { scanFiles, undeclaredCapabilities, undeclaredCapabilitiesText } from '@powermove/registry/scan';
 import { writeTarGz } from '@powermove/registry/tar';
 import type { Env } from '../env';
@@ -218,19 +219,10 @@ export function publishRoutes(deps: PublishDeps = {}) {
       if (snap.treeSha !== commit.tree) {
         throw invalid('snapshot tree differs from commit');
       }
-      const manifestFile = walked.files.find((x) => x.path === 'manifest.json');
-      if (!manifestFile) {
-        throw new ApiError({ error: 'manifest_invalid', detail: 'manifest.json is missing' });
-      }
-      let raw: unknown;
-      try {
-        raw = JSON.parse(dec.decode(manifestFile.bytes));
-      } catch {
-        throw new ApiError({ error: 'manifest_invalid', detail: 'manifest.json is invalid JSON or UTF-8' });
-      }
-      const parsed = parseManifest(raw);
+      // What native admission would refuse (store-rules.json), publish refuses.
+      const parsed = checkRelease(walked.files);
       if (!parsed.ok) {
-        throw new ApiError({ error: 'manifest_invalid', detail: parsed.error });
+        throw new ApiError({ error: parsed.error, detail: parsed.detail });
       }
       const manifest = parsed.manifest;
       if (!origin && manifest.forkedFrom && parseForkedFrom(manifest.forkedFrom)?.kind === 'store' && !existing) {

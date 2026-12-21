@@ -1,0 +1,137 @@
+{
+  "$comment": "Releases both the Store's publish check (packages/registry/test/rules.test.ts) and native admission (pm-store-host artifact.rs tests) decide, from `base` (manifest.json) and an index.ts. A case changes the manifest (`manifest` fields, `raw` text, `pad` trailing spaces, `bom`, `nest` levels of arrays in an extra field) or adds `files`. `admit` is what both decide; `native: \"compile\"` marks a rule the app enforces when it compiles the release rather than at admission.",
+  "base": {
+    "id": "rules",
+    "name": "Rules",
+    "version": "1.0.0",
+    "apiVersion": 3
+  },
+  "cases": [
+    {
+      "name": "a valid release",
+      "admit": true
+    },
+    {
+      "name": "a declared icon that exists",
+      "manifest": {
+        "icon": "icon.png"
+      },
+      "files": {
+        "icon.png": "png"
+      },
+      "admit": true
+    },
+    {
+      "name": "a declared icon that is missing",
+      "manifest": {
+        "icon": "icon.png"
+      },
+      "admit": false
+    },
+    {
+      "name": "an icon that is not text",
+      "manifest": {
+        "icon": 1
+      },
+      "admit": false
+    },
+    {
+      "name": "a permission reason of 140 characters",
+      "manifest": {
+        "reason": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+      },
+      "admit": true
+    },
+    {
+      "name": "a permission reason over 140 characters",
+      "manifest": {
+        "reason": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+      },
+      "admit": false
+    },
+    {
+      "name": "a permission reason with a control character",
+      "manifest": {
+        "reason": "a\u0007b"
+      },
+      "admit": false
+    },
+    {
+      "name": "a colon in a path",
+      "files": {
+        "a:b.ts": "x"
+      },
+      "admit": false
+    },
+    {
+      "name": "a backslash in a path",
+      "files": {
+        "a\\b.ts": "x"
+      },
+      "admit": false
+    },
+    {
+      "name": "a control character in a path",
+      "files": {
+        "a\u0001.ts": "x"
+      },
+      "admit": false
+    },
+    {
+      "name": "a C1 control character in a path",
+      "files": {
+        "a\u0085.ts": "x"
+      },
+      "admit": false
+    },
+    {
+      "name": "a manifest over 1 MiB",
+      "pad": 1048576,
+      "admit": false
+    },
+    {
+      "name": "a byte order mark before the manifest",
+      "bom": true,
+      "admit": false
+    },
+    {
+      "name": "nesting deeper than the native reader takes",
+      "nest": 200,
+      "admit": false
+    },
+    {
+      "name": "a key twice",
+      "raw": "{\"id\":\"rules\",\"name\":\"Rules\",\"version\":\"1.0.0\",\"apiVersion\":3,\"id\":\"rules\"}",
+      "admit": false
+    },
+    {
+      "name": "a lone surrogate",
+      "raw": "{\"id\":\"rules\",\"name\":\"Rules\",\"version\":\"1.0.0\",\"apiVersion\":3,\"reason\":\"\\ud800\"}",
+      "admit": false
+    },
+    {
+      "name": "a permission the app doesn't know",
+      "manifest": {
+        "permissions": [
+          "camera"
+        ]
+      },
+      "admit": false
+    },
+    {
+      "name": "an apiVersion the app doesn't run",
+      "manifest": {
+        "apiVersion": 5
+      },
+      "admit": false
+    },
+    {
+      "name": "a missing entry file",
+      "manifest": {
+        "entry": "main.ts"
+      },
+      "admit": false,
+      "native": "compile"
+    }
+  ]
+}

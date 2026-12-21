@@ -58,7 +58,7 @@ impl Default for Limits {
             archive_bytes: 64 << 20,
             expanded_bytes: 128 << 20,
             files: 4096,
-            manifest_bytes: 1 << 20,
+            manifest_bytes: crate::rules::rules().manifest_bytes,
         }
     }
 }
@@ -100,9 +100,10 @@ fn valid_hash(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn valid_path(path: &str) -> bool {
+    let rules = crate::rules::rules();
     !path.is_empty()
-        && path.len() <= 1024
-        && !path.contains(['\\', ':', '\0'])
+        && path.len() <= rules.path_bytes
+        && !path.contains(|c| rules.path_forbidden_chars.contains(c))
         && path
             .split('/')
             .all(|p| !p.is_empty() && !p.starts_with('.') && !p.chars().any(char::is_control))
@@ -583,5 +584,78 @@ impl ArtifactStore for FileArtifacts {
         sync_dir(&self.root.join("objects"))?;
         sync_dir(&self.root)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, Value};
+
+    /// The cases the Store's publish check decides too (packages/registry/test/rules.test.ts): admission refuses no
+    /// release publish takes.
+    #[test]
+    fn admission_and_the_store_decide_the_shared_cases_alike() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/registry/test/fixtures/store-rules-cases.json"
+        ))
+        .unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            if case["native"] == "compile" {
+                continue;
+            }
+            let mut text = match case["raw"].as_str() {
+                Some(raw) => raw.to_owned(),
+                None => {
+                    let mut manifest: Map<String, Value> =
+                        fixture["base"].as_object().unwrap().clone();
+                    for (key, value) in case["manifest"].as_object().into_iter().flatten() {
+                        manifest.insert(key.clone(), value.clone());
+                    }
+                    serde_json::to_string(&manifest).unwrap()
+                }
+            };
+            if let Some(nest) = case["nest"].as_u64() {
+                let nest = nest as usize;
+                text = format!(
+                    "{},\"deep\":{}{}}}",
+                    &text[..text.len() - 1],
+                    "[".repeat(nest),
+                    "]".repeat(nest)
+                );
+            }
+            text.push_str(&" ".repeat(case["pad"].as_u64().unwrap_or(0) as usize));
+            let mut manifest = Vec::new();
+            if case["bom"] == true {
+                manifest.extend([0xef, 0xbb, 0xbf]);
+            }
+            manifest.extend(text.into_bytes());
+            let mut files = BTreeMap::from([
+                ("manifest.json".to_owned(), manifest),
+                ("index.ts".to_owned(), b"export default 1\n".to_vec()),
+            ]);
+            for (path, text) in case["files"].as_object().into_iter().flatten() {
+                files.insert(path.clone(), text.as_str().unwrap().as_bytes().to_vec());
+            }
+            // A tree hash needs paths it can name; a path admission refuses is refused before that.
+            let tree_sha = git_tree(&files).unwrap_or_else(|_| "0".repeat(40));
+            let record = RegistryRelease {
+                release_id: "release".into(),
+                extension: ExtensionId::new("rules").unwrap(),
+                publisher: "publisher".into(),
+                tar_sha256: "0".repeat(64),
+                tree_sha,
+            };
+            let admitted = admit_tree(&record, files, Limits::default());
+            assert_ne!(
+                admitted.as_ref().err(),
+                Some(&Error::Integrity("tree hash"))
+            );
+            assert_eq!(
+                (case["name"].as_str().unwrap(), admitted.is_ok()),
+                (case["name"].as_str().unwrap(), case["admit"] == true),
+                "{admitted:?}"
+            );
+        }
     }
 }

@@ -44,6 +44,8 @@ export const CONTRIBUTION_KINDS = [
   'slots'
 ] as const;
 export type ContributionKind = (typeof CONTRIBUTION_KINDS)[number];
+/** The apiVersion 4 surface API's contributions: apps that run apiVersion 3 don't know them. */
+export const SURFACE_CONTRIBUTIONS = ['toolbar', 'tools', 'slots'] as const satisfies readonly ContributionKind[];
 
 export type ExtensionAuthor = 'powermove' | 'user' | 'agent';
 export type ExtensionScope = 'builtin' | 'user' | 'project';
@@ -128,8 +130,10 @@ export function parseManifest(raw: unknown): ManifestParse {
   if (entry !== undefined && !isSafeEntry(entry, apiVersion)) return { ok: false, error: 'invalid "entry" path' };
   const contributes = m.contributes;
   if (contributes !== undefined) {
-    if (!Array.isArray(contributes) || !contributes.every((c) => (CONTRIBUTION_KINDS as readonly string[]).includes(String(c))))
+    if (!Array.isArray(contributes) || !contributes.every((c) => typeof c === 'string' && (CONTRIBUTION_KINDS as readonly string[]).includes(c)))
       return { ok: false, error: 'invalid "contributes"' };
+    const surface = contributes.find((c) => (SURFACE_CONTRIBUTIONS as readonly string[]).includes(c));
+    if (surface && apiVersion < 4) return { ok: false, error: `"contributes": "${surface}" requires apiVersion 4` };
   }
   const replaces = list('replaces');
   if (replaces === null) return { ok: false, error: 'invalid "replaces"' };

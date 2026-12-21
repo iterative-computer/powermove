@@ -649,3 +649,25 @@ test('after a yank of the newest release, the owner publishes on the head detail
     const three = await uploadTree(data, env, alice, files('demo', '1.0.2'), { parents: [detail.head] });
     expect((await publishRequest(data, env, alice, 'demo', three.commitSha, { version: '1.0.2' })).status).toBe(201);
   }));
+test('publish refuses what native admission or its compiler would, and v4-only contributions below apiVersion 4', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice');
+    const base = { id: 'demo', name: 'Demo', version: '1.0.0', apiVersion: 3 };
+    const attempt = async (manifest: Uint8Array | Record<string, unknown>, extra: { path: string; bytes: Uint8Array }[] = []) => {
+      const built = await uploadTree(data, env, alice, [
+        { path: 'manifest.json', bytes: manifest instanceof Uint8Array ? manifest : txt(JSON.stringify({ ...base, ...manifest })) },
+        { path: 'index.ts', bytes: txt('export default 1\n') }, ...extra,
+      ]);
+      const response = await publishRequest(data, env, alice, 'demo', built.commitSha);
+      return [response.status, (await response.json() as any).error];
+    };
+    expect(await attempt({ apiVersion: 4, entry: 'panel.tsx' })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ icon: 'icon.png' })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ reason: 'x'.repeat(141) })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({}, [{ path: 'a:b.ts', bytes: txt('x') }])).toEqual([400, 'tree_invalid']);
+    expect(await attempt(txt(JSON.stringify(base) + ' '.repeat(1024 * 1024)))).toEqual([400, 'manifest_invalid']);
+    expect(await attempt(new Uint8Array([0xef, 0xbb, 0xbf, ...txt(JSON.stringify(base))]))).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ contributes: ['slots'] })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ apiVersion: 4, entry: 'index.ts', contributes: [['slots']] })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ icon: 'icon.png', reason: 'x'.repeat(140) }, [{ path: 'icon.png', bytes: txt('png') }])).toEqual([201, undefined]);
+  }));

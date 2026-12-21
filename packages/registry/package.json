@@ -12,6 +12,7 @@
     "./tar": "./src/tar.ts",
     "./limits": "./src/limits.ts",
     "./scan": "./src/scan.ts",
+    "./rules": "./src/rules.ts",
     "./diff": "./src/diff.ts",
     "./wire": "./src/wire/index.ts",
     "./node": "./src/node/index.ts"
