@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, lte, or, sql } from 'drizzle-orm';
 import { ApiError, Category, clientApi, Store } from '@powermove/registry/wire';
-import { decodeLoose, hashObject, hexToBytes, parseCommit, parseTree } from '@powermove/registry/git';
+import { decodeLoose, hashObject, hexToBytes } from '@powermove/registry/git';
 import { diffTrees } from '@powermove/registry/diff';
 import { normalizePath, SnapshotError } from '@powermove/registry/snapshot';
 import { REGISTRY_LIMITS } from '@powermove/registry/limits';
@@ -151,40 +151,22 @@ const maxStored = REGISTRY_LIMITS.fileBytes + 65536;
 // The tree budget plus trees, the commit and deflate overhead.
 const maxStoredTotal = REGISTRY_LIMITS.treeBytes + 1024 * 1024;
 const broken = () => new ApiError({ error: 'internal' });
-/** Commit, then trees, then blobs: by sha from `release_objects`, in walk order when a release has no rows. */
+/**
+ * Commit, then trees, then blobs, by sha: exactly the release's `release_objects` rows, which GC also counts as
+ * reachable. A release whose rows miss its commit, its tree, a file's blob or an object row is broken: `internal`.
+ */
 async function releaseShas(c: Context<Env>, release: Release) {
-  const rows = await c.var.data.db.select({ sha: releaseObjects.sha }).from(releaseObjects)
-    .innerJoin(objects, eq(objects.sha, releaseObjects.sha)).where(eq(releaseObjects.releaseId, release.id))
+  const rows = await c.var.data.db.select({ sha: releaseObjects.sha, type: objects.type }).from(releaseObjects)
+    .leftJoin(objects, eq(objects.sha, releaseObjects.sha)).where(eq(releaseObjects.releaseId, release.id))
     .orderBy(sql`case ${objects.type} when 'commit' then 0 when 'tree' then 1 else 2 end`, asc(releaseObjects.sha));
-  if (rows.length) {
-    return rows.map((row) => row.sha);
-  }
-  const load = async (sha: string, type: 'commit' | 'tree') => {
-    const object = await c.env.OBJECTS.get(`objects/${sha}`);
-    const decoded = object && await decodeLoose(new Uint8Array(await object.arrayBuffer()), maxStored);
-    if (decoded?.type !== type || await hashObject(type, decoded.body) !== sha) {
-      throw broken();
-    }
-    return decoded.body;
-  };
-  try {
-    const commit = parseCommit(await load(release.commitSha, 'commit'));
-    if (commit.tree !== release.treeSha) {
-      throw broken();
-    }
-    const trees = new Set([commit.tree]), blobs = new Set<string>();
-    for (const sha of trees) {
-      for (const entry of parseTree(await load(sha, 'tree'))) {
-        (entry.mode === '40000' ? trees : blobs).add(entry.sha);
-        if (trees.size + blobs.size >= maxObjects) {
-          throw broken();
-        }
-      }
-    }
-    return [release.commitSha, ...trees, ...blobs];
-  } catch {
+  const types = new Map(rows.map((row) => [row.sha, row.type]));
+  if (
+    rows.some((row) => !row.type) || types.get(release.commitSha) !== 'commit' || types.get(release.treeSha) !== 'tree' ||
+    release.files.some((file) => types.get(file.sha) !== 'blob')
+  ) {
     throw broken();
   }
+  return rows.map((row) => row.sha);
 }
 async function* frames(bucket: R2Bucket, shas: string[]) {
   for (const sha of shas) {

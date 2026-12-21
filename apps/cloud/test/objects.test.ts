@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { createApp } from '../src/app';
-import { claimGcCandidates, runGc, sweepClaimed } from '../src/gc';
+import { claimGcCandidates, deleteMarked, markDeleting, runGc, sweepClaimed } from '../src/gc';
 import { objectLeases, objects, publishers, releaseObjects, releases, repos } from '../src/db/schema';
 import { encodeCommit, encodeLoose, encodeTree, hashObject, sha256Hex } from '@powermove/registry/git';
 import { REGISTRY_LIMITS } from '@powermove/registry/limits';
@@ -258,4 +258,32 @@ test('deleting objects are absent and an interrupted GC sweep resumes', () =>
     await runGc(data, env);
     expect(await data.db.select().from(objects).where(eq(objects.sha, item.sha))).toHaveLength(0);
     expect(await env.OBJECTS.head(`objects/${item.sha}`)).toBeNull();
+  }));
+
+test('an overlapping GC sweep never deletes an object re-uploaded after its claim', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), app = createApp({ data: () => data }), a = await seedSession(data, env);
+    const x = await object('blob', blob('overlap'));
+    const upload = () => app.request('/v1/objects', { method: 'POST', headers: a.headers, body: form([x]) }, env);
+    await upload();
+    const age = async () => {
+      await data.db.update(objects).set({ lastSeenAt: new Date(0) }).where(eq(objects.sha, x.sha));
+      await data.db.update(objectLeases).set({ expiresAt: new Date(0) }).where(eq(objectLeases.sha, x.sha));
+    };
+    await age();
+    expect(await claimGcCandidates(data)).toEqual([x.sha]);
+    // Sweep A marks the row and pauses before its R2 delete; sweep B finishes the same row.
+    expect(await markDeleting(data, x.sha)).toBe(true);
+    await sweepClaimed(data, env, [x.sha]);
+    expect(await env.OBJECTS.head(`objects/${x.sha}`)).toBeNull();
+    // Re-uploaded as a new live row, then A resumes: it deletes nothing.
+    expect((await (await upload()).json() as any).stored).toEqual([x.sha]);
+    await deleteMarked(data, env, x.sha);
+    expect(await env.OBJECTS.head(`objects/${x.sha}`)).not.toBeNull();
+    expect((await data.db.select().from(objects).where(eq(objects.sha, x.sha)))[0]?.gcState).toBe('live');
+    // A row claimed again later is a new generation: A's stale mark still deletes nothing while it is only claimed.
+    await age();
+    expect(await claimGcCandidates(data)).toEqual([x.sha]);
+    await deleteMarked(data, env, x.sha);
+    expect(await env.OBJECTS.head(`objects/${x.sha}`)).not.toBeNull();
   }));
