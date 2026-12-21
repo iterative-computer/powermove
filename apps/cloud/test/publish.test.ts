@@ -589,3 +589,47 @@ test('a commit whose acknowledgement is lost keeps its tar; a failed one with no
     expect(await data.db.select().from(releases)).toHaveLength(1);
     expect((await env.TARS.list()).objects).toHaveLength(2);
   }));
+test('moderation: removal is final, and publish rechecks removal, origin and based-on under its locks', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), bob = await publisher(data, env, 'bob');
+    const app = createApp({ data: () => data }), operator = await seedAdmin(data, env);
+    const first = await uploadTree(data, env, alice, files());
+    const origin = await (await publishRequest(data, env, alice, 'demo', first.commitSha)).json() as any;
+    // A repo removed between validation and the locked commit is not published.
+    const second = await uploadTree(data, env, alice, files('demo', '1.0.1'), { parents: [first.commitSha] });
+    const removedMidway = await publishRequest(data, env, alice, 'demo', second.commitSha, { version: '1.0.1' }, async () => {
+      await data.db.update(repos).set({ moderation: 'removed' }).where(eq(repos.id, origin.repo.repoId));
+    });
+    expect(removedMidway.status).toBe(410);
+    expect(await removedMidway.json() as any).toEqual({ error: 'gone', reason: 'removed' });
+    expect(await data.db.select().from(releases)).toHaveLength(1);
+    // Removed stays removed: hide and unhide refuse, and the page stays gone.
+    const moderate = (action: string) => app.request(`/v1/admin/repos/${origin.repo.repoId}/moderation`, {
+      method: 'POST', headers: { ...operator.headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ action, reason: 'x' }),
+    }, env);
+    expect((await moderate('hide')).status).toBe(410);
+    expect((await moderate('unhide')).status).toBe(410);
+    expect((await moderate('remove')).status).toBe(200);
+    expect((await app.request('/v1/store/x/alice/demo', {}, env)).status).toBe(410);
+    // A fork whose origin is yanked after validation is refused at commit.
+    await data.db.update(repos).set({ moderation: 'none' }).where(eq(repos.id, origin.repo.repoId));
+    const forkFiles = (version: string) => [
+      { path: 'manifest.json', bytes: txt(JSON.stringify({ id: 'fork', name: 'Fork', version, apiVersion: 1, forkedFrom: 'alice/demo@1.0.0' })) },
+      { path: 'index.ts', bytes: txt(`export default "${version}"`) },
+    ];
+    const fork = await uploadTree(data, env, bob, forkFiles('1.0.0'), { parents: [first.commitSha] });
+    const yankedMidway = await publishRequest(data, env, bob, 'fork', fork.commitSha, { originReleaseId: origin.release.id }, async () => {
+      await data.db.update(releases).set({ yankedAt: new Date() }).where(eq(releases.id, origin.release.id));
+    });
+    expect(yankedMidway.status).toBe(404);
+    expect(await data.db.select().from(repos).where(eq(repos.slug, 'fork'))).toHaveLength(0);
+    // A based-on release hidden after validation is refused at commit.
+    await data.db.update(releases).set({ yankedAt: null }).where(eq(releases.id, origin.release.id));
+    const forked = await (await publishRequest(data, env, bob, 'fork', fork.commitSha, { originReleaseId: origin.release.id })).json() as any;
+    const later = await uploadTree(data, env, bob, forkFiles('1.0.1'), { parents: [fork.commitSha] });
+    const hiddenMidway = await publishRequest(data, env, bob, 'fork', later.commitSha, { version: '1.0.1', basedOnReleaseId: origin.release.id }, async () => {
+      await data.db.update(repos).set({ moderation: 'hidden' }).where(eq(repos.id, origin.repo.repoId));
+    });
+    expect(hiddenMidway.status).toBe(400);
+    expect(await data.db.select().from(releases).where(eq(releases.repoId, forked.repo.repoId))).toHaveLength(1);
+  }));

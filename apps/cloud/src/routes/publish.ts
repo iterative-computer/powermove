@@ -343,6 +343,9 @@ export function publishRoutes(deps: PublishDeps = {}) {
               if (!current || current.tombstonedAt) {
                 throw new ApiError({ error: 'head_moved', head: wantedParent ?? '0'.repeat(40) });
               }
+              if (current.moderation === 'removed') {
+                throw new ApiError({ error: 'gone', reason: 'removed' });
+              }
               repo = current;
             } else {
               try {
@@ -362,6 +365,22 @@ export function publishRoutes(deps: PublishDeps = {}) {
             }
             if (!repo) {
               throw new Error('repo insert failed');
+            }
+            // Moderation or a yank may have landed since validation: the origin and based-on releases are read
+            // again under a share lock, which a concurrent moderation change waits behind.
+            const viewer = { publisherId: publisher.id, admin: false };
+            for (const [id, refused] of [
+              [origin?.id, () => new ApiError({ error: 'not_found' })],
+              [body.basedOnReleaseId, () => new ApiError({ error: 'bad_request', detail: 'basedOnReleaseId is not readable' })],
+            ] as const) {
+              if (!id) {
+                continue;
+              }
+              const [row] = await tx.select({ release: releases, repo: repos }).from(releases)
+                .innerJoin(repos, eq(repos.id, releases.repoId)).where(eq(releases.id, id)).for('share').limit(1);
+              if (!row || canReadFiles(row.repo, row.release, viewer) !== 'ok') {
+                throw refused();
+              }
             }
             const locked = await tx.update(objects).set({ gcState: 'live', lastSeenAt: new Date() }).where(
               and(
