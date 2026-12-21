@@ -1,0 +1,353 @@
+{
+  "$comment": "Publish scan cases both scanners decide alike: the Store's (packages/registry scan.ts, test/scan.test.ts) and the Mac's (pm-services surfaces/publish_tree.rs). Each file's text is its `lines` joined by \\n. `capabilities` lists `path:line permission` the scan finds for the case's apiVersion, in file order then line then permission; `dynamicImports` lists `path:line` of imports made at run time, named apart as publish feedback (the runtime gates every call either way).",
+  "cases": [
+    {
+      "name": "reading the project is not a capability",
+      "apiVersion": 3,
+      "files": [
+        {
+          "path": "index.ts",
+          "lines": [
+            "await api.project.get()",
+            "api.project.selection()",
+            "api.project.snapshot()",
+            "api.events.on(\"project:changed\", f)",
+            "api.on('selection', f)"
+          ]
+        }
+      ],
+      "capabilities": []
+    },
+    {
+      "name": "the web's network and clipboard, in source files only",
+      "apiVersion": 3,
+      "files": [
+        {
+          "path": "index.ts",
+          "lines": [
+            "fetch(\"https://example.com\")",
+            "new WebSocket(\"wss://example.com\")",
+            "XMLHttpRequest",
+            "new EventSource(\"/events\")",
+            "navigator.sendBeacon(\"/ping\")",
+            "navigator.clipboard.writeText(\"hi\")"
+          ]
+        },
+        {
+          "path": "panel.svelte",
+          "lines": [
+            "<script>navigator.clipboard.readText()</script>"
+          ]
+        },
+        {
+          "path": "image.png",
+          "lines": [
+            "fetch(",
+            "navigator.clipboard"
+          ]
+        },
+        {
+          "path": "binary.ts",
+          "lines": [
+            "\u0000fetch("
+          ]
+        }
+      ],
+      "capabilities": [
+        "index.ts:1 network",
+        "index.ts:2 network",
+        "index.ts:3 network",
+        "index.ts:4 network",
+        "index.ts:5 network",
+        "index.ts:6 clipboard",
+        "panel.svelte:1 clipboard"
+      ]
+    },
+    {
+      "name": "apiVersion 4 members need what their confined runtime checks",
+      "apiVersion": 4,
+      "files": [
+        {
+          "path": "index.tsx",
+          "lines": [
+            "const r = await ctx.net.fetch(url)",
+            "await clipboard.writeText(hex)",
+            "host.apply(\"Move\", cmds)",
+            "await ctx.fs.readText(\"~/a\")",
+            "await host.query(\"project\")",
+            "ctx.commands.register({ id: \"x\" }, run)"
+          ]
+        },
+        {
+          "path": "README.md",
+          "lines": [
+            "Call ctx.fs.readText to read a file."
+          ]
+        }
+      ],
+      "capabilities": [
+        "index.tsx:1 network",
+        "index.tsx:2 clipboard",
+        "index.tsx:3 project:write",
+        "index.tsx:4 full-access"
+      ]
+    },
+    {
+      "name": "the same words in apiVersion 3 code are not the v4 API, and net.fetch is not the global fetch",
+      "apiVersion": 3,
+      "files": [
+        {
+          "path": "index.tsx",
+          "lines": [
+            "const r = await ctx.net.fetch(url)",
+            "await clipboard.writeText(hex)",
+            "host.apply(\"Move\", cmds)",
+            "await ctx.fs.readText(\"~/a\")"
+          ]
+        }
+      ],
+      "capabilities": []
+    },
+    {
+      "name": "the v4 scan reads code, not comments or strings, through every way to reach a member",
+      "apiVersion": 4,
+      "files": [
+        {
+          "path": "index.ts",
+          "lines": [
+            "await ctx?.host?.edit(change)",
+            "// ctx.host.edit() in a comment",
+            "const note = \"ctx.host.edit()\"; const re = /ctx.host.edit/",
+            "/* ctx.net.fetch(url)",
+            "   still a comment */",
+            "await ctx['host']['edit'](x)",
+            "await ctx",
+            "  .host",
+            "  .select(ids)",
+            "const h = ctx.host",
+            "h.beginGesture()",
+            "const { writeText } = ctx.clipboard",
+            "const { host: { apply } } = ctx",
+            "const { fs: files } = ctx",
+            "await files.readText(path)",
+            "ctx.host!.cancelGesture()",
+            "const total = a / b; ctx?.[\"net\"].fetch(u)",
+            "const label = `${await ctx.host.commitGesture()} done`",
+            "ctx.host[name]()",
+            "const { 'shell': sh } = ctx; sh.openUrl(u)"
+          ]
+        }
+      ],
+      "capabilities": [
+        "index.ts:1 project:write",
+        "index.ts:6 project:write",
+        "index.ts:9 project:write",
+        "index.ts:11 project:write",
+        "index.ts:12 clipboard",
+        "index.ts:13 project:write",
+        "index.ts:15 full-access",
+        "index.ts:16 project:write",
+        "index.ts:17 network",
+        "index.ts:18 project:write",
+        "index.ts:20 full-access"
+      ]
+    },
+    {
+      "name": "the v3 scan finds the methods the native runtime gates and the members routed to them",
+      "apiVersion": 3,
+      "files": [
+        {
+          "path": "index.js",
+          "lines": [
+            "pm.project.apply(cmds)",
+            "await pm.transport.toggle()",
+            "pm.ui.copy(hex)",
+            "const t = pm.transport",
+            "t.step(1)",
+            "const { setTime } = pm.transport",
+            "pm.project.get(); pm.transport.time(); pm.ui.toast(\"hi\")",
+            "const f = fetch; f(url)",
+            "window.fetch(url); const options = { fetch: true }; cache.fetch(key)",
+            "api?.project?.apply(cmds)",
+            "api",
+            "  .project",
+            "  .undo()"
+          ]
+        }
+      ],
+      "capabilities": [
+        "index.js:1 project:write",
+        "index.js:2 project:write",
+        "index.js:3 clipboard",
+        "index.js:5 project:write",
+        "index.js:6 project:write",
+        "index.js:8 network",
+        "index.js:9 network",
+        "index.js:10 project:write",
+        "index.js:13 project:write"
+      ]
+    },
+    {
+      "name": "Svelte and HTML code only, and no prose",
+      "apiVersion": 4,
+      "files": [
+        {
+          "path": "panel.svelte",
+          "lines": [
+            "<script>",
+            "  export let ctx",
+            "</script>",
+            "<p>Don't fetch(it) here</p>",
+            "<button on:click={() => ctx.host.edit(x)}>Edit</button>",
+            "<style>",
+            "  .a { color: red }",
+            "</style>"
+          ]
+        },
+        {
+          "path": "page.html",
+          "lines": [
+            "<p>fetch(url) is prose</p>",
+            "<script>",
+            "  navigator.clipboard.writeText(x)",
+            "</script>"
+          ]
+        },
+        {
+          "path": "README.md",
+          "lines": [
+            "Call fetch(url) and ctx.host.edit()."
+          ]
+        }
+      ],
+      "capabilities": [
+        "panel.svelte:5 project:write",
+        "page.html:3 clipboard"
+      ]
+    },
+    {
+      "name": "a name the file binds itself is not the web's",
+      "apiVersion": 3,
+      "files": [
+        {
+          "path": "index.ts",
+          "lines": [
+            "function fetch(url) { return cache.get(url) }",
+            "fetch(a)",
+            "const load = (fetch) => fetch(b)",
+            "const get = fetch => fetch(c)",
+            "function copy(navigator, text: string) { navigator.clipboard.writeText(text) }",
+            "class Client { fetch(u) { return this.base + u } }",
+            "const { WebSocket } = deps; new WebSocket(u)",
+            "try { run() } catch (XMLHttpRequest) { XMLHttpRequest.abort() }"
+          ]
+        }
+      ],
+      "capabilities": []
+    },
+    {
+      "name": "a local binding holds in its own block and function only",
+      "apiVersion": 3,
+      "files": [
+        {
+          "path": "index.ts",
+          "lines": [
+            "export function panel(fetch) {",
+            "  return fetch(a)",
+            "}",
+            "fetch(b)",
+            "if (ready) { const navigator = fake; navigator.clipboard.writeText(x) }",
+            "navigator.clipboard.writeText(y)",
+            "const local = (u = fetch(c)) => u",
+            "items.map((fetch) => fetch).forEach((x) => fetch(x))"
+          ]
+        }
+      ],
+      "capabilities": [
+        "index.ts:4 network",
+        "index.ts:6 clipboard",
+        "index.ts:7 network",
+        "index.ts:8 network"
+      ]
+    },
+    {
+      "name": "an import of the same name is the file's own",
+      "apiVersion": 3,
+      "files": [
+        {
+          "path": "index.ts",
+          "lines": [
+            "import { get as fetch } from './http'",
+            "import * as navigator from './nav'",
+            "fetch(u)",
+            "navigator.clipboard.writeText(x)"
+          ]
+        }
+      ],
+      "capabilities": []
+    },
+    {
+      "name": "a member named by constant text is that member",
+      "apiVersion": 4,
+      "files": [
+        {
+          "path": "index.ts",
+          "lines": [
+            "ctx.host['ed' + 'it'](change)",
+            "const op = 'ap' + 'ply'",
+            "ctx.host[op](x)",
+            "const base = 'read', name = pick()",
+            "ctx.fs[base + 'Text'](p)",
+            "ctx.host[name](y)",
+            "ctx[`net`]?.['fe' + `tch`](u)"
+          ]
+        }
+      ],
+      "capabilities": [
+        "index.ts:1 project:write",
+        "index.ts:3 project:write",
+        "index.ts:5 full-access",
+        "index.ts:7 network"
+      ]
+    },
+    {
+      "name": "v3 constant member names",
+      "apiVersion": 3,
+      "files": [
+        {
+          "path": "index.js",
+          "lines": [
+            "const m = 'apply'",
+            "pm.project[m](cmds)",
+            "pm['project']['un' + 'do']()"
+          ]
+        }
+      ],
+      "capabilities": [
+        "index.js:2 project:write",
+        "index.js:3 project:write"
+      ]
+    },
+    {
+      "name": "imports made at run time are named apart",
+      "apiVersion": 4,
+      "files": [
+        {
+          "path": "index.ts",
+          "lines": [
+            "import { helper } from './helper'",
+            "const mod = await import('./plugin.js')",
+            "const other = await import(name)",
+            "loader.import('x'); // import('y')",
+            "const s = 'import(z)'"
+          ]
+        }
+      ],
+      "capabilities": [],
+      "dynamicImports": [
+        "index.ts:2",
+        "index.ts:3"
+      ]
+    }
+  ]
+}

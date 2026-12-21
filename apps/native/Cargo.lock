@@ -6583,6 +6583,7 @@ dependencies = [
  "sha1",
  "sha2",
  "tempfile",
+ "unicode-ident",
  "url",
 ]
 
