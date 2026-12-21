@@ -2758,7 +2758,21 @@ impl Owner {
             graph.as_ref().map(|g| g.to_json()).map_err(Clone::clone),
         );
         let surface = record["manifest"]["apiVersion"].as_u64() >= Some(4);
-        // Full access only for the release the person allowed it for, and
+        // The kernel's record follows the files that run (a version restored
+        // from History, edits made here) before anything reads its grants.
+        if record["trust"] == "store"
+            && record["health"]["state"] == "ok"
+            && let (Ok(graph), Some(marker)) = (&graph, &found.store)
+        {
+            let authority = self.store_authority(&found.id, found);
+            if let Err(error) =
+                crate::store_host::adopt_folder(&*authority, "native", found, &graph.hash, marker)
+            {
+                let error = self.shared.hide(&plain_error(&error.to_string()));
+                record["health"] = json!({"state":"activation-error","error":error});
+            }
+        }
+        // Full access only for the files the person allowed it for, and
         // never in a project's own scope.
         if record["trust"] == "store"
             && !self.scope.installed.contains(&found.id)

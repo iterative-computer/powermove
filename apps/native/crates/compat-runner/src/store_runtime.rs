@@ -446,12 +446,10 @@ impl StoreCompatRunner {
                 .load(&host.session.data_store.extension)
                 .map_err(|_| Error::Invalid("Store installation"))?
                 .ok_or(Error::Invalid("Store installation"))?;
-            let manifest = state
-                .active
-                .ok_or(Error::Invalid("Store release"))?
-                .manifest;
+            let active = state.active.ok_or(Error::Invalid("Store release"))?;
+            let manifest = active.effective();
             let name = init["manifest"]["name"].as_str().unwrap_or_default();
-            if init["manifest"] != running_manifest(&manifest, name)?
+            if init["manifest"] != running_manifest(manifest, name)?
                 || init["apiVersion"] != manifest.api_version
                 || !(1..=3).contains(&manifest.api_version)
             {
@@ -647,7 +645,7 @@ mod tests {
                 publisher_identity: PublisherIdentity::default(),
                 release_id: "synthetic-release".into(),
                 bundle: "0".repeat(64),
-                local_overlay: None,
+                running: None,
                 proof: SignedRelease {
                     statement: ReleaseStatement {
                         format: 1,

@@ -223,12 +223,42 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
         .collect()
 }
 
+/// The manifest.json of version `version` of extension `id`.
+fn manifest_of(profile: &Path, id: &str, version: &str) -> Option<Vec<u8>> {
+    let folder = folder(profile, id)?;
+    let history = History::new(profile);
+    let key = pm_ext_history::key(&folder, id);
+    let wanted = pm_ext_history::ObjectId::from_hex(version.as_bytes()).ok()?;
+    let tree = history.version(&key, wanted).ok()?.tree;
+    Some(history.files(&key, tree).ok()?.remove("manifest.json")?.data)
+}
+/// The access restoring version `version` of Store install `id` asks the
+/// person for (permission names): what it declares that they haven't
+/// decided on. Empty for a local extension.
+pub(crate) fn restore_asks(
+    profile: &Path,
+    kernel: &dyn pm_compat_runner::StoreAuthority,
+    id: &str,
+    version: &str,
+) -> Vec<String> {
+    manifest_of(profile, id, version)
+        .map(|manifest| pm_compat_runner::store_install::restore_asks(kernel, id, &manifest))
+        .unwrap_or_default()
+}
+
 /// Puts version `version` of extension `id` back as its newest version. The
 /// files as they are first become a version of their own, so nothing is
 /// lost; the folder is swapped whole through the journaled write, keeping
 /// what History leaves out, and a save made meanwhile is kept and the
-/// restore tried again.
-pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), String> {
+/// restore tried again. `approved`: what the person allowed of what it asks
+/// ([`restore_asks`]), saved once it is back.
+pub(crate) fn restore(
+    profile: &Path,
+    kernel: &dyn pm_compat_runner::StoreAuthority,
+    id: &str,
+    version: &str,
+    approved: &[String],
+) -> Result<(), String> {
     use pm_compat_runner::ext_write::{self, After, Commit, Version, Who};
     let failed = |e: pm_ext_history::Error| e.0;
     let folder = folder(profile, id).ok_or("This extension’s folder can’t be found.")?;
@@ -299,6 +329,17 @@ pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), Str
         };
         match write.complete(&held, unchanged) {
             Ok(_) => {
+                // What the person allowed for it when they chose it, before
+                // it starts again.
+                if !approved.is_empty()
+                    && let Some(manifest) = history
+                        .files(&key, chosen.tree)
+                        .ok()
+                        .and_then(|mut files| files.remove("manifest.json"))
+                {
+                    pm_compat_runner::store_install::allow_restored(kernel, id, &manifest.data, approved)
+                        .map_err(|_| "Its access couldn’t be saved. Restore it again.")?;
+                }
                 pm_compat_runner::host::reload_all(id);
                 return Ok(());
             }
@@ -313,6 +354,9 @@ pub(crate) fn restore(profile: &Path, id: &str, version: &str) -> Result<(), Str
 mod tests {
     use super::*;
     use std::fs;
+    fn kernel() -> std::sync::Mutex<pm_kernel::Kernel> {
+        std::sync::Mutex::new(pm_kernel::Kernel::new(pm_kernel::KernelConfig::default()))
+    }
 
     #[test]
     fn saved_edits_become_the_persons_versions_and_new_folders_start_history() {
@@ -548,7 +592,7 @@ mod tests {
         assert_eq!(listed[1]["summary"], FIRST);
         assert_eq!(listed[1]["author"], "Powermove");
 
-        restore(profile.path(), "tool", &first.to_string()).unwrap();
+        restore(profile.path(), &kernel(), "tool", &first.to_string(), &[]).unwrap();
         assert_eq!(fs::read_to_string(tool.join("index.ts")).unwrap(), "one");
         assert_eq!(
             fs::read_to_string(tool.join("node_modules/dep/index.js")).unwrap(),
@@ -573,6 +617,6 @@ mod tests {
             ]
         );
         assert!(log[0].message.starts_with("Restored the version"));
-        assert!(restore(profile.path(), "tool", &"0".repeat(40)).is_err());
+        assert!(restore(profile.path(), &kernel(), "tool", &"0".repeat(40), &[]).is_err());
     }
 }

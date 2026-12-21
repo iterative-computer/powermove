@@ -692,29 +692,44 @@ fn replace_publisher_switches_identity_and_clears_previous_permissions() {
     ));
 }
 #[test]
-fn local_edits_keep_running_and_remote_candidate_stays_alongside() {
-    let (mut k, _dir, mut a) = installed(&[]);
+fn other_files_running_hold_only_what_they_declare_and_full_access_is_theirs_alone() {
+    let (mut k, _dir, mut a) = installed(&[Permission::Network, Permission::Clipboard]);
+    grant(&mut k, Permission::Network);
+    let ext = id("sample-ext");
+    assert_eq!(request(&k, &ext, Permission::Clipboard).unwrap(), Admission::Granted);
+    // An earlier version restored in its place declares less: only that.
     let mut s = state(&k);
-    s.revision = 2;
-    s.active.as_mut().unwrap().local_overlay = Some("preserved-overlay-id".into());
-    k.compare_exchange(&id("sample-ext"), Some(1), &s).unwrap();
-    assert_eq!(
-        install(
-            &mut k,
-            &mut a,
-            "test-profile",
-            &verified("2.0.0", &[]),
-            Some(2)
-        )
-        .unwrap(),
-        InstallOutcome::ConflictPreserved {
-            revision: 3,
-            archive: 3
-        }
+    let mut earlier = s.active.as_ref().unwrap().manifest.clone();
+    earlier.permissions = BTreeSet::from([Permission::Network, Permission::FullAccess]);
+    s.active.as_mut().unwrap().running = Some(Running {
+        manifest: earlier,
+        graph: "restored".into(),
+    });
+    s.revision += 1;
+    k.compare_exchange(&ext, Some(s.revision - 1), &s).unwrap();
+    assert_eq!(request(&k, &ext, Permission::Clipboard).unwrap(), Admission::Denied);
+    assert_eq!(request(&k, &ext, Permission::Network).unwrap(), Admission::Granted);
+    // Full access allowed for the release isn't allowed for other files.
+    let mut s = state(&k);
+    s.permissions.insert(
+        Permission::FullAccess,
+        PermissionDecision {
+            publisher: s.active.as_ref().unwrap().publisher.clone(),
+            decision: Decision::Allow,
+            release: Some(s.active.as_ref().unwrap().release_id.clone()),
+        },
     );
+    assert!(!pm_store_host::permission::full_access(&s));
+    pm_store_host::permission::grant(&mut s, &BTreeSet::from([Permission::FullAccess]));
+    assert!(pm_store_host::permission::full_access(&s));
+    // An update installs over what ran in its place.
+    s.revision += 1;
+    k.compare_exchange(&ext, Some(s.revision - 1), &s).unwrap();
+    let rev = s.revision;
+    install(&mut k, &mut a, "test-profile", &verified("2.0.0", &[Permission::Network]), Some(rev)).unwrap();
     let s = state(&k);
-    assert_eq!(s.active.unwrap().manifest.version, "1.0.0");
-    assert_eq!(s.archives[0].reason, ArchiveReason::ConflictCandidate);
+    assert!(s.active.as_ref().unwrap().running.is_none());
+    assert!(!pm_store_host::permission::full_access(&s));
 }
 #[test]
 fn reinstall_reuses_archived_data_and_decisions() {

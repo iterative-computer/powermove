@@ -16,16 +16,40 @@ pub struct InstalledRelease {
     pub release_id: String,
     pub bundle: String,
     pub proof: SignedRelease,
-    /// Kernel-owned reference to preserved user-authored source changes. An
-    /// update cannot overwrite this; conflict candidates stay alongside it.
-    pub local_overlay: Option<String>,
+    /// Other files run in the release's place (an earlier version restored
+    /// from History, or edits made on this Mac): the release stays the base
+    /// identity, and authority follows what runs. `None`: the release runs
+    /// as admitted. An update installs over it (the app merges edits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<Running>,
+}
+/// What runs in a release's place: the manifest of those files, every
+/// declaration and grant read from it, and the module graph admitted with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Running {
+    pub manifest: Manifest,
+    pub graph: String,
+}
+impl InstalledRelease {
+    /// The manifest of the files that run: what they declare is all they
+    /// may be granted.
+    pub fn effective(&self) -> &Manifest {
+        self.running.as_ref().map_or(&self.manifest, |running| &running.manifest)
+    }
+    /// What full access is allowed for: the release, or exactly the files
+    /// running in its place.
+    pub fn generation(&self) -> String {
+        match &self.running {
+            None => self.release_id.clone(),
+            Some(running) => format!("{}#{}", self.release_id, running.graph),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArchiveReason {
     Updated,
     Uninstalled,
     RolledBack,
-    ConflictCandidate,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArchivedRelease {
@@ -63,7 +87,6 @@ pub trait StoreKernel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallOutcome {
     Activated { revision: u64 },
-    ConflictPreserved { revision: u64, archive: u64 },
 }
 
 fn advance(state: &mut ExtensionState) -> Result<()> {
@@ -135,29 +158,13 @@ pub fn install<K: StoreKernel, A: ArtifactStore>(
         release_id: verified.statement.release_id.clone(),
         bundle: verified.statement.archive_sha256.clone(),
         proof: verified.proof.clone(),
-        local_overlay: None,
+        running: None,
     };
-    let outcome = if state
-        .active
-        .as_ref()
-        .is_some_and(|a| a.local_overlay.is_some())
-    {
-        state.archives.push(ArchivedRelease {
-            id: state.revision,
-            reason: ArchiveReason::ConflictCandidate,
-            release: candidate,
-        });
-        InstallOutcome::ConflictPreserved {
-            revision: state.revision,
-            archive: state.revision,
-        }
-    } else {
-        archive_active(&mut state, ArchiveReason::Updated);
-        state.active = Some(candidate);
-        state.data_status = DataStoreStatus::Active;
-        InstallOutcome::Activated {
-            revision: state.revision,
-        }
+    archive_active(&mut state, ArchiveReason::Updated);
+    state.active = Some(candidate);
+    state.data_status = DataStoreStatus::Active;
+    let outcome = InstallOutcome::Activated {
+        revision: state.revision,
     };
     kernel.compare_exchange(id, expected, &state)?;
     Ok(outcome)
@@ -203,7 +210,7 @@ pub fn replace_publisher<K: StoreKernel, A: ArtifactStore>(
         release_id: verified.statement.release_id.clone(),
         bundle: verified.statement.archive_sha256.clone(),
         proof: verified.proof.clone(),
-        local_overlay: None,
+        running: None,
     });
     state.data_status = DataStoreStatus::Active;
     let outcome = InstallOutcome::Activated {
@@ -227,7 +234,7 @@ pub fn uninstall<K: StoreKernel>(kernel: &mut K, id: &ExtensionId, expected: u64
     // Full access ends with the install, in this same write: installing it
     // again asks again.
     state.permissions.remove(&Permission::FullAccess);
-    // Identity, other decisions (a Deny too), user overlays and all kernel
+    // Identity, other decisions (a Deny too) and all kernel
     // ext.<id> data survive.
     kernel.compare_exchange(id, Some(expected), &state)?;
     Ok(state.revision)

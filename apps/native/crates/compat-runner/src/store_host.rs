@@ -84,7 +84,11 @@ pub(crate) fn adopt_folder(
                     "This extension's files aren't the release that was installed, so it wasn't started. Reinstall it from the Store.".into(),
                 ));
             }
-            return Ok(());
+            if bundle.is_empty() {
+                return Ok(());
+            }
+            let state = current.as_ref().ok_or(Error::Invalid("Store release"))?;
+            return bind(&mut store, &id, state, manifest, bundle);
         }
         if active.bundle == bundle && active.manifest == manifest {
             return Ok(());
@@ -116,7 +120,7 @@ pub(crate) fn adopt_folder(
         publisher_identity: PublisherIdentity::default(),
         release_id: release_id.clone(),
         bundle: bundle.to_owned(),
-        local_overlay: None,
+        running: None,
         proof: SignedRelease {
             statement: ReleaseStatement {
                 format: 0,
@@ -155,6 +159,66 @@ pub(crate) fn adopt_folder(
     };
     store
         .compare_exchange(&id, expected, &state)
+        .map_err(|e| Error::Host(format!("{e:?}")))
+}
+
+/// Records which files run in the place of `state`'s release: none other
+/// when the folder's manifest is the release's, else that manifest and the
+/// graph built from them ([`pm_store_host::install::Running`]), so what
+/// they declare is all they're granted. Access they'd add that the person
+/// hasn't allowed stops them; full access other files ask for is asked
+/// again (it was allowed for the release).
+fn bind(
+    store: &mut KernelStoreAdapter,
+    id: &ExtensionId,
+    state: &ExtensionState,
+    manifest: Manifest,
+    graph: &str,
+) -> Result<()> {
+    use pm_store_host::install::Running;
+    let active = state.active.as_ref().ok_or(Error::Invalid("Store release"))?;
+    let release: Manifest = serde_json::from_value(crate::store_runtime::running_manifest(
+        &active.manifest,
+        &manifest.name,
+    )?)
+    .map_err(|_| Error::Invalid("Store release"))?;
+    let running = (manifest != release).then(|| Running {
+        manifest,
+        graph: graph.to_owned(),
+    });
+    // The same files as recorded, or other code with the same declarations:
+    // nothing to ask, and full access stays with what it was allowed for.
+    let unchanged = match (&running, &active.running) {
+        (None, None) => true,
+        (Some(now), Some(was)) => now.manifest == was.manifest,
+        _ => false,
+    };
+    if unchanged {
+        return Ok(());
+    }
+    let mut next = state.clone();
+    let bound = next.active.as_mut().ok_or(Error::Invalid("Store release"))?;
+    bound.running = running;
+    let generation = bound.generation();
+    let added: Vec<&str> = pm_store_host::permission::asks(
+        Some(state),
+        &bound.publisher,
+        &generation,
+        bound.effective(),
+    )
+    .into_iter()
+    .filter(|p| *p != Permission::FullAccess)
+    .map(crate::store_install::access)
+    .collect();
+    if !added.is_empty() {
+        return Err(Error::Host(format!(
+            "This version of the extension asks to {}, which you haven't allowed, so it wasn't started. Restore another version in History, or reinstall it from the Store.",
+            added.join(" and ")
+        )));
+    }
+    next.revision += 1;
+    store
+        .compare_exchange(id, Some(state.revision), &next)
         .map_err(|e| Error::Host(format!("{e:?}")))
 }
 
@@ -255,7 +319,7 @@ impl StoreExtension {
         let id = ExtensionId::new(found.id.clone()).map_err(|_| Error::Invalid("Store id"))?;
         let session = StoreSession::admit(&KernelStoreAdapter::new(&*kernel), &id)
             .map_err(|e| Error::Host(format!("{e:?}")))?;
-        // It runs with the manifest its release was admitted with.
+        // It runs with the manifest admitted for the files that run.
         let admitted = KernelStoreAdapter::new(&*kernel)
             .load(&id)
             .map_err(|e| Error::Host(format!("{e:?}")))?
@@ -267,7 +331,7 @@ impl StoreExtension {
             .ok()
             .and_then(|manifest| manifest["name"].as_str())
             .unwrap_or_default();
-        let manifest = &crate::store_runtime::running_manifest(&admitted.manifest, name)?;
+        let manifest = &crate::store_runtime::running_manifest(admitted.effective(), name)?;
         let dispatch =
             Arc::new(KernelStoreDispatch::new(owner, session.clone())?.for_project(project));
         let host = Arc::new(

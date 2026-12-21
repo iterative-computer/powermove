@@ -330,16 +330,31 @@ impl Controller {
             .and_then(|r| r.get("name"))
             .and_then(pm_model::Value::as_str)
             .map_or_else(|| id.clone(), str::to_owned);
+        // Access this version asks for that the person hasn't allowed:
+        // restoring it asks again, as an update would.
+        let asks =
+            crate::extension_history::restore_asks(&self.profile, &self.kernel, &id, &version);
+        let mut detail = String::from("It becomes the newest version.");
+        if !asks.is_empty() {
+            let sentences: Vec<String> =
+                asks.iter().map(|p| crate::store_window::access_sentence(p)).collect();
+            detail.push_str(&format!(
+                " It will be able to {}.",
+                crate::store_window::access_list(&sentences)
+            ));
+        }
+        detail.push_str(" Its files as they are now stay in History, so you can go back to them.");
         let rx = Alert::new(
             format!("Restore this version of {name}?"),
-            "It becomes the newest version. Its files as they are now stay in History, so you can go back to them.",
+            detail,
             vec![
                 Button::new("Cancel", false).default().cancel(),
-                Button::new("Restore", true),
+                Button::new(if asks.is_empty() { "Restore" } else { "Allow and Restore" }, true),
             ],
         )
         .sheet(&window);
         let profile = self.profile.clone();
+        let kernel = self.kernel.clone();
         cx.spawn(async move |this, cx| {
             if rx.recv().await != Ok(Some(true)) {
                 return;
@@ -347,7 +362,7 @@ impl Controller {
             let (restoring, at) = (id.clone(), profile.clone());
             let done = cx
                 .background_spawn(async move {
-                    crate::extension_history::restore(&at, &restoring, &version)
+                    crate::extension_history::restore(&at, &kernel, &restoring, &version, &asks)
                 })
                 .await;
             if let Err(error) = done {

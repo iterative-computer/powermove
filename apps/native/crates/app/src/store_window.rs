@@ -175,7 +175,7 @@ fn kind_counts(items: &[Listing]) -> [usize; KINDS.len()] {
     counts
 }
 
-fn access_list(items: &[String]) -> String {
+pub(crate) fn access_list(items: &[String]) -> String {
     match items.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         Some((only, _)) => only.clone(),
@@ -184,7 +184,7 @@ fn access_list(items: &[String]) -> String {
 }
 
 /// What a permission lets an extension do, to follow "It wants to".
-fn access_sentence(permission: &str) -> String {
+pub(crate) fn access_sentence(permission: &str) -> String {
     match permission {
         "full-access" => "use full access to Powermove".to_owned(),
         "project:write" => "edit your project".to_owned(),

@@ -17,7 +17,7 @@ use pm_runtime_v8::{Error, Result};
 use pm_store_host::{
     identity::ExtensionId,
     artifact::{ArtifactStore, FileArtifacts, SignedRelease, TrustStore, VerifiedRelease},
-    install::{ExtensionState, InstallOutcome},
+    install::ExtensionState,
     permission::Permission,
 };
 use serde_json::json;
@@ -287,11 +287,7 @@ pub fn trial(
     let verified = pm_store_host::artifact::admit_tree(&record, files, Limits::default())
         .map_err(|_| wouldnt(()))?;
     let manifest = verified.manifest();
-    let asks: Vec<String> = manifest
-        .permissions
-        .iter()
-        .filter_map(|p| serde_json::to_value(p).ok()?.as_str().map(str::to_owned))
-        .collect();
+    let asks: Vec<String> = manifest.permissions.iter().filter_map(|p| name(*p)).collect();
     let request = Request {
         release: "trial",
         repo: "trial",
@@ -434,7 +430,7 @@ fn approvals(
     )))
 }
 /// What a permission lets an extension do, in the page's words.
-fn access(permission: Permission) -> &'static str {
+pub(crate) fn access(permission: Permission) -> &'static str {
     match permission {
         Permission::FullAccess => "use full access to Powermove",
         Permission::ProjectWrite => "edit your project",
@@ -481,22 +477,21 @@ pub fn claim_legacy_installs(kernel: &dyn StoreAuthority, profile: &Path, namesp
 /// release this app installed before, at its revision. Switching to another
 /// publisher's extension sharing the same manifest id (for example, between
 /// a fork and its upstream) uses replace_publisher so the previous
-/// publisher's permissions are cleared. Returns the record's revision once
-/// the release is active.
+/// publisher's permissions are cleared.
 fn admit(
     kernel: &dyn StoreAuthority,
     namespace: &str,
     verified: &VerifiedRelease,
     place: &Place,
     artifacts: &mut impl ArtifactStore,
-) -> Result<Option<u64>> {
+) -> Result<()> {
     let mut adapter = Granting {
         kernel: KernelStoreAdapter::new(kernel),
         release: &verified.statement().release_id,
         grants: &place.grants,
     };
     let expected = place.current.as_ref().map(|state| state.revision);
-    let outcome = if place.switching_publisher {
+    if place.switching_publisher {
         pm_store_host::install::replace_publisher(
             &mut adapter,
             artifacts,
@@ -507,11 +502,8 @@ fn admit(
     } else {
         pm_store_host::install::install(&mut adapter, artifacts, namespace, verified, expected)
     }
-    .map_err(refusal)?;
-    Ok(match outcome {
-        InstallOutcome::Activated { revision } => Some(revision),
-        InstallOutcome::ConflictPreserved { .. } => None,
-    })
+    .map_err(refusal)
+    .map(drop)
 }
 /// The kernel's Store record, with the person's approvals for `release`
 /// written into the same write that activates it: activation and consent
@@ -591,6 +583,67 @@ pub fn decided(kernel: &dyn StoreAuthority, found: &crate::discovery::Discovered
             .collect()
     })
 }
+/// What files declaring `manifest` (a manifest.json's bytes), restored in
+/// place of Store install `id`, would ask the person: the access they
+/// declare that its publisher has no decision on. Full access isn't among
+/// them: other files ask for it as a release does. Empty for an extension
+/// the Store didn't install.
+pub fn restore_asks(kernel: &dyn StoreAuthority, id: &str, manifest: &[u8]) -> Vec<String> {
+    restored(kernel, id, manifest)
+        .map(|(_, asks)| asks.iter().filter_map(|p| name(*p)).collect())
+        .unwrap_or_default()
+}
+/// The person allowed `approved` (permission names) for files declaring
+/// `manifest` restored in place of Store install `id`: what they asked
+/// that the person allowed is allowed for its publisher.
+pub fn allow_restored(
+    kernel: &dyn StoreAuthority,
+    id: &str,
+    manifest: &[u8],
+    approved: &[String],
+) -> Result<()> {
+    use pm_store_host::install::StoreKernel;
+    let Some((mut state, asks)) = restored(kernel, id, manifest) else {
+        return Ok(());
+    };
+    let approved = permissions(approved).unwrap_or_default();
+    let publisher = state.active.as_ref().map(|a| a.publisher.clone()).unwrap_or_default();
+    for permission in asks.intersection(&approved) {
+        state.permissions.insert(
+            *permission,
+            pm_store_host::permission::PermissionDecision {
+                publisher: publisher.clone(),
+                decision: pm_store_host::permission::Decision::Allow,
+                release: None,
+            },
+        );
+    }
+    let expected = state.revision;
+    state.revision += 1;
+    let extension = ExtensionId::new(id).map_err(|_| Error::Invalid("extension id"))?;
+    KernelStoreAdapter::new(kernel)
+        .compare_exchange(&extension, Some(expected), &state)
+        .map_err(refusal)
+}
+/// Store install `id`'s record and what `manifest` would ask of it.
+fn restored(
+    kernel: &dyn StoreAuthority,
+    id: &str,
+    manifest: &[u8],
+) -> Option<(ExtensionState, BTreeSet<Permission>)> {
+    use pm_store_host::install::StoreKernel;
+    let raw: serde_json::Value = serde_json::from_slice(manifest).ok()?;
+    let manifest: pm_store_host::permission::Manifest =
+        serde_json::from_value(crate::manifest::parse(&raw).ok()?).ok()?;
+    let state = KernelStoreAdapter::new(kernel).load(&ExtensionId::new(id).ok()?).ok()??;
+    let active = state.active.as_ref()?;
+    let asks = pm_store_host::permission::asks(Some(&state), &active.publisher, &active.generation(), &manifest);
+    let asks = asks.into_iter().filter(|p| *p != Permission::FullAccess).collect();
+    Some((state, asks))
+}
+fn name(permission: Permission) -> Option<String> {
+    serde_json::to_value(permission).ok()?.as_str().map(str::to_owned)
+}
 /// The person gives full access to the Store release `release` installed
 /// as `id`, the one the Installed row showed them. Refused when the folder
 /// or the admitted release is another by now, or it doesn't ask for it.
@@ -624,10 +677,7 @@ pub fn allow_full_access(
     }
     let mut state = adapter.load(&extension).map_err(refusal)?.ok_or_else(changed)?;
     let active = state.active.as_ref().ok_or_else(changed)?;
-    let asks = active
-        .manifest
-        .permissions
-        .contains(&Permission::FullAccess);
+    let asks = active.effective().permissions.contains(&Permission::FullAccess);
     if marker["releaseId"] != release || active.release_id != release || !asks {
         return Err(changed());
     }
@@ -960,8 +1010,7 @@ fn install_commit(
     )
     .map_err(host)?;
     let finished = write.complete(held, |_| {
-        admit(kernel, namespace, verified, &place, artifacts)?;
-        Ok(())
+        admit(kernel, namespace, verified, &place, artifacts)
     })?;
     Ok(Installed {
         id,
@@ -3364,6 +3413,61 @@ mod tests {
             assert_eq!(decision(&kernel, Permission::Network).unwrap().decision, Decision::Allow);
             let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
             assert_eq!(decided(&kernel, &found), Some(shown(&["network", "clipboard"])));
+        }
+        /// Final review 6: what runs in a release's place (a version restored
+        /// from History, an edit) holds only what its files declare; access
+        /// they'd add waits for the person; full access asks again.
+        #[test]
+        fn files_running_in_a_releases_place_hold_what_they_declare_and_ask_for_more() {
+            use pm_store_host::permission::{Admission, request};
+            let store = git::Store::new();
+            store.publish_asking(git::ONE, "1.0.0", &V1, &["network"]);
+            store.publish_asking(git::TWO, "1.1.0", &V1, &["clipboard", "network"]);
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            let both = shown(&["clipboard", "network"]);
+            install_showing(&store, &kernel, &profile, git::ONE, "1.0.0", Some(&shown(&["network"]))).unwrap();
+            install_showing(&store, &kernel, &profile, git::TWO, "1.1.0", Some(&both)).unwrap();
+            let id = ExtensionId::new(ID).unwrap();
+            let admits = |p| request(&KernelStoreAdapter::new(&kernel), &id, p).unwrap();
+            assert_eq!(admits(Permission::Clipboard), Admission::Granted);
+            let manifest = folder(&profile).join("manifest.json");
+            let write = |permissions: &[&str]| {
+                let mut edited: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+                edited["permissions"] = json!(permissions);
+                fs::write(&manifest, edited.to_string()).unwrap();
+                fs::read(&manifest).unwrap()
+            };
+            let start = |graph: &str| {
+                let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
+                let marker = found.store.clone().unwrap();
+                crate::store_host::adopt_folder(&kernel, "synthetic", &found, graph, &marker)
+            };
+            // The earlier version restored: it declares network only.
+            write(&["network"]);
+            start("restored").unwrap();
+            assert_eq!(admits(Permission::Clipboard), Admission::Denied);
+            assert_eq!(admits(Permission::Network), Admission::Granted);
+            // An edit asking to import files: not started until allowed.
+            let more = write(&["network", "assets"]);
+            assert!(start("edited").unwrap_err().to_string().contains("import files"));
+            assert_eq!(restore_asks(&kernel, ID, &more), shown(&["assets"]));
+            allow_restored(&kernel, ID, &more, &shown(&["assets"])).unwrap();
+            start("edited").unwrap();
+            assert_eq!(admits(Permission::Assets), Admission::Granted);
+            // Full access is never carried over to other files: asked again.
+            write(&["network", "full-access"]);
+            start("trusted").unwrap();
+            let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
+            assert!(!full_access(&kernel, &found));
+            allow_full_access(&kernel, &profile, "synthetic", ID, git::TWO).unwrap();
+            assert!(full_access(&kernel, &found));
+            // The release's own files back: the release's grants again.
+            write(&["clipboard", "network"]);
+            start("release").unwrap();
+            assert_eq!(admits(Permission::Clipboard), Admission::Granted);
+            assert!(!full_access(&kernel, &found));
         }
         /// Final review 10: consent counts with the activation and removal
         /// with the uninstall: killed right after the kernel took either,

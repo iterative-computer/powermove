@@ -119,10 +119,10 @@ pub fn request<K: StoreKernel>(
 ) -> Result<Admission> {
     let state = kernel.load(id)?.ok_or(Error::NotInstalled)?;
     let active = state.active.as_ref().ok_or(Error::NotInstalled)?;
-    if !active.manifest.permissions.contains(&permission) {
+    if !active.effective().permissions.contains(&permission) {
         return Ok(Admission::Denied);
     }
-    if let Some(d) = decided(&state, &active.publisher, &active.release_id, permission) {
+    if let Some(d) = decided(&state, &active.publisher, &active.generation(), permission) {
         return Ok(match (d.decision, permission) {
             (Decision::Deny, _) => Admission::Denied,
             (Decision::Allow, Permission::FullAccess) => Admission::RequiresTrustedRealm,
@@ -169,8 +169,8 @@ pub fn asks(
 /// the person allowed it for this publisher and exactly this release.
 pub fn full_access(state: &ExtensionState) -> bool {
     state.active.as_ref().is_some_and(|active| {
-        active.manifest.permissions.contains(&Permission::FullAccess)
-            && decided(state, &active.publisher, &active.release_id, Permission::FullAccess)
+        active.effective().permissions.contains(&Permission::FullAccess)
+            && decided(state, &active.publisher, &active.generation(), Permission::FullAccess)
                 .is_some_and(|d| d.decision == Decision::Allow)
     })
 }
@@ -186,8 +186,8 @@ pub fn grant(state: &mut ExtensionState, approved: &BTreeSet<Permission>) {
     let Some(active) = state.active.as_ref() else {
         return;
     };
-    let (publisher, release) = (active.publisher.clone(), active.release_id.clone());
-    let asked = asks(Some(state), &publisher, &release, &active.manifest);
+    let (publisher, release) = (active.publisher.clone(), active.generation());
+    let asked = asks(Some(state), &publisher, &release, active.effective());
     if state
         .permissions
         .get(&Permission::FullAccess)
@@ -212,8 +212,8 @@ fn pending_request(state: &ExtensionState) -> Result<PermissionRequest> {
     let permissions: Vec<_> = PERMISSION_ORDER
         .into_iter()
         .filter(|p| {
-            active.manifest.permissions.contains(p)
-                && decided(state, &active.publisher, &active.release_id, *p).is_none()
+            active.effective().permissions.contains(p)
+                && decided(state, &active.publisher, &active.generation(), *p).is_none()
         })
         .collect();
     let id = &active.manifest.id;
