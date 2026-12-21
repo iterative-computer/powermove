@@ -1110,9 +1110,21 @@ impl Controller {
         asset: &str,
         cx: &mut Context<Self>,
     ) {
-        let path = self.media.originals.get(asset).cloned();
+        // An asset just imported is in the project before the catalog
+        // resolves its file: wait for it a moment, as v1 read an import back
+        // at once.
+        let mut path = self.media.originals.get(asset).cloned();
+        let pending = path.is_none() && self.project_assets().iter().any(|id| id == asset);
+        let asset = asset.to_owned();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            for _ in 0..if pending { 50 } else { 0 } {
+                executor.timer(std::time::Duration::from_millis(100)).await;
+                path = this.update(cx, |v, _| v.media.originals.get(&asset).cloned()).ok().flatten();
+                if path.is_some() {
+                    break;
+                }
+            }
             let file = executor
                 .spawn(async move {
                     let path = path?;
