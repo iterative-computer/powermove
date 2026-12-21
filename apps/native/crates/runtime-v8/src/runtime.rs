@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "confined.rs"]
+mod confined;
+pub use confined::Confinement;
+
 pub(crate) struct Completion<T> {
     value: Option<Result<T>>,
     waker: Option<Waker>,

@@ -217,6 +217,20 @@ impl StoreHelper {
         }
     }
 }
+/// The Store helper: next to the app in a build (or a test's `deps`), or
+/// named by `PM_STORE_HELPER_BIN`.
+pub fn store_helper_executable() -> PathBuf {
+    std::env::var_os("PM_STORE_HELPER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let mut directory = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
+            if directory.ends_with("deps") {
+                directory.pop();
+            }
+            directory.join("pm-store-helper")
+        })
+}
 pub struct StorePool {
     executable: PathBuf,
     scope: String,
