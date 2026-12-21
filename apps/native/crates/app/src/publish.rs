@@ -1019,6 +1019,34 @@ pub fn update_icon(
     }
 }
 
+/// Publishing, the Store's reads and the installer read a version by one rule.
+#[test]
+fn every_release_version_is_read_by_one_rule() {
+    for version in [
+        "1.0.0",
+        "01.0.0",
+        "0.0.0",
+        "999999.1.2",
+        "1000000.0.0",
+        "1.0",
+        "1.0.0.0",
+        "1.0.0-beta",
+        "",
+        "1..0",
+        "a.b.c",
+        "+1.0.0",
+        " 1.0.0",
+        "1.0.0 ",
+        "１.0.0",
+    ] {
+        assert_eq!(
+            pm_services::surfaces::publishing::release_version(version),
+            pm_compat_runner::store_install::release_version(version),
+            "{version:?}"
+        );
+    }
+}
+
 /// The manifest written back after a publish never replaces a save.
 #[cfg(test)]
 mod write_back_tests {

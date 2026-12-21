@@ -39,7 +39,7 @@ impl From<ExtensionId> for String {
 /// compared as numbers: `01.2.0` is 1.2.0, and 1.10.0 is newer than 1.9.0.
 /// Releases published with leading zeros keep working; this is the one
 /// version rule for installs, updates and publishing on this Mac (the
-/// cloud's publish check, `pm_services`' `version`, is the same rule).
+/// cloud's publish check, `pm_services`' `release_version`, is the same rule).
 pub fn release_version(version: &str) -> Option<[u32; 3]> {
     let mut parts = version.split('.');
     let mut out = [0; 3];

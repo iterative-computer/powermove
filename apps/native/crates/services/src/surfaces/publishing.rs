@@ -73,7 +73,10 @@ pub struct FieldProblem {
     pub field: String,
     pub problem: Problem,
 }
-fn version(s: &str) -> Option<[u32; 3]> {
+/// A release version by the registry's rule: three numbers of up to six
+/// digits, compared as numbers (`01.0.0` is 1.0.0). The Store's own reads and
+/// the installer (`pm_store_host::identity::release_version`) keep the same rule.
+pub fn release_version(s: &str) -> Option<[u32; 3]> {
     let parts: Vec<_> = s.split('.').collect();
     if parts.len() != 3
         || parts
@@ -121,11 +124,11 @@ impl Draft {
         let value = self.version.trim();
         if value.is_empty() {
             add("version", Problem::VersionRequired);
-        } else if let Some(v) = version(value) {
+        } else if let Some(v) = release_version(value) {
             if plan
                 .last_version
                 .as_deref()
-                .and_then(version)
+                .and_then(release_version)
                 .is_some_and(|last| v <= last)
             {
                 add("version", Problem::VersionNotHigher);
@@ -259,10 +262,10 @@ mod tests {
     #[test]
     fn tagged_version_grammar_includes_leading_zero_and_six_digits() {
         for v in ["01.02.000003", "999999.0.1", "1.2.1"] {
-            assert!(version(v).is_some());
+            assert!(release_version(v).is_some());
         }
         for v in ["1.2", "1.2.3-beta", "1000000.1.1", "v1.2.3", "1.2.-1"] {
-            assert!(version(v).is_none());
+            assert!(release_version(v).is_none());
         }
         let p = plan();
         let mut d = Draft::for_plan(&p);

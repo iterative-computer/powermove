@@ -455,12 +455,8 @@ fn sha1(value: &str) -> Result<()> {
     Ok(())
 }
 fn version(value: &str) -> Result<()> {
-    let parts: Vec<_> = value.split('.').collect();
     ensure!(
-        parts.len() == 3
-            && parts.iter().all(|part| !part.is_empty()
-                && part.len() <= 6
-                && part.bytes().all(|c| c.is_ascii_digit())),
+        crate::surfaces::publishing::release_version(value).is_some(),
         "invalid release version"
     );
     Ok(())
