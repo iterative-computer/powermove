@@ -2208,12 +2208,9 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
 }
 /// A Store install or uninstall on an account that remembers installs (v1
 /// `addInstall`/`deleteInstall`). Worker threads only; quiet on failure.
+/// Signed in as the account service is (`account_http`).
 pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) {
-    let mut http = Http::new(
-        store_install::origin(),
-        Box::new(Keychain::for_app(profile)),
-        profile.to_owned(),
-    );
+    let mut http = account_http(profile);
     if remembers_installs(profile, store_install::origin()) && http.signed_in() {
         let _ = http.record_install(repo, release);
     }
