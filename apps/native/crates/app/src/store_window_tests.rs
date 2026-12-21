@@ -2001,6 +2001,31 @@ fn capture_store_redesign() {
         });
     }
 
+    let paths: Vec<String> = files(&RELEASES[1])
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    for (name, folder, file) in [
+        ("store-redesign-source", "", None),
+        (
+            "store-redesign-source-file",
+            "shaders",
+            Some(("shaders/glow.frag".to_owned(), GLOW_FRAG.to_owned())),
+        ),
+    ] {
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+                view.store_capture_account();
+                let item =
+                    pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+                view.open_detail(item, cx);
+                view.store_capture_source(paths.clone(), folder, file.clone());
+                view
+            })
+        });
+    }
+
     for (name, failed, in_list, progress) in [
         ("store-redesign-publish-open", false, false, false),
         ("store-redesign-publish-list-preview", false, true, false),

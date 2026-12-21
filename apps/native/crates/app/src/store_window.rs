@@ -5313,6 +5313,19 @@ impl StoreWindow {
             .and_then(|p| p.agent_prompt.as_deref())
     }
 
+    /// The listing's page showing a release's files, in `folder`, with
+    /// `file` (path, text) open.
+    pub(crate) fn store_capture_source(
+        &mut self,
+        paths: Vec<String>,
+        folder: &str,
+        file: Option<(String, String)>,
+    ) {
+        self.source_paths = Some(Load::Ready(paths));
+        self.source_folder = folder.to_owned();
+        self.source_file = file.map(|(path, text)| (path, Load::Ready(text)));
+    }
+
     pub(crate) fn store_capture_owner(&mut self, listing: Listing, cx: &mut Context<Self>) {
         self.page = Page::MadeByYou;
         self.just_published = Some(listing.coordinate());
