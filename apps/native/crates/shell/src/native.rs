@@ -7077,7 +7077,7 @@ impl Host {
                 .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{target}"))
                 .hidden
         };
-        item.setHidden(hidden || style_hidden || toolbar_hidden(&mods, &target));
+        hide_toolbar_item(&item, hidden || style_hidden || toolbar_hidden(&mods, &target));
     }
 
     fn order_extension_toolbar(&self) {
@@ -7143,6 +7143,14 @@ impl Host {
     }
 }
 
+/// Hides a toolbar item and its view: a hidden item's view stays in the
+/// accessibility tree otherwise (Home and the Store listed the editor's tools).
+fn hide_toolbar_item(item: &NSToolbarItem, hidden: bool) {
+    item.setHidden(hidden);
+    if let Some(view) = item.view() {
+        view.setHidden(hidden);
+    }
+}
 fn reconcile_toolbar_order(toolbar: &NSToolbar, order: Vec<String>) {
     let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
     let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
@@ -10651,11 +10659,10 @@ impl Host {
                     .control_styles
                     .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{name}"))
                     .hidden;
-                item.setHidden(
-                    aside
-                        || style_hidden
-                        || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name),
-                );
+                let hidden = aside
+                    || style_hidden
+                    || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name);
+                hide_toolbar_item(&item, hidden);
             }
         }
         self.sync_panel_library();
