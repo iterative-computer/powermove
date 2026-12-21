@@ -76,36 +76,48 @@ export async function snapshot(inputs: SnapshotInput[], limits: RegistryLimits =
   const files: SnapshotFile[] = [];
   const objects: SnapshotObject[] = [];
   const objectShas = new Set<string>();
-  const root = node();
   let totalBytes = 0;
   for (const input of selected) {
     if (input.bytes.length > limits.fileBytes) throw new SnapshotError('file_too_large', input.path);
     totalBytes += input.bytes.length;
     if (totalBytes > limits.treeBytes) throw new SnapshotError('tree_too_large', input.path);
-    const segments = input.path.split('/');
+    const sha = await hashObject('blob', input.bytes);
+    files.push({ path: input.path, sha, size: input.bytes.length });
+    if (!objectShas.has(sha)) { objects.push({ sha, type: 'blob', body: input.bytes }); objectShas.add(sha); }
+  }
+  const { treeSha, trees } = await treesOf(files);
+  objects.push(...trees);
+  return { treeSha, files, objects, totalBytes };
+}
+
+/**
+ * The tree objects that hold `files` (paths in byte order with their blob shas), each once, a folder before the
+ * folder that holds it and the root last: a release's whole tree, from the file inventory alone.
+ */
+export async function treesOf(files: { path: string; sha: string }[]): Promise<{ treeSha: string; trees: SnapshotObject[] }> {
+  const root = node();
+  for (const file of files) {
+    const segments = file.path.split('/');
     let cursor = root;
     for (const segment of segments.slice(0, -1)) {
-      if (cursor.files.has(segment)) throw new SnapshotError('file_dir_collision', input.path);
+      if (cursor.files.has(segment)) throw new SnapshotError('file_dir_collision', file.path);
       let child = cursor.dirs.get(segment);
       if (!child) { child = node(); cursor.dirs.set(segment, child); }
       cursor = child;
     }
     const name = segments[segments.length - 1]!;
-    if (cursor.dirs.has(name)) throw new SnapshotError('file_dir_collision', input.path);
-    const sha = await hashObject('blob', input.bytes);
-    cursor.files.set(name, sha);
-    files.push({ path: input.path, sha, size: input.bytes.length });
-    if (!objectShas.has(sha)) { objects.push({ sha, type: 'blob', body: input.bytes }); objectShas.add(sha); }
+    if (cursor.dirs.has(name)) throw new SnapshotError('file_dir_collision', file.path);
+    cursor.files.set(name, file.sha);
   }
+  const trees: SnapshotObject[] = [], seen = new Set<string>();
   async function writeTree(tree: TreeNode): Promise<string> {
     const entries: TreeEntry[] = [];
     for (const [name, sha] of tree.files) entries.push({ mode: '100644', name, sha });
     for (const [name, child] of tree.dirs) entries.push({ mode: '40000', name, sha: await writeTree(child) });
     const body = encodeTree(entries);
     const sha = await hashObject('tree', body);
-    if (!objectShas.has(sha)) { objects.push({ sha, type: 'tree', body }); objectShas.add(sha); }
+    if (!seen.has(sha)) { trees.push({ sha, type: 'tree', body }); seen.add(sha); }
     return sha;
   }
-  const treeSha = await writeTree(root);
-  return { treeSha, files, objects, totalBytes };
+  return { treeSha: await writeTree(root), trees };
 }

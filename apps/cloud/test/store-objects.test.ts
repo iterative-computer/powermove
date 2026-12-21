@@ -38,7 +38,7 @@ test('objects route streams every release object as verified frames', () =>
     expect(response.headers.get('Content-Type')).toBe('application/x-powermove-objects');
     expect(response.headers.get('X-Commit-Sha')).toBe(built.commitSha);
     expect(response.headers.get('X-Tree-Sha')).toBe(built.snap.treeSha);
-    expect(response.headers.get('Cache-Control')).toBe('public, max-age=300');
+    expect(response.headers.get('Cache-Control')).toBe('public, no-cache');
     expect(response.headers.get('ETag')).toBe(`"${built.commitSha}"`);
     const frames = await decodeFrames(response);
     const rows = await data.db.select().from(releaseObjects).where(eq(releaseObjects.releaseId, release.id));
@@ -53,25 +53,60 @@ test('objects route streams every release object as verified frames', () =>
       expect(frame.stored).toEqual(await encodeLoose(decoded.type, decoded.body));
     }
   }));
-test('objects route serves only release_objects and refuses, before any body, a release missing a row', () =>
+test('objects route serves a release whole or not at all: a reference missing from its closure sends the app to the archive', () =>
   withData(async (data) => {
     const { env, built, release, app } = await published(data);
     const request = () => app.request(`/v1/store/releases/${release.id}/objects`, {}, env);
-    // The commit's row alone gone: no partial 200 without the commit.
-    await data.db.delete(releaseObjects).where(and(eq(releaseObjects.releaseId, release.id), eq(releaseObjects.sha, built.commitSha)));
-    let response = await request();
-    expect(response.status).toBe(500);
-    expect(await json(response)).toEqual({ error: 'internal' });
-    // A file's blob gone.
-    await data.db.insert(releaseObjects).values({ releaseId: release.id, sha: built.commitSha });
-    expect((await request()).status).toBe(200);
-    await data.db.delete(releaseObjects).where(and(eq(releaseObjects.releaseId, release.id), eq(releaseObjects.sha, built.snap.files[0]!.sha)));
-    expect((await request()).status).toBe(500);
-    // No rows at all: no Git walk, so no 200 that GC can later break.
+    const archive = async () => (await app.request(`/v1/store/releases/${release.id}/tar`, {}, env)).status;
+    const nested = built.snap.objects.find((o) => o.type === 'tree' && o.sha !== built.snap.treeSha)!.sha;
+    for (const sha of [built.commitSha, built.snap.treeSha, nested, built.snap.files.at(-1)!.sha]) {
+      await data.db.delete(releaseObjects).where(and(eq(releaseObjects.releaseId, release.id), eq(releaseObjects.sha, sha)));
+      // No partial 200 (a nested folder's tree gone was one, and GC could reclaim it): the app installs from the tar.
+      const response = await request();
+      expect([sha, response.status]).toEqual([sha, 404]);
+      expect(await json(response)).toEqual({ error: 'not_found' });
+      expect(await archive()).toBe(200);
+      await data.db.insert(releaseObjects).values({ releaseId: release.id, sha });
+      expect((await request()).status).toBe(200);
+    }
+    // No rows at all, as a release stored before its objects were: the archive, not a 500.
     await data.db.delete(releaseObjects).where(eq(releaseObjects.releaseId, release.id));
-    response = await request();
-    expect(response.status).toBe(500);
-    expect(await json(response)).toEqual({ error: 'internal' });
+    expect((await request()).status).toBe(404);
+    expect(await archive()).toBe(200);
+  }));
+test('a release with no git objects still reads its tree and files, from its checked archive', () =>
+  withData(async (data) => {
+    const { env, built, release, app } = await published(data);
+    await data.db.delete(releaseObjects).where(eq(releaseObjects.releaseId, release.id));
+    for (const object of built.snap.objects) await env.OBJECTS.delete(`objects/${object.sha}`);
+    const base = '/v1/store/x/alice/demo/r/1.0.0';
+    expect((await json(await app.request(`${base}/tree`, {}, env))).files).toEqual(built.snap.files);
+    const file = await app.request(`${base}/file/nested/readme.md`, {}, env);
+    expect([file.status, await file.text()]).toEqual([200, 'nested file\n']);
+    expect((await app.request(`/v1/store/releases/${release.id}/objects`, {}, env)).status).toBe(404);
+    // An archive that isn't the release's is never read from.
+    const key = (await data.db.select().from(releases).where(eq(releases.id, release.id)))[0]!.tarKey;
+    await env.TARS.put(key, new Uint8Array([1, 2, 3]));
+    expect((await app.request(`${base}/file/index.ts`, {}, env)).status).toBe(500);
+  }));
+test('public bytes are revalidated on every use, so a withdrawal holds at once', () =>
+  withData(async (data) => {
+    const { env, alice, built, release, app } = await published(data);
+    const paths = [`/v1/store/releases/${release.id}/tar`, `/v1/store/releases/${release.id}/objects`, '/v1/store/x/alice/demo/r/1.0.0/file/index.ts'];
+    const tags = new Map<string, string>();
+    for (const path of paths) {
+      const first = await app.request(path, {}, env);
+      expect([path, first.headers.get('Cache-Control')]).toEqual([path, 'public, no-cache']);
+      tags.set(path, first.headers.get('ETag')!);
+      const again = await app.request(path, { headers: { 'If-None-Match': tags.get(path)! } }, env);
+      expect([path, again.status, again.headers.get('ETag'), await again.text()]).toEqual([path, 304, tags.get(path)!, '']);
+    }
+    expect(tags.get(paths[1]!)).toBe(`"${built.commitSha}"`);
+    expect((await app.request('/v1/repos/alice/demo/releases/1.0.0/yank', { method: 'POST', headers: alice.headers }, env)).status).toBe(200);
+    for (const path of paths) {
+      const stale = await app.request(path, { headers: { 'If-None-Match': tags.get(path)! } }, env);
+      expect([path, stale.status]).toEqual([path, 410]);
+    }
   }));
 test('objects route has the same read authorization as tar', () =>
   withData(async (data) => {
@@ -114,7 +149,7 @@ test('objects reads have a per-address budget; the cache headers stay', () =>
     const read = (ip: string) => app.request(`/v1/store/releases/${release.id}/objects`, { headers: { 'cf-connecting-ip': ip } }, env);
     const first = await read('203.0.113.7');
     expect(first.status).toBe(200);
-    expect(first.headers.get('Cache-Control')).toBe('public, max-age=300');
+    expect(first.headers.get('Cache-Control')).toBe('public, no-cache');
     await data.db.update(abuseCounters).set({ count: 1200 }).where(eq(abuseCounters.scope, 'objects_ip'));
     const over = await read('203.0.113.7');
     expect(over.status).toBe(429);
