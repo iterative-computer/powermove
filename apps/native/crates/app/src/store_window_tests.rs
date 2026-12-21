@@ -88,9 +88,10 @@ const RELEASES: [Release; 4] = [
 fn api_version(release: &Release) -> u64 {
     if release.1 == TALLY_REPO { 4 } else { 3 }
 }
-/// Tally: a v4 panel that counts clicks, offers a command, and asks for the
-/// home folder, which a Store extension is refused (it needs full access). It
-/// declares the clipboard, which installing it grants.
+/// Tally: a v4 panel that counts clicks, offers a command, adds a null layer
+/// (an editing command, under `project:write`), and asks for the home folder,
+/// which a Store extension is refused (it needs full access). It declares the
+/// clipboard and `project:write`, which installing it grants.
 const TALLY_TSX: &str = "import { Section } from 'powermove/ui';
 import { useState } from 'powermove/hooks';
 
@@ -105,11 +106,17 @@ export function view() {
   const [note, setNote] = useState('');
   const findHome = () =>
     ctx.fs.homeDir().then(setNote, (e: any) => setNote(String(e?.message ?? e)));
+  const addNull = () =>
+    ctx.workspace.runCommand('newNull').then(
+      () => setNote('Added a null layer'),
+      (e: any) => setNote(String(e?.message ?? e)),
+    );
   return (
     <Section title=\"Tally\">
       <text id=\"tally:count\">{`Tallied ${count}`}</text>
       <button id=\"tally:add\" role=\"button\" label=\"Tally\" onClick={() => setCount(count + 1)}>Tally</button>
       <button id=\"tally:home\" role=\"button\" label=\"Find home folder\" onClick={findHome}>Find home folder</button>
+      <button id=\"tally:null\" role=\"button\" label=\"Add null layer\" onClick={addNull}>Add null layer</button>
       <text id=\"tally:note\">{note}</text>
     </Section>
   );
@@ -119,7 +126,7 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     let (_, _, id, name, version, _) = *release;
     if id == "tally-panel" {
         let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":4,
-            "entry":"index.tsx","permissions":["clipboard"]});
+            "entry":"index.tsx","permissions":["clipboard","project:write"]});
         return vec![
             ("manifest.json".into(), manifest.to_string().into_bytes()),
             ("index.tsx".into(), TALLY_TSX.as_bytes().to_vec()),
@@ -277,7 +284,7 @@ fn listing(repo: &str) -> Value {
         TALLY_REPO => (
             "panels",
             "Count anything, one click at a time.",
-            json!(["clipboard"]),
+            json!(["clipboard", "project:write"]),
         ),
         _ => ("panels", "Notes beside every shot.", json!([])),
     };
@@ -311,7 +318,7 @@ fn detail(repo: &str) -> Value {
             });
             release["manifest"] = json!({"id":r.2,"name":r.3,"version":r.4,"apiVersion":api_version(r),
                 "contributes":[match repo { GLOW_REPO => "effects", TALLY_REPO => "panels", _ => "commands" }],
-                "vars":[],"permissions": match r.0 { GLOW_NEW => vec!["network"], TALLY_ONE => vec!["clipboard"], _ => Vec::new() },"links": if r.0 == GLOW_NEW { vec!["https://preview.example"] } else { Vec::new() },"forkedFrom":null,
+                "vars":[],"permissions": match r.0 { GLOW_NEW => vec!["network"], TALLY_ONE => vec!["clipboard", "project:write"], _ => Vec::new() },"links": if r.0 == GLOW_NEW { vec!["https://preview.example"] } else { Vec::new() },"forkedFrom":null,
                 "description":"Synthetic fixture extension."});
             release
         })
@@ -778,7 +785,9 @@ fn serve_delayed(port: u16, account: Arc<Mutex<Account>>, delay: Duration) -> St
                     None => path.to_owned(),
                 };
                 let no_objects = account.lock().unwrap().no_objects;
-                let (status, reply) = if no_objects && path.ends_with("/objects") {
+                // The app names its API version on every Store read (`?api=4`).
+                let bare = path.split_once('?').map_or(path.as_str(), |(bare, _)| bare);
+                let (status, reply) = if no_objects && bare.ends_with("/objects") {
                     (404, br#"{"error":"not_found"}"#.to_vec())
                 } else {
                     cloud(method, path, &head, &body, &account)
@@ -790,7 +799,7 @@ fn serve_delayed(port: u16, account: Arc<Mutex<Account>>, delay: Duration) -> St
                 } else {
                     String::new()
                 };
-                let kind = if path.ends_with("/tar") {
+                let kind = if bare.ends_with("/tar") {
                     "application/gzip"
                 } else {
                     "application/json"
@@ -1205,8 +1214,9 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     assert_eq!(surface["graph"]["confined"], true);
     // Installing from the page that listed its permissions granted them.
     let admit = host.store_admission()("tally-panel").unwrap();
-    admit("clipboard.writeText").unwrap();
-    assert!(admit("net.fetch").is_err());
+    admit("platform.enqueue/ext.clipboard.writeText").unwrap();
+    admit("platform.enqueue/ext.workspace.runCommand").unwrap();
+    assert!(admit("platform.enqueue/ext.net.fetch").is_err());
     let mut panels = pm_builtins::Builtins::new(kernel.clone(), "tally", || {}).unwrap();
     panels.confine_store(host.store_admission());
     let finish = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
@@ -1271,6 +1281,21 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     assert_eq!(commands[0]["title"], "Reset Tally");
     press(&panels, &shown, "tally:add");
     let counted = until(&mut panels, "Tallied 1");
+    // An editing command runs under the granted project:write.
+    press(&panels, &counted, "tally:null");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let request = loop {
+        if let Some(found) = panels
+            .take_platform_requests()
+            .into_iter()
+            .find(|r| r.operation == "ext.workspace.runCommand")
+        {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(request.input["name"], "newNull");
     // The home folder is outside what a Store extension can reach.
     press(&panels, &counted, "tally:home");
     let refused = "fs.homeDir needs full access, which a Store extension runs without";

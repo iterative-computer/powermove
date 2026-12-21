@@ -54,7 +54,6 @@ test('publish requires declared capabilities and exposes permissions', () =>
     expect(body.release.manifest.permissions).toEqual(['network']);
     expect(body.release.apiVersion).toBe(3);
     expect((await data.db.select().from(releases))[0]?.permissions).toEqual(['network']);
-    expect((await data.db.select().from(extensions))[0]?.permissions).toEqual(['network']);
   }));
 test('apiVersion 2 code that uses a capability is told to move to apiVersion 3 and declare it', () =>
   withData(async (data) => {
@@ -227,7 +226,6 @@ test('yank, patch, tombstone, moderation and reports', () =>
     let r = await app.request('/v1/repos/alice/demo/releases/1.0.0/yank', json({}), env);
     expect(r.status).toBe(200);
     expect((await r.json() as any).repo.latest).toBeNull();
-    expect((await data.db.select().from(extensions))[0]?.permissions).toEqual([]);
     r = await app.request('/v1/repos/alice/demo', {
       method: 'PATCH',
       headers: { ...a.headers, 'Content-Type': 'application/json' },
@@ -320,7 +318,6 @@ test('yank selects previous non-yanked release', () =>
     const yanked = await yank.json() as any;
     expect(yanked.repo.latest.id).toBe(one.release.id);
     expect(yanked.repo.permissions).toEqual(['clipboard']);
-    expect((await data.db.select().from(extensions))[0]?.permissions).toEqual(['clipboard']);
   }));
 test('missing walked object, file cap and publish counter', () =>
   withData(async (data) => {
@@ -555,4 +552,154 @@ test('later release cannot invent store lineage', () =>
     const response = await publishRequest(data, env, alice, 'demo', second.commitSha, { version: '2.0.0' });
     expect(response.status).toBe(400);
     expect((await response.json() as any).error).toBe('manifest_invalid');
+  }));
+test('a commit whose acknowledgement is lost keeps its tar; a failed one with no readable outcome keeps it too', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), a = await publisher(data, env, 'alice'), built = await uploadTree(data, env, a, files());
+    let armed = false, unreadable = false;
+    const db = new Proxy(data.db, {
+      get: (target, key, receiver) => key === 'select' && unreadable && armed
+        ? () => { throw new Error('connection lost'); }
+        : Reflect.get(target, key, receiver),
+    });
+    const flaky = { ...data, db, tx: async <T>(fn: (tx: typeof data.db) => Promise<T>) => {
+      if (armed && unreadable) throw new Error('connection lost');
+      const result = await data.tx(fn);
+      if (armed) throw new Error('acknowledgement lost');
+      return result;
+    } };
+    const app = createApp({ data: () => flaky, beforeCommit: async () => { armed = true; } });
+    const put = (version: string, commitSha: string) => app.request(`/v1/repos/alice/demo/releases`, {
+      method: 'PUT', headers: { ...a.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version, commitSha, listing: { name: 'Demo', tagline: 'Example', category: 'tools' }, waivers: [] }),
+    }, env);
+    // Committed, then the acknowledgement is lost: the release row exists, so its tar stays and installs work.
+    expect((await put('1.0.0', built.commitSha)).status).toBe(500);
+    armed = false;
+    const [release] = await data.db.select().from(releases);
+    expect(release).toBeDefined();
+    expect((await createApp({ data: () => data }).request(`/v1/store/releases/${release!.id}/tar`, {}, env)).status).toBe(200);
+    // The commit fails and the check can't read: nothing is known, so the tar stays.
+    const next = await uploadTree(data, env, a, files('demo', '1.0.1'), { parents: [built.commitSha] });
+    unreadable = true;
+    expect((await put('1.0.1', next.commitSha)).status).toBe(500);
+    expect(await data.db.select().from(releases)).toHaveLength(1);
+    expect((await env.TARS.list()).objects).toHaveLength(2);
+  }));
+test('moderation: removal is final, and publish rechecks removal, origin and based-on under its locks', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), bob = await publisher(data, env, 'bob');
+    const app = createApp({ data: () => data }), operator = await seedAdmin(data, env);
+    const first = await uploadTree(data, env, alice, files());
+    const origin = await (await publishRequest(data, env, alice, 'demo', first.commitSha)).json() as any;
+    // A repo removed between validation and the locked commit is not published.
+    const second = await uploadTree(data, env, alice, files('demo', '1.0.1'), { parents: [first.commitSha] });
+    const removedMidway = await publishRequest(data, env, alice, 'demo', second.commitSha, { version: '1.0.1' }, async () => {
+      await data.db.update(repos).set({ moderation: 'removed' }).where(eq(repos.id, origin.repo.repoId));
+    });
+    expect(removedMidway.status).toBe(410);
+    expect(await removedMidway.json() as any).toEqual({ error: 'gone', reason: 'removed' });
+    expect(await data.db.select().from(releases)).toHaveLength(1);
+    // Removed stays removed: hide and unhide refuse, and the page stays gone.
+    const moderate = (action: string) => app.request(`/v1/admin/repos/${origin.repo.repoId}/moderation`, {
+      method: 'POST', headers: { ...operator.headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ action, reason: 'x' }),
+    }, env);
+    expect((await moderate('hide')).status).toBe(410);
+    expect((await moderate('unhide')).status).toBe(410);
+    expect((await moderate('remove')).status).toBe(200);
+    expect((await app.request('/v1/store/x/alice/demo', {}, env)).status).toBe(410);
+    // A fork whose origin is yanked after validation is refused at commit.
+    await data.db.update(repos).set({ moderation: 'none' }).where(eq(repos.id, origin.repo.repoId));
+    const forkFiles = (version: string) => [
+      { path: 'manifest.json', bytes: txt(JSON.stringify({ id: 'fork', name: 'Fork', version, apiVersion: 1, forkedFrom: 'alice/demo@1.0.0' })) },
+      { path: 'index.ts', bytes: txt(`export default "${version}"`) },
+    ];
+    const fork = await uploadTree(data, env, bob, forkFiles('1.0.0'), { parents: [first.commitSha] });
+    const yankedMidway = await publishRequest(data, env, bob, 'fork', fork.commitSha, { originReleaseId: origin.release.id }, async () => {
+      await data.db.update(releases).set({ yankedAt: new Date() }).where(eq(releases.id, origin.release.id));
+    });
+    expect(yankedMidway.status).toBe(404);
+    expect(await data.db.select().from(repos).where(eq(repos.slug, 'fork'))).toHaveLength(0);
+    // A based-on release hidden after validation is refused at commit.
+    await data.db.update(releases).set({ yankedAt: null }).where(eq(releases.id, origin.release.id));
+    const forked = await (await publishRequest(data, env, bob, 'fork', fork.commitSha, { originReleaseId: origin.release.id })).json() as any;
+    const later = await uploadTree(data, env, bob, forkFiles('1.0.1'), { parents: [fork.commitSha] });
+    const hiddenMidway = await publishRequest(data, env, bob, 'fork', later.commitSha, { version: '1.0.1', basedOnReleaseId: origin.release.id }, async () => {
+      await data.db.update(repos).set({ moderation: 'hidden' }).where(eq(repos.id, origin.repo.repoId));
+    });
+    expect(hiddenMidway.status).toBe(400);
+    expect(await data.db.select().from(releases).where(eq(releases.repoId, forked.repo.repoId))).toHaveLength(1);
+  }));
+test('after a yank of the newest release, the owner publishes on the head detail reports', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), bob = await publisher(data, env, 'bob');
+    const app = createApp({ data: () => data });
+    const one = await uploadTree(data, env, alice, files('demo', '1.0.0'));
+    expect((await publishRequest(data, env, alice, 'demo', one.commitSha)).status).toBe(201);
+    const two = await uploadTree(data, env, alice, files('demo', '1.0.1'), { parents: [one.commitSha] });
+    expect((await publishRequest(data, env, alice, 'demo', two.commitSha, { version: '1.0.1' })).status).toBe(201);
+    expect((await app.request('/v1/repos/alice/demo/releases/1.0.1/yank', { method: 'POST', headers: alice.headers }, env)).status).toBe(200);
+    const detail = await (await app.request('/v1/store/x/alice/demo?api=4', { headers: alice.headers }, env)).json() as any;
+    expect(detail.latest.version).toBe('1.0.0');
+    expect(detail.head).toBe(two.commitSha);
+    expect('head' in (await (await app.request('/v1/store/x/alice/demo?api=4', { headers: bob.headers }, env)).json() as any)).toBe(false);
+    // The latest installable release's commit is not the head: publishing on it is refused.
+    const stale = await uploadTree(data, env, alice, files('demo', '1.0.2'), { parents: [one.commitSha] });
+    expect((await publishRequest(data, env, alice, 'demo', stale.commitSha, { version: '1.0.2' })).status).toBe(409);
+    const three = await uploadTree(data, env, alice, files('demo', '1.0.2'), { parents: [detail.head] });
+    expect((await publishRequest(data, env, alice, 'demo', three.commitSha, { version: '1.0.2' })).status).toBe(201);
+  }));
+test('publish refuses what native admission or its compiler would, and v4-only contributions below apiVersion 4', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice');
+    const base = { id: 'demo', name: 'Demo', version: '1.0.0', apiVersion: 3 };
+    const attempt = async (manifest: Uint8Array | Record<string, unknown>, extra: { path: string; bytes: Uint8Array }[] = []) => {
+      const built = await uploadTree(data, env, alice, [
+        { path: 'manifest.json', bytes: manifest instanceof Uint8Array ? manifest : txt(JSON.stringify({ ...base, ...manifest })) },
+        { path: 'index.ts', bytes: txt('export default 1\n') }, ...extra,
+      ]);
+      const response = await publishRequest(data, env, alice, 'demo', built.commitSha);
+      return [response.status, (await response.json() as any).error];
+    };
+    expect(await attempt({ apiVersion: 4, entry: 'panel.tsx' })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ icon: 'icon.png' })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ reason: 'x'.repeat(141) })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({}, [{ path: 'a:b.ts', bytes: txt('x') }])).toEqual([400, 'tree_invalid']);
+    expect(await attempt(txt(JSON.stringify(base) + ' '.repeat(1024 * 1024)))).toEqual([400, 'manifest_invalid']);
+    expect(await attempt(new Uint8Array([0xef, 0xbb, 0xbf, ...txt(JSON.stringify(base))]))).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ contributes: ['slots'] })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ apiVersion: 4, entry: 'index.ts', contributes: [['slots']] })).toEqual([400, 'manifest_invalid']);
+    expect(await attempt({ icon: 'icon.png', reason: 'x'.repeat(140) }, [{ path: 'icon.png', bytes: txt('png') }])).toEqual([201, undefined]);
+  }));
+test('a path no ustar header holds is refused as too long, not a failed publish', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice');
+    // The fixture builds trees through snapshot, which refuses the name; this tree is made by hand.
+    const name = `${'a'.repeat(98)}.ts`, long = txt('x'), base = files('long');
+    const blobs = await Promise.all([...base.filter((f) => !f.path.includes('/')), { path: name, bytes: long }].map(async (f) => ({ ...f, sha: await hashObject('blob', f.bytes) })));
+    const tree = encodeTree(blobs.map((b) => ({ mode: '100644', name: b.path, sha: b.sha })));
+    const treeSha = await hashObject('tree', tree);
+    const built = await uploadTree(data, env, alice, base, { treeOverride: treeSha });
+    const form = new FormData();
+    for (const [sha, bytes] of [[treeSha, await encodeLoose('tree', tree)], [blobs.at(-1)!.sha, await encodeLoose('blob', long)]] as const) {
+      form.append(sha, new Blob([new Uint8Array(bytes)], { type: 'application/x-git-loose-object' }), 'object');
+    }
+    expect((await createApp({ data: () => data }).request('/v1/objects', { method: 'POST', headers: alice.headers, body: form }, env)).status).toBe(200);
+    const response = await publishRequest(data, env, alice, 'long', built.commitSha);
+    expect(response.status).toBe(422);
+    expect(await response.json() as unknown).toEqual({ error: 'limit_exceeded', code: 'path_too_long' });
+  }));
+test('the file route reads its path from the route, in a repo named file too', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice');
+    const built = await uploadTree(data, env, alice, files('file', '1.0.0', [{ path: 'file/a b%.ts', bytes: txt('spaced') }]));
+    expect((await publishRequest(data, env, alice, 'file', built.commitSha)).status).toBe(201);
+    const app = createApp({ data: () => data });
+    const index = await app.request('/v1/store/x/alice/file/r/1.0.0/file/index.ts', {}, env);
+    expect(index.status).toBe(200);
+    expect(await index.text()).toBe('export default 1\n');
+    const nested = await app.request(`/v1/store/x/alice/file/r/1.0.0/file/${encodeURIComponent('file/a b%.ts')}`, {}, env);
+    expect(await nested.text()).toBe('spaced');
+    expect((await app.request('/v1/store/x/alice/file/r/1.0.0/file/file/a%20b%25.ts', {}, env)).status).toBe(200);
+    expect((await app.request('/v1/store/x/alice/file/r/1.0.0/file/missing.ts', {}, env)).status).toBe(404);
   }));

@@ -46,6 +46,9 @@ pm-media = { path = "../../../../engine/crates/pm-media" }
 roxmltree = "0.21"
 sha2 = "0.10"
 
+[dev-dependencies]
+pm-store-host = { path = "../store-host" }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 
 [[test]]

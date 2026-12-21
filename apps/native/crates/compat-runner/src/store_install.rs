@@ -30,6 +30,8 @@ use std::{
 pub use pm_store_host::identity::{newer, release_version};
 
 pub const ORIGIN: &str = "https://cloud.trypowermove.com";
+/// The extension API this app runs (`pm_services::store::EXTENSION_API`), named on every Store request.
+pub const STORE_API: u32 = 4;
 const MAX_ENVELOPE: usize = 8 * 1024 * 1024;
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
 
@@ -910,7 +912,7 @@ pub fn install_from(
     }
     let envelope = net::get_within(
         origin,
-        &format!("{base}/v1/store/releases/{release_id}/signature"),
+        &format!("{base}/v1/store/releases/{release_id}/signature?api={STORE_API}"),
         MAX_ENVELOPE,
         30,
     )?;
@@ -923,7 +925,7 @@ pub fn install_from(
         .map_err(|_| Error::Invalid("Store signed envelope"))?;
     let archive = net::get_within(
         origin,
-        &format!("{base}/v1/store/releases/{release_id}/tar"),
+        &format!("{base}/v1/store/releases/{release_id}/tar?api={STORE_API}"),
         MAX_ARCHIVE,
         120,
     )?;
@@ -974,7 +976,7 @@ fn release_record(origin: &'static str, release: &str) -> Result<serde_json::Val
     let base = origin.trim_end_matches('/');
     read(net::get_within(
         origin,
-        &format!("{base}/v1/store/releases/{release}"),
+        &format!("{base}/v1/store/releases/{release}?api={STORE_API}"),
         1 << 20,
         30,
     )?)
@@ -985,7 +987,7 @@ fn fetch_objects(origin: &'static str, release: &str) -> Result<Option<Vec<u8>>>
     let base = origin.trim_end_matches('/');
     let response = net::get_within(
         origin,
-        &format!("{base}/v1/store/releases/{release}/objects"),
+        &format!("{base}/v1/store/releases/{release}/objects?api={STORE_API}"),
         MAX_ARCHIVE,
         120,
     )?;
@@ -1040,7 +1042,7 @@ fn install_registered(
     // Permissions are decided per publisher: the repository owner's.
     let versions = read(net::send(
         pm_runtime_v8::FetchRequest {
-            url: format!("{base}/v1/store/versions"),
+            url: format!("{base}/v1/store/versions?api={STORE_API}"),
             method: "POST".into(),
             headers: vec![("content-type".into(), "application/json".into())],
             body: json!({"items":[{"repoId":request.repo,"releaseId":request.release}]})
@@ -1067,7 +1069,7 @@ fn install_registered(
         // the archive, as before; the background pass links it later.
         let archive = net::get_within(
             origin,
-            &format!("{base}/v1/store/releases/{}/tar", request.release),
+            &format!("{base}/v1/store/releases/{}/tar?api={STORE_API}", request.release),
             MAX_ARCHIVE,
             120,
         )?;
@@ -1585,7 +1587,9 @@ mod tests {
                             data.extend_from_slice(&buffer[..n]);
                         }
                         let head = String::from_utf8_lossy(&data).into_owned();
-                        let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                        // Every request names the app's extension API; one that doesn't finds nothing.
+                        let target = head.split(' ').nth(1).unwrap_or_default();
+                        let path = target.strip_suffix("?api=4").unwrap_or_default().to_owned();
                         let releases = served.lock().unwrap();
                         let release = |id: &str| releases.get(id);
                         let reply: Option<Vec<u8>> = match path.strip_prefix("/v1/store/") {

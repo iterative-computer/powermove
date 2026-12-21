@@ -4,7 +4,8 @@ import { ApiError, Publish } from '@powermove/registry/wire';
 import { decodeLoose, hashObject, parseCommit, parseTree, sha256Hex } from '@powermove/registry/git';
 import { snapshot, SnapshotError, type SnapshotInput } from '@powermove/registry/snapshot';
 import { REGISTRY_LIMITS } from '@powermove/registry/limits';
-import { parseForkedFrom, parseManifest } from '@powermove/registry/manifest';
+import { parseForkedFrom } from '@powermove/registry/manifest';
+import { checkRelease } from '@powermove/registry/rules';
 import { scanFiles, undeclaredCapabilities, undeclaredCapabilitiesText } from '@powermove/registry/scan';
 import { writeTarGz } from '@powermove/registry/tar';
 import type { Env } from '../env';
@@ -218,19 +219,10 @@ export function publishRoutes(deps: PublishDeps = {}) {
       if (snap.treeSha !== commit.tree) {
         throw invalid('snapshot tree differs from commit');
       }
-      const manifestFile = walked.files.find((x) => x.path === 'manifest.json');
-      if (!manifestFile) {
-        throw new ApiError({ error: 'manifest_invalid', detail: 'manifest.json is missing' });
-      }
-      let raw: unknown;
-      try {
-        raw = JSON.parse(dec.decode(manifestFile.bytes));
-      } catch {
-        throw new ApiError({ error: 'manifest_invalid', detail: 'manifest.json is invalid JSON or UTF-8' });
-      }
-      const parsed = parseManifest(raw);
+      // What native admission would refuse (store-rules.json), publish refuses.
+      const parsed = checkRelease(walked.files);
       if (!parsed.ok) {
-        throw new ApiError({ error: 'manifest_invalid', detail: parsed.error });
+        throw new ApiError({ error: parsed.error, detail: parsed.detail });
       }
       const manifest = parsed.manifest;
       if (!origin && manifest.forkedFrom && parseForkedFrom(manifest.forkedFrom)?.kind === 'store' && !existing) {
@@ -343,6 +335,9 @@ export function publishRoutes(deps: PublishDeps = {}) {
               if (!current || current.tombstonedAt) {
                 throw new ApiError({ error: 'head_moved', head: wantedParent ?? '0'.repeat(40) });
               }
+              if (current.moderation === 'removed') {
+                throw new ApiError({ error: 'gone', reason: 'removed' });
+              }
               repo = current;
             } else {
               try {
@@ -362,6 +357,22 @@ export function publishRoutes(deps: PublishDeps = {}) {
             }
             if (!repo) {
               throw new Error('repo insert failed');
+            }
+            // Moderation or a yank may have landed since validation: the origin and based-on releases are read
+            // again under a share lock, which a concurrent moderation change waits behind.
+            const viewer = { publisherId: publisher.id, admin: false };
+            for (const [id, refused] of [
+              [origin?.id, () => new ApiError({ error: 'not_found' })],
+              [body.basedOnReleaseId, () => new ApiError({ error: 'bad_request', detail: 'basedOnReleaseId is not readable' })],
+            ] as const) {
+              if (!id) {
+                continue;
+              }
+              const [row] = await tx.select({ release: releases, repo: repos }).from(releases)
+                .innerJoin(repos, eq(repos.id, releases.repoId)).where(eq(releases.id, id)).for('share').limit(1);
+              if (!row || canReadFiles(row.repo, row.release, viewer) !== 'ok') {
+                throw refused();
+              }
             }
             const locked = await tx.update(objects).set({ gcState: 'live', lastSeenAt: new Date() }).where(
               and(
@@ -426,7 +437,6 @@ export function publishRoutes(deps: PublishDeps = {}) {
               licence: listing.licence ?? 'MIT',
               iconKey: iconKey ?? null,
               latestReleaseId: releaseId,
-              permissions: manifest.permissions ?? [],
             }).onConflictDoUpdate({
               target: extensions.repoId,
               set: {
@@ -437,7 +447,6 @@ export function publishRoutes(deps: PublishDeps = {}) {
                 licence: listing.licence ?? 'MIT',
                 ...(iconKey ? { iconKey } : {}),
                 latestReleaseId: releaseId,
-                permissions: manifest.permissions ?? [],
               },
             });
             if (originRepo && !existing) {
@@ -451,10 +460,15 @@ export function publishRoutes(deps: PublishDeps = {}) {
             return { repo: updatedRepo!, extension: ext!, release };
           });
         } catch (e) {
+          // A failed commit can still have committed (a lost acknowledgement): the tar goes only once a fresh read
+          // shows no release row, and stays when that read fails too.
           try {
-            await c.env.TARS.delete(tarKey);
+            const [committed] = await db.select({ id: releases.id }).from(releases).where(eq(releases.id, releaseId)).limit(1);
+            if (!committed) {
+              await c.env.TARS.delete(tarKey);
+            }
           } catch (cleanup) {
-            console.error('tar cleanup failed', cleanup);
+            console.error('tar cleanup skipped', cleanup);
           }
           if (e instanceof ApiError && e.body.error === 'head_moved' && e.body.head === '0'.repeat(40) && !existing) {
             const [winner] = await db.select({ sha: refs.sha }).from(repos).innerJoin(

@@ -185,20 +185,67 @@ fn platform_session_requires_persisted_decisions_and_rechecks_revocation() {
         session.authorize(&kernel, &policy, "unknown"),
         Err(Error::Denied)
     );
-    let mut next = state(&kernel);
-    let revision = next.revision;
-    next.revision += 1;
-    next.permissions
-        .get_mut(&Permission::ProjectWrite)
-        .unwrap()
-        .decision = Decision::Deny;
-    kernel
-        .compare_exchange(&id("sample-ext"), Some(revision), &next)
-        .unwrap();
+    let write = |kernel: &mut MemoryKernel, change: &dyn Fn(&mut ExtensionState)| {
+        let mut next = state(kernel);
+        let revision = next.revision;
+        next.revision += 1;
+        change(&mut next);
+        kernel
+            .compare_exchange(&id("sample-ext"), Some(revision), &next)
+            .unwrap();
+    };
+    // A state write that leaves the install as it was admitted keeps the
+    // session: the revision is not its identity.
+    write(&mut kernel, &|_| {});
+    session.authorize(&kernel, &policy, "edit.apply").unwrap();
+    // A Deny is read on the next call.
+    write(&mut kernel, &|next| {
+        next.permissions
+            .get_mut(&Permission::ProjectWrite)
+            .unwrap()
+            .decision = Decision::Deny;
+    });
     assert_eq!(
         session.authorize(&kernel, &policy, "edit.apply"),
-        Err(Error::Stale)
+        Err(Error::Denied)
     );
+    // Missing decisions fail closed.
+    write(&mut kernel, &|next| next.permissions.clear());
+    assert_eq!(
+        session.authorize(&kernel, &policy, "edit.apply"),
+        Err(Error::Denied)
+    );
+    assert!(matches!(
+        StoreSession::admit(&kernel, &id("sample-ext")),
+        Err(Error::Denied)
+    ));
+    // Another publisher or release is another install.
+    for change in [
+        &|next: &mut ExtensionState| {
+            next.active.as_mut().unwrap().publisher = "someone-else".into()
+        },
+        &|next: &mut ExtensionState| next.active.as_mut().unwrap().release_id = "another".into(),
+    ] as [&dyn Fn(&mut ExtensionState); 2]
+    {
+        let before = state(&kernel);
+        write(&mut kernel, change);
+        assert_eq!(
+            session.authorize(&kernel, &policy, "unknown"),
+            Err(Error::Stale)
+        );
+        write(&mut kernel, &|next| {
+            next.active = before.active.clone();
+        });
+    }
+    write(&mut kernel, &|next| {
+        next.permissions.insert(
+            Permission::ProjectWrite,
+            PermissionDecision {
+                publisher: next.active.as_ref().unwrap().publisher.clone(),
+                decision: Decision::Deny,
+            },
+        );
+    });
     let denied = StoreSession::admit(&kernel, &id("sample-ext")).unwrap();
     assert!(!denied.grants.contains(&Permission::ProjectWrite));
     assert_eq!(

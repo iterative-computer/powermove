@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { declarePermissionsHint, scanCapabilities, scanFiles, scanText, undeclaredCapabilities, undeclaredCapabilitiesText } from '../src/scan';
+import v3Permissions from '../src/v3-permissions.json';
 /* Fixtures are assembled at runtime so no provider-shaped literal exists in
    the source: GitHub push protection and our own publish scanner would
    otherwise flag this test file. */
@@ -86,19 +87,104 @@ test('apiVersion 4 members need the permissions their confined runtime checks', 
     { path: 'index.tsx', line: 3, capability: 'project:write' },
     { path: 'index.tsx', line: 4, capability: 'full-access' }
   ]);
-  // The same words in apiVersion 3 code are not the v4 API (only `fetch(` is the web's).
-  expect(scanCapabilities(files, 3)).toEqual([{ path: 'index.tsx', line: 1, capability: 'network' }]);
+  // The same words in apiVersion 3 code are not the v4 API, and `net.fetch` is not the web's global fetch.
+  expect(scanCapabilities(files, 3)).toEqual([]);
   expect(undeclaredCapabilities(files, { apiVersion: 4, permissions: ['network', 'clipboard', 'project:write'] })).toEqual([{ path: 'index.tsx', line: 4, capability: 'full-access' }]);
   expect(undeclaredCapabilitiesText(undeclaredCapabilities(files, { apiVersion: 4, permissions: ['network'] }), 4)).toBe(
     'index.tsx:2 and 2 more places need the clipboard, project:write, full-access permissions, which manifest.json doesn\'t declare. Add `permissions: ["clipboard", "project:write", "full-access"]` to manifest.json.'
   );
 });
-test('the v4 table names every permission but assets, and no member twice', async () => {
-  const table = (await import('../src/v4-permissions.json')).default as Record<string, string[] | string>;
-  const members = Object.entries(table).filter(([key]) => key !== '$comment').flatMap(([, list]) => list as string[]);
+test('the v4 table names every permission but assets, and no member or op twice', async () => {
+  const { $comment: _, ops, ...lists } = (await import('../src/v4-permissions.json')).default;
+  const members: string[] = Object.values(lists).flat();
   expect(new Set(members).size).toBe(members.length);
-  expect(Object.keys(table).filter((key) => key !== '$comment').sort()).toEqual(['clipboard', 'full-access', 'network', 'none', 'project:write']);
+  expect(Object.keys(lists).sort()).toEqual(['clipboard', 'full-access', 'network', 'project:write']);
+  // `ops` is the confined runtime's exact allowlist, under the same permissions plus `none`.
+  const allowlist: string[] = Object.values(ops).flat();
+  expect(new Set(allowlist).size).toBe(allowlist.length);
+  expect(Object.keys(ops).sort()).toEqual(['clipboard', 'full-access', 'network', 'none', 'project:write']);
 });
 test('secrets in TSX are scanned', () => {
   expect(scanText('panel.tsx', `const key = '${samples.github_token}'`).some((f) => f.kind === 'github_token')).toBe(true);
+});
+
+const lines = (findings: { line: number; capability: string }[]) => findings.map(({ line, capability }) => `${line} ${capability}`);
+test('the v4 scan reads code, not comments or strings, through every way to reach a member', () => {
+  const text = [
+    'await ctx?.host?.edit(change)',
+    '// ctx.host.edit() in a comment',
+    'const note = "ctx.host.edit()"; const re = /ctx.host.edit/',
+    '/* ctx.net.fetch(url)',
+    '   still a comment */',
+    "await ctx['host']['edit'](x)",
+    'await ctx',
+    '  .host',
+    '  .select(ids)',
+    'const h = ctx.host',
+    'h.beginGesture()',
+    'const { writeText } = ctx.clipboard',
+    'const { host: { apply } } = ctx',
+    'const { fs: files } = ctx',
+    'await files.readText(path)',
+    'ctx.host!.cancelGesture()',
+    'const total = a / b; ctx?.["net"].fetch(u)',
+    'const label = `${await ctx.host.commitGesture()} done`',
+    'ctx.host[name]()',
+    "const { 'shell': sh } = ctx; sh.openUrl(u)"
+  ].join('\n');
+  expect(lines(scanCapabilities([{ path: 'index.ts', text }], 4))).toEqual([
+    '1 project:write',
+    '6 project:write',
+    '9 project:write',
+    '11 project:write',
+    '12 clipboard',
+    '13 project:write',
+    '15 full-access',
+    '16 project:write',
+    '17 network',
+    '18 project:write',
+    '20 full-access'
+  ]);
+  // The audit's release: an undeclared optional-chained edit is refused.
+  expect(undeclaredCapabilities([{ path: 'index.ts', text: 'export default (ctx) => ctx?.host?.edit({ op: "move" })' }], { apiVersion: 4, permissions: [] })).toEqual([
+    { path: 'index.ts', line: 1, capability: 'project:write' }
+  ]);
+});
+test('the v3 scan finds the methods the native runtime gates and the members routed to them', () => {
+  const text = [
+    'pm.project.apply(cmds)',
+    'await pm.transport.toggle()',
+    'pm.ui.copy(hex)',
+    'const t = pm.transport',
+    't.step(1)',
+    'const { setTime } = pm.transport',
+    'pm.project.get(); pm.transport.time(); pm.ui.toast("hi")',
+    'const f = fetch; f(url)',
+    'window.fetch(url); const options = { fetch: true }; cache.fetch(key)'
+  ].join('\n');
+  expect(lines(scanCapabilities([{ path: 'index.js', text }], 3))).toEqual([
+    '1 project:write',
+    '2 project:write',
+    '3 clipboard',
+    '5 project:write',
+    '6 project:write',
+    '8 network',
+    '9 network'
+  ]);
+});
+test('the scan reads Svelte and HTML code only, and no prose', () => {
+  const svelte = '<script>\n  export let ctx\n</script>\n<p>Don\'t fetch(it) here</p>\n<button on:click={() => ctx.host.edit(x)}>Edit</button>\n<style>\n  .a { color: red }\n</style>';
+  const html = '<p>fetch(url) is prose</p>\n<script>\n  navigator.clipboard.writeText(x)\n</script>';
+  expect(scanCapabilities([
+    { path: 'panel.svelte', text: svelte },
+    { path: 'page.html', text: html },
+    { path: 'README.md', text: 'Call fetch(url) and ctx.host.edit().' }
+  ], 4)).toEqual([
+    { path: 'panel.svelte', line: 5, capability: 'project:write' },
+    { path: 'page.html', line: 3, capability: 'clipboard' }
+  ]);
+});
+test('every v3 alias reaches a gated method', () => {
+  const methods = Object.values(v3Permissions.methods).flat();
+  for (const method of Object.values(v3Permissions.aliases)) expect(methods).toContain(method);
 });

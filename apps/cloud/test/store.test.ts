@@ -218,7 +218,8 @@ test('an app that names no extension API is not offered releases it cannot run',
         update: versions.items[0].latest?.releaseId ?? null,
       };
     };
-    const legacy = { browse: ['plain'], listed: ['plain'], latest: null, releases: ['1.0.0'], update: null };
+    // A mixed repo stays listed for an older app, with its newest release that app can run.
+    const legacy = { browse: ['demo', 'plain'], listed: ['demo', 'plain'], latest: '1.0.0', releases: ['1.0.0'], update: first.release.id };
     expect(await offered('')).toEqual(legacy);
     expect(await offered('?api=3')).toEqual(legacy);
     expect(await offered('?api=4')).toEqual({
@@ -281,4 +282,77 @@ test('file headers, comparison, path rejection and install count lifecycle', () 
     expect((await data.db.select().from(extensions))[0]?.installCount).toBe(0);
     expect((await app.request('/v1/installs', post({ repoId, releaseId }, alice.headers), env)).status).toBe(204);
     expect((await json(await app.request('/v1/installs', { headers: alice.headers }, env))).items).toHaveLength(0);
+  }));
+test('every Store list and owner view takes the newest compatible release, its permissions, and hides the rest', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
+    const v3 = await uploadTree(data, env, alice, files('demo'));
+    const first = await json(await publishRequest(data, env, alice, 'demo', v3.commitSha));
+    const v4 = await uploadTree(data, env, alice, v4Files('demo', '2.0.0', 'export function activate(ctx) { ctx.net.fetch("https://example.com") }\n', ['network']), { parents: [v3.commitSha] });
+    const next = await json(await publishRequest(data, env, alice, 'demo', v4.commitSha, { version: '2.0.0' }));
+    const only = await uploadTree(data, env, alice, v4Files('panel'));
+    const panel = await json(await publishRequest(data, env, alice, 'panel', only.commitSha));
+    await data.db.insert(featured).values([{ section: 'featured', repoId: first.repo.repoId, position: 0 }, { section: 'picks', repoId: first.repo.repoId, position: 0 }]);
+    const get = async (path: string, headers: Record<string, string> = {}) => json(await app.request(path, { headers }, env));
+    for (const [query, version, permissions] of [['', '1.0.0', []], ['?api=3', '1.0.0', []], ['?api=4', '2.0.0', ['network']]] as const) {
+      const browse = await get(`/v1/store/browse${query}`);
+      for (const id of ['featured', 'picks', 'new', 'tools']) {
+        const item = browse.sections.find((s: any) => s.id === id).items.find((i: any) => i.slug === 'demo');
+        expect([id, item.latest.version, item.permissions]).toEqual([id, version, permissions]);
+      }
+      for (const path of [`/v1/store/extensions${query}`, `/v1/store/extensions${query ? `${query}&` : '?'}q=demo`]) {
+        const item = (await get(path)).items.find((i: any) => i.slug === 'demo');
+        expect([item.latest.version, item.permissions]).toEqual([version, permissions]);
+      }
+      const detail = await get(`/v1/store/x/alice/demo${query}`);
+      expect([detail.latest.version, detail.permissions]).toEqual([version, permissions]);
+      const mine = (await get(`/v1/me/repos${query}`, alice.headers)).items;
+      expect(mine.find((i: any) => i.slug === 'demo').latest.version).toBe(version);
+      expect(mine.some((i: any) => i.slug === 'panel')).toBe(query === '?api=4');
+      expect((await app.request(`/v1/store/x/alice/panel${query}`, {}, env)).status).toBe(query === '?api=4' ? 200 : 404);
+    }
+    // Direct reads by id or coordinate take any release: a client only knows an id from a listing.
+    for (const path of [`/v1/store/releases/${next.release.id}`, `/v1/store/releases/${next.release.id}/tree`, `/v1/store/releases/${next.release.id}/tar`,
+      `/v1/store/releases/${next.release.id}/objects`, '/v1/store/x/alice/demo/r/2.0.0', '/v1/store/x/alice/demo/r/2.0.0/file/index.tsx',
+      `/v1/store/compare?base=${first.release.id}&head=${next.release.id}`]) {
+      expect([path, (await app.request(`${path}${path.includes('?') ? '&' : '?'}api=3`, {}, env)).status]).toEqual([path, 200]);
+    }
+    // Installs: listed only to an app that can run them.
+    const post = (body: unknown) => ({ method: 'POST', headers: { ...alice.headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    expect((await app.request('/v1/installs', post({ repoId: panel.repo.repoId, releaseId: panel.release.id }), env)).status).toBe(204);
+    expect((await get('/v1/installs', alice.headers)).items).toHaveLength(0);
+    expect((await get('/v1/installs?api=4', alice.headers)).items.map((i: any) => i.releaseId)).toEqual([panel.release.id]);
+  }));
+test('one strict api parser: every Store route refuses a malformed api', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
+    const built = await uploadTree(data, env, alice, files('demo'));
+    const published = await json(await publishRequest(data, env, alice, 'demo', built.commitSha));
+    const paths = ['/v1/store/browse', '/v1/store/extensions', '/v1/store/x/alice/demo', `/v1/store/releases/${published.release.id}`,
+      `/v1/store/releases/${published.release.id}/objects`, '/v1/me/repos', '/v1/installs'];
+    for (const api of ['bad', '0', '1001', '4.1', '0x4', '5']) {
+      for (const path of paths) {
+        expect([path, api, (await app.request(`${path}?api=${api}`, { headers: alice.headers }, env)).status]).toEqual([path, api, 400]);
+      }
+      const versions = await app.request(`/v1/store/versions?api=${api}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: [] }) }, env);
+      expect(versions.status).toBe(400);
+    }
+  }));
+test('cursors carry UTF-8 names', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
+    for (const [slug, name] of [['one', '日本語の拡張'], ['two', 'エフェクト'], ['three', 'ツール']] as const) {
+      const built = await uploadTree(data, env, alice, files(slug));
+      await publishRequest(data, env, alice, slug, built.commitSha, { listing: { name, tagline: 'Example', category: 'tools' } });
+    }
+    const names: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: any = await json(await app.request(`/v1/store/extensions?sort=name&limit=1${cursor ? `&cursor=${cursor}` : ''}`, {}, env));
+      names.push(...page.items.map((i: any) => i.name));
+      cursor = page.nextCursor;
+      if (cursor) expect(cursor).toMatch(/^[A-Za-z0-9_-]+$/);
+    } while (cursor);
+    expect(names).toEqual(['エフェクト', 'ツール', '日本語の拡張']);
   }));

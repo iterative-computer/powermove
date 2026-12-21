@@ -9368,9 +9368,11 @@ fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted(
         (id == "tally").then(|| -> StoreAdmission {
             Arc::new(move |member: &str| {
                 heard.lock().unwrap().push(member.into());
-                match member.starts_with("fs.") {
-                    true => Err(Error::Host(format!("{member} needs full access"))),
-                    false => Ok(()),
+                match member.strip_prefix("platform.enqueue/ext.") {
+                    Some(name) if name.starts_with("fs.") => {
+                        Err(Error::Host(format!("{name} needs full access")))
+                    }
+                    _ => Ok(()),
                 }
             })
         })
@@ -9428,10 +9430,507 @@ fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted(
     let refused = until(&mut panels, "fs.homeDir needs full access");
     assert!(text(&refused).contains(&r#"Host("fs.homeDir needs full access")"#.to_owned()));
     let asked = asked.lock().unwrap();
-    assert!(asked.contains(&"commands".to_owned()), "{asked:?}");
-    assert!(asked.contains(&"fs.homeDir".to_owned()), "{asked:?}");
+    assert!(asked.contains(&"commands.set".to_owned()), "{asked:?}");
+    assert!(
+        asked.contains(&"platform.enqueue/ext.fs.homeDir".to_owned()),
+        "{asked:?}"
+    );
     drop(asked);
     panels.unmount_extension("tally");
+    panels.close();
+    actor.shutdown();
+}
+
+/// String-literal match arms at `indent` spaces in `body`: the routes a
+/// dispatcher names (`"a" | "b" =>`, `"c" if …`, continued `| "d"` lines).
+fn match_arms(body: &str, indent: usize) -> Vec<String> {
+    let mut arms = vec![];
+    for line in body.lines() {
+        let Some(rest) = line.strip_prefix(&" ".repeat(indent)) else {
+            continue;
+        };
+        let mut rest = rest.strip_prefix('|').map_or(rest, str::trim_start);
+        while let Some(quoted) = rest.strip_prefix('"') {
+            let Some((arm, after)) = quoted.split_once('"') else {
+                break;
+            };
+            arms.push(arm.to_owned());
+            match after.trim_start().strip_prefix('|') {
+                Some(next) => rest = next.trim_start(),
+                None => break,
+            }
+        }
+    }
+    arms
+}
+fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let from = source
+        .find(start)
+        .unwrap_or_else(|| panic!("{start} moved"));
+    let to = from
+        + source[from..]
+            .find(end)
+            .unwrap_or_else(|| panic!("{end} moved"));
+    &source[from..to]
+}
+
+/// The app's platform dispatcher (`app/src/builtins.rs`) and everything it
+/// hands on to, by route. A route is either on the confined allowlist
+/// (`v4-permissions.json` `ops`) or here: a new route fails this test until
+/// someone decides which.
+const REFUSED_PLATFORM: &[&str] = &[
+    "agent.attach",
+    "agent.attachInput",
+    "agent.blur",
+    "agent.changes",
+    "agent.close",
+    "agent.consent",
+    "agent.cut",
+    "agent.delete",
+    "agent.media",
+    "agent.open",
+    "agent.pickRegion",
+    "agent.pin",
+    "agent.previewAttachment",
+    "agent.settings",
+    "agent.subscribe",
+    "agent.visual",
+    "agentMenu",
+    "announce",
+    "chrome.statusBar.action",
+    "command",
+    "contextMenu",
+    "effectMenu",
+    "focus",
+    "fontMenu",
+    "partMenu",
+    "partPick",
+    "media.settings",
+    "storage.settings",
+    "timeline.effect",
+    "viewer.action",
+    "project.effect",
+    "project.menu",
+    "project.view",
+    "export.begin",
+    "export.cancel",
+    "export.destination.choose",
+    "export.dismiss",
+    "export.estimate",
+    "export.queue.action",
+    "export.queue.add",
+    "export.queue.finder",
+    "export.queue.list",
+    "export.queue.render",
+    "export.retry",
+    "export.reveal",
+    "export.showInFinder",
+    "export.without",
+    "settings.close",
+    "settings.present",
+    "settings.project",
+    "settings.reveal",
+    "settings.scroll",
+    "settings.sidebar",
+    "settings.title",
+    "ext.chrome.get",
+    "ext.chrome.panelHeaders",
+    "ext.chrome.panelHeaders.clear",
+    "ext.chrome.panelHeaders.get",
+    "ext.chrome.panelHeaders.set",
+    "ext.chrome.statusBar",
+    "ext.chrome.statusBar.get",
+    "ext.chrome.statusBar.set",
+    "ext.chrome.strings.clear",
+    "ext.chrome.strings.get",
+    "ext.chrome.strings.set",
+    "ext.chrome.timeline.get",
+    "ext.chrome.timeline.set",
+    "ext.chrome.toolbar",
+    "ext.chrome.toolbar.get",
+    "ext.chrome.toolbar.set",
+    "ext.controls.get",
+    "ext.controls.inventory",
+    "ext.controls.mount",
+    "ext.controls.preset",
+    "ext.controls.reset",
+    "ext.controls.set",
+    "ext.controls.setMany",
+    "ext.controls.unmount",
+    "ext.keymap.bind",
+    "ext.keymap.conflicts",
+    "ext.keymap.get",
+    "ext.keymap.presets",
+    "ext.keymap.set",
+    "ext.keymap.setPreset",
+    "ext.keymap.unbind",
+    "ext.layout.close",
+    "ext.layout.collapse",
+    "ext.layout.dockFloating",
+    "ext.layout.get",
+    "ext.layout.maximize",
+    "ext.layout.movePanel",
+    "ext.layout.open",
+    "ext.layout.popout",
+    "ext.layout.set",
+    "ext.layout.setSizes",
+    "ext.layout.tabWith",
+    "ext.panels.listRegistered",
+    "ext.panels.replace",
+    "ext.panels.restore",
+    "ext.panels.slots",
+    "ext.theme.applyCss",
+    "ext.theme.get",
+    "ext.theme.patch",
+    "ext.theme.reset",
+    "ext.theme.schema",
+    "ext.theme.setMode",
+    "ext.tools.getDefaults",
+    "ext.tools.getState",
+    "ext.tools.set",
+    "ext.tools.setDefaults",
+    "ext.tools.setTool",
+    "ext.workspace.activate",
+    "ext.workspace.applyPreset",
+    "ext.workspace.create",
+    "ext.workspace.delete",
+    "ext.workspace.duplicate",
+    "ext.workspace.export",
+    "ext.workspace.exportJson",
+    "ext.workspace.get",
+    "ext.workspace.import",
+    "ext.workspace.importJson",
+    "ext.workspace.list",
+    "ext.workspace.rename",
+    "ext.workspace.reset",
+    "ext.workspace.update",
+];
+/// The two queues, gated by what they queue (`host.enqueue/<type>`,
+/// `platform.enqueue/<operation>`), never by their own name.
+const QUEUES: &[&str] = &["host.enqueue", "platform.enqueue"];
+/// The broker's own engine ops no Store extension makes.
+const REFUSED_ENGINE: &[&str] = &[
+    "agent.snapshot",
+    "chrome.panelHeader.commit",
+    "chrome.panelHeaders",
+    "chrome.statusBar",
+    "easing.state",
+    "effects.bindings",
+    "effects.registry",
+    "effects.target",
+    "export.destinationObserve",
+    "export.observe",
+    "export.queueObserve",
+    "inspector.snapshot",
+    "platform.activatePanel",
+    "platform.announce",
+    "platform.contextMenu",
+    "platform.effectMenu",
+    "platform.focus",
+    "presets.action",
+    "presets.list",
+    "project.layout",
+    "settings.snapshot",
+    "timeline.easing.library",
+    "timeline.frame",
+    "tokens.row",
+];
+
+/// Every route in the app's platform dispatcher and every op of the broker,
+/// called through `runtime.engine` from a real confined Store extension with
+/// no grants: only the allowlisted ops that need none reach the app.
+#[test]
+fn a_confined_extension_without_grants_reaches_only_allowlisted_routes() {
+    use pm_store_host::v4::{Requirement, allowlist};
+    use std::collections::BTreeSet;
+    let app = include_str!("../../app/src/builtins.rs");
+    let mut routes: BTreeSet<String> = match_arms(
+        between(
+            app,
+            "pub fn builtin_platform(",
+            r#"_ => Err(format!("Native service unavailable"#,
+        ),
+        16,
+    )
+    .into_iter()
+    .chain(match_arms(
+        between(app, "fn handle_control_plane_ext_request(", "\n    }\n"),
+        12,
+    ))
+    .chain(match_arms(
+        between(
+            include_str!("../../app/src/ext_capabilities.rs"),
+            "pub fn run_worker_op(",
+            "\n}\n",
+        ),
+        8,
+    ))
+    .collect();
+    // What the control plane executes, behind `is_control_plane_ext_op`.
+    let control = include_str!("../../shell/src/control_plane.rs");
+    let families: Vec<&str> = between(app, "fn is_control_plane_ext_op(", "\n}\n")
+        .split("starts_with(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"').map(|(family, _)| family))
+        .collect();
+    assert!(families.contains(&"ext.keymap."), "{families:?}");
+    for arm in match_arms(between(control, "    pub fn execute(", "\n    }\n"), 12) {
+        let route = format!("ext.{arm}");
+        if families.iter().any(|family| route.starts_with(family)) {
+            routes.insert(route);
+        }
+    }
+    assert!(
+        routes.len() > 150 && routes.contains("ext.keymap.set"),
+        "{routes:?}"
+    );
+    let engine: BTreeSet<String> = match_arms(
+        between(
+            include_str!("lib.rs"),
+            r#"            "tokens.row" => Ok(json!("#,
+            r#"_ => Err(Error::Invalid("unknown built-in host operation"))"#,
+        ),
+        12,
+    )
+    .into_iter()
+    .chain(["identity".into(), "extension.activationFailed".into()])
+    .collect();
+
+    // Classified: on the allowlist, or refused by name above.
+    let allowed: BTreeMap<String, Requirement> = allowlist()
+        .map(|(op, needs)| (op.to_owned(), needs))
+        .collect();
+    let queued = |route: &str| format!("platform.enqueue/{route}");
+    let unclassified: Vec<_> = routes
+        .iter()
+        .filter(|r| !allowed.contains_key(&queued(r)) && !REFUSED_PLATFORM.contains(&r.as_str()))
+        .chain(engine.iter().filter(|op| {
+            !allowed.contains_key(*op)
+                && !REFUSED_ENGINE.contains(&op.as_str())
+                && !QUEUES.contains(&op.as_str())
+        }))
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "new routes: add each to v4-permissions.json `ops` or to REFUSED_PLATFORM/REFUSED_ENGINE: {unclassified:?}"
+    );
+    for refused in REFUSED_PLATFORM {
+        assert!(routes.contains(*refused), "{refused} is no longer a route");
+        assert!(
+            !allowed.contains_key(&queued(refused)),
+            "{refused} is allowlisted too"
+        );
+    }
+    for refused in REFUSED_ENGINE {
+        assert!(engine.contains(*refused), "{refused} is no longer an op");
+        assert!(
+            !allowed.contains_key(*refused),
+            "{refused} is allowlisted too"
+        );
+    }
+    for op in allowed.keys() {
+        let route = op.strip_prefix("platform.enqueue/");
+        assert!(
+            route.is_some_and(|r| routes.contains(r))
+                || op.starts_with("host.enqueue/")
+                || engine.contains(op)
+                || op == "fetch",
+            "{op} is allowlisted but nothing serves it"
+        );
+    }
+
+    // Then each, through the real helper, with no grants. A family's unknown
+    // name probes its prefix route too.
+    let probes: Vec<String> = routes
+        .iter()
+        .cloned()
+        .chain(
+            [
+                "fs",
+                "storage",
+                "net",
+                "shell",
+                "tools",
+                "workspace",
+                "layout",
+                "theme",
+                "chrome",
+                "keymap",
+                "panels",
+                "controls",
+            ]
+            .map(|family| format!("ext.{family}.probe")),
+        )
+        .collect();
+    let engine_probes: Vec<&String> = engine
+        .iter()
+        .filter(|op| !allowed.contains_key(*op) && !QUEUES.contains(&op.as_str()))
+        .collect();
+    let actor = actor();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    panels.confine_store(|_| {
+        Some(
+            Arc::new(|op: &str| match pm_store_host::v4::requirement(op) {
+                Some(Requirement::None) => Ok(()),
+                _ => Err(Error::Host(format!("gate refused {op}"))),
+            }) as StoreAdmission,
+        )
+    });
+    let source = format!(
+        "import {{ jsx }} from 'powermove/jsx-runtime';
+        const reached = [];
+        const refused = e => String(e?.message ?? e).includes('gate refused');
+        for (const operation of {routes}) {{
+            try {{ runtime.engine('platform.enqueue', {{ operation, input: {{}} }}); reached.push('platform.enqueue/' + operation); }}
+            catch (e) {{ if (!refused(e)) reached.push('platform.enqueue/' + operation); }}
+        }}
+        for (const op of {engine}) {{
+            try {{ runtime.engine(op, {{}}); reached.push(op); }}
+            catch (e) {{ if (!refused(e)) reached.push(op); }}
+        }}
+        export function view() {{ return jsx('text', {{ children: 'reached ' + JSON.stringify(reached) }}); }}",
+        routes = json!(probes),
+        engine = json!(engine_probes),
+    );
+    let graph = json!({
+        "confined": true,
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {
+            "powermove:bundle": {"./index.tsx":"index.tsx"},
+            "index.tsx": {"powermove/jsx-runtime":"runtime:powermove/jsx-runtime"}
+        }
+    });
+    finish(panels.mount_extension("probe", &graph, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let reached: Vec<String> = loop {
+        let text = panels.take_publications().into_iter().rev().find_map(|p| {
+            p.surface
+                .nodes()
+                .values()
+                .find_map(|node| node.text.strip_prefix("reached ").map(str::to_owned))
+        });
+        if let Some(text) = text {
+            break serde_json::from_str(&text).unwrap();
+        }
+        assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+        thread::sleep(Duration::from_millis(5));
+    };
+    let expected: Vec<String> = probes
+        .iter()
+        .map(|route| queued(route))
+        .filter(|op| allowed.get(op) == Some(&Requirement::None))
+        .collect();
+    assert_eq!(reached, expected);
+    let arrived: Vec<String> = panels
+        .take_platform_requests()
+        .into_iter()
+        .map(|request| queued(&request.operation))
+        .collect();
+    assert_eq!(arrived, expected);
+    panels.unmount_extension("probe");
+    panels.close();
+    actor.shutdown();
+}
+
+/// The web's `fetch()` in a v4 extension: a local one's goes out as asked;
+/// a Store one's needs `network` and is asked for public hosts only.
+#[test]
+fn web_fetch_works_locally_and_confined_under_network() {
+    struct Answered(Option<Result<FetchResponse>>);
+    impl pm_runtime_v8::HostRequest for Answered {
+        fn poll(&mut self) -> Option<Result<FetchResponse>> {
+            self.0.take()
+        }
+        fn cancel(&mut self) {}
+    }
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let heard = asked.clone();
+    panels.set_fetch(move |request, confined, _| {
+        heard.lock().unwrap().push((request.url.clone(), confined));
+        Ok(Box::new(Answered(Some(Ok(FetchResponse {
+            status: 200,
+            url: request.url,
+            headers: vec![],
+            body: b"pong".to_vec(),
+        })))))
+    });
+    let network = Arc::new(Mutex::new(true));
+    let granted = network.clone();
+    panels.confine_store(move |_| {
+        let granted = granted.clone();
+        Some(Arc::new(
+            move |op: &str| match op == "fetch" && !*granted.lock().unwrap() {
+                true => Err(Error::Host("fetch needs the network permission".into())),
+                false => Ok(()),
+            },
+        ) as StoreAdmission)
+    });
+    let graph = |confined: bool| {
+        json!({
+            "confined": confined,
+            "sources": {
+                "powermove:bundle": "export * from './index.tsx';",
+                "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
+                    import { useState, useEffect } from 'powermove/hooks';
+                    export function view() {
+                        const [note, setNote] = useState('waiting');
+                        useEffect(() => {
+                            fetch('https://example.com/ping').then(r => r.text())
+                                .then(t => setNote('fetched ' + t), e => setNote('failed ' + String(e.message ?? e)));
+                        }, []);
+                        return jsx('text', { children: note });
+                    }"
+            },
+            "edges": {
+                "powermove:bundle": {"./index.tsx":"index.tsx"},
+                "index.tsx": {
+                    "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                    "powermove/hooks":"runtime:powermove/hooks"
+                }
+            }
+        })
+    };
+    let note = |panels: &mut Builtins, confined: bool| -> String {
+        finish(
+            panels
+                .mount_extension("pinger", &graph(confined), None)
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let note = loop {
+            let found = panels.take_publications().into_iter().rev().find_map(|p| {
+                p.surface
+                    .nodes()
+                    .values()
+                    .map(|node| node.text.clone())
+                    .find(|text| text.starts_with("fetched") || text.starts_with("failed"))
+            });
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        };
+        panels.unmount_extension("pinger");
+        note
+    };
+    assert_eq!(note(&mut panels, false), "fetched pong");
+    assert_eq!(note(&mut panels, true), "fetched pong");
+    *network.lock().unwrap() = false;
+    let refused = note(&mut panels, true);
+    assert!(
+        refused.contains("fetch needs the network permission"),
+        "{refused}"
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            ("https://example.com/ping".to_owned(), false),
+            ("https://example.com/ping".to_owned(), true)
+        ]
+    );
     panels.close();
     actor.shutdown();
 }

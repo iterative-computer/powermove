@@ -692,6 +692,7 @@ impl Controller {
             }
         };
         runtime.set_presets_folder(&self.mcp.profile);
+        runtime.set_fetch(crate::ext_capabilities::web_fetch);
         let mut environment = pm_agents::launch::Environment::current(
             self.mcp.profile.clone(),
             pm_mcp::catalog::names(),
@@ -5607,11 +5608,16 @@ impl Controller {
                     let panel = request.panel.clone();
                     let operation = request.operation.clone();
                     let input = request.input.clone();
+                    // A Store extension's fetch keeps v1–3's network rules.
+                    let public = op == "ext.net.fetch" && runtime.is_confined(&panel);
                     let runtime = runtime.clone();
                     cx.spawn(async move |_, cx| {
                         let reply = cx
                             .background_executor()
                             .spawn(async move {
+                                if public {
+                                    return crate::ext_capabilities::run_public_fetch(&input);
+                                }
                                 crate::ext_capabilities::run_worker_op(
                                     &profile, &panel, &operation, &input,
                                 )

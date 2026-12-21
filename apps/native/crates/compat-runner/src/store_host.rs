@@ -189,11 +189,13 @@ impl StoreGate {
             policy,
         })
     }
-    /// Whether the extension may call `member` (`net.fetch`) now: it is still
-    /// installed, on and the release it was admitted as, and holds the grant
-    /// the member needs. Members that need full access are refused: those run
-    /// only in extensions the person trusts, outside confinement.
-    pub fn admit(&self, member: &str) -> Result<()> {
+    /// Whether the extension may make the engine call `op` now
+    /// (`platform.enqueue/ext.net.fetch`, as `pm_builtins` names it): it is
+    /// still installed, on and the install it was admitted as, the op is on
+    /// the confined allowlist, and it holds the grant the op needs. Ops that
+    /// need full access are refused: those run only in extensions the person
+    /// trusts, outside confinement.
+    pub fn admit(&self, op: &str) -> Result<()> {
         let id = self.session.data_store.extension.as_str();
         if !self
             .authority
@@ -204,26 +206,26 @@ impl StoreGate {
         {
             return Err(Error::Host(format!("{id} is not enabled")));
         }
-        let (key, requirement) = v4::requirement(member).ok_or_else(|| {
-            Error::Host(format!("{member} is not available to Store extensions"))
-        })?;
+        let name = v4::display(op);
+        let requirement = v4::requirement(op)
+            .ok_or_else(|| Error::Host(format!("{name} is not available to Store extensions")))?;
         if requirement == Requirement::FullAccess {
             return Err(Error::Host(format!(
-                "{member} needs full access, which a Store extension runs without"
+                "{name} needs full access, which a Store extension runs without"
             )));
         }
         self.session
-            .authorize(&KernelStoreAdapter::new(&*self.authority), &self.policy, key)
+            .authorize(&KernelStoreAdapter::new(&*self.authority), &self.policy, op)
             .map_err(|_| {
                 Error::Host(match requirement {
                     Requirement::Permission(permission) => format!(
-                        "{member} needs the {} permission",
+                        "{name} needs the {} permission",
                         serde_json::to_value(permission)
                             .ok()
                             .and_then(|name| name.as_str().map(str::to_owned))
                             .unwrap_or_default()
                     ),
-                    _ => format!("{member} was refused: {id} changed or is not installed"),
+                    _ => format!("{name} was refused: {id} changed or is not installed"),
                 })
             })
     }

@@ -1002,6 +1002,7 @@ impl EngineJobs {
                 let runtime =
                     pm_builtins::Builtins::new(self.kernel.clone(), &published.project, || {})?;
                 runtime.confine_store(host.store_admission());
+                runtime.set_fetch(crate::ext_capabilities::web_fetch);
                 entry.v4 = Some(Arc::new(runtime));
             }
             let runtime = entry.v4.clone();

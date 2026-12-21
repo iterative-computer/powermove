@@ -37,7 +37,7 @@ const HOT_HANDOFF: std::time::Duration = std::time::Duration::from_millis(500);
 const MENU_DEADLINE: std::time::Duration = std::time::Duration::from_millis(150);
 const OWNER: &str = "extension:";
 /// Commands v4 extensions register at run time: `extension.v4:<panel>:<id>`.
-const V4_COMMAND: &str = "extension.v4:";
+const V4_COMMAND: &str = pm_builtins::V4_COMMAND;
 const V4_OWNER: &str = "v4-extension:";
 /// `extension.v4theme:<extension>:<id>`: the person chooses a theme (the
 /// palette's Theme: …).
@@ -61,7 +61,7 @@ const V4_HEADER: &str = "extension.v4header:";
 /// Layer 1: menu bar items `extension.v4menubar:<panel>:<key>`.
 const V4_MENUBAR: &str = "extension.v4menubar:";
 /// Layer 2: interactive viewer tools `extension.v4tool:<panel>:<id>`.
-pub(crate) const V4_TOOL: &str = "extension.v4tool:";
+pub(crate) const V4_TOOL: &str = pm_builtins::V4_TOOL;
 fn chrome_string(item: &Value, field: &str) -> Option<String> {
     item[field].as_str().map(str::to_owned)
 }
