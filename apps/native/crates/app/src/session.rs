@@ -466,6 +466,9 @@ pub struct Controller {
         Option<crate::media_import::ExtensionImport>,
     )>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Extension imports done, each answered with its asset once the media
+    /// catalog holds it (`answer_cataloged_imports`).
+    pub(crate) import_answers: Vec<(u64, String)>,
     /// Settings › Shortcuts: the row whose next key is being taken, the
     /// state revision and keymap value this window's keys follow, and the
     /// page as last built (`stamp` changes with it).
@@ -1957,6 +1960,7 @@ impl Controller {
             close_after_save: None,
             imports: Default::default(),
             importing: None,
+            import_answers: Vec::new(),
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,

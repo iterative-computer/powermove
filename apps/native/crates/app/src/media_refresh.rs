@@ -198,6 +198,12 @@ impl Refresh {
     }
 }
 
+/// Whether the catalog is resolved for `latest`, the document as it is now
+/// (none open: nothing to wait for).
+fn cataloged(refresh: &Refresh, latest: Option<&Published>) -> bool {
+    latest.is_none_or(|p| refresh.catalog_ready(&Inputs::published(p)))
+}
+
 /// Only a document switch clears displayed source paths immediately. A
 /// same-document replacement is published atomically by adopt_media.
 fn retire_catalog(
@@ -234,9 +240,12 @@ impl Controller {
     }
     pub(crate) fn refresh_media(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref() else {
+            // No catalog is coming: an import waiting on one hears now.
+            self.answer_cataloged_imports(true);
             return;
         };
         let Some(published) = self.kernel.published(&session.project) else {
+            self.answer_cataloged_imports(true);
             return;
         };
         if published.session.as_ref().map(|s| &s.handle) != Some(session) {
@@ -245,6 +254,7 @@ impl Controller {
         let plan = self.media_refresh.plan(Inputs::published(&published));
         self.retire_media(plan.retire, cx);
         let Some(job) = plan.job else {
+            self.answer_cataloged_imports(false);
             return;
         };
         // Until the job lands, a newly imported clip with no known file
@@ -286,6 +296,7 @@ impl Controller {
                             v.media_base.resolving.clear();
                             v.decorate_media(cx);
                             v.publish_media_catalog();
+                            v.answer_cataloged_imports(true);
                         }
                     }
                     v.update_builtins(cx);
@@ -323,6 +334,29 @@ impl Controller {
             self.proxies_on_import(&imported);
         }
         self.transcribe_imported();
+        self.answer_cataloged_imports(false);
+    }
+    /// Extension imports are answered with their asset once the catalog is
+    /// resolved for the document as it is now: each import came before, so
+    /// the catalog holds its file and a read straight after finds it.
+    /// `force`: no catalog is coming (the project closed, or resolving
+    /// failed), so they hear now and a read finds what there is.
+    pub(crate) fn answer_cataloged_imports(&mut self, force: bool) {
+        if self.import_answers.is_empty() {
+            return;
+        }
+        let latest = self
+            .session
+            .as_ref()
+            .and_then(|session| self.kernel.published(&session.project));
+        if !force && !cataloged(&self.media_refresh, latest.as_deref()) {
+            return;
+        }
+        for (answer, id) in std::mem::take(&mut self.import_answers) {
+            if let Some(host) = &self.extensions.host {
+                host.answer(answer, serde_json::json!({ "id": id }));
+            }
+        }
     }
     /// Transcribe Speech on Import: the project's clips as resolved now; the
     /// service queues those that are new since it last looked.
@@ -422,6 +456,72 @@ mod tests {
             ),
             media: MediaTable::default(),
         }
+    }
+    /// An extension's import answers only once the catalog is resolved for
+    /// a document that holds it, so a read straight after finds its file:
+    /// before, the answer raced the catalog and the read found none.
+    #[test]
+    fn an_import_answers_once_the_catalog_holds_it_so_a_read_straight_after_finds_it() {
+        use pm_kernel::{KernelActor, KernelConfig, session::SessionSource};
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap().join("profile");
+        let actor = KernelActor::spawn(KernelConfig {
+            journal_root: Some(profile.join("journals")),
+            ..Default::default()
+        });
+        let kernel = actor.handle();
+        crate::mcp::attach(&kernel, &profile).unwrap();
+        let host = crate::mcp::Host::new(kernel.clone(), profile.clone());
+        let project = r##"{"id":"p","name":"Synthetic","compId":"c","w":320,"h":180,"fps":30,"dur":2,"bg":"#000000","layers":[],"assets":{},"comps":{}}"##;
+        host.open("p".into(), SessionSource::New(pm_model::json::parse(project).unwrap()))
+            .unwrap();
+        let published = || kernel.published("p").unwrap();
+        let cache = crate::media::cache_root(&profile);
+        // The catalog the window holds, resolved before the import.
+        let mut refresh = Refresh::default();
+        let settle = |refresh: &mut Refresh| {
+            let at = published();
+            let job = refresh.plan(Inputs::published(&at)).job.unwrap();
+            let resolution = resolve(&at, &cache).unwrap();
+            assert!(refresh.finish(job, Some(Inputs::published(&published()))));
+            refresh.catalog_adopted();
+            resolution.catalog
+        };
+        let catalog = settle(&mut refresh);
+        assert!(cataloged(&refresh, Some(&published())));
+        // An extension imports a still.
+        let still = root.path().join("still.png");
+        let bytes = crate::mcp_services::png(&[20, 40, 60, 255], 1, 1).unwrap();
+        std::fs::write(&still, &bytes).unwrap();
+        let builtins = pm_builtins::Builtins::new(kernel.clone(), "p", || {}).unwrap();
+        let outcome = builtins
+            .import_media(
+                published().snapshot.doc_id,
+                &profile,
+                pm_builtins::media_import::ImportRequest {
+                    paths: vec![still],
+                    models: true,
+                    ..Default::default()
+                },
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        let id = outcome.assets[0].clone();
+        // Its answer waits: the catalog the window holds has no file for it.
+        assert!(!cataloged(&refresh, Some(&published())));
+        assert!(!catalog.originals.contains_key(&id));
+        // The refresh the import starts resolves the document that holds
+        // it: now it answers, and the read straight after finds the file.
+        let catalog = settle(&mut refresh);
+        assert!(cataloged(&refresh, Some(&published())));
+        let read = |id: &str| {
+            let file = crate::media_import::held_media_file(&catalog.originals[id]).unwrap();
+            let token = file["token"].as_str().unwrap().parse().unwrap();
+            std::fs::read(pm_compat_runner::files::path(token).unwrap()).unwrap()
+        };
+        assert_eq!(read(&id), bytes);
+        drop(host);
+        actor.shutdown();
     }
     #[test]
     fn background_source_refresh_keeps_visible_paths_until_adoption() {

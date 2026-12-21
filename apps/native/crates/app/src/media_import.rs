@@ -2,7 +2,7 @@
 //! probing, byte retention and the kernel's reply all wait on a worker.
 use crate::{platform, session::Controller};
 use gpui::{App, Context};
-use pm_builtins::media_import::{ImportProgress, ImportRequest, Outcome, SvgPlacement, extensions};
+use pm_builtins::media_import::{ImportProgress, ImportRequest, SvgPlacement, extensions};
 use serde_json::json;
 use std::{
     path::PathBuf,
@@ -1015,20 +1015,24 @@ impl Controller {
         layer_definition: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let import = ExtensionImport { answer, file };
         let Some(path) = pm_compat_runner::files::path(file) else {
-            self.answer_import(
-                &ExtensionImport { answer, file },
-                Err("The file is no longer available"),
-            );
+            self.answer_import(&import, Err("The file is no longer available"));
             return;
         };
         if self.session.is_none() {
-            self.answer_import(
-                &ExtensionImport { answer, file },
-                Err("Open a project before importing media"),
-            );
+            self.answer_import(&import, Err("Open a project before importing media"));
             return;
         }
+        self.queue_extension_import(import, path, layer_definition, cx);
+    }
+    fn queue_extension_import(
+        &mut self,
+        import: ExtensionImport,
+        path: PathBuf,
+        layer_definition: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         // As main's assets.import: 3D models too, and the layer definition kept.
         let request = ImportRequest {
             paths: vec![path],
@@ -1036,23 +1040,26 @@ impl Controller {
             layer_definition,
             ..Default::default()
         };
-        self.imports
-            .push_back((request, Some(ExtensionImport { answer, file })));
+        self.imports.push_back((request, Some(import)));
         self.next_import(cx);
     }
-    fn answer_import(&self, import: &ExtensionImport, result: Result<&Outcome, &str>) {
-        let value = match result {
-            Ok(outcome) => match outcome.assets.first() {
-                Some(id) => json!({ "id": id }),
-                None => json!({ "error": outcome.summary() }),
-            },
-            Err(error) => json!({ "error": error }),
-        };
+    /// An import's answer: an error at once; the new asset once the media
+    /// catalog holds its file (`answer_cataloged_imports`), so the extension
+    /// can read it back straight away, as v1 answered once it was stored.
+    fn answer_import(&mut self, import: &ExtensionImport, result: Result<&str, &str>) {
         let file = import.file;
         // Deleting a staged copy is disk work: never on the main thread.
         std::thread::spawn(move || pm_compat_runner::files::release_staged(file));
-        if let Some(host) = &self.extensions.host {
-            host.answer(import.answer, value);
+        match result {
+            Ok(id) => {
+                self.import_answers.push((import.answer, id.to_owned()));
+                self.answer_cataloged_imports(false);
+            }
+            Err(error) => {
+                if let Some(host) = &self.extensions.host {
+                    host.answer(import.answer, json!({ "error": error }));
+                }
+            }
         }
     }
     /// Abandons queued batches; an extension waiting on one hears why.
@@ -1103,39 +1110,21 @@ impl Controller {
         .detach();
     }
     /// `PM.MediaStore.get`: the original file of a project asset, held like a
-    /// picked file (read only when the extension reads it), or null.
+    /// picked file (read only when the extension reads it), or null. An
+    /// import answers only once the catalog holds its file, so one just
+    /// imported is here.
     pub(crate) fn media_file_for_extension(
         &mut self,
         answer: u64,
         asset: &str,
         cx: &mut Context<Self>,
     ) {
-        // An asset just imported is in the project before the catalog
-        // resolves its file: wait for it a moment, as v1 read an import back
-        // at once.
-        let mut path = self.media.originals.get(asset).cloned();
-        let pending = path.is_none() && self.project_assets().iter().any(|id| id == asset);
-        let asset = asset.to_owned();
-        let executor = cx.background_executor().clone();
+        let path = self.media.originals.get(asset).cloned();
+        let file = cx
+            .background_executor()
+            .spawn(async move { path.as_deref().and_then(held_media_file) });
         cx.spawn(async move |this, cx| {
-            for _ in 0..if pending { 50 } else { 0 } {
-                executor.timer(std::time::Duration::from_millis(100)).await;
-                path = this.update(cx, |v, _| v.media.originals.get(&asset).cloned()).ok().flatten();
-                if path.is_some() {
-                    break;
-                }
-            }
-            let file = executor
-                .spawn(async move {
-                    let path = path?;
-                    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
-                    let name = path.file_name()?.to_string_lossy().into_owned();
-                    let kind = pm_builtins::media_import::classify(&path).map(|(_, mime)| mime);
-                    let token = pm_compat_runner::files::hold_picked(path);
-                    Some(json!({"token":token.to_string(),"name":name,"type":kind.unwrap_or_default(),
-                        "size":meta.len(),"lastModified":0}))
-                })
-                .await;
+            let file = file.await;
             let _ = this.update(cx, |v, _| {
                 if let Some(host) = &v.extensions.host {
                     host.answer(answer, file.unwrap_or(serde_json::Value::Null));
@@ -1298,7 +1287,13 @@ impl Controller {
             let _ = this.update(cx, |v, cx| {
                 v.importing = None;
                 if let Some(extension) = &extension {
-                    v.answer_import(extension, result.as_ref().map_err(String::as_str));
+                    match &result {
+                        Ok(outcome) => match outcome.assets.first() {
+                            Some(id) => v.answer_import(extension, Ok(id)),
+                            None => v.answer_import(extension, Err(&outcome.summary())),
+                        },
+                        Err(error) => v.answer_import(extension, Err(error)),
+                    }
                 }
                 v.message = match result {
                     Ok(outcome) => {
@@ -1332,6 +1327,17 @@ impl Controller {
         })
         .detach();
     }
+}
+
+/// The file of an asset as an extension holds it: a token and its facts.
+/// Disk work: on a worker.
+pub(crate) fn held_media_file(path: &std::path::Path) -> Option<serde_json::Value> {
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let kind = pm_builtins::media_import::classify(path).map(|(_, mime)| mime);
+    let token = pm_compat_runner::files::hold_picked(path.to_owned());
+    Some(json!({"token":token.to_string(),"name":name,"type":kind.unwrap_or_default(),
+        "size":meta.len(),"lastModified":0}))
 }
 
 pub(crate) fn svg_drop_placement(
