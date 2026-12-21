@@ -470,6 +470,11 @@ impl TimelineModel {
                 if std::ptr::eq(old_layer, layer.as_ref()) {
                     continue;
                 }
+                if layer.smart_group && !old_layer.smart_group {
+                    // Conversion also closes a group previously opened in this session.
+                    self.reveal.layers.remove(&layer.id);
+                    rows_changed = true;
+                }
                 if self.rebuilds == rebuilds && !rows_changed {
                     rows_changed = self.layer_rows_changed(old_layer, layer);
                 }
@@ -559,7 +564,7 @@ impl TimelineModel {
                 self.reveal.retained_empty.remove(&(layer.clone(), path.clone()));
                 // An agent can animate layers without taking over the user's
                 // outline or changing which descendants are visible.
-                if agent_edit && self.has_closed_group(&layer) {
+                if self.has_closed_group(&layer, agent_edit) {
                     continue;
                 }
                 if entry.is_some() && !self.reveal.revealed_in_entry.insert((layer.clone(), path.clone())) {
@@ -642,7 +647,7 @@ impl TimelineModel {
         self.reveal_target = Some(RevealTarget::Layer(layer));
     }
 
-    fn has_closed_group(&self, layer: &str) -> bool {
+    fn has_closed_group(&self, layer: &str, include_ordinary: bool) -> bool {
         let mut ancestor = self.index.layer(layer).and_then(|l| l.group.as_deref());
         let mut seen = HashSet::new();
         while let Some(id) = ancestor {
@@ -650,7 +655,8 @@ impl TimelineModel {
                 break;
             }
             let parent = self.index.layer(id);
-            if self
+            // Keying a published control keeps a closed Smart Group compact.
+            if (include_ordinary || parent.is_some_and(|group| group.smart_group)) && self
                 .reveal
                 .layers
                 .get(id)

@@ -202,6 +202,12 @@ declare namespace pm {
     function remove(ids: LayerId | readonly LayerId[]): Promise<void>;
     /** Group layers; returns the group's id. */
     function group(ids: readonly LayerId[], name?: string): Promise<LayerId>;
+    /** Wrap one independently editable visual element in a collapsed group with named controls. Can nest. */
+    function smartGroup(ids: readonly LayerId[], name: string, controls?: readonly SmartControl[]): Promise<LayerId>;
+    /** Convert an existing group or replace its published controls. Does not change child values. */
+    function setSmartControls(id: LayerId, controls: readonly SmartControl[]): Promise<void>;
+    /** Scale offsets, durations and local keys. 2 doubles the duration. Media must have constant speed and no time remapping. */
+    function stretchSmartGroup(id: LayerId, factor: number): Promise<void>;
     function ungroup(groups: readonly LayerId[]): Promise<void>;
     /** Move layers into a group (null: out of their group), keeping their pose at the playhead. */
     function moveToGroup(ids: readonly LayerId[], group: LayerId | null): Promise<void>;
@@ -1006,8 +1012,12 @@ interface Composition { id: CompositionId; name: string; width: number; height: 
 interface CompositionOptions { id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
 interface CompositionPatch { name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color; workArea?: [Seconds, Seconds]; audioGain?: number; /** The master limiter's true-peak ceiling in dBTP (−24 to 0), the mix's last stage; null turns it off. */ audioLimit?: number | null; colorDepth?: 8 | 16 | 32; shutter?: number }
 interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId; /** only video and audio clips (as pm.layers.isClip) */ clips?: boolean }
+/** A live Inspector control for a descendant. Use c.text, c.font, c.color, c.size, c.tracking, c.leading, c.w, c.h, c.radius, c.stroke, c.strokeColor, c.points, c.gain, c.audioGain, c.fadeIn, c.fadeOut, c.speed or a numeric, boolean or hex colour property path such as opacity or position.x. */
+interface SmartControl { layer: LayerId; path: string; label: string }
 /** One layer as the timeline shows it. Times are composition seconds. */
 interface Layer {
+  /** Present only on Smart Groups. Read these before updating an existing group. */
+  smartControls?: SmartControl[];
   labelColor?: LabelColor | null;
   id: LayerId;
   /** Stack position, 0 is the top. */
@@ -1898,7 +1908,9 @@ type Command = HandEditOption & (
   | { type: "set_composition"; patch: CompositionPatch }
   | { type: "add_layer"; id?: string; layerType: LayerType; name?: string; from?: Seconds; duration?: Seconds; content?: { [key: string]: Json }; properties?: { [path: string]: number | string | boolean }; color?: Color; index?: number; select?: boolean; parent?: LayerId; blend?: BlendMode; visible?: boolean }
   | { type: "delete_layers"; targets: readonly LayerId[] }
-  | { type: "group_layers"; targets: readonly LayerId[]; name?: string }
+  | { type: "group_layers"; targets: readonly LayerId[]; name?: string; smartControls?: readonly SmartControl[] }
+  | { type: "set_smart_controls"; target: LayerId; controls: readonly SmartControl[] }
+  | { type: "stretch_smart_group"; target: LayerId; factor: number }
   | { type: "ungroup_layers"; targets: readonly LayerId[] }
   | { type: "move_to_group"; targets: readonly LayerId[]; group: LayerId | null }
   | { type: "reorder_layer"; target: LayerId; index: number }

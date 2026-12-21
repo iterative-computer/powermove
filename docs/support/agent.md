@@ -4,6 +4,14 @@
 
 The agent lives in the agent panel (View › Agent). You describe what you want, and it works in your project: it can edit layers, keyframes and effects, add an effect, or build a new panel or extension. Its edits go through the same undo history as yours, so ⌘Z takes them back. Undo Extension Change rolls back an extension edit in one step.
 
+## How do I edit one part of an agent’s design?
+
+Agents are asked to put independently editable elements in **Smart Groups**. A product demo might have separate groups for the cursor, the notification and the background. Each starts as one timeline row. Select it to edit the properties the agent exposed under **Group Controls** in the Inspector. Expand the row to reach the original layers.
+
+To make your own, select related layers, right-click and choose **Create Smart Group**. For an existing group, choose **Convert to Smart Group**. Right-click a supported property in a child’s Inspector and choose **Add to Smart Group Controls**. To remove it, right-click the exposed control and choose **Remove from Smart Group Controls**. Its value and animation stay on the original layer.
+
+Drag the group to move everything together. To change the pace, right-click it and choose **Stretch Smart Group**. For example, 150% turns a four-second animation into six seconds. This scales child offsets, key times and caption cues, and adjusts constant-speed media to keep the same source interval. Clips with animated speed or time remapping need separate timing edits.
+
 ## Which agents can I use?
 
 The agent panel has three choices:

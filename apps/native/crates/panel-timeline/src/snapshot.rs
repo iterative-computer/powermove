@@ -147,6 +147,7 @@ pub struct Layer {
     /// Its media's playback rate (`d.speed`, 1 when absent).
     pub speed: f64,
     pub collapsed: bool,
+    pub smart_group: bool,
     pub group_collapsed: bool,
     pub preferred_track: usize,
     pub scale_linked: bool,
@@ -862,6 +863,7 @@ impl TimelineIndex {
                     layer.get("collapsed").map(Node::kind),
                     Some(NodeKind::Bool(false))
                 ),
+            smart_group: layer.get("smartControls").is_some(),
             group_collapsed: !matches!(
                 layer.get("collapsed").map(Node::kind),
                 Some(NodeKind::Bool(false))

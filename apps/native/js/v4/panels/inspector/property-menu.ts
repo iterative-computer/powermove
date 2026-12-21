@@ -3,6 +3,18 @@ import type { Row, RowAction, MenuItem } from "./contracts";
 export function rowMenu(row: Row): MenuItem[] {
   const enabled = !row.locked && !row.disabled;
   return [
+    ...(row.smartControl
+      ? [
+          {
+            label:
+              row.smartControl === "add"
+                ? "Add to Smart Group Controls"
+                : "Remove from Smart Group Controls",
+            action: "toggle-smart-control" as RowAction,
+            enabled,
+          },
+        ]
+      : []),
     {
       label: "Add Keyframe at Playhead",
       action: "add-key",

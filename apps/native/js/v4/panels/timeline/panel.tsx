@@ -785,7 +785,13 @@ function Layer({
         {showTypeBadges && (
           <div
             role="presentation"
-            attr={{ symbol: row.layerKind ? kindSymbol(row.layerKind) : null }}
+            attr={{
+              symbol: row.smartGroup
+                ? "square.stack.3d.up"
+                : row.layerKind
+                  ? kindSymbol(row.layerKind)
+                  : null,
+            }}
             metadata={{
               recipe: "kind-badge",
               timelineLayer: row.layer,

@@ -901,6 +901,7 @@ fn clone_layers(layers: &[Value]) -> Vec<Value> {
         .zip(&ids)
         .map(|(l, (_, nid))| {
             let mut c = layers::clone_layer(l, nid, layers);
+            super::groups::remap_controls(&mut c, |target| map(Some(target)));
             let m = values::obj(&mut c);
             m.insert("name", l.get("name").cloned().unwrap_or_default());
             for f in ["parent", "group", "matteSource"] {

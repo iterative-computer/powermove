@@ -766,6 +766,7 @@ pub fn project_window(
                         "canOpen": model.layer_disclosable(id),
                         "layer": id,
                         "layerKind": crate::render::display_kind(&layer.kind, definition),
+                        "smartGroup": layer.smart_group,
                         "labelColor": crate::render::Label::for_layer(&layer.kind, definition).name(),
                         "storedLabelColor": layer.label_color,
                         "labelColorMode": model.chrome.label_color_mode,
