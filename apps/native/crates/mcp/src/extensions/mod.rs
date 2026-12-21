@@ -69,7 +69,8 @@ pub fn record_versions(
 ) {
     if let Some(history) = host.recorder() {
         pm_ext_history::quietly(|| {
-            history.record_extensions(&host.roots(), changes, author, always)
+            let held = history.lock()?;
+            history.record_extensions(&held, &host.roots(), changes, author, always)
         });
     }
 }

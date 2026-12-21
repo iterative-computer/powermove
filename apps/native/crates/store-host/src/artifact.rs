@@ -220,6 +220,11 @@ pub fn verify(
     if files.len() != s.files.len() {
         return Err(Error::Integrity("missing file"));
     }
+    // Two spellings this Mac would write to one place (`Index.ts` and
+    // `index.ts`, `Lib/b` and `lib/a`): one would overwrite the other.
+    if !pm_ext_history::case_clashes(files.keys().map(String::as_str)).is_empty() {
+        return Err(Error::Integrity("duplicate or unsafe path"));
+    }
     let manifest_bytes = files
         .get("manifest.json")
         .ok_or(Error::Integrity("missing manifest"))?;
@@ -299,7 +304,6 @@ pub fn admit_registry(
     }
     let mut tar = tar::Archive::new(raw.as_slice());
     let mut files = BTreeMap::new();
-    let mut folded = std::collections::BTreeSet::new();
     let mut total = 0u64;
     for entry in tar.entries()? {
         let mut entry = entry?;
@@ -312,14 +316,7 @@ pub fn admit_registry(
         if files.contains_key(&path) {
             return Err(Error::Integrity("duplicate or unsafe path"));
         }
-        admit_file(
-            &path,
-            entry.size(),
-            &mut folded,
-            &mut total,
-            files.len(),
-            limits,
-        )?;
+        admit_file(&path, entry.size(), &mut total, files.len(), limits)?;
         let mut data = Vec::new();
         entry.read_to_end(&mut data)?;
         files.insert(path, data);
@@ -339,17 +336,9 @@ pub fn admit_tree(
     if !record_bounds(record) {
         return Err(Error::Invalid("release bounds"));
     }
-    let mut folded = std::collections::BTreeSet::new();
     let mut total = 0u64;
     for (count, (path, data)) in files.iter().enumerate() {
-        admit_file(
-            path,
-            data.len() as u64,
-            &mut folded,
-            &mut total,
-            count,
-            limits,
-        )?;
+        admit_file(path, data.len() as u64, &mut total, count, limits)?;
     }
     admit_files(record, files, Vec::new(), limits)
 }
@@ -366,20 +355,11 @@ fn record_bounds(record: &RegistryRelease) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-/// One more file of an unsigned release: a safe path no other file folds to,
+/// One more file of an unsigned release: a safe path with no name history
+/// leaves out (`node_modules` in any case: it would be dropped at checkout),
 /// within the file count and expanded size.
-fn admit_file(
-    path: &str,
-    size: u64,
-    folded: &mut std::collections::BTreeSet<String>,
-    total: &mut u64,
-    count: usize,
-    limits: Limits,
-) -> Result<()> {
-    if !valid_path(path)
-        || path.split('/').any(|p| p == "node_modules")
-        || !folded.insert(path.to_lowercase())
-    {
+fn admit_file(path: &str, size: u64, total: &mut u64, count: usize, limits: Limits) -> Result<()> {
+    if !valid_path(path) || path.split('/').any(pm_ext_history::ignored) {
         return Err(Error::Integrity("duplicate or unsafe path"));
     }
     *total = total
@@ -399,6 +379,10 @@ fn admit_files(
     archive: Vec<u8>,
     limits: Limits,
 ) -> Result<VerifiedRelease> {
+    // Paths this Mac takes for one another, file or folder.
+    if !pm_ext_history::case_clashes(files.keys().map(String::as_str)).is_empty() {
+        return Err(Error::Integrity("duplicate or unsafe path"));
+    }
     if git_tree(&files)? != record.tree_sha {
         return Err(Error::Integrity("tree hash"));
     }
