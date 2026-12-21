@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
-import { bytesToHex, decodeLoose, hashObject } from '@powermove/registry/git';
+import { bytesToHex, decodeLoose, encodeLoose, hashObject } from '@powermove/registry/git';
 import { createApp } from '../src/app';
 import { releaseObjects, releases, repos } from '../src/db/schema';
 import { withData } from './db';
@@ -47,10 +47,10 @@ test('objects route streams every release object as verified frames', () =>
     // Commit first, then trees (root and nested/), then blobs.
     expect(frames.map((f) => f.type)).toEqual(['commit', 'tree', 'tree', 'blob', 'blob', 'blob']);
     expect(frames[0]!.sha).toBe(built.commitSha);
-    // The stored loose bytes go out untouched.
-    const uploaded = new Map(built.parts.map((p) => [p.sha, p.bytes]));
+    // What goes out is the stored canonical re-deflate.
     for (const frame of frames) {
-      expect(frame.stored).toEqual(uploaded.get(frame.sha)!);
+      const decoded = await decodeLoose(frame.stored, 4 * 1024 * 1024);
+      expect(frame.stored).toEqual(await encodeLoose(decoded.type, decoded.body));
     }
   }));
 test('objects route serves only release_objects and refuses, before any body, a release missing a row', () =>

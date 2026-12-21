@@ -4,7 +4,7 @@ import { createApp } from '../src/app';
 import { claimGcCandidates, deleteMarked, markDeleting, runGc, sweepClaimed } from '../src/gc';
 import { objectLeases, objects, publishers, releaseObjects, releases, repos } from '../src/db/schema';
 import { encodeCommit, encodeLoose, encodeTree, hashObject, sha256Hex } from '@powermove/registry/git';
-import { REGISTRY_LIMITS } from '@powermove/registry/limits';
+import { REGISTRY_LIMITS, STORED_OBJECT_BYTES, UPLOAD_ENVELOPE } from '@powermove/registry/limits';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { seedSession } from './helpers';
@@ -286,4 +286,50 @@ test('an overlapping GC sweep never deletes an object re-uploaded after its clai
     expect(await claimGcCandidates(data)).toEqual([x.sha]);
     await deleteMarked(data, env, x.sha);
     expect(await env.OBJECTS.head(`objects/${x.sha}`)).not.toBeNull();
+  }));
+
+/** A valid zlib stream of `body` padded with empty stored blocks: the same object, chosen bytes. */
+function padded(body: Uint8Array, emptyBlocks: number) {
+  const out = new Uint8Array(2 + emptyBlocks * 5 + 5 + body.length + 4);
+  out.set([0x78, 0x01]);
+  let at = 2;
+  for (let i = 0; i < emptyBlocks; i++, at += 5) out.set([0x00, 0x00, 0x00, 0xff, 0xff], at);
+  out.set([0x01, body.length & 0xff, body.length >> 8, ~body.length & 0xff, (~body.length >> 8) & 0xff], at);
+  out.set(body, at + 5);
+  let a = 1, b = 0;
+  for (const byte of body) { a = (a + byte) % 65521; b = (b + a) % 65521; }
+  new DataView(out.buffer).setUint32(at + 5 + body.length, ((b << 16) | a) >>> 0);
+  return out;
+}
+test('upload stores the canonical re-deflate, refuses a BOM header, and serves within the stored limit', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), app = createApp({ data: () => data }), s = await seedSession(data, env);
+    const call = (parts: { sha: string; bytes: Uint8Array }[]) =>
+      app.request('/v1/objects', { method: 'POST', headers: s.headers, body: form(parts) }, env);
+    const tiny = await object('blob', blob('tiny'));
+    const raw = blob(`blob ${tiny.body.length}\0tiny`);
+    // Over the stored-object limit as sent, a few bytes once re-deflated.
+    const big = padded(raw, Math.ceil(STORED_OBJECT_BYTES / 5) + 1);
+    expect(big.length).toBeGreaterThan(STORED_OBJECT_BYTES);
+    expect((await call([{ sha: tiny.sha, bytes: big }])).status).toBe(200);
+    const stored = await env.OBJECTS.get(`objects/${tiny.sha}`);
+    expect(new Uint8Array(await stored!.arrayBuffer())).toEqual(new Uint8Array(await encodeLoose('blob', tiny.body)));
+    expect(stored!.customMetadata?.stored).toBe('canonical-v1');
+    // JS decoders drop a leading BOM; the shared decoder and native git do not.
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, ...blob(`blob 3\0bom`)]);
+    const bomSha = await hashObject('blob', blob('bom'));
+    const r = await call([{ sha: bomSha, bytes: padded(bom, 0) }]);
+    expect((await r.json() as any).rejected).toEqual([{ sha: bomSha, code: 'bad_object' }]);
+    expect(await env.OBJECTS.head(`objects/${bomSha}`)).toBeNull();
+  }));
+test('rejected parts count toward the request inflation budget', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), app = createApp({ data: () => data }), s = await seedSession(data, env);
+    // Each part inflates past the per-object limit (charged, then rejected) from a few KiB on the wire.
+    const zeros = await encodeLoose('blob', new Uint8Array(REGISTRY_LIMITS.fileBytes + 1024));
+    const parts = Array.from({ length: Math.ceil(UPLOAD_ENVELOPE.inflatedBytesPerRequest / REGISTRY_LIMITS.fileBytes) + 1 }, (_, i) =>
+      ({ sha: i.toString(16).padStart(40, '0'), bytes: zeros }));
+    const r = await app.request('/v1/objects', { method: 'POST', headers: s.headers, body: form(parts) }, env);
+    expect(r.status).toBe(413);
+    expect(await r.json() as any).toEqual({ error: 'too_large', limit: 'envelope' });
   }));

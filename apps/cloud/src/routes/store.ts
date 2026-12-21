@@ -4,7 +4,7 @@ import { ApiError, Category, clientApi, Store } from '@powermove/registry/wire';
 import { decodeLoose, hashObject, hexToBytes } from '@powermove/registry/git';
 import { diffTrees } from '@powermove/registry/diff';
 import { normalizePath, SnapshotError } from '@powermove/registry/snapshot';
-import { REGISTRY_LIMITS } from '@powermove/registry/limits';
+import { REGISTRY_LIMITS, STORED_OBJECT_BYTES } from '@powermove/registry/limits';
 import type { Context } from 'hono';
 import type { Env } from '../env';
 import type { Db } from '../db/client';
@@ -147,7 +147,6 @@ async function tar(c: Context<Env>, release: Release, slug: string, ownerOnly: b
 }
 // Publish walks at most files * 2 + 1 tree entries under the root tree, plus the commit.
 const maxObjects = REGISTRY_LIMITS.files * 2 + 3;
-const maxStored = REGISTRY_LIMITS.fileBytes + 65536;
 // The tree budget plus trees, the commit and deflate overhead.
 const maxStoredTotal = REGISTRY_LIMITS.treeBytes + 1024 * 1024;
 const broken = () => new ApiError({ error: 'internal' });
@@ -204,7 +203,7 @@ async function objectStream(c: Context<Env>, release: Release, ownerOnly: boolea
   let total = 0;
   for (let i = 0; i < shas.length; i += 8) {
     for (const head of await Promise.all(shas.slice(i, i + 8).map((sha) => c.env.OBJECTS.head(`objects/${sha}`)))) {
-      if (!head || head.size > maxStored || (total += head.size) > maxStoredTotal) {
+      if (!head || head.size > STORED_OBJECT_BYTES || (total += head.size) > maxStoredTotal) {
         throw broken();
       }
     }

@@ -11,6 +11,12 @@ export const REGISTRY_LIMITS = {
   forkedFromChars: 160,
 } as const;
 
+/**
+ * Maximum bytes of one stored loose object (the zlib form), checked when upload stores its canonical re-deflate and
+ * again when `/objects` serves it; `too_large`.
+ */
+export const STORED_OBJECT_BYTES = REGISTRY_LIMITS.fileBytes + 64 * 1024;
+
 export const UPLOAD_ENVELOPE = {
   /** Maximum parts in one upload request; `too_large` with limit `envelope`. */
   partsPerRequest: 64,
