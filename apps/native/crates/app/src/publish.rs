@@ -264,7 +264,7 @@ fn manifest_of(inputs: &[Input]) -> Option<Value> {
         .find(|i| i.path == "manifest.json")
         .and_then(|i| serde_json::from_slice(&i.bytes).ok())
 }
-fn provenance(profile: &Path) -> Value {
+pub(crate) fn provenance(profile: &Path) -> Value {
     std::fs::read(profile.join("extensions-provenance.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -726,10 +726,43 @@ pub(crate) fn upload_with_progress(
     if let Some((before, after)) = frozen.local_manifest {
         write_back_manifest(&prepared.root, &before, &after);
     }
+    link_published(
+        profile,
+        &prepared.plan.local_id,
+        &frozen.objects,
+        &frozen.version,
+    );
     Ok(format!(
         "Published {} {}.",
         frozen.coordinate, frozen.version
     ))
+}
+/// A publish is a push: the release's objects (built here) join the
+/// extension's history as the Store's newest release and its version, and
+/// the history is linked to it, so later updates and publishes share it.
+/// Best effort, as every recording is: the release is already on the Store.
+fn link_published(profile: &Path, id: &str, objects: &[publish_tree::Object], version: &str) {
+    use pm_ext_history::{Author, History, ObjectId};
+    pm_ext_history::quietly(|| -> pm_ext_history::Result<()> {
+        let mut frames = Vec::new();
+        for object in objects {
+            let sha = ObjectId::from_hex(object.sha.as_bytes())
+                .map_err(|e| pm_ext_history::Error(e.to_string()))?;
+            let loose = publish_tree::encode_loose(object.kind, &object.body);
+            frames.extend_from_slice(sha.as_bytes());
+            frames.extend_from_slice(&(loose.len() as u32).to_be_bytes());
+            frames.extend_from_slice(&loose);
+        }
+        let folder = profile.join("extensions").join(id);
+        let history = History::new(profile);
+        let key = pm_ext_history::key(&folder, id);
+        let commit = history.import(&key, &frames)?.commit;
+        let message = format!("Published {version} to the Store");
+        history.link(&key, &folder, commit, &Author::person(None), &message)?;
+        let _lock = history.lock()?;
+        history.set_tag(&key, version, commit)?;
+        history.set_remote_head(&key, commit)
+    });
 }
 /// manifest.json in the held folder becomes `after` when it still reads
 /// `before`, through a temporary file renamed in that same folder.
