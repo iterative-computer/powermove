@@ -443,6 +443,7 @@ impl Published {
         }
     }
 }
+pub use pm_runtime_v8::plain_error;
 /// An installed extension that provides nothing now, as (id, name, why),
 /// with `why` read after its name; `None` while it runs or loads.
 fn unavailable(record: &Value) -> Option<(String, String, String)> {
@@ -580,6 +581,9 @@ impl Shared {
             if let Some(text) = value.as_str() {
                 *value = Value::String(self.hide(text));
             }
+        }
+        if let Some(error) = health["error"].as_str() {
+            health["error"] = Value::String(plain_error(error));
         }
         health
     }
@@ -2463,7 +2467,19 @@ impl Owner {
                             }
                         }
                     }
-                    let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":record["manifest"]["author"],
+                    // Who made it, as a person reads it: the Store publisher
+                    // it came from, You for your own, the agent for its own.
+                    let author = match (record["trust"].as_str(), record["manifest"]["author"].as_str()) {
+                        (_, Some("agent")) => json!("agent"),
+                        (Some("local"), _) => json!("You"),
+                        _ => self
+                            .folders
+                            .get(id)
+                            .and_then(|folder| folder.parent()?.parent().map(crate::provenance::read))
+                            .and_then(|record| record[id]["publisherHandle"].as_str().map(|h| format!("@{h}")))
+                            .map_or(record["manifest"]["author"].clone(), Value::String),
+                    };
+                    let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":author,
                     "health":record["health"],"trust":record["trust"],"contributes":contributes});
                     if !replaces.is_empty() {
                         summary["replaces"] = json!(replaces);
@@ -2795,7 +2811,7 @@ impl Owner {
                         .insert(id, (hash, Arc::new(gate)));
                 }
                 Err(error) => {
-                    let error = self.shared.hide(&error.to_string());
+                    let error = self.shared.hide(&plain_error(&error.to_string()));
                     for record in &mut self.records {
                         if record["id"] == id.as_str() {
                             record["health"] = json!({"state":"activation-error","error":error});
@@ -2917,7 +2933,7 @@ impl Owner {
                 self.reopen_panels(Some(owner));
             }
             Err(error) => {
-                let error = self.shared.hide(&error.to_string());
+                let error = self.shared.hide(&plain_error(&error.to_string()));
                 for record in &mut self.records {
                     if record["id"] == id {
                         record["health"] = json!({"state":"activation-error","error":error});
@@ -4834,6 +4850,21 @@ mod tests {
         }
         drop(host);
         drop(actor);
+    }
+    /// The audit's raw `JavaScript("Host(…)")` never reaches a person.
+    #[test]
+    fn failures_read_as_one_plain_sentence() {
+        assert_eq!(
+            plain_error(r#"JavaScript("Host(\"Store registration backend not attached for this kind\")")"#),
+            "It uses something Store extensions can’t do yet."
+        );
+        assert_eq!(
+            plain_error(r#"JavaScript("Error: ctx.fs is not available")"#),
+            "ctx.fs is not available."
+        );
+        assert_eq!(plain_error(r#"Quota("heap")"#), "It ran out of memory.");
+        assert_eq!(plain_error("Missing activation export"), "Missing activation export.");
+        assert_eq!(plain_error("Terminated"), "It stopped before it finished starting.");
     }
     #[test]
     fn a_store_install_runs_confined_and_contributes_like_a_local_one() {

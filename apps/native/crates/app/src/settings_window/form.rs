@@ -2216,6 +2216,8 @@ struct IconCopyRow {
     title_line: Option<(Pile, Retained<NSView>)>,
     leading_container: Retained<NSView>,
     app_copy: Pile,
+    /// The line runs the row's width, so its controls sit at the trailing edge.
+    line_fills: bool,
 }
 
 impl IconCopyRow {
@@ -2305,6 +2307,7 @@ impl Row {
             title_line: None,
             leading_container,
             app_copy: Pile::new(mtm, false, space().hair as f64, 0., 0.),
+            line_fills: false,
         })
     }
 
@@ -2374,6 +2377,22 @@ impl Row {
                 row.line.set(&views);
                 row.body
                     .set(&[Retained::into_super(row.line.stack.clone())]);
+                if !row.line_fills {
+                    // The copy takes the room between; the controls end the row.
+                    row.app_copy.stack.setContentHuggingPriority_forOrientation(
+                        NSLayoutPriorityDefaultLow - 1.,
+                        NSLayoutConstraintOrientation::Horizontal,
+                    );
+                    row.line
+                        .stack
+                        .trailingAnchor()
+                        .constraintEqualToAnchor_constant(
+                            &row.body.stack.trailingAnchor(),
+                            -row.body.stack.edgeInsets().right,
+                        )
+                        .setActive(true);
+                    row.line_fills = true;
+                }
             }
         }
     }
@@ -3464,6 +3483,8 @@ impl Render<'_, '_> {
             button.setBordered(false);
             button.setAlignment(NSTextAlignment::Left);
             button.setRefusesFirstResponder(true);
+            // A name, not a dimmed control: the row's title in label ink.
+            button.setContentTintColor(Some(&NSColor::labelColor()));
         }
         if layout(node) == "detailChevron"
             && let Some(button) = view.downcast_ref::<NSButton>()

@@ -1084,7 +1084,8 @@ fn install_registered(
         if verified.manifest().version != request.version {
             return Err(mismatch());
         }
-        return commit(Some(origin), kernel, profile, namespace, request, &verified);
+        let installed = commit(Some(origin), kernel, profile, namespace, request, &verified);
+        return remember_publisher(profile, request.extension, owner, installed);
     };
     let objects = release_objects(&frames, &release)?;
     let files = objects
@@ -1098,9 +1099,21 @@ fn install_registered(
     if verified.manifest().version != request.version {
         return Err(mismatch());
     }
-    commit_git(
+    let installed = commit_git(
         origin, kernel, profile, namespace, request, &verified, &objects,
-    )
+    );
+    remember_publisher(profile, request.extension, owner, installed)
+}
+/// Who the person installed it from, as the Store names them (`@handle`),
+/// for Settings › Extensions. Best effort: the install stands without it.
+fn remember_publisher<T>(profile: &Path, id: &str, owner: &serde_json::Value, installed: Result<T>) -> Result<T> {
+    let handle = text(owner, "handle");
+    if installed.is_ok() && !handle.is_empty() {
+        let _ = crate::provenance::change(profile, |record| {
+            record[id]["publisherHandle"] = json!(handle);
+        });
+    }
+    installed
 }
 
 /// Ties an extension whose history doesn't know its Store release yet to
