@@ -1,7 +1,7 @@
 //! Window ▸ Store against a fixture Store on this Mac that follows the
 //! registry's wire contract (packages/registry/src/wire) and signs its
 //! releases with a test key, driven by clicks as a person would.
-use crate::store_window::{Page, Services, StoreWindow};
+use crate::store_window::{Load, Page, Services, StoreWindow};
 use pm_services::surfaces::store::KINDS;
 use ed25519_dalek::{Signer, SigningKey};
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -1343,6 +1343,33 @@ fn kinds_and_search_narrow_the_catalog() {
     // "No extensions found." says it: no "0 extensions" above it.
     cx.run_until_parked();
     assert!(cx.debug_bounds("store-count").is_none());
+}
+/// A first install the Store counted shows at once in every copy of its
+/// listing, not after the cached pages expire.
+#[::core::prelude::v1::test]
+fn a_counted_install_shows_at_once() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves));
+    let counts = |v: &StoreWindow, repo: &str| -> Vec<u64> {
+        let Load::Ready(shelves) = &v.shelves else { return vec![] };
+        shelves
+            .iter()
+            .flat_map(|s| &s.listings)
+            .filter(|l| l.repo_id == repo)
+            .map(|l| l.install_count)
+            .collect()
+    };
+    let (repo, before) = view.read_with(cx, |v, _| {
+        let Load::Ready(shelves) = &v.shelves else { unreachable!() };
+        let listing = &shelves[0].listings[0];
+        (listing.repo_id.clone(), counts(v, &listing.repo_id))
+    });
+    assert!(!before.is_empty());
+    view.update(cx, |v, _| v.counted_install(&repo));
+    let after = view.read_with(cx, |v, _| counts(v, &repo));
+    assert_eq!(after, before.iter().map(|n| n + 1).collect::<Vec<_>>());
 }
 fn cx_rows(v: &StoreWindow) -> Vec<String> {
     v.rows_for_tests()

@@ -967,6 +967,8 @@ pub(crate) fn account_http(profile: &Path) -> Http {
     let origin = store_install::origin();
     let vault: Box<dyn Vault> = match local_session(origin) {
         Some(sealed) => Box::new(Memory(Some(sealed))),
+        // A test never reads the login Keychain: signed out.
+        None if cfg!(test) => Box::new(Memory(None)),
         None => Box::new(Keychain::for_app(profile)),
     };
     Http::new(origin, vault, profile.to_owned())
@@ -2208,12 +2210,13 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
 }
 /// A Store install or uninstall on an account that remembers installs (v1
 /// `addInstall`/`deleteInstall`). Worker threads only; quiet on failure.
-/// Signed in as the account service is (`account_http`).
-pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) {
+/// Signed in as the account service is (`account_http`). `true` once the
+/// Store has it.
+pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) -> bool {
     let mut http = account_http(profile);
-    if remembers_installs(profile, store_install::origin()) && http.signed_in() {
-        let _ = http.record_install(repo, release);
-    }
+    remembers_installs(profile, store_install::origin())
+        && http.signed_in()
+        && http.record_install(repo, release).is_ok()
 }
 /// Installs are remembered (and counted) unless the person said no: the
 /// registry applies their choice too, so an account this Mac hasn't read

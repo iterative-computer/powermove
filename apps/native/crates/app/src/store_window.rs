@@ -416,7 +416,9 @@ enum Reply {
     Done(String),
     /// An install or update finished: its message, and the extension whose
     /// History holds edits that clashed with it.
-    Installed(String, Option<String>),
+    /// The message, the extension whose clash leads to its History, and
+    /// the listing a first install was counted for.
+    Installed(String, Option<String>, Option<String>),
 }
 
 pub struct StoreWindow {
@@ -1112,7 +1114,7 @@ impl StoreWindow {
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
             match install_pick(&source, kernel.as_ref(), &profile, &pick, updating) {
-                Ok(edits) => {
+                Ok((edits, recorded)) => {
                     // The person allowed exactly what the page or alert
                     // listed: full access among it goes to this publisher.
                     let allowed = pick
@@ -1129,6 +1131,7 @@ impl StoreWindow {
                     Reply::Installed(
                         said,
                         matches!(edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
+                        (recorded && !updating).then(|| pick.repo.clone()),
                     )
                 }
                 Err(error) => Reply::Done(format!(
@@ -1432,7 +1435,10 @@ impl StoreWindow {
                     self.load_library();
                 }
             }
-            Reply::Installed(message, history) => {
+            Reply::Installed(message, history, counted) => {
+                if let Some(repo) = counted {
+                    self.counted_install(&repo);
+                }
                 self.message_history = history.map(|id| (message.clone(), id));
                 self.message = Some(message);
                 if self.busy.take().is_some() {
@@ -1442,6 +1448,25 @@ impl StoreWindow {
             _ => {}
         }
         cx.notify();
+    }
+    /// The Store counted a first install: every copy of its listing this
+    /// window holds says so now, not after the cached pages expire.
+    pub(crate) fn counted_install(&mut self, repo: &str) {
+        let listings = self
+            .all_listings
+            .iter_mut()
+            .chain(self.detail.as_mut().map(|(listing, _)| listing))
+            .chain(match &mut self.shelves {
+                Load::Ready(shelves) => shelves.iter_mut().flat_map(|s| s.listings.iter_mut()).collect(),
+                _ => vec![],
+            });
+        for listing in listings.filter(|l| l.repo_id == repo) {
+            listing.install_count += 1;
+        }
+        for item in self.catalog.items.iter_mut().filter(|i| i["repoId"] == repo) {
+            let count = item["installCount"].as_u64().unwrap_or(0);
+            item["installCount"] = json!(count + 1);
+        }
     }
     /// The kind or search page's rows once its request answered.
     #[cfg(test)]
@@ -1826,7 +1851,7 @@ fn install_pick(
     profile: &Path,
     pick: &Pick,
     updating: bool,
-) -> Result<Edits, String> {
+) -> Result<(Edits, bool), String> {
     let installed = store_install::install_from(
         source,
         kernel,
@@ -1843,8 +1868,8 @@ fn install_pick(
     .map_err(refusal)?;
     pm_compat_runner::host::rescan_all();
     pm_telemetry::store_installed(&pick.extension, !updating);
-    crate::cloud::remember_install(profile, &pick.repo, Some(&pick.release));
-    Ok(installed.edits)
+    let recorded = crate::cloud::remember_install(profile, &pick.repo, Some(&pick.release));
+    Ok((installed.edits, recorded))
 }
 /// The message line after an install or update: what became of edits made
 /// on this Mac, in one sentence.
@@ -3650,8 +3675,8 @@ impl StoreWindow {
             let (mut notes, mut clashed) = (Vec::new(), Vec::new());
             for pick in &picks {
                 match install_pick(&source, kernel.as_ref(), &profile, pick, true) {
-                    Ok(Edits::None) => {}
-                    Ok(edits) => {
+                    Ok((Edits::None, _)) => {}
+                    Ok((edits, _)) => {
                         if matches!(edits, Edits::Clashed(_)) {
                             clashed.push(pick.extension.clone());
                         }
@@ -3666,7 +3691,7 @@ impl StoreWindow {
                 notes.join("\n")
             };
             // One extension's clash leads to its History.
-            Reply::Installed(message, (clashed.len() == 1).then(|| clashed.remove(0)))
+            Reply::Installed(message, (clashed.len() == 1).then(|| clashed.remove(0)), None)
         });
         cx.notify();
     }
