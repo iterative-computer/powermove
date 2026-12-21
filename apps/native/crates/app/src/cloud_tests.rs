@@ -452,6 +452,9 @@ fn publish_after_a_withdrawn_release_goes_above_it_and_on_its_head() {
         .unwrap()
         .plan;
     assert_eq!(plan.suggested_version, "1.0.2");
+    // The withdrawn version is named on the page, before anything is sent.
+    assert_eq!(plan.withdrawn, ["1.0.1"]);
+    assert_eq!(publish(&mut s, &profile, "1.0.1").unwrap_err(), "VersionWithdrawn");
     assert_eq!(
         publish(&mut s, &profile, "1.0.2").unwrap(),
         "Published my-glow 1.0.2."
@@ -665,6 +668,86 @@ fn a_fork_published_at_its_originals_version_keeps_its_edits_through_the_origina
     );
     let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
     assert!(manifest.contains("1.1.0"), "{manifest}");
+}
+
+/// Hand run 2: a fork published at another version than its folder's
+/// manifest names keeps its edits through the original's next update. The
+/// person restored a version from before the original's last update (its
+/// manifest names the older version), published their own version as
+/// 1.0.2 (the folder stays the original's working copy), and the original
+/// then published 1.2.0. The version is the release's, never the person's
+/// edit, and Updates names the release installed, not the folder's manifest.
+#[test]
+fn a_restored_fork_published_at_its_own_version_keeps_its_edits_through_the_originals_update() {
+    use crate::store_window_tests::{GLOW_NEW, GLOW_NEXT, GLOW_OLD, GLOW_REPO};
+    use pm_compat_runner::store_install;
+    let (mut s, profile) = maker();
+    let kernel = Mutex::new(pm_kernel::Kernel::new(pm_kernel::KernelConfig::default()));
+    let source = store_install::Source {
+        origin: s.origin,
+        trust: pm_store_host::artifact::TrustStore::default(),
+        signed: false,
+    };
+    let install = |release: &str, version: &str, asks: &[String]| {
+        store_install::install_from(
+            &source,
+            &kernel,
+            &profile,
+            "native",
+            &store_install::Request {
+                release,
+                repo: GLOW_REPO,
+                extension: "soft-glow",
+                version,
+                declared: Some(asks),
+                approved: asks,
+            },
+        )
+    };
+    let network = ["network".to_owned()];
+    install(GLOW_OLD, "1.0.0", &[]).unwrap();
+    let folder = profile.join("extensions/soft-glow");
+    let manifest = || std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+    std::fs::write(folder.join("README.md"), "Forked line\n").unwrap();
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    let saved = history
+        .record(&key, &folder, &pm_ext_history::Author::person(None), "Edited on this Mac")
+        .unwrap()
+        .unwrap();
+    let updated = install(GLOW_NEW, "1.1.0", &network).unwrap();
+    assert_eq!(updated.edits, store_install::Edits::Kept);
+    // Restore the version saved before that update: 1.0.0's manifest.
+    crate::extension_history::restore(&profile, &kernel, "soft-glow", &saved.to_string(), &[])
+        .unwrap();
+    assert!(manifest().contains("\"1.0.0\""), "{}", manifest());
+    // Updates names the release installed, not the folder's manifest.
+    let installed = crate::store_window::scan(&kernel, &profile);
+    assert_eq!(installed[0].version, "1.1.0");
+    // Publish Your Version… as 1.0.2: only the upload says so.
+    let ok = &|_: &str, _: &[(String, Vec<u8>)]| Ok(());
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok).unwrap();
+    assert!(prepared.plan.first_publish);
+    let mut draft = pm_services::surfaces::publishing::Draft::for_plan(&prepared.plan);
+    draft.version = "1.0.2".into();
+    draft.name = "Soft Glow".into();
+    draft.category = "effects".into();
+    crate::publish::draft_reasons(&prepared, &mut draft);
+    let form = draft.form(&prepared.plan).unwrap();
+    let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000).unwrap();
+    crate::publish::upload(&mut s.host, &profile, &prepared, frozen).unwrap();
+    assert!(manifest().contains("\"1.0.0\""), "{}", manifest());
+    // The original's next release: the edits stay, its version comes in.
+    let updated = install(GLOW_NEXT, "1.2.0", &network).unwrap();
+    assert_eq!(updated.edits, store_install::Edits::Kept);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("README.md")).unwrap(),
+        "Forked line\n"
+    );
+    let now: serde_json::Value = serde_json::from_str(&manifest()).unwrap();
+    assert_eq!(now["version"], "1.2.0");
+    assert!(now.get("forkedFrom").is_none(), "{now}");
+    assert_eq!(crate::store_window::scan(&kernel, &profile)[0].version, "1.2.0");
 }
 
 /// The publish scan names code loaded at run time apart from the checks: it

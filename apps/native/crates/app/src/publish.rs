@@ -450,6 +450,7 @@ pub fn prepare(
             None => manifest["version"].as_str().unwrap_or("1.0.0").to_owned(),
         },
         last_version,
+        withdrawn: detail.as_ref().map(withdrawn).unwrap_or_default(),
         first_publish: detail.is_none(),
         listing: if let Some(detail) = &detail {
             json!({"name":detail["name"],"tagline":detail["tagline"],"category":detail["category"],
@@ -515,6 +516,16 @@ fn highest_version(detail: &Value) -> Option<String> {
             _ => Some(version),
         })
         .map(str::to_owned)
+}
+/// The versions a listing published and withdrew.
+fn withdrawn(detail: &Value) -> Vec<String> {
+    detail["releases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|release| !release["yankedAt"].is_null())
+        .filter_map(|release| release["version"].as_str().map(str::to_owned))
+        .collect()
 }
 fn read_marker(root: &File) -> Option<Value> {
     let file = open_at(
@@ -1118,7 +1129,9 @@ fn batches(parts: Vec<(String, Vec<u8>)>) -> Vec<Vec<(String, Vec<u8>)>> {
 /// A refusal from the registry, as one sentence.
 pub fn explain(code: &str) -> String {
     match code {
-        "api:version_exists" => "That version is already on the Store. Choose a higher one.".into(),
+        "api:version_exists" => {
+            "That version was used before on the Store, and may have been withdrawn since. Choose a higher version.".into()
+        }
         "api:scan_blocked" => {
             "The Store found what looks like a secret in the files. Remove it and try again.".into()
         }
@@ -1597,6 +1610,7 @@ pub(crate) fn store_publish_fixture(profile: &Path, needs_fix: bool) -> Prepared
         coordinate: "fixture/spectrum".into(),
         suggested_version: "1.0.0".into(),
         last_version: None,
+        withdrawn: vec![],
         first_publish: true,
         listing: json!({"name":"Spectrum", "tagline":"Split light into bands of colour.", "category":"effects"}),
         blocked_findings: vec![],

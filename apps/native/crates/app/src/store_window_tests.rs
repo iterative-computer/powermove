@@ -25,6 +25,9 @@ pub const GLOW_REPO: &str = "5a1c0000-0000-4000-8000-000000000001";
 pub const NOTES_REPO: &str = "5a1c0000-0000-4000-8000-000000000002";
 pub const GLOW_OLD: &str = "5a1c0000-0000-4000-8000-0000000000a1";
 pub const GLOW_NEW: &str = "5a1c0000-0000-4000-8000-0000000000a2";
+/// Soft Glow 1.2.0: served by id only, never listed, for a test that needs
+/// the original's next release after 1.1.0.
+pub const GLOW_NEXT: &str = "5a1c0000-0000-4000-8000-0000000000a3";
 pub const NOTES_ONE: &str = "5a1c0000-0000-4000-8000-0000000000b1";
 pub const TALLY_REPO: &str = "5a1c0000-0000-4000-8000-000000000003";
 pub const TALLY_ONE: &str = "5a1c0000-0000-4000-8000-0000000000c1";
@@ -50,7 +53,7 @@ type Release = (
     &'static str,
     &'static str,
 );
-const RELEASES: [Release; 4] = [
+const RELEASES: [Release; 5] = [
     (
         GLOW_OLD,
         GLOW_REPO,
@@ -82,6 +85,14 @@ const RELEASES: [Release; 4] = [
         "Tally",
         "1.0.0",
         "2026-10-20T09:00:00Z",
+    ),
+    (
+        GLOW_NEXT,
+        GLOW_REPO,
+        "soft-glow",
+        "Soft Glow",
+        "1.2.0",
+        "2026-12-01T09:00:00Z",
     ),
 ];
 /// The extension API a release is written for: Tally is a v4 surface.
@@ -132,7 +143,7 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
             ("index.tsx".into(), TALLY_TSX.as_bytes().to_vec()),
         ];
     }
-    let network = release.0 == GLOW_NEW;
+    let network = release.0 == GLOW_NEW || release.0 == GLOW_NEXT;
     let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":3,
         "permissions": if network { vec!["network"] } else { Vec::new() },
         "links": if network { vec!["https://preview.example"] } else { Vec::new() }});
@@ -276,7 +287,9 @@ static BEFORE_UPDATE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 fn released() -> impl DoubleEndedIterator<Item = &'static Release> {
     let before = BEFORE_UPDATE.load(std::sync::atomic::Ordering::Relaxed);
-    RELEASES.iter().filter(move |r| !(before && r.0 == GLOW_NEW))
+    RELEASES
+        .iter()
+        .filter(move |r| r.0 != GLOW_NEXT && !(before && r.0 == GLOW_NEW))
 }
 fn listing(repo: &str) -> Value {
     let latest = released().rev().find(|r| r.1 == repo).unwrap();
@@ -2250,9 +2263,13 @@ fn the_storefront_last_seen_draws_at_once_and_stays_up_offline() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    // The storefront stays; under it, the one offline state with Try Again.
+    // The storefront stays; the one offline state with Try Again leads the
+    // list, seen without scrolling (hand run 2: it sat under the last row).
     shown(cx, "store-retry");
     assert_eq!(view.read_with(cx, |v, _| shelf_titles(v)), Some(seen));
+    if let Some(row) = cx.debug_bounds("store-row-soft-glow") {
+        assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+    }
 }
 
 /// What the Store installed here is listed before the Store has answered
@@ -3136,6 +3153,13 @@ fn updates_offline_with_installs_shows_the_offline_state() {
     let (view, cx) = open(&mut cx, offline_services(&f));
     view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     shown(cx, "store-retry");
+    // Installed works offline: the same state leads its page, above the
+    // installs, and no toast says it again.
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-retry");
+    let row = cx.debug_bounds("store-installed-soft-glow").unwrap();
+    assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+    assert_eq!(view.read_with(cx, |v, _| v.message.clone()), None);
 }
 
 #[::core::prelude::v1::test]
@@ -3152,8 +3176,9 @@ fn made_by_you_offline_shows_the_offline_state() {
     let (view, cx) = open(&mut cx, offline_services(&f));
     view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
     shown(cx, "store-retry");
-    // What was made here still shows above it.
-    assert!(cx.debug_bounds("store-yours-my-ext").is_some());
+    // What was made here still shows, under it.
+    let row = cx.debug_bounds("store-yours-my-ext").unwrap();
+    assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
 }
 
 /// Leaving the catalogue clears its search: no other page filters by it.

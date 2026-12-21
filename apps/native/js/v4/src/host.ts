@@ -25,7 +25,9 @@ export class Host {
   document = {
     createElement: (type: string) => this.create(type),
     createElementNS: (_ns: string, type: string) => this.create(type),
-    createTextNode: (text: string) => this.create("text", text, true),
+    // Preact hands a number over as it is (`{count}`): 0 is words too.
+    createTextNode: (text: string | number) =>
+      this.create("text", String(text), true),
   };
   create(type: string, text = "", leaf = false): Element {
     if (!primitives.includes(type as Primitive))

@@ -182,6 +182,18 @@ pub struct File {
 /// An extension's source files by relative path.
 pub type Files = BTreeMap<String, File>;
 
+/// Changes to any history in this process: bumped each time a version is
+/// made or a name moved, so a view of History reads it again.
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many times a history in this process has changed. A view that read
+/// History when this said `n` is still current while it says `n`.
+pub fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Acquire)
+}
+fn changed() {
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// Runs a history step so that nothing in it, not even a panic, reaches the
 /// change it observes. History is best effort; the change always wins.
 pub fn quietly<T>(step: impl FnOnce() -> T) -> Option<T> {
@@ -1221,6 +1233,7 @@ fn set_ref(
         Some(app.to_ref(&mut c)),
     )
     .map_err(fail)?;
+    changed();
     Ok(())
 }
 /// Writes a commit of `tree` and makes it the newest version. The first of
@@ -1248,6 +1261,7 @@ fn make_commit(
             parents.iter().copied(),
         )
         .map_err(fail)?;
+    changed();
     Ok(id.detach())
 }
 /// The parents of a version that are here: one that isn't (a release

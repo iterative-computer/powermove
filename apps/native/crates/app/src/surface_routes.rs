@@ -328,6 +328,8 @@ impl Controller {
     /// thread, then Settings shows them.
     pub(crate) fn load_extension_history(&mut self, id: String, cx: &mut Context<Self>) {
         let (profile, kernel) = (self.profile.clone(), self.kernel.clone());
+        // Taken before the read: a change during it reads History again.
+        let seen = pm_ext_history::changes();
         cx.spawn(async move |this, cx| {
             let read = id.clone();
             let (versions, waiting) = cx
@@ -339,9 +341,40 @@ impl Controller {
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.builtins.extension_history = Some((id, versions, waiting));
+                v.builtins.extension_history = Some((id.clone(), versions, waiting));
                 v.update_builtins(cx);
+                v.watch_extension_history(id, seen, cx);
             });
+        })
+        .detach();
+    }
+    /// While Settings is open on extension `id`'s History, it is read again
+    /// whenever any history changes (an update, a restore, a publish, an
+    /// edit recorded): the list never stays where it was first read.
+    fn watch_extension_history(&mut self, id: String, seen: u64, cx: &mut Context<Self>) {
+        const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+        self.builtins.history_watch += 1;
+        let watch = self.builtins.history_watch;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let go_on = this.update(cx, |v, cx| {
+                    let current = v.builtins.history_watch == watch
+                        && v.builtins.extension_history.as_ref().is_some_and(|(shown, ..)| *shown == id)
+                        && v.builtins.windows.contains_key("settings");
+                    if !current {
+                        return false;
+                    }
+                    if pm_ext_history::changes() != seen {
+                        v.load_extension_history(id.clone(), cx);
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(go_on, Ok(true)) {
+                    return;
+                }
+            }
         })
         .detach();
     }

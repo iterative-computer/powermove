@@ -290,6 +290,9 @@ export class SettingsModel {
    * cold open from the Agent's Remembered row): shown when it arrives,
    * unless the person goes elsewhere first. */
   private awaited?: { target: Section; at?: "memory" };
+  /** An extension whose page was asked for before the host listed it (the
+   * Store's Show History, as Settings opens): its page opens when it is. */
+  private awaitedExtension?: string;
   private readonly viewports = new Map<
     ExtensionCategory,
     { count: number; anchorId?: string }
@@ -488,6 +491,7 @@ export class SettingsModel {
     if (!this.alive || !this.open) return;
     this.open = false;
     this.awaited = undefined;
+    this.awaitedExtension = undefined;
     this.window.closeAndRestoreFocus();
     this.changed();
   }
@@ -501,6 +505,7 @@ export class SettingsModel {
     }
     if (!this.visibleSections.includes(section)) return;
     this.awaited = undefined;
+    this.awaitedExtension = undefined;
     this.active = section;
     this.window.title(section);
     this.window.scrollTo(section, { reduceMotion: this.reduceMotion });
@@ -736,7 +741,11 @@ export class SettingsModel {
    * filter hides. */
   openExtension(id: string) {
     this.show("extensions");
-    if (!this.publication.extensions.some((e) => e.id === id)) return;
+    this.awaitedExtension = undefined;
+    if (!this.publication.extensions.some((e) => e.id === id)) {
+      this.awaitedExtension = id;
+      return;
+    }
     this.extensionFilter = "all";
     this.extensionType = "All Types";
     this.reindex();
@@ -783,6 +792,9 @@ export class SettingsModel {
     if (!this.publication.extensions.some((e) => e.id === this.detailId))
       this.detailId = undefined;
     this.reindex();
+    const extension = this.awaitedExtension;
+    if (this.open && extension && publication.extensions.some((e) => e.id === extension))
+      this.openExtension(extension);
     this.window.title(this.active);
     this.changed();
     return true;

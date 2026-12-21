@@ -648,7 +648,7 @@ impl StoreWindow {
                     if plan.first_publish && problem.problem == Problem::NotesTooLong {
                         "About can be up to 4,000 characters.".into()
                     } else {
-                        problem_text(problem, plan)
+                        problem_text(problem, plan, &page.draft.version)
                     },
                 )
             }))
@@ -802,11 +802,7 @@ impl StoreWindow {
         } else {
             format!("Publish {}", page.draft.version.trim())
         };
-        let licence = if blocked > 0 && page.saved {
-            "Saved draft"
-        } else {
-            "Shared under the MIT licence, so anyone can install and fork it. You can edit the listing or take it down later."
-        };
+        let licence = footer_note(page.phase, plan.first_publish, blocked > 0 && page.saved);
         div()
             .flex()
             .flex_none()
@@ -1359,6 +1355,29 @@ impl StoreWindow {
             )
             .child(preview)
     }
+}
+
+/// The line beside Publish. A first release waits on the Store's check (a
+/// browser check that a person is publishing): said, so the wait isn't a
+/// mystery.
+fn footer_note(phase: PublishPhase, first_publish: bool, saved_draft: bool) -> &'static str {
+    if phase == PublishPhase::Publishing && first_publish {
+        "The Store is checking your first release. This can take a minute."
+    } else if saved_draft {
+        "Saved draft"
+    } else {
+        "Shared under the MIT licence, so anyone can install and fork it. You can edit the listing or take it down later."
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_first_publish_says_the_store_is_checking_it() {
+    let checking = footer_note(PublishPhase::Publishing, true, false);
+    assert!(checking.contains("checking your first release"), "{checking}");
+    assert!(checking.contains("a minute"));
+    assert!(footer_note(PublishPhase::Publishing, false, false).contains("MIT licence"));
+    assert!(footer_note(PublishPhase::Editing, true, false).contains("MIT licence"));
 }
 
 #[cfg(test)]
