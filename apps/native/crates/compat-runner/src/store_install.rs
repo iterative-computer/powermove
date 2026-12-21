@@ -830,7 +830,9 @@ fn uninstall_held(
             Ok(())
         }
         None => Ok(()),
-    })
+    })?;
+    crate::provenance::forget_trust(profile, id)
+        .map_err(|_| Error::Host("Powermove couldn’t forget its full access.".into()))
 }
 /// The history a deletion ends with: the extension is gone.
 fn deleted(folder: &Path, id: &str) -> After {
@@ -2822,7 +2824,8 @@ mod tests {
         }
         /// Item 1: full access and saved data belong to one publisher's
         /// code: another publisher's release under the same id gets
-        /// neither, and the first publisher's come back with it.
+        /// neither. Saved data comes back with the first publisher; full
+        /// access ends with the install it was given to.
         #[test]
         fn trust_and_saved_data_stay_with_their_publisher() {
             let root = tempfile::tempdir().unwrap();
@@ -2926,7 +2929,8 @@ mod tests {
                 &trust,
             )
             .unwrap();
-            assert_eq!(trust_of(), "store-trusted");
+            assert_eq!(trust_of(), "store");
+            assert_eq!(crate::provenance::read(&profile)[ID].get("trustedPublisher"), None);
             assert_eq!(storage(&kernel).as_deref(), Some(r#"{"k":"a"}"#));
         }
         /// Item 1: full access saved before it was tied to a publisher is
