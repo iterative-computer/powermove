@@ -351,6 +351,9 @@ enum Input {
     /// A confined helper's brokered call for the realm: `(extension, its
     /// helper's writer, call, {method, args})`.
     StoreCall(String, Writer, u64, Value),
+    /// A person's click in its panel, as a test says.
+    #[cfg(test)]
+    StoreActed(String),
     /// The realm's answer to a brokered call: `{id, owner, call, ok, …}`.
     StoreSettled(Value),
     /// A Store helper's registrations changed while it ran.
@@ -1363,6 +1366,11 @@ impl ExtensionHost {
             let _ = inbox.send(Input::StorePage(id.clone(), view, message));
         }
     }
+    /// As if the person clicked in confined extension `id`'s panel.
+    #[cfg(test)]
+    fn store_acted(&self, id: &str) {
+        let _ = self.inbox.send(Input::StoreActed(id.to_owned()));
+    }
     pub fn take_requests(&self) -> Vec<Value> {
         std::mem::take(&mut self.shared.published.lock().unwrap().requests)
     }
@@ -1931,13 +1939,14 @@ impl Owner {
                     return;
                 };
                 let admitted = store.extension.admits(&request);
+                let acted = store.extension.acted();
                 let manifest = self
                     .confined
                     .get(&id)
                     .and_then(|(found, _)| found.manifest.as_ref().ok().cloned())
                     .unwrap_or(Value::Null);
                 let call = json!({"id":id,"owner":owner.realm,"call":call,"manifest":manifest,
-                    "method":request["method"],"args":request["args"]});
+                    "method":request["method"],"args":request["args"],"acted":acted});
                 let refused = match (admitted, self.realm.is_some()) {
                     (Err(error), _) => Some(pm_runtime_v8::plain_error(&error.to_string())),
                     (Ok(()), false) => Some("The window isn’t ready yet. Try again.".to_owned()),
@@ -1954,6 +1963,12 @@ impl Owner {
                 }
             }
             Input::StoreSettled(outcome) => self.settle_store(&outcome, outcome.clone()),
+            #[cfg(test)]
+            Input::StoreActed(id) => {
+                for store in self.stores.iter_mut().filter(|s| s.extension.id == id) {
+                    store.extension.note_action();
+                }
+            }
             Input::StoreRegistered(id, owner) => {
                 if self
                     .stores
@@ -3556,6 +3571,15 @@ mod tests {
             rasters: Option<crate::RasterHooks>,
             frames: Option<crate::FrameRenderer>,
         ) -> Self {
+            Self::start_config(root, document, rasters, frames, None)
+        }
+        fn start_config(
+            root: tempfile::TempDir,
+            document: Value,
+            rasters: Option<crate::RasterHooks>,
+            frames: Option<crate::FrameRenderer>,
+            clipboard: Option<crate::TextClipboard>,
+        ) -> Self {
             let actor = KernelActor::spawn(KernelConfig::default());
             let kernel = actor.handle();
             let document = pm_model::json::parse(&document.to_string()).unwrap();
@@ -3573,7 +3597,7 @@ mod tests {
                 text: None,
                 frames,
                 rasters,
-                clipboard: None,
+                clipboard,
                 vars: None,
                 wake: Arc::new(|| ()),
             });
@@ -5272,6 +5296,239 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+    /// A confined v1–3 Store extension (`Go Tester`, `permissions`) whose
+    /// command `{id}.go` runs `body` and toasts `ok <what it returned>` or
+    /// `error <what it threw>`.
+    fn confined_go(
+        id: &str,
+        permissions: &[&str],
+        body: &str,
+        document: Option<Value>,
+        clipboard: Option<crate::TextClipboard>,
+    ) -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let extensions = root.path().join("extensions");
+        let source = format!(
+            "export default function activate(api: any){{
+               api.commands.register({{id:`${{api.id}}.go`,label:'Go',category:'Go',
+                 run: async () => {{
+                   try {{ api.ui.toast('ok ' + JSON.stringify(await (async () => {{ {body} }})())); }}
+                   catch (e: any) {{ api.ui.toast('error ' + e.message); }}
+                 }}}});
+             }}"
+        );
+        extension(
+            &extensions,
+            id,
+            &[
+                ("index.ts", &source),
+                (".powermove-store.json", "{\"repoId\":\"r\",\"releaseId\":\"synthetic\"}"),
+            ],
+        );
+        fs::write(
+            extensions.join(id).join("manifest.json"),
+            json!({"id":id,"name":"Go Tester","version":"1.0.0","apiVersion":3,
+                "permissions":permissions})
+            .to_string(),
+        )
+        .unwrap();
+        let document = document.unwrap_or_else(|| crate::initial()["document"].clone());
+        let fixture = Fixture::start_config(root, document, None, None, clipboard);
+        let go = format!("{id}.go");
+        fixture.until("activation", |host| host.is_ready() && command(&fixture, &go));
+        assert_eq!(fixture.health(id), "ok", "{:?}", fixture.host.records());
+        fixture
+    }
+    /// Runs `{id}.go` and returns its toast; `answer` answers the window's
+    /// requests (`None`: left unanswered).
+    fn go(fixture: &Fixture, id: &str, mut answer: impl FnMut(&Value) -> Option<Value>) -> String {
+        fixture.host.run_command(&format!("{id}.go"), json!([]));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for request in fixture.host.take_requests() {
+                if let (Some(token), Some(value)) = (request["token"].as_u64(), answer(&request)) {
+                    fixture.host.answer(token, value);
+                }
+            }
+            if let Some(toast) = fixture
+                .host
+                .take_toasts()
+                .into_iter()
+                .find(|t| t.starts_with("ok ") || t.starts_with("error "))
+            {
+                return toast;
+            }
+            assert!(Instant::now() < deadline, "{:?}", fixture.host.records());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Item 2, `ui.copy`: with `clipboard` allowed it copies, as the shipped
+    /// app did, only right after a click or key press in its panel and at
+    /// most once a second; a command run from the palette has no panel.
+    #[test]
+    fn a_confined_store_copy_follows_a_click_in_its_panel_once_a_second() {
+        let copied = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pasteboard = copied.clone();
+        let clipboard: crate::TextClipboard = Arc::new(move |write| {
+            pasteboard.lock().unwrap().extend(write.map(str::to_owned));
+            Ok(String::new())
+        });
+        let id = "store-copy";
+        let fixture = confined_go(
+            id,
+            &["clipboard"],
+            "await api.ui.copy('frame 12'); return 'copied';",
+            None,
+            Some(clipboard),
+        );
+        assert_eq!(
+            go(&fixture, id, |_| None),
+            "error Go Tester can copy only right after you click or press a key in its panel."
+        );
+        fixture.host.store_acted(id);
+        assert_eq!(go(&fixture, id, |_| None), "ok \"copied\"");
+        assert_eq!(*copied.lock().unwrap(), ["frame 12"]);
+        fixture.host.store_acted(id);
+        assert_eq!(
+            go(&fixture, id, |_| None),
+            "error Go Tester can copy at most once a second."
+        );
+    }
+    /// Item 2, `ui.openExternal`: https only, shown in full in a sheet naming
+    /// the extension before it opens; one every 2 s, and none for 30 s after
+    /// the person says no.
+    #[test]
+    fn a_confined_store_link_opens_https_only_after_the_person_says_yes() {
+        let id = "store-link";
+        let fixture = confined_go(
+            id,
+            &[],
+            "globalThis.n = (globalThis.n ?? 0) + 1;
+             return await api.ui.openExternal(['http://example.com/', 'https://example.com/yes',
+               'https://example.com/soon', 'https://example.com/no', 'https://example.com/again'][globalThis.n - 1]);",
+            None,
+            None,
+        );
+        assert_eq!(
+            go(&fixture, id, |_| None),
+            "error Go Tester can open only an https link of at most 2 KB, without a password in it."
+        );
+        let mut opened = vec![];
+        let mut sheets = vec![];
+        let mut ask = |yes: bool| {
+            go(&fixture, id, |request| match request["kind"].as_str() {
+                Some("confirm") => {
+                    sheets.push((request["title"].clone(), request["body"].clone()));
+                    Some(yes.into())
+                }
+                Some("openExternal") => {
+                    opened.push(request["url"].clone());
+                    Some(true.into())
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(ask(true), "ok true");
+        assert_eq!(
+            ask(true),
+            "error Go Tester can open at most one link every 2 seconds."
+        );
+        thread::sleep(Duration::from_millis(2100));
+        assert_eq!(ask(false), "ok false");
+        thread::sleep(Duration::from_millis(2100));
+        assert_eq!(
+            ask(true),
+            "error Go Tester can’t ask again so soon after you said no."
+        );
+        assert_eq!(opened, [json!("https://example.com/yes")]);
+        let title = json!("“Go Tester” wants to open a link in your browser");
+        assert_eq!(
+            sheets,
+            [
+                (title.clone(), json!("https://example.com/yes")),
+                (title, json!("https://example.com/no"))
+            ]
+        );
+    }
+    /// Item 2, `assets.pick` and `assets.import`: a picked file stays the
+    /// app's, and only files picked for it import; one it made is refused.
+    #[test]
+    fn a_confined_store_extension_imports_only_files_picked_for_it() {
+        let id = "store-pick";
+        let fixture = confined_go(
+            id,
+            &["assets"],
+            "const [file] = await api.assets.pick({accept: '.txt'});
+             let refused = ''; try { await api.assets.import(new File(['x'], 'x.txt')); } catch (e: any) { refused = e.message; }
+             let unread = ''; try { await file.text(); } catch (e: any) { unread = e.message; }
+             const asset = await api.assets.import(file);
+             return {name: file.name, size: file.size, asset: asset.id, refused, unread};",
+            None,
+            None,
+        );
+        let path = fixture._root.path().join("notes.txt");
+        fs::write(&path, b"shot 4 note").unwrap();
+        let token = crate::files::hold_picked(path).to_string();
+        let mut imported = vec![];
+        let toast = go(&fixture, id, |request| match request["kind"].as_str() {
+            Some("pick") => Some(json!([{"token":token,"name":"notes.txt","type":"text/plain",
+                "size":11,"lastModified":0}])),
+            Some("import") => {
+                imported.push(request["file"].clone());
+                Some(json!({"id":"notes-1","kind":"text"}))
+            }
+            _ => None,
+        });
+        let reply: Value = serde_json::from_str(toast.strip_prefix("ok ").expect(&toast)).unwrap();
+        assert_eq!(reply["name"], "notes.txt");
+        assert_eq!(reply["size"], 11);
+        assert_eq!(reply["asset"], "notes-1");
+        assert_eq!(
+            reply["refused"],
+            "Go Tester can import only a file you picked for it."
+        );
+        assert!(
+            reply["unread"]
+                .as_str()
+                .unwrap()
+                .contains("Import it, then read it with assets.readText"),
+            "{reply}"
+        );
+        assert_eq!(imported, [json!(token)]);
+    }
+    /// Item 2, `assets.get`, `assets.readText` and `assets.importUrl`: its
+    /// project's media reads as text with `assets`; a download needs
+    /// `network` too, and says so.
+    #[test]
+    fn a_confined_store_extension_reads_media_and_downloads_only_with_network() {
+        let id = "store-read";
+        let mut document = crate::initial()["document"].clone();
+        document["assets"] = json!({"notes": {"id":"notes","name":"notes.txt","kind":"text","size":11}});
+        let fixture = confined_go(
+            id,
+            &["assets"],
+            "const asset = await api.assets.get('notes');
+             const text = await api.assets.readText('notes');
+             let download = ''; try { await api.assets.importUrl('https://example.com/a.png'); } catch (e: any) { download = e.message; }
+             return {name: asset?.name, text, download};",
+            Some(document),
+            None,
+        );
+        let path = fixture._root.path().join("notes.txt");
+        fs::write(&path, b"shot 4 note").unwrap();
+        let token = crate::files::hold_picked(path).to_string();
+        let toast = go(&fixture, id, |request| {
+            (request["kind"] == "mediaFile" && request["asset"] == "notes").then(|| {
+                json!({"token":token,"name":"notes.txt","type":"text/plain","size":11,"lastModified":0})
+            })
+        });
+        let reply: Value = serde_json::from_str(toast.strip_prefix("ok ").expect(&toast)).unwrap();
+        assert_eq!(
+            reply,
+            json!({"name":"notes.txt","text":"shot 4 note",
+                "download":"Go Tester needs permission to use the internet to do this."})
+        );
     }
     /// A confined v1–3 extension's calls the window answers never hold its
     /// start or its helper: an activation that waits on an edit starts at

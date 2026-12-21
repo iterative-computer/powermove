@@ -22,6 +22,7 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 pub const STORE_MARKER: &str = ".powermove-store.json";
@@ -293,6 +294,8 @@ pub(crate) enum Refused {
     Off,
     /// It was updated or removed since it started.
     Changed,
+    /// `assets.import` of a file the person didn't pick for it.
+    Unpicked,
 }
 /// The reason an extension's refused call gives it, in one sentence it can
 /// show as it is: its own name, never an engine operation or an error chain.
@@ -312,6 +315,7 @@ pub(crate) fn refusal(kernel: &dyn StoreAuthority, id: &str, why: Refused) -> Er
         ),
         Refused::Off => format!("{name} is turned off."),
         Refused::Changed => format!("{name} was updated or removed, so this didn’t run."),
+        Refused::Unpicked => format!("{name} can import only a file you picked for it."),
     })
 }
 
@@ -321,6 +325,8 @@ pub struct StoreExtension {
     host: Arc<StoreRuntimeHost>,
     runner: StoreCompatRunner,
     router: RemoteDomPanel,
+    /// When the person last clicked or pressed a key in one of its panels.
+    acted: Option<Instant>,
 }
 impl StoreExtension {
     #[allow(clippy::too_many_arguments)]
@@ -402,7 +408,19 @@ impl StoreExtension {
             host,
             runner,
             router,
+            acted: None,
         })
+    }
+    /// The person clicked or pressed a key in one of its panels within the
+    /// last 5 s, as WebKit saw it (`isTrusted`): what `ui.copy` needs, as the
+    /// shipped app's transient user activation was. Nothing the extension
+    /// sends can set it.
+    pub(crate) fn note_action(&mut self) {
+        self.acted = Some(Instant::now());
+    }
+    pub fn acted(&self) -> bool {
+        self.acted
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
     }
     /// Whether its grants still allow brokered call `request` (`store.rpc`'s
     /// input) now that the window runs it.
@@ -459,6 +477,13 @@ impl StoreExtension {
     /// Page feedback into this helper's closures, through the same router checks.
     pub fn page(&mut self, message: Value) {
         for message in self.router.received(message).unwrap_or_default() {
+            if message["kind"] == "event"
+                && message["data"]["isTrusted"] == true
+                && ["click", "keydown", "pointerup", "mouseup"]
+                    .contains(&message["event"].as_str().unwrap_or_default())
+            {
+                self.note_action();
+            }
             let _ = self.runner.eval(&format!(
                 "__storeCheck.dom.receive({message});__storeCheck.dom.flush()"
             ));
@@ -476,6 +501,11 @@ impl StoreExtension {
     /// The realm answered brokered call `call` (`{ok, value}` or `{ok,
     /// error}`): its promise in the helper settles.
     pub fn settle(&self, call: u64, outcome: &Value) {
+        // Files the person picked for it: only these may it import.
+        if let Some(files) = outcome["value"]["picked"].as_array() {
+            self.host
+                .grant_files(files.iter().filter_map(|f| f["token"].as_str()));
+        }
         let _ = self
             .runner
             .eval(&format!("__storeCheck.settle({call},{outcome})"));

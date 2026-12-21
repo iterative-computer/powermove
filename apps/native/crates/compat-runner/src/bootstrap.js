@@ -1587,7 +1587,7 @@ globalThis.__compat = {
    * do. The native host admitted it; the answer goes back to its helper. */
   storeCall(request) {
     if (!this.realm) return void (this.storeWaiting ??= []).push(request);
-    const { id, owner, call, manifest, method, args } = request;
+    const { id, owner, call, manifest, method, args, acted } = request;
     const settle = (outcome) =>
       runtime.engine("store.settle", { id, owner, call, ...outcome });
     const failed = (error) =>
@@ -1598,7 +1598,7 @@ globalThis.__compat = {
     this.realm.task(() => {
       let answer;
       try {
-        answer = this.storeInvoke(id, manifest ?? {}, method, args);
+        answer = this.storeInvoke(id, manifest ?? {}, method, args, acted === true);
       } catch (error) {
         return failed(error);
       }
@@ -1608,7 +1608,7 @@ globalThis.__compat = {
       );
     });
   },
-  storeInvoke(id, manifest, method, args) {
+  storeInvoke(id, manifest, method, args, acted) {
     const brokered = (this.brokered ??= new Map());
     let handle = brokered.get(id);
     if (!handle) {
@@ -1639,12 +1639,122 @@ globalThis.__compat = {
       const { action: _action, onDismiss: _dismiss, ...options } = params[1] ?? {};
       return api.ui.toast(String(params[0]), options);
     }
+    const name = String(manifest.name || id);
+    const states = (this.storeStates ??= new Map());
+    if (!states.has(id))
+      states.set(id, {
+        copied: -Infinity,
+        link: { pending: false, last: -Infinity, declined: -Infinity },
+        imports: [],
+        downloading: false,
+        held: new Map(),
+      });
+    const state = states.get(id);
+    if (namespace === "ui" && member === "copy")
+      return this.storeCopy(name, state, acted, params[0]);
+    if (namespace === "ui" && member === "openExternal")
+      return this.storeLink(api, name, state, params[0]);
+    if (namespace === "assets") return this.storeAssets(name, state, member, params);
     return api[namespace][member](...params);
+  },
+  /* The shipped app's guards for a confined extension's clipboard, links and
+     media, decided here from what the host saw, never from what it says. */
+  /** `ui.copy` (its `clipboard` grant checked natively): right after the
+   * person clicked or pressed a key in its panel, at most once a second. A
+   * command run from the palette or a key has no panel to prove it. */
+  storeCopy(name, state, acted, text) {
+    const refuse = (message) => Object.assign(new Error(message), { name: "PermissionError" });
+    if (!acted)
+      throw refuse(`${name} can copy only right after you click or press a key in its panel.`);
+    const now = Date.now();
+    if (now - state.copied < 1000) throw refuse(`${name} can copy at most once a second.`);
+    state.copied = now;
+    runtime.engine("clipboard.text", { write: String(text) });
+  },
+  /** `ui.openExternal`: an https link of at most 2 KB without credentials,
+   * shown in full in a sheet that names the extension, one at a time, at most
+   * one every 2 s, and none for 30 s after the person says no. */
+  async storeLink(api, name, state, value) {
+    const refuse = (message) => Object.assign(new Error(message), { name: "PermissionError" });
+    let url = null;
+    try {
+      url = new URL(String(value));
+    } catch {}
+    if (!url || url.protocol !== "https:" || url.username || url.password || String(value).length > 2048)
+      throw new TypeError(`${name} can open only an https link of at most 2 KB, without a password in it.`);
+    const link = state.link;
+    const now = Date.now();
+    if (link.pending) throw refuse(`${name} is still waiting on its last link.`);
+    if (now - link.last < 2000) throw refuse(`${name} can open at most one link every 2 seconds.`);
+    if (now - link.declined < 30000)
+      throw refuse(`${name} can’t ask again so soon after you said no.`);
+    link.pending = true;
+    link.last = now;
+    try {
+      if (!(await api.ui.confirm(`“${name}” wants to open a link in your browser`, url.href))) {
+        link.declined = Date.now();
+        return false;
+      }
+      return (await api.ui.openExternal(url.href)) !== false;
+    } finally {
+      link.pending = false;
+    }
+  },
+  /** `assets.*` (its `assets` grant, and `network` for a download, checked
+   * natively). A picked file stays the app's: the helper gets its name and a
+   * token, and may import only files picked for it. Imports take files of at
+   * most 512 MiB and 2 GiB a minute, a download one at a time. */
+  async storeAssets(name, state, member, params) {
+    const refuse = (message) => Object.assign(new Error(message), { name: "PermissionError" });
+    const assets = this.assets;
+    if (member === "get") return assets.get(String(params[0])) ?? null;
+    if (member === "readText") {
+      const id = String(params[0]);
+      const asset = assets.get(id);
+      if (!asset) throw Error(`${name} asked for media that isn’t in this project.`);
+      const file = await this.mediaFile(id);
+      if (!file?.token) throw Error(`“${asset.name || id}” has no file to read.`);
+      const held = runtime.hostFile(file);
+      if (held.size > 8 * 1024 * 1024) throw refuse(`${name} can read media of at most 8 MB as text.`);
+      return held.text();
+    }
+    if (member === "pick") {
+      const files = await assets.pick(params[0] ?? {});
+      const picked = files.slice(0, 64).map((file) => {
+        const token = String(runtime.fileToken(file));
+        state.held.set(token, file);
+        if (state.held.size > 64) state.held.delete(state.held.keys().next().value);
+        return { token, name: file.name, type: file.type, size: file.size, lastModified: file.lastModified };
+      });
+      return { picked };
+    }
+    if (member === "import") {
+      const file = state.held.get(String(params[0]?.picked));
+      if (!file) throw refuse(`${name} can import only a file you picked for it.`);
+      if (file.size > 512 * 1024 * 1024) throw refuse(`${name} can import files of at most 512 MB.`);
+      const now = Date.now();
+      state.imports = state.imports.filter((entry) => now - entry.at < 60_000);
+      if (state.imports.reduce((sum, entry) => sum + entry.bytes, file.size) > 2 * 1024 ** 3)
+        throw refuse(`${name} can import at most 2 GB a minute.`);
+      state.imports.push({ at: now, bytes: file.size });
+      return assets.import(file, params[1] ?? {});
+    }
+    if (member === "importUrl") {
+      if (state.downloading) throw refuse(`${name} downloads one web address at a time.`);
+      state.downloading = true;
+      try {
+        return await assets.importUrl(params[0]);
+      } finally {
+        state.downloading = false;
+      }
+    }
+    throw refuse(`${name} asked for something Powermove doesn’t offer.`);
   },
   /** Its helper stopped: the API that answered for it goes too. */
   storeStopped(id) {
     this.brokered?.get(id)?.dispose();
     this.brokered?.delete(id);
+    this.storeStates?.delete(id);
   },
   /** Whether the person can see this window (a tab behind another cannot):
    * its panels count as not showing while it cannot. */

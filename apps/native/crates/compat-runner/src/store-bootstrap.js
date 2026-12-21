@@ -28,6 +28,12 @@ globalThis.__storeCheck = {
         (member === "isOpen" || member === "refresh")
       )
         return this.ownPanel(member, String(params[0] ?? ""));
+      // A file it imports is one the person picked for it: its host token
+      // goes, never its bytes (`assets.pick` below).
+      if (namespace === "assets" && member === "import") {
+        const token = runtime.fileToken(params[0]);
+        args = ["assets", "import", [{ picked: token ?? null }, params[1] ?? {}]];
+      }
       const reply = runtime.engine("store.rpc", { method, args });
       // The app's toasts take no action or dismiss callback, so the handles
       // the facade made for them are never called: release them now.
@@ -39,6 +45,9 @@ globalThis.__storeCheck = {
           deferred.set(reply.deferred, { resolve, reject }),
         );
         this.awaitingWindow?.();
+        // Picked files are the app's: Files here that name them.
+        if (namespace === "assets" && member === "pick")
+          return answer.then((value) => (value?.picked ?? []).map((file) => runtime.hostFile(file)));
         return answer;
       }
       if (reply.callback) {

@@ -74,7 +74,11 @@ fn brokered(method: &str, args: &[Value]) -> bool {
                 "project",
                 "apply" | "select" | "setTime" | "play" | "pause" | "undo" | "redo" | "snapshot"
             ) | ("transport", "step")
-                | ("ui", "toast" | "confirm" | "icon")
+                | ("ui", "toast" | "confirm" | "icon" | "copy" | "openExternal")
+                | (
+                    "assets",
+                    "get" | "readText" | "pick" | "import" | "importUrl"
+                )
                 | ("palette", "open")
                 | ("events", "emit")
                 | ("extensions", "setUp")
@@ -106,6 +110,8 @@ pub struct StoreRuntimeHost {
     project: String,
     reports: Mutex<(Vec<Value>, usize)>,
     views: Option<Arc<dyn StoreViews>>,
+    /// Host file tokens of files the person picked for it (`assets.pick`).
+    picked: Mutex<BTreeSet<String>>,
 }
 impl StoreRuntimeHost {
     pub fn new(
@@ -123,6 +129,16 @@ impl StoreRuntimeHost {
             dispatch,
             reports: Mutex::new((vec![], 0)),
             views: None,
+            picked: Mutex::default(),
+        }
+    }
+    /// Files the person picked for it, which it may import.
+    pub fn grant_files<'a>(&self, tokens: impl Iterator<Item = &'a str>) {
+        let mut picked = self.picked.lock().unwrap();
+        for token in tokens {
+            if picked.len() < 256 {
+                picked.insert(token.to_owned());
+            }
         }
     }
     pub fn with_views(mut self, views: Arc<dyn StoreViews>) -> Self {
@@ -374,6 +390,16 @@ impl EngineProxy for StoreRuntimeHost {
         let policy_method = policy_method(method, args)?;
         let kernel = &*self.kernel;
         self.admit(kernel, &policy_method)?;
+        if method == "invoke"
+            && args[0] == "assets"
+            && args[1] == "import"
+            && !args[2][0]["picked"]
+                .as_str()
+                .is_some_and(|token| self.picked.lock().unwrap().contains(token))
+        {
+            let id = self.session.data_store.extension.as_str();
+            return Err(refusal(kernel, id, Refused::Unpicked));
+        }
         if brokered(method, args) {
             let call = self
                 .views
@@ -630,6 +656,9 @@ pub fn store_method_policy() -> pm_store_host::Result<MethodPolicy> {
         "events.emit",
         "extensions.setUp",
         "media.getImportDefaults",
+        // Asks the person in a sheet every time (`bootstrap.js` `storeLink`).
+        "ui.openExternal",
+        "assets.get",
     ] {
         policy.register(name.into(), BTreeSet::new())?;
     }
@@ -638,6 +667,15 @@ pub fn store_method_policy() -> pm_store_host::Result<MethodPolicy> {
             policy.register(name, [permission].into())?;
         }
     }
+    // As the shipped app's broker: a file or the project's media needs
+    // `assets`; a download needs `network` too.
+    for name in ["assets.pick", "assets.import", "assets.readText"] {
+        policy.register(name.into(), [Permission::Assets].into())?;
+    }
+    policy.register(
+        "assets.importUrl".into(),
+        [Permission::Assets, Permission::Network].into(),
+    )?;
     Ok(policy)
 }
 
