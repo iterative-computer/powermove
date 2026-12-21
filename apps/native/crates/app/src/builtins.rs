@@ -754,6 +754,9 @@ impl Controller {
             }
             tickets.push((panel.id.clone(), runtime.mount(&panel.id)));
         }
+        if let Some(host) = &self.extensions.host {
+            runtime.confine_store(host.store_admission());
+        }
         let runtime = Arc::new(runtime);
         self.builtins.runtime = Some(runtime.clone());
         // The window's timeline columns, set before its panels started.

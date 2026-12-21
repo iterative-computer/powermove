@@ -564,6 +564,59 @@ fn publish_refuses_a_linked_folder_and_never_follows_a_swapped_one() {
     );
 }
 
+/// A v4 surface publishes as any extension does; its checks name what its
+/// `api` calls need when it runs confined, as the Store's own scan does.
+#[test]
+fn a_v4_extension_publishes_with_the_permissions_its_calls_need() {
+    use pm_services::surfaces::publishing::Draft;
+    let (mut s, profile) = maker();
+    let folder = profile.join("extensions/my-tally");
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = |permissions: &str| {
+        format!("{{\"id\":\"my-tally\",\"name\":\"My Tally\",\"version\":\"1.0.0\",\"apiVersion\":4,\"entry\":\"index.tsx\",\"contributes\":[\"panels\"],\"permissions\":{permissions}}}")
+    };
+    std::fs::write(folder.join("manifest.json"), manifest("[]")).unwrap();
+    std::fs::write(
+        folder.join("index.tsx"),
+        "export function activate(ctx) {\n  ctx.commands.register({ id: 'reset', title: 'Reset' }, () => {});\n  ctx.clipboard.writeText('tally');\n  ctx.fs.homeDir();\n}\nexport const view = () => <text>Tally</text>;\n",
+    )
+    .unwrap();
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-tally", true)
+        .unwrap()
+        .plan;
+    assert_eq!(plan.listing["category"], "panels");
+    let needs: Vec<_> = plan
+        .permission_findings
+        .iter()
+        .map(|f| (f["line"].as_u64().unwrap(), f["needs"].as_str().unwrap()))
+        .collect();
+    assert_eq!(needs, [(3, "clipboard"), (4, "full-access")]);
+    assert!(crate::publish::plan_problem(&plan).is_some());
+    // Declared, it publishes; full access means it runs only once trusted.
+    std::fs::write(
+        folder.join("manifest.json"),
+        manifest("[\"clipboard\",\"full-access\"]"),
+    )
+    .unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-tally", true).unwrap();
+    assert!(crate::publish::plan_problem(&prepared.plan).is_none());
+    assert_eq!(
+        prepared.plan.sandbox,
+        pm_services::surfaces::publishing::SandboxState::FullAccess
+    );
+    let mut draft = Draft::for_plan(&prepared.plan);
+    draft.name = "My Tally".into();
+    crate::publish::draft_reasons(&prepared, &mut draft);
+    let form = draft.form(&prepared.plan).unwrap();
+    let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000).unwrap();
+    assert_eq!(
+        crate::publish::upload(&mut s.host, &profile, &prepared, frozen).unwrap(),
+        "Published maker/my-tally 1.0.0."
+    );
+    let fixture = s.fixture.lock().unwrap();
+    assert_eq!(fixture.releases["maker/my-tally"].len(), 1);
+}
+
 #[test]
 fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_out_mac() {
     let (mut s, profile) = maker();

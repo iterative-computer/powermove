@@ -14,12 +14,13 @@ use pm_store_host::{
     artifact::{PublisherIdentity, ReleaseStatement, SignedRelease},
     identity::{DataStoreIdentity, ExtensionId},
     install::{DataStoreStatus, ExtensionState, InstalledRelease, StoreKernel},
-    permission::{Decision, Manifest, Permission, PermissionDecision},
+    permission::{Decision, Manifest, MethodPolicy, Permission, PermissionDecision},
+    v4::{self, Requirement},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -28,20 +29,6 @@ const LEGACY_PUBLISHER: &str = "powermove-store-v1";
 /// The one panel of a Store extension's dedicated WebKit document.
 pub const VIEW_PANEL: u64 = 1;
 pub const VIEW_GENERATION: u32 = 1;
-
-/// Next to the app in a build, or named by the environment in a test.
-fn helper() -> PathBuf {
-    std::env::var_os("PM_STORE_HELPER_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let mut directory = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
-            if directory.ends_with("deps") {
-                directory.pop();
-            }
-            directory.join("pm-store-helper")
-        })
-}
 
 pub fn marker(directory: &Path) -> Option<Value> {
     let path = directory.join(STORE_MARKER);
@@ -150,6 +137,78 @@ fn adopt(
         .map_err(|e| Error::Host(format!("{e:?}")))
 }
 
+/// A v4 Store extension's grants. Its JavaScript runs in a confined helper
+/// (`pm_builtins::Builtins::confine_store`), and each call it makes reaches the
+/// app only through [`StoreGate::admit`].
+pub struct StoreGate {
+    authority: Arc<dyn StoreAuthority>,
+    session: StoreSession,
+    policy: MethodPolicy,
+}
+impl StoreGate {
+    pub fn new(
+        authority: Arc<dyn StoreAuthority>,
+        namespace: &str,
+        found: &Discovered,
+        graph: &ModuleGraph,
+    ) -> Result<Self> {
+        adopt(
+            &*authority,
+            namespace,
+            found,
+            graph,
+            found.store.as_ref().unwrap_or(&Value::Null),
+        )?;
+        let id = ExtensionId::new(found.id.clone()).map_err(|_| Error::Invalid("Store id"))?;
+        let session = StoreSession::admit(&KernelStoreAdapter::new(&*authority), &id)
+            .map_err(|e| Error::Host(format!("{e:?}")))?;
+        let policy = v4::method_policy().map_err(|e| Error::Host(format!("{e:?}")))?;
+        Ok(Self {
+            authority,
+            session,
+            policy,
+        })
+    }
+    /// Whether the extension may call `member` (`net.fetch`) now: it is still
+    /// installed, on and the release it was admitted as, and holds the grant
+    /// the member needs. Members that need full access are refused: those run
+    /// only in extensions the person trusts, outside confinement.
+    pub fn admit(&self, member: &str) -> Result<()> {
+        let id = self.session.data_store.extension.as_str();
+        if !self
+            .authority
+            .state()
+            .extensions
+            .get(id)
+            .is_some_and(|entry| entry.installed && entry.enabled)
+        {
+            return Err(Error::Host(format!("{id} is not enabled")));
+        }
+        let (key, requirement) = v4::requirement(member).ok_or_else(|| {
+            Error::Host(format!("{member} is not available to Store extensions"))
+        })?;
+        if requirement == Requirement::FullAccess {
+            return Err(Error::Host(format!(
+                "{member} needs full access, which a Store extension runs without"
+            )));
+        }
+        self.session
+            .authorize(&KernelStoreAdapter::new(&*self.authority), &self.policy, key)
+            .map_err(|_| {
+                Error::Host(match requirement {
+                    Requirement::Permission(permission) => format!(
+                        "{member} needs the {} permission",
+                        serde_json::to_value(permission)
+                            .ok()
+                            .and_then(|name| name.as_str().map(str::to_owned))
+                            .unwrap_or_default()
+                    ),
+                    _ => format!("{member} was refused: {id} changed or is not installed"),
+                })
+            })
+    }
+}
+
 pub struct StoreExtension {
     pub id: String,
     pub session: StoreSession,
@@ -201,7 +260,7 @@ impl StoreExtension {
             "vars":vars,"theme":{"scheme":"light","tokens":{}},"bundleUrl":found.id,
             "state":{"time":0,"playing":false,"revision":0,"generation":1,
                 "selection":{"layers":[],"keys":[],"chan":null}}});
-        let helper = helper();
+        let helper = pm_runtime_v8::store_helper_executable();
         // A build without the bundled helper (a bare `cargo build`) would
         // otherwise surface only "No such file or directory".
         if !helper.is_file() {

@@ -1053,6 +1053,9 @@ impl Controller {
             crate::mcp_services::set_resources(doc_id, Some(self.extensions.resources.clone()));
         }
         self.extensions.overrides = Some(rasters);
+        if let Some(runtime) = &self.builtins.runtime {
+            runtime.confine_store(host.store_admission());
+        }
         self.extensions.host = Some(host);
         self.extensions.project = Some(project_name);
         self.wire_effect_desk();

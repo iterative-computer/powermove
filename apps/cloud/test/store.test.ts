@@ -6,7 +6,7 @@ import { neonData } from '../src/db/client';
 import { extensions, featured, releases, repos } from '../src/db/schema';
 import { withData } from './db';
 import { makeEnv } from './env';
-import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
+import { files, publisher, publishRequest, uploadTree, v4Files } from './publish-fixture';
 const enc = new TextEncoder();
 const post = (body: unknown, headers: Record<string, string> = {}) => ({
   method: 'POST',
@@ -191,6 +191,43 @@ test('release and detail routes follow lifecycle and yanked releases fall back',
       await app.request('/v1/store/versions', post({ items: [{ repoId, releaseId }] }), env),
     );
     expect(onlyYanked.items[0].latest).toBeNull();
+  }));
+test('an app that names no extension API is not offered releases it cannot run', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
+    const plainBuilt = await uploadTree(data, env, alice, files('plain'));
+    await publishRequest(data, env, alice, 'plain', plainBuilt.commitSha);
+    const demoBuilt = await uploadTree(data, env, alice, files('demo'));
+    const first = await json(await publishRequest(data, env, alice, 'demo', demoBuilt.commitSha));
+    const nextBuilt = await uploadTree(data, env, alice, v4Files('demo', '2.0.0'), { parents: [demoBuilt.commitSha] });
+    const next = await json(await publishRequest(data, env, alice, 'demo', nextBuilt.commitSha, { version: '2.0.0' }));
+    const panelBuilt = await uploadTree(data, env, alice, v4Files('panel'));
+    await publishRequest(data, env, alice, 'panel', panelBuilt.commitSha);
+    const offered = async (query: string) => {
+      const browse = await json(await app.request(`/v1/store/browse${query}`, {}, env));
+      const listed = await json(await app.request(`/v1/store/extensions${query}`, {}, env));
+      const detail = await json(await app.request(`/v1/store/x/alice/demo${query}`, {}, env));
+      const versions = await json(
+        await app.request(`/v1/store/versions${query}`, post({ items: [{ repoId: first.repo.repoId, releaseId: first.release.id }] }), env),
+      );
+      return {
+        browse: browse.sections.find((s: any) => s.id === 'new').items.map((i: any) => i.slug).sort(),
+        listed: listed.items.map((i: any) => i.slug).sort(),
+        latest: detail.latest?.version ?? null,
+        releases: detail.releases.map((r: any) => r.version),
+        update: versions.items[0].latest?.releaseId ?? null,
+      };
+    };
+    const legacy = { browse: ['plain'], listed: ['plain'], latest: null, releases: ['1.0.0'], update: null };
+    expect(await offered('')).toEqual(legacy);
+    expect(await offered('?api=3')).toEqual(legacy);
+    expect(await offered('?api=4')).toEqual({
+      browse: ['demo', 'panel', 'plain'],
+      listed: ['demo', 'panel', 'plain'],
+      latest: '2.0.0',
+      releases: ['2.0.0', '1.0.0'],
+      update: next.release.id,
+    });
   }));
 test('file headers, comparison, path rejection and install count lifecycle', () =>
   withData(async (data) => {

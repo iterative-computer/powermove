@@ -1,13 +1,20 @@
 /*
  * Extension contract shared by main and renderer. FROZEN for apiVersion 1; apiVersion 2 adds `vars`;
  * apiVersion 3 adds permissions and the sandbox-safe API.
+ * apiVersion 4 is the native surface API of Powermove 2: a TypeScript/TSX entry (`.tsx` allowed, as the native compiler takes)
+ * exporting `view()`, `mount(env)` or `activate(ctx)`, drawn by the app as native panels, with the
+ * `toolbar`, `tools` and `slots` contributions. From the Store it runs confined, its API gated by the
+ * same `permissions` (`v4-permissions.json` says which members need which). Apps older than 4 are not
+ * offered apiVersion 4 releases (the Store's `api` query, see wire/routes.ts).
  *
  * An extension is a directory containing `manifest.json` and an entry module.
  * Built-ins ship inside the app bundle; user/project extensions live on disk and
  * are compiled by main (esbuild + svelte) and served over app://powermove/ext/.
  */
 
-export const EXTENSION_API_VERSION = 3 as const;
+export const EXTENSION_API_VERSION = 4 as const;
+/** What an app that sends no `api` query to the Store runs: the v1 app and older v2 builds. */
+export const EXTENSION_API_VERSION_LEGACY = 3 as const;
 export const EXTENSION_API_VERSION_VARS = 2 as const;
 /** `full-access` = uses trusted-only namespaces and runs in-realm; the Store requires an explicit trust dialog to install it. */
 export const EXTENSION_PERMISSIONS = ['network', 'clipboard', 'assets', 'project:write', 'full-access'] as const;
@@ -31,7 +38,10 @@ export const CONTRIBUTION_KINDS = [
   'palette',
   'menus',
   'status',
-  'hooks'
+  'hooks',
+  'toolbar',
+  'tools',
+  'slots'
 ] as const;
 export type ContributionKind = (typeof CONTRIBUTION_KINDS)[number];
 
@@ -44,7 +54,7 @@ export interface ExtensionManifest {
   version: string; // EXTENSION_VERSION
   apiVersion: number; // must be ≤ EXTENSION_API_VERSION
   description?: string; // ≤ 400 chars
-  entry?: string; // relative path, default "index.ts"; .ts/.js/.mjs
+  entry?: string; // relative path, default "index.ts"; .ts/.js/.mjs, and .tsx from apiVersion 4
   contributes?: ContributionKind[];
   replaces?: string[]; // extension ids this one supersedes while enabled
   dependsOn?: string[]; // extension ids that must be enabled and load first
@@ -115,7 +125,7 @@ export function parseManifest(raw: unknown): ManifestParse {
   if (description === null) return { ok: false, error: 'invalid "description"' };
   const entry = str('entry', 200, false);
   if (entry === null) return { ok: false, error: 'invalid "entry"' };
-  if (entry !== undefined && !isSafeEntry(entry)) return { ok: false, error: 'invalid "entry" path' };
+  if (entry !== undefined && !isSafeEntry(entry, apiVersion)) return { ok: false, error: 'invalid "entry" path' };
   const contributes = m.contributes;
   if (contributes !== undefined) {
     if (!Array.isArray(contributes) || !contributes.every((c) => (CONTRIBUTION_KINDS as readonly string[]).includes(String(c))))
@@ -216,9 +226,10 @@ export function isLinkOrigin(value: unknown): value is string {
     !/^\d+$/.test(labels.at(-1)!) && !['localhost', 'local'].includes(labels.at(-1)!);
 }
 
-export function isSafeEntry(entry: string): boolean {
+/** A relative module path. TSX entries are the apiVersion 4 surface API's (the native compiler has no JSX-only path). */
+export function isSafeEntry(entry: string, apiVersion = 1): boolean {
   if (entry.includes('\\') || entry.startsWith('/') || entry.includes('..') || entry.includes('\0')) return false;
-  return /\.(ts|js|mjs)$/.test(entry);
+  return (apiVersion >= 4 ? /\.(ts|tsx|js|mjs)$/ : /\.(ts|js|mjs)$/).test(entry);
 }
 
 /* ── runtime records (main → renderer) ───────────────────── */

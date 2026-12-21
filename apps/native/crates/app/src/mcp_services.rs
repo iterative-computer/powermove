@@ -364,9 +364,9 @@ impl pm_mcp::store::StoreRead for StoreHttp {
         {
             return Err(Error::invalid("Invalid native Store read request"));
         }
-        if !request.query.is_empty() {
-            url.query_pairs_mut().extend_pairs(request.query);
-        }
+        url.query_pairs_mut()
+            .extend_pairs(request.query)
+            .append_pair("api", &pm_services::store::EXTENSION_API.to_string());
         // Never leaves the Store's origin, even by redirect. Transport errors
         // can carry hosts and system detail: none crosses MCP.
         let response = pm_compat_runner::net::get_within(
@@ -994,11 +994,10 @@ impl EngineJobs {
                 .get_mut(&published.snapshot.doc_id)
                 .ok_or_else(|| anyhow::anyhow!("Extension project closed"))?;
             if entry.v4.is_none() && !wanted.is_empty() {
-                entry.v4 = Some(Arc::new(pm_builtins::Builtins::new(
-                    self.kernel.clone(),
-                    &published.project,
-                    || {},
-                )?));
+                let runtime =
+                    pm_builtins::Builtins::new(self.kernel.clone(), &published.project, || {})?;
+                runtime.confine_store(host.store_admission());
+                entry.v4 = Some(Arc::new(runtime));
             }
             let runtime = entry.v4.clone();
             let gone: Vec<_> = entry

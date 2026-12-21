@@ -5,6 +5,7 @@ pub mod artifact;
 pub mod identity;
 pub mod install;
 pub mod permission;
+pub mod v4;
 pub mod view;
 
 use std::fmt;

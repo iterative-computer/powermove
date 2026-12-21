@@ -74,3 +74,31 @@ test('below apiVersion 3 nothing is declared, and the repair says to raise apiVe
   );
   expect(undeclaredCapabilitiesText([], 3)).toBe('');
 });
+
+test('apiVersion 4 members need the permissions their confined runtime checks', () => {
+  const files = [
+    { path: 'index.tsx', text: 'const r = await ctx.net.fetch(url)\nawait clipboard.writeText(hex)\nhost.apply("Move", cmds)\nawait ctx.fs.readText("~/a")\nawait host.query("project")\nctx.commands.register({ id: "x" }, run)' },
+    { path: 'README.md', text: 'Call ctx.fs.readText to read a file.' }
+  ];
+  expect(scanCapabilities(files, 4)).toEqual([
+    { path: 'index.tsx', line: 1, capability: 'network' },
+    { path: 'index.tsx', line: 2, capability: 'clipboard' },
+    { path: 'index.tsx', line: 3, capability: 'project:write' },
+    { path: 'index.tsx', line: 4, capability: 'full-access' }
+  ]);
+  // The same words in apiVersion 3 code are not the v4 API (only `fetch(` is the web's).
+  expect(scanCapabilities(files, 3)).toEqual([{ path: 'index.tsx', line: 1, capability: 'network' }]);
+  expect(undeclaredCapabilities(files, { apiVersion: 4, permissions: ['network', 'clipboard', 'project:write'] })).toEqual([{ path: 'index.tsx', line: 4, capability: 'full-access' }]);
+  expect(undeclaredCapabilitiesText(undeclaredCapabilities(files, { apiVersion: 4, permissions: ['network'] }), 4)).toBe(
+    'index.tsx:2 and 2 more places need the clipboard, project:write, full-access permissions, which manifest.json doesn\'t declare. Add `permissions: ["clipboard", "project:write", "full-access"]` to manifest.json.'
+  );
+});
+test('the v4 table names every permission but assets, and no member twice', async () => {
+  const table = (await import('../src/v4-permissions.json')).default as Record<string, string[] | string>;
+  const members = Object.entries(table).filter(([key]) => key !== '$comment').flatMap(([, list]) => list as string[]);
+  expect(new Set(members).size).toBe(members.length);
+  expect(Object.keys(table).filter((key) => key !== '$comment').sort()).toEqual(['clipboard', 'full-access', 'network', 'none', 'project:write']);
+});
+test('secrets in TSX are scanned', () => {
+  expect(scanText('panel.tsx', `const key = '${samples.github_token}'`).some((f) => f.kind === 'github_token')).toBe(true);
+});

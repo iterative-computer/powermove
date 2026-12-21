@@ -106,6 +106,10 @@ pub struct SourceChange {
     pub status: String,
 }
 
+/// The newest extension API this app runs. Every metadata request names it,
+/// so the Store offers no release that needs a newer app.
+pub const EXTENSION_API: u32 = 4;
+
 impl<T: StoreTransport> StoreClient<T> {
     pub fn new(origin: &str, transport: T) -> Result<Self> {
         let origin = Url::parse(origin)?;
@@ -128,9 +132,9 @@ impl<T: StoreTransport> StoreClient<T> {
         body: Option<Value>,
     ) -> Result<R> {
         let mut url = self.origin.join(path)?;
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
+        url.query_pairs_mut()
+            .extend_pairs(query)
+            .append_pair("api", &EXTENSION_API.to_string());
         ensure!(
             url.origin() == self.origin.origin(),
             "cross-origin Store request"

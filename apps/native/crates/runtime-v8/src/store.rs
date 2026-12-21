@@ -75,6 +75,8 @@ fn error_wire(e: Error) -> Value {
         Error::JavaScript(s) => json!({"kind":"js","message":s}),
         Error::Terminated => json!({"kind":"terminated"}),
         Error::Quota(s) => json!({"kind":"quota","message":s}),
+        // The app's refusal reads the same in the helper as in the app.
+        Error::Host(s) => json!({"kind":"host","message":s}),
         other => json!({"kind":"host","message":other.to_string()}),
     }
 }
@@ -90,6 +92,7 @@ fn wire_result(v: &Value) -> Result<Value> {
                 Some("external memory") => Error::Quota("external memory"),
                 _ => Error::Quota("Store remote quota"),
             },
+            Some("host") => Error::Host(v["error"]["message"].as_str().unwrap_or("").into()),
             _ => Error::Host(v["error"].to_string()),
         })
     }
@@ -216,6 +219,20 @@ impl StoreHelper {
             let _ = child.kill();
         }
     }
+}
+/// The Store helper: next to the app in a build (or a test's `deps`), or
+/// named by `PM_STORE_HELPER_BIN`.
+pub fn store_helper_executable() -> PathBuf {
+    std::env::var_os("PM_STORE_HELPER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let mut directory = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
+            if directory.ends_with("deps") {
+                directory.pop();
+            }
+            directory.join("pm-store-helper")
+        })
 }
 pub struct StorePool {
     executable: PathBuf,

@@ -12,7 +12,10 @@ use crate::{
     store_kernel::{StoreAuthority, update_state},
     transport::{Transport, TransportOwner},
 };
-use crate::{store_host::StoreExtension, store_runtime::StoreViews};
+use crate::{
+    store_host::{StoreExtension, StoreGate},
+    store_runtime::StoreViews,
+};
 use pm_compat_host::{AdmittedDomBatch, CanvasFrame, RemoteDomPanel};
 use pm_kernel::{
     KernelEvent, KernelHandle, RealmEnvelope, RealmMessage, Writer,
@@ -521,6 +524,8 @@ struct Shared {
     /// What the confined helpers registered, in contribution-list form.
     store: Mutex<Value>,
     sessions: Mutex<BTreeMap<String, StoreSession>>,
+    /// Each running confined v4 extension's grants, with its graph's hash.
+    gates: Mutex<BTreeMap<String, (String, Arc<StoreGate>)>>,
     /// The generation whose page is reading batches. Canvases encode only for it.
     reader: AtomicU64,
     /// Its pages are shown without a window (the headless services' page
@@ -1072,6 +1077,7 @@ impl ExtensionHost {
             watchdog: Mutex::default(),
             store: Mutex::new(json!({})),
             sessions: Mutex::default(),
+            gates: Mutex::default(),
             reader: AtomicU64::new(0),
             paged: AtomicBool::new(false),
             wake: config.wake.clone(),
@@ -1224,6 +1230,18 @@ impl ExtensionHost {
     /// What a Store page needs: its data store and permissions.
     pub fn store_session(&self, id: &str) -> Option<StoreSession> {
         self.shared.sessions.lock().unwrap().get(id).cloned()
+    }
+    /// What each confined v4 extension may call, for the panel host that runs
+    /// it (`pm_builtins::Builtins::confine_store`): `None` when it may not run.
+    pub fn store_admission(
+        &self,
+    ) -> impl Fn(&str) -> Option<Arc<dyn Fn(&str) -> Result<()> + Send + Sync>> + Send + Sync + 'static
+    {
+        let shared = self.shared.clone();
+        move |id| {
+            let gate = shared.gates.lock().unwrap().get(id)?.1.clone();
+            Some(Arc::new(move |member: &str| gate.admit(member)))
+        }
     }
     /// Feedback from the page of one helper run; a later run ignores it.
     pub fn store_page_sink(&self, id: &str, view: u64) -> impl Fn(Value) + Send + 'static + use<> {
@@ -2656,13 +2674,15 @@ impl Owner {
         let wants_full_access = record["manifest"]["permissions"]
             .as_array()
             .is_some_and(|p| p.iter().any(|p| p == "full-access"));
-        if surface {
-            // The panel host has no permission model, so it takes no Store code.
-            record["health"] = json!({"state":"build-error",
-                "error":"Store extensions run on API versions 1 to 3"});
-        } else if wants_full_access {
+        if wants_full_access {
             record["health"] = json!({"state":"needs-trust"});
         } else if let Ok(graph) = graph {
+            if surface {
+                // The panel host draws it as any v4 surface; its JavaScript
+                // runs in a confined helper, checked by its gate (`sync_gates`).
+                record["surface"] = json!(true);
+                record["graph"]["confined"] = json!(true);
+            }
             self.confined
                 .insert(found.id.clone(), (found.clone(), graph));
         }
@@ -2671,11 +2691,15 @@ impl Owner {
     /// Runs exactly the helpers the records want: stops those disabled, removed
     /// or changed, starts what is missing, and leaves every other one alone.
     fn sync_stores(&mut self) {
+        self.sync_gates();
         let wanted: BTreeMap<String, String> = self
             .records
             .iter()
             .filter(|r| {
-                r["confined"] == true && r["enabled"] == true && r["health"]["state"] == "ok"
+                r["confined"] == true
+                    && r["surface"] != true
+                    && r["enabled"] == true
+                    && r["health"]["state"] == "ok"
             })
             .filter_map(|r| {
                 Some((
@@ -2705,6 +2729,68 @@ impl Owner {
             if !self.stores.iter().any(|store| store.extension.id == id) {
                 self.start_store(&id, hash);
             }
+        }
+    }
+    /// The grants of each enabled confined v4 extension; one that cannot be
+    /// admitted does not run.
+    fn sync_gates(&mut self) {
+        let wanted: BTreeMap<String, String> = self
+            .records
+            .iter()
+            .filter(|r| {
+                r["confined"] == true
+                    && r["surface"] == true
+                    && r["enabled"] == true
+                    && r["health"]["state"] == "ok"
+            })
+            .filter_map(|r| {
+                Some((
+                    r["id"].as_str()?.to_owned(),
+                    r["graph"]["hash"].as_str()?.to_owned(),
+                ))
+            })
+            .filter(|(id, _)| self.confined.contains_key(id))
+            .collect();
+        let missing: Vec<(String, String)> = {
+            let mut gates = self.shared.gates.lock().unwrap();
+            gates.retain(|id, (hash, _)| wanted.get(id) == Some(hash));
+            wanted
+                .into_iter()
+                .filter(|(id, _)| !gates.contains_key(id))
+                .collect()
+        };
+        for (id, hash) in missing {
+            let (found, graph) = self.confined[&id].clone();
+            let authority = self.store_authority(&id, &found);
+            match StoreGate::new(authority, "native", &found, &graph) {
+                Ok(gate) => {
+                    self.shared
+                        .gates
+                        .lock()
+                        .unwrap()
+                        .insert(id, (hash, Arc::new(gate)));
+                }
+                Err(error) => {
+                    let error = self.shared.hide(&error.to_string());
+                    for record in &mut self.records {
+                        if record["id"] == id.as_str() {
+                            record["health"] = json!({"state":"activation-error","error":error});
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// Who holds a Store extension's grants: the project for one it carries
+    /// or this window installed into it, else the app.
+    fn store_authority(&self, id: &str, found: &Discovered) -> Arc<dyn StoreAuthority> {
+        if self.scope.installed.contains(id) || discovery::project_origin(&found.directory).is_some()
+        {
+            Arc::new(crate::store_kernel::ProjectStore::new(
+                self.config.kernel.clone(),
+            ))
+        } else {
+            Arc::new(self.config.kernel.clone())
         }
     }
     fn name_of(&self, id: &str) -> String {
@@ -2778,14 +2864,7 @@ impl Owner {
             vars_of(self.config.vars.as_ref(), id, &keys)
         };
         self.shared.handed(&json!({ id: values.clone() }));
-        let authority: Arc<dyn StoreAuthority> =
-            if self.scope.installed.contains(id) || from_project {
-                Arc::new(crate::store_kernel::ProjectStore::new(
-                    self.config.kernel.clone(),
-                ))
-            } else {
-                Arc::new(self.config.kernel.clone())
-            };
+        let authority = self.store_authority(id, &found);
         let started = StoreExtension::start(
             authority.clone(),
             &self.config.project,
@@ -4847,11 +4926,12 @@ mod tests {
              export const view = () => <text>{String(useState(1)[0])}</text>;",
         )
         .unwrap();
-        // A Store install never reaches the panel host, which has no permissions.
+        // A Store install reaches the panel host confined, with its grants.
         fs::create_dir_all(extensions.join("synthetic-v4-store")).unwrap();
         fs::write(
             extensions.join("synthetic-v4-store/manifest.json"),
-            json!({"id":"synthetic-v4-store","name":"Synthetic","version":"1.0.0","apiVersion":4,"entry":"panel.tsx"}).to_string(),
+            json!({"id":"synthetic-v4-store","name":"Synthetic","version":"1.0.0","apiVersion":4,
+                "entry":"panel.tsx","permissions":["clipboard"]}).to_string(),
         )
         .unwrap();
         fs::write(
@@ -4864,12 +4944,44 @@ mod tests {
             "{\"repoId\":\"r\",\"releaseId\":\"synthetic\"}",
         )
         .unwrap();
+        // One that wants full access waits for trust and never reaches it.
+        fs::create_dir_all(extensions.join("synthetic-v4-full")).unwrap();
+        fs::write(
+            extensions.join("synthetic-v4-full/manifest.json"),
+            json!({"id":"synthetic-v4-full","name":"Synthetic","version":"1.0.0","apiVersion":4,
+                "entry":"panel.tsx","permissions":["full-access"]}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            extensions.join("synthetic-v4-full/panel.tsx"),
+            "export const view = () => <text>Full</text>;",
+        )
+        .unwrap();
+        fs::write(
+            extensions.join("synthetic-v4-full/.powermove-store.json"),
+            "{\"repoId\":\"r\",\"releaseId\":\"synthetic\"}",
+        )
+        .unwrap();
         let fixture = Fixture::start(root);
         fixture.until("activation", |host| host.is_ready());
-        assert_eq!(fixture.health("synthetic-v4-store"), "build-error");
+        assert_eq!(fixture.health("synthetic-v4-store"), "ok");
+        assert_eq!(fixture.health("synthetic-v4-full"), "needs-trust");
         let surfaces = fixture.host.surfaces();
-        assert_eq!(surfaces.len(), 1);
-        assert_eq!(surfaces[0]["id"], "synthetic-v4");
+        let ids: Vec<_> = surfaces.iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["synthetic-v4", "synthetic-v4-store"]);
+        assert_eq!(surfaces[0]["graph"].get("confined"), None);
+        assert_eq!(surfaces[1]["graph"]["confined"], true);
+        let admission = fixture.host.store_admission();
+        assert!(admission("synthetic-v4").is_none(), "a local surface has no gate");
+        let admit = admission("synthetic-v4-store").unwrap();
+        admit("commands").unwrap();
+        admit("host.query").unwrap();
+        admit("clipboard.writeText").unwrap();
+        let refused = |member: &str| admit(member).unwrap_err().to_string();
+        assert!(refused("net.fetch").contains("net.fetch needs the network permission"));
+        assert!(refused("host.edit").contains("needs the project:write permission"));
+        assert!(refused("fs.readText").contains("needs full access"));
+        assert!(refused("agent.open").contains("is not available to Store extensions"));
         let graph = &surfaces[0]["graph"];
         let source = graph["sources"]["panel.tsx"].as_str().unwrap();
         assert!(source.contains("powermove/jsx-runtime"), "{source}");
