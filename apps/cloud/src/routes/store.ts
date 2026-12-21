@@ -10,7 +10,7 @@ import { REGISTRY_LIMITS, STORED_OBJECT_BYTES } from '@powermove/registry/limits
 import type { Context } from 'hono';
 import type { Env } from '../env';
 import type { Db } from '../db/client';
-import { extensions, featured, objects, publishers, releaseObjects, releases, repos } from '../db/schema';
+import { extensions, featured, objects, publishers, refs, releaseObjects, releases, repos } from '../db/schema';
 import { lineageFor, toDetail, toListing, toRelease } from '../dto';
 import { canBrowse, canReadFiles, canViewDetail, updateOffered, type Viewer } from '../lifecycle';
 type Repo = typeof repos.$inferSelect;
@@ -393,7 +393,7 @@ export const storeRoutes = new Hono<Env>()
   })
   .get('/x/:handle/:slug', async (c) => {
     const { handle, slug } = Store.Detail.Req.shape.params.parse(c.req.param());
-    const db = c.var.data.db, api = apiOf(c), row = await coordinate(db, handle, slug, await viewer(c), api);
+    const db = c.var.data.db, api = apiOf(c), v = await viewer(c), row = await coordinate(db, handle, slug, v, api);
     if (await onlyNewer(db, row.repo.id, api)) {
       throw missing();
     }
@@ -403,7 +403,13 @@ export const storeRoutes = new Hono<Env>()
       desc(releases.publishedAt),
       desc(releases.id),
     );
-    return c.json(toDetail(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo), releaseRows));
+    const detail = toDetail(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo), releaseRows);
+    if (v.publisherId === row.repo.ownerId) {
+      const [main] = await db.select({ sha: refs.sha }).from(refs).where(and(eq(refs.repoId, row.repo.id), eq(refs.name, 'main')))
+        .limit(1);
+      return c.json({ ...detail, head: main?.sha });
+    }
+    return c.json(detail);
   })
   .get('/x/:handle/:slug/r/:version', async (c) => {
     const p = Store.Release.Req.shape.params.parse(c.req.param());

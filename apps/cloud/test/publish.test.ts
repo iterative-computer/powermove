@@ -630,3 +630,22 @@ test('moderation: removal is final, and publish rechecks removal, origin and bas
     expect(hiddenMidway.status).toBe(400);
     expect(await data.db.select().from(releases).where(eq(releases.repoId, forked.repo.repoId))).toHaveLength(1);
   }));
+test('after a yank of the newest release, the owner publishes on the head detail reports', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), bob = await publisher(data, env, 'bob');
+    const app = createApp({ data: () => data });
+    const one = await uploadTree(data, env, alice, files('demo', '1.0.0'));
+    expect((await publishRequest(data, env, alice, 'demo', one.commitSha)).status).toBe(201);
+    const two = await uploadTree(data, env, alice, files('demo', '1.0.1'), { parents: [one.commitSha] });
+    expect((await publishRequest(data, env, alice, 'demo', two.commitSha, { version: '1.0.1' })).status).toBe(201);
+    expect((await app.request('/v1/repos/alice/demo/releases/1.0.1/yank', { method: 'POST', headers: alice.headers }, env)).status).toBe(200);
+    const detail = await (await app.request('/v1/store/x/alice/demo?api=4', { headers: alice.headers }, env)).json() as any;
+    expect(detail.latest.version).toBe('1.0.0');
+    expect(detail.head).toBe(two.commitSha);
+    expect('head' in (await (await app.request('/v1/store/x/alice/demo?api=4', { headers: bob.headers }, env)).json() as any)).toBe(false);
+    // The latest installable release's commit is not the head: publishing on it is refused.
+    const stale = await uploadTree(data, env, alice, files('demo', '1.0.2'), { parents: [one.commitSha] });
+    expect((await publishRequest(data, env, alice, 'demo', stale.commitSha, { version: '1.0.2' })).status).toBe(409);
+    const three = await uploadTree(data, env, alice, files('demo', '1.0.2'), { parents: [detail.head] });
+    expect((await publishRequest(data, env, alice, 'demo', three.commitSha, { version: '1.0.2' })).status).toBe(201);
+  }));
