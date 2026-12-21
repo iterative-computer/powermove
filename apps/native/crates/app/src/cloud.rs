@@ -1017,7 +1017,37 @@ pub(crate) fn init_with(
     })
     .detach();
     // Whether a session is stored, and who it is, off the main thread.
-    if let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| {
+    read_account(cx);
+    // A stored session whose account couldn't be read (offline, the
+    // registry down) on a Mac with none cached: read again until it is, so
+    // no surface says Sign In while the session is there.
+    cx.spawn(async move |cx| {
+        let mut wait_for = ACCOUNT_RETRY;
+        loop {
+            cx.background_executor().timer(wait_for).await;
+            match cx.update(|cx| account_unknown(cx)) {
+                Some(true) => {
+                    cx.update(read_account);
+                    wait_for = (wait_for * 2).min(ACCOUNT_RETRY * 8);
+                }
+                Some(false) => wait_for = ACCOUNT_RETRY,
+                None => return,
+            }
+        }
+    })
+    .detach();
+}
+/// How soon an account that couldn't be read is read again (doubling, to
+/// eight times this).
+const ACCOUNT_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+/// Signed in with an account not yet read: `None` before the first check.
+fn account_unknown(cx: &App) -> Option<bool> {
+    let cloud = cx.try_global::<Cloud>()?;
+    Some(cloud.checked && cloud.signed_in && cloud.account.is_none() && !cloud.busy)
+}
+/// Reads whether a session is stored, and who it is, on the worker.
+fn read_account(cx: &mut App) {
+    let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| {
         let account = if host.signed_in() {
             host.refresh_account()
         } else {
@@ -1025,30 +1055,31 @@ pub(crate) fn init_with(
         };
         // Read after the refresh: a session the registry refused is gone.
         Ok((host.signed_in(), account))
-    }) {
-        cx.spawn(async move |cx| {
-            let Some((signed, account)) = wait(pending, cx).await else {
-                return;
-            };
-            cx.update(|cx| {
-                let cloud = cx.global_mut::<Cloud>();
-                cloud.signed_in = signed;
-                cloud.checked = true;
-                // Offline: the cached account stays for display.
-                if let Ok(account) = account {
-                    cloud.account = account.or(cloud.account.take().filter(|_| signed));
-                }
-                if !signed {
-                    cloud.account = None;
-                }
-                changed(cx);
-                if signed {
-                    refresh_billing(cx);
-                }
-            });
-        })
-        .detach();
-    }
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let Some((signed, account)) = wait(pending, cx).await else {
+            return;
+        };
+        cx.update(|cx| {
+            let cloud = cx.global_mut::<Cloud>();
+            cloud.signed_in = signed;
+            cloud.checked = true;
+            // Offline: the cached account stays for display.
+            if let Ok(account) = account {
+                cloud.account = account.or(cloud.account.take().filter(|_| signed));
+            }
+            if !signed {
+                cloud.account = None;
+            }
+            changed(cx);
+            if signed {
+                refresh_billing(cx);
+            }
+        });
+    })
+    .detach();
 }
 /// Powermove refused the stored session (already forgotten on the worker):
 /// signed out on every surface, with the quiet notice in Settings ›
@@ -2113,7 +2144,9 @@ fn follow_activation(cx: &mut App) {
                     .billing
                     .read_at
                     .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
-                if cloud.billing.waiting.is_some() || stale {
+                if account_unknown(cx) == Some(true) {
+                    read_account(cx);
+                } else if cloud.billing.waiting.is_some() || stale {
                     refresh_billing(cx);
                 }
             });

@@ -1493,3 +1493,49 @@ fn contact_support_opens_the_page_signed_in_with_a_ticket_or_anonymously(
         2
     );
 }
+
+/// A stored session whose account couldn't be read at launch (the registry
+/// down, no account cached): the app reads it again, so Settings and Home
+/// show the account, never Sign In, once the registry answers.
+#[gpui::test]
+fn an_account_unread_at_launch_is_read_again(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    cx.executor().allow_parking();
+    let down = Arc::new(AtomicBool::new(true));
+    let registry = down.clone();
+    let (origin, seen) = scripted(Arc::new(move |path, _, _| match path {
+        "/v1/me" if registry.load(Ordering::SeqCst) => (503, "{}".into()),
+        "/v1/me" => (200, r#"{"user":{"id":"u","email":"person@example.com"},"publisher":{"handle":"person"},"settings":{"rememberInstalls":true}}"#.into()),
+        _ => (404, "{}".into()),
+    }));
+    let sealed = serde_json::json!({"origin":origin,"token":"session","expiresAt":"2099-01-01T00:00:00.000Z"})
+        .to_string()
+        .into_bytes();
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().to_owned();
+    cx.update(|cx| {
+        crate::cloud::init_with(
+            path.clone(),
+            origin,
+            move || Http::new(origin, Box::new(crate::cloud::Memory(Some(sealed))), path),
+            cx,
+        )
+    });
+    let asked = || seen.lock().unwrap().iter().filter(|s| s.path == "/v1/me").count();
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if asked() > 0 && cx.update(|cx| crate::cloud::fact(cx)["revision"] != 1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!cx.update(|cx| signed_in(cx)), "an account it never read");
+    down.store(false, Ordering::SeqCst);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    settle(cx, signed_in);
+    assert_eq!(
+        cx.update(|cx| crate::cloud::fact(cx))["email"],
+        "person@example.com"
+    );
+}
