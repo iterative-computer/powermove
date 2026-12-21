@@ -9446,7 +9446,9 @@ fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted(
     click(&panels, &counted, "home");
     // The refusal reads as an in-process one does, across the helper.
     let refused = until(&mut panels, "fs.homeDir needs full access");
-    assert!(text(&refused).contains(&r#"Host("fs.homeDir needs full access")"#.to_owned()));
+    // The panel shows the reason, never the host's error chain.
+    assert!(text(&refused).contains(&"fs.homeDir needs full access.".to_owned()));
+    assert!(!text(&refused).iter().any(|t| t.contains("Host(")));
     let asked = asked.lock().unwrap();
     assert!(asked.contains(&"commands.set".to_owned()), "{asked:?}");
     assert!(
@@ -9797,7 +9799,7 @@ fn a_confined_extension_without_grants_reaches_only_allowlisted_routes() {
     let source = format!(
         "import {{ jsx }} from 'powermove/jsx-runtime';
         const reached = [];
-        const refused = e => String(e?.message ?? e).includes('gate refused');
+        const refused = e => String(e?.message ?? e).startsWith('Gate refused');
         for (const operation of {routes}) {{
             try {{ runtime.engine('platform.enqueue', {{ operation, input: {{}} }}); reached.push('platform.enqueue/' + operation); }}
             catch (e) {{ if (!refused(e)) reached.push('platform.enqueue/' + operation); }}
@@ -9938,8 +9940,9 @@ fn web_fetch_works_locally_and_confined_under_network() {
     assert_eq!(note(&mut panels, true), "fetched pong");
     *network.lock().unwrap() = false;
     let refused = note(&mut panels, true);
+    // The page sees the reason as a sentence, not the host's error chain.
     assert!(
-        refused.contains("fetch needs the network permission"),
+        refused.ends_with("Fetch needs the network permission."),
         "{refused}"
     );
     assert_eq!(

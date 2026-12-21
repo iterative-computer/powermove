@@ -1373,14 +1373,14 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     assert_eq!(request.input["name"], "newNull");
     // The home folder is outside what a Store extension can reach.
     press(&panels, &counted, "tally:home");
-    let refused = "fs.homeDir needs full access, which a Store extension runs without";
+    // The panel shows one plain sentence, never the host's error chain.
+    let refused = "Tally needs full access to do this.";
     let shown = until(&mut panels, refused);
+    let texts: Vec<_> = shown.surface.nodes().values().map(|n| &n.text).collect();
+    assert!(texts.iter().any(|text| *text == refused), "{texts:?}");
     assert!(
-        shown
-            .surface
-            .nodes()
-            .values()
-            .any(|node| node.text == format!("Host({refused:?})"))
+        !texts.iter().any(|text| text.contains("Host(")),
+        "{texts:?}"
     );
     panels.unmount_extension("tally-panel");
     panels.close();
