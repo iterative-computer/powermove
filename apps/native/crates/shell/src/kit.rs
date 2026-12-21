@@ -371,7 +371,7 @@ impl Kit {
     }
 
     /// A non-focusing message using the same surface as an action toast.
-    pub(crate) fn message_toast(
+    pub fn message_toast(
         &self,
         id: &'static str,
         message: impl Into<SharedString>,

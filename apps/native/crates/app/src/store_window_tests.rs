@@ -1590,6 +1590,8 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         .map(|r| r.0)
         .collect();
     assert_eq!(rows[0], "Check for Updates", "{rows:?}");
+    // Edited here, it can be published as the person's own version.
+    assert_eq!(rows[1], "Publish Your Version…", "{rows:?}");
     assert_eq!(rows[rows.len() - 2..], ["", "Uninstall…"], "{rows:?}");
     assert!(
         !rows.iter().any(|r| r.starts_with("Turn")),
@@ -1600,6 +1602,104 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         "closed unchosen"
     );
     assert!(running(&f));
+}
+
+/// An install that couldn't start says so where it's listed, in plain
+/// words, with the way to its details; and Made by You reads this Mac again
+/// each time it's shown.
+#[::core::prelude::v1::test]
+fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            permissions: Some(&[]),
+        },
+    )
+    .unwrap();
+    {
+        use pm_compat_runner::StoreAuthority;
+        let kernel = f.kernel.as_ref();
+        let mut entry = kernel.state().extensions["soft-glow"].clone();
+        if let Some(source) = entry.source.as_object_mut() {
+            source.insert(
+                "hostRecord",
+                pm_model::json::parse(
+                    r#"{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Store registration backend not attached for this kind\\\")\")"}}"#,
+                )
+                .unwrap(),
+            );
+        }
+        kernel
+            .transact(pm_kernel::state::StateTransaction {
+                ops: vec![pm_kernel::state::StateOp::Extension(entry)],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-details-soft-glow");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.start_problem("soft-glow")).as_deref(),
+        Some("It uses something Store extensions can’t do yet.")
+    );
+    // Made by You: a folder added since the window opened is listed when
+    // the page is shown again.
+    let folder = profile.join("extensions/made-later");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"made-later","name":"Made Later","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
+    settle(&view, cx, "made by you", |v| {
+        v.yours.iter().any(|item| item.id == "made-later")
+    });
+    shown(cx, "store-yours-made-later");
+    // What an action said floats over the page's foot: nothing under it moves.
+    let before = cx.debug_bounds("store-yours-made-later").unwrap();
+    view.update(cx, |v, cx| {
+        v.message = Some("Made Later is ready in Made by You.".into());
+        cx.notify();
+    });
+    shown(cx, "store-message");
+    assert_eq!(cx.debug_bounds("store-yours-made-later").unwrap(), before);
+}
+
+/// The Safety row's permissions open on a press and stay open until
+/// pressed again; hovering only peeks.
+#[::core::prelude::v1::test]
+fn the_permissions_popover_opens_on_a_press_and_stays() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
+    click(cx, "store-row-soft-glow");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    click(cx, "store-trust-info");
+    let back = cx.debug_bounds("store-back").expect("breadcrumb");
+    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-trust-popover").is_some(), "pinned");
+    click(cx, "store-trust-info");
+    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-trust-popover").is_none(), "closed again");
 }
 
 /// PM-503: Turn Off / Turn On (the card menu's rows, the switch) never waits
@@ -1703,7 +1803,7 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
     });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
-        Some("This release isn't the one the Store page offered, so it wasn't installed.")
+        Some("Couldn’t update Soft Glow. This release isn't the one the Store page offered, so it wasn't installed.")
     );
     assert!(!profile.join("extensions/.archive").exists());
     let manifest =
@@ -1941,7 +2041,8 @@ fn the_storefront_last_seen_draws_at_once_and_stays_up_offline() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(cx.debug_bounds("store-retry").is_none());
+    // The storefront stays; under it, the one offline state with Try Again.
+    shown(cx, "store-retry");
     assert_eq!(view.read_with(cx, |v, _| shelf_titles(v)), Some(seen));
 }
 

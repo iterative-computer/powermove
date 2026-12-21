@@ -140,7 +140,7 @@ impl Page {
             Self::Extensions => "Extensions",
             Self::Installed => "Installed",
             Self::Updates => "Updates",
-            Self::MadeByYou => "Publish an extension",
+            Self::MadeByYou => "Made by You",
         }
     }
 }
@@ -187,6 +187,42 @@ fn access_list(items: &[String]) -> String {
         Some((only, _)) => only.clone(),
         None => String::new(),
     }
+}
+
+/// What a permission lets an extension do, to follow "It wants to".
+fn access_sentence(permission: &str) -> String {
+    match permission {
+        "full-access" => "use full access to Powermove".to_owned(),
+        "project:write" => "edit your project".to_owned(),
+        "assets" => "import files".to_owned(),
+        "network" => "use the internet".to_owned(),
+        "clipboard" => "use the clipboard".to_owned(),
+        _ => format!("use the {permission} permission"),
+    }
+}
+
+/// The alert before an install that asks for something: its title, its
+/// line and the button that allows it.
+fn consent_words(name: &str, asks: &[String]) -> (String, String, &'static str) {
+    if asks.iter().any(|p| p == "full-access") {
+        return (
+            format!("Give {name} full access?"),
+            "It runs outside its sandbox with Powermove’s access to your projects, files and network. Only install it if you trust its maker.".into(),
+            "Allow and Install",
+        );
+    }
+    let sentences: Vec<String> = asks.iter().map(|p| access_sentence(p)).collect();
+    (
+        format!("Install {name}?"),
+        format!("It will be able to {}.", access_list(&sentences)),
+        "Install",
+    )
+}
+
+/// "1 install", "12 installs", "1.2k installs".
+fn installs_text(count: u64) -> String {
+    let noun = if count == 1 { "install" } else { "installs" };
+    format!("{} {noun}", short_count(count))
 }
 
 fn short_count(count: u64) -> String {
@@ -245,6 +281,8 @@ pub struct Installed {
     category: String,
     tagline: String,
     broken: bool,
+    /// It asks for full access and the person gave it to this publisher.
+    full_access_allowed: bool,
     /// The Store no longer lists it.
     pub removed: bool,
 }
@@ -312,15 +350,7 @@ impl Installed {
             .collect();
         let new_links = !hosts.is_empty() && after.iter().any(|p| p == "network");
         for permission in after.iter().filter(|p| !before.contains(p)) {
-            let sentence = match permission.as_str() {
-                "full-access" => "use full access to Powermove".to_owned(),
-                "project:write" => "edit your project".to_owned(),
-                "assets" => "import files".to_owned(),
-                "network" => "use the internet".to_owned(),
-                "clipboard" => "use the clipboard".to_owned(),
-                _ => format!("use the {permission} permission"),
-            };
-            facts.access.push(sentence);
+            facts.access.push(access_sentence(permission));
         }
         if new_links {
             facts
@@ -405,6 +435,9 @@ pub struct StoreWindow {
     sort_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     show_versions: bool,
     show_trust_info: bool,
+    /// Opened by a click, Return or Space: it stays until pressed again
+    /// or Escape.
+    trust_info_pinned: bool,
     source_paths: Option<Load<Vec<String>>>,
     source_file: Option<(String, Load<String>)>,
     /// The last release whose files were read, by id: read once per release.
@@ -444,6 +477,9 @@ pub struct StoreWindow {
     /// The message that points to an extension's History (edits that
     /// clashed with an update are there), and that extension.
     message_history: Option<(String, String)>,
+    /// Installing with Install and Set Up: its values sheet opens once the
+    /// install lands (the extension id).
+    setup_after: Option<String>,
     /// Shown as a page of the editor window, under its toolbar: the sidebar
     /// keeps no room for window buttons.
     pub embedded: bool,
@@ -526,6 +562,7 @@ impl StoreWindow {
             sort_anchor: Default::default(),
             show_versions: false,
             show_trust_info: false,
+            trust_info_pinned: false,
             source_paths: None,
             source_file: None,
             source_release: None,
@@ -556,6 +593,7 @@ impl StoreWindow {
             owner: None,
             slot_owner: None,
             message_history: None,
+            setup_after: None,
             busy: None,
             message: None,
             embedded: false,
@@ -749,11 +787,6 @@ impl StoreWindow {
             cx.notify();
         }
     }
-    pub(crate) fn show_made_library(&mut self, cx: &mut Context<Self>) {
-        self.set_page(Page::MadeByYou, cx);
-        self.load_library();
-    }
-
     /// What the Store installed here, then which of those it has updates for.
     fn load_library(&mut self) {
         self.checking_updates = true;
@@ -845,7 +878,13 @@ impl StoreWindow {
         self.generation += 1;
         self.detail = None;
         self.show_trust_info = false;
+        self.trust_info_pinned = false;
         self.message = None;
+        // What is on this Mac changes outside the Store (an import, an
+        // agent's edit, a delete in Settings): its pages read it again.
+        if page != Page::Extensions && self.busy.is_none() {
+            self.load_library();
+        }
         cx.notify();
     }
     pub fn set_query(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -883,6 +922,7 @@ impl StoreWindow {
         }
         self.show_versions = false;
         self.show_trust_info = false;
+        self.trust_info_pinned = false;
         self.owner_forks = None;
         self.fork_changes = None;
         self.source_paths = None;
@@ -940,6 +980,7 @@ impl StoreWindow {
     pub fn back(&mut self, cx: &mut Context<Self>) {
         if self.detail.take().is_some() {
             self.show_trust_info = false;
+            self.trust_info_pinned = false;
             self.just_published = None;
             self.transitions
                 .navigate(-1., self.tokens.accessibility.reduce_motion);
@@ -1068,11 +1109,30 @@ impl StoreWindow {
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
             match install_pick(&source, kernel.as_ref(), &profile, &pick, updating) {
-                Ok(edits) => Reply::Installed(
-                    installed_text(&pick.name, updating, &edits),
-                    matches!(edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
-                ),
-                Err(error) => Reply::Done(error),
+                Ok(edits) => {
+                    // The person allowed exactly what the page or alert
+                    // listed: full access among it goes to this publisher.
+                    let allowed = pick
+                        .permissions
+                        .as_ref()
+                        .is_some_and(|p| p.iter().any(|p| p == "full-access"));
+                    let trusted = !allowed
+                        || crate::publish::trust_store_extension(&profile, &pick.extension)
+                            .is_ok();
+                    let mut said = installed_text(&pick.name, updating, &edits);
+                    if !trusted {
+                        said.push_str(" Allow full access from Installed to start it.");
+                    }
+                    Reply::Installed(
+                        said,
+                        matches!(edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
+                    )
+                }
+                Err(error) => Reply::Done(format!(
+                    "Couldn’t {} {}. {error}",
+                    if updating { "update" } else { "install" },
+                    pick.name
+                )),
             }
         });
         cx.notify();
@@ -1364,6 +1424,7 @@ impl StoreWindow {
             }
             Reply::Done(message) => {
                 self.message = Some(message);
+                self.setup_after = None;
                 if self.busy.take().is_some() {
                     self.load_library();
                 }
@@ -1721,6 +1782,13 @@ impl StoreWindow {
             return;
         }
         if event.keystroke.key == "escape" {
+            if self.show_trust_info || self.trust_info_pinned {
+                cx.stop_propagation();
+                self.show_trust_info = false;
+                self.trust_info_pinned = false;
+                cx.notify();
+                return;
+            }
             if self.publishing.as_ref().is_some_and(|p| p.agent_open) {
                 cx.stop_propagation();
                 self.close_publish_agent(cx);
@@ -2026,6 +2094,7 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
 }
 /// The Store installs in this profile's extensions folder.
 pub fn scan(profile: &std::path::Path) -> Vec<Installed> {
+    let provenance = pm_compat_runner::provenance::read(profile);
     discovery::scan(&[profile.join("extensions")])
         .into_iter()
         .filter_map(|found| {
@@ -2033,6 +2102,8 @@ pub fn scan(profile: &std::path::Path) -> Vec<Installed> {
             let manifest = found.manifest.as_ref().ok();
             let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
             let size_bytes = directory_size(&found.directory);
+            let full_access_allowed =
+                pm_compat_runner::provenance::trusted(&provenance, &found.id, &marker);
             Some(Installed {
                 name: text(manifest.and_then(|m| m.get("name"))).unwrap_or(found.id.clone()),
                 version: text(manifest.and_then(|m| m.get("version"))).unwrap_or_default(),
@@ -2050,6 +2121,7 @@ pub fn scan(profile: &std::path::Path) -> Vec<Installed> {
                     .into(),
                 tagline: text(manifest.and_then(|m| m.get("description"))).unwrap_or_default(),
                 broken: manifest.is_none(),
+                full_access_allowed,
                 removed: false,
             })
         })
@@ -2347,7 +2419,6 @@ impl StoreWindow {
 
     fn extensions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
-        let known = self.known_listings();
         let items = self.display_listings();
         let mut body = div().flex().flex_col().gap(px(t.space.xs));
         body = body.children(
@@ -2356,17 +2427,10 @@ impl StoreWindow {
                 .map(|listing| self.catalog_row(listing, window, cx)),
         );
         match self.catalog.state {
-            CatalogState::Failed(_)
-                if items.is_empty()
-                    || self.kind_filter.is_some()
-                    || !self.query.trim().is_empty() =>
-            {
+            // One offline pattern on every page: the state with Try Again,
+            // under whatever was already shown.
+            CatalogState::Failed(_) => {
                 body = body.child(self.load_failed(cx));
-            }
-            CatalogState::Failed(code) => {
-                body = body.child(self.status(&load_error(pm_services::ServiceError::message(
-                    code, GENERIC,
-                ))));
             }
             CatalogState::Ready if items.is_empty() => {
                 body = body.child(
@@ -2433,6 +2497,8 @@ impl StoreWindow {
         self.tokens.metrics.control * 3.
     }
 
+    /// `seed` is the extension's id: one generated picture per extension,
+    /// the same on every page that shows it.
     fn icon_well(&self, seed: &str, icon: Option<Arc<Image>>, side: f32) -> Div {
         let t = &self.tokens;
         let (from, to) = art(seed);
@@ -2574,7 +2640,7 @@ impl StoreWindow {
         self.list_row(
             &id,
             self.preview_tile(
-                &listing.repo_id,
+                &listing.slug,
                 self.icon_for_url(listing.icon_url.as_deref()),
                 self.row_preview_width(),
             ),
@@ -2604,7 +2670,7 @@ impl StoreWindow {
                             )),
                     )
                 }),
-            div().child(format!("{} installs", short_count(listing.install_count))),
+            div().child(installs_text(listing.install_count)),
             action,
         )
         .role(Role::Button)
@@ -3007,7 +3073,12 @@ impl StoreWindow {
         let t = &self.tokens;
         let (attention, installed): (Vec<_>, Vec<_>) = items
             .iter()
-            .partition(|item| item.removed || item.broken || self.needs_trust(&item.id));
+            .partition(|item| {
+                item.removed
+                    || item.broken
+                    || self.needs_trust(&item.id)
+                    || self.start_problem(&item.id).is_some()
+            });
         let rows = |items: &[&Installed], cx: &mut Context<Self>| {
             items
                 .iter()
@@ -3018,20 +3089,25 @@ impl StoreWindow {
                         .known_listings()
                         .into_iter()
                         .find(|listing| Some(&listing.repo_id) == item.repo.as_ref());
-                    let trust = self.needs_trust(&item.id).then(|| {
+                    let started = self.start_problem(&item.id);
+                    let trust = if self.needs_trust(&item.id) {
                         let item = (*item).clone();
-                        self.button(
-                            format!("store-trust-{}", item.id),
-                            "Trust…",
-                            self.busy.is_none(),
-                            false,
+                        Some(
+                            self.button(
+                                format!("store-trust-{}", item.id),
+                                "Trust…",
+                                self.busy.is_none(),
+                                false,
+                            )
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                cx.stop_propagation();
+                                v.confirm_trust(&item, window, cx);
+                            }))
+                            .into_any_element(),
                         )
-                        .on_click(cx.listener(move |v, _, window, cx| {
-                            cx.stop_propagation();
-                            v.confirm_trust(&item, window, cx);
-                        }))
-                        .into_any_element()
-                    });
+                    } else {
+                        started.is_some().then(|| self.details_button(&item.id, cx))
+                    };
                     let action = self.card_corner(
                         CardMenu {
                             id,
@@ -3049,18 +3125,20 @@ impl StoreWindow {
                         .as_ref()
                         .map_or(item.category.as_str(), |listing| listing.category.as_str());
                     let problem = if item.broken {
-                        Some("Can’t load")
+                        Some("Can’t load".to_owned())
                     } else if self.needs_trust(&item.id) {
-                        Some("Needs trust")
+                        Some("Needs trust".to_owned())
+                    } else if let Some(why) = &started {
+                        Some(format!("Couldn’t start: {why}"))
                     } else if item.removed {
-                        Some("No longer on the Store")
+                        Some("No longer on the Store".to_owned())
                     } else {
                         None
                     };
                     self.list_row(
                         &row_id,
                         self.preview_tile(
-                            item.repo.as_deref().unwrap_or(&item.id),
+                            &item.id,
                             self.shelf_icon_by_repo(item.repo.as_deref()),
                             self.row_preview_width(),
                         ),
@@ -3069,8 +3147,8 @@ impl StoreWindow {
                             .as_ref()
                             .map_or(item.tagline.as_str(), |listing| listing.tagline.as_str()),
                         div()
-                            .child(problem.unwrap_or(kind_label(category)).to_owned())
-                            .when(problem.is_some(), |d| d.text_color(rgb(t.colors.warning))),
+                            .when(problem.is_some(), |d| d.text_color(rgb(t.colors.warning)))
+                            .child(problem.unwrap_or_else(|| kind_label(category).to_owned())),
                         self.version_text(item.version.clone()),
                         action,
                     )
@@ -3205,6 +3283,17 @@ impl StoreWindow {
         .detach();
     }
 
+    /// Settings › Extensions › this extension: its status, with Reload.
+    fn details_button(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let id = id.to_owned();
+        self.button(format!("store-details-{id}"), "Details…", true, false)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                crate::settings_window::show_page(format!("extension:{id}"), cx)
+            }))
+            .into_any_element()
+    }
+
     fn confirm_trust(&mut self, item: &Installed, window: &Window, cx: &mut Context<Self>) {
         use crate::alert::{Alert, Button};
         if self.busy.is_some() {
@@ -3241,7 +3330,98 @@ impl StoreWindow {
         .detach();
     }
 
+    /// Install and Set Up: once the install is in the library, its values
+    /// sheet opens over the page that installed it.
+    fn open_setup_after_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(id) = self.setup_after.clone() else {
+            return;
+        };
+        let Load::Ready(items) = &self.library else {
+            return;
+        };
+        let Some(item) = items.iter().find(|item| item.id == id).cloned() else {
+            return;
+        };
+        self.setup_after = None;
+        let Some((_, Load::Ready(detail))) = &self.detail else {
+            return;
+        };
+        let declarations = detail.setup_values.clone();
+        cx.defer_in(window, move |v, window, cx| {
+            v.setup_values(&item, &declarations, window, cx)
+        });
+    }
+    /// What it may do is shown first, in the app's alert, and installing
+    /// consents to exactly that; full access is allowed for its publisher
+    /// once the install lands. Nothing to show: it installs at once.
+    fn consent_then_install(
+        &mut self,
+        pick: Pick,
+        set_up: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::alert::{Alert, Button};
+        let asks = pick.permissions.clone().unwrap_or_default();
+        let owner = pm_shell::appkit::ns_window(window);
+        let (Some(owner), false) = (owner, asks.is_empty()) else {
+            self.setup_after = set_up;
+            self.install(pick, cx);
+            return;
+        };
+        let (title, body, allow) = consent_words(&pick.name, &asks);
+        let rx = Alert::new(
+            title,
+            body,
+            vec![Button::new("Cancel", false).default().cancel(), Button::new(allow, true)],
+        )
+        .sheet(&owner);
+        cx.spawn(async move |this, cx| {
+            if rx.recv().await == Ok(Some(true)) {
+                let _ = this.update(cx, |v, cx| {
+                    v.setup_after = set_up;
+                    v.install(pick, cx);
+                });
+            }
+        })
+        .detach();
+    }
+    /// It asks for full access its publisher wasn't given yet: known from
+    /// this Mac's files at once, before any window's host has run it.
     fn needs_trust(&self, id: &str) -> bool {
+        let Load::Ready(items) = &self.library else {
+            return self.host_says_needs_trust(id);
+        };
+        match items.iter().find(|item| item.id == id) {
+            Some(item) => {
+                item.permissions
+                    .as_ref()
+                    .is_some_and(|p| p.iter().any(|p| p == "full-access"))
+                    && !item.full_access_allowed
+            }
+            None => self.host_says_needs_trust(id),
+        }
+    }
+    /// Why an installed extension couldn't start, in plain words, as the
+    /// window that tried said it.
+    pub(crate) fn start_problem(&self, id: &str) -> Option<String> {
+        let state = self.services.kernel.state();
+        let health = state.extensions.get(id)?.source.get("hostRecord")?.get("health")?;
+        match health.get("state")?.as_str()? {
+            "activation-error" | "runtime-error" => Some(
+                health
+                    .get("error")
+                    .and_then(pm_model::Value::as_str)
+                    .map(pm_runtime_v8::plain_error)
+                    .unwrap_or_else(|| "It stopped with an error.".into()),
+            ),
+            _ => None,
+        }
+    }
+    fn host_says_needs_trust(&self, id: &str) -> bool {
         self.services
             .kernel
             .state()
@@ -3320,19 +3500,20 @@ impl StoreWindow {
             ];
         }
         let t = &self.tokens;
-        let count = items.len();
-        let rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(t.space.md))
-            .children(items.into_iter().map(|item| self.update_card(item, cx)));
-        vec![self.section(self.heading(&format!("WAITING FOR YOU · {count}")), rows)]
+        vec![
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(t.space.md))
+                .children(items.into_iter().map(|item| self.update_card(item, cx)))
+                .into_any_element(),
+        ]
     }
 
     fn update_card(&self, item: &Installed, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
         let c = &t.colors;
-        let seed = item.repo.as_deref().unwrap_or(&item.id);
+        let seed = item.id.as_str();
         let Some(key) = item.attention_key() else {
             return div();
         };
@@ -3490,7 +3671,6 @@ impl StoreWindow {
     fn made_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = &self.tokens;
         let c = &t.colors;
-        let title = self.heading("MADE BY YOU");
         let rows = div()
             .flex()
             .flex_col()
@@ -3522,7 +3702,7 @@ impl StoreWindow {
                     self.button(
                         format!("store-publish-{id}"),
                         if item.published.is_some() {
-                            "Update…"
+                            "Publish Update…"
                         } else {
                             "Publish…"
                         },
@@ -3660,9 +3840,11 @@ impl StoreWindow {
                 .into_iter()
                 .enumerate()
                 .map(|(i, (title, copy))| {
+                    // The number sits on the title's baseline.
                     div()
                         .flex()
                         .flex_1()
+                        .items_baseline()
                         .gap(px(t.space.xs))
                         .child(
                             div()
@@ -3680,7 +3862,6 @@ impl StoreWindow {
                 }),
             );
         vec![
-            title.into_any_element(),
             rows.into_any_element(),
             drop.into_any_element(),
             steps.into_any_element(),
@@ -3715,7 +3896,7 @@ impl StoreWindow {
         self.run(move |_| {
             Reply::Done(
                 crate::publish::import_folder(&profile, &folder)
-                    .map(|name| format!("{name} is ready in Made by you."))
+                    .map(|name| format!("{name} is ready in Made by You."))
                     .unwrap_or_else(|error| error),
             )
         });
@@ -3767,7 +3948,7 @@ impl StoreWindow {
         // Back is the header's (`render`), beside the page's title.
         let back = div().pt(px(t.space.md));
         let icon = self.icon_for_url(listing.icon_url.as_deref());
-        let hero = self.icon_well(&listing.repo_id, icon, m.control * 2.);
+        let hero = self.icon_well(&listing.slug, icon, m.control * 2.);
         let seal = listing.verified.then(|| {
             div()
                 .id("store-detail-verified")
@@ -3893,7 +4074,6 @@ impl StoreWindow {
             ));
         }
         let mut out = Vec::new();
-        out.extend(self.message_line(cx).map(IntoElement::into_any_element));
         if primary && self.services.source.is_none() {
             out.push(
                 self.status(SIGNING)
@@ -3930,7 +4110,7 @@ impl StoreWindow {
             .child(self.meta_item(
                 "arrow.down.circle",
                 short_count(listing.install_count),
-                "installs",
+                if listing.install_count == 1 { "install" } else { "installs" },
             ))
             .children(listing.fork_count.map(|n| {
                 self.meta_item(
@@ -4059,6 +4239,32 @@ impl StoreWindow {
             .iter()
             .any(|(_, warn)| *warn);
         let mut facts: Vec<AnyElement> = Vec::new();
+        // Installed here and broken: said first, with the way to its details.
+        if let Some((id, why)) = installed
+            .as_ref()
+            .and_then(|item| Some((item.id.clone(), self.start_problem(&item.id)?)))
+        {
+            facts.push(
+                self.repo_row(
+                    "exclamationmark.triangle",
+                    c.warning,
+                    "Status".into(),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(t.space.md))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .debug_selector(|| "store-start-problem".into())
+                                .child(format!("Couldn’t start: {why}")),
+                        )
+                        .child(self.details_button(&id, cx)),
+                )
+                .into_any_element(),
+            );
+        }
         facts.push(
             self.repo_row(
                 if full {
@@ -4411,18 +4617,10 @@ impl StoreWindow {
                 }
             }
             DetailAction::Install | DetailAction::InstallAndSetUp => {
-                if let Some((release, version, ..)) = &listing.latest {
-                    self.install(
-                        Pick {
-                            release: release.clone(),
-                            repo: listing.repo_id.clone(),
-                            extension: listing.slug.clone(),
-                            version: version.clone(),
-                            name: listing.name.clone(),
-                            permissions: Some(listing.permissions.clone()),
-                        },
-                        cx,
-                    );
+                if let Some(pick) = listing_pick(listing) {
+                    let set_up = (action == DetailAction::InstallAndSetUp)
+                        .then(|| listing.slug.clone());
+                    self.consent_then_install(pick, set_up, window, cx);
                 }
             }
             _ => {}
@@ -4493,7 +4691,7 @@ impl StoreWindow {
             .aria_label(label.clone())
             .cursor_pointer()
             .text_role(&self.tokens, Text::Label)
-            .text_color(rgb(self.tokens.colors.verified))
+            .text_color(rgb(self.tokens.colors.accent_text))
             .hover_style(|d| d.underline())
             .child(label)
     }
@@ -4526,7 +4724,8 @@ impl StoreWindow {
         }
         let checked = "Checked on every version before it went live.";
         let description = format!("{} {checked}", lines.join(" "));
-        let popover = self.show_trust_info.then(|| {
+        let open = self.show_trust_info || self.trust_info_pinned;
+        let popover = open.then(|| {
             let surface = self
                 .kit()
                 .menu()
@@ -4569,8 +4768,17 @@ impl StoreWindow {
                     .debug_selector(|| "store-trust-info".into())
                     .aria_label("Extension permissions")
                     .aria_description(description)
+                    .aria_expanded(open)
+                    // Hover shows it; a click, Return or Space keeps it
+                    // open (and closes it again), Escape closes it.
+                    .tab_index(0)
                     .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
                         v.show_trust_info = *hovered;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        cx.stop_propagation();
+                        v.trust_info_pinned = !v.trust_info_pinned;
                         cx.notify();
                     })),
             )
@@ -4876,7 +5084,9 @@ impl StoreWindow {
             .child(div().flex_1().min_w(px(0.)).truncate().child(title))
     }
 
-    fn message_line(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// What the last action said, floating over the page's foot as the
+    /// app's other toasts do: it never moves the page under it.
+    fn message_line(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let message = self.message.as_deref()?;
         let sign_in = message == crate::publish::SIGN_IN;
         let (message, offer_sign_in) = if sign_in {
@@ -4884,51 +5094,43 @@ impl StoreWindow {
         } else {
             (message, false)
         };
-        let line = self
-            .status(message)
-            .debug_selector(|| "store-message".into());
+        let toast = self
+            .kit()
+            .message_toast("store-message", message.to_owned())
+            .debug_selector(|| "store-message".into())
+            .role(Role::Status);
         // Edits that clashed with an update: their versions are a click away.
         if let Some((_, id)) = self
             .message_history
             .clone()
             .filter(|(said, _)| said == message)
         {
-            let history = self
-                .button("store-show-history", "Show History", true, false)
-                .debug_selector(|| "store-show-history".into())
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    crate::settings_window::show_page(format!("extension:{id}"), cx)
-                }));
             return Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(self.tokens.space.xs))
-                    .child(line)
-                    .child(history),
+                toast.child(
+                    self.button("store-show-history", "Show History", true, false)
+                        .debug_selector(|| "store-show-history".into())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::settings_window::show_page(format!("extension:{id}"), cx)
+                        })),
+                ),
             );
         }
         // The same account sheet is available from Settings and the Store.
         if offer_sign_in {
             let owner = self.owner.clone();
-            let sign_in = self
-                .button("store-sign-in", "Sign In…", true, true)
-                .debug_selector(|| "store-sign-in".into())
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some(owner) = owner.clone() {
-                        crate::cloud::open_sign_in(owner, cx)
-                    }
-                }));
             return Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(self.tokens.space.xs))
-                    .child(line)
-                    .child(sign_in),
+                toast.child(
+                    self.button("store-sign-in", "Sign In…", true, true)
+                        .debug_selector(|| "store-sign-in".into())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(owner) = owner.clone() {
+                                crate::cloud::open_sign_in(owner, cx)
+                            }
+                        })),
+                ),
             );
         }
-        Some(line)
+        Some(toast)
     }
 }
 
@@ -4990,6 +5192,7 @@ impl Render for StoreWindow {
         use crate::project_library::{CARD_LEAST, HEADER, INSET, SEARCH_MAX, SEARCH_ROOM};
         self.ensure_publish_button(window, cx);
         self.sync_action_button(window, cx);
+        self.open_setup_after_install(window, cx);
         let sheet = (f32::from(window.viewport_size().width) - m.sidebar - m.dock_gap).max(0.);
         let search_width = SEARCH_MAX.min(sheet - SEARCH_ROOM).max(CARD_LEAST);
         let search = match self.search.clone() {
@@ -5010,7 +5213,12 @@ impl Render for StoreWindow {
             .gap(px(t.space.xs))
             .children(self.detail.is_some().then(|| {
                 self.kit()
-                    .icon_button("store-back", "chevron.left", "Back", false)
+                    .icon_button(
+                        "store-back",
+                        "chevron.left",
+                        format!("Back to {}", self.page.title()),
+                        false,
+                    )
                     .debug_selector(|| "store-back".into())
                     .on_click(cx.listener(|v, _, _, cx| v.back(cx)))
             }))
@@ -5030,7 +5238,7 @@ impl Render for StoreWindow {
                 Some(button) => button.clone().into_any_element(),
                 None => self
                     .button("store-publish-start", "Publish Extension", true, false)
-                    .on_click(cx.listener(|v, _, _, cx| v.show_made_library(cx)))
+                    .on_click(cx.listener(|v, _, _, cx| v.set_page(Page::MadeByYou, cx)))
                     .into_any_element(),
             })
         };
@@ -5043,7 +5251,10 @@ impl Render for StoreWindow {
             .child(side().child(heading))
             .child(search)
             .child(side().justify_end().gap(px(t.space.sm)).children(actions));
-        let controls_row = (self.detail.is_none()).then(|| self.controls_row(cx));
+        // Only the catalogue has a count and filters; the other pages say
+        // what they hold in their own lists.
+        let controls_row = (self.detail.is_none() && self.page == Page::Extensions)
+            .then(|| self.controls_row(cx));
         let header = div()
             .flex()
             .flex_col()
@@ -5053,10 +5264,18 @@ impl Render for StoreWindow {
             .pb(px(t.space.md))
             .child(title_row)
             .children(controls_row);
-        let mut column = div().flex().flex_col().w_full().min_w(px(0.));
-        if self.detail.is_none() {
-            column = column.children(self.message_line(cx));
-        }
+        let column = div().flex().flex_col().w_full().min_w(px(0.));
+        let toast = self.message_line(cx).map(|toast| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(t.space.xl))
+                .flex()
+                .justify_center()
+                .px(px(INSET))
+                .child(toast)
+        });
         let [top_slots, bottom_slots] = ["store.top", "store.bottom"]
             .map(|id| crate::builtins::window_slot(self.slot_owner.as_ref(), id, &t, window, cx));
         let slot_row = |slots: Vec<AnyElement>| {
@@ -5094,7 +5313,8 @@ impl Render for StoreWindow {
             .child(header)
             .children(top_slots)
             .child(body)
-            .children(bottom_slots);
+            .children(bottom_slots)
+            .children(toast);
         div()
             .id("store")
             .size_full()
@@ -5143,7 +5363,7 @@ impl StoreWindow {
                 cx,
             )
         });
-        cx.subscribe(&button, |v: &mut Self, _, _: &Value, cx| v.show_made_library(cx))
+        cx.subscribe(&button, |v: &mut Self, _, _: &Value, cx| v.set_page(Page::MadeByYou, cx))
             .detach();
         self.publish_button = Some(button);
     }
@@ -5196,22 +5416,7 @@ impl StoreWindow {
         let plural = |n: usize, one: &str, many: &str| {
             format!("{n} {}", if n == 1 { one } else { many })
         };
-        let count = match self.page {
-            Page::Extensions => plural(self.display_listings().len(), "extension", "extensions"),
-            Page::Installed => match &self.library {
-                Load::Ready(items) => plural(items.len(), "extension", "extensions"),
-                _ => String::new(),
-            },
-            Page::Updates => {
-                let n = self.waiting_updates().count();
-                if n == 0 {
-                    "Up to date".into()
-                } else {
-                    plural(n, "update", "updates")
-                }
-            }
-            Page::MadeByYou => plural(self.yours.len(), "extension", "extensions"),
-        };
+        let count = plural(self.display_listings().len(), "extension", "extensions");
         let mut row = div()
             .flex()
             .flex_none()
@@ -5229,7 +5434,7 @@ impl StoreWindow {
                     .child(count),
             )
             .child(div().flex_1());
-        if self.page == Page::Extensions {
+        {
             let kind = self.kind_filter.map_or("All Kinds", |i| KINDS[i].1);
             row = row
                 .child(
@@ -5378,6 +5583,29 @@ fn cached_shelves(profile: &std::path::Path) -> Option<Vec<Shelf>> {
 mod redesign_tests {
     use super::*;
 
+    /// Counts read as words: one install, never "1 installs".
+    #[::core::prelude::v1::test]
+    fn one_install_is_singular() {
+        assert_eq!(installs_text(0), "0 installs");
+        assert_eq!(installs_text(1), "1 install");
+        assert_eq!(installs_text(1_200), "1.2k installs");
+    }
+
+    /// What an install asks for is said before it installs: full access
+    /// by itself, the rest as what it will be able to do.
+    #[::core::prelude::v1::test]
+    fn the_install_alert_names_what_it_asks_for() {
+        let asks = |p: &[&str]| p.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let (title, body, allow) = consent_words("Home Peek", &asks(&["network", "full-access"]));
+        assert_eq!(title, "Give Home Peek full access?");
+        assert!(body.contains("outside its sandbox"));
+        assert_eq!(allow, "Allow and Install");
+        let (title, body, allow) = consent_words("Soft Glow", &asks(&["network", "clipboard"]));
+        assert_eq!(title, "Install Soft Glow?");
+        assert_eq!(body, "It will be able to use the internet and use the clipboard.");
+        assert_eq!(allow, "Install");
+    }
+
     /// A Store whose newer release was pulled can name an older latest: that
     /// is never offered as an update (installing it is refused anyway).
     #[::core::prelude::v1::test]
@@ -5408,6 +5636,7 @@ mod redesign_tests {
             category: "tools".into(),
             tagline: String::new(),
             broken: false,
+            full_access_allowed: false,
             removed: false,
         };
         let value = json!({
