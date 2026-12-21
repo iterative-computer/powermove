@@ -196,13 +196,16 @@ fn access_sentence(permission: &str) -> String {
 }
 
 /// The alert before an install that asks for something: its title, its
-/// line and the button that allows it.
-fn consent_words(name: &str, asks: &[String]) -> (String, String, &'static str) {
+/// line, the button that allows it and whether Return presses that button.
+/// Return installs what stays in its sandbox; full access is never the
+/// default answer.
+fn consent_words(name: &str, asks: &[String]) -> (String, String, &'static str, bool) {
     if asks.iter().any(|p| p == "full-access") {
         return (
             format!("Give {name} full access?"),
             "It runs outside its sandbox with Powermove’s access to your projects, files and network. Only install it if you trust its maker.".into(),
             "Allow and Install",
+            false,
         );
     }
     let sentences: Vec<String> = asks.iter().map(|p| access_sentence(p)).collect();
@@ -210,6 +213,7 @@ fn consent_words(name: &str, asks: &[String]) -> (String, String, &'static str) 
         format!("Install {name}?"),
         format!("It will be able to {}.", access_list(&sentences)),
         "Install",
+        true,
     )
 }
 
@@ -3371,13 +3375,13 @@ impl StoreWindow {
             self.install(pick, cx);
             return;
         };
-        let (title, body, allow) = consent_words(&pick.name, &asks);
-        let rx = Alert::new(
-            title,
-            body,
-            vec![Button::new("Cancel", false).default().cancel(), Button::new(allow, true)],
-        )
-        .sheet(&owner);
+        let (title, body, allow, allow_is_default) = consent_words(&pick.name, &asks);
+        let buttons = if allow_is_default {
+            vec![Button::new("Cancel", false).cancel(), Button::new(allow, true).default()]
+        } else {
+            vec![Button::new("Cancel", false).default().cancel(), Button::new(allow, true)]
+        };
+        let rx = Alert::new(title, body, buttons).sheet(&owner);
         cx.spawn(async move |this, cx| {
             if rx.recv().await == Ok(Some(true)) {
                 let _ = this.update(cx, |v, cx| {
@@ -5597,14 +5601,18 @@ mod redesign_tests {
     #[::core::prelude::v1::test]
     fn the_install_alert_names_what_it_asks_for() {
         let asks = |p: &[&str]| p.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
-        let (title, body, allow) = consent_words("Home Peek", &asks(&["network", "full-access"]));
+        let (title, body, allow, default) =
+            consent_words("Home Peek", &asks(&["network", "full-access"]));
         assert_eq!(title, "Give Home Peek full access?");
         assert!(body.contains("outside its sandbox"));
         assert_eq!(allow, "Allow and Install");
-        let (title, body, allow) = consent_words("Soft Glow", &asks(&["network", "clipboard"]));
+        assert!(!default, "Return never gives full access");
+        let (title, body, allow, default) =
+            consent_words("Soft Glow", &asks(&["network", "clipboard"]));
         assert_eq!(title, "Install Soft Glow?");
         assert_eq!(body, "It will be able to use the internet and use the clipboard.");
         assert_eq!(allow, "Install");
+        assert!(default, "Return installs what stays in its sandbox");
     }
 
     /// A Store whose newer release was pulled can name an older latest: that
