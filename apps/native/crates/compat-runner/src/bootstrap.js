@@ -821,6 +821,10 @@ globalThis.__compat = {
       hydrateComps: () => call("kernel.hydrateComps"),
       hydrateLayer: (id) => call("kernel.hydrateLayer", { id }),
     });
+    // A Store extension's call that came before the realm (its activation
+    // asked during boot) runs now.
+    for (const request of (this.storeWaiting ?? []).splice(0))
+      this.storeCall(request);
     if (this.dom)
       this.panels = new PowermoveCompat.CompatPanels(
         this.realm.kernel.panels,
@@ -1581,7 +1585,9 @@ globalThis.__compat = {
    * as the shipped app's broker did: the trusted host API acting as that
    * extension, so its edits, toasts and questions go where a local one's
    * do. The native host admitted it; the answer goes back to its helper. */
-  storeCall({ id, owner, call, manifest, method, args }) {
+  storeCall(request) {
+    if (!this.realm) return void (this.storeWaiting ??= []).push(request);
+    const { id, owner, call, manifest, method, args } = request;
     const settle = (outcome) =>
       runtime.engine("store.settle", { id, owner, call, ...outcome });
     const failed = (error) =>

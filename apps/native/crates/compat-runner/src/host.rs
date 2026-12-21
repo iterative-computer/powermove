@@ -353,6 +353,8 @@ enum Input {
     StoreCall(String, Writer, u64, Value),
     /// The realm's answer to a brokered call: `{id, owner, call, ok, …}`.
     StoreSettled(Value),
+    /// A Store helper's registrations changed while it ran.
+    StoreRegistered(String, Writer),
     ReloadStore(String, Writer),
     ReloadExtension(String),
     Dom,
@@ -964,6 +966,11 @@ impl StoreViews for ViewEvents {
         pending.push_back(batch);
         let _ = self.inbox.send(Input::StoreDom(self.id.clone()));
         true
+    }
+    fn registered(&self) {
+        let _ = self
+            .inbox
+            .send(Input::StoreRegistered(self.id.clone(), self.owner));
     }
     fn reload(&self) {
         let _ = self.inbox.send(Input::ReloadStore(self.id.clone(), self.owner));
@@ -1913,6 +1920,16 @@ impl Owner {
             }
             Input::StoreDom(id) => self.drain_store_dom(&id),
             Input::StoreCall(id, owner, call, request) => {
+                // Only the helper that asked, still running, with grants that
+                // still allow it: one stopped or changed since never acts.
+                let Some(store) = self
+                    .stores
+                    .iter()
+                    .find(|store| store.extension.id == id && store.owner == owner)
+                else {
+                    return;
+                };
+                let admitted = store.extension.admits(&request);
                 let manifest = self
                     .confined
                     .get(&id)
@@ -1920,14 +1937,31 @@ impl Owner {
                     .unwrap_or(Value::Null);
                 let call = json!({"id":id,"owner":owner.realm,"call":call,"manifest":manifest,
                     "method":request["method"],"args":request["args"]});
-                if self.realm.is_none() {
-                    let error = json!({"message":"The window isn’t ready yet. Try again."});
-                    self.settle_store(&call, json!({"ok":false,"error":error}));
-                } else {
-                    self.eval(&format!("__compat.storeCall({call})"));
+                let refused = match (admitted, self.realm.is_some()) {
+                    (Err(error), _) => Some(pm_runtime_v8::plain_error(&error.to_string())),
+                    (Ok(()), false) => Some("The window isn’t ready yet. Try again.".to_owned()),
+                    (Ok(()), true) => None,
+                };
+                match refused {
+                    Some(message) => {
+                        let error = json!({"message": message});
+                        self.settle_store(&call, json!({"ok":false,"error":error}));
+                    }
+                    None => {
+                        self.eval(&format!("__compat.storeCall({call})"));
+                    }
                 }
             }
             Input::StoreSettled(outcome) => self.settle_store(&outcome, outcome.clone()),
+            Input::StoreRegistered(id, owner) => {
+                if self
+                    .stores
+                    .iter()
+                    .any(|store| store.extension.id == id && store.owner == owner)
+                {
+                    self.publish_store();
+                }
+            }
             Input::ReloadStore(id, owner) => {
                 self.reload_store(&id, Some(owner));
             }
@@ -5199,11 +5233,20 @@ mod tests {
         fixture.until("activation", |host| {
             host.is_ready() && command(&fixture, "store-notes.apply")
         });
-        assert_eq!(fixture.health("store-notes"), "ok", "{:?}", fixture.host.records());
+        assert_eq!(
+            fixture.health("store-notes"),
+            "ok",
+            "{:?}",
+            fixture.host.records()
+        );
         fixture.host.run_command("store-notes.apply", json!([]));
         let noted = || {
             let published = fixture.kernel.published("window").unwrap();
-            published.snapshot.layers(None).iter().any(|l| l.id == "noted")
+            published
+                .snapshot
+                .layers(None)
+                .iter()
+                .any(|l| l.id == "noted")
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut toasts = Vec::new();
@@ -5218,13 +5261,94 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    /// A confined v1–3 extension's calls the window answers never hold its
+    /// start or its helper: an activation that waits on an edit starts at
+    /// once and finishes after; its own open panel reads as open; toasts
+    /// with callbacks (the app runs none) leave no handle behind.
+    #[test]
+    fn a_confined_store_extension_waits_on_the_window_without_holding_it() {
+        let root = tempfile::tempdir().unwrap();
+        let extensions = root.path().join("extensions");
+        extension(
+            &extensions,
+            "store-waits",
+            &[
+                (
+                    "index.ts",
+                    "export default async function activate(api: any){
+                       await api.project.apply([{type:'add_layer',id:'early',layerType:'solid',name:'Early',from:0,duration:1}]);
+                       api.panels.register({id:'store-waits.notes',title:'Notes',build:(root: any)=>{root.textContent='notes';}});
+                       api.commands.register({id:`${api.id}.open`,label:'Open',category:'Waits',
+                         run: async () => { api.ui.toast('open ' + await api.panels.isOpen('notes')); }});
+                       api.commands.register({id:`${api.id}.many`,label:'Many',category:'Waits',
+                         run: () => {
+                           for (let i = 0; i < 2001; i++) api.ui.toast('t', {onDismiss: () => {}});
+                           api.ui.toast('Survived');
+                         }});
+                     }",
+                ),
+                (".powermove-store.json", "{\"repoId\":\"r\",\"releaseId\":\"synthetic\"}"),
+            ],
+        );
+        fs::write(
+            extensions.join("store-waits/manifest.json"),
+            json!({"id":"store-waits","name":"Store Waits","version":"1.0.0","apiVersion":3,
+                "permissions":["project:write"]})
+            .to_string(),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let fixture = Fixture::start(root);
+        fixture.until("activation", |host| {
+            host.is_ready() && command(&fixture, "store-waits.open")
+        });
+        // Well inside the 20-second evaluation limit a held start would hit.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            fixture.health("store-waits"),
+            "ok",
+            "{:?}",
+            fixture.host.records()
+        );
+        let layer = |id: &str| {
+            let published = fixture.kernel.published("window").unwrap();
+            published.snapshot.layers(None).iter().any(|l| l.id == id)
+        };
+        let toasted = |wanted: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut toasts = Vec::new();
+            while !toasts.iter().any(|t| t == wanted) {
+                toasts.extend(fixture.host.take_toasts());
+                assert!(
+                    Instant::now() < deadline,
+                    "{wanted}: {:?} {:?}",
+                    toasts.iter().rev().take(3).collect::<Vec<_>>(),
+                    fixture.host.records()
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        fixture.until("the edit activation waited on", |_| layer("early"));
+        fixture.host.set_panel("store-waits.notes", true);
+        fixture.host.run_command("store-waits.open", json!([]));
+        toasted("open true");
+        fixture.host.run_command("store-waits.many", json!([]));
+        toasted("Survived");
+    }
     /// Hand run blocker C: a Store install whose folder holds an older
     /// version's manifest (a version restored from History) still starts
     /// with what that manifest declares, and its commands act. Files that
     /// would ask for more than was allowed say so in a plain sentence.
     #[test]
     fn a_store_install_restored_to_an_older_manifest_starts_or_says_why_not() {
-        use pm_store_host::{install::StoreKernel, permission::{Decision, Permission}};
+        use pm_store_host::{
+            install::StoreKernel,
+            permission::{Decision, Permission},
+        };
         let root = tempfile::tempdir().unwrap();
         let extensions = root.path().join("extensions");
         let manifest = |version: &str, permissions: &[&str]| {
