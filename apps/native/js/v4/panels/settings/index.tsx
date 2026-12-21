@@ -676,11 +676,12 @@ function ExtensionRows({
                     metadata={{ settingsLayout: "nameButton" }}
                     onClick={() => model.viewExtension(item.id)}
                   />
-                  {item.attention ? (
+                  {item.attention || item.waiting ? (
                     // The status takes the subtitle's line: the row keeps one
                     // height and its switch stays in the trailing column.
                     <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
-                      {item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item)}
+                      {item.waiting ??
+                        (item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item))}
                     </text>
                   ) : subtitle ? (
                     <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
@@ -776,13 +777,24 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               <RowCopy title="About" detail={detail.about} />
             </div>
           )}
-          {detail.attention && (
+          {(detail.attention || detail.waiting) && (
             <div role="group" label="Extension status" metadata={{ settingsLayout: "row" }}>
               <RowCopy
                 title="Extension status"
-                detail={detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail)}
+                detail={
+                  detail.waiting ??
+                  (detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail))
+                }
               />
-              {detail.enabled && detail.attention === "error" && (
+              {detail.waiting ? (
+                <Button
+                  label="Allow…"
+                  disabled={!model.services || model.pending.has(detail.id)}
+                  onClick={() => {
+                    void model.perform({ type: "extension.allow", id: detail.id });
+                  }}
+                />
+              ) : detail.enabled && detail.attention === "error" && (
                 <Button
                   label="Reload"
                   disabled={!model.services || model.pending.has(detail.id)}

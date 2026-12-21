@@ -577,6 +577,25 @@ test("an extension's History lists its versions and restores an earlier one", as
   root.dispose();
   f.model.dispose();
 });
+test("an extension waiting on the person's OK says so and asks with Allow…", async () => {
+  const waiting = "Waiting for your OK to use the clipboard";
+  const f = fixture({ extensions: [{ ...extension(), waiting }, { ...extension(), id: "fixture-1", name: "Other" }] });
+  f.model.show("extensions");
+  f.model.viewExtension("fixture-0");
+  await Promise.resolve();
+  f.actions.length = 0;
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  find(root, "Extension status");
+  expect(JSON.stringify(root.inspect().nodes)).toContain(waiting);
+  await event(root, find(root, "Allow…", "push-button").id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "extension.allow", id: "fixture-0" }]);
+  // One that waits on nothing isn't asked.
+  expect(await f.model.perform({ type: "extension.allow", id: "fixture-1" })).toBe(false);
+  root.dispose();
+  f.model.dispose();
+});
 test("an extension's row turns it on or off with its own switch, without opening its page", async () => {
   const f = fixture({
     extensions: [

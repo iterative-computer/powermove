@@ -24,7 +24,8 @@ use pm_services::{
     surfaces::store::{
         Catalog, CatalogQuery, CatalogState, Compatibility, Detail, DetailAction, Health,
         ItemFacts, ItemGroup, KINDS, Listing, compatibility, detail_action, format_size,
-        includes_text, kind_label, permission_lines, relative_date,
+        access_list, access_sentence, includes_text, kind_label, permission_lines,
+        relative_date, waiting_text,
     },
 };
 use pm_shell::{
@@ -175,24 +176,16 @@ fn kind_counts(items: &[Listing]) -> [usize; KINDS.len()] {
     counts
 }
 
-pub(crate) fn access_list(items: &[String]) -> String {
-    match items.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        Some((only, _)) => only.clone(),
-        None => String::new(),
-    }
-}
-
-/// What a permission lets an extension do, to follow "It wants to".
-pub(crate) fn access_sentence(permission: &str) -> String {
-    match permission {
-        "full-access" => "use full access to Powermove".to_owned(),
-        "project:write" => "edit your project".to_owned(),
-        "assets" => "import files".to_owned(),
-        "network" => "use the internet".to_owned(),
-        "clipboard" => "use the clipboard".to_owned(),
-        _ => format!("use the {permission} permission"),
-    }
+/// The alert before an extension starts with access its files ask for that
+/// the person hasn't allowed (Allow…, in the Store and in Settings): its
+/// title and its line.
+pub(crate) fn waiting_words(name: &str, asks: &[String]) -> (String, String) {
+    let sentences: Vec<String> = asks.iter().map(|p| access_sentence(p)).collect();
+    (
+        format!("Allow {name} to {}?", access_list(&sentences)),
+        "Its files as they are now ask for this, so it waits for your OK before it starts."
+            .to_owned(),
+    )
 }
 
 /// The alert before an install that asks for something: its title, its
@@ -304,6 +297,9 @@ pub struct Installed {
     broken: bool,
     /// It asks for full access and the person gave it to this publisher.
     full_access_allowed: bool,
+    /// Access its files declare that the person hasn't allowed (an edit
+    /// here, a version put back): it waits for their OK before it starts.
+    pub(crate) waiting: Vec<String>,
     /// The Store no longer lists it.
     pub removed: bool,
 }
@@ -2293,6 +2289,7 @@ pub fn scan(kernel: &dyn StoreAuthority, profile: &std::path::Path) -> Vec<Insta
             let size_bytes = directory_size(&found.directory);
             let full_access_allowed = store_install::full_access(kernel, &found);
             let decided = store_install::decided(kernel, &found);
+            let waiting = store_install::waiting(kernel, &found);
             Some(Installed {
                 name: text(manifest.and_then(|m| m.get("name"))).unwrap_or(found.id.clone()),
                 version: text(manifest.and_then(|m| m.get("version"))).unwrap_or_default(),
@@ -2312,6 +2309,7 @@ pub fn scan(kernel: &dyn StoreAuthority, profile: &std::path::Path) -> Vec<Insta
                 tagline: text(manifest.and_then(|m| m.get("description"))).unwrap_or_default(),
                 broken: manifest.is_none(),
                 full_access_allowed,
+                waiting,
                 removed: false,
             })
         })
@@ -3268,6 +3266,7 @@ impl StoreWindow {
                 item.removed
                     || item.broken
                     || self.needs_trust(&item.id)
+                    || !item.waiting.is_empty()
                     || self.start_problem(&item.id).is_some()
             });
         let rows = |items: &[&Installed], cx: &mut Context<Self>| {
@@ -3296,6 +3295,21 @@ impl StoreWindow {
                             }))
                             .into_any_element(),
                         )
+                    } else if !item.waiting.is_empty() {
+                        let item = (*item).clone();
+                        Some(
+                            self.button(
+                                format!("store-allow-{}", item.id),
+                                "Allow…",
+                                self.busy.is_none(),
+                                false,
+                            )
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                cx.stop_propagation();
+                                v.confirm_waiting(&item, window, cx);
+                            }))
+                            .into_any_element(),
+                        )
                     } else {
                         started.is_some().then(|| self.details_button(&item.id, cx))
                     };
@@ -3319,6 +3333,8 @@ impl StoreWindow {
                         Some("Can’t load".to_owned())
                     } else if self.needs_trust(&item.id) {
                         Some("Needs trust".to_owned())
+                    } else if !item.waiting.is_empty() {
+                        Some(waiting_text(&item.waiting))
                     } else if let Some(why) = &started {
                         Some(format!("Couldn’t start: {why}"))
                     } else if item.removed {
@@ -3513,6 +3529,52 @@ impl StoreWindow {
                                 Ok(()) => {
                                     pm_compat_runner::host::reload_all(&id);
                                     "Full access allowed.".to_owned()
+                                }
+                                Err(error) => refusal(error),
+                            },
+                        )
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Allow…: what its files wait on is asked as the app asks before an
+    /// install, then allowed for its publisher, and it starts.
+    fn confirm_waiting(&mut self, item: &Installed, window: &Window, cx: &mut Context<Self>) {
+        use crate::alert::{Alert, Button};
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+            return;
+        };
+        let (title, body) = waiting_words(&item.name, &item.waiting);
+        let rx = Alert::new(
+            title,
+            body,
+            vec![Button::new("Cancel", false).cancel(), Button::new("Allow", true).default()],
+        )
+        .sheet(&owner);
+        let (id, asks) = (item.id.clone(), item.waiting.clone());
+        let sentences: Vec<String> = asks.iter().map(|p| access_sentence(p)).collect();
+        let done = format!("{} can {} now.", item.name, access_list(&sentences));
+        cx.spawn(async move |this, cx| {
+            if rx.recv().await == Ok(Some(true)) {
+                let _ = this.update(cx, |v, cx| {
+                    if v.busy.is_some() {
+                        return;
+                    }
+                    v.busy = Some(id.clone());
+                    let (kernel, profile) = (v.services.kernel.clone(), v.services.profile.clone());
+                    v.run(move |_| {
+                        Reply::Done(
+                            match store_install::allow_waiting(kernel.as_ref(), &profile, &id, &asks) {
+                                Ok(()) => {
+                                    pm_compat_runner::host::reload_all(&id);
+                                    done
                                 }
                                 Err(error) => refusal(error),
                             },
@@ -6002,6 +6064,7 @@ mod redesign_tests {
             tagline: String::new(),
             broken: false,
             full_access_allowed: false,
+            waiting: vec![],
             removed: false,
         };
         let value = json!({
@@ -6061,6 +6124,7 @@ mod redesign_tests {
             tagline: String::new(),
             broken: false,
             full_access_allowed: true,
+            waiting: vec![],
             removed: false,
         };
         let detail = Detail::from_value(&json!({

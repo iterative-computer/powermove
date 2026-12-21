@@ -301,6 +301,20 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
         .collect()
 }
 
+/// The access Store install `id`'s files as they are now ask for that the
+/// person hasn't allowed (permission names): it waits for their OK.
+pub(crate) fn waiting(
+    profile: &Path,
+    kernel: &dyn pm_compat_runner::StoreAuthority,
+    id: &str,
+) -> Vec<String> {
+    let folder = profile.join("extensions").join(id);
+    pm_compat_runner::discovery::scan(&[profile.join("extensions")])
+        .into_iter()
+        .find(|found| found.id == id && found.directory == folder)
+        .map(|found| pm_compat_runner::store_install::waiting(kernel, &found))
+        .unwrap_or_default()
+}
 /// The manifest.json of version `version` of extension `id`.
 fn manifest_of(profile: &Path, id: &str, version: &str) -> Option<Vec<u8>> {
     let folder = folder(profile, id)?;

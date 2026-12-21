@@ -378,6 +378,31 @@ pub fn permission_lines(permissions: &[String]) -> Vec<(&'static str, bool)> {
         })
         .collect()
 }
+/// Items as a sentence lists them: "a", "a and b", "a, b and c".
+pub fn access_list(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((only, _)) => only.clone(),
+        None => String::new(),
+    }
+}
+/// What a permission lets an extension do, to follow "It wants to".
+pub fn access_sentence(permission: &str) -> String {
+    match permission {
+        "full-access" => "use full access to Powermove".to_owned(),
+        "project:write" => "edit your project".to_owned(),
+        "assets" => "import files".to_owned(),
+        "network" => "use the internet".to_owned(),
+        "clipboard" => "use the clipboard".to_owned(),
+        _ => format!("use the {permission} permission"),
+    }
+}
+/// An extension whose files ask for access (permission names) the person
+/// hasn't allowed waits for them: "Waiting for your OK to use the clipboard".
+pub fn waiting_text(asks: &[String]) -> String {
+    let sentences: Vec<String> = asks.iter().map(|p| access_sentence(p)).collect();
+    format!("Waiting for your OK to {}", access_list(&sentences))
+}
 /// What the extension adds, as a person would say it (v1.2.0 `includesText`).
 pub fn includes_text(contributes: &[String]) -> String {
     contributes

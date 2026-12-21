@@ -1837,6 +1837,54 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
     });
 }
 
+/// Hand run D: an install whose files ask for access the person hasn't
+/// allowed (an edit here) says it waits for their OK, with Allow…; allowed,
+/// it is listed as any other.
+#[::core::prelude::v1::test]
+fn an_install_waiting_on_the_persons_ok_says_so_with_allow() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let manifest_path = profile.join("extensions/soft-glow/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["permissions"] = json!(["clipboard"]);
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-allow-soft-glow");
+    assert_eq!(
+        pm_services::surfaces::store::waiting_text(&["clipboard".into()]),
+        "Waiting for your OK to use the clipboard"
+    );
+    assert_eq!(
+        crate::store_window::waiting_words("Soft Glow", &["clipboard".into()]).0,
+        "Allow Soft Glow to use the clipboard?"
+    );
+    store_install::allow_waiting(f.kernel.as_ref(), &profile, "soft-glow", &["clipboard".into()]).unwrap();
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    settle(&view, cx, "allowed", |v| {
+        matches!(&v.library, crate::store_window::Load::Ready(items)
+            if items.iter().any(|item| item.id == "soft-glow" && item.waiting.is_empty()))
+    });
+    assert!(cx.debug_bounds("store-allow-soft-glow").is_none());
+}
+
 /// The Safety row's permissions open on a press and stay open until
 /// pressed again; hovering only peeks.
 #[::core::prelude::v1::test]

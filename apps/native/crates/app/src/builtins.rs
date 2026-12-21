@@ -437,8 +437,9 @@ pub struct Host {
     pub settings_page: Option<String>,
     settings_kept_notes: Vec<String>,
     /// Settings › Extensions › History: the versions of the extension whose
-    /// page asked last, by its id.
-    pub(crate) extension_history: Option<(String, Value)>,
+    /// page asked last, by its id, and what its files wait on the person's
+    /// OK for (permission names).
+    pub(crate) extension_history: Option<(String, Value, Vec<String>)>,
     /// A section Settings asked to scroll to while its window still opened:
     /// the form takes it once made.
     pub(crate) settings_reveal: Option<String>,
@@ -1173,7 +1174,8 @@ impl Controller {
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             "settingsKeptNotes":self.builtins.settings_kept_notes,
-            "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions)| json!({"id":id,"versions":versions})),
+            "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
+                "waiting":(!waiting.is_empty()).then(|| pm_services::surfaces::store::waiting_text(waiting))})),
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
             "agentPopover":self.builtins.opening_windows.contains("agent")
                 || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w)),

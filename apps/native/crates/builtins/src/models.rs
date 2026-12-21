@@ -1095,6 +1095,15 @@ impl Backend {
                     "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
                     "isFork":is_fork,"replaces":replaces,
                     "attention":attention,
+                    // Access its files ask for that the person hasn't
+                    // allowed, as the window that tried to start it said.
+                    "waiting":host
+                        .and_then(|h| h.get("health"))
+                        .filter(|h| h.get("state").and_then(pm_model::Value::as_str) == Some("needs-consent"))
+                        .and_then(|h| h.get("asks"))
+                        .and_then(pm_model::Value::as_array)
+                        .map(|asks| pm_services::surfaces::store::waiting_text(
+                            &asks.iter().filter_map(pm_model::Value::as_str).map(str::to_owned).collect::<Vec<_>>())),
                     "attentionError":(attention == Some("error")).then(|| host
                         .and_then(|h| h.get("health"))
                         .and_then(|h| h.get("error"))
@@ -1111,6 +1120,7 @@ impl Backend {
         let history = &self.native.facts["extensionHistory"];
         if let Some(e) = extensions.iter_mut().find(|e| e["id"] == history["id"]) {
             e["history"] = history["versions"].clone();
+            e["waiting"] = history["waiting"].clone();
         }
         for e in &mut extensions {
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));

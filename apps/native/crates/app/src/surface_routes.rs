@@ -258,6 +258,10 @@ impl Controller {
                 let id = command["extensionHistory.".len()..].to_owned();
                 self.load_extension_history(id, cx)
             }
+            command if command.starts_with("extensionAllow.") => {
+                let id = command["extensionAllow.".len()..].to_owned();
+                self.allow_extension(id, cx)
+            }
             command if command.starts_with("extensionRestore.") => {
                 if let Some((version, id)) = command["extensionRestore.".len()..].split_once('.') {
                     self.restore_extension(id.to_owned(), version.to_owned(), cx)
@@ -355,10 +359,10 @@ impl Controller {
         let mut detail = String::from("It becomes the newest version.");
         if !asks.is_empty() {
             let sentences: Vec<String> =
-                asks.iter().map(|p| crate::store_window::access_sentence(p)).collect();
+                asks.iter().map(|p| pm_services::surfaces::store::access_sentence(p)).collect();
             detail.push_str(&format!(
                 " It will be able to {}.",
-                crate::store_window::access_list(&sentences)
+                pm_services::surfaces::store::access_list(&sentences)
             ));
         }
         detail.push_str(" Its files as they are now stay in History, so you can go back to them.");
@@ -393,6 +397,53 @@ impl Controller {
                     .sheet(&window);
                     drop(rx);
                 });
+            }
+            let _ = this.update(cx, |v, cx| v.load_extension_history(id, cx));
+        })
+        .detach();
+    }
+    /// Settings › Extensions › Allow…: what its files wait on is asked as
+    /// the Store asks it, then allowed for its publisher, and it starts.
+    fn allow_extension(&mut self, id: String, cx: &mut Context<Self>) {
+        use crate::alert::{Alert, Button};
+        let asks = crate::extension_history::waiting(&self.profile, &self.kernel, &id);
+        if asks.is_empty() {
+            self.load_extension_history(id, cx);
+            return;
+        }
+        let window = self.account_window(cx);
+        let name = self.extension_name(&id);
+        let (title, body) = crate::store_window::waiting_words(&name, &asks);
+        let rx = Alert::new(
+            title,
+            body,
+            vec![Button::new("Cancel", false).cancel(), Button::new("Allow", true).default()],
+        )
+        .sheet(&window);
+        let (profile, kernel) = (self.profile.clone(), self.kernel.clone());
+        cx.spawn(async move |this, cx| {
+            if rx.recv().await != Ok(Some(true)) {
+                return;
+            }
+            let allowing = id.clone();
+            let done = cx
+                .background_spawn(async move {
+                    pm_compat_runner::store_install::allow_waiting(&kernel, &profile, &allowing, &asks)
+                })
+                .await;
+            match done {
+                Ok(()) => pm_compat_runner::host::reload_all(&id),
+                Err(error) => {
+                    let _ = cx.update(|_| {
+                        let rx = Alert::new(
+                            format!("{name} couldn’t be allowed."),
+                            pm_compat_runner::store_install::said(error, "Nothing changed. Try again."),
+                            vec![Button::new("OK", ()).default()],
+                        )
+                        .sheet(&window);
+                        drop(rx);
+                    });
+                }
             }
             let _ = this.update(cx, |v, cx| v.load_extension_history(id, cx));
         })

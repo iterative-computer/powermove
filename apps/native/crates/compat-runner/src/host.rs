@@ -554,6 +554,7 @@ fn unavailable(record: &Value) -> Option<(String, String, String)> {
         "activation-error" => "couldn't start",
         "build-error" | "manifest-error" => "couldn't be loaded",
         "needs-trust" => "needs your permission to run",
+        "needs-consent" => "is waiting for your OK",
         "needs-update" => "needs an update",
         "needs-setup" => "needs setting up",
         "replaced" => "is replaced by another extension",
@@ -2833,8 +2834,7 @@ impl Owner {
             if let Err(error) =
                 crate::store_host::adopt_folder(&*authority, "native", found, &graph.hash, marker)
             {
-                let error = self.shared.hide(&plain_error(&error.to_string()));
-                record["health"] = json!({"state":"activation-error","error":error});
+                record["health"] = self.refused(&*authority, found, &error);
             }
         }
         // Full access only for the files the person allowed it for, and
@@ -2958,10 +2958,10 @@ impl Owner {
                         .insert(id, (hash, Arc::new(gate)));
                 }
                 Err(error) => {
-                    let error = self.shared.hide(&plain_error(&error.to_string()));
+                    let health = self.refused(&*self.store_authority(&id, &found), &found, &error);
                     for record in &mut self.records {
                         if record["id"] == id.as_str() {
-                            record["health"] = json!({"state":"activation-error","error":error});
+                            record["health"] = health.clone();
                         }
                     }
                 }
@@ -2978,6 +2978,18 @@ impl Owner {
             ))
         } else {
             Arc::new(self.config.kernel.clone())
+        }
+    }
+    /// Why a Store extension didn't start: it waits on the person's OK for
+    /// access its files declare (`needs-consent`, what they ask), else the
+    /// error, in plain words.
+    fn refused(&self, authority: &dyn StoreAuthority, found: &Discovered, error: &Error) -> Value {
+        let asks = crate::store_install::waiting(authority, found);
+        if asks.is_empty() {
+            let error = self.shared.hide(&plain_error(&error.to_string()));
+            json!({"state":"activation-error","error":error})
+        } else {
+            json!({"state":"needs-consent","asks":asks})
         }
     }
     fn name_of(&self, id: &str) -> String {
@@ -3011,7 +3023,7 @@ impl Owner {
         }
         match record["health"]["state"].as_str() {
             // Trust is read when records are made: given now, it is read again.
-            Some("build-error" | "manifest-error" | "needs-trust") => self.rescan(),
+            Some("build-error" | "manifest-error" | "needs-trust" | "needs-consent") => self.rescan(),
             Some("activation-error" | "runtime-error") if record["confined"] == true => {
                 record["health"] = json!({"state":"ok"});
                 self.reload_store(id, None);
@@ -3081,10 +3093,10 @@ impl Owner {
                 self.reopen_panels(Some(owner));
             }
             Err(error) => {
-                let error = self.shared.hide(&plain_error(&error.to_string()));
+                let health = self.refused(&*authority, &found, &error);
                 for record in &mut self.records {
                     if record["id"] == id {
-                        record["health"] = json!({"state":"activation-error","error":error});
+                        record["health"] = health.clone();
                     }
                 }
             }
@@ -5407,19 +5419,29 @@ mod tests {
             assert!(Instant::now() < deadline, "{toasts:?} {:?}", fixture.host.records());
             thread::sleep(Duration::from_millis(10));
         }
-        // Files asking for access that wasn't allowed don't start, and say why.
+        // Files asking for access that wasn't allowed don't start: they wait
+        // on the person's OK for it, never as an error.
         fs::write(folder.join("manifest.json"), manifest("1.0.0", &["project:write", "clipboard"])).unwrap();
         fixture.host.inbox.send(Input::Rescan).unwrap();
-        fixture.until("refused", |_| fixture.health("store-restored") == "activation-error");
+        fixture.until("waiting", |_| fixture.health("store-restored") == "needs-consent");
         let record = fixture
             .host
             .records()
             .into_iter()
             .find(|r| r["id"] == "store-restored")
             .unwrap();
-        let error = record["health"]["error"].as_str().unwrap_or_default().to_owned();
-        assert!(error.contains("which you haven’t allowed") || error.contains("which you haven't allowed"), "{error}");
-        assert!(!error.contains("facade") && !error.contains("Invalid"), "{error}");
+        assert_eq!(record["health"]["asks"], json!(["clipboard"]));
+        assert!(record["health"]["error"].is_null());
+        // Allowed (Allow…), it starts and acts.
+        let profile = extensions.parent().unwrap();
+        let found = crate::discovery::scan(&[extensions.clone()]).into_iter().find(|f| f.id == "store-restored").unwrap();
+        assert_eq!(crate::store_install::waiting(&fixture.kernel, &found), ["clipboard"]);
+        crate::store_install::allow_waiting(&fixture.kernel, profile, "store-restored", &["clipboard".into()]).unwrap();
+        assert!(crate::store_install::waiting(&fixture.kernel, &found).is_empty());
+        fixture.host.inbox.send(Input::ReloadExtension("store-restored".into())).unwrap();
+        fixture.until("allowed", |_| {
+            fixture.health("store-restored") == "ok" && command(&fixture, "store-restored.go")
+        });
     }
     #[test]
     fn a_v4_extension_compiles_as_a_surface_and_stays_out_of_the_trusted_realm() {
