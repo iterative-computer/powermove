@@ -12,7 +12,7 @@ mod publish_page;
 use pm_services::store::SourceChange;
 use publish_page::{PublishPage, PublishPhase};
 
-use crate::store_motion::{Skeleton, StoreMotion};
+use crate::store_motion::{Skeleton, StoreMotion, Swap};
 use gpui::{prelude::*, *};
 use pm_compat_runner::{StoreAuthority, discovery, store_install};
 use pm_design::Text;
@@ -387,6 +387,8 @@ pub struct StoreWindow {
     show_trust_info: bool,
     source_paths: Option<Load<Vec<String>>>,
     source_file: Option<(String, Load<String>)>,
+    /// The folder of the release's files the table shows (`""` is the top).
+    source_folder: String,
     source_generation: u64,
     frame_kit: Option<Kit>,
     services: Services,
@@ -499,6 +501,7 @@ impl StoreWindow {
             show_trust_info: false,
             source_paths: None,
             source_file: None,
+            source_folder: String::new(),
             source_generation: 0,
             frame_kit: None,
             services,
@@ -850,6 +853,7 @@ impl StoreWindow {
         self.fork_changes = None;
         self.source_paths = None;
         self.source_file = None;
+        self.source_folder.clear();
         self.source_generation += 1;
         if self.detail.is_none() {
             self.listing_scroll = self.scroll.offset();
@@ -1776,6 +1780,33 @@ pub(crate) fn publish_sign_in_message(service: bool, window: bool) -> (&'static 
 
 const GENERIC: &str = "Something went wrong. Try again.";
 const SIGNING: &str = "Installing from the Store isn't available in this build.";
+/// One folder of a release's files: its folders, then its files, each by
+/// name. A file carries its index in `paths`.
+fn folder_entries<'a>(paths: &'a [String], folder: &str) -> Vec<(&'a str, Option<usize>)> {
+    let (mut folders, mut files) = (Vec::new(), Vec::new());
+    for (i, path) in paths.iter().enumerate() {
+        let inside = if folder.is_empty() {
+            Some(path.as_str())
+        } else {
+            path.strip_prefix(folder)
+                .and_then(|rest| rest.strip_prefix('/'))
+        };
+        let Some(rest) = inside else { continue };
+        match rest.split_once('/') {
+            Some((name, _)) if folders.contains(&name) => {}
+            Some((name, _)) => folders.push(name),
+            None => files.push((rest, Some(i))),
+        }
+    }
+    folders.sort_by_key(|name| name.to_lowercase());
+    files.sort_by_key(|(name, _)| name.to_lowercase());
+    folders
+        .into_iter()
+        .map(|name| (name, None))
+        .chain(files)
+        .collect()
+}
+
 /// A failed read, as one sentence for the person who asked (v1.2.0 `actionErrorText`).
 fn load_error(error: pm_services::ServiceError) -> String {
     match error.code {
@@ -3866,7 +3897,8 @@ impl StoreWindow {
         let full = permission_lines(&detail.listing.permissions)
             .iter()
             .any(|(_, warn)| *warn);
-        rows.push(
+        let mut facts: Vec<AnyElement> = Vec::new();
+        facts.push(
             self.repo_row(
                 if full {
                     "exclamationmark.shield"
@@ -3880,7 +3912,7 @@ impl StoreWindow {
             .into_any_element(),
         );
         if !detail.contributes.is_empty() {
-            rows.push(
+            facts.push(
                 self.repo_row(
                     "sparkles",
                     c.muted,
@@ -3895,7 +3927,7 @@ impl StoreWindow {
             Compatibility::SupportedLegacy | Compatibility::NativeV4 => "This version of Powermove",
             _ => "A newer version of Powermove",
         };
-        rows.push(
+        facts.push(
             self.repo_row(
                 "checkmark.circle",
                 c.muted,
@@ -3905,13 +3937,13 @@ impl StoreWindow {
             .into_any_element(),
         );
         if let Some(licence) = &listing.licence {
-            rows.push(
+            facts.push(
                 self.repo_row("doc.text", c.muted, "Licence".into(), div().child(licence.clone()))
                     .into_any_element(),
             );
         }
         if let Some(origin) = &listing.forked_from {
-            rows.push(
+            facts.push(
                 self.repo_row(
                     "arrow.triangle.branch",
                     c.muted,
@@ -3923,26 +3955,20 @@ impl StoreWindow {
         }
         if let Some(release) = latest.filter(|r| r.file_count.is_some_and(|n| n > 0)) {
             let id = release.id.clone();
-            let open = self.source_paths.is_some();
-            let label = if open {
-                "Hide Source".into()
-            } else {
-                let count = release.file_count.unwrap_or_default();
-                let noun = if count == 1 { "File" } else { "Files" };
-                format!("Read {count} {noun}")
-            };
-            rows.push(
+            let count = release.file_count.unwrap_or_default();
+            let noun = if count == 1 { "File" } else { "Files" };
+            facts.push(
                 self.repo_row(
                     "chevron.left.forwardslash.chevron.right",
                     c.muted,
                     "Source".into(),
                     self.inline_action(
                         "store-source-toggle",
-                        label,
-                        if open { "chevron.up" } else { "chevron.right" },
+                        format!("Read {count} {noun}"),
+                        "chevron.right",
                         false,
                     )
-                    .on_click(cx.listener(move |v, _, _, cx| v.toggle_source(&id, cx))),
+                    .on_click(cx.listener(move |v, _, _, cx| v.open_source(&id, cx))),
                 )
                 .into_any_element(),
             );
@@ -3951,7 +3977,7 @@ impl StoreWindow {
             && !detail.setup_values.is_empty()
         {
             let declarations = detail.setup_values.clone();
-            rows.push(
+            facts.push(
                 self.repo_row(
                     "slider.horizontal.3",
                     c.muted,
@@ -3964,53 +3990,47 @@ impl StoreWindow {
                 .into_any_element(),
             );
         }
-        let mut table = self.outline_card();
-        for (i, row) in rows.into_iter().enumerate() {
-            if i > 0 {
-                table = table.child(self.kit().separator());
-            }
-            table = table.child(row);
-        }
-        out.push(table.into_any_element());
-        out.extend(
-            self.source_view(listing, latest, cx)
-                .map(IntoElement::into_any_element),
+        // Read N Files turns the facts into the release's files, in place.
+        let body = match (&self.source_paths, latest) {
+            (Some(paths), Some(release)) => self.source_rows(listing, &release.version, paths, cx),
+            _ => facts,
+        };
+        out.push(
+            self.outline_card()
+                .child(self.separated(rows))
+                .child(self.kit().separator())
+                .child(
+                    self.separated(body)
+                        .opacity(self.transitions.swap_opacity(Swap::Rows)),
+                )
+                .into_any_element(),
         );
-        // About reads under the table, in its own card, like a readme.
-        if let Some(about) = detail
-            .about
-            .as_ref()
-            .filter(|about| !about.trim().is_empty() && about.trim() != listing.tagline.trim())
-        {
-            out.push(
-                self.outline_card()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.sm))
-                            .min_h(px(m.form_row))
-                            .px(px(t.space.lg))
-                            .text_role(t, Text::Label)
-                            .child(self.kit().symbol(
-                                "book",
-                                m.symbol_inline,
-                                Weight::Regular,
-                                c.muted,
-                            ))
-                            .child("About"),
-                    )
-                    .child(self.kit().separator())
-                    .child(
-                        div()
-                            .p(px(t.space.xl))
-                            .text_role(t, Text::Reading)
-                            .text_color(rgb(c.text))
-                            .child(about.clone()),
-                    )
-                    .into_any_element(),
-            );
-        }
+        // About reads under the table, in its own card, like a readme; an
+        // open file takes its place.
+        let card = match &self.source_file {
+            Some((path, text)) => Some(self.code_card(path, text, cx)),
+            None => detail
+                .about
+                .as_ref()
+                .filter(|about| !about.trim().is_empty() && about.trim() != listing.tagline.trim())
+                .map(|about| {
+                    self.outline_card()
+                        .debug_selector(|| "store-about".into())
+                        .child(self.card_header("book", "About".into()))
+                        .child(self.kit().separator())
+                        .child(
+                            div()
+                                .p(px(t.space.xl))
+                                .text_role(t, Text::Reading)
+                                .text_color(rgb(c.text))
+                                .child(about.clone()),
+                        )
+                }),
+        };
+        out.extend(card.map(|card| {
+            card.opacity(self.transitions.swap_opacity(Swap::Card))
+                .into_any_element()
+        }));
         vec![
             back.into_any_element(),
             head.into_any_element(),
@@ -4037,6 +4057,29 @@ impl StoreWindow {
             .border_color(rgb(t.colors.hairline))
     }
 
+    /// The listing's table's rows, one hairline between each.
+    fn separated(&self, rows: Vec<AnyElement>) -> Div {
+        let mut list = div().flex().flex_col();
+        for (i, row) in rows.into_iter().enumerate() {
+            if i > 0 {
+                list = list.child(self.kit().separator());
+            }
+            list = list.child(row);
+        }
+        list
+    }
+
+    /// One row of the listing's table, its height and insets.
+    fn table_row(&self) -> Div {
+        let t = &self.tokens;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(t.space.md))
+            .min_h(px(t.metrics.control + t.space.sm))
+            .px(px(t.space.lg))
+    }
+
     /// A row of the listing's table: a symbol and a name, then its value in
     /// the muted ink.
     fn repo_row(
@@ -4048,12 +4091,7 @@ impl StoreWindow {
     ) -> Div {
         let t = &self.tokens;
         let (c, m) = (&t.colors, &t.metrics);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(t.space.md))
-            .min_h(px(m.control + t.space.sm))
-            .px(px(t.space.lg))
+        self.table_row()
             .child(self.kit().symbol(symbol, m.symbol_inline, Weight::Regular, tint))
             .child(
                 div()
@@ -4370,25 +4408,44 @@ impl StoreWindow {
             .children(popover)
     }
 
-    fn toggle_source(&mut self, release: &str, cx: &mut Context<Self>) {
+    /// Shows the release's files in the listing's table.
+    fn open_source(&mut self, release: &str, cx: &mut Context<Self>) {
         self.source_generation += 1;
         let generation = self.source_generation;
-        self.source_file = None;
-        if self.source_paths.take().is_none() {
-            let release = release.to_owned();
-            self.source_paths = Some(Load::Loading);
-            self.run(move |client| {
-                Reply::SourcePaths(
-                    generation,
-                    client
-                        .and_then(|mut c| c.source_paths(&release))
-                        .map_err(load_error),
-                )
-            });
+        let release = release.to_owned();
+        self.source_paths = Some(Load::Loading);
+        self.source_folder.clear();
+        self.transitions.swap(Swap::Rows, &self.tokens);
+        self.run(move |client| {
+            Reply::SourcePaths(
+                generation,
+                client
+                    .and_then(|mut c| c.source_paths(&release))
+                    .map_err(load_error),
+            )
+        });
+        cx.notify();
+    }
+
+    /// Back to the listing's facts, with About under them.
+    fn close_source(&mut self, cx: &mut Context<Self>) {
+        self.source_generation += 1;
+        self.source_paths = None;
+        self.source_folder.clear();
+        self.transitions.swap(Swap::Rows, &self.tokens);
+        if self.source_file.take().is_some() {
+            self.transitions.swap(Swap::Card, &self.tokens);
         }
         cx.notify();
     }
 
+    fn open_source_folder(&mut self, folder: String, cx: &mut Context<Self>) {
+        self.source_folder = folder;
+        self.transitions.swap(Swap::Rows, &self.tokens);
+        cx.notify();
+    }
+
+    /// Opens one of the release's files in place of About.
     fn read_source(
         &mut self,
         listing: &Listing,
@@ -4404,6 +4461,7 @@ impl StoreWindow {
             version.to_owned(),
         );
         self.source_file = Some((path.clone(), Load::Loading));
+        self.transitions.swap(Swap::Card, &self.tokens);
         self.run(move |client| {
             let result = client
                 .and_then(|mut c| c.source_text(&handle, &slug, &version, &path))
@@ -4413,65 +4471,237 @@ impl StoreWindow {
         cx.notify();
     }
 
-    fn source_view(
+    fn close_source_file(&mut self, cx: &mut Context<Self>) {
+        self.source_generation += 1;
+        self.source_file = None;
+        self.transitions.swap(Swap::Card, &self.tokens);
+        cx.notify();
+    }
+
+    /// The table's rows while it shows the release's files: a way back to
+    /// the facts and the folder's path, then its folders and files.
+    fn source_rows(
         &self,
         listing: &Listing,
-        latest: Option<&pm_services::surfaces::store::Release>,
+        version: &str,
+        paths: &Load<Vec<String>>,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let paths = self.source_paths.as_ref()?;
-        let version = &latest?.version;
+    ) -> Vec<AnyElement> {
         let t = &self.tokens;
-        let files =
-            match paths {
-                Load::Loading => self.status("Loading source…"),
-                Load::Failed(error) => self.status(error),
-                Load::Ready(paths) => div().flex().flex_wrap().gap(px(t.space.md)).children(
-                    paths.iter().enumerate().map(|(i, path)| {
-                        let (listing, version, path) =
-                            (listing.clone(), version.clone(), path.clone());
-                        self.link(format!("store-file-{i}"), path.clone())
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.read_source(&listing, &version, path.clone(), cx)
-                            }))
-                    }),
-                ),
+        let (c, m) = (&t.colors, &t.metrics);
+        let back = div()
+            .id("store-source-back")
+            .debug_selector(|| "store-source-back".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.md))
+            .role(Role::Button)
+            .aria_label("Details")
+            .text_color(rgb(c.text))
+            .hover_style(|d| d.opacity(0.75))
+            .child(
+                self.kit()
+                    .symbol("chevron.left", m.symbol_inline, Weight::Regular, c.muted),
+            )
+            .child("Details")
+            .on_click(cx.listener(|v, _, _, cx| v.close_source(cx)));
+        let mut nav = self.table_row().child(back);
+        if !self.source_folder.is_empty() {
+            let folders: Vec<&str> = self.source_folder.split('/').collect();
+            let crumbs = std::iter::once((listing.slug.clone(), String::new())).chain(
+                (1..=folders.len()).map(|n| (folders[n - 1].to_owned(), folders[..n].join("/"))),
+            );
+            let last = folders.len();
+            for (depth, (name, folder)) in crumbs.enumerate() {
+                let id = format!("store-source-crumb-{depth}");
+                let crumb = div()
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(move || id.clone())
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .text_color(rgb(if depth == last { c.text } else { c.muted }))
+                    .hover_style(|d| d.opacity(0.75))
+                    .child(name)
+                    .on_click(
+                        cx.listener(move |v, _, _, cx| v.open_source_folder(folder.clone(), cx)),
+                    );
+                let slash = div().text_color(rgb(c.muted)).child("/");
+                nav = nav.child(slash).child(crumb);
+            }
+        }
+        let mut rows = vec![nav.into_any_element()];
+        let status = |text: &str| {
+            self.table_row()
+                .child(div().w(px(m.symbol_inline)))
+                .child(div().text_color(rgb(c.secondary)).child(text.to_owned()))
+                .into_any_element()
+        };
+        let paths = match paths {
+            Load::Loading => {
+                rows.push(status("Loading files…"));
+                return rows;
+            }
+            Load::Failed(error) => {
+                rows.push(status(error));
+                return rows;
+            }
+            Load::Ready(paths) => paths,
+        };
+        let open = self.source_file.as_ref().map(|(path, _)| path.as_str());
+        for (name, file) in folder_entries(paths, &self.source_folder) {
+            let path = match &self.source_folder {
+                folder if folder.is_empty() => name.to_owned(),
+                folder => format!("{folder}/{name}"),
             };
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(t.space.md))
-                .child(div().text_role(t, Text::Heading).child("Source"))
-                .child(files)
-                .children(self.source_file.as_ref().map(|(path, text)| {
-                    let contents = match text {
-                        Load::Loading => "Loading…",
-                        Load::Failed(error) => error,
-                        Load::Ready(text) => text,
-                    };
+            let id = match file {
+                Some(i) => format!("store-file-{i}"),
+                None => format!("store-folder-{name}"),
+            };
+            let row = self
+                .table_row()
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id.clone())
+                .role(Role::Button)
+                .aria_label(name.to_owned())
+                .hover_style(|d| d.bg(rgb(c.hover)))
+                .when(open == Some(path.as_str()), |d| d.bg(rgb(c.hover)))
+                .child(self.kit().symbol(
+                    if file.is_some() { "doc.text" } else { "folder" },
+                    m.symbol_inline,
+                    Weight::Regular,
+                    c.muted,
+                ))
+                .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(t.space.xs))
-                        .p(px(t.space.md))
-                        .corner(t, t.radius.lg)
-                        .bg(rgb(t.colors.viewer))
-                        .child(
-                            div()
-                                .text_role(t, Text::Caption)
-                                .font_family(pm_design::CODE_FONT)
-                                .text_color(rgb(t.colors.muted))
-                                .child(path.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(pm_design::CODE_FONT)
-                                .child(contents.to_owned()),
-                        )
-                })),
-        )
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(rgb(c.text))
+                        .child(name.to_owned()),
+                );
+            let row = if file.is_some() {
+                let (listing, version) = (listing.clone(), version.to_owned());
+                row.on_click(cx.listener(move |v, _, _, cx| {
+                    v.read_source(&listing, &version, path.clone(), cx)
+                }))
+            } else {
+                row.on_click(cx.listener(move |v, _, _, cx| v.open_source_folder(path.clone(), cx)))
+            };
+            rows.push(row.into_any_element());
+        }
+        rows
     }
+
+    /// An open file in the card under the table: its path over the text,
+    /// numbered by line.
+    fn code_card(&self, path: &str, text: &Load<String>, cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let lines = match text {
+            Load::Ready(text) => Some(text.lines().collect::<Vec<_>>()),
+            _ => None,
+        };
+        let count = lines.as_ref().map(|lines| match lines.len() {
+            1 => "1 line".to_owned(),
+            n => format!("{n} lines"),
+        });
+        let header = self
+            .card_header("doc.text", path.to_owned())
+            .children(count.map(|count| {
+                div()
+                    .flex_none()
+                    .text_role(t, Text::Body)
+                    .font_features(kit::tabular())
+                    .text_color(rgb(c.muted))
+                    .child(count)
+            }))
+            .child(
+                self.kit()
+                    .icon_button("store-source-close", "xmark", "Close File", false)
+                    .debug_selector(|| "store-source-close".into())
+                    .on_click(cx.listener(|v, _, _, cx| v.close_source_file(cx))),
+            );
+        let body = match (lines, text) {
+            (Some(lines), _) => {
+                let numbers = (1..=lines.len())
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let code = lines.join("\n").replace('\t', "    ");
+                div()
+                    .flex()
+                    .py(px(t.space.md))
+                    .text_role(t, Text::Caption)
+                    .child(
+                        div()
+                            .flex_none()
+                            .pl(px(t.space.lg))
+                            .pr(px(t.space.lg))
+                            .text_right()
+                            .font_features(kit::tabular())
+                            .text_color(rgb(c.muted))
+                            .child(numbers),
+                    )
+                    .child(
+                        // Long lines scroll sideways; the page keeps the
+                        // vertical wheel.
+                        div()
+                            .id("store-code-lines")
+                            .debug_selector(|| "store-code-lines".into())
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .pr(px(t.space.lg))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(pm_design::CODE_FONT)
+                                    .whitespace_nowrap()
+                                    .text_color(rgb(c.text))
+                                    .child(code),
+                            ),
+                    )
+            }
+            (None, Load::Failed(error)) => self.card_status(error),
+            _ => self.card_status("Loading file…"),
+        };
+        self.outline_card()
+            .debug_selector(|| "store-code".into())
+            .child(header)
+            .child(self.kit().separator())
+            .child(body)
+    }
+
+    /// A quiet line in a card's body while it loads or when it can't.
+    fn card_status(&self, text: &str) -> Div {
+        let t = &self.tokens;
+        div()
+            .p(px(t.space.xl))
+            .text_color(rgb(t.colors.secondary))
+            .child(text.to_owned())
+    }
+
+    /// A card's header row: a symbol and its title (About, a file's path).
+    fn card_header(&self, symbol: &str, title: String) -> Div {
+        let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(t.space.sm))
+            .min_h(px(m.form_row))
+            .px(px(t.space.lg))
+            .text_role(t, Text::Label)
+            .child(
+                self.kit()
+                    .symbol(symbol, m.symbol_inline, Weight::Regular, c.muted),
+            )
+            .child(div().flex_1().min_w(px(0.)).truncate().child(title))
+    }
+
     fn message_line(&self, cx: &mut Context<Self>) -> Option<Div> {
         let message = self.message.as_deref()?;
         let sign_in = message == crate::publish::SIGN_IN;
@@ -5006,6 +5236,34 @@ mod redesign_tests {
         assert_eq!(short_count(2_400), "2.4k");
         assert_eq!(short_count(1_000), "1k");
     }
+
+    #[::core::prelude::v1::test]
+    fn store_source_folders_list_folders_then_files() {
+        let paths: Vec<String> = [
+            "src/b.ts",
+            "README.md",
+            "src/a/x.glsl",
+            "index.ts",
+            "Assets/i.png",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            folder_entries(&paths, ""),
+            [
+                ("Assets", None),
+                ("src", None),
+                ("index.ts", Some(3)),
+                ("README.md", Some(1))
+            ]
+        );
+        assert_eq!(
+            folder_entries(&paths, "src"),
+            [("a", None), ("b.ts", Some(0))]
+        );
+        assert_eq!(folder_entries(&paths, "src/a"), [("x.glsl", Some(2))]);
+        assert!(folder_entries(&paths, "sr").is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -5053,6 +5311,19 @@ impl StoreWindow {
         self.publishing
             .as_ref()
             .and_then(|p| p.agent_prompt.as_deref())
+    }
+
+    /// The listing's page showing a release's files, in `folder`, with
+    /// `file` (path, text) open.
+    pub(crate) fn store_capture_source(
+        &mut self,
+        paths: Vec<String>,
+        folder: &str,
+        file: Option<(String, String)>,
+    ) {
+        self.source_paths = Some(Load::Ready(paths));
+        self.source_folder = folder.to_owned();
+        self.source_file = file.map(|(path, text)| (path, Load::Ready(text)));
     }
 
     pub(crate) fn store_capture_owner(&mut self, listing: Listing, cx: &mut Context<Self>) {

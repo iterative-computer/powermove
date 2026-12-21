@@ -85,11 +85,38 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     } else {
         "export default function(api: any){api.commands.register({id:'note',label:'Add Shot Note',run(){}});}"
     };
-    vec![
+    let mut files = vec![
         ("manifest.json".into(), manifest.to_string().into_bytes()),
         ("index.ts".into(), source.as_bytes().to_vec()),
-    ]
+    ];
+    if id == "soft-glow" {
+        files.push(("shaders/glow.frag".into(), GLOW_FRAG.as_bytes().to_vec()));
+    }
+    files
 }
+/// A shader in a folder, so the Store page's file list has one to open.
+const GLOW_FRAG: &str = "precision mediump float;
+
+uniform sampler2D u_source;
+uniform float u_amount;
+varying vec2 v_uv;
+
+// Highlights above the knee bloom outwards; the rest passes through.
+const float KNEE = 0.62;
+
+vec3 bloom(vec2 uv) {
+\tvec3 sum = vec3(0.0);
+\tfor (int i = -4; i <= 4; i++) {
+\t\tsum += max(texture2D(u_source, uv + vec2(float(i) * 0.004, 0.0)).rgb - KNEE, 0.0);
+\t}
+\treturn sum / 9.0;
+}
+
+void main() {
+\tvec4 base = texture2D(u_source, v_uv);
+\tgl_FragColor = vec4(base.rgb + bloom(v_uv) * u_amount, base.a);
+}
+";
 fn archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),
@@ -138,8 +165,9 @@ fn signed(release: &Release) -> (SignedRelease, Vec<u8>) {
     )
 }
 fn summary(release: &Release) -> Value {
-    let size = archive(&files(release)).len();
-    json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":3,"sizeBytes":size,"fileCount":2,"yankedAt":null})
+    let files = files(release);
+    let size = archive(&files).len();
+    json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":3,"sizeBytes":size,"fileCount":files.len(),"yankedAt":null})
 }
 fn listing(repo: &str) -> Value {
     let latest = RELEASES.iter().rev().find(|r| r.1 == repo).unwrap();
@@ -542,6 +570,17 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                 return (200, TINY_PNG.to_vec());
             }
             if let Some(rest) = path.strip_prefix("/v1/store/x/fixture/") {
+                // A release's file as text: `<slug>/r/<version>/file/<path>`.
+                if let Some((slug, rest)) = rest.split_once("/r/") {
+                    let file = rest.split_once("/file/").and_then(|(version, file)| {
+                        let release = RELEASES.iter().find(|r| r.2 == slug && r.4 == version)?;
+                        files(release).into_iter().find(|(name, _)| name == file)
+                    });
+                    return file.map_or_else(
+                        || (404, br#"{"error":"not_found"}"#.to_vec()),
+                        |(_, bytes)| (200, bytes),
+                    );
+                }
                 return match all.iter().find(|repo| listing(repo)["slug"] == rest) {
                     Some(repo) => json(detail(repo)),
                     None => (404, br#"{"error":"not_found"}"#.to_vec()),
@@ -556,6 +595,10 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                     json(serde_json::to_value(signed(release).0).unwrap())
                 }
                 Some((release, "tar")) => (200, signed(release).1),
+                Some((release, "tree")) => json(json!({"files": files(release)
+                    .into_iter()
+                    .map(|(path, _)| json!({"path": path}))
+                    .collect::<Vec<_>>()})),
                 _ => (404, br#"{"error":"not_found"}"#.to_vec()),
             }
         }
@@ -806,6 +849,64 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 fn ready<T>(load: &crate::store_window::Load<T>) -> bool {
     matches!(load, crate::store_window::Load::Ready(_))
+}
+
+/// Waits for a worker's answer to put `selector` on screen.
+fn shown(cx: &mut VisualTestContext, selector: &'static str) {
+    let start = Instant::now();
+    while {
+        cx.run_until_parked();
+        cx.debug_bounds(selector).is_none()
+    } {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{selector} never showed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[::core::prelude::v1::test]
+fn store_source_browses_folders_and_opens_files_in_the_page() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (_view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    assert!(cx.debug_bounds("store-about").is_some());
+
+    // Read 3 Files: the facts give way to the release's top folder.
+    click(cx, "store-source-toggle");
+    shown(cx, "store-folder-shaders");
+    assert!(cx.debug_bounds("store-source-toggle").is_none());
+    assert!(cx.debug_bounds("store-file-1").is_some(), "index.ts");
+    let folder = cx.debug_bounds("store-folder-shaders").unwrap();
+    let file = cx.debug_bounds("store-file-1").unwrap();
+    assert!(folder.origin.y < file.origin.y, "folders come first");
+    assert!(cx.debug_bounds("store-file-2").is_none());
+
+    // Into the folder: its path shows beside Details.
+    click(cx, "store-folder-shaders");
+    assert!(cx.debug_bounds("store-source-crumb-1").is_some());
+    assert!(cx.debug_bounds("store-file-1").is_none());
+
+    // A file opens in place of About.
+    click(cx, "store-file-2");
+    shown(cx, "store-code-lines");
+    assert!(cx.debug_bounds("store-about").is_none());
+
+    // Back to the top folder, then Details: the facts and About return.
+    click(cx, "store-source-crumb-0");
+    assert!(cx.debug_bounds("store-file-1").is_some());
+    assert!(
+        cx.debug_bounds("store-code").is_some(),
+        "the file stays open"
+    );
+    click(cx, "store-source-back");
+    assert!(cx.debug_bounds("store-source-toggle").is_some());
+    assert!(cx.debug_bounds("store-code").is_none());
+    assert!(cx.debug_bounds("store-about").is_some());
 }
 
 #[::core::prelude::v1::test]
@@ -1895,6 +1996,31 @@ fn capture_store_redesign() {
                 } else {
                     view.open_detail(item, cx);
                 }
+                view
+            })
+        });
+    }
+
+    let paths: Vec<String> = files(&RELEASES[1])
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    for (name, folder, file) in [
+        ("store-redesign-source", "", None),
+        (
+            "store-redesign-source-file",
+            "shaders",
+            Some(("shaders/glow.frag".to_owned(), GLOW_FRAG.to_owned())),
+        ),
+    ] {
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+                view.store_capture_account();
+                let item =
+                    pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+                view.open_detail(item, cx);
+                view.store_capture_source(paths.clone(), folder, file.clone());
                 view
             })
         });
