@@ -2489,6 +2489,8 @@ impl StoreWindow {
                 "Can’t Reach the Store",
                 "Check your internet connection and try again.",
             )
+            // It leads the page: clear of the rows it sits above.
+            .mb(px(self.tokens.space.lg))
             .child(
                 self.kit()
                     .button("store-retry", "Try Again", Button::Neutral, None, None)
