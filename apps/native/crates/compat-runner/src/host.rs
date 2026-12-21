@@ -447,11 +447,14 @@ pub use pm_runtime_v8::plain_error;
 /// Starts an extension's files once the way a Store install runs them:
 /// in a throwaway kernel and host of their own, confined in the helper,
 /// never in this profile. `Ok` once it started; otherwise why it didn't,
-/// as one plain sentence (the publish check's honest answer).
+/// as one plain sentence (the publish check's honest answer). A v4 surface
+/// only compiles here: `mount` starts it the way the app's panel host does,
+/// given the trial's kernel, this host and its surface record.
 pub fn trial_confined(
     id: &str,
     files: &[(String, Vec<u8>)],
     within: Duration,
+    mount: &dyn Fn(&pm_kernel::KernelHandle, &ExtensionHost, &Value) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     use pm_kernel::{KernelActor, KernelConfig, OpenSource};
     let couldnt = "Powermove couldn’t try it in the sandbox. Try again.";
@@ -509,6 +512,14 @@ pub fn trial_confined(
         }
         thread::sleep(Duration::from_millis(20));
     };
+    let mounted = match &health {
+        Some(health) if health["state"] == "ok" => host
+            .surfaces()
+            .into_iter()
+            .find(|record| record["id"] == id)
+            .map_or(Ok(()), |record| mount(&kernel, &host, &record)),
+        _ => Ok(()),
+    };
     // Its owner thread (and the helper it drove) end before the kernel does.
     let worker = host.worker.take();
     host.close();
@@ -520,7 +531,7 @@ pub fn trial_confined(
         return Err("It didn’t finish starting in the sandbox.".into());
     };
     match health["state"].as_str().unwrap_or_default() {
-        "ok" => Ok(()),
+        "ok" => mounted,
         state => Err(health["error"]
             .as_str()
             .map(plain_error)
@@ -4967,6 +4978,7 @@ mod tests {
                 "synthetic-trial",
                 &files("export default function(api: any){api.commands.register({id:'go',label:'Go',run(){}})}"),
                 within,
+                &|_, _, _| unreachable!("a v3 extension has no surface"),
             ),
             Ok(())
         );
@@ -4975,6 +4987,7 @@ mod tests {
                 "synthetic-trial",
                 &files("export default function(){throw new Error('no project open')}"),
                 within,
+                &|_, _, _| unreachable!("a v3 extension has no surface"),
             ),
             Err("No project open.".into())
         );

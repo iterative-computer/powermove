@@ -40,7 +40,40 @@ pub struct Prepared {
 pub type Trial<'a> = &'a dyn Fn(&str, &[(String, Vec<u8>)]) -> Result<(), String>;
 /// The check as the app runs it.
 pub fn trial(id: &str, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    pm_compat_runner::host::trial_confined(id, files, std::time::Duration::from_secs(20))
+    let within = std::time::Duration::from_secs(20);
+    pm_compat_runner::host::trial_confined(id, files, within, &|kernel, host, record| {
+        mount_trial(kernel, host, record, within)
+    })
+}
+/// A v4 surface starts in a throwaway panel host, confined as the app
+/// mounts a Store install: its `activate` runs, and a throw is the answer.
+fn mount_trial(
+    kernel: &pm_kernel::KernelHandle,
+    host: &pm_compat_runner::host::ExtensionHost,
+    record: &Value,
+    within: std::time::Duration,
+) -> Result<(), String> {
+    use pm_compat_runner::host::plain_error;
+    let couldnt = "Powermove couldn’t try it in the sandbox. Try again.";
+    let id = record["id"].as_str().unwrap_or_default();
+    let panels =
+        pm_builtins::Builtins::new(kernel.clone(), "trial", || {}).map_err(|_| couldnt.to_owned())?;
+    panels.confine_store(host.store_admission());
+    let ticket = panels
+        .mount_extension(id, &record["graph"], None)
+        .map_err(|error| plain_error(&format!("{error:?}")))?;
+    let deadline = std::time::Instant::now() + within;
+    let result = loop {
+        if let Some(result) = ticket.try_take() {
+            break result.map(|_| ()).map_err(|error| plain_error(&format!("{error:?}")));
+        }
+        if std::time::Instant::now() >= deadline {
+            break Err("It didn’t finish starting in the sandbox.".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    panels.unmount_extension(id);
+    result
 }
 /// The frozen release a confirmation names.
 pub struct Frozen {
@@ -1081,6 +1114,30 @@ fn existing_repo(detail: &Value, record: &Value) -> (String, Option<String>) {
 }
 
 /// Publishing, the Store's reads and the installer read a version by one rule.
+/// A v4 extension only compiles in the compat host: the check mounts its
+/// surface confined, so one whose `activate` throws fails with its reason.
+#[test]
+fn the_publish_check_starts_a_v4_extension_and_says_why_it_failed() {
+    let files = |activate: &str| {
+        vec![
+            (
+                "manifest.json".to_owned(),
+                br#"{"id":"synthetic-v4-trial","name":"Trial","version":"1.0.0","apiVersion":4,"entry":"index.tsx","contributes":["panels"],"permissions":[]}"#
+                    .to_vec(),
+            ),
+            (
+                "index.tsx".to_owned(),
+                format!("export function activate(){{{activate}}}\nexport function view(){{return <text>Trial</text>;}}")
+                    .into_bytes(),
+            ),
+        ]
+    };
+    assert_eq!(trial("synthetic-v4-trial", &files("")), Ok(()));
+    assert_eq!(
+        trial("synthetic-v4-trial", &files("throw new Error('Open a project first.')")),
+        Err("Open a project first.".into())
+    );
+}
 #[test]
 fn every_release_version_is_read_by_one_rule() {
     for version in [
