@@ -6131,6 +6131,14 @@ impl StoreWindow {
         self.publishing = Some(PublishPage::fixture(&self.services.profile, failed, progress));
     }
 
+    /// The publish fixture's code loads more code at `places` at run time.
+    pub(crate) fn store_capture_dynamic_imports(&mut self, places: &[&str]) {
+        let prepared = self.publishing.as_mut().and_then(|p| p.prepared.as_mut());
+        if let Some(prepared) = prepared.and_then(std::sync::Arc::get_mut) {
+            prepared.plan.dynamic_imports = places.iter().map(|p| (*p).to_owned()).collect();
+        }
+    }
+
     pub(crate) fn store_capture_publish_agent(
         &mut self,
         view: Entity<crate::v4_view::SurfaceView>,

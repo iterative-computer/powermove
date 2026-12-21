@@ -288,6 +288,7 @@ fn read_folder(root: &File) -> Result<Vec<Input>, String> {
 struct Checks {
     blocked: Vec<Value>,
     permissions: Vec<Value>,
+    dynamic: Vec<String>,
     waivable: Vec<Finding>,
     reasons: Vec<(String, String)>,
 }
@@ -309,6 +310,10 @@ fn check(inputs: &[Input], manifest: &Value) -> Checks {
         permissions: publish_tree::permission_findings(&texts, manifest)
             .into_iter()
             .map(|(path, line, needs, text)| json!({"path":path,"line":line,"needs":needs,"text":text}))
+            .collect(),
+        dynamic: publish_tree::dynamic_imports(&texts)
+            .into_iter()
+            .map(|(path, line)| format!("{path}:{line}"))
             .collect(),
         waivable: secrets
             .iter()
@@ -462,6 +467,7 @@ pub fn prepare(
         },
         blocked_findings: checks.blocked,
         permission_findings: checks.permissions,
+        dynamic_imports: checks.dynamic,
         waivable_findings: checks.waivable,
         sandbox: if full_access {
             SandboxState::FullAccess
@@ -736,6 +742,7 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
     let mut plan = prepared.plan.clone();
     plan.blocked_findings = checks.blocked;
     plan.permission_findings = checks.permissions;
+    plan.dynamic_imports = checks.dynamic;
     if let Some(problem) = plan_problem(&plan) {
         return Err(problem);
     }
@@ -1600,6 +1607,7 @@ pub(crate) fn store_publish_fixture(profile: &Path, needs_fix: bool) -> Prepared
         } else {
             vec![]
         },
+        dynamic_imports: vec![],
         waivable_findings: vec![],
         sandbox: if needs_fix {
             SandboxState::Failed

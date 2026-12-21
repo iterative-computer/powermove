@@ -2930,6 +2930,25 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
     assert!(cx.debug_bounds("store-publish-issues").is_some());
 }
 
+/// Code loaded at run time is named under the checks as a note: the checks
+/// still pass and publishing stays open.
+#[::core::prelude::v1::test]
+fn publish_notes_code_loaded_at_run_time_without_failing_a_check() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, false));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
+    view.update(cx, |v, cx| {
+        v.store_capture_publish(false, false);
+        v.store_capture_dynamic_imports(&["index.ts:4", "panel.ts:9"]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-publish-dynamic-imports").is_some());
+    assert!(cx.debug_bounds("store-publish-check-Access").is_some());
+    assert!(cx.debug_bounds("store-publish-issues").is_none());
+}
+
 /// An original and its fork share an extension id: the fork's listing isn't
 /// "Installed" because the original is, Get asks before replacing it, and
 /// the original's history stays in History.

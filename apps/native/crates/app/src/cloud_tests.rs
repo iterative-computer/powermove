@@ -667,6 +667,22 @@ fn a_fork_published_at_its_originals_version_keeps_its_edits_through_the_origina
     assert!(manifest.contains("1.1.0"), "{manifest}");
 }
 
+/// The publish scan names code loaded at run time apart from the checks: it
+/// is out of the scan's reach, so it is said, but it blocks nothing.
+#[test]
+fn a_dynamic_import_is_named_and_does_not_block_publishing() {
+    let (mut s, profile) = maker();
+    std::fs::write(
+        profile.join("extensions/my-glow/src/index.ts"),
+        "export default async function () {\n  await import('./more.js');\n}\n",
+    )
+    .unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap();
+    assert_eq!(prepared.plan.dynamic_imports, ["src/index.ts:2"]);
+    assert_eq!(crate::publish::plan_problem(&prepared.plan), None);
+    publish(&mut s, &profile, "0.9.0").unwrap();
+}
+
 /// Publishes `prepared` as `version` the way the sheet and confirmation do.
 fn finish(
     s: &mut Setup,
