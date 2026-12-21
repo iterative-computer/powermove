@@ -52,6 +52,12 @@ export const Store = {
   ReleaseById: { Req: Req(ReleaseId), Res: releaseWithCoordinate },
   TreeById: { Req: Req(ReleaseId), Res: TreeDto },
   TarById: { Req: Req(ReleaseId), Res: z.instanceof(Uint8Array) },
+  /**
+   * Every git object of a release, `application/x-powermove-objects`: one frame per object, a 20-byte raw SHA-1,
+   * a u32 big-endian length, then that many bytes of the loose object as stored (zlib of "type size\0body").
+   * The commit comes first, then trees, then blobs. Headers: `X-Commit-Sha`, `X-Tree-Sha`.
+   */
+  ObjectsById: { Req: Req(ReleaseId), Res: z.instanceof(Uint8Array) },
   Compare: { Req: Req(Empty, z.object({ base: Uuid, head: Uuid })), Res: CompareDto },
   Versions: { Req: Req(Empty, Empty, z.object({ items: z.array(z.object({ repoId: Uuid, releaseId: Uuid })).max(200) })), Res: z.object({ items: z.array(z.object({ repoId: Uuid, state: z.enum(['ok', 'hidden', 'removed', 'tombstoned']), ownerPublisherId: Uuid.nullable(), current: z.object({ yanked: z.boolean() }), latest: z.object({ releaseId: Uuid, version: Version, treeSha: Sha1, tarSha256: z.string().regex(/^[a-f0-9]{64}$/), apiVersion: z.number().int().positive() }).nullable(), handle: Handle.nullable(), slug: Slug.nullable() })) }) },
   Icon: { Req: Req(z.object({ key: z.string() })), Res: z.instanceof(Uint8Array) },

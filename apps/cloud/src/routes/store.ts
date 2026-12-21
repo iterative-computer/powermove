@@ -1,14 +1,14 @@
 import { Hono } from 'hono';
 import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import { ApiError, Category, Store } from '@powermove/registry/wire';
-import { decodeLoose, hashObject } from '@powermove/registry/git';
+import { decodeLoose, hashObject, hexToBytes, parseCommit, parseTree } from '@powermove/registry/git';
 import { diffTrees } from '@powermove/registry/diff';
 import { normalizePath, SnapshotError } from '@powermove/registry/snapshot';
 import { REGISTRY_LIMITS } from '@powermove/registry/limits';
 import type { Context } from 'hono';
 import type { Env } from '../env';
 import type { Db } from '../db/client';
-import { extensions, featured, publishers, releases, repos } from '../db/schema';
+import { extensions, featured, objects, publishers, releaseObjects, releases, repos } from '../db/schema';
 import { lineageFor, toDetail, toListing, toRelease } from '../dto';
 import { canBrowse, canReadFiles, canViewDetail, updateOffered, type Viewer } from '../lifecycle';
 type Repo = typeof repos.$inferSelect;
@@ -136,6 +136,112 @@ async function tar(c: Context<Env>, release: Release, slug: string, ownerOnly: b
       'Cache-Control': ownerOnly ? 'private, no-store' : 'public, max-age=300',
       ...(!ownerOnly ? { 'ETag': `"${release.tarSha256}"` } : {}),
       'Content-Disposition': `attachment; filename="${slug}-${release.version}.tar.gz"`,
+    },
+  });
+}
+// Publish walks at most files * 2 + 1 tree entries under the root tree, plus the commit.
+const maxObjects = REGISTRY_LIMITS.files * 2 + 3;
+const maxStored = REGISTRY_LIMITS.fileBytes + 65536;
+// The tree budget plus trees, the commit and deflate overhead.
+const maxStoredTotal = REGISTRY_LIMITS.treeBytes + 1024 * 1024;
+const broken = () => new ApiError({ error: 'internal' });
+/** Commit, then trees, then blobs: by sha from `release_objects`, in walk order when a release has no rows. */
+async function releaseShas(c: Context<Env>, release: Release) {
+  const rows = await c.var.data.db.select({ sha: releaseObjects.sha }).from(releaseObjects)
+    .innerJoin(objects, eq(objects.sha, releaseObjects.sha)).where(eq(releaseObjects.releaseId, release.id))
+    .orderBy(sql`case ${objects.type} when 'commit' then 0 when 'tree' then 1 else 2 end`, asc(releaseObjects.sha));
+  if (rows.length) {
+    return rows.map((row) => row.sha);
+  }
+  const load = async (sha: string, type: 'commit' | 'tree') => {
+    const object = await c.env.OBJECTS.get(`objects/${sha}`);
+    const decoded = object && await decodeLoose(new Uint8Array(await object.arrayBuffer()), maxStored);
+    if (decoded?.type !== type || await hashObject(type, decoded.body) !== sha) {
+      throw broken();
+    }
+    return decoded.body;
+  };
+  try {
+    const commit = parseCommit(await load(release.commitSha, 'commit'));
+    if (commit.tree !== release.treeSha) {
+      throw broken();
+    }
+    const trees = new Set([commit.tree]), blobs = new Set<string>();
+    for (const sha of trees) {
+      for (const entry of parseTree(await load(sha, 'tree'))) {
+        (entry.mode === '40000' ? trees : blobs).add(entry.sha);
+        if (trees.size + blobs.size >= maxObjects) {
+          throw broken();
+        }
+      }
+    }
+    return [release.commitSha, ...trees, ...blobs];
+  } catch {
+    throw broken();
+  }
+}
+async function* frames(bucket: R2Bucket, shas: string[]) {
+  for (const sha of shas) {
+    const object = await bucket.get(`objects/${sha}`);
+    if (!object) {
+      throw new Error(`object ${sha} disappeared`);
+    }
+    const header = new Uint8Array(24);
+    header.set(hexToBytes(sha));
+    new DataView(header.buffer).setUint32(20, object.size);
+    yield header;
+    const reader = object.body.getReader();
+    let read = 0;
+    try {
+      for (let next = await reader.read(); !next.done; next = await reader.read()) {
+        const chunk: Uint8Array = next.value;
+        read += chunk.byteLength;
+        yield chunk;
+      }
+    } finally {
+      // No-op after the body ends; releases the R2 body when the client goes away mid-object.
+      await reader.cancel().catch(() => undefined);
+    }
+    if (read !== object.size) {
+      throw new Error(`object ${sha} is ${read} bytes, not ${object.size}`);
+    }
+  }
+}
+async function objectStream(c: Context<Env>, release: Release, ownerOnly: boolean) {
+  const shas = await releaseShas(c, release);
+  if (shas.length > maxObjects) {
+    throw broken();
+  }
+  // Check every object before the 200: a failure mid-stream can only cut the body short.
+  let total = 0;
+  for (let i = 0; i < shas.length; i += 8) {
+    for (const head of await Promise.all(shas.slice(i, i + 8).map((sha) => c.env.OBJECTS.head(`objects/${sha}`)))) {
+      if (!head || head.size > maxStored || (total += head.size) > maxStoredTotal) {
+        throw broken();
+      }
+    }
+  }
+  const source = frames(c.env.OBJECTS, shas);
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await source.next();
+      if (next.done) {
+        controller.close();
+      } else {
+        controller.enqueue(next.value);
+      }
+    },
+    async cancel() {
+      await source.return(undefined);
+    },
+  });
+  return new Response(body, {
+    headers: {
+      'Content-Type': 'application/x-powermove-objects',
+      'X-Commit-Sha': release.commitSha,
+      'X-Tree-Sha': release.treeSha,
+      'Cache-Control': ownerOnly ? 'private, no-store' : 'public, max-age=300',
+      ...(!ownerOnly ? { 'ETag': `"${release.commitSha}"` } : {}),
     },
   });
 }
@@ -318,6 +424,11 @@ export const storeRoutes = new Hono<Env>()
     const { releaseId } = Store.TarById.Req.shape.params.parse(c.req.param());
     const row = await releaseById(c.var.data.db, releaseId, await viewer(c));
     return tar(c, row.release, row.repo.slug, row.repo.moderation === 'hidden');
+  })
+  .get('/releases/:releaseId/objects', async (c) => {
+    const { releaseId } = Store.ObjectsById.Req.shape.params.parse(c.req.param());
+    const row = await releaseById(c.var.data.db, releaseId, await viewer(c));
+    return objectStream(c, row.release, row.repo.moderation === 'hidden');
   })
   .get('/compare', async (c) => {
     const { base, head } = Store.Compare.Req.shape.query.parse(c.req.query());
