@@ -245,6 +245,8 @@ fn listing_pick(listing: &Listing) -> Option<Pick> {
         version: version.clone(),
         name: listing.name.clone(),
         permissions: Some(listing.permissions.clone()),
+        handle: Some(listing.handle.clone()),
+        replace: false,
     })
 }
 
@@ -314,6 +316,8 @@ impl Installed {
             version: version.clone(),
             name: self.name.clone(),
             permissions: self.update_facts.shown.clone(),
+            handle: None,
+            replace: false,
         })
     }
 
@@ -371,6 +375,11 @@ pub struct Pick {
     /// The access the page listed for this release (`None`: it couldn't
     /// say). Installing consents to exactly these.
     pub permissions: Option<Vec<String>>,
+    /// The listing's publisher, as people see it (`@handle`).
+    pub handle: Option<String>,
+    /// The person agreed to replace another listing's install of the same
+    /// extension (an original and its fork).
+    pub replace: bool,
 }
 /// An extension made on this Mac (no Store marker): it can be published.
 #[derive(Clone, Debug, PartialEq)]
@@ -438,6 +447,9 @@ pub struct StoreWindow {
     /// Opened by a click, Return or Space: it stays until pressed again
     /// or Escape.
     trust_info_pinned: bool,
+    /// Where the Safety row's info button was drawn: a press there is its
+    /// own toggle, not a click outside the popover.
+    trust_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     source_paths: Option<Load<Vec<String>>>,
     source_file: Option<(String, Load<String>)>,
     /// The last release whose files were read, by id: read once per release.
@@ -489,6 +501,9 @@ pub struct StoreWindow {
     /// The Library's own loads: a later load's answer wins.
     library_generation: u64,
     checking_updates: bool,
+    /// The Library's last check couldn't reach the Store: Updates and Made
+    /// by You show the offline state with Try Again, never "up to date".
+    store_unreachable: bool,
     dismissed_updates: HashSet<(String, Option<String>)>,
     tx: async_channel::Sender<Reply>,
     /// A Library card's open "…" menu (v1.2.0's card menu), each card's
@@ -563,6 +578,7 @@ impl StoreWindow {
             show_versions: false,
             show_trust_info: false,
             trust_info_pinned: false,
+            trust_anchor: Rc::default(),
             source_paths: None,
             source_file: None,
             source_release: None,
@@ -601,6 +617,7 @@ impl StoreWindow {
             shelves_generation: 0,
             library_generation: 0,
             checking_updates: false,
+            store_unreachable: false,
             dismissed_updates: HashSet::new(),
             tx,
             card_menu: None,
@@ -794,6 +811,9 @@ impl StoreWindow {
         let generation = self.library_generation;
         let profile = self.services.profile.clone();
         let tx = self.tx.clone();
+        // Updates and Made by You say when the Store can't be reached, even
+        // with nothing installed from it to ask about.
+        let probe = matches!(self.page, Page::Updates | Page::MadeByYou);
         self.run(move |client| {
             let mut installed = scan(&profile);
             let yours = yours(&profile);
@@ -819,7 +839,13 @@ impl StoreWindow {
             let checked = client
                 .as_mut()
                 .map_err(|error| pm_services::ServiceError::message(error.code, error.to_string()))
-                .and_then(|c| c.versions(&releases));
+                .and_then(|c| {
+                    if releases.is_empty() && probe {
+                        c.browse().map(|_| Vec::new())
+                    } else {
+                        c.versions(&releases)
+                    }
+                });
             let note = match checked {
                 Ok(versions) => {
                     for version in versions {
@@ -873,6 +899,18 @@ impl StoreWindow {
         });
         self.transitions
             .navigate(0., self.tokens.accessibility.reduce_motion);
+        // A search is the catalogue's: another page clears it rather than
+        // keep text in the field that the page doesn't filter by.
+        let searched = page != Page::Extensions && !self.query.is_empty();
+        if searched {
+            self.query.clear();
+            if let Some(field) = &self.search {
+                field.read(cx).clear_search();
+            }
+        }
+        // Back on the catalogue from another page: what was published
+        // meanwhile shows without searching first.
+        let returning = page == Page::Extensions && self.page != Page::Extensions;
         self.page = page;
         self.just_published = None;
         self.generation += 1;
@@ -884,6 +922,9 @@ impl StoreWindow {
         // agent's edit, a delete in Settings): its pages read it again.
         if page != Page::Extensions && self.busy.is_none() {
             self.load_library();
+        }
+        if searched || returning {
+            self.load_catalog();
         }
         cx.notify();
     }
@@ -1006,20 +1047,27 @@ impl StoreWindow {
             .iter()
             .find(|i| i.repo.as_deref() == Some(listing.repo_id.as_str()))
     }
-    /// A Store install on this Mac sharing this listing's extension id (`slug`).
-    fn installed_same_id(&self, listing: &Listing) -> Option<&Installed> {
+    /// The Store install another listing put here under the same extension
+    /// id (an original and its fork share one): installing `pick` replaces it.
+    fn is_store_install(&self, id: &str) -> bool {
+        matches!(&self.library, Load::Ready(items) if items.iter().any(|i| i.id == id))
+    }
+    fn replaced_by(&self, pick: &Pick) -> Option<&Installed> {
         let Load::Ready(items) = &self.library else {
             return None;
         };
-        items.iter().find(|i| i.id == listing.slug)
+        items
+            .iter()
+            .find(|i| i.id == pick.extension && i.repo.as_deref() != Some(pick.repo.as_str()))
     }
-    /// A local extension on this Mac (outside the Store) matching this listing's
-    /// extension id or published coordinate.
+    /// The extension made on this Mac this listing was published from (by
+    /// its coordinate). One that only shares the id is another extension:
+    /// the listing isn't installed.
     fn local_installed(&self, listing: &Listing) -> Option<&Yours> {
-        let coordinate = format!("{}/{}", listing.handle, listing.slug);
+        let coordinate = listing.coordinate();
         self.yours
             .iter()
-            .find(|y| y.id == listing.slug || y.coordinate.as_deref() == Some(coordinate.as_str()))
+            .find(|y| y.coordinate.as_deref() == Some(coordinate.as_str()))
     }
     /// The detail page's primary action, by the shipped precedence.
     pub fn action(&self, detail: &Detail) -> DetailAction {
@@ -1045,9 +1093,7 @@ impl StoreWindow {
                 publish: None,
             })
             .or_else(|| {
-                (self.installed_same_id(listing).is_some()
-                    || self.local_installed(listing).is_some())
-                .then(|| ItemFacts {
+                self.local_installed(listing).is_some().then(|| ItemFacts {
                     group: ItemGroup::Store,
                     health: Health::Ready,
                     enabled: true,
@@ -1093,17 +1139,31 @@ impl StoreWindow {
                 return;
             }
         } else {
-            if self.yours.iter().any(|y| y.id == pick.extension) {
-                self.message = Some(
-                    "This extension is already installed locally. Delete it in Settings › Extensions before installing from the Store.".into(),
-                );
+            if let Some(local) = self
+                .yours
+                .iter()
+                .find(|y| y.id == pick.extension && !self.is_store_install(&y.id))
+            {
+                self.message = Some(local_clash_text(&pick.name, &local.name));
                 cx.notify();
                 return;
             }
-            if matches!(
-                &self.library,
-                Load::Ready(items) if items.iter().any(|i| i.id == pick.extension)
-            ) {
+            let replacing = self.replaced_by(&pick).is_some();
+            if replacing && !pick.replace {
+                // Asked first (`consent_then_install`): never replaced unasked.
+                self.message = Some(format!(
+                    "Another {} is installed. Open its page to replace it.",
+                    pick.name
+                ));
+                cx.notify();
+                return;
+            }
+            if !replacing
+                && matches!(
+                    &self.library,
+                    Load::Ready(items) if items.iter().any(|i| i.id == pick.extension)
+                )
+            {
                 self.message = Some(format!("{} is already installed.", pick.name));
                 cx.notify();
                 return;
@@ -1125,6 +1185,11 @@ impl StoreWindow {
                         || crate::publish::trust_store_extension(&profile, &pick.extension)
                             .is_ok();
                     let mut said = installed_text(&pick.name, updating, &edits);
+                    if pick.replace
+                        && let Some(handle) = &pick.handle
+                    {
+                        said = format!("{} by @{handle} is installed.", pick.name);
+                    }
                     if !trusted {
                         said.push_str(" Allow full access from Installed to start it.");
                     }
@@ -1331,10 +1396,13 @@ impl StoreWindow {
                 }
                 if checked {
                     self.checking_updates = false;
+                    self.store_unreachable = note.is_some();
                 }
                 self.library = Load::Ready(items);
                 self.yours = yours;
-                if note.is_some() && matches!(self.page, Page::Installed | Page::Updates) {
+                // Updates and Made by You show the offline state in the page;
+                // Installed works offline, and says so once.
+                if note.is_some() && self.page == Page::Installed {
                     self.message = note;
                 }
             }
@@ -1895,6 +1963,47 @@ fn installed_text(name: &str, updating: bool, edits: &Edits) -> String {
             )
         }
     }
+}
+
+/// Installing a listing over another listing's install of the same
+/// extension (an original and its fork): who each is, and that the edits
+/// made to the one installed stay in its History.
+pub(crate) fn replace_words(
+    name: &str,
+    old_handle: Option<&str>,
+    new_handle: Option<&str>,
+) -> (String, String) {
+    let old = old_handle.map_or_else(|| name.to_owned(), |h| format!("{name} by @{h}"));
+    let new = new_handle.map_or_else(|| "this version".to_owned(), |h| format!("@{h}’s version"));
+    (
+        format!("Replace {old} with {new}?"),
+        "Only one of them can be installed. Your edits to the one you have stay in its History, there if you install it again.".to_owned(),
+    )
+}
+/// Installing a listing whose extension shares its id with one made on
+/// this Mac: it would replace that one, which is never done unasked.
+pub(crate) fn local_clash_text(name: &str, local: &str) -> String {
+    format!(
+        "{name} can’t be installed beside the {local} you made on this Mac. Delete yours in Settings › Extensions first."
+    )
+}
+/// "Forked from" as people read it: the original's name (the link to its
+/// page) and "by @handle (version)", never its `handle/slug`. The name is
+/// the original listing's when this window has seen it, else the fork's
+/// own (a fork keeps its original's name unless renamed).
+pub(crate) fn fork_origin_words(
+    origin: &pm_services::surfaces::store::ForkOrigin,
+    known: &[Listing],
+    fork_name: &str,
+) -> (String, String) {
+    let name = known
+        .iter()
+        .find(|listing| listing.repo_id == origin.repo_id)
+        .map(|listing| listing.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(fork_name.trim())
+        .to_owned();
+    (name, format!("by @{} ({})", origin.handle, origin.version))
 }
 
 fn now_seconds() -> u64 {
@@ -2643,7 +2752,7 @@ impl StoreWindow {
                     })
                 },
             )
-            .on_click(cx.listener(move |v, _, _, cx| {
+            .on_click(cx.listener(move |v, _, window, cx| {
                 cx.stop_propagation();
                 if v.busy.is_some() || !action.enabled() {
                     return;
@@ -2653,7 +2762,8 @@ impl StoreWindow {
                         if let Some(pick) = listing_pick(&item)
                             .filter(|_| v.services.source.is_some() && item.permissions.is_empty())
                         {
-                            v.install(pick, cx);
+                            // Asks first when it replaces another listing's install.
+                            v.consent_then_install(pick, None, window, cx);
                         } else {
                             v.open_detail(item.clone(), cx);
                         }
@@ -3399,6 +3509,44 @@ impl StoreWindow {
         cx: &mut Context<Self>,
     ) {
         use crate::alert::{Alert, Button};
+        if !pick.replace
+            && let Some(old) = self.replaced_by(&pick)
+            && let Some(owner) = pm_shell::appkit::ns_window(window)
+        {
+            let old_handle = old.repo.as_deref().and_then(|repo| {
+                self.known_listings()
+                    .into_iter()
+                    .find(|l| l.repo_id == repo)
+                    .map(|l| l.handle)
+            });
+            let (title, body) =
+                replace_words(&old.name, old_handle.as_deref(), pick.handle.as_deref());
+            let rx = Alert::new(
+                title,
+                body,
+                vec![
+                    Button::new("Cancel", false).default().cancel(),
+                    Button::new("Replace", true),
+                ],
+            )
+            .sheet(&owner);
+            let window = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                if rx.recv().await == Ok(Some(true)) {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            let pick = Pick {
+                                replace: true,
+                                ..pick
+                            };
+                            v.consent_then_install(pick, set_up, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
         let asks = pick.permissions.clone().unwrap_or_default();
         let owner = pm_shell::appkit::ns_window(window);
         let (Some(owner), false) = (owner, asks.is_empty()) else {
@@ -3523,7 +3671,14 @@ impl StoreWindow {
 
     fn updates_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let items: Vec<_> = self.waiting_updates().collect();
+        // One offline pattern on every page: the state with Try Again,
+        // under whatever was already shown; never "up to date".
+        let offline = (self.store_unreachable && !self.checking_updates)
+            .then(|| self.load_failed(cx).into_any_element());
         if items.is_empty() {
+            if let Some(offline) = offline {
+                return vec![offline];
+            }
             return vec![
                 self.status(if self.checking_updates {
                     "Checking for updates…"
@@ -3542,6 +3697,9 @@ impl StoreWindow {
                 .children(items.into_iter().map(|item| self.update_card(item, cx)))
                 .into_any_element(),
         ]
+        .into_iter()
+        .chain(offline)
+        .collect()
     }
 
     fn update_card(&self, item: &Installed, cx: &mut Context<Self>) -> Div {
@@ -3895,11 +4053,12 @@ impl StoreWindow {
                         )
                 }),
             );
-        vec![
-            rows.into_any_element(),
-            drop.into_any_element(),
-            steps.into_any_element(),
-        ]
+        let offline = (self.store_unreachable && !self.checking_updates)
+            .then(|| self.load_failed(cx).into_any_element());
+        std::iter::once(rows.into_any_element())
+            .chain(offline)
+            .chain([drop.into_any_element(), steps.into_any_element()])
+            .collect()
     }
 
     fn choose_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -4058,10 +4217,7 @@ impl StoreWindow {
             return vec![back.into_any_element(), owner_view.into_any_element()];
         }
         let action = self.action(detail);
-        let installed = self
-            .installed(listing)
-            .or_else(|| self.installed_same_id(listing))
-            .cloned();
+        let installed = self.installed(listing).cloned();
         let primary = matches!(
             action,
             DetailAction::Install | DetailAction::InstallAndSetUp | DetailAction::Update
@@ -4344,12 +4500,25 @@ impl StoreWindow {
             );
         }
         if let Some(origin) = &listing.forked_from {
+            let (name, by) = fork_origin_words(origin, &self.known_listings(), &listing.name);
+            let coordinate = format!("{}/{}", origin.handle, origin.slug);
             facts.push(
                 self.repo_row(
                     "arrow.triangle.branch",
                     c.muted,
                     "Forked from".into(),
-                    div().child(format!("{}/{} {}", origin.handle, origin.slug, origin.version)),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_baseline()
+                        .gap(px(t.space.xs))
+                        .child(
+                            self.link("store-forked-from", name)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.open_owner(&coordinate, cx)
+                                })),
+                        )
+                        .child(by),
                 )
                 .into_any_element(),
             );
@@ -4623,10 +4792,7 @@ impl StoreWindow {
             return;
         }
         let listing = &detail.listing;
-        let installed = self
-            .installed(listing)
-            .or_else(|| self.installed_same_id(listing))
-            .cloned();
+        let installed = self.installed(listing).cloned();
         match action {
             DetailAction::SetUp => {
                 if let Some(item) = installed {
@@ -4770,7 +4936,20 @@ impl StoreWindow {
                 .corner(t, t.radius.xl)
                 .text_left()
                 .children(lines.into_iter().map(|sentence| div().child(sentence)))
-                .child(div().text_color(rgb(c.muted)).child(checked));
+                .child(div().text_color(rgb(c.muted)).child(checked))
+                // A click anywhere else closes a pinned popover; one on the
+                // info button (hovered) is that button's own toggle.
+                .on_mouse_down_out(cx.listener(|v, event: &MouseDownEvent, _, cx| {
+                    let on_button = v
+                        .trust_anchor
+                        .borrow()
+                        .is_some_and(|b| b.contains(&event.position));
+                    if v.trust_info_pinned && !on_button {
+                        v.trust_info_pinned = false;
+                        v.show_trust_info = false;
+                        cx.notify();
+                    }
+                }));
             div()
                 .absolute()
                 .left(px(0.))
@@ -4799,6 +4978,16 @@ impl StoreWindow {
                     )
                     .size(px(t.metrics.symbol_inline + t.space.xs * 2.))
                     .p(px(0.))
+                    .child({
+                        let anchor = self.trust_anchor.clone();
+                        canvas(
+                            move |bounds, _, _| *anchor.borrow_mut() = Some(bounds),
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                    })
                     .debug_selector(|| "store-trust-info".into())
                     .aria_label("Extension permissions")
                     .aria_description(description)
@@ -5613,6 +5802,53 @@ fn cached_shelves(profile: &std::path::Path) -> Option<Vec<Shelf>> {
         ))
     }));
     (!shelves.is_empty()).then_some(shelves)
+}
+
+#[cfg(test)]
+mod final_polish_tests {
+    use super::*;
+    fn listing(repo: &str, name: &str, latest: Option<&str>) -> Listing {
+        Listing::from_value(&json!({
+            "repoId": repo, "owner": {"handle": "mara"}, "slug": "shot-notes", "name": name,
+            "latest": latest.map(|id| json!({"id": id, "version": "1.0.2"})),
+        }))
+        .unwrap()
+    }
+    #[::core::prelude::v1::test]
+    fn forked_from_names_the_original_and_its_publisher_not_its_slug() {
+        let origin = pm_services::surfaces::store::ForkOrigin {
+            repo_id: "orig".into(),
+            release_id: "r1".into(),
+            handle: "mara".into(),
+            slug: "shot-notes".into(),
+            version: "1.0.2".into(),
+        };
+        let known = [listing("orig", "Shot Notes", None)];
+        let (name, by) = fork_origin_words(&origin, &known, "My Notes");
+        assert_eq!(format!("{name} {by}"), "Shot Notes by @mara (1.0.2)");
+        // Not seen here: the fork's own name, never the slug.
+        let (name, _) = fork_origin_words(&origin, &[], "Shot Notes");
+        assert_eq!(name, "Shot Notes");
+    }
+    #[::core::prelude::v1::test]
+    fn an_owner_page_missing_its_live_version_is_a_failed_refresh() {
+        let detail = |latest: Option<&str>, releases: Vec<Value>| {
+            let mut value = serde_json::to_value(json!({
+                "repoId": "r", "owner": {"handle": "mara"}, "slug": "shot-notes", "name": "Shot Notes",
+                "latest": latest.map(|id| json!({"id": id, "version": "1.0.3"})),
+            }))
+            .unwrap();
+            value["releases"] = json!(releases);
+            Detail::from_value(&value).unwrap()
+        };
+        let release = json!({"id": "v3", "version": "1.0.3", "publishedAt": "2026-12-21T00:00:00Z"});
+        assert!(owner_page::owner_page_incomplete(&detail(Some("v3"), vec![]), false));
+        assert!(!owner_page::owner_page_incomplete(&detail(Some("v3"), vec![release]), true));
+        // Every version withdrawn: "No live versions" is the truth.
+        assert!(!owner_page::owner_page_incomplete(&detail(None, vec![]), false));
+        // Just published, yet no version came back.
+        assert!(owner_page::owner_page_incomplete(&detail(None, vec![]), true));
+    }
 }
 
 #[cfg(test)]

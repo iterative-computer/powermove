@@ -2353,7 +2353,7 @@ fn yours_reads_published_coordinate_from_provenance() {
 }
 
 #[::core::prelude::v1::test]
-fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
+fn an_extension_made_here_with_the_same_id_is_not_the_listing_and_blocks_install() {
     let f = fixture();
     let folder = f.profile.path().join("extensions/soft-glow");
     std::fs::create_dir_all(&folder).unwrap();
@@ -2381,17 +2381,14 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
         };
         v.action(detail)
     });
-    assert_eq!(
-        action,
-        pm_services::surfaces::store::DetailAction::Installed
-    );
-    assert!(!action.enabled());
+    // Only sharing the id, it isn't this listing: not "Installed".
+    assert_eq!(action, pm_services::surfaces::store::DetailAction::Install);
     assert!(
         cx.debug_bounds("store-detail-more").is_none(),
         "local extensions must not expose Store Uninstall"
     );
 
-    // Clicking the disabled Installed button must not start an install or overwrite local files.
+    // Get says why it can't install, and never overwrites the local files.
     click(cx, "store-action");
     assert!(view.read_with(cx, |v, _| v.busy.is_none()));
     assert_eq!(
@@ -2409,6 +2406,8 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
                 permissions: Some(vec![]),
+                handle: None,
+                replace: false,
             },
             cx,
         );
@@ -2417,9 +2416,9 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
     let message = view
         .read_with(cx, |v, _| v.message.clone())
         .unwrap_or_default();
-    assert!(
-        message.contains("already installed locally"),
-        "expected local-install refusal, got: {message}"
+    assert_eq!(
+        message,
+        "Soft Glow can’t be installed beside the Soft Glow you made on this Mac. Delete yours in Settings › Extensions first."
     );
 }
 
@@ -2478,6 +2477,8 @@ fn already_installed_store_extension_blocks_reinstall() {
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
                 permissions: Some(vec![]),
+                handle: None,
+                replace: false,
             },
             cx,
         );
@@ -2818,4 +2819,188 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
     click(cx, "store-agent-sidebar-close");
     assert!(!view.read_with(cx, |v, _| v.store_publish_agent_open()));
     assert!(cx.debug_bounds("store-publish-issues").is_some());
+}
+
+/// An original and its fork share an extension id: the fork's listing isn't
+/// "Installed" because the original is, Get asks before replacing it, and
+/// the original's history stays in History.
+#[::core::prelude::v1::test]
+fn a_fork_is_not_installed_because_its_original_is_and_replacing_it_asks_first() {
+    const FORK_REPO: &str = "5a1c0000-0000-4000-8000-0000000000f1";
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            permissions: Some(&[]),
+        },
+    )
+    .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront and library", |v| {
+        ready(&v.shelves) && matches!(&v.library, Load::Ready(items) if items.len() == 1)
+    });
+    click(cx, "store-row-soft-glow");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    let (original, fork) = view.read_with(cx, |v, _| {
+        let Load::Ready(detail) = &v.detail.as_ref().unwrap().1 else {
+            unreachable!()
+        };
+        let mut fork = detail.clone();
+        fork.listing.repo_id = FORK_REPO.into();
+        fork.listing.handle = "forker".into();
+        (v.action(detail), v.action(&fork))
+    });
+    assert_ne!(original, pm_services::surfaces::store::DetailAction::Install);
+    assert_eq!(fork, pm_services::surfaces::store::DetailAction::Install);
+
+    let pick = |replace| crate::store_window::Pick {
+        release: GLOW_NEW.into(),
+        repo: FORK_REPO.into(),
+        extension: "soft-glow".into(),
+        version: "1.1.0".into(),
+        name: "Soft Glow".into(),
+        permissions: Some(vec!["network".into()]),
+        handle: Some("forker".into()),
+        replace,
+    };
+    // Never replaced unasked.
+    view.update(cx, |v, cx| v.install(pick(false), cx));
+    assert!(view.read_with(cx, |v, _| v.busy.is_none()));
+    let marker = profile.join("extensions/soft-glow").join(pm_ext_history::STORE_MARKER);
+    let repo_of = || -> String {
+        let marker: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        marker["repoId"].as_str().unwrap_or_default().to_owned()
+    };
+    assert_eq!(repo_of(), GLOW_REPO);
+    // Agreed to: the fork replaces it, and the original's history is kept.
+    view.update(cx, |v, cx| v.install(pick(true), cx));
+    settle(&view, cx, "replaced", |v| v.busy.is_none() && v.message.is_some());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.message.clone()).as_deref(),
+        Some("Soft Glow by @forker is installed.")
+    );
+    assert_eq!(repo_of(), FORK_REPO);
+    let history = pm_ext_history::History::new(&profile);
+    let kept = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    assert!(history.keys().contains(&kept), "{:?}", history.keys());
+    assert!(!history.log(&kept, 10).unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn replacing_words_name_both_publishers_and_the_kept_history() {
+    let (title, body) = crate::store_window::replace_words("Shot Notes", Some("mara"), Some("powermove"));
+    assert_eq!(title, "Replace Shot Notes by @mara with @powermove’s version?");
+    assert!(body.contains("History"));
+    assert!(!body.contains("git") && !body.contains("commit"));
+    let (title, _) = crate::store_window::replace_words("Shot Notes", None, None);
+    assert_eq!(title, "Replace Shot Notes with this version?");
+}
+
+fn offline_services(f: &Fixture) -> Services {
+    let mut svc = services(f, true);
+    svc.client = Arc::new(|| {
+        Err(pm_services::ServiceError::message(
+            pm_services::ServiceErrorCode::Offline,
+            "synthetic offline",
+        ))
+    });
+    svc
+}
+
+/// Offline, Updates says the Store can't be reached (with Try Again), never
+/// "Everything is up to date" with nothing installed from it.
+#[::core::prelude::v1::test]
+fn updates_offline_shows_the_offline_state_not_up_to_date() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, offline_services(&f));
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
+    shown(cx, "store-retry");
+    // One place says it: the page, not a toast too.
+    assert_eq!(view.read_with(cx, |v, _| v.message.clone()), None);
+}
+
+/// Offline with Store installs: their update check fails, so Updates shows
+/// the offline state.
+#[::core::prelude::v1::test]
+fn updates_offline_with_installs_shows_the_offline_state() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            permissions: Some(&[]),
+        },
+    )
+    .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, offline_services(&f));
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
+    shown(cx, "store-retry");
+}
+
+#[::core::prelude::v1::test]
+fn made_by_you_offline_shows_the_offline_state() {
+    let f = fixture();
+    let folder = f.profile.path().join("extensions/my-ext");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"my-ext","name":"My Ext","version":"1.0.0","apiVersion":3,"author":"user"}"#,
+    )
+    .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, offline_services(&f));
+    view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
+    shown(cx, "store-retry");
+    // What was made here still shows above it.
+    assert!(cx.debug_bounds("store-yours-my-ext").is_some());
+}
+
+/// Leaving the catalogue clears its search: no other page filters by it.
+#[::core::prelude::v1::test]
+fn another_section_clears_the_catalogue_search() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_query("glow", cx));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    assert_eq!(view.read_with(cx, |v, _| v.query.clone()), "");
+}
+
+/// A pinned Safety popover closes on a click anywhere else on the page.
+#[::core::prelude::v1::test]
+fn a_pinned_permissions_popover_closes_on_a_click_elsewhere() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
+    click(cx, "store-row-soft-glow");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    click(cx, "store-trust-info");
+    assert!(cx.debug_bounds("store-trust-popover").is_some(), "pinned");
+    click(cx, "store-about");
+    assert!(cx.debug_bounds("store-trust-popover").is_none(), "closed");
 }
