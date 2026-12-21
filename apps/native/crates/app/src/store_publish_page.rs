@@ -648,7 +648,7 @@ impl StoreWindow {
                     if plan.first_publish && problem.problem == Problem::NotesTooLong {
                         "About can be up to 4,000 characters.".into()
                     } else {
-                        problem_text(problem, plan)
+                        problem_text(problem, plan, &page.draft.version)
                     },
                 )
             }))

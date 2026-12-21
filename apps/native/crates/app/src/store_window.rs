@@ -2056,13 +2056,18 @@ fn refusal(error: pm_runtime_v8::Error) -> String {
 fn problem_text(
     problem: &pm_services::surfaces::publishing::FieldProblem,
     plan: &pm_services::surfaces::publishing::Plan,
+    version: &str,
 ) -> String {
     match problem.problem {
         Problem::VersionRequired => "Enter a version, such as 1.0.0.".into(),
         Problem::VersionInvalid => "Use a version like 1.2.3.".into(),
         Problem::VersionNotHigher => format!(
             "Use a version higher than {}.",
-            plan.last_version.as_deref().unwrap_or("the last one")
+            plan.highest_version().unwrap_or("the last one")
+        ),
+        Problem::VersionWithdrawn => format!(
+            "{} was used before and withdrawn. Choose a higher version.",
+            version.trim()
         ),
         Problem::NotesTooLong => "Release notes can be up to 4,000 characters.".into(),
         Problem::NameRequired => "Add a name for the Store.".into(),

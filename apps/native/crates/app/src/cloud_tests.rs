@@ -452,6 +452,9 @@ fn publish_after_a_withdrawn_release_goes_above_it_and_on_its_head() {
         .unwrap()
         .plan;
     assert_eq!(plan.suggested_version, "1.0.2");
+    // The withdrawn version is named on the page, before anything is sent.
+    assert_eq!(plan.withdrawn, ["1.0.1"]);
+    assert_eq!(publish(&mut s, &profile, "1.0.1").unwrap_err(), "VersionWithdrawn");
     assert_eq!(
         publish(&mut s, &profile, "1.0.2").unwrap(),
         "Published my-glow 1.0.2."
