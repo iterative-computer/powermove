@@ -26,6 +26,10 @@ pub struct Plan {
     pub listing: Value,
     pub blocked_findings: Vec<Value>,
     pub permission_findings: Vec<Value>,
+    /// Where the code loads more code at run time (`path:line`): out of the
+    /// scan's reach, so said plainly, never a failure.
+    #[serde(default)]
+    pub dynamic_imports: Vec<String>,
     pub waivable_findings: Vec<Finding>,
     pub sandbox: SandboxState,
 }
@@ -255,6 +259,7 @@ mod tests {
             listing: json!({"name":"Tool","tagline":"","category":"tools"}),
             blocked_findings: vec![],
             permission_findings: vec![],
+            dynamic_imports: vec![],
             waivable_findings: vec![],
             sandbox: SandboxState::Passed,
         }

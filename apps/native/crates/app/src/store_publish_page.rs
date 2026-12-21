@@ -148,6 +148,11 @@ impl PublishPage {
     }
 }
 
+/// The publish page's note on code loaded at run time (`path:line` each).
+pub(super) fn dynamic_imports_note(places: &[String]) -> String {
+    format!("Loads code at run time from: {}.", places.join(", "))
+}
+
 pub(super) fn publish_fix_prompt(
     name: &str,
     id: &str,
@@ -767,6 +772,19 @@ impl StoreWindow {
                         .map(|check| self.publish_passing_check(check, page, prepared, false)),
                 );
             }
+            // A note, not a check: what it loads at run time isn't scanned.
+            if !plan.dynamic_imports.is_empty() {
+                rows.push(
+                    div()
+                        .id("store-publish-dynamic-imports")
+                        .debug_selector(|| "store-publish-dynamic-imports".into())
+                        .pt(px(t.space.xs))
+                        .text_role(t, Text::Caption)
+                        .text_color(rgb(c.muted))
+                        .child(dynamic_imports_note(&plan.dynamic_imports))
+                        .into_any_element(),
+                );
+            }
         }
         let extra = Check::ALL
             .into_iter()
@@ -1359,6 +1377,15 @@ impl PublishPage {
         };
         page
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn the_dynamic_import_note_names_each_place_plainly() {
+    assert_eq!(
+        dynamic_imports_note(&["index.ts:4".into(), "panel.ts:9".into()]),
+        "Loads code at run time from: index.ts:4, panel.ts:9."
+    );
 }
 
 #[cfg(test)]
