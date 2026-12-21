@@ -1078,6 +1078,17 @@ struct LineState {
     children: std::cell::RefCell<Vec<(Retained<NSView>, f64)>>,
 }
 
+/// A search field's least width: its placeholder, the search and clear
+/// buttons either side of it, and their insets.
+fn placeholder_least(placeholder: &str, font: &NSFont) -> f64 {
+    let attrs = objc2_foundation::NSDictionary::<NSString, objc2::runtime::AnyObject>::from_slices(
+        &[unsafe { NSFontAttributeName }],
+        &[font.as_ref()],
+    );
+    let text = unsafe { NSString::from_str(placeholder).sizeWithAttributes(Some(&attrs)) };
+    (text.width + 56.).ceil().max(110.)
+}
+
 fn measure_leaf(view: &NSView, min_width: f64) -> NSSize {
     let size = if let Some(line) = view.downcast_ref::<SettingsLine>() {
         line.intrinsicContentSize()
@@ -3518,8 +3529,14 @@ impl Render<'_, '_> {
             ]);
         }
         if layout(node) == "filterField" {
+            // Wide enough for its whole placeholder beside the search and
+            // clear buttons: a line lays its fields out at their least width.
+            let least = metadata(node)["placeholder"]
+                .as_str()
+                .zip(view.downcast_ref::<NSTextField>().and_then(|f| f.font()))
+                .map_or(110., |(placeholder, font)| placeholder_least(placeholder, &font));
             view.widthAnchor()
-                .constraintGreaterThanOrEqualToConstant(110.)
+                .constraintGreaterThanOrEqualToConstant(least)
                 .setActive(true);
             view.setContentHuggingPriority_forOrientation(
                 NSLayoutPriorityDefaultLow - 1.,
@@ -4356,4 +4373,16 @@ impl Render<'_, '_> {
         picker.update(value.as_u64().map(|v| v as usize), disabled(node));
         Widget::Picker(picker)
     }
+}
+
+/// A filter field fits its whole placeholder: "Search mods & extensions"
+/// was cut to "Search mods" at the old fixed least width.
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_search_field_fits_its_placeholder() {
+    let font = NSFont::systemFontOfSize(NSFont::systemFontSize());
+    let long = placeholder_least("Search mods & extensions", &font);
+    assert!(long > 180., "{long}");
+    assert!(long > placeholder_least("Search", &font));
+    assert_eq!(placeholder_least("", &font), 110.);
 }

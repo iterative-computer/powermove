@@ -31,6 +31,12 @@ impl StoreWindow {
             .latest
             .as_ref()
             .and_then(|latest| detail.releases.iter().find(|r| r.id == latest.0));
+        // A live listing whose versions didn't come back (or one just
+        // published that has none) is a refresh that failed: the offline
+        // state with Try Again, never an empty page.
+        if owner_page_incomplete(detail, live_banner) {
+            return Some(self.load_failed(cx));
+        }
         let status = release.map_or_else(
             || "No live versions".to_owned(),
             |release| {
@@ -594,6 +600,15 @@ impl StoreWindow {
 
 /// The public catalog carries fork lineage. Hidden or removed forks are
 /// counted by the registry, but can't appear in a public comparison.
+/// The Store's answer for the owner's page lacks what it must hold: the
+/// live version it names, or (just published) any version at all.
+pub(super) fn owner_page_incomplete(detail: &Detail, just_published: bool) -> bool {
+    match &detail.listing.latest {
+        Some(latest) => !detail.releases.iter().any(|r| r.id == latest.0),
+        None => just_published && detail.releases.is_empty(),
+    }
+}
+
 fn find_public_forks(client: &mut Client, origin: &str) -> pm_services::Result<Vec<Listing>> {
     let mut forks = Vec::new();
     let mut seen = HashSet::new();

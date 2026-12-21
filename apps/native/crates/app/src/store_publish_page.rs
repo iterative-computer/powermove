@@ -1276,6 +1276,15 @@ impl StoreWindow {
             .into_any_element()
     }
 
+    /// How many installs the listing being updated has: none before its
+    /// first release.
+    pub(crate) fn published_installs(&self, coordinate: &str) -> u64 {
+        self.known_listings()
+            .iter()
+            .find(|listing| listing.coordinate() == coordinate)
+            .map_or(0, |listing| listing.install_count)
+    }
+
     fn publish_preview(
         &self,
         page: &PublishPage,
@@ -1309,7 +1318,7 @@ impl StoreWindow {
             name,
             &draft.tagline,
             div().child(format!("{kind} · {maker}")),
-            div().child(installs_text(0)),
+            div().child(installs_text(self.published_installs(&prepared.plan.coordinate))),
             self.button("store-preview-get", "Get", true, false)
                 .rounded_full()
                 .into_any_element(),

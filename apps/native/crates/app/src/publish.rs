@@ -85,6 +85,8 @@ struct Origin {
 /// The frozen release a confirmation names.
 pub struct Frozen {
     pub coordinate: String,
+    /// The listing's name, as people see it.
+    pub name: String,
     pub version: String,
     pub tree_sha: String,
     pub files: usize,
@@ -95,10 +97,10 @@ pub struct Frozen {
     local_manifest: Option<(Vec<u8>, Vec<u8>)>,
 }
 impl Frozen {
-    /// `Publish maker/x 1.2.0?`, then what goes live, in plain words.
+    /// `Publish My Glow 1.2.0?`, then what goes live, in plain words.
     pub fn confirmation(&self) -> (String, String) {
         (
-            format!("Publish {} {}?", self.coordinate, self.version),
+            format!("Publish {} {}?", self.name, self.version),
             format!(
                 "Anyone on the Store can install this version. It has {} {}, {}.",
                 self.files,
@@ -354,6 +356,19 @@ fn bump(version: &str) -> String {
 /// and starts it confined with `trial`.
 /// Publishing while signed out: the Store shows it with a Sign In button.
 pub const SIGN_IN: &str = "Sign in to publish.";
+const UNREACHABLE: &str = "Can’t reach the Store. Check your connection and try again.";
+/// Why the account couldn't be read: signed out (or the session was
+/// refused) asks to sign in; the Store not answering says so, never
+/// "Sign in" to someone who is signed in.
+fn account_error(error: pm_services::ServiceError) -> String {
+    use pm_services::ServiceErrorCode as Code;
+    match error.code {
+        Code::PermissionDenied => SIGN_IN.to_owned(),
+        // The session couldn't be read on this Mac.
+        Code::Unavailable if error.to_string() == "keychain" => SIGN_IN.to_owned(),
+        _ => UNREACHABLE.to_owned(),
+    }
+}
 pub fn prepare(
     http: &mut Http,
     profile: &Path,
@@ -369,7 +384,7 @@ pub fn prepare(
     let marker = read_marker(&root);
     let me = http
         .call("GET", "/v1/me", None, true)
-        .map_err(|_| SIGN_IN.to_owned())?;
+        .map_err(account_error)?;
     let (Some(handle), Some(publisher_id)) = (
         me["publisher"]["handle"].as_str(),
         me["publisher"]["id"].as_str(),
@@ -742,8 +757,16 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
             body["listing"]["about"] = json!(about);
         }
     }
+    let name = body["listing"]["name"]
+        .as_str()
+        .or_else(|| prepared.plan.listing["name"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(prepared.plan.local_id.as_str())
+        .trim()
+        .to_owned();
     Ok(Frozen {
         coordinate,
+        name,
         version,
         tree_sha: snap.tree_sha,
         files: snap.files.len(),
@@ -880,10 +903,7 @@ pub(crate) fn upload_with_progress(
             &frozen.version,
         );
     }
-    Ok(format!(
-        "Published {} {}.",
-        frozen.coordinate, frozen.version
-    ))
+    Ok(format!("Published {} {}.", frozen.name, frozen.version))
 }
 /// A publish is a push: the release's objects (built here) join the
 /// extension's history as the Store's newest release and its version, and
@@ -1091,7 +1111,7 @@ pub fn update_icon(
         _ => {
             let me = http
                 .call("GET", "/v1/me", None, true)
-                .map_err(|_| SIGN_IN.to_owned())?;
+                .map_err(account_error)?;
             let Some(handle) = me["publisher"]["handle"].as_str() else {
                 return Err(
                     "Choose a handle in Settings › Accounts before updating an icon.".into(),
@@ -1102,7 +1122,7 @@ pub fn update_icon(
     };
     let path = format!("/v1/repos/{handle}/{slug}");
     match http.call("PATCH", &path, Some(json!({ "iconPng": icon_png })), true) {
-        Ok(_) => Ok(format!("Updated icon for {handle}/{slug}.")),
+        Ok(_) => Ok("The Store icon is updated.".to_owned()),
         Err(e) => Err(match e.to_string().as_str() {
             "api:not_found" => "This extension isn’t on the Store yet.".into(),
             "api:unauthorized" => SIGN_IN.to_owned(),

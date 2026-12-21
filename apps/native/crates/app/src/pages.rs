@@ -176,6 +176,12 @@ impl Controller {
                             store.embedded = true;
                             store.slot_owner = Some(owner.downgrade());
                             store.attach_search(window, cx);
+                            cx.observe_window_activation(window, |store, window, cx| {
+                                if window.is_window_active() {
+                                    store.returned(cx);
+                                }
+                            })
+                            .detach();
                             store
                         });
                         let focus = store.read(cx).focus.clone();
