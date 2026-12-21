@@ -9212,6 +9212,73 @@ fn panel_header_regions_are_keyed_and_generation_scoped() {
     assert!(panels.panel_header_plans(restored).is_empty());
 }
 
+/// The same source draws the same surface tree whether it runs here or in a
+/// confined helper: only where the JavaScript runs differs.
+#[test]
+fn a_confined_store_extension_commits_the_same_surface_tree_as_a_local_one() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    panels.confine_store(|_| Some(Arc::new(|_: &str| Ok(())) as StoreAdmission));
+    let graph = |confined: bool| {
+        json!({
+            "confined": confined,
+            "sources": {
+                "powermove:bundle": "export * from './index.tsx';",
+                "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
+                    import { Section } from 'powermove/ui';
+                    export function view() {
+                        return jsx(Section, { title: 'Tally', children: [
+                            jsx('text', { id: 'tally:count', children: 'Tallied 0' }),
+                            jsx('button', { id: 'tally:add', role: 'button', label: 'Tally',
+                                onClick: () => {}, children: 'Tally' }),
+                            jsx('div', { style: { display: 'flex', gap: 8, padding: 12 },
+                                children: jsx('text', { children: 'Clicked 0 times' }) }),
+                        ] });
+                    }"
+            },
+            "edges": {
+                "powermove:bundle": {"./index.tsx":"index.tsx"},
+                "index.tsx": {
+                    "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                    "powermove/ui":"runtime:powermove/ui"
+                }
+            }
+        })
+    };
+    let drawn = |panels: &mut Builtins, confined: bool| {
+        finish(
+            panels
+                .mount_extension("tally", &graph(confined), None)
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let publication = loop {
+            if let Some(found) = panels
+                .take_publications()
+                .into_iter()
+                .rev()
+                .find(|p| p.panel == "tally" && !p.surface.nodes().is_empty())
+            {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        };
+        panels.unmount_extension("tally");
+        publication.surface.nodes().clone()
+    };
+    let local = drawn(&mut panels, false);
+    let confined = drawn(&mut panels, true);
+    assert!(
+        local
+            .values()
+            .any(|n| n.props.get("control") == Some(&json!("section")))
+    );
+    assert_eq!(local, confined);
+    panels.close();
+    actor.shutdown();
+}
+
 /// A Store v4 extension: its module graph runs in the confined helper and its
 /// surface is drawn from the same publications as any panel's.
 #[test]
