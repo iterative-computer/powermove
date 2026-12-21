@@ -4974,14 +4974,39 @@ mod tests {
         let admission = fixture.host.store_admission();
         assert!(admission("synthetic-v4").is_none(), "a local surface has no gate");
         let admit = admission("synthetic-v4-store").unwrap();
-        admit("commands").unwrap();
-        admit("host.query").unwrap();
-        admit("clipboard.writeText").unwrap();
-        let refused = |member: &str| admit(member).unwrap_err().to_string();
-        assert!(refused("net.fetch").contains("net.fetch needs the network permission"));
-        assert!(refused("host.edit").contains("needs the project:write permission"));
-        assert!(refused("fs.readText").contains("needs full access"));
-        assert!(refused("agent.open").contains("is not available to Store extensions"));
+        admit("commands.set").unwrap();
+        admit("host.enqueue/query").unwrap();
+        admit("platform.enqueue/ext.clipboard.writeText").unwrap();
+        let refused = |op: &str| admit(op).unwrap_err().to_string();
+        assert!(
+            refused("platform.enqueue/ext.net.fetch")
+                .contains("net.fetch needs the network permission")
+        );
+        assert!(refused("fetch").contains("fetch needs the network permission"));
+        assert!(
+            refused("host.enqueue/edit").contains("host.edit needs the project:write permission")
+        );
+        assert!(
+            refused("platform.enqueue/ext.fs.readText").contains("fs.readText needs full access")
+        );
+        assert!(
+            refused("platform.enqueue/agent.open")
+                .contains("agent.open is not available to Store extensions")
+        );
+        // No op takes a namespace's entry.
+        assert!(refused("platform.enqueue/timeline.effect").contains("is not available"));
+        assert!(refused("platform.enqueue/ext.workspace.delete").contains("is not available"));
+        // Exactly the allowlist, by grant: this one holds clipboard alone.
+        {
+            use pm_store_host::{permission::Permission, v4::Requirement};
+            for (op, needs) in pm_store_host::v4::allowlist() {
+                let granted = matches!(
+                    needs,
+                    Requirement::None | Requirement::Permission(Permission::Clipboard)
+                );
+                assert_eq!(admit(op).is_ok(), granted, "{op}");
+            }
+        }
         let graph = &surfaces[0]["graph"];
         let source = graph["sources"]["panel.tsx"].as_str().unwrap();
         assert!(source.contains("powermove/jsx-runtime"), "{source}");
