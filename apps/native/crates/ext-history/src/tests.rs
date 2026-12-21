@@ -498,6 +498,30 @@ fn a_release_is_imported_whole_and_anything_damaged_is_refused() {
 }
 
 #[test]
+fn a_release_read_in_memory_is_checked_whole_and_makes_no_history() {
+    let (dir, server, folder, first, mac) = store_and_mac();
+    let good = objects(&server, first);
+    let release = Release::parse(&frames(&good)).unwrap();
+    assert_eq!(release.imported.commit, first);
+    assert_eq!(
+        release.files().unwrap(),
+        server.files(SERVER, release.imported.tree).unwrap()
+    );
+    assert!(release.files().unwrap()["bin/run.sh"].executable);
+    // Only whole: a release can't lean on objects a history has.
+    assert!(Release::parse(&frames(&good[..good.len() - 1])).is_err());
+    assert!(!dir.path().join("mac").exists(), "no history was made");
+    // Stored as an import stores it.
+    let imported = mac.import_release("store-r~tool", &release).unwrap();
+    assert_eq!(imported, release.imported);
+    assert!(mac.head("store-r~tool").unwrap().is_none());
+    // A Store install's key is known before its folder has a marker.
+    fs::write(folder.join(STORE_MARKER), r#"{"repoId":"r/1"}"#).unwrap();
+    assert_eq!(key(&folder, "tool"), store_key("r/1", "tool"));
+    assert_eq!(store_key("r/1", "tool"), "store-r1~tool");
+}
+
+#[test]
 fn the_stores_head_and_releases_are_named() {
     let (_dir, server, _folder, first, mac) = store_and_mac();
     let key = "store-r~tool";

@@ -220,20 +220,21 @@ pub fn stamp(folder: &Path) -> u64 {
 /// The owner + id an extension folder's history is kept under: a Store install
 /// belongs to its Store listing, anything else to this Mac.
 pub fn key(folder: &Path, id: &str) -> String {
-    let owner = fs::read(folder.join(STORE_MARKER))
+    fs::read(folder.join(STORE_MARKER))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["repoId"].as_str().map(str::to_owned))
-        .map(|repo| {
-            let safe: String = repo
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(80)
-                .collect();
-            format!("store-{safe}")
-        })
-        .unwrap_or_else(|| "local".into());
-    format!("{owner}~{id}")
+        .and_then(|v| v["repoId"].as_str().map(|repo| store_key(repo, id)))
+        .unwrap_or_else(|| format!("local~{id}"))
+}
+/// The key a Store install of `id` from listing `repo` is kept under, before
+/// its folder (and marker) exist.
+pub fn store_key(repo: &str, id: &str) -> String {
+    let safe: String = repo
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(80)
+        .collect();
+    format!("store-{safe}~{id}")
 }
 
 /// One recorded version.
@@ -380,6 +381,10 @@ impl History {
             return Ok(None);
         };
         version(&repo, id).map(Some)
+    }
+    /// The version `id`.
+    pub fn version(&self, key: &str, id: ObjectId) -> Result<Version> {
+        version(&self.existing(key)?, id)
     }
     /// Versions newest first, following each first parent, at most `limit`.
     pub fn log(&self, key: &str, limit: usize) -> Result<Vec<Version>> {
@@ -528,22 +533,23 @@ impl History {
     /// profile lock itself, so never call it while holding [`History::lock`].
     pub fn import(&self, key: &str, frames: &[u8]) -> Result<Imported> {
         let objects = parse_frames(frames)?;
-        let mut commits = objects
-            .iter()
-            .filter(|(_, (kind, _))| *kind == Kind::Commit);
-        let (Some((&commit, (_, body))), None) = (commits.next(), commits.next()) else {
-            return Err(damaged());
-        };
-        let decoded =
-            gix::objs::CommitRef::from_bytes(body, gix::hash::Kind::Sha1).map_err(|_| damaged())?;
-        let (tree, parents) = (decoded.tree(), decoded.parents().collect());
+        let release = the_commit(&objects)?;
+        self.keep(key, &objects, release)
+    }
+    /// Stores a [`Release`] already read and checked, as [`History::import`]
+    /// does. Takes the profile lock itself.
+    pub fn import_release(&self, key: &str, release: &Release) -> Result<Imported> {
+        self.keep(key, &release.objects, release.imported.clone())
+    }
+    fn keep(&self, key: &str, objects: &Objects, release: Imported) -> Result<Imported> {
+        let Imported { commit, tree, .. } = release;
         let _lock = self.lock()?;
         let here = self.open(key)?;
         let mut keep = Vec::new();
         let mut seen = HashSet::new();
         needed(
             here.as_ref(),
-            &objects,
+            objects,
             tree,
             Kind::Tree,
             &mut keep,
@@ -564,11 +570,7 @@ impl History {
                     .map_err(fail)?;
             }
         }
-        Ok(Imported {
-            commit,
-            tree,
-            parents,
-        })
+        Ok(release)
     }
     /// Names `commit` the Store's newest release this Mac has seen.
     pub fn set_remote_head(&self, key: &str, commit: ObjectId) -> Result<()> {
@@ -751,9 +753,66 @@ impl History {
     }
 }
 
+/// A release the Store sent, read and checked in memory as
+/// [`History::import`] checks one, with its whole tree in the frames. Reading
+/// a release this way makes no history (for one that isn't installed).
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub imported: Imported,
+    objects: Objects,
+}
+impl Release {
+    pub fn parse(frames: &[u8]) -> Result<Self> {
+        let objects = parse_frames(frames)?;
+        let imported = the_commit(&objects)?;
+        needed(
+            None,
+            &objects,
+            imported.tree,
+            Kind::Tree,
+            &mut Vec::new(),
+            &mut HashSet::new(),
+        )?;
+        Ok(Self { imported, objects })
+    }
+    /// The release's files.
+    pub fn files(&self) -> Result<Files> {
+        let mut out = Files::new();
+        walk_tree(
+            &|id| {
+                self.objects
+                    .get(&id)
+                    .map(|(kind, body)| (*kind, body.clone()))
+                    .ok_or_else(damaged)
+            },
+            self.imported.tree,
+            "",
+            &mut out,
+        )?;
+        Ok(out)
+    }
+}
+
+type Objects = BTreeMap<ObjectId, (Kind, Vec<u8>)>;
+/// The one commit among fetched objects.
+fn the_commit(objects: &Objects) -> Result<Imported> {
+    let mut commits = objects
+        .iter()
+        .filter(|(_, (kind, _))| *kind == Kind::Commit);
+    let (Some((&commit, (_, body))), None) = (commits.next(), commits.next()) else {
+        return Err(damaged());
+    };
+    let decoded =
+        gix::objs::CommitRef::from_bytes(body, gix::hash::Kind::Sha1).map_err(|_| damaged())?;
+    Ok(Imported {
+        commit,
+        tree: decoded.tree(),
+        parents: decoded.parents().collect(),
+    })
+}
 /// Fetched objects by id, each inflated within the recording limits and
 /// hashed again.
-fn parse_frames(mut frames: &[u8]) -> Result<BTreeMap<ObjectId, (Kind, Vec<u8>)>> {
+fn parse_frames(mut frames: &[u8]) -> Result<Objects> {
     let mut out = BTreeMap::new();
     let mut total = 0;
     while !frames.is_empty() {
@@ -805,7 +864,7 @@ fn inflate(data: &[u8], total: &mut u64) -> Result<(Kind, Vec<u8>)> {
 /// with each folder's contents before the folder.
 fn needed(
     here: Option<&gix::Repository>,
-    objects: &BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    objects: &Objects,
     id: ObjectId,
     kind: Kind,
     keep: &mut Vec<ObjectId>,
@@ -1018,8 +1077,28 @@ fn put_tree(repo: &gix::Repository, files: &Files) -> Result<ObjectId> {
 }
 /// The files of a tree. The Store marker older versions hold is left out.
 fn read_tree(repo: &gix::Repository, id: ObjectId, prefix: &str, out: &mut Files) -> Result<()> {
-    let tree = repo.find_tree(id).map_err(fail)?;
-    let decoded = tree.decode().map_err(fail)?.to_owned();
+    walk_tree(
+        &|id| {
+            let object = repo.find_object(id).map_err(fail)?;
+            Ok((object.kind, object.data.clone()))
+        },
+        id,
+        prefix,
+        out,
+    )
+}
+/// The files of a tree whose objects `find` gives.
+fn walk_tree(
+    find: &dyn Fn(ObjectId) -> Result<(Kind, Vec<u8>)>,
+    id: ObjectId,
+    prefix: &str,
+    out: &mut Files,
+) -> Result<()> {
+    let (kind, body) = find(id)?;
+    if kind != Kind::Tree {
+        return Err(fail("not a folder"));
+    }
+    let decoded = gix::objs::TreeRef::from_bytes(&body, gix::hash::Kind::Sha1).map_err(fail)?;
     for entry in decoded.entries {
         let name = entry.filename.to_str_lossy();
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
@@ -1030,13 +1109,13 @@ fn read_tree(repo: &gix::Repository, id: ObjectId, prefix: &str, out: &mut Files
             continue;
         }
         match entry.mode.kind() {
-            EntryKind::Tree => read_tree(repo, entry.oid, &format!("{path}/"), out)?,
+            EntryKind::Tree => walk_tree(find, entry.oid.to_owned(), &format!("{path}/"), out)?,
             EntryKind::Blob | EntryKind::BlobExecutable => {
-                let blob = repo.find_object(entry.oid).map_err(fail)?;
+                let (_, data) = find(entry.oid.to_owned())?;
                 out.insert(
                     path,
                     File {
-                        data: blob.data.clone(),
+                        data,
                         executable: entry.mode.kind() == EntryKind::BlobExecutable,
                     },
                 );
