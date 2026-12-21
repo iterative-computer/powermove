@@ -1,5 +1,5 @@
 {
-  "$comment": "apiVersion 4 API members a Store extension's confined runtime admits, by the permission each needs. A member is what extension code writes after its context (`ctx.net.fetch` is `net.fetch`); a bare name covers a whole namespace, and a full member overrides its namespace. `none` runs confined without a permission. `full-access` members are trusted-only: the confined runtime refuses them, so an extension that uses one declares `full-access` and runs in the app after the person trusts it. Anything not listed is refused confined. The confined runtime (pm-compat-runner `store_method_policy`), the desktop publish check and the Store's publish scan all read this file.",
+  "$comment": "apiVersion 4 API members a Store extension's confined runtime admits, by the permission each needs. A member is what extension code writes after its context (`ctx.net.fetch` is `net.fetch`); a bare name covers a whole namespace, and a full member overrides its namespace. `none` runs confined without a permission. `full-access` members are trusted-only: the confined runtime refuses them, so an extension that uses one declares `full-access` and runs in the app after the person trusts it. Anything not listed is refused confined. The confined runtime (pm-store-host `v4`), the desktop publish check (pm-services `publish_tree`) and the Store's publish scan (`scan.ts`) all read this file.",
   "none": [
     "api",
     "hot",
@@ -25,7 +25,9 @@
     "workspace",
     "host.query",
     "host.subscribe",
-    "host.waveform"
+    "host.waveform",
+    "host.getSetting",
+    "host.setSetting"
   ],
   "network": ["net.fetch"],
   "clipboard": ["clipboard.readText", "clipboard.writeText"],
@@ -62,8 +64,6 @@
     "dialogs.confirm",
     "dialogs.alert",
     "media.importFiles",
-    "host.command",
-    "host.getSetting",
-    "host.setSetting"
+    "host.command"
   ]
 }
