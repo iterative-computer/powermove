@@ -253,6 +253,10 @@ impl MethodPolicy {
         self.0.insert(method, required);
         Ok(())
     }
+    /// What `method` needs, or `None` when no Store grant allows it.
+    pub fn required(&self, method: &str) -> Option<&BTreeSet<Permission>> {
+        self.0.get(method)
+    }
     pub fn authorize<K: StoreKernel>(
         &self,
         kernel: &K,

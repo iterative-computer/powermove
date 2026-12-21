@@ -5364,25 +5364,24 @@ mod tests {
         admit("commands.set").unwrap();
         admit("host.enqueue/query").unwrap();
         admit("platform.enqueue/ext.clipboard.writeText").unwrap();
-        let refused = |op: &str| admit(op).unwrap_err().to_string();
-        assert!(
-            refused("platform.enqueue/ext.net.fetch")
-                .contains("net.fetch needs the network permission")
+        // Each refusal is one sentence the extension can show as it is.
+        let refused = |op: &str| match admit(op).unwrap_err() {
+            pm_runtime_v8::Error::Host(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        let network = "Synthetic needs permission to use the internet to do this.";
+        assert_eq!(refused("platform.enqueue/ext.net.fetch"), network);
+        assert_eq!(refused("fetch"), network);
+        assert_eq!(
+            refused("host.enqueue/edit"),
+            "Synthetic needs permission to edit your project to do this."
         );
-        assert!(refused("fetch").contains("fetch needs the network permission"));
-        assert!(
-            refused("host.enqueue/edit").contains("host.edit needs the project:write permission")
-        );
-        assert!(
-            refused("platform.enqueue/ext.fs.readText").contains("fs.readText needs full access")
-        );
-        assert!(
-            refused("platform.enqueue/agent.open")
-                .contains("agent.open is not available to Store extensions")
-        );
+        let full = "Synthetic needs full access to do this.";
+        assert_eq!(refused("platform.enqueue/ext.fs.readText"), full);
+        assert_eq!(refused("platform.enqueue/agent.open"), full);
         // No op takes a namespace's entry.
-        assert!(refused("platform.enqueue/timeline.effect").contains("is not available"));
-        assert!(refused("platform.enqueue/ext.workspace.delete").contains("is not available"));
+        assert_eq!(refused("platform.enqueue/timeline.effect"), full);
+        assert_eq!(refused("platform.enqueue/ext.workspace.delete"), full);
         // Exactly the allowlist, by grant: this one holds clipboard alone.
         {
             use pm_store_host::{permission::Permission, v4::Requirement};

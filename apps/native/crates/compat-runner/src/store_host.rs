@@ -262,6 +262,7 @@ impl StoreGate {
     /// trusts, outside confinement.
     pub fn admit(&self, op: &str) -> Result<()> {
         let id = self.session.data_store.extension.as_str();
+        let refused = |needs| refusal(&*self.authority, id, needs);
         if !self
             .authority
             .state()
@@ -269,31 +270,49 @@ impl StoreGate {
             .get(id)
             .is_some_and(|entry| entry.installed && entry.enabled)
         {
-            return Err(Error::Host(format!("{id} is not enabled")));
+            return Err(refused(Refused::Off));
         }
-        let name = v4::display(op);
-        let requirement = v4::requirement(op)
-            .ok_or_else(|| Error::Host(format!("{name} is not available to Store extensions")))?;
-        if requirement == Requirement::FullAccess {
-            return Err(Error::Host(format!(
-                "{name} needs full access, which a Store extension runs without"
-            )));
-        }
+        let requirement = match v4::requirement(op) {
+            Some(Requirement::Permission(permission)) => Refused::Needs(permission),
+            Some(Requirement::None) => Refused::Changed,
+            Some(Requirement::FullAccess) | None => return Err(refused(Refused::FullAccess)),
+        };
         self.session
             .authorize(&KernelStoreAdapter::new(&*self.authority), &self.policy, op)
-            .map_err(|_| {
-                Error::Host(match requirement {
-                    Requirement::Permission(permission) => format!(
-                        "{name} needs the {} permission",
-                        serde_json::to_value(permission)
-                            .ok()
-                            .and_then(|name| name.as_str().map(str::to_owned))
-                            .unwrap_or_default()
-                    ),
-                    _ => format!("{name} was refused: {id} changed or is not installed"),
-                })
-            })
+            .map_err(|_| refused(requirement))
     }
+}
+
+/// Why a Store extension's call didn't run.
+#[derive(Clone, Copy)]
+pub(crate) enum Refused {
+    /// Only an extension run with full access may make it.
+    FullAccess,
+    /// It needs a permission the person hasn't allowed.
+    Needs(Permission),
+    Off,
+    /// It was updated or removed since it started.
+    Changed,
+}
+/// The reason an extension's refused call gives it, in one sentence it can
+/// show as it is: its own name, never an engine operation or an error chain.
+pub(crate) fn refusal(kernel: &dyn StoreAuthority, id: &str, why: Refused) -> Error {
+    let name = ExtensionId::new(id.to_owned())
+        .ok()
+        .and_then(|id| KernelStoreAdapter::new(kernel).load(&id).ok().flatten())
+        .and_then(|state| state.active)
+        .map(|active| active.effective().name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "This extension".to_owned());
+    Error::Host(match why {
+        Refused::FullAccess => format!("{name} needs full access to do this."),
+        Refused::Needs(permission) => format!(
+            "{name} needs permission to {} to do this.",
+            crate::store_install::access(permission)
+        ),
+        Refused::Off => format!("{name} is turned off."),
+        Refused::Changed => format!("{name} was updated or removed, so this didn’t run."),
+    })
 }
 
 pub struct StoreExtension {

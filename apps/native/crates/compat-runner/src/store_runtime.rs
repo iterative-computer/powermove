@@ -1,12 +1,15 @@
 //! Permissioned IPC boundary for the confined Store helper. Invoke on workers;
 //! AppKit never waits for this runtime or for the kernel owner.
-use crate::{KernelStoreAdapter, StoreAuthority};
+use crate::{
+    KernelStoreAdapter, StoreAuthority,
+    store_host::{Refused, refusal},
+};
 use pm_kernel::state::StateOp;
 use pm_runtime_v8::*;
 use pm_store_host::{
     adapter::StoreSession,
     install::StoreKernel,
-    permission::{MethodPolicy, Permission},
+    permission::{self, MethodPolicy, Permission},
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -116,11 +119,24 @@ impl StoreRuntimeHost {
             .get(id)
             .is_some_and(|entry| entry.installed && entry.enabled)
         {
-            return Err(Error::Host("Store extension is not enabled".into()));
+            return Err(refusal(kernel, id, Refused::Off));
         }
+        let adapter = KernelStoreAdapter::new(kernel);
         self.session
-            .authorize(&KernelStoreAdapter::new(kernel), &self.policy, method)
-            .map_err(|_| Error::Host("Store permission or revision refused".into()))
+            .authorize(&adapter, &self.policy, method)
+            .map_err(|_| {
+                let missing = |needs: &BTreeSet<Permission>| {
+                    needs.iter().copied().find(|p| {
+                        permission::request(&adapter, &self.session.data_store.extension, *p)
+                            .map_or(true, |a| !matches!(a, permission::Admission::Granted))
+                    })
+                };
+                let why = match self.policy.required(method) {
+                    None => Refused::FullAccess,
+                    Some(needs) => missing(needs).map_or(Refused::Changed, Refused::Needs),
+                };
+                refusal(kernel, id, why)
+            })
     }
     /// A helper reveals and closes its own panels only.
     fn panel_call(&self, args: &[Value]) -> Option<Value> {
@@ -346,7 +362,7 @@ impl EngineProxy for StoreRuntimeHost {
                 .views
                 .as_ref()
                 .and_then(|views| views.broker(input.clone()))
-                .ok_or_else(|| Error::Host(format!("{policy_method} is not available here")))?;
+                .ok_or_else(|| Error::Host("This works only in a project window.".into()))?;
             return Ok(json!({"deferred": call}));
         }
         let panel = (method == "invoke" && args[0] == "panels")
@@ -771,7 +787,7 @@ mod tests {
             &json!({"method":"invoke","args":["project","apply",[]]}),
             budget(),
         );
-        assert!(apply.is_err_and(|e| e.to_string().contains("project.apply is not available here")));
+        assert!(apply.is_err_and(|e| e.to_string().contains("only in a project window")));
         assert_eq!(dispatch.calls.load(Ordering::Relaxed), 1);
         {
             let mut store = KernelStoreAdapter::new(&*kernel);
@@ -789,14 +805,26 @@ mod tests {
                 .compare_exchange(&host.session.data_store.extension, Some(1), &state)
                 .unwrap();
         }
-        assert!(
-            host.call(
+        // A refusal is one sentence the extension can show as it is.
+        let refused = |namespace: &str, member: &str| match host
+            .call(
                 &generation(),
                 "store.rpc",
-                &json!({"method":"invoke","args":["project","apply",[]]}),
-                budget()
+                &json!({"method":"invoke","args":[namespace,member,[]]}),
+                budget(),
             )
-            .is_err()
+            .unwrap_err()
+        {
+            Error::Host(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            refused("project", "apply"),
+            "Synthetic Store fixture needs permission to edit your project to do this."
+        );
+        assert_eq!(
+            refused("fs", "homeDir"),
+            "Synthetic Store fixture needs full access to do this."
         );
         assert!(
             host.call(&generation(), "kernel.call", &json!({}), budget())
