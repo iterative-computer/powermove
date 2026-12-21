@@ -17,8 +17,9 @@ export class SnapshotError extends Error {
 
 const encoder = new TextEncoder();
 
+/** Left out of every tree: dot entries and `node_modules` in any ASCII case, as History leaves them out (pm-ext-history `ignored`). */
 export function isExcludedPath(path: string): boolean {
-  return path.split('/').some((segment) => segment.startsWith('.') || segment === 'node_modules');
+  return path.split('/').some((segment) => segment.startsWith('.') || segment.replace(/[A-Z]/g, (c) => c.toLowerCase()) === 'node_modules');
 }
 
 export function normalizePath(path: string): string {

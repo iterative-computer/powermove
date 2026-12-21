@@ -671,6 +671,51 @@ test('publish refuses what native admission or its compiler would, and v4-only c
     expect(await attempt({ apiVersion: 4, entry: 'index.ts', contributes: [['slots']] })).toEqual([400, 'manifest_invalid']);
     expect(await attempt({ icon: 'icon.png', reason: 'x'.repeat(140) }, [{ path: 'icon.png', bytes: txt('png') }])).toEqual([201, undefined]);
   }));
+test('publish refuses the trees and manifests the Mac refuses (each was published before)', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
+    const base = { id: 'demo', name: 'Demo', version: '1.0.0', apiVersion: 3 };
+    /** A tree built by hand, folder by folder, so nothing is left out the way snapshot leaves dot and dependency folders out. */
+    const attempt = async (manifest: string, extra: Record<string, string> = {}) => {
+      const all: Record<string, string> = { 'manifest.json': manifest, 'index.ts': 'export default 1\n', ...extra };
+      const objects: [string, Uint8Array][] = [];
+      const write = async (prefix: string): Promise<string> => {
+        const names = new Map<string, boolean>();
+        for (const path of Object.keys(all).filter((p) => p.startsWith(prefix))) {
+          const rest = path.slice(prefix.length), slash = rest.indexOf('/');
+          names.set(slash < 0 ? rest : rest.slice(0, slash), slash >= 0);
+        }
+        const entries = await Promise.all([...names].map(async ([name, folder]) => {
+          if (folder) return { mode: '40000' as const, name, sha: await write(`${prefix}${name}/`) };
+          const body = txt(all[prefix + name]!), sha = await hashObject('blob', body);
+          objects.push([sha, await encodeLoose('blob', body)]);
+          return { mode: '100644' as const, name, sha };
+        }));
+        const body = encodeTree(entries), sha = await hashObject('tree', body);
+        objects.push([sha, await encodeLoose('tree', body)]);
+        return sha;
+      };
+      const treeSha = await write('');
+      const built = await uploadTree(data, env, alice, files('demo'), { treeOverride: treeSha });
+      for (let at = 0; at < objects.length; at += 32) {
+        const form = new FormData();
+        for (const [sha, bytes] of objects.slice(at, at + 32)) form.append(sha, new Blob([new Uint8Array(bytes)], { type: 'application/x-git-loose-object' }), 'object');
+        expect((await app.request('/v1/objects', { method: 'POST', headers: alice.headers, body: form }, env)).status).toBe(200);
+      }
+      const response = await publishRequest(data, env, alice, 'demo', built.commitSha);
+      return [response.status, (await response.json() as any).error];
+    };
+    const json = (fields: Record<string, unknown>) => JSON.stringify({ ...base, ...fields });
+    expect(await attempt(json({}), { 'Lib/a.ts': 'x', 'lib/b.ts': 'x' })).toEqual([400, 'tree_invalid']);
+    expect(await attempt(json({}), { 'Node_Modules/needed.ts': 'x' })).toEqual([400, 'tree_invalid']);
+    expect(await attempt(json({}), { [`${'d/'.repeat(65)}x.ts`]: 'x' })).toEqual([400, 'tree_invalid']);
+    expect(await attempt(json({ name: '   ' }))).toEqual([400, 'manifest_invalid']);
+    expect(await attempt(json({ nativeStyle: 'glass' }))).toEqual([400, 'manifest_invalid']);
+    expect(await attempt('{"id":"demo","name":"Demo","version":"1.0.0","apiVersion":3.0}')).toEqual([400, 'manifest_invalid']);
+    expect(await attempt(`${json({}).slice(0, -1)},"extra":1e400}`)).toEqual([400, 'manifest_invalid']);
+    // As deep as History walks is fine.
+    expect(await attempt(json({}), { [`${'d/'.repeat(64)}x.ts`]: 'x' })).toEqual([201, undefined]);
+  }));
 test('a path no ustar header holds is refused as too long, not a failed publish', () =>
   withData(async (data) => {
     const env = makeEnv(data), alice = await publisher(data, env, 'alice');

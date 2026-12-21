@@ -51,8 +51,9 @@ const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL: u64 = 256 * 1024 * 1024;
 /// Files an extension may have and still be recorded.
 const MAX_FILES: usize = 20_000;
-/// Folders a path may be nested in.
-const MAX_DEPTH: usize = 64;
+/// Folders a path may be nested in; the Store's rules (`treeDepth` in
+/// packages/registry/src/store-rules.json) hold publish to it.
+pub const MAX_DEPTH: usize = 64;
 /// Shipped built-in a fork follows: the version of it merged in last.
 const BUILTIN: &str = "refs/remotes/builtin/main";
 

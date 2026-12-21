@@ -97,10 +97,11 @@ pub struct Snapshot {
     pub objects: Vec<Object>,
     pub total_bytes: usize,
 }
-/// Dot-segments and `node_modules` never publish.
+/// Dot-segments and `node_modules` in any ASCII case never publish (History
+/// leaves them out too: pm-ext-history `ignored`).
 pub fn excluded(path: &str) -> bool {
     path.split('/')
-        .any(|s| s.starts_with('.') || s == "node_modules")
+        .any(|s| s.starts_with('.') || s.eq_ignore_ascii_case("node_modules"))
 }
 #[derive(Default)]
 struct Node {
@@ -511,6 +512,7 @@ mod tests {
             input("src/index.ts", b"export {}"),
             input(".git/HEAD", b"x"),
             input("node_modules/a.js", b"x"),
+            input("lib/Node_Modules/a.js", b"x"),
         ])
         .unwrap();
         assert_eq!(snap.files.len(), 2);

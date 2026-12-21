@@ -103,6 +103,7 @@ fn valid_path(path: &str) -> bool {
     let rules = crate::rules::rules();
     !path.is_empty()
         && path.len() <= rules.path_bytes
+        && path.matches('/').count() <= rules.tree_depth
         && !path.contains(|c| rules.path_forbidden_chars.contains(c))
         && path
             .split('/')
@@ -396,6 +397,15 @@ fn admit_files(
     let manifest: Manifest =
         serde_json::from_slice(manifest_bytes).map_err(|_| Error::Invalid("manifest"))?;
     manifest.validate()?;
+    // What the Store's publish check refuses too (packages/registry rules.ts).
+    if manifest.name.chars().all(char::is_whitespace)
+        || manifest
+            .extra
+            .get("nativeStyle")
+            .is_some_and(|style| !matches!(style.as_str(), Some("full" | "tokens-only" | "none")))
+    {
+        return Err(Error::Invalid("manifest"));
+    }
     if let Some(icon) = &manifest.icon
         && (!valid_path(icon) || !files.contains_key(icon))
     {
@@ -440,7 +450,7 @@ fn admit_files(
 /// The git tree hash of `files` (paths to bytes), as the Store's registry
 /// computes it: blobs mode 100644, folders 40000, entries in byte order with
 /// a folder's name read with a trailing `/`.
-fn git_tree(files: &BTreeMap<String, Vec<u8>>) -> Result<String> {
+pub fn git_tree(files: &BTreeMap<String, Vec<u8>>) -> Result<String> {
     use sha1::Sha1;
     fn object(kind: &str, body: &[u8]) -> [u8; 20] {
         let mut hash = Sha1::new();
@@ -568,78 +578,5 @@ impl ArtifactStore for FileArtifacts {
         sync_dir(&self.root.join("objects"))?;
         sync_dir(&self.root)?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{Map, Value};
-
-    /// The cases the Store's publish check decides too (packages/registry/test/rules.test.ts): admission refuses no
-    /// release publish takes.
-    #[test]
-    fn admission_and_the_store_decide_the_shared_cases_alike() {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../../packages/registry/test/fixtures/store-rules-cases.json"
-        ))
-        .unwrap();
-        for case in fixture["cases"].as_array().unwrap() {
-            if case["native"] == "compile" {
-                continue;
-            }
-            let mut text = match case["raw"].as_str() {
-                Some(raw) => raw.to_owned(),
-                None => {
-                    let mut manifest: Map<String, Value> =
-                        fixture["base"].as_object().unwrap().clone();
-                    for (key, value) in case["manifest"].as_object().into_iter().flatten() {
-                        manifest.insert(key.clone(), value.clone());
-                    }
-                    serde_json::to_string(&manifest).unwrap()
-                }
-            };
-            if let Some(nest) = case["nest"].as_u64() {
-                let nest = nest as usize;
-                text = format!(
-                    "{},\"deep\":{}{}}}",
-                    &text[..text.len() - 1],
-                    "[".repeat(nest),
-                    "]".repeat(nest)
-                );
-            }
-            text.push_str(&" ".repeat(case["pad"].as_u64().unwrap_or(0) as usize));
-            let mut manifest = Vec::new();
-            if case["bom"] == true {
-                manifest.extend([0xef, 0xbb, 0xbf]);
-            }
-            manifest.extend(text.into_bytes());
-            let mut files = BTreeMap::from([
-                ("manifest.json".to_owned(), manifest),
-                ("index.ts".to_owned(), b"export default 1\n".to_vec()),
-            ]);
-            for (path, text) in case["files"].as_object().into_iter().flatten() {
-                files.insert(path.clone(), text.as_str().unwrap().as_bytes().to_vec());
-            }
-            // A tree hash needs paths it can name; a path admission refuses is refused before that.
-            let tree_sha = git_tree(&files).unwrap_or_else(|_| "0".repeat(40));
-            let record = RegistryRelease {
-                release_id: "release".into(),
-                extension: ExtensionId::new("rules").unwrap(),
-                publisher: "publisher".into(),
-                tar_sha256: "0".repeat(64),
-                tree_sha,
-            };
-            let admitted = admit_tree(&record, files, Limits::default());
-            assert_ne!(
-                admitted.as_ref().err(),
-                Some(&Error::Integrity("tree hash"))
-            );
-            assert_eq!(
-                (case["name"].as_str().unwrap(), admitted.is_ok()),
-                (case["name"].as_str().unwrap(), case["admit"] == true),
-                "{admitted:?}"
-            );
-        }
     }
 }

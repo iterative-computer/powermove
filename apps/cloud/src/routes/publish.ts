@@ -5,7 +5,7 @@ import { decodeLoose, hashObject, parseCommit, parseTree, sha256Hex } from '@pow
 import { snapshot, SnapshotError, type SnapshotInput } from '@powermove/registry/snapshot';
 import { REGISTRY_LIMITS } from '@powermove/registry/limits';
 import { parseForkedFrom } from '@powermove/registry/manifest';
-import { checkRelease } from '@powermove/registry/rules';
+import { checkRelease, STORE_RULES } from '@powermove/registry/rules';
 import { scanFiles, undeclaredCapabilities, undeclaredCapabilitiesText } from '@powermove/registry/scan';
 import { writeTarGz } from '@powermove/registry/tar';
 import type { Env } from '../env';
@@ -65,7 +65,11 @@ async function walk(bucket: R2Bucket, treeSha: string, authorize: (shas: string[
     sha: string;
   }[] = [];
   async function visit(sha: string, prefix: string, depth: number): Promise<void> {
-    if (depth > REGISTRY_LIMITS.files || active.has(sha)) {
+    // History walks no deeper than this (store-rules.json `treeDepth`), so neither does publish.
+    if (depth > STORE_RULES.treeDepth) {
+      throw invalid(`folders are nested more than ${STORE_RULES.treeDepth} deep`);
+    }
+    if (active.has(sha)) {
       throw invalid();
     }
     await authorize([sha]);

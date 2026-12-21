@@ -13,9 +13,17 @@ pub struct Rules {
     pub permission_reason_chars: usize,
     pub path_bytes: usize,
     pub path_forbidden_chars: String,
+    /// The most folders a path may be nested in: History's walk depth.
+    pub tree_depth: usize,
 }
 
 pub fn rules() -> &'static Rules {
     static RULES: OnceLock<Rules> = OnceLock::new();
     RULES.get_or_init(|| serde_json::from_str(RULES_JSON).expect("store-rules.json is the rules"))
+}
+
+#[cfg(test)]
+#[test]
+fn publish_holds_trees_to_the_depth_history_walks() {
+    assert_eq!(rules().tree_depth, pm_ext_history::MAX_DEPTH);
 }
