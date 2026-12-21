@@ -450,11 +450,9 @@ enum Reply {
     IconUpdated(Result<String, String>),
     IconLoaded(String, Option<Arc<Image>>),
     Done(String),
-    /// An install or update finished: its message, and the extension whose
-    /// History holds edits that clashed with it.
-    /// The message, the extension whose clash leads to its History, and
-    /// the listing a first install was counted for.
-    Installed(String, Option<String>, Option<String>),
+    /// An install, update or uninstall finished: its message, the extension whose History to offer, and the Store's
+    /// install count for a listing (repo, count) as read after the change.
+    Installed(String, Option<String>, Option<(String, u64)>),
 }
 
 pub struct StoreWindow {
@@ -1208,7 +1206,8 @@ impl StoreWindow {
         self.busy = Some(pick.repo.clone());
         self.message = None;
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
-        self.run(move |_| {
+        let coordinate = self.coordinate_of(&pick.repo);
+        self.run(move |client| {
             match install_pick(&source, kernel.as_ref(), &profile, &pick, updating) {
                 Ok((installed, recorded)) => {
                     // The person allowed exactly what they were asked about,
@@ -1222,7 +1221,7 @@ impl StoreWindow {
                     Reply::Installed(
                         said,
                         matches!(installed.edits, Edits::Clashed(_)).then(|| pick.extension.clone()),
-                        (recorded && !updating).then(|| pick.repo.clone()),
+                        recorded.then(|| count_now(client, &pick.repo, coordinate)).flatten(),
                     )
                 }
                 Err(error) => Reply::Done(format!(
@@ -1275,16 +1274,20 @@ impl StoreWindow {
         }
         self.busy = Some(id.clone());
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
+        let coordinate = repo.as_deref().and_then(|repo| self.coordinate_of(repo));
         self.run(
-            move |_| match store_install::uninstall(kernel.as_ref(), &profile, &id) {
+            move |client| match store_install::uninstall(kernel.as_ref(), &profile, &id) {
                 Ok(()) => {
                     pm_compat_runner::host::rescan_all();
+                    let mut counted = None;
                     if let Some(repo) = &repo {
                         // Named only if this app installed it from the Store.
                         pm_telemetry::store_removed(&id);
-                        crate::cloud::remember_install(&profile, repo, None);
+                        if crate::cloud::remember_install(&profile, repo, None) {
+                            counted = count_now(client, repo, coordinate);
+                        }
                     }
-                    Reply::Done(format!("{name} is uninstalled."))
+                    Reply::Installed(format!("{name} is uninstalled."), None, counted)
                 }
                 Err(error) => Reply::Done(refusal(error)),
             },
@@ -1530,8 +1533,8 @@ impl StoreWindow {
                 }
             }
             Reply::Installed(message, history, counted) => {
-                if let Some(repo) = counted {
-                    self.counted_install(&repo);
+                if let Some((repo, count)) = counted {
+                    self.counted(&repo, count);
                 }
                 self.message_history = history.map(|id| (message.clone(), id));
                 self.message = Some(message);
@@ -1543,9 +1546,19 @@ impl StoreWindow {
         }
         cx.notify();
     }
-    /// The Store counted a first install: every copy of its listing this
-    /// window holds says so now, not after the cached pages expire.
-    pub(crate) fn counted_install(&mut self, repo: &str) {
+    /// The listing `repo`'s page address (handle, slug), when this window
+    /// has it.
+    pub(crate) fn coordinate_of(&self, repo: &str) -> Option<(String, String)> {
+        self.known_listings()
+            .into_iter()
+            .chain(self.detail.as_ref().map(|(listing, _)| listing.clone()))
+            .find(|listing| listing.repo_id == repo)
+            .map(|listing| (listing.handle, listing.slug))
+    }
+    /// The Store's install count for a listing, read after an install or
+    /// uninstall was reported: every copy of it this window holds says so
+    /// now, not after the cached pages expire.
+    pub(crate) fn counted(&mut self, repo: &str, count: u64) {
         let listings = self
             .all_listings
             .iter_mut()
@@ -1561,11 +1574,10 @@ impl StoreWindow {
                 _ => vec![],
             });
         for listing in listings.filter(|l| l.repo_id == repo) {
-            listing.install_count += 1;
+            listing.install_count = count;
         }
         for item in self.catalog.items.iter_mut().filter(|i| i["repoId"] == repo) {
-            let count = item["installCount"].as_u64().unwrap_or(0);
-            item["installCount"] = json!(count + 1);
+            item["installCount"] = json!(count);
         }
     }
     /// The kind or search page's rows once its request answered.
@@ -1971,6 +1983,18 @@ fn install_pick(
     pm_telemetry::store_installed(&pick.extension, !updating);
     let recorded = crate::cloud::remember_install(profile, &pick.repo, Some(&pick.release));
     Ok((installed, recorded))
+}
+/// The Store's install count for listing `repo` (at `coordinate`) as it
+/// stands now: read again, never worked out here.
+pub(crate) fn count_now(
+    client: pm_services::Result<Client>,
+    repo: &str,
+    coordinate: Option<(String, String)>,
+) -> Option<(String, u64)> {
+    let (handle, slug) = coordinate?;
+    let detail = client.ok()?.detail(&handle, &slug).ok()?;
+    let count = detail["installCount"].as_u64()?;
+    Some((repo.to_owned(), count))
 }
 /// The message line after an install or update: what became of edits made
 /// on this Mac, in one sentence, and whether History has caught up.

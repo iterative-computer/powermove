@@ -429,10 +429,18 @@ impl Controller {
             }
             let done = cx
                 .background_spawn(async move {
+                    // A Store install deleted here is uninstalled as the
+                    // Store window does it: the Store hears of it too.
+                    let repo = pm_compat_runner::store_host::marker(&profile.join("extensions").join(&id))
+                        .and_then(|marker| marker["repoId"].as_str().map(str::to_owned));
                     let result = pm_compat_runner::store_install::archive(&kernel, &profile, &id);
                     if result.is_ok() {
                         mark_archived(&kernel, &id);
                         pm_compat_runner::host::rescan_all();
+                        if let Some(repo) = &repo {
+                            pm_telemetry::store_removed(&id);
+                            crate::cloud::remember_install(&profile, repo, None);
+                        }
                     }
                     result.map_err(|e| e.to_string())
                 })

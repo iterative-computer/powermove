@@ -1410,8 +1410,10 @@ fn kinds_and_search_narrow_the_catalog() {
     cx.run_until_parked();
     assert!(cx.debug_bounds("store-count").is_none());
 }
-/// A first install the Store counted shows at once in every copy of its
-/// listing, not after the cached pages expire.
+/// The Store's count after an install or uninstall shows at once in every
+/// copy of its listing, not after the cached pages expire: the count read
+/// again, never one added here (an update, or a report the Store had
+/// already, counts nothing).
 #[::core::prelude::v1::test]
 fn a_counted_install_shows_at_once() {
     let f = fixture();
@@ -1433,9 +1435,16 @@ fn a_counted_install_shows_at_once() {
         (listing.repo_id.clone(), counts(v, &listing.repo_id))
     });
     assert!(!before.is_empty());
-    view.update(cx, |v, _| v.counted_install(&repo));
+    // The Store says how many there are now, read from its page.
+    let client = (services(&f, true).client)();
+    let coordinate = view.read_with(cx, |v, _| v.coordinate_of(&repo));
+    let (counted, now) = crate::store_window::count_now(client, &repo, coordinate).expect("count read");
+    assert_eq!((counted.as_str(), now), (repo.as_str(), 3));
+    for _ in 0..2 {
+        view.update(cx, |v, _| v.counted(&repo, 7));
+    }
     let after = view.read_with(cx, |v, _| counts(v, &repo));
-    assert_eq!(after, before.iter().map(|n| n + 1).collect::<Vec<_>>());
+    assert_eq!(after, vec![7; before.len()]);
     // Its page, too: the count there is the page's own copy.
     let glow = pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
     view.update(cx, |v, cx| v.open_detail(glow, cx));
@@ -1444,9 +1453,8 @@ fn a_counted_install_shows_at_once() {
         Some((_, Load::Ready(detail))) => detail.listing.install_count,
         _ => unreachable!(),
     };
-    let before = view.read_with(cx, |v, _| page(v));
-    view.update(cx, |v, _| v.counted_install(GLOW_REPO));
-    assert_eq!(view.read_with(cx, |v, _| page(v)), before + 1);
+    view.update(cx, |v, _| v.counted(GLOW_REPO, 2));
+    assert_eq!(view.read_with(cx, |v, _| page(v)), 2);
 }
 fn cx_rows(v: &StoreWindow) -> Vec<String> {
     v.rows_for_tests()

@@ -1080,7 +1080,7 @@ fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> (bool, Vec<V
     remove();
     (false, kept)
 }
-/// Where a test lands a save in the middle of a write-back.
+// Where a test lands a save in the middle of a write-back.
 #[cfg(test)]
 thread_local!(static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) });
 fn between(_step: &str) {
