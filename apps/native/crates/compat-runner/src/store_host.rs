@@ -53,8 +53,20 @@ fn adopt(
     graph: &ModuleGraph,
     marker: &Value,
 ) -> Result<()> {
+    adopt_folder(kernel, namespace, found, &graph.hash, marker)
+}
+/// [`adopt`] for a folder whose code isn't built yet (`bundle` empty: the
+/// next start records it). Also gives a marker folder whose kernel entry
+/// has no Store record (its host record came first) the record it lacks.
+pub(crate) fn adopt_folder(
+    kernel: &dyn StoreAuthority,
+    namespace: &str,
+    found: &Discovered,
+    bundle: &str,
+    marker: &Value,
+) -> Result<()> {
     let id = ExtensionId::new(found.id.clone()).map_err(|_| Error::Invalid("Store id"))?;
-    let mut store = KernelStoreAdapter::new(kernel);
+    let mut store = KernelStoreAdapter::claiming(kernel);
     let current = store.load(&id).map_err(|e| Error::Host(format!("{e:?}")))?;
     let raw = found
         .manifest
@@ -64,16 +76,24 @@ fn adopt(
         serde_json::from_value(raw.clone()).map_err(|_| Error::Invalid("Store manifest"))?;
     // Only a legacy adoption follows the disk: the shipped app may have updated
     // these bytes. A signed native install keeps exactly what it verified.
-    if let Some(active) = current.as_ref().and_then(|state| state.active.as_ref())
-        && (active.publisher != LEGACY_PUBLISHER
-            || (active.bundle == graph.hash && active.manifest == manifest))
-    {
-        return Ok(());
+    if let Some(active) = current.as_ref().and_then(|state| state.active.as_ref()) {
+        if active.publisher != LEGACY_PUBLISHER {
+            // The code that runs is the release admitted with these grants.
+            if marker["releaseId"] != active.release_id.as_str() {
+                return Err(Error::Host(
+                    "This extension's files aren't the release that was installed, so it wasn't started. Reinstall it from the Store.".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if active.bundle == bundle && active.manifest == manifest {
+            return Ok(());
+        }
     }
     let release_id = marker["releaseId"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .unwrap_or(&graph.hash)
+        .unwrap_or(bundle)
         .to_owned();
     let from_project = crate::discovery::project_origin(&found.directory).is_some();
     let permissions: BTreeMap<_, _> = manifest
@@ -94,7 +114,7 @@ fn adopt(
         publisher: LEGACY_PUBLISHER.into(),
         publisher_identity: PublisherIdentity::default(),
         release_id: release_id.clone(),
-        bundle: graph.hash.clone(),
+        bundle: bundle.to_owned(),
         local_overlay: None,
         proof: SignedRelease {
             statement: ReleaseStatement {
@@ -103,7 +123,7 @@ fn adopt(
                 publisher: LEGACY_PUBLISHER.into(),
                 extension: id.clone(),
                 release_id,
-                archive_sha256: graph.hash.clone(),
+                archive_sha256: bundle.to_owned(),
                 files: BTreeMap::new(),
             },
             signature: vec![],

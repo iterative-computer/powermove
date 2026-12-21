@@ -130,10 +130,23 @@ pub fn update_state<E: From<String>>(
 
 pub struct KernelStoreAdapter<'a> {
     kernel: &'a dyn StoreAuthority,
+    claim: bool,
 }
 impl<'a> KernelStoreAdapter<'a> {
     pub fn new(kernel: &'a dyn StoreAuthority) -> Self {
-        Self { kernel }
+        Self {
+            kernel,
+            claim: false,
+        }
+    }
+    /// For a folder that carries the Store marker only: an installed entry
+    /// with no Store record (an install the shipped app made, whose host
+    /// record came first) reads as no record, so one can be written.
+    pub(crate) fn claiming(kernel: &'a dyn StoreAuthority) -> Self {
+        Self {
+            kernel,
+            claim: true,
+        }
     }
     /// Worker-only release admission. Pins come from the native Store registry;
     /// catalog checksums and extension input JSON cannot provision trust. Return
@@ -172,7 +185,7 @@ impl StoreKernel for KernelStoreAdapter<'_> {
         };
         let Some(value) = entry.source.get(SLOT) else {
             // A Store install cannot overwrite a local extension with this id.
-            return if entry.installed {
+            return if entry.installed && !self.claim {
                 Err(Error::Conflict)
             } else {
                 Ok(None)
@@ -220,6 +233,13 @@ impl StoreKernel for KernelStoreAdapter<'_> {
             let invalid = || StoreWrite::Refused(Error::Invalid("Store state"));
             let value = serde_json::to_string(next).map_err(|_| invalid())?;
             source.insert(SLOT, pm_model::json::parse(&value).map_err(|_| invalid())?);
+            if let (Some(before), Some(after)) = (
+                current.as_ref().and_then(publisher),
+                Some(next).and_then(publisher),
+            ) && before != after
+            {
+                keep_storage_apart(&mut source, before, after);
+            }
             Ok(Some(vec![StateOp::Extension(ExtensionEntry {
                 id: id.as_str().into(),
                 installed: next.active.is_some(),
@@ -237,6 +257,34 @@ impl StoreKernel for KernelStoreAdapter<'_> {
             StoreWrite::Kernel(error) => Error::Io(error),
         })
     }
+}
+
+/// The publisher whose release is active (or was, when archived).
+fn publisher(state: &ExtensionState) -> Option<&str> {
+    state
+        .active
+        .as_ref()
+        .or_else(|| state.archives.last().map(|a| &a.release))
+        .map(|release| release.publisher.as_str())
+}
+const STORAGE: &str = "storeRuntimeStorageV1";
+const STORAGE_BY_PUBLISHER: &str = "storeRuntimeStorageByPublisher";
+/// Another publisher's release under the same id never sees the saved data
+/// of the one before: it is put aside under that publisher, and what this
+/// publisher saved before (if anything) comes back.
+fn keep_storage_apart(source: &mut pm_model::json::Map, before: &str, after: &str) {
+    let mut kept = source
+        .get(STORAGE_BY_PUBLISHER)
+        .and_then(pm_model::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(saved) = source.remove(STORAGE) {
+        kept.insert(before, saved);
+    }
+    if let Some(saved) = kept.remove(after) {
+        source.insert(STORAGE, saved);
+    }
+    source.insert(STORAGE_BY_PUBLISHER, pm_model::Value::Object(kept));
 }
 
 enum StoreWrite {

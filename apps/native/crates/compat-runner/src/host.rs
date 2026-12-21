@@ -2636,6 +2636,27 @@ impl Owner {
         self.realm = Some(live);
         records
     }
+    /// Whether the Store record's active release is by the publisher the
+    /// folder's marker names (full access was given to that publisher).
+    fn admitted_publisher(&self, found: &Discovered) -> bool {
+        let Some(marker) = &found.store else {
+            return false;
+        };
+        let state = self.config.kernel.state();
+        let active = state
+            .extensions
+            .get(&found.id)
+            .and_then(|entry| entry.source.get(crate::store_kernel::SLOT))
+            .map(pm_model::json::to_canonical_string)
+            .and_then(|slot| serde_json::from_str::<Value>(&slot).ok())
+            .map(|slot| slot["active"]["publisher"].clone());
+        match active.as_ref().and_then(Value::as_str) {
+            // Not admitted yet (the shipped app's install): the marker decides.
+            None => true,
+            Some(publisher) => crate::provenance::publisher(marker)
+                .is_some_and(|named| named == publisher || named.starts_with(&format!("{publisher}:"))),
+        }
+    }
     /// The record alone. Whether a Store extension's helper runs is `sync_stores`.
     fn compile(&mut self, compiler: &compile::LazySvelte, found: &Discovered) -> Value {
         let enabled = self.scope.installed.contains(&found.id) || self.enabled(&found.id);
@@ -2655,7 +2676,9 @@ impl Owner {
             graph.as_ref().map(|g| g.to_json()).map_err(Clone::clone),
         );
         let surface = record["manifest"]["apiVersion"].as_u64() >= Some(4);
-        if self.scope.installed.contains(&found.id) && found.store.is_some() {
+        if (self.scope.installed.contains(&found.id) && found.store.is_some())
+            || (record["trust"] == "store-trusted" && !self.admitted_publisher(found))
+        {
             record["trust"] = json!("store");
         }
         if record["trust"] != "store" {

@@ -17,17 +17,51 @@ pub struct Discovered {
     pub store: Option<Value>,
 }
 
+/// The folder opened once: its manifest and its Store marker are read from
+/// this one folder, even if a write swaps another into its name meanwhile,
+/// so a Store install is never read as local mid-swap.
+fn open_folder(directory: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(directory)
+        .ok()
+}
+/// A regular file in `folder` (`None`: missing, a link or not a file).
+fn read_in(folder: &fs::File, name: &str) -> Option<std::io::Result<Vec<u8>>> {
+    use std::{io::Read, os::fd::AsRawFd, os::fd::FromRawFd};
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: a NUL-terminated name relative to a descriptor we hold.
+    let fd = unsafe {
+        libc::openat(
+            folder.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` was just opened and is owned by this File alone.
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    Some(file.read_to_end(&mut bytes).map(|_| bytes))
+}
+
 fn scan_candidate(directory: &Path, name: &str) -> Option<Discovered> {
-    let meta = fs::symlink_metadata(directory).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
-    }
-    let path = directory.join("manifest.json");
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let parsed = fs::read(&path)
+    let folder = open_folder(directory)?;
+    let manifest = read_in(&folder, "manifest.json")?;
+    let store = read_in(&folder, crate::store_host::STORE_MARKER).map(|bytes| {
+        bytes
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(json!({}))
+    });
+    let parsed = manifest
         .map_err(|e| e.to_string())
         .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
         .and_then(|raw: Value| manifest::parse(&raw))
@@ -42,7 +76,7 @@ fn scan_candidate(directory: &Path, name: &str) -> Option<Discovered> {
         id: name.to_owned(),
         directory: directory.to_owned(),
         manifest: parsed,
-        store: crate::store_host::marker(directory),
+        store,
     })
 }
 
@@ -98,15 +132,14 @@ fn trust(found: &Discovered) -> &'static str {
     if project_origin(&found.directory).is_some() {
         return "store";
     }
-    let provenance = found
+    let record = found
         .directory
         .parent()
         .and_then(|root| root.parent())
-        .map(|profile| profile.join("extensions-provenance.json"))
-        .and_then(|path| fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    match provenance {
-        Some(value) if value[&found.id]["trusted"] == true => "store-trusted",
+        .map(crate::provenance::read)
+        .unwrap_or_default();
+    match &found.store {
+        Some(marker) if crate::provenance::trusted(&record, &found.id, marker) => "store-trusted",
         _ => "store",
     }
 }
@@ -136,6 +169,39 @@ pub fn record(found: &Discovered, enabled: bool, graph: Result<Value, String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A folder opened for reading stays the one read, even when a write
+    /// swaps another into its name meanwhile: its manifest and its Store
+    /// marker come from the same folder.
+    #[test]
+    fn a_folder_swapped_mid_read_is_still_read_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, local) = (root.path().join("one"), root.path().join(".one.stage"));
+        for (folder, marked) in [(&store, true), (&local, false)] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("manifest.json"), r#"{"id":"one"}"#).unwrap();
+            if marked {
+                fs::write(
+                    folder.join(crate::store_host::STORE_MARKER),
+                    r#"{"releaseId":"r"}"#,
+                )
+                .unwrap();
+            }
+        }
+        let opened = open_folder(&store).unwrap();
+        assert!(read_in(&opened, "manifest.json").is_some());
+        crate::ext_write::exchange(&store, &local).unwrap();
+        let marker = read_in(&opened, crate::store_host::STORE_MARKER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker, br#"{"releaseId":"r"}"#);
+        assert!(
+            read_in(
+                &open_folder(&store).unwrap(),
+                crate::store_host::STORE_MARKER
+            )
+            .is_none()
+        );
+    }
     #[test]
     fn later_roots_win_and_broken_manifests_stay_visible_with_their_reason() {
         let root = tempfile::tempdir().unwrap();
