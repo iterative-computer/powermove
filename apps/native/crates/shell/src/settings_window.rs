@@ -822,6 +822,16 @@ impl SettingsChrome {
 
         // GPUI still owns the window's lifetime. AppKit owns the whole detail.
         gpui.setHidden(true);
+        // GPUI's content view answers accessibility with GPUI's tree alone:
+        // the detail is a plain view holding it, so the page AppKit draws is
+        // in the accessibility tree.
+        let host = content;
+        let content = NSView::new(mtm);
+        host.setTranslatesAutoresizingMaskIntoConstraints(true);
+        host.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         let ground = NSBox::new(mtm);
         ground.setBoxType(NSBoxType::Custom);
         ground.setTitlePosition(NSTitlePosition::NoTitle);
@@ -909,6 +919,8 @@ impl SettingsChrome {
         // The split view: the content view leaves the window for the detail
         // item (the window holds a stand-in meanwhile).
         window.setContentView(Some(&NSView::new(mtm)));
+        host.setFrame(content.bounds());
+        content.addSubview_positioned_relativeTo(&host, NSWindowOrderingMode::Below, None);
         let split = NSSplitViewController::new(mtm);
         let side = NSViewController::new(mtm);
         side.setView(&sidebar);
