@@ -440,6 +440,9 @@ pub struct Host {
     /// page asked last, by its id, and what its files wait on the person's
     /// OK for (permission names).
     pub(crate) extension_history: Option<(String, Value, Vec<String>)>,
+    /// The watch that reads that History again when it changes: a newer
+    /// one ends the older.
+    pub(crate) history_watch: u64,
     /// A section Settings asked to scroll to while its window still opened:
     /// the form takes it once made.
     pub(crate) settings_reveal: Option<String>,
@@ -3395,7 +3398,13 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.builtins.settings_page = Some(page.into());
+        let page = page.into();
+        // An extension's page (the Store's Show History): its History is
+        // read now, not only once the page asks for it.
+        if let Some(id) = page.strip_prefix("extension:") {
+            self.load_extension_history(id.to_owned(), cx);
+        }
+        self.builtins.settings_page = Some(page);
         self.show_builtin("settings", window, cx);
     }
     /// Settings › General › Bring My Workspace…: Settings gives way to the
