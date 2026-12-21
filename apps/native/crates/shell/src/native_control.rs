@@ -2153,6 +2153,9 @@ fn make_control(
     make_control_with_sink(spec, t, content, form, ControlSink::Channel(sender))
 }
 
+/// A push button's symbol size: its box centres in the button beside the title.
+const PUSH_SYMBOL: f64 = 13.;
+
 fn make_control_with_sink(
     spec: &ControlSpec<'_>,
     t: &pm_design::Tokens,
@@ -2359,10 +2362,17 @@ fn make_control_with_sink(
                             crate::native::glyph_image(g, t.metrics.symbol_panel as f64, "")
                         })
                         .or_else(|| {
-                            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
                                 &NSString::from_str(name),
                                 None,
-                            )
+                            )?;
+                            // At its default size a symbol pushes the title
+                            // below its usual line.
+                            let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                                PUSH_SYMBOL,
+                                unsafe { NSFontWeightRegular },
+                            );
+                            Some(image.imageWithSymbolConfiguration(&config).unwrap_or(image))
                         })
                 }) {
                     v.setImage(Some(&image));
@@ -2378,6 +2388,21 @@ fn make_control_with_sink(
                 }
             }
             v.setFont(Some(&NSFont::systemFontOfSize(body_size)));
+            if matches!(kind, Kind::Push) && v.image().is_some() {
+                // The system draws a title low in its button, which shows
+                // beside a symbol: raised, its capitals centre with it.
+                let title = objc2_foundation::NSMutableAttributedString::from_attributed_nsstring(
+                    &v.attributedTitle(),
+                );
+                unsafe {
+                    title.addAttribute_value_range(
+                        NSBaselineOffsetAttributeName,
+                        &objc2_foundation::NSNumber::new_f64(1.),
+                        objc2_foundation::NSRange::new(0, title.length()),
+                    );
+                }
+                v.setAttributedTitle(&title);
+            }
             Control::Button(v)
         }
         Kind::Search => {
