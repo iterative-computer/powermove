@@ -10,6 +10,7 @@ use pm_panel_inspector::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod vector;
+mod smart_groups;
 #[cfg(test)]
 mod text_weight_tests;
 
@@ -246,10 +247,11 @@ impl Properties {
         let handle = if let Some(handle) = self.handles.get(id) {
             handle.clone()
         } else {
-            let handle = self
-                .adapter
-                .register(model, vec![binding])
-                .map_err(|e| e.to_string())?;
+            let handle = if id.starts_with("smart:") {
+                self.adapter.register_control(model, binding)
+            } else {
+                self.adapter.register(model, vec![binding])
+            }.map_err(|e| e.to_string())?;
             self.handles.insert(id.into(), handle.clone());
             handle
         };
@@ -1481,6 +1483,7 @@ impl Properties {
                 sections.push(section);
             }
         }
+        self.smart_groups(model, time, &mut target, &mut sections)?;
         self.labels = sections
             .iter()
             .flat_map(|section| {
@@ -4006,6 +4009,9 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Option<Request>, String> {
+        if intent["type"] == "row-action" && intent["action"] == "toggle-smart-control" {
+            return self.toggle_control(model, caller, intent, time).map(Some);
+        }
         if intent["type"] == "stagger-curve" {
             return self.stagger_curve(model, caller, intent, time);
         }
@@ -4751,7 +4757,20 @@ impl Properties {
         // back to the layer's first animated property, often Opacity).
         let keyed = matches!(action, V4Action::Diamond | V4Action::AddKey);
         let result = self.adapter.action(model, caller, handle, action, time);
-        if keyed
+        if keyed && result.is_ok() && row.starts_with("smart:") {
+            // Focus the actual child channel without selecting or expanding it.
+            if let Some(target) = self
+                .adapter
+                .targets(model, handle)
+                .map_err(|e| e.to_string())?
+                .first()
+            {
+                self.commands.push((
+                    "timeline.focusGraph".into(),
+                    vec![json!(target.layer), json!(target.path)],
+                ));
+            }
+        } else if keyed
             && result.is_ok()
             && let Some(layer) = model.primary()
         {

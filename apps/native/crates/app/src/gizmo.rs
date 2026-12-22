@@ -49,6 +49,8 @@ pub enum Tool {
     Bend,
     Cut,
     Text,
+    /// Marks a point or an area to comment on.
+    Comment,
     Other,
 }
 impl Tool {
@@ -229,6 +231,8 @@ pub struct ViewFrame {
     pub scale: f64,
     pub size: [f64; 2],
 }
+/// Reads one frame (`Host::still`). Blocking: off the main thread.
+pub type Still = Arc<dyn Fn() -> Option<image::RgbaImage> + Send + Sync>;
 pub trait Host: 'static {
     fn sample_color(&self, _: &App) -> Option<crate::colour_picker::SampleSource> {
         None
@@ -307,6 +311,40 @@ pub trait Host: 'static {
     /// The Shape tool's variant.
     fn shape_variant(&self, _: &App) -> String {
         "rect".into()
+    }
+    /// The Comment tool marked an area, `[x, y, w, h]` in composition pixels
+    /// (0 by 0 for a click).
+    fn comment(&self, _area: [f64; 4], _: &mut App) {}
+    /// The area the Comment tool is dragging out, `None` once it is let go.
+    fn comment_area(&self, _area: Option<[f64; 4]>, _: &mut App) {}
+    /// The composition's frame at `time` as the viewer shows it, read off
+    /// the main thread; `None` while the viewer has not settled on it.
+    fn still(&self, _time: f64, _: &App) -> Option<Still> {
+        None
+    }
+    /// Where the files of comment `id` are kept.
+    fn comment_folder(&self, _id: &str, _: &App) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// The system's file picker; empty when it was cancelled.
+    fn choose_files(&self, _: &mut App) -> Option<async_channel::Receiver<Vec<std::path::PathBuf>>> {
+        None
+    }
+    /// Asks before something is lost, `confirm` its button's words; `None`
+    /// when there is nobody to ask.
+    fn confirm(
+        &self,
+        _question: &str,
+        _confirm: &'static str,
+        _: &mut App,
+    ) -> Option<async_channel::Receiver<Option<bool>>> {
+        None
+    }
+    /// A comment was added: it goes to the Agent's message.
+    fn comment_posted(&self, _: crate::comment_attach::Posted, _: &mut App) {}
+    /// Whether the viewer shows the 3D free view rather than the shot.
+    fn free_view(&self, _: &App) -> bool {
+        false
     }
     /// Editing tools stop playback first.
     fn pause(&self, _: &mut App) {}
@@ -729,6 +767,17 @@ struct Sketch {
     origin: Point<Pixels>,
     start: [f64; 2],
     shape: Option<crate::shape_tool::ShapeBox>,
+}
+/// What the Comment tool marked, kept to the picture: a dragged area, or the
+/// point clicked.
+fn marked(at: [f64; 2], drawn: Option<crate::shape_tool::ShapeBox>, size: [f64; 2]) -> [f64; 4] {
+    let keep = |x: f64, y: f64| [x.clamp(0., size[0]).round(), y.clamp(0., size[1]).round()];
+    let (a, b) = match drawn {
+        Some(s) => (keep(s.x0, s.y0), keep(s.x1, s.y1)),
+        None => (keep(at[0], at[1]), keep(at[0], at[1])),
+    };
+    let (w, h) = (b[0] - a[0], b[1] - a[1]);
+    if w < 1. || h < 1. { [a[0], a[1], 0., 0.] } else { [a[0], a[1], w, h] }
 }
 const HANDLES: [(f64, f64); 8] = [
     (0., 0.),
@@ -1857,11 +1906,18 @@ impl GizmoSurface {
                 ));
             }
         }
-        let drawn = self.sketch.as_ref().and_then(|s| s.shape);
+        // (A comment's area is the comments' own to draw.)
+        let drawn = self
+            .sketch
+            .as_ref()
+            .and_then(|s| s.shape)
+            .filter(|_| self.host.tool(cx) != Tool::Comment);
         if let Some(shape) = drawn.or(self.text_sketch.as_ref().and_then(|s| s.shape)) {
             let [w, h] = frame.size;
             // The Ellipse variant previews its outline; the others their box.
-            let c = if drawn.is_some() && self.host.shape_variant(cx) == "ellipse" {
+            let ellipse = drawn.is_some()
+                && self.host.shape_variant(cx) == "ellipse";
+            let c = if ellipse {
                 crate::shape_tool::ellipse_outline(shape, 32)
             } else {
                 shape.corners().to_vec()
@@ -2065,7 +2121,7 @@ impl GizmoSurface {
             Tool::Zoom if self.hover_alt => CursorStyle::ZoomOut,
             Tool::Zoom => CursorStyle::ZoomIn,
             Tool::Rotate => rotate_cursor(-45.),
-            Tool::Anchor | Tool::Shape => CursorStyle::Crosshair,
+            Tool::Anchor | Tool::Shape | Tool::Comment => CursorStyle::Crosshair,
             Tool::Pen => self.pen_cursor_style(at, frame.scale),
             Tool::EditPoints | Tool::Bend | Tool::Cut => self.point_cursor(at, frame.scale, tool),
             Tool::Select if self.over_morph_control(at, frame.scale) => CursorStyle::PointingHand,
@@ -2109,17 +2165,6 @@ impl GizmoSurface {
         {
             self.hover(at, cx);
         }
-    }
-    /// Drops the hover outline: the pointer went where the viewer cannot
-    /// follow it (a pick overlay over the editor takes every move).
-    pub fn clear_hover(&mut self, cx: &mut Context<Self>) {
-        self.hover_at = None;
-        if self.hot.take().is_some() {
-            self.draw(cx);
-        }
-        self.pen_pointer = None;
-        self.unhover(cx);
-        cx.notify();
     }
     fn unhover(&mut self, cx: &mut Context<Self>) {
         self.hover_read.clear_pending();
@@ -2382,7 +2427,14 @@ impl GizmoSurface {
                 self.panning = Some((event.position, event.position));
                 return;
             }
-            Tool::Shape => {
+            Tool::Comment if self.studio.free_look => {
+                self.host.report("Return to the shot to comment on it".into(), cx);
+                return;
+            }
+            Tool::Shape | Tool::Comment => {
+                if tool == Tool::Comment {
+                    self.host.pause(cx);
+                }
                 self.sketch = Some(Sketch {
                     origin: event.position,
                     start: at,
@@ -3090,7 +3142,12 @@ impl GizmoSurface {
             return;
         }
         if let Some(sketch) = self.sketch.take() {
-            if let Some(shape) = sketch.shape.filter(|_| commit) {
+            self.host.comment_area(None, cx);
+            if self.host.tool(cx) == Tool::Comment {
+                if let (true, Some(frame)) = (commit, self.host.frame(self.bounds, cx)) {
+                    self.host.comment(marked(sketch.start, sketch.shape, frame.size), cx);
+                }
+            } else if let Some(shape) = sketch.shape.filter(|_| commit) {
                 self.create_shape(shape, cx);
             }
             self.draw(cx);
@@ -3217,9 +3274,11 @@ impl GizmoSurface {
         if shape.is_none() && f32::from(moved.x).hypot(f32::from(moved.y)) < threshold {
             return;
         }
-        *shape = Some(crate::shape_tool::ShapeBox::from_drag(
-            start, at, m.alt, square,
-        ));
+        let drawn = crate::shape_tool::ShapeBox::from_drag(start, at, m.alt, square);
+        *shape = Some(drawn);
+        if self.sketch.is_some() && self.host.tool(cx) == Tool::Comment {
+            self.host.comment_area(Some(marked(start, Some(drawn), frame.size)), cx);
+        }
         self.draw(cx);
     }
     /// One undo step, planned and written off the main thread; a new shape

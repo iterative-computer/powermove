@@ -65,6 +65,10 @@ mod first_run_stage;
 #[cfg(debug_assertions)]
 mod stage_capture;
 mod generated_panel;
+mod comment_attach;
+mod comment_controls;
+mod comment_recording;
+mod comments;
 mod gizmo;
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
@@ -156,7 +160,6 @@ mod recent_work;
 mod rows;
 mod session;
 mod speed_sheet;
-mod region_attach;
 mod settings_window;
 mod shader_panel;
 mod shape_tool;

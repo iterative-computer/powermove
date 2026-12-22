@@ -67,6 +67,9 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
         await controller.dispose();
       },
       effects: { controller, rowHeight: env.native("tokens.row") },
+      command: (name, args) => {
+        void platform("command", { name, args }).catch(report);
+      },
     });
   } catch (error) {
     await controller.dispose();
