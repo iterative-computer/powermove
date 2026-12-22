@@ -187,6 +187,9 @@ export interface NativeFacts {
   reason: string;
   presentation: "popover" | "docked";
   atMinimumDockWidth: boolean;
+  /** The viewer's Comment tool is on: the composer's Comment button shows
+   *  it, and pressed again puts the tool down. */
+  commenting?: boolean;
   visible: boolean;
   extensionContext: boolean;
   loadingHistory: boolean;
@@ -241,7 +244,7 @@ export type Action =
   | {
       type:
         | "attach"
-        | "pickRegion"
+        | "comment"
         | "stop"
         | "keepWaiting"
         | "restartTurn"

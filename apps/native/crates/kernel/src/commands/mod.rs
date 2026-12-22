@@ -26,6 +26,7 @@
 //! | [`Command::Mask`] | [`masks`] | masks and vector paths (pen tool results) |
 //! | [`Command::Text`] | [`text`] | in-place text, paragraph boxes, split text, animators and styles |
 //! | [`Command::Content`] | [`content`] | `set_content` |
+//! | [`Command::Comment`] | [`comments`] | `reply_comment`, `set_comment_status`, add/remove |
 //! | [`Command::Marker`] | [`markers`] | `add_marker`, `remove_marker`, move/rename |
 //! | [`Command::Caption`] | [`captions`] | `add_captions`, `edit_captions` |
 //! | [`Command::Scene3d`] | [`scene3d`] | Studio 3D scene data |
@@ -92,6 +93,7 @@ pub(crate) use track::js_number;
 mod values;
 
 pub mod captions;
+pub mod comments;
 pub mod comps;
 pub mod content;
 pub mod effects;
@@ -113,6 +115,7 @@ pub mod transition_edges;
 
 pub use captions::CaptionCommand;
 pub use vector::VectorCommand;
+pub use comments::{CommentAuthor, CommentCommand, CommentFile, NewComment};
 pub use comps::CompCommand;
 pub use content::ContentCommand;
 pub use cx::{Cx, new_id};
@@ -240,6 +243,7 @@ pub enum Command {
     Text(TextCommand),
     Content(ContentCommand),
     Marker(MarkerCommand),
+    Comment(CommentCommand),
     Caption(CaptionCommand),
     Scene3d(Scene3dCommand),
     Media(MediaCommand),
@@ -273,6 +277,7 @@ from_domain!(
     Text(TextCommand),
     Content(ContentCommand),
     Marker(MarkerCommand),
+    Comment(CommentCommand),
     Caption(CaptionCommand),
     Scene3d(Scene3dCommand),
     Media(MediaCommand),
@@ -303,6 +308,7 @@ impl Command {
             Command::Text(c) => c.label(),
             Command::Content(c) => c.label(),
             Command::Marker(c) => c.label(),
+            Command::Comment(c) => c.label(),
             Command::Caption(c) => c.label(),
             Command::Scene3d(c) => c.label(),
             Command::Media(c) => c.label(),
@@ -365,6 +371,7 @@ impl Command {
             Command::Text(c) => c.plan(&mut cx)?,
             Command::Content(c) => c.plan(&mut cx)?,
             Command::Marker(c) => c.plan(&mut cx)?,
+            Command::Comment(c) => c.plan(&mut cx)?,
             Command::Caption(c) => c.plan(&mut cx)?,
             Command::Scene3d(c) => c.plan(&mut cx)?,
             Command::Media(c) => c.plan(&mut cx)?,

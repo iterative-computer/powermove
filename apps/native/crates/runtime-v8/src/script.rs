@@ -266,6 +266,10 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
                         "edit_captions" => "Edit captions".into(),
                         "add_marker" => "Add marker".into(),
                         "remove_marker" => "Remove marker".into(),
+                        "reply_comment" => "Reply to a comment".into(),
+                        "set_comment_status" => {
+                            if one["status"] == "resolved" { "Resolve a comment" } else { "Reopen a comment" }.into()
+                        }
                         "group_layers" => "Group layers".into(),
                         "ungroup_layers" => "Ungroup layers".into(),
                         "reorder_layer" => "Reorder layer".into(),

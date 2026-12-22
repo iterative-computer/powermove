@@ -1224,6 +1224,8 @@ impl Builtins {
             run_effect(effect)?;
         }
         link.touch();
+        // Unsent, no run republishes the panel: its composer shows the request.
+        link.publish_now();
         Ok(effect.is_some())
     }
     /// Opens a fresh Agent thread with `prompt` pre-filled in the composer

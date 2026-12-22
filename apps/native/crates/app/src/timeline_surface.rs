@@ -8766,11 +8766,7 @@ impl Render for TimelineSurface {
                             crate::diag::line(serde_json::json!({"span":"timeline.bar","ms":started.elapsed().as_secs_f64() * 1000.,"ops":bar.len()}));
                         }
                         if let Some(area) = marquee {
-                            window.paint_quad(
-                                PaintQuad::new(area)
-                                    .border_widths(1f32)
-                                    .border_color(rgb(tokens.colors.secondary)),
-                            );
+                            pm_shell::kit::selection_box(window, area, &tokens);
                         }
                         if let Some(surface_handle) = this.upgrade() {
                             let pill = {

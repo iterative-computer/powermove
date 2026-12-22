@@ -1855,27 +1855,70 @@ fn reconfiguring_a_running_thread_restarts_it_and_cancel_stops_it() {
     panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none());
     panel.panels.close();
 }
-/// The composer's Select part of the screen (v1's, PM-399): the panel asks
-/// the window for the crosshair; what is selected comes back as an
-/// attachment through `agent_attach`.
+/// The composer's Comment: the panel asks the window for the viewer's
+/// Comment tool; what is posted there comes back through `agent_attach_for`.
 #[test]
-fn select_part_of_the_screen_asks_the_window_for_a_pick() {
+fn comment_asks_the_window_for_the_viewers_comment_tool() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
     panel.connected(Provider::Chatgpt);
     panel.panels.take_platform_requests();
     // It has its own button in the composer bar, after Approvals.
-    panel.click("agent-capture");
-    let pick = panel.request("agent.pickRegion");
-    let again = panel.panels.take_platform_requests();
-    assert!(
-        again.iter().all(|r| r.operation != "agent.pickRegion"),
-        "one pick: {:?}",
-        again.iter().map(|r| &r.operation).collect::<Vec<_>>()
-    );
-    assert_eq!(pick.input["project"], "synthetic");
-    assert_eq!(pick.input["thread"], thread_id(&panel.agent()));
+    panel.click("agent-comment");
+    let tool = panel.request("command");
+    assert_eq!(tool.input, json!({"name":"toolComment", "args":[]}));
+    panel.panels.close();
+}
+/// While the Comment tool is on the button is pressed, and a click there puts
+/// the tool down.
+#[test]
+fn the_comment_button_shows_its_tool_is_on_and_turns_it_off() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let pressed = |panel: &mut Agent| {
+        panel.text();
+        panel
+            .surface()
+            .surface
+            .nodes()
+            .values()
+            .find(|n| n.props.get("id").and_then(Value::as_str) == Some("agent-comment"))
+            .and_then(|n| n.props.get("aria-pressed").and_then(Value::as_bool))
+    };
+    assert_eq!(pressed(&mut panel), Some(false));
+    // The tool alone changed, whoever picked it up (⇧C, the toolbar).
+    panel.panels.update_facts(json!({"tool": {"tool": "comment"}}));
+    assert_eq!(pressed(&mut panel), Some(true));
+    panel.panels.take_platform_requests();
+    panel.click("agent-comment");
+    let tool = panel.request("command");
+    assert_eq!(tool.input, json!({"name":"toolSelect", "args":[]}));
+    panel.panels.update_facts(json!({"tool": {"tool": "select"}}));
+    assert_eq!(pressed(&mut panel), Some(false));
+    panel.panels.close();
+}
+/// A comment is the project's: nobody has to be signed in to leave one.
+#[test]
+fn comment_needs_no_agent_signed_in() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "signed-out"));
+    // With something written, the composer shows in place of the sign-in page.
+    assert!(!panel.panels.ask_agent("Make it brighter.").unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !panel.surface().surface.nodes().values().any(|n| {
+        n.props.get("id").and_then(Value::as_str) == Some("agent-comment")
+    }) {
+        assert!(Instant::now() < deadline, "the composer never appeared");
+        thread::sleep(Duration::from_millis(5));
+    }
+    panel.panels.take_platform_requests();
+    panel.click("agent-comment");
+    let tool = panel.request("command");
+    assert_eq!(tool.input, json!({"name":"toolComment", "args":[]}));
     panel.panels.close();
 }
 #[test]
@@ -3754,6 +3797,26 @@ fn clicking_sent_or_draft_attachment_opens_quick_look_with_sibling_items() {
         input["previewItems"][1]["dataUrl"],
         "data:image/png;base64,iVBORw0KGgo="
     );
+    panel.panels.close();
+}
+
+/// No model can run (nobody signed in): a panel button's request waits,
+/// shown in the composer.
+#[test]
+fn an_ask_no_agent_can_run_waits_in_the_composer() {
+    let profile = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(profile.path(), "signed-out"));
+    let prompt = "Go through the open comments.";
+    assert!(!panel.panels.ask_agent(prompt).unwrap(), "nothing was sent");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !panel.surface().surface.nodes().values().any(|n| {
+        n.props.get("id").and_then(Value::as_str) == Some("agent-composer-text")
+            && n.props.get("value").and_then(Value::as_str) == Some(prompt)
+    }) {
+        assert!(Instant::now() < deadline, "the composer never showed the request");
+        thread::sleep(Duration::from_millis(5));
+    }
     panel.panels.close();
 }
 

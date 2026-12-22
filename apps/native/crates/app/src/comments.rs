@@ -1,0 +1,1853 @@
+//! Comments in the viewer: the pins, the areas they mark, and the card a
+//! thread is written, read, answered and resolved in.
+//!
+//! The Comment tool's click or drag is the gizmos' (`gizmo::Tool::Comment`);
+//! they hand the marked area here. While the comment is written the picture
+//! is its paper: a drag draws on it, a click puts an empty one away. Files go with it,
+//! and a recording of the viewer with the person's voice
+//! (`comment_recording`). Threads are the document's
+//! (`pm_kernel::CommentCommand`), so they save, sync and undo with it, and
+//! agents read and resolve them through `pm.comments`.
+use crate::comment_attach::{self, Folder, PEN, PEN_WIDTH, Posted};
+use crate::comment_recording::{self as film, Recorder, Shot, View};
+use crate::gizmo::{Host, Still, Tool, ViewFrame};
+use gpui::{prelude::*, *};
+use pm_design::{Elevation, Text, Tokens};
+use pm_kernel::{
+    Call, Caller, CommentAuthor, CommentCommand, CommentFile, KernelHandle, NewComment, Published,
+    Reply, Request, WriteBody,
+};
+use pm_shell::kit::{Kit, Recipes, ink};
+use pm_shell::motion::Motion;
+use pm_shell::symbol::Weight;
+use pm_shell::text::{TextEvent, TextField, TextKind};
+use std::path::{Path, PathBuf};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+
+/// The preference View ▸ Show Comments sets, on until it is turned off.
+pub(crate) const SHOWN: &str = "PowermoveShowComments";
+pub(crate) fn shown() -> bool {
+    pm_shell::viewer_preference(SHOWN, true)
+}
+/// A thread shows while the playhead is this near its moment (seconds).
+/// With the Comment tool every open thread shows.
+const NEAR: f64 = 0.5;
+const PIN: f32 = 24.;
+const CARD: f32 = 280.;
+/// A composer grows to this many lines before it scrolls.
+const LINES: f32 = 8.;
+/// The files a comment carries beside its annotated frame: the Agent's
+/// message takes six attachments, the frame one of them.
+const FILES: usize = 5;
+/// The largest file a message takes.
+const LARGEST: u64 = 20 * 1024 * 1024;
+/// The most points a comment's drawing keeps (two numbers each).
+const POINTS: usize = pm_kernel::commands::comments::INK_MAX / 2;
+/// A press that moved less than this (points) is a click.
+const SLOP: f32 = 3.;
+/// How often a recording looks at the playhead, the view and the microphone.
+const TICK: Duration = Duration::from_millis(66);
+
+/// A line drawn on the picture, in composition pixels.
+pub(crate) type Stroke = Vec<[f64; 2]>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Message {
+    pub agent: bool,
+    pub name: String,
+    pub text: String,
+    pub at: f64,
+}
+/// One thread of the open composition.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Thread {
+    pub id: String,
+    /// Its place among the project's threads, from 1: the pin's label and
+    /// the list's.
+    pub number: usize,
+    pub resolved: bool,
+    pub time: f64,
+    pub layer: Option<String>,
+    pub layer_name: Option<String>,
+    /// `[x, y, w, h]` in composition pixels, where the layer has it now.
+    pub area: [f64; 4],
+    pub messages: Vec<Message>,
+    /// What was drawn, moved with `area`.
+    pub ink: Vec<Stroke>,
+    pub files: Vec<CommentFile>,
+}
+
+fn millis() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or_default()
+}
+fn numbers(node: Option<&pm_model::Node>, want: usize) -> Option<Vec<f64>> {
+    let value = node?.to_value();
+    let all: Vec<f64> = value.as_array()?.iter().filter_map(pm_model::Value::as_f64).collect();
+    (all.len() == want && all.iter().all(|v| v.is_finite())).then_some(all)
+}
+fn number(node: &pm_model::Node, key: &str) -> f64 {
+    node.get(key).and_then(|n| n.to_value().as_f64()).filter(|v| v.is_finite()).unwrap_or(0.)
+}
+fn string(node: &pm_model::Node, key: &str) -> Option<String> {
+    node.get(key).and_then(crate::node_string).map(str::to_owned)
+}
+fn array(node: Option<&pm_model::Node>) -> &[pm_model::Node] {
+    match node.map(pm_model::Node::kind) {
+        Some(pm_model::NodeKind::Array(items)) => items.as_slice(),
+        _ => &[],
+    }
+}
+
+/// The open composition's threads, each area moved with the layer it was
+/// pinned to.
+pub(crate) fn read(p: &Published, time: f64) -> Vec<Thread> {
+    let Some(root) = p.snapshot.root() else { return vec![] };
+    let all = array(root.get("comments"));
+    if all.is_empty() {
+        return vec![];
+    }
+    let open = p.snapshot.open_comp();
+    let comp = pm_kernel::model::comp_node(root, open.as_deref());
+    let mut mirror: Option<pm_kernel::QueryMirror> = None;
+    all.iter()
+        .enumerate()
+        .filter(|(_, t)| string(t, "comp").as_deref().filter(|c| !c.is_empty()) == open.as_deref())
+        .filter_map(|(i, t)| {
+            let area = numbers(t.get("box"), 4)?;
+            let mut area = [area[0], area[1], area[2], area[3]];
+            let marked = area;
+            let layer = string(t, "layer");
+            if let (Some(layer), Some(anchor)) = (&layer, numbers(t.get("anchor"), 2)) {
+                let mirror = mirror.get_or_insert_with(|| pm_kernel::QueryMirror::new(p));
+                if let Ok(m) = mirror.queries().world_matrix(None, layer, time) {
+                    let at = [
+                        m[0] * anchor[0] + m[2] * anchor[1] + m[4],
+                        m[1] * anchor[0] + m[3] * anchor[1] + m[5],
+                    ];
+                    if at.iter().all(|v| v.is_finite()) {
+                        (area[0], area[1]) = (at[0], at[1]);
+                    }
+                }
+            }
+            let layer_name = layer.as_ref().and_then(|id| {
+                pm_kernel::model::layers_of(comp?)
+                    .find(|l| string(l, "id").as_deref() == Some(id))
+                    .and_then(|l| string(l, "name"))
+            });
+            Some(Thread {
+                id: string(t, "id")?,
+                number: i + 1,
+                resolved: string(t, "status").as_deref() == Some("resolved"),
+                time: number(t, "t"),
+                layer,
+                layer_name,
+                area,
+                messages: array(t.get("messages"))
+                    .iter()
+                    .map(|m| Message {
+                        agent: string(m, "author").as_deref() == Some("agent"),
+                        name: string(m, "name").unwrap_or_default(),
+                        text: string(m, "text").unwrap_or_default(),
+                        at: number(m, "at"),
+                    })
+                    .collect(),
+                ink: array(t.get("ink"))
+                    .iter()
+                    .filter_map(|s| {
+                        let flat = s.to_value();
+                        let flat: Vec<f64> =
+                            flat.as_array()?.iter().filter_map(pm_model::Value::as_f64).collect();
+                        let (dx, dy) = (area[0] - marked[0], area[1] - marked[1]);
+                        Some(flat.chunks_exact(2).map(|p| [p[0] + dx, p[1] + dy]).collect())
+                    })
+                    .collect(),
+                files: array(t.get("files"))
+                    .iter()
+                    .filter_map(|f| {
+                        Some(CommentFile {
+                            name: string(f, "name")?,
+                            mime: string(f, "type").unwrap_or_default(),
+                            path: string(f, "path")?,
+                            note: string(f, "note"),
+                        })
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// The layer under the middle of `area`, and `area`'s origin in its own
+/// space (`None` for a 3D layer: its place on screen is not one matrix).
+pub(crate) fn pinned_to(p: &Published, area: [f64; 4], time: f64) -> (Option<String>, Option<[f64; 2]>) {
+    let mut mirror = pm_kernel::QueryMirror::new(p);
+    let options = pm_kernel::PickOptions { include_locked: true, focus_group: None };
+    let at = [area[0] + area[2] / 2., area[1] + area[3] / 2.];
+    let pick = |q: &mut pm_kernel::QueryContext| q.pick(None, at[0], at[1], time, &options);
+    let hit = match pick(mirror.queries()) {
+        Err(pm_kernel::QueryError::NeedsFonts | pm_kernel::QueryError::NeedsInk) => {
+            crate::text_host::query(p, pick)
+        }
+        hit => hit,
+    };
+    let Some(layer) = hit.ok().and_then(|h| h.layer_id) else {
+        return (None, None);
+    };
+    let flat = !crate::gizmo::is_studio(p, &layer)
+        && !mirror.queries().is_3d_layer(None, &layer, time).unwrap_or(true);
+    let anchor = flat
+        .then(|| mirror.queries().world_matrix(None, &layer, time).ok())
+        .flatten()
+        .and_then(|m| crate::gizmo::inverse_point(&m, [area[0], area[1]]));
+    (Some(layer), anchor)
+}
+
+/// `now`, `5m`, `3h`, `2d`: how long ago a message was written.
+pub(crate) fn ago(at: f64, now: f64) -> String {
+    let minutes = ((now - at) / 60_000.).max(0.) as u64;
+    match minutes {
+        0 => "now".into(),
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1440),
+    }
+}
+/// `0:02.4`: where in the composition a thread is.
+fn moment(time: f64) -> String {
+    let tenths = (time.max(0.) * 10.).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
+/// Where a card `CARD` wide goes beside `area` (surface points): right of
+/// it, else left of it, else over its right end; from its top edge down, or
+/// from its bottom edge up in the lower half. `(left, top, bottom)`.
+pub(crate) fn beside(area: [f32; 4], view: [f32; 2], gap: f32) -> (f32, Option<f32>, Option<f32>) {
+    let [x, y, w, h] = area;
+    let most = (view[0] - CARD - gap).max(gap);
+    let left = if x + w + gap <= most {
+        x + w + gap
+    } else if x - gap - CARD >= gap {
+        x - gap - CARD
+    } else {
+        most
+    };
+    if y + h / 2. <= view[1] / 2. {
+        (left.max(gap), Some(y.clamp(gap, (view[1] / 2.).max(gap))), None)
+    } else {
+        let up = view[1] - (y + h);
+        (left.max(gap), None, Some(up.clamp(gap, (view[1] / 2.).max(gap))))
+    }
+}
+
+/// `03:12.450`: the playhead, as a recording shows it.
+fn timecode(time: f64) -> String {
+    let ms = (time.max(0.) * 1000.).round() as u64;
+    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+/// What a file is, by its extension.
+fn mime(path: &Path) -> &'static str {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match extension.as_deref().unwrap_or_default() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "csv" | "json" | "srt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+/// The symbol a file's chip shows.
+fn file_symbol(file: &CommentFile) -> &'static str {
+    match file.mime.split('/').next().unwrap_or_default() {
+        "image" => "photo",
+        "video" => "film",
+        "audio" => "waveform",
+        _ => "doc",
+    }
+}
+/// Copies `paths` into `folder`, each under a name of its own; at most
+/// `room` of them. Blocking.
+fn bring(paths: Vec<PathBuf>, folder: &Path, room: usize) -> Result<Vec<CommentFile>, String> {
+    if paths.len() > room {
+        return Err(format!("A comment carries at most {FILES} files."));
+    }
+    let mut files = vec![];
+    for from in paths {
+        let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let unreadable = |e: std::io::Error| format!("“{name}” can’t be read: {e}");
+        if std::fs::metadata(&from).map_err(unreadable)?.len() > LARGEST {
+            return Err(format!("“{name}” is larger than 20 MB, too large to attach."));
+        }
+        std::fs::create_dir_all(folder).map_err(unreadable)?;
+        let stem = from.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tail = from.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let free = |n: &String| !folder.join(n).exists();
+        let kept = std::iter::once(name.clone())
+            .chain((2..).map(|i| format!("{stem} {i}{tail}")))
+            .find(free)
+            .unwrap_or_else(|| name.clone());
+        let to = folder.join(&kept);
+        std::fs::copy(&from, &to).map_err(unreadable)?;
+        files.push(CommentFile {
+            name: kept,
+            mime: mime(&to).into(),
+            path: to.to_string_lossy().into_owned(),
+            note: None,
+        });
+    }
+    Ok(files)
+}
+
+/// A comment being written.
+#[derive(Clone)]
+struct Draft {
+    id: String,
+    area: [f64; 4],
+    time: f64,
+    /// The composition's size in pixels.
+    size: [f64; 2],
+    ink: Vec<Stroke>,
+    files: Vec<CommentFile>,
+    /// What they recorded, and how many seconds it runs.
+    take: Option<(CommentFile, f64)>,
+    still: Option<Still>,
+    folder: Option<Arc<Folder>>,
+}
+impl Draft {
+    /// It holds something a stray click must not lose.
+    fn worked(&self) -> bool {
+        !self.ink.is_empty() || self.carries()
+    }
+    fn carries(&self) -> bool {
+        !self.files.is_empty() || self.take.is_some()
+    }
+    /// The words of a comment posted without any.
+    fn wordless(&self) -> Option<&'static str> {
+        if self.take.is_some() {
+            Some("Apply the changes in my recording.")
+        } else if !self.ink.is_empty() {
+            Some("See my drawing.")
+        } else if !self.files.is_empty() {
+            Some("See the attached files.")
+        } else {
+            None
+        }
+    }
+}
+/// A recording under way.
+struct Film {
+    recorder: Recorder,
+    window: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    /// Drawn while recording: in the movie, not on the comment's frame. It
+    /// goes when the playhead moves on.
+    ink: Vec<Stroke>,
+    position: f64,
+    _tick: Task<()>,
+}
+/// The press on the picture: where it went down, and what it has drawn.
+struct Pressed {
+    at: Point<Pixels>,
+    stroke: Stroke,
+    drawing: bool,
+}
+/// Where `bounds` (window points) of `window` is on screen, for the camera.
+fn shot_of(window: &objc2_app_kit::NSWindow, bounds: Bounds<Pixels>) -> Option<Shot> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    // Global top-left points: AppKit counts up from the first screen's foot.
+    let top = objc2_app_kit::NSScreen::screens(mtm).firstObject()?.frame().size.height;
+    let frame = window.frame();
+    Some(Shot {
+        window: u32::try_from(window.windowNumber()).ok()?,
+        area: pm_shell::window_capture::Area {
+            x: (frame.origin.x + f64::from(f32::from(bounds.origin.x))).round(),
+            y: (top - frame.origin.y - frame.size.height + f64::from(f32::from(bounds.origin.y))).round(),
+            w: f64::from(f32::from(bounds.size.width)),
+            h: f64::from(f32::from(bounds.size.height)),
+        },
+    })
+}
+/// What the card's field writes.
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    New,
+    Reply(String),
+}
+
+pub struct CommentsSurface {
+    kernel: KernelHandle,
+    project: String,
+    tokens: Tokens,
+    host: Rc<dyn Host>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    motion: Motion<u64>,
+    /// View ▸ Show Comments.
+    shown: bool,
+    threads: Vec<Thread>,
+    draft: Option<Draft>,
+    /// The area the Comment tool is dragging out.
+    marking: Option<[f64; 4]>,
+    open: Option<String>,
+    /// The open thread was asked for by name (the list): the playhead goes
+    /// to its moment once its composition's threads are here.
+    seek: bool,
+    field: Option<(Target, Entity<TextField>, Subscription)>,
+    /// The card, with its field, is in what was last drawn.
+    carded: bool,
+    /// The words the next field starts with: of a comment that couldn't be
+    /// added.
+    words: String,
+    pressed: Option<Pressed>,
+    film: Option<Film>,
+    /// The microphone is being asked for, or a recording written.
+    busy: Option<&'static str>,
+    asking: bool,
+    reading: bool,
+    again: bool,
+}
+
+impl CommentsSurface {
+    pub fn new(kernel: KernelHandle, project: String, tokens: Tokens, host: Rc<dyn Host>) -> Self {
+        Self {
+            kernel,
+            project,
+            tokens,
+            host,
+            bounds: Rc::default(),
+            motion: Motion::default(),
+            shown: shown(),
+            threads: vec![],
+            draft: None,
+            marking: None,
+            open: None,
+            seek: false,
+            field: None,
+            words: String::new(),
+            carded: false,
+            pressed: None,
+            film: None,
+            busy: None,
+            asking: false,
+            reading: false,
+            again: false,
+        }
+    }
+    fn motion(&mut self) -> &mut Motion<u64> {
+        &mut self.motion
+    }
+    /// The window drew again and reused this drawing: the card's field is
+    /// AppKit's, and would go without being asked to stay.
+    pub(crate) fn keep_native_slots(&self, cx: &App) {
+        if let Some((_, field, _)) = self.field.as_ref().filter(|_| self.carded) {
+            field.read(cx).keep();
+        }
+    }
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
+        if !shown {
+            self.close(cx);
+        }
+        cx.notify();
+    }
+    /// The document or the playhead moved. The read runs off the main
+    /// thread, one at a time; a call meanwhile reads once more after it.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.reading, true) {
+            self.again = true;
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((published, time)) = this.update(cx, |s, cx| {
+                    s.again = false;
+                    s.hold_still(cx);
+                    (s.kernel.published(&s.project), s.host.time(cx))
+                }) else {
+                    return;
+                };
+                let threads = match published {
+                    Some(p) if p.snapshot.root().is_some_and(|r| r.get("comments").is_some()) => {
+                        cx.background_executor().spawn(async move { read(&p, time) }).await
+                    }
+                    _ => vec![],
+                };
+                let more = this.update(cx, |s, cx| {
+                    s.accept(threads, cx);
+                    s.reading = s.again;
+                    s.again
+                });
+                if !more.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+    fn accept(&mut self, threads: Vec<Thread>, cx: &mut Context<Self>) {
+        let had = std::mem::replace(&mut self.threads, threads);
+        if let Some(open) = &self.open {
+            match self.threads.iter().find(|t| &t.id == open) {
+                Some(thread) if std::mem::take(&mut self.seek) => {
+                    let time = thread.time;
+                    self.host.vector_seek(time, cx);
+                }
+                Some(_) => {}
+                // Asked for before its composition is open: it is coming.
+                None if self.seek => {}
+                None => self.open = None,
+            }
+        }
+        if had != self.threads {
+            cx.notify();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn threads(&self) -> &[Thread] {
+        &self.threads
+    }
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        !self.reading
+    }
+    #[cfg(test)]
+    pub fn opened(&self) -> Option<&str> {
+        self.open.as_deref()
+    }
+    #[cfg(test)]
+    pub(crate) fn drafting(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// The area being dragged out, shown as it grows.
+    pub(crate) fn mark(&mut self, area: Option<[f64; 4]>, cx: &mut Context<Self>) {
+        if self.marking != area {
+            self.marking = area;
+            cx.notify();
+        }
+    }
+    /// Another tool was picked up: a comment nothing was put in goes with the
+    /// Comment tool, and that tool shows every open thread.
+    pub(crate) fn tool_changed(&mut self, cx: &mut Context<Self>) {
+        if self.host.tool(cx) != Tool::Comment && self.blank(cx) {
+            self.discard(cx);
+        }
+        cx.notify();
+    }
+    fn typed(&self, cx: &App) -> bool {
+        self.field
+            .as_ref()
+            .is_some_and(|(_, field, _)| !field.read(cx).editing_text().trim().is_empty())
+    }
+    /// A comment is open for writing and has nothing in it.
+    fn blank(&self, cx: &App) -> bool {
+        self.busy.is_none()
+            && self.film.is_none()
+            && self.draft.as_ref().is_some_and(|d| !d.worked())
+            && !self.typed(cx)
+    }
+
+    /// The Comment tool marked `area` (its size zero for a click): the card
+    /// opens beside it. A comment already being written moves there.
+    pub fn begin(&mut self, area: [f64; 4], cx: &mut Context<Self>) {
+        self.open = None;
+        let time = self.host.time(cx);
+        if let Some(draft) = &mut self.draft {
+            draft.area = area;
+            self.move_to(time);
+        } else {
+            let id = pm_kernel::new_id("comment");
+            let size = self.host.frame(self.bounds.get(), cx).map_or([0.; 2], |f| f.size);
+            self.draft = Some(Draft {
+                folder: self.host.comment_folder(&id, cx).map(Folder::new),
+                id,
+                area,
+                time,
+                size,
+                ink: vec![],
+                files: vec![],
+                take: None,
+                still: None,
+            });
+        }
+        self.host.pause(cx);
+        self.hold_still(cx);
+        // The field takes the keyboard a frame later: letters typed at once
+        // wait for it, they are no shortcuts.
+        pm_shell::typing::expect();
+        cx.notify();
+    }
+    /// The comment is about another moment now: what was drawn on the frame
+    /// it had goes with that frame.
+    fn move_to(&mut self, time: f64) {
+        if let Some(draft) = &mut self.draft
+            && (draft.time - time).abs() > 1e-3
+        {
+            draft.time = time;
+            draft.ink.clear();
+            draft.still = None;
+        }
+    }
+    /// Keeps the frame the comment is about, once the viewer has settled on
+    /// it.
+    fn hold_still(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = &mut self.draft
+            && draft.still.is_none()
+            && (self.host.time(cx) - draft.time).abs() < 0.02
+        {
+            draft.still = self.host.still(draft.time, cx);
+        }
+    }
+    /// Shows a thread: its pin's click, or its row in the list.
+    pub fn show(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.film.is_some() || self.busy.is_some() || self.draft.as_ref().is_some_and(Draft::worked) {
+            self.host.report("Add or close the comment you are writing first.".into(), cx);
+            return;
+        }
+        self.draft = None;
+        self.open = Some(id);
+        self.seek = true;
+        self.host.pause(cx);
+        self.refresh(cx);
+        cx.notify();
+    }
+    /// Puts the card away; true when there was one. Escape and the like: a
+    /// recording ends and is kept, and files or a recording are given up
+    /// only once asked. (Called while the controller is busy: nothing here
+    /// reads it.)
+    pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.film.is_some() {
+            self.finish_recording(cx);
+            return true;
+        }
+        if self.busy.is_some() {
+            return true;
+        }
+        if self.draft.as_ref().is_some_and(Draft::carries) {
+            self.ask("Discard this comment and its files?", "Discard", Self::discard, cx);
+            return true;
+        }
+        let had = self.draft.is_some() || self.open.is_some();
+        self.discard(cx);
+        had
+    }
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        self.seek = false;
+        self.pressed = None;
+        if self.draft.take().is_some() | self.open.take().is_some() {
+            self.field = None;
+            cx.notify();
+        }
+    }
+    /// Runs `then` once the person confirms `question`; one question at a
+    /// time.
+    fn ask(
+        &mut self,
+        question: &'static str,
+        confirm: &'static str,
+        then: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::replace(&mut self.asking, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok(answer) = this.update(cx, |s, cx| s.host.confirm(question, confirm, cx)) else {
+                return;
+            };
+            let yes = match answer {
+                Some(answer) => answer.recv().await.ok().flatten() == Some(true),
+                None => true,
+            };
+            let _ = this.update(cx, |s, cx| {
+                s.asking = false;
+                if yes {
+                    then(s, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The recording's seconds, microphone levels and whether something is
+    /// drawn, for its controls.
+    pub(crate) fn recording(&self) -> Option<(f64, &[f32], bool)> {
+        let film = self.film.as_ref()?;
+        Some((film.recorder.seconds(), &film.recorder.levels, !film.ink.is_empty()))
+    }
+    /// The card's record button: asks for the microphone the first time,
+    /// then films the viewer until Done.
+    fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.film.is_some() || self.busy.is_some() || self.draft.is_none() {
+            return;
+        }
+        let (Some(native), Some((ffmpeg, _))) =
+            (pm_shell::appkit::ns_window(window), crate::pro_media::ffmpeg())
+        else {
+            self.host.report("Recording isn’t available in this copy of Powermove.".into(), cx);
+            return;
+        };
+        let (parent, origin) = (window.window_handle(), window.bounds().origin);
+        self.busy = Some("Starting…");
+        cx.notify();
+        let allowed = film::ask_microphone();
+        cx.spawn(async move |this, cx| {
+            let allowed = allowed.recv().await.unwrap_or_else(|_| Err("The microphone isn’t available.".into()));
+            let _ = this.update(cx, |s, cx| {
+                s.busy = None;
+                cx.notify();
+                let started = allowed.and_then(|()| {
+                    let shot = shot_of(&native, s.bounds.get()).ok_or("The viewer isn’t on screen.")?;
+                    Recorder::start(ffmpeg, shot)
+                });
+                match started {
+                    Ok(recorder) => {
+                        s.roll(recorder, Some(native), cx);
+                        let viewer = Bounds::new(origin + s.bounds.get().origin, s.bounds.get().size);
+                        crate::comment_controls::open(&cx.entity(), parent, viewer, s.tokens.clone(), cx);
+                    }
+                    Err(error) => s.host.report(error, cx),
+                }
+            });
+        })
+        .detach();
+    }
+    /// `recorder` is running: it hears where the viewer is and what it shows
+    /// until it is finished or discarded.
+    pub(crate) fn roll(
+        &mut self,
+        recorder: Recorder,
+        window: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+        cx: &mut Context<Self>,
+    ) {
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                if !this.update(cx, |s, cx| s.follow(cx)).unwrap_or(false) {
+                    return;
+                }
+            }
+        });
+        // What is already drawn on this frame is where the take starts.
+        let position = self.host.time(cx);
+        let ink = self
+            .draft
+            .as_ref()
+            .filter(|d| (d.time - position).abs() < 0.02)
+            .map_or(vec![], |d| d.ink.clone());
+        self.pressed = None;
+        self.film = Some(Film { recorder, window, ink, position, _tick: tick });
+        cx.notify();
+    }
+    /// A recording's tick; false once it is over.
+    fn follow(&mut self, cx: &mut Context<Self>) -> bool {
+        let (bounds, position) = (self.bounds.get(), self.host.time(cx));
+        let frame = self.host.frame(bounds, cx);
+        let Some(film) = &mut self.film else { return false };
+        if (position - film.position).abs() > 0.025 {
+            film.position = position;
+            if !self.pressed.as_ref().is_some_and(|p| p.drawing) {
+                film.ink.clear();
+            }
+        }
+        let (mut zoom, mut center) = (1., [0.5, 0.5]);
+        if let Some(ViewFrame { origin, scale, size }) = frame {
+            let (w, h) = (f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height)));
+            let shown = [size[0] * scale, size[1] * scale];
+            zoom = (shown[0] / w.max(1.)).max(shown[1] / h.max(1.));
+            let middle = bounds.center() - origin;
+            center = [
+                f64::from(f32::from(middle.x)) / shown[0].max(1.),
+                f64::from(f32::from(middle.y)) / shown[1].max(1.),
+            ];
+        }
+        let shot = film.window.as_ref().and_then(|w| shot_of(w, bounds));
+        let running = film.recorder.tick(shot, View { position, zoom, center });
+        if !running {
+            self.finish_recording(cx);
+        }
+        cx.notify();
+        running
+    }
+    /// Done: the recording is written and goes with the comment.
+    pub(crate) fn finish_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(film) = self.film.take() else { return };
+        self.pressed = None;
+        cx.notify();
+        let Some(draft) = &self.draft else { return };
+        let Some(folder) = draft.folder.clone() else { return };
+        let (id, time) = (draft.id.clone(), draft.time);
+        let write = film.recorder.finish(folder.path.join("Recording.mp4"));
+        self.busy = Some("Saving the recording…");
+        pm_shell::typing::expect();
+        cx.spawn(async move |this, cx| {
+            // Back to the moment the comment is about.
+            let _ = this.update(cx, |s, cx| {
+                s.host.pause(cx);
+                s.host.vector_seek(time, cx);
+            });
+            let taken = cx.background_executor().spawn(async move { write() }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = None;
+                match (taken, s.draft.as_mut().filter(|d| d.id == id)) {
+                    (Ok(take), Some(draft)) => {
+                        let file = CommentFile {
+                            name: "Recording.mp4".into(),
+                            mime: "video/mp4".into(),
+                            path: take.path.to_string_lossy().into_owned(),
+                            note: Some(format!(
+                                "This recording combines the person’s microphone, the viewer as they \
+                                 scrubbed it, their pointer and what they drew. View cues show zoom and normalized \
+                                 center from top left. Recording seconds → project seconds: {}",
+                                take.cues
+                            )),
+                        };
+                        draft.take = Some((file, take.seconds));
+                    }
+                    (Err(error), _) => s.host.report(error, cx),
+                    _ => {}
+                }
+                cx.notify();
+            });
+            drop(folder);
+        })
+        .detach();
+    }
+    pub(crate) fn ask_discard_recording(&mut self, cx: &mut Context<Self>) {
+        self.ask("Discard this recording?", "Discard", |s, cx| {
+            s.film = None;
+            s.pressed = None;
+            pm_shell::typing::expect();
+            cx.notify();
+        }, cx);
+    }
+    /// Takes away what is drawn: in the recording, else on the comment.
+    pub(crate) fn clear_ink(&mut self, cx: &mut Context<Self>) {
+        match (&mut self.film, &mut self.draft) {
+            (Some(film), _) => film.ink.clear(),
+            (None, Some(draft)) => draft.ink.clear(),
+            _ => {}
+        }
+        cx.notify();
+    }
+    /// The card's paperclip.
+    fn choose(&mut self, cx: &mut Context<Self>) {
+        let Some(chosen) = self.host.choose_files(cx) else { return };
+        cx.spawn(async move |this, cx| {
+            if let Ok(paths) = chosen.recv().await
+                && !paths.is_empty()
+            {
+                let _ = this.update(cx, |s, cx| s.attach(paths, cx));
+            }
+        })
+        .detach();
+    }
+    /// Copies `paths` beside the comment, so it keeps them wherever they go.
+    pub(crate) fn attach(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(draft) = &self.draft else { return };
+        let Some(folder) = draft.folder.clone() else { return };
+        let (id, room) = (draft.id.clone(), FILES - draft.files.len().min(FILES));
+        let room = room.saturating_sub(usize::from(draft.take.is_some()));
+        cx.spawn(async move |this, cx| {
+            let into = folder.clone();
+            let brought = cx.background_executor().spawn(async move { bring(paths, &into.path, room) }).await;
+            let _ = this.update(cx, |s, cx| {
+                match (brought, s.draft.as_mut().filter(|d| d.id == id)) {
+                    (Ok(files), Some(draft)) => draft.files.extend(files),
+                    (Err(error), _) => s.host.report(error, cx),
+                    _ => {}
+                }
+                cx.notify();
+            });
+            drop(folder);
+        })
+        .detach();
+    }
+
+    /// Where `at` (window points) is on the picture, kept on it.
+    fn on_picture(&self, at: Point<Pixels>, cx: &App) -> Option<([f64; 2], f64)> {
+        let ViewFrame { origin, scale, size } = self.host.frame(self.bounds.get(), cx)?;
+        let to = |at: Pixels, from: Pixels, most: f64| {
+            (f64::from(f32::from(at - from)) / scale).clamp(0., most.max(0.))
+        };
+        Some(([to(at.x, origin.x, size[0]), to(at.y, origin.y, size[1])], scale))
+    }
+    fn press(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let stroke = self.on_picture(at, cx).map_or(vec![], |(p, _)| vec![p]);
+        self.pressed = Some(Pressed { at, stroke, drawing: false });
+    }
+    fn draw_to(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((point, scale)) = self.on_picture(at, cx) else { return };
+        let drawn = |ink: &[Stroke]| ink.iter().map(Vec::len).sum::<usize>();
+        let used = drawn(self.draft.as_ref().map_or(&[], |d| &d.ink));
+        let time = self.host.time(cx);
+        let Some(pressed) = &mut self.pressed else { return };
+        if !pressed.drawing {
+            let moved = at - pressed.at;
+            if f32::from(moved.x).hypot(f32::from(moved.y)) < SLOP {
+                return;
+            }
+            pressed.drawing = true;
+            match &mut self.film {
+                Some(film) => film.recorder.ink(time),
+                None => self.move_to(time),
+            }
+        }
+        let Some(pressed) = &mut self.pressed else { return };
+        let far = pressed.stroke.last().is_none_or(|l| {
+            (l[0] - point[0]).hypot(l[1] - point[1]) * scale >= 1.5
+        });
+        if far && used + pressed.stroke.len() < POINTS {
+            pressed.stroke.push(point);
+            cx.notify();
+        }
+    }
+    /// The press ends: a line drawn, or a click, which puts an empty comment
+    /// away, or while recording plays and pauses.
+    fn release(&mut self, cx: &mut Context<Self>) {
+        let Some(pressed) = self.pressed.take() else { return };
+        let blank = self.blank(cx);
+        match (&mut self.film, &mut self.draft) {
+            (Some(film), _) if pressed.drawing => film.ink.push(pressed.stroke),
+            (Some(_), _) => self.host.command("play", cx),
+            (None, Some(draft)) if pressed.drawing => draft.ink.push(pressed.stroke),
+            // A click away closes a comment with nothing in it.
+            (None, Some(_)) if blank => {
+                self.discard(cx);
+                return;
+            }
+            _ => {}
+        }
+        self.hold_still(cx);
+        self.keep_writing(cx);
+        cx.notify();
+    }
+    /// A press on the card gave the keyboard to the canvas: a comment being
+    /// written takes it back, so its next letters are no shortcuts.
+    fn keep_writing(&mut self, cx: &mut Context<Self>) {
+        if self.film.is_none()
+            && let Some((target, field, _)) = &self.field
+        {
+            let writing = *target == Target::New || !field.read(cx).editing_text().trim().is_empty();
+            if writing {
+                pm_shell::typing::expect();
+                let field = field.clone();
+                cx.defer(move |cx| field.update(cx, |f, cx| f.begin_editing(cx)));
+            }
+        }
+    }
+    /// A press outside the card: it goes, unless something would be lost. On
+    /// the picture it may be the start of a line: `release` decides.
+    fn dismiss(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let typed = self.typed(cx);
+        let writing = self.draft.as_ref().is_some_and(|d| d.worked() || self.bounds.get().contains(&at));
+        if !typed && !writing && self.busy.is_none() {
+            self.close(cx);
+        }
+    }
+
+    /// Writes the draft as a new thread, or a reply to the open one.
+    pub(crate) fn submit(&mut self, text: &str, cx: &mut Context<Self>) {
+        let mut text = text.trim().to_owned();
+        if self.film.is_some() || self.busy.is_some() {
+            return;
+        }
+        if text.is_empty() {
+            match self.draft.as_ref().and_then(Draft::wordless) {
+                Some(words) => text = words.into(),
+                None => return,
+            }
+        }
+        self.hold_still(cx);
+        if let Some(draft) = self.draft.take() {
+            self.field = None;
+            let (kept, words, accent) = (draft.clone(), text.clone(), self.tokens.colors.accent);
+            self.write(
+                move |p| {
+                    let (layer, anchor) = pinned_to(p, draft.area, draft.time);
+                    let still = frame_of(&draft, accent);
+                    let mut files = draft.files.clone();
+                    files.extend(draft.take.iter().map(|(file, _)| file.clone()));
+                    let posted = Posted {
+                        id: draft.id.clone(),
+                        time: draft.time,
+                        area: draft.area,
+                        text: text.clone(),
+                        still: still.clone(),
+                        drawn: !draft.ink.is_empty(),
+                        files: files.clone(),
+                        folder: draft.folder.clone(),
+                    };
+                    if let Some(still) = still.filter(|_| !draft.ink.is_empty()) {
+                        files.insert(0, CommentFile {
+                            name: FRAME.into(),
+                            mime: "image/png".into(),
+                            path: still.to_string_lossy().into_owned(),
+                            note: None,
+                        });
+                    }
+                    let command = CommentCommand::Add(Box::new(NewComment {
+                        id: draft.id,
+                        message_id: pm_kernel::new_id("message"),
+                        comp: p.snapshot.open_comp(),
+                        time: draft.time,
+                        area: draft.area,
+                        layer,
+                        anchor,
+                        text,
+                        author: CommentAuthor::person(),
+                        at: millis(),
+                        ink: draft.ink,
+                        files,
+                    }));
+                    (command, Some(posted))
+                },
+                Some((kept, words)),
+                cx,
+            );
+        } else if let Some(id) = self.open.clone() {
+            if let Some((_, field, _)) = &self.field {
+                field.update(cx, |f, cx| f.replace_text("", cx));
+            }
+            self.write(
+                move |_| {
+                    let (author, at) = (CommentAuthor::person(), millis());
+                    let message_id = pm_kernel::new_id("message");
+                    (CommentCommand::Reply { id, message_id, text, author, at }, None)
+                },
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+    pub fn resolve(&mut self, id: String, resolved: bool, cx: &mut Context<Self>) {
+        if resolved && self.open.as_ref() == Some(&id) {
+            self.close(cx);
+        }
+        let author = CommentAuthor::person();
+        self.write(
+            move |_| (CommentCommand::SetResolved { id, resolved, author, at: millis() }, None),
+            None,
+            cx,
+        );
+    }
+    pub fn delete(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.open.as_ref() == Some(&id) {
+            self.close(cx);
+        }
+        self.write(move |_| (CommentCommand::Remove { id }, None), None, cx);
+    }
+    /// One undo step, planned and written off the main thread. A comment
+    /// just added goes to the Agent's message; one that couldn't be comes
+    /// back with its words (`draft`).
+    fn write(
+        &mut self,
+        plan: impl FnOnce(&Published) -> (CommentCommand, Option<Posted>) + Send + 'static,
+        draft: Option<(Draft, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let (kernel, project) = (self.kernel.clone(), self.project.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let published = kernel.published(&project).ok_or("No open project")?;
+                    let (command, posted) = plan(&published);
+                    let call = Call::Transact {
+                        label: Some(command.label()),
+                        body: WriteBody::Commands(vec![command.into()]),
+                        expected_revision: None,
+                    };
+                    let ack = kernel
+                        .call(&project, Request::new(Caller::native(), call))
+                        .await
+                        .ok_or("Kernel closed")?
+                        .map_err(|e| e.to_string())?;
+                    match ack.reply {
+                        Reply::Throw(error) => Err(error.to_string()),
+                        _ => {
+                            if let Some(p) = posted.as_ref().filter(|p| p.drawn || !p.files.is_empty())
+                                && let Some(folder) = &p.folder
+                            {
+                                folder.keep();
+                            }
+                            Ok::<Option<Posted>, String>(posted)
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(Some(posted)) => s.host.comment_posted(posted, cx),
+                    Ok(None) => {}
+                    Err(error) => {
+                        if let Some((draft, words)) = draft.filter(|_| s.draft.is_none()) {
+                            s.open = None;
+                            s.field = None;
+                            (s.draft, s.words) = (Some(draft), words);
+                            cx.notify();
+                        }
+                        s.host.report(error, cx);
+                    }
+                }
+                s.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The threads on screen now.
+    fn visible(&self, cx: &App) -> Vec<&Thread> {
+        let (tool, time) = (self.host.tool(cx), self.host.time(cx));
+        self.threads
+            .iter()
+            .filter(|t| {
+                self.open.as_ref() == Some(&t.id)
+                    || self.shown
+                        && !t.resolved
+                        && (tool == Tool::Comment || (t.time - time).abs() <= NEAR)
+            })
+            .collect()
+    }
+    /// The card's field, made anew when what it writes changes.
+    fn field(
+        &mut self,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TextField>> {
+        if let Some((held, field, _)) = &self.field
+            && *held == target
+        {
+            return Some(field.clone());
+        }
+        if !pm_shell::text::available(window) {
+            return None;
+        }
+        let new = target == Target::New;
+        let (label, hint) = if new {
+            ("Comment", "Comment, or drag to draw")
+        } else {
+            ("Reply", "Reply…")
+        };
+        let tokens = self.tokens.clone();
+        let words = std::mem::take(&mut self.words);
+        let field = cx.new(|cx| {
+            let mut field = TextField::new(TextKind::Composer, label, &words, tokens, window, cx);
+            field.set_bare(true);
+            field.set_placeholder(hint);
+            field
+        });
+        let events = cx.subscribe(&field, |s: &mut Self, _, event: &TextEvent, cx| match event {
+            TextEvent::Submitted(text) => s.submit(text, cx),
+            TextEvent::Key("escape") | TextEvent::Cancelled => {
+                s.close(cx);
+            }
+            TextEvent::Changed(_) => cx.notify(),
+            _ => {}
+        });
+        // A new comment is written at once; a thread is read first.
+        if new {
+            let focus = field.clone();
+            window.defer(cx, move |_, cx| focus.update(cx, |f, cx| f.begin_editing(cx)));
+        }
+        self.field = Some((target, field.clone(), events));
+        Some(field)
+    }
+
+    /// The box around what a comment is about, in the opposite of the app's
+    /// ground (white on dark, black on light), with a hairline of that ground
+    /// around it so it reads on any picture.
+    fn outline(&self, area: [f32; 4], strong: bool) -> AnyElement {
+        let t = &self.tokens;
+        let [x, y, w, h] = area;
+        let line = if strong { 2. } else { 1. };
+        div()
+            .absolute()
+            .left(px(x - 1.))
+            .top(px(y - 1.))
+            .w(px(w + 2.))
+            .h(px(h + 2.))
+            .rounded(px(t.radius.xs + 1.))
+            .border(px(1.))
+            .border_color(ink(t.colors.floating, 0.7))
+            .child(
+                div()
+                    .debug_selector(|| "comment.area".into())
+                    .size_full()
+                    .rounded(px(t.radius.xs))
+                    .border(px(line))
+                    .border_color(ink(t.colors.text, if strong { 1. } else { 0.7 })),
+            )
+            .into_any_element()
+    }
+    /// The marked area, with the rest of the viewer dimmed around it.
+    fn spotlight(&self, area: [f32; 4], view: [f32; 2]) -> Vec<AnyElement> {
+        let [x, y, w, h] = area;
+        let (left, top) = (x.clamp(0., view[0]), y.clamp(0., view[1]));
+        let (right, bottom) = ((x + w).clamp(left, view[0]), (y + h).clamp(top, view[1]));
+        [
+            [0., 0., view[0], top],
+            [0., bottom, view[0], view[1] - bottom],
+            [0., top, left, bottom - top],
+            [right, top, view[0] - right, bottom - top],
+        ]
+        .into_iter()
+        .map(|[x, y, w, h]| {
+            div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).bg(rgba(DIM)).into_any_element()
+        })
+        .chain([self.outline(area, true)])
+        .collect()
+    }
+    fn pin(&self, thread: &Thread, at: [f32; 2], away: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.tokens;
+        let open = self.open.as_ref() == Some(&thread.id);
+        let id = thread.id.clone();
+        let r = px(PIN / 2.);
+        let fill = if thread.resolved { t.colors.success } else { t.colors.accent };
+        let label = if thread.resolved { "✓".to_owned() } else { thread.number.to_string() };
+        div()
+            .id(("comment-pin", thread.number))
+            .debug_selector(|| format!("comment.pin.{}", thread.id))
+            .absolute()
+            // The square corner points at the marked place.
+            .left(px(at[0]))
+            .top(px(at[1] - PIN))
+            .size(px(PIN))
+            .occlude()
+            .cursor_pointer()
+            .rounded_tl(r)
+            .rounded_tr(r)
+            .rounded_br(r)
+            .rounded_bl(px(t.radius.xs / 2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(fill))
+            .border(px(if open { 2. } else { 1.5 }))
+            .border_color(rgb(0xffffff))
+            .shadow(pm_shell::kit::shadows(t, Elevation::Raised))
+            .when(away && !open, |d| d.opacity(0.55))
+            .text_role(t, Text::Caption)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(t.colors.selected_text))
+            .role(Role::Button)
+            .aria_label(format!("Comment {}", thread.number))
+            .child(label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if s.open.as_ref() == Some(&id) {
+                    s.close(cx);
+                } else {
+                    s.field = None;
+                    s.show(id.clone(), cx);
+                }
+            }))
+            .into_any_element()
+    }
+    /// The card's field in its well, with the button that sends it.
+    fn composer(
+        &mut self,
+        target: Target,
+        kit: &Kit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.tokens.clone();
+        let new = target == Target::New;
+        let send = if new { "Comment" } else { "Reply" };
+        let field = self.field(target, window, cx);
+        let typed = field.as_ref().is_some_and(|f| !f.read(cx).value().trim().is_empty());
+        let ready = self.busy.is_none()
+            && (typed || new && self.draft.as_ref().is_some_and(|d| d.wordless().is_some()));
+        let height = field.as_ref().map_or(t.metrics.hit, |f| {
+            f.read(cx).composer_height_capped(window, LINES)
+        });
+        // The Agent's own Send, round beside Record.
+        let send = kit.wash(
+            div()
+                .id("comment-send")
+                .debug_selector(|| "comment.send".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(t.metrics.control))
+                .rounded_full()
+                .bg(rgb(if ready { t.colors.text } else { t.colors.composer_send_idle }))
+                .role(Role::Button)
+                .aria_label(send)
+                .tooltip(kit.tooltip(send))
+                .child(kit.symbol(
+                    "composer.send",
+                    t.metrics.symbol_panel,
+                    Weight::Medium,
+                    if ready { t.colors.floating } else { t.colors.muted },
+                ))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    let text = s.field.as_ref().and_then(|(_, field, _)| {
+                        field.clone().update(cx, |f, _| f.composer_submission())
+                    });
+                    if let Some(text) = text {
+                        s.submit(&text, cx);
+                    }
+                })),
+            pm_shell::kit::key("comment-send"),
+            t.metrics.control / 2.,
+        );
+        let words = div().h(px(height)).children(field.clone());
+        if !new {
+            // A reply is one line beside its Send, in a well.
+            return div()
+                .flex()
+                .items_end()
+                .gap(px(t.space.sm))
+                .child(
+                    words
+                        .flex_1()
+                        .min_w_0()
+                        .corner(&t, t.radius.nested(t.metrics.popover_radius, t.space.sm))
+                        .bg(rgb(t.colors.field)),
+                )
+                .child(send);
+        }
+        let chips = self.draft_chips(kit, cx);
+        let [attach, clear, record] = self.draft_tools(kit, cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.sm))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(t.space.xs))
+                    .child(words.flex_1().min_w_0())
+                    .child(kit.icon_button("comment-close", "xmark", "Close", false).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.close(cx);
+                        }),
+                    )),
+            )
+            .children(chips)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .children(attach)
+                    .children(clear)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_role(&t, Text::Caption)
+                            .text_color(rgb(t.colors.muted))
+                            .children(self.busy),
+                    )
+                    .children(record)
+                    .child(send),
+            )
+    }
+    /// Attach, Clear Drawing once something is drawn, and Record.
+    fn draft_tools(&self, kit: &Kit, cx: &mut Context<Self>) -> [Option<AnyElement>; 3] {
+        let t = &self.tokens;
+        let Some(draft) = &self.draft else { return [None, None, None] };
+        let (idle, taken) = (self.busy.is_none(), draft.take.is_some());
+        let full = draft.files.len() + usize::from(taken) >= FILES;
+        let clip = kit
+            .icon_button("comment-attach", "paperclip", "Attach Files", false)
+            .when(full, |d| d.opacity(0.4))
+            .when(!full, |d| d.on_click(cx.listener(|s, _, _, cx| s.choose(cx))));
+        // Powermove mobile's record button: an accent waveform on a raised
+        // disc.
+        let record = kit.wash(
+            div()
+                .id("comment-record")
+                .debug_selector(|| "comment.record".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(t.metrics.control))
+                .rounded_full()
+                .bg(rgb(t.colors.raised))
+                .elevated(t, Elevation::Raised)
+                .role(Role::Button)
+                .aria_label("Record")
+                .tooltip(kit.tooltip("Record the viewer and your voice"))
+                .child(kit.symbol("waveform", t.metrics.symbol_panel, Weight::Medium, t.colors.accent_text))
+                .when(taken || full || !idle, |d| d.opacity(0.4))
+                .when(!taken && !full && idle, |d| {
+                    d.on_click(cx.listener(|s, _, window, cx| s.record(window, cx)))
+                }),
+            pm_shell::kit::key("comment-record"),
+            t.metrics.control / 2.,
+        );
+        let clear = (!draft.ink.is_empty()).then(|| {
+            kit.icon_button("comment-clear", "eraser", "Clear Drawing", false)
+                .on_click(cx.listener(|s, _, _, cx| s.clear_ink(cx)))
+                .into_any_element()
+        });
+        [Some(clip.into_any_element()), clear, Some(record.into_any_element())]
+    }
+    /// What goes with the comment being written, each with its remove.
+    fn draft_chips(&self, kit: &Kit, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(draft) = &self.draft else { return vec![] };
+        let mut chips = vec![];
+        if let Some((file, seconds)) = &draft.take {
+            let label = format!("Recording · {}", crate::comment_controls::clock(*seconds));
+            let remove = kit.icon_button("comment-take-remove", "xmark", "Remove Recording", false).on_click(
+                cx.listener(|s, _, _, cx| {
+                    s.ask("Discard this recording?", "Discard", |s, cx| {
+                        if let Some((file, _)) = s.draft.as_mut().and_then(|d| d.take.take()) {
+                            let _ = std::fs::remove_file(file.path);
+                        }
+                        cx.notify();
+                    }, cx);
+                }),
+            );
+            chips.push(self.chip("comment-take".into(), "waveform", label, file, Some(remove.into_any_element()), kit));
+        }
+        for (i, file) in draft.files.iter().enumerate() {
+            let path = file.path.clone();
+            let remove = kit
+                .icon_button(format!("comment-file-remove-{i}"), "xmark", format!("Remove {}", file.name), false)
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(draft) = &mut s.draft {
+                        draft.files.retain(|f| f.path != path);
+                        // The copy, never the file it was made of.
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    cx.notify();
+                }));
+            let (id, symbol) = (format!("comment-file-{i}"), file_symbol(file));
+            chips.push(self.chip(id, symbol, file.name.clone(), file, Some(remove.into_any_element()), kit));
+        }
+        chips
+    }
+    /// A file's row; a click shows it in Quick Look.
+    fn chip(
+        &self,
+        id: String,
+        symbol: &'static str,
+        label: String,
+        file: &CommentFile,
+        remove: Option<AnyElement>,
+        kit: &Kit,
+    ) -> AnyElement {
+        let t = &self.tokens;
+        let (path, name) = (PathBuf::from(&file.path), file.name.clone());
+        div()
+            .flex()
+            .items_center()
+            .h(px(t.metrics.control))
+            .corner(t, t.radius.nested(t.metrics.popover_radius, t.space.sm))
+            .bg(rgb(t.colors.field))
+            .child(
+                div()
+                    .id(SharedString::from(id))
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .px(px(t.space.sm))
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(format!("Preview {label}"))
+                    .child(kit.symbol(symbol, t.metrics.symbol_inline, Weight::Regular, t.colors.secondary))
+                    .child(div().flex_1().min_w_0().truncate().text_role(t, Text::Caption).child(label))
+                    .on_click(move |_, _, _| crate::quick_look::show_at(vec![(path.clone(), name.clone())], 0)),
+            )
+            .children(remove)
+            .into_any_element()
+    }
+    fn message(&self, m: &Message, now: f64) -> Div {
+        let t = &self.tokens;
+        let who = match (m.agent, m.name.as_str()) {
+            (true, "") => "Agent",
+            (_, "") => "You",
+            (_, name) => name,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.hair))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(t.space.xs))
+                    .child(div().text_role(t, Text::Label).child(who.to_owned()))
+                    .child(
+                        div()
+                            .text_role(t, Text::Caption)
+                            .text_color(rgb(t.colors.muted))
+                            .child(ago(m.at, now)),
+                    ),
+            )
+            .child(div().text_role(t, Text::Body).child(m.text.clone()))
+    }
+    fn card(
+        &mut self,
+        view: [f32; 2],
+        frame: impl Fn([f64; 4]) -> [f32; 4],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let t = self.tokens.clone();
+        let kit = Kit::new(&t, &self.motion, Self::motion, window, cx);
+        let thread = self.open.as_ref().and_then(|id| self.threads.iter().find(|t| &t.id == id)).cloned();
+        let area = self.draft.as_ref().map(|d| d.area).or(thread.as_ref().map(|t| t.area))?;
+        let (left, top, bottom) = beside(frame(area), view, t.space.sm);
+        // From its edge to the far side of the viewer, less the gap.
+        let room = view[1] - top.or(bottom).unwrap_or(0.) - t.space.sm;
+        let body = match (&self.draft, thread) {
+            (Some(_), _) => self.composer(Target::New, &kit, window, cx).into_any_element(),
+            (None, Some(thread)) => {
+                let place = match &thread.layer_name {
+                    Some(name) => format!("{} · {name}", moment(thread.time)),
+                    None => moment(thread.time),
+                };
+                let (mark, unmark, delete) = (thread.id.clone(), thread.id.clone(), thread.id.clone());
+                let head = div()
+                    .flex()
+                    .items_center()
+                    .pl(px(t.space.xs))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_role(&t, Text::Caption)
+                            .text_color(rgb(t.colors.muted))
+                            .child(format!("#{} · {place}", thread.number)),
+                    )
+                    .child(if thread.resolved {
+                        kit.icon_button("comment-reopen", "arrow.uturn.backward", "Reopen", false)
+                            .on_click(cx.listener(move |s, _, _, cx| s.resolve(unmark.clone(), false, cx)))
+                    } else {
+                        kit.icon_button("comment-resolve", "checkmark.circle", "Resolve", false)
+                            .on_click(cx.listener(move |s, _, _, cx| s.resolve(mark.clone(), true, cx)))
+                    })
+                    .child(
+                        kit.destructive_icon_button("comment-delete", "trash", "Delete Comment")
+                            .on_click(cx.listener(move |s, _, _, cx| s.delete(delete.clone(), cx))),
+                    )
+                    .child(
+                        kit.icon_button("comment-close", "xmark", "Close", false)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.close(cx);
+                            })),
+                    );
+                let now = millis();
+                let messages = div()
+                    .id("comment-messages")
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.space.md))
+                    .px(px(t.space.xs))
+                    .max_h(px((room - 140.).clamp(80., 280.)))
+                    .overflow_y_scroll()
+                    .children(thread.messages.iter().map(|m| self.message(m, now)))
+                    .children((!thread.files.is_empty()).then(|| {
+                        div().flex().flex_col().gap(px(t.space.xs)).children(
+                            thread.files.iter().enumerate().map(|(i, f)| {
+                                let id = format!("comment-kept-{i}");
+                                self.chip(id, file_symbol(f), f.name.clone(), f, None, &kit)
+                            }),
+                        )
+                    }));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.space.sm))
+                    .child(head)
+                    .child(messages)
+                    .child(self.composer(Target::Reply(thread.id), &kit, window, cx))
+                    .into_any_element()
+            }
+            _ => return None,
+        };
+        Some(
+            div()
+                .id("comment-card")
+                .debug_selector(|| "comment.card".into())
+                .role(Role::Dialog)
+                .aria_label("Comment")
+                .absolute()
+                .left(px(left))
+                .map(|d| match (top, bottom) {
+                    (Some(top), _) => d.top(px(top)),
+                    (_, bottom) => d.bottom(px(bottom.unwrap_or(0.))),
+                })
+                .w(px(CARD))
+                .p(px(t.space.sm))
+                .occlude()
+                .cursor(CursorStyle::Arrow)
+                .bg(rgb(t.colors.floating))
+                .text_color(rgb(t.colors.text))
+                .corner(&t, t.metrics.popover_radius)
+                .elevated(&t, Elevation::Menu)
+                .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                    cx.stop_propagation();
+                    s.keep_writing(cx);
+                }))
+                .on_mouse_down_out(cx.listener(|s, e: &MouseDownEvent, _, cx| s.dismiss(e.position, cx)))
+                .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" && s.close(cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(body)
+                .into_any_element(),
+        )
+    }
+}
+
+/// The annotated frame's name among a comment's files.
+const FRAME: &str = "Annotated frame.png";
+/// Writes the frame `draft` is about, marked up; `None` when the viewer
+/// never settled on it. Blocking.
+fn frame_of(draft: &Draft, accent: u32) -> Option<PathBuf> {
+    let folder = &draft.folder.as_ref()?.path;
+    let mut picture = draft.still.as_ref()?()?;
+    comment_attach::mark_up(&mut picture, draft.size, draft.area, &draft.ink, accent);
+    let png = comment_attach::encode_png(picture.width(), picture.height(), picture.as_raw()).ok()?;
+    std::fs::create_dir_all(folder).ok()?;
+    let to = folder.join(FRAME);
+    std::fs::write(&to, png).ok()?;
+    Some(to)
+}
+/// Over what a marked area leaves out.
+const DIM: u32 = 0x00000066;
+/// Lines on the picture, in the surface's points.
+fn paint(strokes: Vec<Vec<Point<Pixels>>>) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for stroke in &strokes {
+                let mut path = PathBuilder::stroke(px(PEN_WIDTH as f32));
+                for (i, p) in stroke.iter().enumerate() {
+                    let p = bounds.origin + *p;
+                    if i == 0 { path.move_to(p) } else { path.line_to(p) }
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, rgb(PEN));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+impl Render for CommentsSurface {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.motion.frame(window);
+        self.carded = false;
+        let (cell, this) = (self.bounds.clone(), cx.entity().downgrade());
+        // Laid out somewhere new: what is drawn from the old place follows.
+        let place = canvas(
+            move |bounds, _, cx| {
+                if cell.replace(bounds) != bounds {
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+        let root = div()
+            .id("viewer-comments")
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .font_family(pm_design::TEXT_FONT)
+            .child(place);
+        let bounds = self.bounds.get();
+        let frame = self.host.frame(bounds, cx).filter(|_| {
+            (self.film.is_some() || !self.host.playing(cx))
+                && !self.host.free_view(cx)
+                && bounds.size.width > px(0.)
+        });
+        let Some(ViewFrame { origin, scale, .. }) = frame else {
+            return root;
+        };
+        let to = move |[x, y, w, h]: [f64; 4]| {
+            [
+                f32::from(origin.x - bounds.origin.x) + (x * scale) as f32,
+                f32::from(origin.y - bounds.origin.y) + (y * scale) as f32,
+                (w * scale) as f32,
+                (h * scale) as f32,
+            ]
+        };
+        let view = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+        let (time, commenting) = (self.host.time(cx), self.host.tool(cx) == Tool::Comment);
+        let filming = self.film.is_some();
+        let mut threads: Vec<Thread> =
+            if filming { vec![] } else { self.visible(cx).into_iter().cloned().collect() };
+        // The open one over the others.
+        threads.sort_by_key(|t| self.open.as_ref() == Some(&t.id));
+        let mut layers = vec![];
+        for t in &threads {
+            let (area, open) = (to(t.area), self.open.as_ref() == Some(&t.id));
+            if t.area[2] > 0. && t.area[3] > 0. && (open || commenting && (t.time - time).abs() <= NEAR) {
+                layers.push(self.outline(area, open));
+            }
+        }
+        for t in &threads {
+            let [x, y, ..] = to(t.area);
+            layers.push(self.pin(t, [x, y], (t.time - time).abs() > NEAR, cx));
+        }
+        // The picture is the paper while a comment is written: over the other
+        // pins, under the card.
+        if self.draft.is_some() {
+            layers.push(
+                div()
+                    .id("comment-paper")
+                    .absolute()
+                    .inset_0()
+                    .block_mouse_except_scroll()
+                    .cursor(CursorStyle::Crosshair)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        s.press(e.position, cx);
+                    }))
+                    .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            s.draw_to(e.position, cx);
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.release(cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.release(cx)))
+                    .into_any_element(),
+            );
+        }
+        let near = |at: f64| (at - time).abs() < 0.02;
+        let mut ink: Vec<&Stroke> = match (&self.film, &self.draft) {
+            (Some(film), _) => film.ink.iter().collect(),
+            (None, Some(draft)) if near(draft.time) => draft.ink.iter().collect(),
+            (None, Some(_)) => vec![],
+            (None, None) => threads
+                .iter()
+                .filter(|t| self.open.as_ref() == Some(&t.id) && (t.time - time).abs() <= NEAR)
+                .flat_map(|t| &t.ink)
+                .collect(),
+        };
+        ink.extend(self.pressed.iter().filter(|p| p.drawing).map(|p| &p.stroke));
+        if !ink.is_empty() {
+            let strokes = ink.into_iter().map(|s| {
+                s.iter()
+                    .map(|[x, y]| {
+                        let [x, y, ..] = to([*x, *y, 0., 0.]);
+                        point(px(x), px(y))
+                    })
+                    .collect()
+            });
+            layers.push(paint(strokes.collect()));
+        }
+        if filming {
+            // In the recording: which moment each of its frames shows.
+            let t = &self.tokens;
+            layers.push(
+                div()
+                    .absolute()
+                    .left(px(t.space.sm))
+                    .bottom(px(t.space.sm))
+                    .px(px(t.space.sm))
+                    .py(px(t.space.xs))
+                    .rounded(px(t.radius.xs))
+                    .bg(rgba(0x000000b0))
+                    .text_color(rgb(0xffffff))
+                    .font_family(pm_design::MONO_FONT)
+                    .text_size(px(12.))
+                    .child(timecode(time))
+                    .into_any_element(),
+            );
+            return root.children(layers);
+        }
+        if let Some(draft) = &self.draft {
+            let area = to(draft.area);
+            if area[2] > 0. && area[3] > 0. {
+                // Under the pins and the lines drawn.
+                layers.splice(0..0, self.spotlight(area, view));
+            } else {
+                // The point clicked, until it has a pin.
+                let t = &self.tokens;
+                layers.push(
+                    div()
+                    .absolute()
+                    .left(px(area[0] - 5.))
+                    .top(px(area[1] - 5.))
+                    .size(px(10.))
+                    .rounded_full()
+                    .bg(rgb(t.colors.accent))
+                    .border(px(1.5))
+                    .border_color(rgb(0xffffff))
+                    .into_any_element(),
+                );
+            }
+        } else if let Some(area) = self.marking {
+            layers.extend(self.spotlight(to(area), view));
+        }
+        let card = self.card(view, to, window, cx);
+        self.carded = card.is_some();
+        root.children(layers).children(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's own `test` would come with it.
+    use super::{ago, beside, bring, moment, timecode};
+
+    #[test]
+    fn a_card_stays_in_the_viewer_beside_what_it_is_about() {
+        let view = [1000., 600.];
+        assert_eq!(beside([100., 50., 200., 80.], view, 8.), (308., Some(50.), None));
+        // No room on the right: the left. Low in the view: up from its foot.
+        assert_eq!(beside([700., 400., 280., 100.], view, 8.), (412., None, Some(100.)));
+        // The whole frame: over its right end.
+        assert_eq!(beside([0., 0., 1000., 600.], view, 8.), (712., Some(8.), None));
+        // A viewer narrower than the card.
+        assert_eq!(beside([50., 0., 0., 0.], [200., 100.], 8.).0, 8.);
+    }
+    #[test]
+    fn times_are_short() {
+        assert_eq!([0., 59., 60., 1441.].map(|m| ago(0., m * 60_000.)), ["now", "59m", "1h", "1d"]);
+        assert_eq!([0., 2.44, 59.96, 75.].map(moment), ["0:00.0", "0:02.4", "1:00.0", "1:15.0"]);
+        assert_eq!([0., 192.45].map(timecode), ["00:00.000", "03:12.450"]);
+    }
+    #[test]
+    fn a_comments_files_are_copies_with_names_of_their_own() {
+        let (from, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folder = kept.path().join("comment");
+        let logo = from.path().join("logo.png");
+        std::fs::write(&logo, b"one").unwrap();
+        let files = bring(vec![logo.clone(), logo.clone()], &folder, 5).unwrap();
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["logo.png", "logo 2.png"]);
+        assert!(files.iter().all(|f| f.mime == "image/png" && std::path::Path::new(&f.path).starts_with(&folder)));
+        std::fs::remove_file(&logo).unwrap();
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), b"one");
+        assert!(bring(vec![logo.clone()], &folder, 5).unwrap_err().contains("logo.png"));
+        assert!(bring(vec![logo.clone(), logo], &folder, 1).unwrap_err().contains("at most"));
+    }
+}

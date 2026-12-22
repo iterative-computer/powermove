@@ -188,7 +188,7 @@ test("focus order follows the thread bar, conversation and the composer's one ro
     "agent-model",
     "agent-effort",
     "agent-access",
-    "agent-capture",
+    "agent-comment",
     "agent-send",
   ]);
   expect(byId(root, "agent-conversation").props.label).toBe(
@@ -444,13 +444,22 @@ test("provider and model share one menu; effort and approvals each have their ow
     { type: "setAccess", access: "auto" },
     { type: "attach" },
   ]);
-  // The capture button, right after Approvals, picks a region.
-  const capture = byId(root, "agent-capture");
-  // A person's own click only: the agent can't capture their screen.
-  expect(capture.props.metadata).toEqual({ symbol: "composer.capture", userGestureOnly: true });
+  // Comment, right after Approvals, takes up the viewer's Comment tool.
+  const comment = byId(root, "agent-comment");
+  expect(comment.props.metadata).toEqual({ symbol: "composer.comment" });
   actions.length = 0;
-  await root.drive(capture.id, "click");
-  expect(actions).toEqual([{ type: "pickRegion" }]);
+  await root.drive(comment.id, "click");
+  expect(actions).toEqual([{ type: "comment" }]);
+  // While that tool is on the button is lit, and reads as pressed.
+  const style = () => byId(root, "agent-comment").props.style;
+  expect(comment.props["aria-pressed"]).toBe(false);
+  expect(style().color).toEqual({ token: "colors.muted" });
+  p.native.commenting = true;
+  await root.render(<AgentView publication={p} menu={menu} send={(a) => actions.push(a)} />);
+  expect(byId(root, "agent-comment").props["aria-pressed"]).toBe(true);
+  expect(style().color).toEqual({ token: "colors.accent_text" });
+  expect(style().background).toEqual({ token: "colors.selected_fill" });
+  p.native.commenting = false;
   // Full access highlights the composer's Approvals button in warning ink.
   p.snapshot.settings.access = "full";
   await root.render(
@@ -1429,7 +1438,7 @@ test("each attachment kind has its tile, and file drops route to native attachme
   );
   await root.drive(byId(root, "agent-add").id, "click");
   expect(asked[0]).toMatchObject({ informational: true, label: "A message can carry six attachments" });
-  expect(asked.some((o) => o.value === "attach" || o.value === "pickRegion")).toBe(false);
+  expect(asked.some((o) => o.value === "attach" || o.value === "comment")).toBe(false);
   root.dispose();
 });
 
@@ -1529,6 +1538,10 @@ test("full or disabled composers reject drops and clear their accepting highligh
     p.snapshot.composerDisabled = blocked === "disabled";
     p.native.connection = blocked === "offline" ? "unavailable" : "connected";
     await render();
+    // A comment is the project's, so it can always be left.
+    const comment = byId(root, "agent-comment");
+    expect(comment.props.disabled).toBeFalsy();
+    await root.drive(comment.id, "click");
     expect(byId(root, "agent-composer").props.state).toMatchObject({
       dropTarget: false,
     });
@@ -1541,6 +1554,7 @@ test("full or disabled composers reject drops and clear their accepting highligh
     });
   }
   expect(actions.filter((a) => a.type === "attachInput")).toEqual([]);
+  expect(actions.filter((a) => a.type === "comment")).toHaveLength(3);
   root.dispose();
 });
 
@@ -2310,7 +2324,7 @@ test("with Aero the composer is one row: \"+\", the split pill (the Aero mark an
   expect(segmented(root)).toEqual([]);
   const options = byId(root, "agent-options");
   const kids = options.children.map((id: number) => root.inspect().nodes.find((n) => n.id === id)!);
-  expect(kids.map((n: any) => n.props.id ?? null)).toEqual(["agent-add", "agent-chooser", "agent-access", "agent-capture", null, "agent-send"]);
+  expect(kids.map((n: any) => n.props.id ?? null)).toEqual(["agent-add", "agent-chooser", "agent-access", "agent-comment", null, "agent-send"]);
   expect(byId(root, "agent-chooser").props.metadata).toEqual({ pill: "group" });
   const inside = (id: string) => {
     const part = byId(root, id);

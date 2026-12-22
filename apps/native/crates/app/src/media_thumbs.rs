@@ -204,36 +204,6 @@ pub fn make_attachment(
     Some((key, file))
 }
 
-/// Captures already have pixels. Build their preview without staging or decoding
-/// another copy of the full image.
-pub(crate) fn capture_thumbnail(
-    png: &[u8],
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-) -> Option<String> {
-    const EDGE: usize = ATTACHMENT_THUMB_EDGE;
-    let digest = blake3::hash(png).to_hex();
-    let key = format!("agent-thumb/{}", &digest[..32]);
-    let root = agent_cache()?;
-    let file = agent_cached_file(&root, &key)?;
-    if !file.is_file() {
-        let (width, height) = (width as usize, height as usize);
-        let side = width.min(height);
-        let (ox, oy) = ((width - side) / 2, (height - side) / 2);
-        let mut rgba = Vec::with_capacity(EDGE * EDGE * 4);
-        for y in 0..EDGE {
-            for x in 0..EDGE {
-                let at = ((oy + y * side / EDGE) * width + ox + x * side / EDGE) * 4;
-                rgba.extend_from_slice(&pixels[at..at + 4]);
-            }
-        }
-        save_attachment_thumbnail(&root, &file, &rgba)?;
-    }
-    register(&key, file);
-    Some(key)
-}
-
 fn save_attachment_thumbnail(root: &Path, file: &Path, rgba: &[u8]) -> Option<()> {
     const EDGE: usize = ATTACHMENT_THUMB_EDGE;
     std::fs::create_dir_all(root).ok()?;

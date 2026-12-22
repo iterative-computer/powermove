@@ -19,7 +19,7 @@ import {
   token,
 } from "../../src/components";
 import type { SurfaceProps } from "../../src/jsx-runtime";
-import type { SurfaceEvent } from "../../src/protocol";
+import type { Json, SurfaceEvent } from "../../src/protocol";
 import type {
   Alignment,
   AudioEffectCard,
@@ -37,6 +37,7 @@ import type {
   VectorAction,
   VectorAnimator,
 } from "./contracts";
+import { CommentsList, commenting } from "./comments";
 import { InspectorSession } from "./session";
 
 const well = {
@@ -2391,9 +2392,11 @@ function InspectorSectionSlotView({
 export function InspectorPanel({
   session,
   effects,
+  command,
 }: {
   session: InspectorSession;
   effects?: { controller: EffectsController; rowHeight: number };
+  command?: (name: string, args: Json[]) => void;
   key?: string;
 }) {
   const [, refresh] = useState(0);
@@ -2508,6 +2511,11 @@ export function InspectorPanel({
         explanation="Open a project to start editing."
         attr={{ symbol: "sidebar.trailing" }}
         action={null}
+      />
+    ) : commenting(toolState?.tool) && session.comments().length > 0 ? (
+      <CommentsList
+        threads={session.comments()}
+        command={(name, ...args) => command?.(name, args)}
       />
     ) : (
       <>

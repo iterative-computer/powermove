@@ -874,6 +874,7 @@ pub fn dispatch_local_control(
                 "toolText",
                 "toolShape",
                 "toolPen",
+                "toolComment",
                 "toolRazor",
                 "toolSlice",
                 "toolRotate",
@@ -884,6 +885,7 @@ pub fn dispatch_local_control(
                 "text",
                 "shape",
                 "pen",
+                "comment",
             ];
             if !valid_tools.contains(&tool.as_str()) {
                 return Err(Error::invalid(format!("Unknown tool: {tool}")));
@@ -914,6 +916,7 @@ pub fn dispatch_local_control(
                 { "id": "toolText", "label": "Type", "shortcut": "cmd+t" },
                 { "id": "toolShape", "label": "Shape", "shortcut": "q", "variants": ["rect", "rounded", "ellipse", "polygon", "star", "line"] },
                 { "id": "toolPen", "label": "Pen", "shortcut": "g" },
+                { "id": "toolComment", "label": "Comment", "shortcut": "shift+c" },
                 { "id": "toolRazor", "label": "Razor / Split", "shortcut": "c" },
                 { "id": "toolRotate", "label": "Rotation", "shortcut": "w" },
             ],

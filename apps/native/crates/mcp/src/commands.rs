@@ -18,8 +18,9 @@ use pm_kernel::commands::{
     properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
-    Command, CompCommand, ContentCommand, DocumentStore, EffectCommand, GroupCommand,
-    KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand, Origin, PropertyCommand,
+    Command, CommentAuthor, CommentCommand, CompCommand, ContentCommand, DocumentStore,
+    EffectCommand, GroupCommand, KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand,
+    Origin, PropertyCommand,
 };
 use pm_kernel::commands::transform::FrameFit;
 use pm_model::{Node, NodeKind};
@@ -28,7 +29,7 @@ use std::collections::HashSet;
 
 /// Commands accepted beyond the published list (`OPERATIONS` stays the
 /// frozen catalog's): documented in the script types.
-pub const MORE_OPERATIONS: &[&str] = &["set_media_ext"];
+pub const MORE_OPERATIONS: &[&str] = &["set_media_ext", "reply_comment", "set_comment_status"];
 pub const OPERATIONS: &[&str] = &[
     "set_property",
     "replace_keyframes",
@@ -703,6 +704,25 @@ pub(crate) fn plan_edits_on_store(
     mode: Option<EditMode>,
 ) -> Result<Edits> {
     plan_on_store(scratch, gesture, selection, cleaned, time, state, mode)
+}
+
+/// Signs the comment edits among `edits` with the agent making them; a
+/// caller can't name itself (`agent` is no field of either command).
+pub(crate) fn sign_comments(edits: &mut [Result<Value>], agent: &str) {
+    for c in edits.iter_mut().flatten() {
+        if matches!(c["type"].as_str(), Some("reply_comment" | "set_comment_status")) {
+            c["agent"] = json!(agent);
+        }
+    }
+}
+fn comment_author(c: &Value) -> CommentAuthor {
+    CommentAuthor::agent(c["agent"].as_str().unwrap_or("Agent"))
+}
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or_default()
 }
 
 pub(crate) fn prepare_edits(args: &Value, mode: EditMode) -> Result<Vec<Result<Value>>> {
@@ -1565,6 +1585,29 @@ fn plan_on_store(
                 }
                 .into()
             }
+            "reply_comment" => {
+                let id = required(&c, "comment")?;
+                let message_id = pm_kernel::new_id("message");
+                data = json!({"id":id,"messageId":message_id});
+                CommentCommand::Reply {
+                    id,
+                    message_id,
+                    text: required(&c, "text")?,
+                    author: comment_author(&c),
+                    at: now_ms(),
+                }
+                .into()
+            }
+            "set_comment_status" => {
+                let id = required(&c, "comment")?;
+                let resolved = match c["status"].as_str() {
+                    Some("resolved") => true,
+                    Some("open") => false,
+                    _ => return Err(Error::invalid("status must be \"resolved\" or \"open\"")),
+                };
+                data = json!({"id":id,"status":c["status"]});
+                CommentCommand::SetResolved { id, resolved, author: comment_author(&c), at: now_ms() }.into()
+            }
             "create_section" => {
                 data = json!({"id":c["section"]["id"]});
                 LibraryCommand::CreateSection {
@@ -1876,6 +1919,8 @@ pub fn describe(c: &Value) -> String {
         "set_scene_parameter" => "Set scene control",
         "add_marker" => "Add marker",
         "remove_marker" => "Remove marker",
+        "reply_comment" => "Reply to comment",
+        "set_comment_status" => "Update comment",
         "create_section" => "Create section",
         "update_section" => "Update section",
         _ => kind,

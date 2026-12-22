@@ -237,6 +237,54 @@ impl Backend {
             "defaults": defaults,
         })
     }
+    /// Every comment thread as Properties lists it with the Comment tool:
+    /// the open composition's first, each composition in playing order.
+    pub(crate) fn comments_snapshot(published: Option<&Arc<Published>>) -> Value {
+        let threads = published.and_then(|p| {
+            let root = p.snapshot.root()?;
+            let all = wire(&root.get("comments")?.to_value());
+            let open = p.snapshot.open_comp();
+            let name = |node: Option<&pm_model::Node>| {
+                node.and_then(|n| n.get("name"))
+                    .map(|n| wire(&n.to_value()))
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            };
+            let mut rows: Vec<(bool, String, f64, Value)> = vec![];
+            for (i, t) in all.as_array()?.iter().enumerate() {
+                let comp_id = t["comp"].as_str();
+                let Some(comp) = pm_kernel::model::comp_node(root, comp_id) else { continue };
+                let elsewhere = comp_id != open.as_deref();
+                let time = t["t"].as_f64().unwrap_or(0.);
+                let layer = t["layer"].as_str().and_then(|id| {
+                    pm_kernel::model::layers_of(comp).find(|l| {
+                        l.get("id").is_some_and(|v| wire(&v.to_value()) == json!(id))
+                    })
+                });
+                let messages = t["messages"].as_array().map_or(&[][..], Vec::as_slice);
+                // The newest message tells where the thread stands; its first
+                // is what was asked.
+                let answered = messages.len() > 1
+                    && messages.last().is_some_and(|m| m["author"] == "agent");
+                rows.push((elsewhere, comp_id.unwrap_or_default().to_owned(), time, json!({
+                    "id": t["id"],
+                    "number": i + 1,
+                    "resolved": t["status"] == "resolved",
+                    "time": time,
+                    "text": messages.first().map_or(json!(""), |m| m["text"].clone()),
+                    "layer": name(layer),
+                    "composition": if elsewhere { name(Some(comp)) } else { String::new() },
+                    "replies": messages.len().saturating_sub(1),
+                    "answered": answered,
+                })));
+            }
+            rows.sort_by(|a, b| {
+                (a.0, &a.1).cmp(&(b.0, &b.1)).then(a.2.total_cmp(&b.2))
+            });
+            Some(rows.into_iter().map(|r| r.3).collect::<Vec<_>>())
+        });
+        json!({"threads": threads.unwrap_or_default()})
+    }
     /// pm.edit's typed commands as kernel commands, planned on the
     /// published document with its selection and the playhead.
     pub(crate) fn plan_typed(&self, typed: &[Value]) -> Result<Vec<pm_kernel::Command>, String> {
@@ -338,6 +386,9 @@ impl Backend {
                     .as_ref()
                     .map_or("", |(key, _)| key.as_str())
             );
+            // The composer's Comment button shows whether the tool is on.
+            let commenting = self.native.facts["tool"]["tool"] == "comment";
+            let stamp = format!("{stamp}:{commenting}");
             if self.native.stamp != stamp {
                 self.native.stamp = stamp;
                 self.native.agent_link.touch();
@@ -936,6 +987,10 @@ impl KernelData for Data {
         let revision = p.as_ref().map_or(0, |p| p.revision());
         let value = if channels == Some(&["tool".into()][..]) {
             b.tool_snapshot(p.as_ref())
+        } else if channels == Some(&["comments".into()][..])
+            && crate::builtin_panel(&b.panel_id).is_some()
+        {
+            Backend::comments_snapshot(p.as_ref())
         } else if let Some(value) = b.extra_query(query, channels)? {
             value
         } else {
@@ -1609,6 +1664,57 @@ mod tests {
             .unwrap();
         assert_eq!(snap.value["tool"], "select");
         assert_eq!(snap.value["defaults"]["text"]["font"], "SF Pro Display");
+
+        // The comments channel: every thread, as the sidebar lists it.
+        let comments = |data: &mut super::Data| {
+            data.query(&identity, &Query::Project, Some(&["comments".into()]), None).unwrap().value
+        };
+        assert_eq!(comments(&mut data), serde_json::json!({"threads": []}));
+        let new = pm_kernel::NewComment {
+            id: "one".into(),
+            message_id: "m".into(),
+            comp: None,
+            time: 0.,
+            area: [0., 0., 10., 10.],
+            layer: None,
+            anchor: None,
+            text: "Too dark".into(),
+            author: pm_kernel::CommentAuthor::person(),
+            at: 0.,
+            ink: vec![],
+            files: vec![],
+        };
+        let reply = pm_kernel::CommentCommand::Reply {
+            id: "one".into(),
+            message_id: "r".into(),
+            text: "Lifted it.".into(),
+            author: pm_kernel::CommentAuthor::agent("Claude"),
+            at: 1.,
+        };
+        kernel
+            .call(
+                "synthetic",
+                pm_kernel::Request::new(
+                    pm_kernel::Caller::native(),
+                    pm_kernel::Call::Transact {
+                        label: None,
+                        body: pm_kernel::WriteBody::Commands(vec![
+                            pm_kernel::CommentCommand::Add(Box::new(new)).into(),
+                            reply.into(),
+                        ]),
+                        expected_revision: None,
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comments(&mut data)["threads"],
+            serde_json::json!([{"id": "one", "number": 1, "resolved": false, "time": 0.0,
+                "text": "Too dark", "layer": "", "composition": "", "replies": 1, "answered": true}])
+        );
+        let initial_inputs = crate::publication::Inputs::read(&backend).unwrap_or(initial_inputs);
 
         let (tx, rx) = mpsc::sync_channel(1);
         data.enqueue(

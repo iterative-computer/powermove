@@ -85,6 +85,7 @@ const TOOLS: &[&str] = &[
     "toolShape",
     "toolPen",
     "toolText",
+    "toolComment",
     "toolHand",
     "toolZoom",
     "toolRotate",

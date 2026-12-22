@@ -1042,7 +1042,7 @@ mod attachment_tests {
     }
     #[test]
     fn agent_clipboard_image_and_file_drop_keep_bytes_and_make_a_thumbnail() {
-        let png = crate::region_attach::encode_png(2, 2, &[255; 16]).unwrap();
+        let png = crate::comment_attach::encode_png(2, 2, &[255; 16]).unwrap();
         let pasted = super::agent_pasted_records(crate::platform::PastedMedia::Image {
             data: png.clone(),
             png: true,
@@ -1054,7 +1054,7 @@ mod attachment_tests {
             .and_then(crate::media_thumbs::resolve)
             .unwrap();
         let (width, height, _) =
-            crate::region_attach::decode_png(&std::fs::read(thumbnail).unwrap()).unwrap();
+            crate::comment_attach::decode_png(&std::fs::read(thumbnail).unwrap()).unwrap();
         assert_eq!((width, height), (112, 112));
         assert!(
             pasted[0]["thumbnail"]
