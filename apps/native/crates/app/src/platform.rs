@@ -241,9 +241,7 @@ pub fn open_url(url: &str) -> bool {
     // A development or lane build never opens anything in the person's
     // browser unless explicitly opted in for interactive local testing
     // (`PM_NATIVE_ALLOW_BROWSER=1`).
-    let allow_browser =
-        std::env::var_os("PM_NATIVE_ALLOW_BROWSER").as_deref() == Some(std::ffi::OsStr::new("1"));
-    if !allow_browser
+    if !pm_agents::account::allow_browser_from_env()
         && !opens_urls(
             cfg!(debug_assertions),
             pm_compat_runner::store_install::lane_launch(),
@@ -881,6 +879,32 @@ pub fn media_document(path: &std::path::Path) -> Result<PathBuf, &'static str> {
         }
     })
 }
+/// A folder result is Finder-only. Recheck the folder and its direct
+/// children on the file worker in case a link replaced either since listing.
+pub fn reply_document(
+    path: &std::path::Path,
+    folder: bool,
+    parent: Option<&std::path::Path>,
+) -> Result<PathBuf, &'static str> {
+    const MOVED: &str = "That file or folder couldn’t be found. It may have moved.";
+    let directory = |p: &std::path::Path| {
+        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(MOVED);
+        }
+        p.canonicalize().map_err(|_| MOVED)
+    };
+    if folder {
+        return directory(path);
+    }
+    let file = media_document(path)?;
+    if let Some(parent) = parent
+        && (file.parent() != Some(directory(parent)?.as_path())
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file()))
+    {
+        return Err(MOVED);
+    }
+    Ok(file)
+}
 /// Opens a checked media file ([`media_document`]) as a document in the
 /// default viewer for its content type, never through a URL Launch Services
 /// could run as an app.
@@ -1289,18 +1313,6 @@ pub fn export_destination_in(
     rx
 }
 
-/// The AppKit window behind a GPUI window (a panel's own window, for sheets).
-pub fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
-    else {
-        return None;
-    };
-    let view: Retained<objc2_app_kit::NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast())? };
-    view.window()
-}
-
 #[cfg(test)]
 mod signal_tests {
     #[test]
@@ -1477,7 +1489,7 @@ mod paste_tests {
 
 #[cfg(test)]
 mod media_tests {
-    use super::media_document;
+    use super::{media_document, reply_document};
     use std::os::unix::fs::{PermissionsExt, symlink};
     #[test]
     fn a_reply_path_opens_only_a_real_media_file_never_what_a_link_points_at_otherwise() {
@@ -1507,6 +1519,12 @@ mod media_tests {
             symlink(&target, root.join(name)).unwrap();
         }
         assert_eq!(media_document(&png), Ok(png.clone()));
+        assert_eq!(reply_document(&root, true, None), Ok(root.clone()));
+        assert_eq!(reply_document(&png, false, Some(&root)), Ok(png.clone()));
+        assert!(reply_document(&png, false, Some(&app)).is_err());
+        assert!(reply_document(&root.join("preview.png"), false, Some(&root)).is_err());
+        symlink(&root, root.join("alias")).unwrap();
+        assert!(reply_document(&root.join("alias"), true, None).is_err());
         // A link (or a chain of them) opens the file it resolves to.
         assert_eq!(media_document(&root.join("preview.png")), Ok(png.clone()));
         assert_eq!(media_document(&root.join("chain.png")), Ok(png.clone()));
@@ -1623,92 +1641,4 @@ mod open_url_tests {
         let app_meta = std::fs::symlink_metadata(&app_dir).unwrap();
         assert!(super::is_bundle_or_executable(&app_dir, &app_meta));
     }
-}
-
-/// The window `number` as the window server composites it (this app's own
-/// window: no screen-recording grant), straight RGBA.
-pub fn capture_window(number: u32) -> Option<image::RgbaImage> {
-    use std::ffi::c_void;
-    #[repr(C)]
-    struct Rect {
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-    }
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGImageGetWidth(image: *const c_void) -> usize;
-        fn CGImageGetHeight(image: *const c_void) -> usize;
-        fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
-        fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
-        fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
-        fn CFDataGetLength(data: *const c_void) -> isize;
-        fn CFRelease(object: *const c_void);
-    }
-    // CGWindowListCreateImage: still in CoreGraphics, no longer in the SDK's
-    // headers, so looked up by name.
-    type Create = unsafe extern "C" fn(Rect, u32, u32, u32) -> *const c_void;
-    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGWindowListCreateImage".as_ptr()) };
-    if symbol.is_null() {
-        return None;
-    }
-    let create: Create = unsafe { std::mem::transmute(symbol) };
-    // The null rectangle: the window's own bounds. Including this window
-    // only; its bounds without the shadow, at the display's resolution.
-    let null = Rect {
-        x: f64::INFINITY,
-        y: f64::INFINITY,
-        w: 0.,
-        h: 0.,
-    };
-    let image = unsafe { create(null, 1 << 3, number, 1 << 0 | 1 << 3) };
-    if image.is_null() {
-        return None;
-    }
-    let result = unsafe {
-        let (w, h, row) = (
-            CGImageGetWidth(image),
-            CGImageGetHeight(image),
-            CGImageGetBytesPerRow(image),
-        );
-        let data = CGDataProviderCopyData(CGImageGetDataProvider(image));
-        if data.is_null() || w == 0 || h == 0 {
-            if !data.is_null() {
-                CFRelease(data);
-            }
-            CFRelease(image);
-            return None;
-        }
-        let bytes =
-            std::slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize);
-        // 32-bit little-endian, alpha first and premultiplied: B, G, R, A.
-        let mut out = image::RgbaImage::new(w as u32, h as u32);
-        for y in 0..h {
-            for x in 0..w {
-                let p = &bytes[y * row + x * 4..y * row + x * 4 + 4];
-                let a = p[3];
-                let un = |v: u8| {
-                    if a == 0 {
-                        0
-                    } else {
-                        ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
-                    }
-                };
-                out.put_pixel(
-                    x as u32,
-                    y as u32,
-                    image::Rgba([un(p[2]), un(p[1]), un(p[0]), a]),
-                );
-            }
-        }
-        CFRelease(data);
-        out
-    };
-    unsafe { CFRelease(image) };
-    Some(result)
 }

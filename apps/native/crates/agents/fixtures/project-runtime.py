@@ -26,6 +26,11 @@ def wait_for(name):
 
 if sys.argv[1] != "app-server":
     Path("exec-called").touch()
+    if scenario == "fallback-burst":
+        for i in range(400):
+            emit({"type": "item.started", "item": {"type": "web_search"}})
+        Path("burst-sent").touch()
+        wait_for("never")
     assert scenario == "startup-failure"
     args = sys.argv[1:]
     assert "exec" in args
@@ -51,7 +56,7 @@ for line in sys.stdin:
     method = request.get("method")
     params = request.get("params", {})
     if method == "initialize":
-        if scenario == "startup-failure":
+        if scenario in ("startup-failure", "fallback-burst"):
             wait_for("startup-release")
             emit({"id": request["id"], "error": {"code": -32603, "message": "Synthetic startup failure"}})
         else:
@@ -74,6 +79,12 @@ for line in sys.stdin:
         })
         if scenario == "crash":
             raise SystemExit(17)
+    elif method == "turn/steer" and scenario == "refuse-steer":
+        emit({"id": request["id"], "error": {"code": -32600, "message": "turn is not steerable right now"}})
+        notify("item/completed", turnId="turn", item={
+            "type": "agentMessage", "id": "answer", "text": '{"reply":"Original answer"}'
+        })
+        notify("turn/completed", turn={"id": "turn", "status": "completed"})
     elif method == "turn/steer":
         assert params["threadId"] == "thread" and params["expectedTurnId"] == "turn"
         steers.append(params["input"][0]["text"])

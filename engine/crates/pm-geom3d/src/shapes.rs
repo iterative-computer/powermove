@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn lathe_counts() {
         let g = lathe_geometry(&[[0.0, -0.5], [0.5, 0.0], [0.0, 0.5]], 12.0);
-        assert_eq!(g.vertex_count(), 13 * 3);
+        assert_eq!(g.positions.len() / 3, 13 * 3);
         assert_eq!(g.indices.len(), 12 * 2 * 6);
     }
 
@@ -407,11 +407,11 @@ mod tests {
         let sq = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let g = extrude_geometry(&sq, 0.5, 0.0);
         // Two lids of two triangles, four walls of two triangles.
-        assert_eq!(g.vertex_count(), (2 * 2 + 4 * 2) * 3);
+        assert_eq!(g.positions.len() / 3, (2 * 2 + 4 * 2) * 3);
         assert_eq!(g.groups.len(), 2);
         assert_eq!(g.groups[0].count, 12);
         let b = extrude_geometry(&sq, 0.5, 0.1);
         // Lids, then (1 + 2·3) wall layers.
-        assert_eq!(b.vertex_count(), (2 * 2 + 4 * 7 * 2) * 3);
+        assert_eq!(b.positions.len() / 3, (2 * 2 + 4 * 7 * 2) * 3);
     }
 }

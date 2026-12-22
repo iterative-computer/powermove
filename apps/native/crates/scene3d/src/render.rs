@@ -10,28 +10,6 @@ pub struct VertexAttributes {
     pub colors: Arc<Vec<[f32; 4]>>,
     pub secondary_uvs: Arc<Vec<[f32; 2]>>,
 }
-/// A legacy image material uses the same 1024² RGBA8 array as imported
-/// Studio maps. Generated geometry uses Three.js' default flipped image UVs;
-/// imported glTF geometry keeps the image's original row order.
-pub fn material_texture(path: &std::path::Path, flip_y: bool) -> Result<Vec<u8>> {
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|e| Error(format!("Material image: {e}")))?
-        .with_guessed_format()
-        .map_err(|e| Error(format!("Material image: {e}")))?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 << 20);
-    reader.limits(limits);
-    let source = reader
-        .decode()
-        .map_err(|e| Error(format!("Material image: {e}")))?
-        .into_rgba8();
-    let mut image =
-        image::imageops::resize(&source, 1024, 1024, image::imageops::FilterType::Triangle);
-    if flip_y {
-        image::imageops::flip_vertical_in_place(&mut image);
-    }
-    Ok(image.into_raw())
-}
 
 pub struct Part {
     pub geometry: Arc<Geometry>,
@@ -350,20 +328,32 @@ pub fn texture_rgba(bytes: &[u8]) -> Result<Arc<Vec<u8>>> {
     type Pixels = HashMap<[u8; 32], std::sync::Weak<Vec<u8>>>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Pixels>> = std::sync::OnceLock::new();
     let key: [u8; 32] = Sha256::digest(bytes).into();
-    let mut cache = CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| Error("Map image cache poisoned".into()))?;
-    if let Some(pixels) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
-        return Ok(pixels);
+    {
+        let cache = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| Error("Map image cache poisoned".into()))?;
+        if let Some(pixels) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(pixels);
+        }
     }
     let image = image::load_from_memory(bytes)
         .map_err(|e| Error(format!("Material image: {e}")))?
         .into_rgba8();
-    let pixels = Arc::new(
+    let raw = if image.width() == 1024 && image.height() == 1024 {
+        image.into_raw()
+    } else {
         image::imageops::resize(&image, 1024, 1024, image::imageops::FilterType::Triangle)
-            .into_raw(),
-    );
+            .into_raw()
+    };
+    let pixels = Arc::new(raw);
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| Error("Map image cache poisoned".into()))?;
+    if let Some(existing) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
+        return Ok(existing);
+    }
     cache.retain(|_, pixels| pixels.strong_count() > 0);
     cache.insert(key, Arc::downgrade(&pixels));
     Ok(pixels)

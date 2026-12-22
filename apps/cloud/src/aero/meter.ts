@@ -25,9 +25,10 @@ import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
 import { available, exhausted, lockBalance, refusal, repayExtra, spendingPeriod } from '../billing/ledger';
 import { type AeroModel, type Metered, modelById } from './catalogue';
-import { type Pricing, ceilingRates, cost } from './pricing';
+import { type Pricing, ceilingRates, cost, priced } from './pricing';
 import type { Emit } from '../telemetry';
 import type { Fetch } from './providers';
+import { audioAdjustment } from './audio';
 import { imageTokens } from './images';
 import { V2Error } from '../v2-error';
 
@@ -48,10 +49,9 @@ export type Source = 'reported' | 'hold' | 'none';
 type Usage = Metered & { reasoning: number };
 
 /** An upper bound on the provider request's input tokens: one token per UTF-8 byte of the whole request as sent
-    (every token of a byte-level tokenizer covers at least one byte), plus the provider's prompt overhead. The one
-    exception is a real image part of a message (where the provider reads pixels, not bytes): its base64 counts at
-    a bound from its pixel size instead. Anything image-shaped elsewhere (a tool schema, say) is text and counts
-    byte for byte. Documents are refused before they get here. */
+    (every token of a byte-level tokenizer covers at least one byte), plus the provider's prompt overhead. For media parts,
+    bound images by their pixel size and inline PCM by its duration. Media-shaped text elsewhere in the request
+    (such as a tool schema) counts byte for byte. Documents are refused before they get here. */
 export function inputBound(provider: 'openai' | 'anthropic', body: Record<string, any>): number {
   let bound = new TextEncoder().encode(JSON.stringify(body)).length + promptOverhead(provider, body);
   const image = (part: any) => {
@@ -67,6 +67,18 @@ export function inputBound(provider: 'openai' | 'anthropic', body: Record<string
   };
   const messages: any[] = provider === 'anthropic' ? (Array.isArray(body.messages) ? body.messages : []) : (Array.isArray(body.input) ? body.input : []);
   for (const message of messages) {
+    if (provider === 'openai' && message?.type === 'function_call_output' && Array.isArray(message.output)) {
+      for (const part of message.output) bound += audioAdjustment(part);
+    }
+    if (provider === 'openai' && message?.type === 'video_read_call_output' && typeof message.output === 'object') {
+      for (const frame of message.output?.frames ?? []) image({ type: 'input_image', image_url: frame.image_url });
+      // The adapter alone builds these mono 16 kHz WAVs from validated PCM.
+      const url = message.output?.audio?.audio_url;
+      if (typeof url === 'string' && url.startsWith('data:audio/wav;base64,')) {
+        const chars = url.length - 'data:audio/wav;base64,'.length;
+        bound += 20 * (1 + Math.ceil(chars * 0.75 / 32000)) - chars;
+      }
+    }
     if (!Array.isArray(message?.content)) continue;
     for (const part of message.content) {
       image(part);
@@ -170,6 +182,9 @@ export class Meter {
   private saving: Promise<void> = Promise.resolve();
   broken: unknown = null;
   private readonly upstream: Fetch;
+  providerStatus?: number;
+  retryAfter?: number;
+  insufficientBalance = false;
 
   constructor(private readonly options: MeterOptions) {
     this.upstream = options.fetch ?? ((input, init) => fetch(input, init));
@@ -215,9 +230,17 @@ export class Meter {
       if (this.cancelled) { this.stage = 'cancelled'; await this.save({ call: this.call, stage: this.stage }); throw new V2Error(503, 'upstream_timeout'); }
       this.stage = 'dispatched';
       await this.save({ call: this.call, stage: this.stage });
+      if (this.cancelled) {
+        this.stage = 'cancelled';
+        await this.save({ stage: this.stage });
+        throw new V2Error(503, 'upstream_timeout');
+      }
     } catch (error) { this.admit.reject(error); throw error; } finally { done(); }
     this.admit.resolve();
     const response = await this.upstream(input, { ...init, body: sent });
+    this.providerStatus = response.status;
+    const delay = Number(response.headers.get('retry-after'));
+    if (Number.isFinite(delay) && delay > 0) this.retryAfter = Math.ceil(delay);
     this.stage = response.ok ? 'opened' : definitiveRefusal(response.status) ? 'refused' : 'dispatched';
     await this.save({ stage: this.stage });
     return response;
@@ -236,7 +259,7 @@ export class Meter {
     const { model, requestedMax, userId, data } = this.options;
     const desired = Math.min(requestedMax ?? model.maxOutput, model.maxOutput);
     const floor = Math.min(MIN_OUTPUT, desired);
-    const bound = inputBound(model.provider, body);
+    const bound = Math.min(inputBound(model.provider, body), model.context);
     const rates = ceilingRates(this.options.pricing, model, bound);
     await data.tx(async (tx) => {
       // Under the account's lock (which period changes take too), the period by the database clock.
@@ -257,7 +280,10 @@ export class Meter {
       const pools = await available(tx, userId, now.period, this.options.pricing.creditNanoUsd);
       const { planNano, extraNano } = pools;
       const cap = Math.min(desired, Math.floor((planNano + extraNano - bound * rates.input) / rates.output));
-      if (cap < floor) throw new V2Error(402, exhausted(pools));
+      if (cap < floor) {
+        this.insufficientBalance = planNano + extraNano > 0 && exhausted(pools) === 'credits_exhausted';
+        throw new V2Error(402, exhausted(pools));
+      }
       const hold = bound * rates.input + cap * rates.output;
       // Plan credits first; extra usage covers only what they can't.
       const fromExtra = Math.max(0, hold - planNano);
@@ -348,7 +374,10 @@ export async function settleStored(store: CallStore, data: Data, pricing: Pricin
   const model = modelById(call.model)!;
   const [stage, final, sdk] = await Promise.all([store.get<Stage>('stage'), store.get<Usage>('final'), store.get<Usage>('sdk')]);
   let settlement: Settlement;
-  if (stage === 'complete' && final) {
+  if (stage === 'complete' && final && !priced(pricing, model)) {
+    // Its price left the pricing while it ran: it is billed its hold, the most it could cost.
+    settlement = { source: 'hold', usage: ZERO, nanoUsd: call.holdNano, fresh: 0, estimated: true };
+  } else if (stage === 'complete' && final) {
     // Complete: the SDK's converted usage when it came (the converters the tests check), else the raw report. The
     // hold bounds the input by its bytes and the output by its cap, so the report can't pass it; a spend that
     // would is still held to it (a period never passes its grant) and logged.

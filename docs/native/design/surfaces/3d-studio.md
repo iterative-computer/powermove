@@ -1,8 +1,8 @@
 # 3D Studio
 
 Row S098. Grammar: [README](README.md) §1–5. Source: `origin/feat/na-3d-source`,
-ported to Rust per the owner decision of 2026-11-04. Files: `docs/3d-studio-redesign.md`,
-`apps/desktop/docs/STUDIO.md`, `E/layers-3d/{LayerInspector,SceneField}.svelte`,
+ported to Rust per the owner decision of 2026-11-04. Renderer:
+[3d-studio-redesign.md](../../../3d-studio-redesign.md). Files: `E/layers-3d/{LayerInspector,SceneField}.svelte`,
 `E/layers-3d/{scene-model,scene-actions}.ts`,
 `E/viewer/{GizmoToolbar.svelte,light-panel.ts,viewer-chrome.ts}`, the Studio pill in
 `E/viewer/viewer.ts`, and `core/scene3d/{gizmo,navigation,light-tool,migration}.ts`.
@@ -12,15 +12,14 @@ beyond Fast and Quality, and no second app. It replaces every older 3D surface.
 
 The target is the Apple-style product launch film: one object on a clean ground under
 soft light, with a slow, exact camera. The tools have to feel like that film looks.
-What's below refines what the source already does. Where the redesign proposal
-describes something the source didn't build, the source wins, and §12 lists the gaps.
+What's below refines what the source already does; §12 lists the gaps.
 
 ## 1. Rules for this family
 
 | Rule | Spec |
 |---|---|
 | Quiet at rest | A 3D composition adds almost nothing to the 2D editor (owner decision, 2026-11-13): no 3D toolbar, no camera inset, no lighting panel. The status capsule shows only while it has news; `View camera` only while looking around |
-| Exact under the hand | Handles draw on the frame they're pressed and never wait for the renderer. The engine answers picks and projected points; the host draws every handle (`docs/3d-studio-redesign.md` §4.1a) |
+| Exact under the hand | Handles draw on the frame they're pressed and never wait for the renderer. The engine answers picks and projected points; the host draws every handle |
 | One colour language | Accent is selection. Axis colours are data. Material swatches and light colours are content. Nothing else in this family has colour |
 | Numbers stay put | Values are the inspector's tabular wells. No value floats beside the pointer |
 | One gesture, one Undo | Every drag, slider pull, finish, shot and import is one undo step with the name listed here |

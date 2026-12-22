@@ -212,7 +212,7 @@ fn create_edit_save_close_reopen_and_undo_after_rollback() {
     )
     .unwrap();
     let mut ui = k.state().ui["P"].clone();
-    ui.timeline = parse(r#"{"pps":140,"scrollT":2,"graph":true}"#).unwrap();
+    ui.timeline = std::sync::Arc::new(parse(r#"{"pps":140,"scrollT":2,"graph":true}"#).unwrap());
     ui.transport = parse(r#"{"time":1.25,"playing":false}"#).unwrap();
     k.state_transaction(state(vec![StateOp::Ui {
         project: "P".into(),
@@ -8117,6 +8117,23 @@ fn delete_forever_empty_trash_and_two_week_expiry_archive_rows_and_keep_slots() 
         panic!()
     };
     assert!(store.projects().unwrap().is_empty());
-    let summary = store.summary().unwrap();
-    assert_eq!(summary.orphan_slots, 0, "archived slots are accounted for");
+    let listed: std::collections::BTreeSet<String> = store
+        .archived()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    let orphans = store
+        .keys()
+        .unwrap()
+        .into_iter()
+        .filter(|k| {
+            matches!(
+                k,
+                pm_kernel::library::StoreKey::Dynamic { prefix, id }
+                    if prefix == "project" && !listed.contains(id)
+            )
+        })
+        .count();
+    assert_eq!(orphans, 0, "archived slots are accounted for");
 }

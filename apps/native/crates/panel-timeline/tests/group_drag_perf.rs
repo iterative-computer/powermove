@@ -90,7 +90,7 @@ fn run(legacy: bool, snapping: bool) -> Value {
             .index
             .layers
             .iter()
-            .flat_map(|l| &l.channels)
+            .flat_map(|l| l.channels())
             .map(|c| c.keys.len())
             .sum::<usize>(),
         831

@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 /* Selection state — small, id-only, safe as deep $state. */
 import type { Selection } from '../runtime/ports';
 

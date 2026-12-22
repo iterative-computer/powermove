@@ -28,6 +28,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("libfx_core_runtime.zig");
+const journal_events = @import("core/agent/runtime/journal.zig");
 const panic_context = @import("core/shared/panic_context.zig");
 const host_tool_bridge = @import("core/tooling/host_tool_bridge.zig");
 const tool_dispatch = @import("core/tooling/tool_dispatch.zig");
@@ -1396,14 +1397,16 @@ const Runtime = struct {
     /// Copies `bytes` into the inbound attachment table under a new id
     /// (`id_out`), for the frame the caller sends next. A host call; the
     /// caller holds `lock`.
-    fn attach(self: *Runtime, bytes: []const u8, id_out: *u32) Status {
-        if (bytes.len > core.max_attachment_bytes) return FX_E_TOO_LARGE;
+    fn attach(self: *Runtime, bytes: []const u8, id_out: *u32, opening: bool) Status {
+        const single = if (opening) journal_events.max_load_bytes else core.max_attachment_bytes;
+        const total = if (opening) journal_events.max_load_bytes + journal_events.max_snapshot_bytes else core.max_inbound_attachment_bytes;
+        if (bytes.len > single) return FX_E_TOO_LARGE;
         const table = &self.attachments;
         const got = hostLock(self, &table.mutex);
         if (got != .locked) return acquireStatus(got);
         defer table.mutex.unlock(io_mod.getIo());
         if (table.inbound.count() >= core.max_inbound_attachments or
-            bytes.len > core.max_inbound_attachment_bytes - table.inbound_bytes) return FX_E_TOO_LARGE;
+            bytes.len > total -| table.inbound_bytes) return FX_E_TOO_LARGE;
         var id = self.next_attachment;
         while (table.inbound.contains(id)) id = if (id == std.math.maxInt(u32)) 1 else id + 1;
         const owned = alloc_c.dupe(u8, bytes) catch return FX_E_OOM;
@@ -3118,7 +3121,7 @@ fn sessionOpenBody(runtime: ?*Runtime, a: anytype) Status {
     if (!self.journaled and (journal.len > 0 or checkpoint.len > 0 or args.flags != 0)) return FX_E_INVALID;
     const windowed = args.image_window_images != 0 or args.image_window_bytes != 0;
     if (windowed and args.flags & FX_OPEN_IMAGE_STORE == 0) return FX_E_INVALID;
-    if (journal.len > core.agent_checkpoint.max_checkpoint_bytes or checkpoint.len > core.agent_checkpoint.max_checkpoint_bytes) return FX_E_TOO_LARGE;
+    if (journal.len > journal_events.max_load_bytes or checkpoint.len > journal_events.max_snapshot_bytes) return FX_E_TOO_LARGE;
     if (self.session == .opening or self.session == .open) return FX_E_STATE;
     // The journal and the checkpoint cross as raw bytes beside the frame.
     var attachments: Attachments = .{};
@@ -3194,7 +3197,7 @@ fn journalOpenParams(self: *Runtime, journal: []const u8, checkpoint: []const u8
     for (parts) |part| {
         if (part[1].len == 0) continue;
         var id: u32 = 0;
-        switch (self.attach(part[1], &id)) {
+        switch (self.attach(part[1], &id, true)) {
             FX_OK => {},
             FX_E_TOO_LARGE => return error.TooLarge,
             FX_E_OOM => return error.OutOfMemory,
@@ -3247,7 +3250,7 @@ fn stageBody(runtime: ?*Runtime, a: anytype) Status {
     if (!built) return FX_E_OOM;
     for (list, 0..) |item, index| {
         var id: u32 = 0;
-        status = self.attach(item.bytes.slice().?, &id);
+        status = self.attach(item.bytes.slice().?, &id, false);
         if (status != FX_OK) {
             self.dropAttachments(attachments.slice());
             return status;
@@ -3325,7 +3328,7 @@ fn promptBody(runtime: ?*Runtime, args: PromptArgs) Status {
     // Images cross raw beside the frame (P-IMAGES); an image store names them.
     for (images, 0..) |image, index| {
         var attachment: u32 = 0;
-        status = self.attach(image.data.slice().?, &attachment);
+        status = self.attach(image.data.slice().?, &attachment, false);
         if (status != FX_OK) {
             self.dropAttachments(attachments.slice());
             return status;

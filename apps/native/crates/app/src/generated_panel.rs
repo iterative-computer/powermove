@@ -448,11 +448,6 @@ const BUILD_ROW: f32 = 32.;
 const BUILD_HEADER: f32 = 42.;
 const BUILD_INSET: f32 = 16.;
 
-fn slot_surface(t: &pm_design::Tokens, build: Option<&panel_build::State>) -> u32 {
-    let _ = build;
-    t.colors.panel
-}
-
 fn ground(t: &pm_design::Tokens, _build: Option<&panel_build::State>) -> Div {
     div()
         .absolute()
@@ -714,12 +709,6 @@ fn find_layer(
     }
     None
 }
-const LAYER_KEYS: [(&str, &str); 4] = [
-    ("visible", "on"),
-    ("locked", "lock"),
-    ("duration", "dur"),
-    ("motionBlur", "mblur"),
-];
 /// The control's current value, else its `def`; `Err` says why it can't be edited.
 fn value(v: &Controller, def: &Value, control: &Value) -> Result<Value, &'static str> {
     let fallback = control["def"].clone();
@@ -771,11 +760,7 @@ fn value(v: &Controller, def: &Value, control: &Value) -> Result<Value, &'static
                 return Ok(or(&l["d"][key]));
             }
             if let Some(key) = path.strip_prefix("layer.") {
-                let key = LAYER_KEYS
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map_or(key, |(_, s)| s);
-                return Ok(or(&l[key]));
+                return Ok(or(&l[pm_kernel::model::layer_storage_key(key)]));
             }
             match path
                 .strip_prefix("properties.")

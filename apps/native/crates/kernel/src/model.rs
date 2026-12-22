@@ -32,6 +32,17 @@ impl LayerLoc {
     }
 }
 
+/// Maps a public layer field name to its canonical document storage key.
+pub fn layer_storage_key(field: &str) -> &str {
+    match field {
+        "duration" => "dur",
+        "visible" => "on",
+        "locked" => "lock",
+        "motionBlur" => "mblur",
+        other => other,
+    }
+}
+
 /// The patch path of a composition (`[]` for the anonymous root one).
 pub fn comp_path(comp_id: Option<&str>) -> Vec<PathPart> {
     match comp_id {
@@ -707,7 +718,16 @@ pub fn layer_ids(root: &Node, comp_id: Option<&str>) -> std::collections::HashSe
 /// value that is already canonical is returned unchanged
 /// (`canonical_project` is not idempotent: it would replace the open
 /// composition with an empty one).
-pub fn to_canonical(mut project: pm_model::Value) -> pm_model::Value {
+pub fn to_canonical(project: pm_model::Value) -> pm_model::Value {
+    let mut project = to_canonical_without_key_ids(project);
+    name_keys_without_ids(&mut project);
+    project
+}
+
+/// Canonicalizes composition structure without yet naming keyless keyframes
+/// (used when vector migration runs immediately afterward, avoiding two full
+/// tree walks).
+pub(crate) fn to_canonical_without_key_ids(mut project: pm_model::Value) -> pm_model::Value {
     use pm_model::Value;
     // The stored active composition lives in the top-level fields. A legacy
     // null or invalid alternate-composition map must not strand those rows.
@@ -733,16 +753,13 @@ pub fn to_canonical(mut project: pm_model::Value) -> pm_model::Value {
         }
         _ => false,
     };
-    let mut project = if already {
+    if already {
         project
     } else {
         pm_model::canonical::canonical_project(project)
-    };
-    name_keys_without_ids(&mut project);
-    project
+    }
 }
 
-// ── keys stored without ids ────────────────────────────────────────────────
 //
 // v1.2.0 stores a shape path's vertex keys without the `i` every other key
 // has. When a project is read, such a key is given an id derived from its
@@ -963,7 +980,11 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
     fn walk(v: &mut Value, comp: &str, layer: &str, path: &mut String) {
         match v {
             Value::Object(m) => {
-                if let Some(Value::Array(keys)) = m.get_mut("kf") {
+                if let Some(Value::Array(keys)) = m.get_mut("kf")
+                    && keys
+                        .iter()
+                        .any(|k| matches!(k, Value::Object(o) if o.get("i").is_none()))
+                {
                     let mut taken: std::collections::HashSet<String> = keys
                         .iter()
                         .filter_map(|k| k.get("i").and_then(Value::as_str).map(str::to_owned))
@@ -979,20 +1000,28 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
                     }
                 }
                 for (name, child) in m.iter_mut() {
-                    if name.as_bytes() == b"kf" {
+                    if name.as_bytes() == b"kf"
+                        || !matches!(child, Value::Object(_) | Value::Array(_))
+                    {
                         continue;
                     }
                     let len = path.len();
                     if !path.is_empty() {
                         path.push('.');
                     }
-                    path.push_str(&name.to_string_lossy());
+                    match name.as_str() {
+                        Some(s) => path.push_str(s),
+                        None => path.push_str(&name.to_string_lossy()),
+                    }
                     walk(child, comp, layer, path);
                     path.truncate(len);
                 }
             }
             Value::Array(items) => {
                 for (i, child) in items.iter_mut().enumerate() {
+                    if !matches!(child, Value::Object(_) | Value::Array(_)) {
+                        continue;
+                    }
                     let len = path.len();
                     // A record is named by its id: the path stays the same
                     // when a sibling is added or removed before it.
@@ -1012,17 +1041,27 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
         }
     }
     fn layers(list: Option<&mut Value>, comp: &str) {
-        for layer in list
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            let id = layer
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            walk(layer, comp, &id, &mut String::new());
+        let Some(items) = list.and_then(Value::as_array_mut) else {
+            return;
+        };
+        if items.len() >= 16 {
+            pm_model::parallel::for_each_mut(items, |layer| {
+                let id = layer
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                walk(layer, comp, &id, &mut String::new());
+            });
+        } else {
+            for layer in items {
+                let id = layer
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                walk(layer, comp, &id, &mut String::new());
+            }
         }
     }
     let Some(root) = project.as_object_mut() else {

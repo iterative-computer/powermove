@@ -24,9 +24,6 @@ use pm_protocol::common::{HostMicros, PlaybackRate, Seq, TICKS_PER_SECOND, TickR
 /// the first refresh its first new frame can make (`Thread::start_time`).
 pub const PREROLL_US: i64 = 50_000;
 
-/// Samples go out at least this often while playing (contract 6: 4 a second).
-pub const SAMPLE_INTERVAL_US: i64 = 250_000;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransportClock {
     epoch: u32,
@@ -70,11 +67,6 @@ impl TransportClock {
             device: (0, 48_000),
             around: None,
         }
-    }
-
-    /// A new frame grid (the composition's rate changed).
-    pub fn set_frame_ticks(&mut self, frame_ticks: i64) {
-        self.frame = frame_ticks.max(1);
     }
 
     /// Where host-clock runs stop (`None`: they do not).
@@ -264,6 +256,7 @@ impl TransportClock {
     }
 
     /// Host µs at which a playing run enters its loop, when it will.
+    #[cfg(test)]
     pub fn loop_entry_at(&self) -> Option<f64> {
         let range = self.loop_range.filter(|r| r.is_valid())?;
         if !self.is_playing() || self.run_start >= range.end.get() || self.rate.num < 0 {

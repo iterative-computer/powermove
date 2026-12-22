@@ -1145,10 +1145,6 @@ impl Mixer {
         }
     }
 
-    pub fn cache(&self) -> &Arc<SourceCache> {
-        &self.cache
-    }
-
     pub fn graph(&self) -> &Arc<MixGraph> {
         &self.graph
     }
@@ -1606,11 +1602,6 @@ impl Mixer {
         })
     }
 
-    /// Whether a retune glide is in progress.
-    pub fn is_gliding(&self) -> bool {
-        !self.outgoing.is_empty()
-    }
-
     fn install(&mut self, doc: Arc<Document>, graph: Arc<MixGraph>) {
         // Project updates cancel the detached jobs. Installed histories
         // belong to the audible mixes and were released from their entries
@@ -1759,13 +1750,6 @@ impl Mixer {
                 .collect(),
             master_loudness: self.master_loudness.reading(),
         }
-    }
-
-    pub fn reset_meters(&mut self) {
-        for t in &mut self.taps {
-            t.clear();
-        }
-        self.master_tap.clear();
     }
 
     /// Mixes project samples `[start, start + frames)` into `out` (one
@@ -4733,7 +4717,7 @@ mod prepared_tests {
         };
         let mut actual = vec![vec![]; 2];
         let mut expected = vec![vec![]; 2];
-        let mut reference = StretchRun::new(2, 48_000, producer.key());
+        let mut reference = StretchRun::new(2, 48_000, 0);
         assert!(
             producer
                 .render(at, 256, &mut map, &mut read, &mut actual)
@@ -4820,7 +4804,7 @@ mod prepared_tests {
         };
         let mut actual = vec![vec![]; 2];
         let mut expected = vec![vec![]; 2];
-        let mut reference = StretchRun::new(2, 48_000, producer.key());
+        let mut reference = StretchRun::new(2, 48_000, 0);
         assert!(
             producer
                 .render(at, 256, &mut map, &mut read, &mut actual)

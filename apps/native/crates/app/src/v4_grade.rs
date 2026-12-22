@@ -10,7 +10,7 @@ use gpui::{
 };
 use pm_shell::ease;
 use pm_shell::grade::{self, Curve, Graph, Look};
-use pm_surface::{Id, events::EventDetail};
+use pm_surface::Id;
 use serde_json::json;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -68,13 +68,15 @@ pub(super) enum GradeDrag {
         neutral: f64,
         live: f64,
     },
-    /// An easing curve's handle (0 outgoing, 1 incoming) under the pointer.
+    /// An easing curve's handle (0 outgoing, 1 incoming).
     Ease {
         graph: ease::Graph,
         knob: usize,
         /// The handle where the press began, and where the pointer pressed.
         from: (f64, f64),
         at: Point<Pixels>,
+        motion: crate::infinite_drag::HandleMotion,
+        _activation: gpui::Subscription,
         /// The curve as the hand has it now.
         live: [f64; 4],
     },
@@ -403,7 +405,7 @@ impl SurfaceView {
     /// A press on a grading control: a wheel's puck moves from where it is;
     /// a curve's point under the pointer moves, or a press on the graph adds
     /// one there. A double-click returns the control to neutral.
-    pub(super) fn grade_press(&mut self, id: Id, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    pub(super) fn grade_press(&mut self, id: Id, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(node) = self.prepared.node(id) else {
             return;
         };
@@ -448,6 +450,12 @@ impl SurfaceView {
                     knob,
                     from: (shown[knob * 2], shown[knob * 2 + 1]),
                     at: event.position,
+                    motion: crate::infinite_drag::HandleMotion::begin(event.position),
+                    _activation: cx.observe_window_activation(window, |view, window, cx| {
+                        if !window.is_window_active() {
+                            view.scrub_release(false, cx);
+                        }
+                    }),
                     live: shown,
                 }),
                 grade_original: None,
@@ -709,13 +717,14 @@ impl SurfaceView {
                     knob,
                     from,
                     at,
+                    motion,
                     live,
                     ..
                 }),
             ..
         }) = self.scrub.as_mut()
         {
-            let here = graph.to_value(event.position);
+            let here = graph.to_value(motion.sample(event.position));
             let pressed = graph.to_value(*at);
             let fine = if event.modifiers.alt { 0.1 } else { 1. };
             let (x, y) = ease::place(

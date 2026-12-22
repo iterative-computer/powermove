@@ -146,7 +146,15 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
         {
             continue;
         }
-        let data = schema::layer_data(role, l["d"]["data"].clone())?;
+        let data = if l["d"]
+            .get("_pm_normalized")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            l["d"]["data"].clone()
+        } else {
+            schema::layer_data(role, l["d"]["data"].clone())?
+        };
         let mut trans = json!({});
         for (alias, path) in schema::TRANSFORMS {
             let fallback = schema::channel(json!(if alias.starts_with('s') { 100. } else { 0. }));
@@ -1012,64 +1020,6 @@ pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<
         }
     }
     Ok(result)
-}
-/// Depth sharing is bounded by active 2D/styled-group barriers in the supplied
-/// render order. Plain organizational group headers should be omitted by the
-/// renderer, as in the source. Fractional nonzero opacity remains authored data.
-pub fn depth_ids(
-    comp: &Value,
-    render_order: &[Value],
-    layer_id: &str,
-    time: f64,
-    ev: &mut impl WorldEvaluator,
-) -> Result<std::collections::BTreeSet<String>> {
-    let Some(index) = render_order.iter().position(|l| l["id"] == layer_id) else {
-        return fail("3D depth layer is not in the render pass");
-    };
-    let source = comp["layers"]
-        .as_array()
-        .ok_or_else(|| Error("No composition layers".into()))?;
-    let solo = source.iter().any(|l| l["solo"] == true);
-    let mut ids = std::collections::BTreeSet::new();
-    let mut visit = |l: &Value| -> Result<bool> {
-        if !ev.active(l, time)? {
-            return Ok(true);
-        }
-        if matches!(l["type"].as_str(), Some("null" | "audio")) {
-            return Ok(true);
-        }
-        let Some(role) = schema::role(l) else {
-            return Ok(false);
-        };
-        if role == Role::Object {
-            let selected = !solo
-                || l["solo"] == true
-                || source.iter().any(|g| {
-                    g["solo"] == true
-                        && crate::geometry::descendants(l, g["id"].as_str().unwrap_or(""), source)
-                });
-            if selected && ev.opacity(l, time)? > 0. {
-                ids.insert(
-                    l["id"]
-                        .as_str()
-                        .ok_or_else(|| Error("Missing 3D ID".into()))?
-                        .into(),
-                );
-            }
-        }
-        Ok(true)
-    };
-    for l in render_order[..=index].iter().rev() {
-        if !visit(l)? {
-            break;
-        }
-    }
-    for l in &render_order[index + 1..] {
-        if !visit(l)? {
-            break;
-        }
-    }
-    Ok(ids)
 }
 /// Stack ordering for transparent 3D blocks; 2D blocks are left to the normal
 /// compositor's own depth/order policy. Stable ties retain authored layer order.

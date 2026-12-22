@@ -4,55 +4,37 @@ use crate::fixture::{Fixture, tool_error, without_revision};
 use pm_mcp::transport::ToolConnection;
 use serde_json::{Value, json};
 type Check = Result<(), String>;
-pub const TOOLS: &[(&str, &[&str])] = &[
-    ("list_projects", &["A495"]),
-    ("create_project", &["A496", "A498"]),
-    ("open_project", &["A497", "A498"]),
-    ("manage_project", &["A505"]),
-    ("start_session", &["A498", "W030.interleaved", "W030.lock"]),
-    ("finish_session", &["A501", "W033.disconnect"]),
-    ("rollback_changes", &["A531", "W030.interleaved"]),
-    ("get_timeline", &["A503"]),
-    ("select_layers", &["A517", "W046.selection"]),
-    (
+/// Every one refuses calls without a session, outside its allowlist, and after
+/// disconnecting, with the exact message.
+pub fn session_gates() -> Check {
+    for name in [
+        "list_projects",
+        "create_project",
+        "open_project",
+        "manage_project",
+        "start_session",
+        "finish_session",
+        "rollback_changes",
+        "get_timeline",
+        "select_layers",
         "apply_commands",
-        &["W030.atomic", "W030.interleaved", "A529", "W030.lock"],
-    ),
-    ("edit_layer_strips", &["A504"]),
-    ("edit_video", &["A530", "W057.mcp-refusals"]),
-    ("export_captions", &["A550"]),
-    ("manage_media", &["A516"]),
-    ("get_panel_layout", &["A520"]),
-    ("get_3d_scene", &["A508"]),
-    ("validate_effect", &["A532"]),
-    ("save_project", &["A506"]),
-];
-fn scenario(id: &str) -> Check {
-    let case = crate::scenarios::all()
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| format!("missing real tool assertion {id}"))?;
-    (case.run)()
-}
-pub fn check(name: &str) -> Check {
-    let (_, ids) = TOOLS.iter().find(|t| t.0 == name).ok_or("unprobed tool")?;
-    // These are the actual public name/description/input schemas, including the
-    // Studio overlays (get_3d_scene, edit_3d, export_video); source snapshots stay frozen.
-    let expected = crate::main_reference::expected_catalog();
-    assert_eq!(
-        expected["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == name),
-        pm_mcp::catalog::spec(name)
-    );
-    lifecycle(name)?;
-    if ["get_timeline", "get_3d_scene"].contains(&name) {
-        refreshed_baseline(name)?;
+        "edit_layer_strips",
+        "edit_video",
+        "export_captions",
+        "manage_media",
+        "get_panel_layout",
+        "get_3d_scene",
+        "validate_effect",
+        "save_project",
+    ] {
+        lifecycle(name).map_err(|e| format!("{name}: {e}"))?;
     }
-    for id in *ids {
-        scenario(id)?;
+    Ok(())
+}
+/// Reading again after a foreign edit lets the session write.
+pub fn reading_refreshes_the_baseline() -> Check {
+    for name in ["get_timeline", "get_3d_scene"] {
+        refreshed_baseline(name).map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(())
 }
@@ -267,7 +249,7 @@ pub fn utf16_ingress() -> Check {
     let mut f = Fixture::new()?;
     f.call("finish_session", json!({"commit":true}))?;
     let path = f.scratch.0.join("utf16-input.pmv");
-    let bytes = include_bytes!("../data/fixtures/utf16-media.pmv");
+    let (_, bytes) = crate::fixture::PROJECTS[2];
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
     // The kernel reader independently admits this unchanged public fixture.
     pm_kernel::project_io::open_project(&path, Default::default()).map_err(|e| e.to_string())?;

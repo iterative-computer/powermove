@@ -176,7 +176,7 @@ fn a_header_double_click_folds_a_panel_to_its_header_and_it_is_remembered() {
         .find(|d| d.group.is_some() && l.docks[d.dock].id == "right")
         .unwrap()
         .clone();
-    assert!(l.expand_beside(&divider));
+    assert!(l.expand_beside(&divider, divider.group.map(|i| i + 1)));
     assert!(!l.docks[divider.dock].groups.iter().any(|g| g.collapsed));
 }
 

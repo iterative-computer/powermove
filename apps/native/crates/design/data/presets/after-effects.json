@@ -1,0 +1,98 @@
+{
+  "name": "After Effects",
+  "accent": "#2D8CEB",
+  "theme": {
+    "mode": "dark",
+    "dark_tokens": {
+      "colors.accent": "#2D8CEB",
+      "colors.accent_text": "#5BA8F5",
+      "colors.accent_wash": "#1E3A56",
+      "colors.field": "#1A1A1A",
+      "colors.floating": "#2C2C2C",
+      "colors.focus": "#2D8CEB",
+      "colors.hover": "#2E2E2E",
+      "colors.muted": "#8A8A8A",
+      "colors.panel": "#232323",
+      "colors.panel_secondary": "#1D1D1D",
+      "colors.secondary": "#B0B0B0",
+      "colors.selected_fill": "#323232",
+      "colors.separator": "#383838",
+      "colors.text": "#E0E0E0",
+      "colors.timeline_selected": "#244668",
+      "colors.timeline_selected_hover": "#2D5780",
+      "colors.viewer": "#1D1D1D",
+      "colors.window": "#1D1D1D",
+      "metrics.border": "1",
+      "metrics.control_radius": "2",
+      "metrics.gap": "4",
+      "metrics.inner_radius": "2",
+      "metrics.panel_radius": "4"
+    }
+  },
+  "controls": {
+    "style": {
+      "material": "flat",
+      "shape": "square",
+      "radius": 2,
+      "fill": "#232323",
+      "hoverFill": "#2F2F2F",
+      "activeFill": "#2D8CEB",
+      "selectedFill": "#2D8CEB",
+      "textColor": "#D4D4D4",
+      "activeTextColor": "#FFFFFF",
+      "borderColor": "#383838",
+      "borderWidth": 1,
+      "shadow": false
+    }
+  },
+  "layout": {
+    "version": 1,
+    "workspace": "after-effects",
+    "docks": [
+      {
+        "id": "left",
+        "size": 280,
+        "groups": [{"tabs": ["assets", "layer-effects"], "active": 0}]
+      },
+      {"id": "center", "groups": [{"tabs": ["viewer"], "active": 0}]},
+      {
+        "id": "right",
+        "size": 320,
+        "groups": [
+          {"tabs": ["inspector"], "active": 0},
+          {"tabs": ["fxbrowser", "easing"], "active": 0, "size": 260},
+          {"tabs": ["agent"], "active": 0, "size": 280}
+        ]
+      },
+      {"id": "bottom", "size": 260, "groups": [{"tabs": ["timeline"], "active": 0}]}
+    ],
+    "full_width_bottom": true
+  },
+  "headers": {
+    "agent": {"title": "Agent"},
+    "assets": {"title": "Project"},
+    "easing": {"title": "Graph Editor"},
+    "fxbrowser": {"title": "Effects & Presets"},
+    "inspector": {"title": "Properties / Info"},
+    "layer-effects": {"title": "Effect Controls"},
+    "media": {"title": "Project"},
+    "timeline": {"title": "Timeline"},
+    "viewer": {"title": "Composition"}
+  },
+  "toolbar": {
+    "order": ["tools", "add", "title", "flexibleSpace", "agent", "export", "panelLibrary", "settings"],
+    "tool_segments": ["select", "anchor", "shape", "pen", "text"],
+    "centered": [],
+    "style": "unifiedCompact",
+    "hide_extension_items": true
+  },
+  "bindings": [
+    {"command": "fitView", "keys": ["shift+\\"]},
+    {"command": "prevEdge", "keys": ["alt+up"]},
+    {"command": "nextEdge", "keys": ["alt+down"]},
+    {"command": "prevSelectedEvent", "keys": ["alt+shift+up"]},
+    {"command": "nextSelectedEvent", "keys": ["alt+shift+down"]},
+    {"command": "keyboardShortcuts", "keys": ["cmd+alt+'"]},
+    {"command": "frameLayers", "args": ["fit"], "keys": ["cmd+alt+f"]}
+  ]
+}

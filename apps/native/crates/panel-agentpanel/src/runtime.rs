@@ -7,6 +7,7 @@ use crate::{
 };
 use pm_agents::{
     Event, RunResult,
+    context::Told,
     history::Receipt,
     persistence::Store,
     transport::{Action, Handle},
@@ -20,14 +21,50 @@ struct PendingAction {
     effect: Option<u64>,
     restart: Option<ContinueRun>,
     composer: Option<Effect>,
+    /// A composer direction going in live, as it was sent.
+    direction: Option<Told>,
+    /// A host direction going in live (`steer`).
+    directed: Option<Directed>,
     pending: Receiver<bool>,
     result: Option<bool>,
+}
+/// A direction the host sent a running turn (`steer`): its effect and
+/// message, what was sent, and the composer directions the run had taken
+/// live, which its restart request carried from then on (`Running::live`).
+struct Directed {
+    effect: u64,
+    message: Option<String>,
+    told: Told,
+    carried: Vec<(String, Vec<String>)>,
+}
+/// A batch of host directions that settled: nothing for the run was in
+/// flight any more (`ProviderRuns::take_settled_directions`).
+#[derive(Debug, PartialEq)]
+pub struct SettledDirections {
+    pub run: String,
+    /// The directions in it the person was told to send again: the run took
+    /// none of them, and no restart carried them (`Running::forget`).
+    pub forgotten: Vec<u64>,
+    /// Whether a refusal in it restarted the run in a new process, which
+    /// carries every direction the batch held.
+    pub restarted: bool,
 }
 struct Running {
     target: Target,
     original: String,
-    attachments: Vec<serde_json::Value>,
-    directions: Vec<String>,
+    /// The turn's attachments and directions so far, each with the effect
+    /// that brought it: one is taken back by its effect, never by its words,
+    /// which another direction may repeat.
+    attachments: Vec<(u64, serde_json::Value)>,
+    directions: Vec<(u64, String)>,
+    /// Directions from the composer that went in live since the host last
+    /// restarted or steered the run (`steer`), as they were sent: the
+    /// request the host holds for the turn doesn't carry them.
+    live: Vec<(String, Vec<String>)>,
+    /// Host directions the run answered while others were in flight, with
+    /// whether it took each. Once none is in flight, a refusal among them
+    /// restarts the run, or is forgotten and told (`Running::forget`).
+    batch: Vec<(Directed, bool)>,
     handle: Handle,
     sequence: u64,
     pending: Option<Event>,
@@ -50,10 +87,47 @@ impl Running {
     fn continue_with(&mut self, continuation: ContinueRun) -> Result<()> {
         self.handle = continuation()?;
         self.actions.clear();
+        self.batch.clear();
         self.pending = None;
         self.held = None;
         self.release = false;
         Ok(())
+    }
+    /// A batch whose refusals no restart carried. Each refused direction is
+    /// one the person is told to send again: no later continuation or
+    /// recovery asks it, and its message reads as not delivered. The host's
+    /// copy of the request goes back to before the batch, so what the run
+    /// took of it, and the composer directions its restart would have
+    /// carried, are live again (`live`), in order. Returns the refused
+    /// directions' effects.
+    fn forget(&mut self, panel: &mut Panel, now: u64) -> Vec<u64> {
+        let Some(run) = self.target.run.clone() else {
+            return vec![];
+        };
+        let mut forgotten = vec![];
+        for (directed, took) in std::mem::take(&mut self.batch) {
+            self.live.extend(directed.carried);
+            if took {
+                self.live
+                    .push((directed.told.prompt(), directed.told.images));
+                continue;
+            }
+            self.directions
+                .retain(|(effect, _)| *effect != directed.effect);
+            self.attachments
+                .retain(|(effect, _)| *effect != directed.effect);
+            panel.host_refused_direction(
+                &self.target.thread,
+                &run,
+                directed.message.as_deref(),
+                &directed.told,
+                now,
+            );
+            let _ =
+                panel.restore_failed_send(&self.target.thread, directed.message.as_deref(), None);
+            forgotten.push(directed.effect);
+        }
+        forgotten
     }
 }
 /// What the host may tell the person outside the app (S114): a run was
@@ -85,11 +159,17 @@ pub struct ProviderRuns {
     notices: Vec<Notice>,
     finalizing: Vec<String>,
     completion_gate: bool,
+    /// Provider sessions the runs reported (run, session id), for the host
+    /// to continue in the thread's next run.
+    sessions: Vec<(String, String)>,
+    /// Project notes each run's own tool calls kept, changed or removed
+    /// (run, note ids): its session saw those changes as it made them.
+    memory_writes: Vec<(String, std::collections::BTreeSet<String>)>,
+    /// Host direction batches that settled, for the host to keep or take
+    /// back what it holds of the run's request.
+    settled_directions: Vec<SettledDirections>,
 }
 impl ProviderRuns {
-    pub fn len(&self) -> usize {
-        self.runs.len()
-    }
     pub fn is_empty(&self) -> bool {
         self.runs.is_empty()
     }
@@ -165,10 +245,15 @@ impl ProviderRuns {
                 _ => unreachable!(),
             },
             attachments: match &effect.kind {
-                EffectKind::Send { attachments, .. } => attachments.clone(),
+                EffectKind::Send { attachments, .. } => attachments
+                    .iter()
+                    .map(|attachment| (effect.id, attachment.clone()))
+                    .collect(),
                 _ => vec![],
             },
             directions: vec![],
+            live: vec![],
+            batch: vec![],
             handle,
             sequence: 0,
             pending: None,
@@ -189,6 +274,18 @@ impl ProviderRuns {
     /// Notices since the last call, oldest first.
     pub fn take_notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
+    }
+    /// Provider sessions reported since the last call: (run, session id).
+    pub fn take_sessions(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.sessions)
+    }
+    /// The notes runs' own tool calls changed since the last call: (run, ids).
+    pub fn take_memory_writes(&mut self) -> Vec<(String, std::collections::BTreeSet<String>)> {
+        std::mem::take(&mut self.memory_writes)
+    }
+    /// Host direction batches settled since the last call, oldest first.
+    pub fn take_settled_directions(&mut self) -> Vec<SettledDirections> {
+        std::mem::take(&mut self.settled_directions)
     }
     fn live_mut(&mut self, run: &str) -> Option<&mut Running> {
         self.runs
@@ -264,7 +361,26 @@ impl ProviderRuns {
             running.release = true;
         }
     }
-    /// The run's next turn (a continuation) runs in a new process.
+    /// Directions the run took from the composer live, as they were sent,
+    /// that the request the host holds for its turn doesn't carry: a new
+    /// session for the turn needs them.
+    pub fn live_directions(&self, run: &str) -> Vec<(String, Vec<String>)> {
+        self.runs
+            .iter()
+            .find(|r| r.target.run.as_deref() == Some(run))
+            .map_or_else(Vec::new, |r| r.live.clone())
+    }
+    /// A held turn the host has settled (`complete`), until its completion
+    /// is delivered and saved: its checks are done and its session kept, so
+    /// nothing restarts it.
+    pub fn releasing(&self, run: &str) -> bool {
+        self.runs
+            .iter()
+            .any(|r| r.target.run.as_deref() == Some(run) && r.release)
+    }
+    /// The run's next turn (a continuation) runs in a new process. What it
+    /// says starts a message of its own: the held completion, which would
+    /// have ended the previous one, never arrives.
     pub fn resume(&mut self, run: &str, handle: Handle) -> Result<()> {
         let running = self
             .live_mut(run)
@@ -273,6 +389,10 @@ impl ProviderRuns {
         running.held = None;
         running.release = false;
         running.handle = handle;
+        running.injected.push_back(Event::Trace {
+            run: run.into(),
+            value: serde_json::json!({"kind":"answer-end"}),
+        });
         Ok(())
     }
     /// Queue a host event (task row, progress) on the run's conversation.
@@ -326,8 +446,14 @@ impl ProviderRuns {
                 panel.save(store, now)
             }
             EffectKind::Send { steer: true, .. } => {
-                self.inject(effect.target.run.as_deref().ok_or(Error::Stale)?, Event::Trace { run: effect.target.run.clone().ok_or(Error::Stale)?, value: serde_json::json!({"kind":"answer","text":format!("Your direction could not be delivered: {error}. Please send it again.")}) });
-                if restored {
+                // Its row says it wasn't delivered, one from another thread
+                // (`thread_send`) too; the run's reply never does.
+                let marked = !restored
+                    && effect.message_id().is_some()
+                    && panel
+                        .restore_failed_send(&effect.target.thread, effect.message_id(), None)
+                        .is_ok();
+                if restored || marked {
                     panel.save(store, now)?;
                 }
                 Ok(())
@@ -335,9 +461,10 @@ impl ProviderRuns {
             _ => Ok(()),
         }
     }
-    /// Cancel every unfinished run. Each settles through its usual events.
+    /// Cancel every unfinished run. Each settles through its usual events;
+    /// a turn the host has settled (`releasing`) ends as it finished.
     pub fn cancel_all(&mut self) {
-        for running in self.runs.iter_mut().filter(|r| !r.finished) {
+        for running in self.runs.iter_mut().filter(|r| !r.finished && !r.release) {
             if let Some(run) = running.target.run.clone() {
                 running.actions.retain(|action| action.restart.is_none());
                 if running.held.is_some() {
@@ -362,7 +489,12 @@ impl ProviderRuns {
         let mut next = effect.clone();
         if let EffectKind::Send { attachments, .. } = &mut next.kind {
             let current = std::mem::take(attachments);
-            *attachments = running.attachments.iter().cloned().chain(current).collect();
+            *attachments = running
+                .attachments
+                .iter()
+                .map(|(_, attachment)| attachment.clone())
+                .chain(current)
+                .collect();
         }
         Ok(next)
     }
@@ -378,7 +510,7 @@ impl ProviderRuns {
             running
                 .directions
                 .iter()
-                .map(String::as_str)
+                .map(|(_, direction)| direction.as_str())
                 .chain(std::iter::once(direction))
                 .collect::<Vec<_>>()
                 .join("\n\n")
@@ -386,16 +518,17 @@ impl ProviderRuns {
     }
     /// Dispatch staged input and keep a restart available if the process has
     /// already closed its input. The host prepares files exactly as for Send.
+    /// True when the turn restarted in a new process: what the host held of
+    /// the turn it replaced is dropped.
     pub fn steer(
         &mut self,
         panel: &mut Panel,
         store: &mut impl Store,
         effect: &Effect,
         now: u64,
-        prompt: String,
-        images: Vec<String>,
+        told: Told,
         restart: ContinueRun,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         Self::validate(panel, &effect.target)?;
         let running = self
             .runs
@@ -410,47 +543,87 @@ impl ProviderRuns {
         {
             return Err(Error::Busy);
         }
-        panel.save(store, now)?;
-        let direction = match &effect.kind {
-            EffectKind::Send { text, .. } => text.clone(),
+        let (text, attachments) = match &effect.kind {
+            EffectKind::Send {
+                text, attachments, ..
+            } => (text.clone(), attachments.clone()),
             _ => return Err(Error::Invalid("steering effect")),
         };
-        if !running.handle.supports_live_steering() || running.held.is_some() {
-            running.continue_with(restart)?;
-        } else {
-            match running.handle.send_checked(Action::Steer {
-                run: effect.target.run.clone().ok_or(Error::Stale)?,
-                prompt,
-                images,
-            }) {
-                Ok(pending) => running.actions.push_back(PendingAction {
-                    effect: None,
-                    pending,
-                    result: None,
-                    restart: Some(restart),
-                    composer: None,
-                }),
-                Err(TrySendError::Full(_)) => return Err(Error::Busy),
-                Err(TrySendError::Disconnected(_)) => running.continue_with(restart)?,
+        let run = effect.target.run.clone().ok_or(Error::Stale)?;
+        let thread = &effect.target.thread;
+        // Saved before it goes in, its message settled in the same save, so
+        // however soon the app stops, the message reads as sent and a
+        // recovery asks it. Taken back, its message failed, if it can't go
+        // in, or once the person is told to send it again (`Running::forget`).
+        let message = effect.message_id();
+        if message.is_some() {
+            panel.settle_direction(effect, now)?;
+        }
+        panel.host_accepted_direction(thread, &run, message, &told, now);
+        let sent = panel.save(store, now).and_then(|()| {
+            if !running.handle.supports_live_steering() || running.held.is_some() {
+                return running.continue_with(restart).map(|()| None);
             }
+            match running.handle.send_checked(Action::Steer {
+                run: run.clone(),
+                prompt: told.prompt(),
+                images: told.images.clone(),
+            }) {
+                Ok(pending) => Ok(Some((pending, restart))),
+                Err(TrySendError::Full(_)) => Err(Error::Busy),
+                Err(TrySendError::Disconnected(_)) => running.continue_with(restart).map(|()| None),
+            }
+        });
+        let waiting = match sent {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                panel.host_refused_direction(thread, &run, message, &told, now);
+                let _ = panel.restore_failed_send(thread, message, effect.composer_submission());
+                let _ = panel.save(store, now);
+                return Err(error);
+            }
+        };
+        let restarted = waiting.is_none();
+        if restarted {
+            panel.host_settled_directions(thread, &run, now);
         }
-        if let EffectKind::Send { attachments, .. } = &effect.kind {
-            running.attachments.extend(attachments.clone());
+        // What the run took live so far, its restart request carries now.
+        let carried = std::mem::take(&mut running.live);
+        if let Some((pending, restart)) = waiting {
+            running.actions.push_back(PendingAction {
+                effect: None,
+                pending,
+                result: None,
+                restart: Some(restart),
+                composer: None,
+                direction: None,
+                directed: Some(Directed {
+                    effect: effect.id,
+                    message: message.map(str::to_owned),
+                    told,
+                    carried,
+                }),
+            });
         }
-        running.directions.push(direction);
+        running
+            .attachments
+            .extend(attachments.into_iter().map(|attachment| (effect.id, attachment)));
+        running.directions.push((effect.id, text));
         self.ended
             .retain(|(run, _)| Some(run) != effect.target.run.as_ref());
-        Ok(())
+        self.finalizing
+            .retain(|run| Some(run) != effect.target.run.as_ref());
+        Ok(restarted)
     }
     /// A panel direction either reaches the live turn or becomes the next
     /// queued turn. Unlike orchestration, it never restarts the active turn.
     pub fn steer_live(
         &mut self,
         panel: &mut Panel,
+        store: &mut impl Store,
         effect: &Effect,
         now: u64,
-        prompt: String,
-        images: Vec<String>,
+        told: Told,
     ) -> Result<()> {
         if let Some(run) = effect.target.run.as_deref()
             && self.live_steerable(run)
@@ -458,30 +631,54 @@ impl ProviderRuns {
                 .runs
                 .iter_mut()
                 .find(|running| running.target == effect.target)
-            && let Ok(pending) = running.handle.send_checked(Action::Steer {
-                run: run.into(),
-                prompt,
-                images,
-            })
         {
-            running.actions.push_back(PendingAction {
-                effect: None,
-                restart: None,
-                composer: Some(effect.clone()),
-                pending,
-                result: None,
+            // Its parts are saved before it goes in, so however soon the app
+            // stops, a recovery asks it and its row reads as sent
+            // (`Panel::load`). Taken back if it can't go in or the run
+            // refuses it.
+            let thread = &effect.target.thread;
+            let message = effect.message_id();
+            panel.host_accepted_direction(thread, run, message, &told, now);
+            let sent = panel.save(store, now).and_then(|()| {
+                running
+                    .handle
+                    .send_checked(Action::Steer {
+                        run: run.into(),
+                        prompt: told.prompt(),
+                        images: told.images.clone(),
+                    })
+                    .map_err(|_| Error::Busy)
             });
-            return Ok(());
+            match sent {
+                Ok(pending) => {
+                    running.actions.push_back(PendingAction {
+                        effect: None,
+                        restart: None,
+                        composer: Some(effect.clone()),
+                        direction: Some(told),
+                        directed: None,
+                        pending,
+                        result: None,
+                    });
+                    return Ok(());
+                }
+                Err(_) => panel.host_refused_direction(thread, run, message, &told, now),
+            }
         }
-        panel.queue_direction(effect)?;
+        // Queued is saved at once: whoever sent it is told it waits.
+        panel.queue_direction(effect, now)?;
         panel.defer_save(now);
+        let _ = panel.save(store, now);
         Ok(())
     }
+    /// Whether a word for this run reaches its process now: never once the
+    /// host has settled the turn (`releasing`), its process shut down.
     pub fn live_steerable(&self, run: &str) -> bool {
         self.runs.iter().any(|running| {
             running.target.run.as_deref() == Some(run)
                 && !running.finished
                 && running.held.is_none()
+                && !running.release
                 && running.actions.is_empty()
                 && running.handle.supports_live_steering()
         })
@@ -542,6 +739,12 @@ impl ProviderRuns {
             return Err(Error::Busy);
         }
         let run = effect.target.run.clone().ok_or(Error::Stale)?;
+        // Settled by the host (its checks passed, its session kept), the
+        // turn ends as it finished: Stop has nothing left to stop.
+        if running.release && matches!(effect.kind, EffectKind::Stop) {
+            panel.acknowledge(effect.id, true)?;
+            return panel.save(store, now);
+        }
         // Waiting for its subagents, the run has no process: Stop settles it.
         if running.held.is_some() {
             if !matches!(effect.kind, EffectKind::Stop) {
@@ -559,6 +762,13 @@ impl ProviderRuns {
         }
         let (action, ack) = match &effect.kind {
             EffectKind::Stop => (Action::Cancel(run), true),
+            EffectKind::ResolveStall { restart } => (
+                Action::ResolveStall {
+                    run,
+                    restart: *restart,
+                },
+                false,
+            ),
             EffectKind::Answer {
                 question,
                 answers,
@@ -604,6 +814,8 @@ impl ProviderRuns {
                     effect: ack.then_some(effect.id),
                     restart: None,
                     composer: effect.has_composer_submission().then(|| effect.clone()),
+                    direction: None,
+                    directed: None,
                     pending,
                     result: None,
                 });
@@ -654,40 +866,83 @@ impl ProviderRuns {
                         *panel = next;
                     }
                     if let Some(effect) = direction {
+                        let run = running.target.run.as_deref().ok_or(Error::Stale)?;
+                        let told = action.direction.take();
                         if accepted {
                             if let EffectKind::Send {
                                 text, attachments, ..
                             } = &effect.kind
                             {
-                                running.directions.push(text.clone());
-                                running.attachments.extend(attachments.clone());
+                                running.directions.push((effect.id, text.clone()));
+                                running.attachments.extend(
+                                    attachments
+                                        .iter()
+                                        .map(|attachment| (effect.id, attachment.clone())),
+                                );
+                                if let Some(told) = told {
+                                    running.live.push((told.prompt(), told.images));
+                                }
                             }
                             panel.settle_direction(effect, now)?;
+                            panel.host_settled_directions(&running.target.thread, run, now);
                         } else {
-                            panel.queue_direction(effect)?;
+                            // Taken back from what a recovery asks, and saved
+                            // at once: it waits to be the thread's next turn.
+                            if let Some(told) = &told {
+                                panel.host_refused_direction(
+                                    &running.target.thread,
+                                    run,
+                                    effect.message_id(),
+                                    told,
+                                    now,
+                                );
+                            }
+                            panel.queue_direction(effect, now)?;
                             panel.defer_save(now);
+                            let _ = panel.save(store, now);
                         }
                     }
                     let handled_direction = direction.is_some();
-                    let restart = running
+                    let (restart, directed) = running
                         .actions
                         .pop_front()
-                        .and_then(|action| action.restart);
+                        .map_or((None, None), |action| (action.restart, action.directed));
+                    let restartable = restart.is_some();
+                    if let Some(directed) = directed {
+                        running.batch.push((directed, accepted));
+                    }
+                    // Once nothing else is in flight, the batch settles. A
+                    // refusal in it reaches the run only by a restart: the
+                    // newest direction's continuation carries every one before
+                    // it, so only that one launches, even one the run took live.
+                    if running.actions.is_empty() && !running.batch.is_empty() {
+                        let run = running.target.run.clone().ok_or(Error::Stale)?;
+                        let mut settled = SettledDirections {
+                            run: run.clone(),
+                            forgotten: vec![],
+                            restarted: false,
+                        };
+                        if running.batch.iter().any(|(_, took)| !took) {
+                            settled.restarted =
+                                restart.is_some_and(|restart| running.continue_with(restart).is_ok());
+                            // Otherwise each one's row reads as not delivered,
+                            // saved at once, for the person to send it again.
+                            if !settled.restarted {
+                                settled.forgotten = running.forget(panel, now);
+                                let _ = panel.save(store, now);
+                            }
+                        }
+                        // What the batch left is the run's: only now does the
+                        // saved request keep just the newest that fit.
+                        panel.host_settled_directions(&running.target.thread, &run, now);
+                        running.batch.clear();
+                        self.settled_directions.push(settled);
+                    }
                     if handled_direction {
                         delivered += 1;
                         continue;
                     }
-                    if !accepted && let Some(restart) = restart {
-                        // A later rejected steer's continuation already includes
-                        // all previous directions. Launch only the latest one.
-                        if running.actions.is_empty()
-                            && let Err(error) = running.continue_with(restart)
-                        {
-                            running.injected.push_back(Event::Trace {
-                                run: running.target.run.clone().ok_or(Error::Stale)?,
-                                value: serde_json::json!({"kind":"answer","text":format!("Your direction could not be delivered: {error}. Please send it again.")}),
-                            });
-                        }
+                    if !accepted && restartable {
                         continue;
                     }
                     if !accepted {
@@ -705,15 +960,14 @@ impl ProviderRuns {
                 }
                 continue;
             }
-            let mut releasing = false;
             if running.pending.is_none() {
                 if let Some(event) = running.injected.pop_front() {
                     running.pending = Some(event);
                 } else if running.held.is_some() {
+                    // Released stays set until the completion is delivered,
+                    // a failed save included (`releasing`).
                     if running.release {
-                        running.release = false;
                         running.pending = running.held.take();
-                        releasing = true;
                     } else {
                         self.cursor += 1;
                         empty += 1;
@@ -735,7 +989,7 @@ impl ProviderRuns {
             }
             if let Some(Event::Completed { result, .. }) = &running.pending
                 && running.orchestrated
-                && !releasing
+                && !running.release
                 && running.held.is_none()
             {
                 // The host decides: deliver, wait for subagents, or continue.
@@ -756,9 +1010,12 @@ impl ProviderRuns {
                     pm_agents::stats::tool_call(&run, &value["itemId"].to_string());
                 }
                 let thread = running.target.thread.clone();
+                // Told once the event is saved: a failed save delivers it again.
+                let (mut notice, mut settled, mut session) = (None, None, None);
+                let mut memory = None;
                 match event {
                     Event::Completed { result, .. } if !running.finished => {
-                        self.notices.push(Notice::Finished {
+                        notice = Some(Notice::Finished {
                             thread,
                             run: run.clone(),
                             stopped: matches!(
@@ -769,11 +1026,24 @@ impl ProviderRuns {
                                 }
                             ),
                         });
-                        self.settled.push((run, result.clone()));
+                        settled = Some((run, result.clone()));
                     }
                     Event::Stopped(reason) if !running.finished => {
-                        self.settled
-                            .push((run, RunResult::failure(reason.clone(), false)));
+                        settled = Some((run, RunResult::failure(reason.clone(), false)));
+                    }
+                    Event::Session { id, .. } => session = Some((run.clone(), id.clone())),
+                    Event::Trace { value, .. } if value["kind"] == "tool-end" => {
+                        let ids: std::collections::BTreeSet<String> = value["effects"]["memory"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|note| note["id"].as_str())
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        if !ids.is_empty() {
+                            memory = Some((run.clone(), ids));
+                        }
                     }
                     Event::Trace { value, .. } if value["kind"] == "question" => {
                         let text = value["questions"]
@@ -782,7 +1052,7 @@ impl ProviderRuns {
                             .and_then(|q| q["question"].as_str())
                             .unwrap_or_default();
                         if let Some(item) = value["itemId"].as_str() {
-                            self.notices.push(Notice::Question {
+                            notice = Some(Notice::Question {
                                 thread,
                                 run,
                                 item: item.into(),
@@ -822,6 +1092,10 @@ impl ProviderRuns {
                 } else {
                     panel.provider_event(store, &running.target.thread, &receipt, now)?;
                 }
+                self.notices.extend(notice);
+                self.settled.extend(settled);
+                self.sessions.extend(session);
+                self.memory_writes.extend(memory);
                 if matches!(
                     event,
                     Event::Trace { .. }
@@ -838,6 +1112,7 @@ impl ProviderRuns {
                 if completed {
                     // App Server stays up after a turn; this run owns the process.
                     running.finished = true;
+                    running.release = false;
                     let _ = running.handle.send(Action::Shutdown);
                 }
                 if stopped {

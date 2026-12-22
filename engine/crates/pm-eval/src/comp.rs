@@ -206,7 +206,7 @@ impl<'d> Comp<'d> {
     pub fn rate(&self) -> Option<IngestRate> {
         *self
             .rate
-            .get_or_init(|| IngestRate::of_composition(&self.node.to_value_shallow_rate()).ok())
+            .get_or_init(|| IngestRate::of_composition(&to_value_shallow_rate(self.node)).ok())
     }
 
     /// `comp.layers`, or no layers when it is not an array.
@@ -375,21 +375,15 @@ pub(crate) fn layer_position(layers: &[Node], layer: &Node) -> Option<usize> {
     (offset < std::mem::size_of_val(layers) && offset.is_multiple_of(size)).then(|| offset / size)
 }
 
-trait RateSource {
-    fn to_value_shallow_rate(&self) -> pm_model::Value;
-}
-
-impl RateSource for Node {
-    /// Only the members `IngestRate::of_composition` reads.
-    fn to_value_shallow_rate(&self) -> pm_model::Value {
-        let mut map = pm_model::Map::new();
-        for key in ["fps", "fpsRational"] {
-            if let Some(v) = self.get(key) {
-                map.insert(key, v.to_value());
-            }
+/// Only the members `IngestRate::of_composition` reads.
+fn to_value_shallow_rate(node: &Node) -> pm_model::Value {
+    let mut map = pm_model::Map::new();
+    for key in ["fps", "fpsRational"] {
+        if let Some(v) = node.get(key) {
+            map.insert(key, v.to_value());
         }
-        pm_model::Value::Object(map)
     }
+    pm_model::Value::Object(map)
 }
 
 /// A layer id as a `Map` key (SameValueZero): strings, numbers, booleans.
@@ -448,7 +442,15 @@ pub struct LayerIndex {
 
 impl LayerIndex {
     pub fn build(layers: &[Node]) -> LayerIndex {
-        let mut index = LayerIndex::default();
+        let cap = layers.len();
+        let mut index = LayerIndex {
+            first: HashMap::with_capacity(cap),
+            last: HashMap::with_capacity(cap),
+            duplicated: std::collections::HashSet::new(),
+            unkeyed: Vec::new(),
+            has_nullish: false,
+            strings: HashMap::with_capacity(cap),
+        };
         for (i, layer) in layers.iter().enumerate() {
             let id = if node::is_nullish(Some(layer)) {
                 index.has_nullish = true;

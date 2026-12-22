@@ -14,9 +14,6 @@ use crate::js;
 /// Radii in the order top-left, top-right, bottom-right, bottom-left.
 pub type CornerRadii = [f64; 4];
 
-/// The iOS app-icon smoothing preset (percent).
-pub const IOS_SMOOTHING: f64 = 60.0;
-
 /// The corner-related fields of shape content, as numbers. Missing fields are
 /// NaN (what `Number(undefined)` gives); a missing per-corner radius is `None`
 /// (`null` or `undefined`, which falls back to the uniform radius).
@@ -366,7 +363,7 @@ mod tests {
 
     #[test]
     fn smoothing_reaches_further_along_the_edges() {
-        let d = content(200.0, 200.0, 40.0, IOS_SMOOTHING);
+        let d = content(200.0, 200.0, 40.0, 60.0);
         assert_eq!(corner_smoothing(&d), 0.6);
         assert!(!is_uniform_circular(&d));
         assert!((corner_inset(&d) - 64.0).abs() < 1e-12);

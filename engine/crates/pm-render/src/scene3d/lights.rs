@@ -6,6 +6,8 @@
 
 use crate::three::materials::LightCounts;
 use crate::three::math::{self, Mat4, Vec3};
+use pm_geom3d::gltf::math as matrix;
+use pm_geom3d::gltf::math::apply;
 
 use super::model::{Light3d, LightKind, Scene3d};
 
@@ -92,7 +94,7 @@ pub struct ShadowView {
 
 impl ShadowView {
     pub fn view(&self) -> Mat4 {
-        math::invert(&self.world)
+        matrix::invert(&self.world)
     }
 }
 
@@ -132,7 +134,14 @@ pub fn views(light: &Light3d) -> Vec<ShadowView> {
             let cy = (t + b) / 2.0;
             vec![ShadowView {
                 world: look(position, light.target, [0.0, 1.0, 0.0]),
-                projection: math::make_orthographic(cx - dx, cx + dx, cy + dy, cy - dy, near, far),
+                projection: pm_geom3d::query::make_orthographic(
+                    cx - dx,
+                    cx + dx,
+                    cy + dy,
+                    cy - dy,
+                    near,
+                    far,
+                ),
                 viewport: [0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE],
                 near,
                 far,
@@ -211,26 +220,15 @@ pub fn shadow_matrix(light: &Light3d) -> Mat4 {
             let Some(v) = v.first() else {
                 return math::IDENTITY;
             };
-            let proj_screen = math::multiply(&v.projection, &v.view());
+            let proj_screen = matrix::multiply(&v.projection, &v.view());
             // `set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1)`
             // (row-major arguments).
             let bias = [
                 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.5, 1.0,
             ];
-            math::multiply(&bias, &proj_screen)
+            matrix::multiply(&bias, &proj_screen)
         }
     }
-}
-
-/// `Vector3.applyMatrix4(m)` (with the perspective divide).
-pub fn apply(m: &Mat4, v: Vec3) -> Vec3 {
-    let (x, y, z) = (v[0], v[1], v[2]);
-    let w = 1.0 / (m[3] * x + m[7] * y + m[11] * z + m[15]);
-    [
-        (m[0] * x + m[4] * y + m[8] * z + m[12]) * w,
-        (m[1] * x + m[5] * y + m[9] * z + m[13]) * w,
-        (m[2] * x + m[6] * y + m[10] * z + m[14]) * w,
-    ]
 }
 
 /// `Matrix4.extractRotation(m)`.
@@ -358,7 +356,7 @@ pub fn uniforms(scene: &Scene3d, state: &LightState, view: &Mat4) -> Vec<(String
                     format!("rectAreaLights[{n}].position"),
                     apply(view, position).to_vec(),
                 ));
-                let rotation = extract_rotation(&math::multiply(view, &l.world));
+                let rotation = extract_rotation(&matrix::multiply(view, &l.world));
                 u.push((
                     format!("rectAreaLights[{n}].halfWidth"),
                     apply(&rotation, [l.width * 0.5, 0.0, 0.0]).to_vec(),

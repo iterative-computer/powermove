@@ -1,9 +1,9 @@
 # Inspector and Effect Controls model
 
-Package `pm-panel-inspector`, `apps/native/crates/panel-inspector`. Model only:
-no GPUI, platform UI, Node, Chromium, JS execution, layout, colours or new copy.
-The shipped baseline is `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`).
-This is a Wave 4 head start, not a panel activation or a parity/cutover claim.
+Package `pm-panel-inspector`, at `apps/native/crates/panel-inspector`: the state
+and behaviour of both panels in plain Rust, with no view code. The panels drawn
+on it are `apps/native/js/v4/panels/inspector` and `panels/effect-controls`. File
+and line citations below are in `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`).
 
 ## Authority and integration
 
@@ -149,53 +149,4 @@ not audio separation or an implementation of media decoding.
 stub for unimplemented operations. In particular Caption commands, text
 animator/style-range commands, text alignment without font inputs, shader-code
 uniform synchronization and some structure operations still fail explicitly in
-the existing kernel. These require the kernel/runtime owner; this lane did not
-replace validation with raw writes. Existing generic channels remain queryable.
-
-## Verification and remaining gates
-
-Final Linux gates: **100 inspector tests pass** (69 real-kernel model tests,
-29 input/state reducers, 1 mixed-identity unit test, 1 large-property gate). **273 existing kernel tests pass,
-1 optional real-profile smoke ignored**. Strict Clippy for all inspector targets
-(`--no-deps -- -D warnings`), cargo fmt and diff whitespace checks pass. The
-60,001-property gate evaluates an 11-row window and keeps a hidden failing
-expression unevaluated. All fixtures are synthetic; no visual output is produced.
-
-The verification script creates a fresh disposable source copy, preserves the
-existing dependency pins, registers only the new local package there, then runs
-locked inspector/kernel tests, strict inspector Clippy and formatting:
-
-```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove
-PM_INSPECTOR_VERIFY_DIR=/workspace/scratch/work/inspector-check-new \
-  apps/native/crates/panel-inspector/scripts/check.sh
-```
-
-The destination must be new and outside the repository. Tagged-source kernel
-oracles require the local `v1.2.0` and `v1.3.0` Git objects and the test JS runtime;
-this is development verification only, with no Node dependency in the app.
-
-The parent workspace includes `crates/*`, so no member edit is required. Its
-shared Cargo.lock needs a `pm-panel-inspector` package entry with the existing
-`pm-kernel`, `pm-model` and `pm-eval` dependencies. The verification lock added
-only that local package; every existing registry/git version stayed pinned.
-That file is outside this lane's ownership. Verify the
-exact sources in an isolated copy with the same engine/kernel source and existing
-lock pins; tests run `--locked` after registering the new local package there.
-The normal `cd apps/native && cargo test --locked -p pm-panel-inspector` was
-attempted and correctly refused the absent lock entry; it becomes available
-when the integration owner adds that entry.
-
-Mac verification: native event/focus routing, VoiceOver semantic controls,
-trackpad axis arbitration and pointer cancellation/lock, text services/IME,
-font inspection, contributed remote DOM, both panel instances and service-intent
-wiring, actual 15 Hz readout scheduling and exact pause, and 60k-row UI cost. Linux
-model tests cannot certify any of these. Do not claim extension or visual parity.
-
-**DESIGN-TODO(opus):** the future native surface, field/control composition,
-section arrangement, focus/selection/disabled/error presentation, expression
-editor, pickers/popovers, drag feedback, accessibility copy and scroll-anchor
-mapping need existing design tokens/specs or design decisions. No placeholder
-visuals, colours, sizing, layout, new user-facing strings or interactions are
-invented here. All future visual output remains provisional until design review.
+the existing kernel. Existing generic channels remain queryable.

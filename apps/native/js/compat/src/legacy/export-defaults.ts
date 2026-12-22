@@ -47,12 +47,6 @@ export const EXPORT_FORMAT_OPTIONS: Array<ExportOption<ExportFormat>> = [
   { v: "json", label: "Project file (.pmv)" },
 ];
 
-export const EXPORT_SCALE_OPTIONS: Array<ExportOption<number>> = [
-  { v: 0.5, label: "Half" },
-  { v: 1, label: "Full" },
-  { v: 2, label: "2×" },
-];
-
 export const EXPORT_QUALITY_OPTIONS: Array<ExportOption<ExportQuality>> = [
   { v: "draft", label: "Draft · 4 Mbps" },
   { v: "high", label: "High · 16 Mbps" },
@@ -64,121 +58,6 @@ export const EXPORT_RANGE_OPTIONS: Array<ExportOption<ExportRange>> = [
   { v: "all", label: "Full composition" },
 ];
 
-export const EXPORT_FRAME_RATES = [
-  24000 / 1001,
-  24,
-  25,
-  30000 / 1001,
-  30,
-  50,
-  60000 / 1001,
-  60,
-];
-
-/** Which delivery settings a format actually reads; the rest are noise. */
-export interface ExportFieldSupport {
-  scale: boolean;
-  fps: boolean;
-  range: boolean;
-  quality: boolean;
-  mblur: boolean;
-  audio: boolean;
-  alpha: boolean;
-}
-
-const NO_FIELDS: ExportFieldSupport = {
-  scale: false,
-  fps: false,
-  range: false,
-  quality: false,
-  mblur: false,
-  audio: false,
-  alpha: false,
-};
-
-const FIELD_SUPPORT: Record<ExportFormat, ExportFieldSupport> = {
-  prores: {
-    ...NO_FIELDS,
-    scale: true,
-    fps: true,
-    range: true,
-    mblur: true,
-    audio: true,
-    alpha: true,
-  },
-  mp4: {
-    ...NO_FIELDS,
-    scale: true,
-    fps: true,
-    range: true,
-    quality: true,
-    mblur: true,
-    audio: true,
-  },
-  webm: {
-    ...NO_FIELDS,
-    scale: true,
-    fps: true,
-    range: true,
-    quality: true,
-    mblur: true,
-    audio: true,
-  },
-  rec: {
-    ...NO_FIELDS,
-    scale: true,
-    fps: true,
-    range: true,
-    quality: true,
-    mblur: true,
-    audio: true,
-  },
-  png: {
-    ...NO_FIELDS,
-    scale: true,
-    fps: true,
-    range: true,
-    mblur: true,
-    alpha: true,
-  },
-  still: { ...NO_FIELDS, scale: true, mblur: true, alpha: true },
-  json: NO_FIELDS,
-  web: NO_FIELDS,
-};
-
-export function exportFieldSupport(format: ExportFormat): ExportFieldSupport {
-  return FIELD_SUPPORT[format] ?? FIELD_SUPPORT.webm;
-}
-
-/** Video bitrate each quality tier encodes at, in Mbps. */
-export function exportBitrateMbps(quality: ExportQuality): number {
-  return quality === "draft" ? 4 : quality === "high" ? 16 : 40;
-}
-
-/** What the primary action of the Export dialog should promise. */
-export function exportActionLabel(format: ExportFormat): string {
-  switch (format) {
-    case "png":
-      return "Export frames";
-    case "still":
-      return "Export frame";
-    case "json":
-      return "Save project file";
-    case "web":
-      return "Export code";
-    default:
-      return "Export video";
-  }
-}
-
-export interface ExportCompositionInfo {
-  w: number;
-  h: number;
-  dur: number;
-  /** Work-area bounds in seconds, when one is set. */
-  work?: readonly [number, number] | null;
-}
-
 export interface ExportPlan {
   /** Output size, rounded to even pixels the way the renderer does. */
   width: number;
@@ -187,45 +66,6 @@ export interface ExportPlan {
   frames: number;
   /** Format-specific line: estimated size, file count, or what gets packed. */
   note: string;
-}
-
-/** The headline numbers the Export dialog shows before committing to a render. */
-export function planExport(
-  opts: ExportDefaults,
-  comp: ExportCompositionInfo,
-): ExportPlan {
-  const width = Math.max(2, Math.round((comp.w * opts.scale) / 2) * 2);
-  const height = Math.max(2, Math.round((comp.h * opts.scale) / 2) * 2);
-  const work = comp.work;
-  const useWork = opts.range === "work" && !!work && work[1] > work[0];
-  const seconds =
-    Math.round((useWork ? work![1] - work![0] : comp.dur) * 1000) / 1000;
-  const frames =
-    opts.format === "still" ? 1 : Math.max(1, Math.round(seconds * opts.fps));
-  let note = "";
-  if (
-    opts.format === "mp4" ||
-    opts.format === "webm" ||
-    opts.format === "rec"
-  ) {
-    const mb = (exportBitrateMbps(opts.quality) * seconds) / 8;
-    const codec = opts.format === "mp4" ? "H.264" : "VP9/VP8";
-    note = `≈ ${Math.round(mb * 10) / 10} MB · ${exportBitrateMbps(opts.quality)} Mbps ${codec}`;
-  } else if (opts.format === "prores") {
-    note =
-      "ProRes 4444 · sRGB primaries/transfer · full range RGB to limited range YUV · " +
-      (opts.alpha ? "straight alpha" : "opaque");
-  } else if (opts.format === "png") {
-    note = `${frames} PNG file${frames === 1 ? "" : "s"}${opts.alpha ? " · transparent" : ""}`;
-  } else if (opts.format === "still") {
-    note = `Single PNG${opts.alpha ? " · transparent" : ""}`;
-  } else if (opts.format === "web") {
-    note =
-      "Live animation · JavaScript player, React component, assets and agent handoff · full composition";
-  } else {
-    note = "Packs the composition and its media into one .pmv file";
-  }
-  return { width, height, seconds, frames, note };
 }
 
 const FORMATS = new Set(EXPORT_FORMAT_OPTIONS.map((option) => option.v));

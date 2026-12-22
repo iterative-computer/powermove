@@ -20,8 +20,6 @@ pub enum Problem {
     LastGroup,
     Name,
     IdCollision,
-    NonConsecutive,
-    FlatSpan,
 }
 #[derive(Debug, Clone)]
 pub struct Library {
@@ -204,15 +202,6 @@ impl Library {
         }
         self.change(raw)
     }
-    pub fn active(&self) -> &str {
-        let groups = self.raw["groups"].as_array().unwrap();
-        groups
-            .iter()
-            .find(|g| g["id"] == self.raw["active"])
-            .unwrap_or(&groups[0])["id"]
-            .as_str()
-            .unwrap()
-    }
     pub fn move_preset(
         &self,
         id: &str,
@@ -343,239 +332,16 @@ impl Library {
     }
     fn change(&self, after: Value) -> Result<Change, Problem> {
         validate(&after)?;
-        Ok(Change {
-            before: self.raw.clone(),
-            after,
-        })
+        Ok(Change { after })
     }
 }
 #[derive(Debug, Clone)]
 pub struct Change {
-    before: Value,
     after: Value,
 }
 impl Change {
     pub fn preview(&self) -> &Value {
         &self.after
-    }
-    /// The full before-image is required for rename, deletion and replacement,
-    /// including unknown fields. Host must commit with a CAS and durable archive
-    /// in one transaction; failed archival never publishes the edited library.
-    pub fn commit(self, store: &mut impl LibraryArchive) -> crate::Result<Library> {
-        store.archive_and_publish(
-            STORAGE_KEY,
-            &self.before,
-            &self.after,
-            std::slice::from_ref(&self.before),
-        )?;
-        Ok(Library { raw: self.after })
-    }
-}
-pub trait LibraryArchive {
-    fn archive_and_publish(
-        &mut self,
-        key: &str,
-        expected: &Value,
-        next: &Value,
-        archives: &[Value],
-    ) -> crate::Result<()>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CurveColor {
-    Accent,
-    Mono,
-}
-pub fn curve_color(library: &Library) -> CurveColor {
-    if library.source()["preferences"]["palette"] == "mono" {
-        CurveColor::Mono
-    } else {
-        CurveColor::Accent
-    }
-}
-/// S094/S095: edits and immediate Undo keep working in memory on IO failure.
-/// All intermediate before-images remain queued for durable archival on Retry.
-pub struct LibrarySession {
-    pub current: Library,
-    durable: Value,
-    pending_archives: Vec<Value>,
-    undo: Vec<Value>,
-    pub error: Option<crate::ServiceErrorCode>,
-}
-impl LibrarySession {
-    pub fn new(library: Library) -> Self {
-        Self {
-            durable: library.raw.clone(),
-            current: library,
-            pending_archives: vec![],
-            undo: vec![],
-            error: None,
-        }
-    }
-    pub fn edit(&mut self, change: Change, store: &mut impl LibraryArchive) -> crate::Result<()> {
-        if change.before != self.current.raw {
-            return Err(crate::ServiceError::message(
-                crate::ServiceErrorCode::InvalidInput,
-                "stale easing library edit",
-            ));
-        }
-        self.undo.push(change.before.clone());
-        self.pending_archives.push(change.before);
-        self.current.raw = change.after;
-        self.retry(store)
-    }
-    pub fn undo(&mut self, store: &mut impl LibraryArchive) -> crate::Result<bool> {
-        let Some(before) = self.undo.pop() else {
-            return Ok(false);
-        };
-        self.pending_archives.push(self.current.raw.clone());
-        self.current.raw = before;
-        self.retry(store)?;
-        Ok(true)
-    }
-    pub fn retry(&mut self, store: &mut impl LibraryArchive) -> crate::Result<()> {
-        if self.pending_archives.is_empty() {
-            return Ok(());
-        }
-        match store.archive_and_publish(
-            STORAGE_KEY,
-            &self.durable,
-            &self.current.raw,
-            &self.pending_archives,
-        ) {
-            Ok(()) => {
-                self.durable = self.current.raw.clone();
-                self.pending_archives.clear();
-                self.error = None;
-                Ok(())
-            }
-            Err(error) => {
-                self.error = Some(error.code);
-                Err(error)
-            }
-        }
-    }
-    pub fn has_unpersisted_work(&self) -> bool {
-        !self.pending_archives.is_empty()
-    }
-}
-
-pub fn mirror(curve: &Value) -> Result<Value, Problem> {
-    validate_curve(curve)?;
-    let mut next = curve.clone();
-    let points = next["points"].as_array_mut().unwrap();
-    points.reverse();
-    for p in points {
-        p["t"] = json!(1. - number(&p["t"]).unwrap());
-        p["v"] = json!(1. - number(&p["v"]).unwrap());
-        for (a, b) in [("inInterp", "outInterp"), ("inEase", "outEase")] {
-            let old = p[a].clone();
-            p[a] = p[b].clone();
-            p[b] = old;
-        }
-    }
-    validate_curve(&next)?;
-    Ok(next)
-}
-
-/// Tagged loadCurve/normalize: one selected key includes its next neighbour,
-/// or previous at the end. Disjoint selections never become an invented span.
-/// Exact normalized speeds use dt/dv; arbitrary key/handle metadata survives.
-pub fn load_curve(keys: &[Value], selected: &[String]) -> Result<Value, Problem> {
-    let mut indices: Vec<_> = keys
-        .iter()
-        .enumerate()
-        .filter(|(_, key)| {
-            key["i"]
-                .as_str()
-                .is_some_and(|id| selected.iter().any(|s| s == id))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if indices.len() == 1 {
-        let i = indices[0];
-        indices = if i + 1 < keys.len() {
-            vec![i, i + 1]
-        } else if i > 0 {
-            vec![i - 1, i]
-        } else {
-            vec![]
-        };
-    }
-    if indices.len() < 2 || indices.windows(2).any(|pair| pair[1] != pair[0] + 1) {
-        return Err(Problem::NonConsecutive);
-    }
-    let first = &keys[indices[0]];
-    let last = &keys[*indices.last().unwrap()];
-    let from = number(&first["t"]).ok_or(Problem::Coordinates)?;
-    let value = number(&first["v"]).ok_or(Problem::Coordinates)?;
-    let dt = number(&last["t"]).ok_or(Problem::Coordinates)? - from;
-    let dv = number(&last["v"]).ok_or(Problem::Coordinates)? - value;
-    if dt <= 0. || !dt.is_finite() || !dv.is_finite() || dv.abs() < 1e-9 {
-        return Err(Problem::FlatSpan);
-    }
-    let mut points = Vec::new();
-    for index in indices {
-        let mut point = keys[index].clone();
-        let t = number(&point["t"]).ok_or(Problem::Coordinates)?;
-        let v = number(&point["v"]).ok_or(Problem::Coordinates)?;
-        point["t"] = json!((t - from) / dt);
-        point["v"] = json!((v - value) / dv);
-        for side in ["inEase", "outEase"] {
-            let speed = number(&point[side]["speed"]).ok_or(Problem::Handles)? * dt / dv;
-            if !speed.is_finite() {
-                return Err(Problem::Handles);
-            }
-            point[side]["speed"] = json!(speed);
-        }
-        points.push(point);
-    }
-    Ok(json!({"points":points}))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Sections {
-    pub incoming: bool,
-    pub middle: bool,
-    pub outgoing: bool,
-}
-impl Sections {
-    /// macOS-only native app: Shift/Option/Command select the three sections.
-    pub fn modifiers(shift: bool, option: bool, command: bool, control: bool) -> Self {
-        if !(shift || option || command || control) {
-            Self {
-                incoming: true,
-                middle: true,
-                outgoing: true,
-            }
-        } else {
-            Self {
-                incoming: shift,
-                middle: option,
-                outgoing: command,
-            }
-        }
-    }
-    pub fn eligible(self, selected: &[bool], index: usize, outgoing: bool) -> bool {
-        if selected.get(index) != Some(&true) {
-            return false;
-        }
-        let neighbour = if outgoing {
-            index.checked_add(1)
-        } else {
-            index.checked_sub(1)
-        };
-        match neighbour.and_then(|i| selected.get(i)) {
-            None => false,
-            Some(true) => self.middle,
-            Some(false) => {
-                if outgoing {
-                    self.outgoing
-                } else {
-                    self.incoming
-                }
-            }
-        }
     }
 }
 
@@ -632,15 +398,6 @@ mod tests {
             .unwrap()
             .insert(1, point(0.3333333333333333, 1.25));
         assert!(validate_curve(&c).is_ok());
-        assert_eq!(mirror(&c).unwrap()["points"][1]["v"], json!(-0.25));
-    }
-    #[test]
-    fn mirror_swaps_handles_without_negating_speed() {
-        let c = mirror(&curve()).unwrap();
-        assert_eq!(c["points"][0]["inEase"]["speed"], 3.);
-        assert_eq!(c["points"][0]["outEase"]["speed"], 2.);
-        assert_eq!(c["futureCurve"], 1);
-        assert_eq!(c["points"][0]["futurePoint"], 1);
     }
     #[test]
     fn move_preserves_payload_and_missing_before_appends() {
@@ -675,52 +432,17 @@ mod tests {
         assert_eq!(l.source(), &raw());
     }
     #[test]
-    fn archive_failure_never_publishes_and_success_retains_full_before() {
-        struct Store {
-            value: Value,
-            archive: Vec<Value>,
-            fail: bool,
-        }
-        impl LibraryArchive for Store {
-            fn archive_and_publish(
-                &mut self,
-                key: &str,
-                expected: &Value,
-                next: &Value,
-                archives: &[Value],
-            ) -> crate::Result<()> {
-                assert_eq!(key, STORAGE_KEY);
-                if self.fail || &self.value != expected {
-                    return Err(crate::ServiceError::message(
-                        crate::ServiceErrorCode::DiskFull,
-                        "fixture archive failure",
-                    ));
-                }
-                self.archive.extend_from_slice(archives);
-                self.value = next.clone();
-                Ok(())
-            }
-        }
+    fn removing_active_group_falls_back_and_last_group_cannot_be_removed() {
         let l = Library::read(raw()).unwrap();
-        let mut store = Store {
-            value: raw(),
-            archive: vec![],
-            fail: true,
-        };
-        assert!(l.remove("p").unwrap().commit(&mut store).is_err());
-        assert_eq!(store.value, raw());
-        store.fail = false;
-        let next = l.remove("g").unwrap().commit(&mut store).unwrap();
-        assert_eq!(store.archive, vec![raw()]);
-        assert_eq!(next.active(), "other");
+        let next = Library::read(l.remove("g").unwrap().preview().clone()).unwrap();
+        assert_eq!(next.source()["active"], "other");
         assert!(matches!(next.remove("other"), Err(Problem::LastGroup)));
     }
     #[test]
-    fn fallback_active_is_projection_only_and_rename_preserves_extras() {
+    fn rename_preserves_extras() {
         let mut input = raw();
         input["active"] = json!("missing");
         let l = Library::read(input).unwrap();
-        assert_eq!(l.active(), "g");
         assert_eq!(l.source()["active"], "missing");
         let change = l.rename("p", "New").unwrap();
         assert_eq!(
@@ -731,29 +453,6 @@ mod tests {
             l.rename("p", &"😀".repeat(51)),
             Err(Problem::Name)
         ));
-    }
-    #[test]
-    fn section_modifiers_match_mac_and_edges_require_neighbours() {
-        assert_eq!(
-            Sections::modifiers(false, false, false, false),
-            Sections {
-                incoming: true,
-                middle: true,
-                outgoing: true
-            }
-        );
-        let middle = Sections::modifiers(false, true, false, false);
-        assert!(middle.eligible(&[false, true, true], 1, true));
-        assert!(!middle.eligible(&[false, true, true], 1, false));
-        assert!(!middle.eligible(&[true], 0, false));
-        assert_eq!(
-            Sections::modifiers(false, false, false, true),
-            Sections {
-                incoming: false,
-                middle: false,
-                outgoing: false
-            }
-        );
     }
     #[test]
     fn save_duplicate_and_colour_preserve_curve_and_all_future_payloads() {
@@ -783,45 +482,6 @@ mod tests {
         assert!(library.add_group("g", "collision").is_err());
     }
     #[test]
-    fn load_curve_uses_single_key_neighbour_and_scales_signed_speed_exactly() {
-        let mut a = point(4., 20.);
-        a["i"] = json!("a");
-        let mut b = point(6., 10.);
-        b["i"] = json!("b");
-        let curve = load_curve(&[a.clone(), b.clone()], &["b".into()]).unwrap();
-        assert_eq!(curve["points"][0]["t"], 0.);
-        assert_eq!(curve["points"][1]["v"], 1.);
-        assert_eq!(curve["points"][0]["inEase"]["speed"], -0.4);
-        assert_eq!(curve["points"][0]["futurePoint"], 1);
-        let mut c = point(7., 10.);
-        c["i"] = json!("c");
-        assert_eq!(
-            load_curve(&[a, b.clone(), c.clone()], &["a".into(), "c".into()]),
-            Err(Problem::NonConsecutive)
-        );
-        assert_eq!(
-            load_curve(&[b, c], &["b".into(), "c".into()]),
-            Err(Problem::FlatSpan)
-        );
-    }
-    #[test]
-    fn stored_graph_hues_project_to_accent_without_rewriting_preferences() {
-        for palette in ["blue", "green", "violet", "native", "mono"] {
-            let mut value = raw();
-            value["preferences"]["palette"] = json!(palette);
-            let library = Library::read(value.clone()).unwrap();
-            assert_eq!(
-                curve_color(&library),
-                if palette == "mono" {
-                    CurveColor::Mono
-                } else {
-                    CurveColor::Accent
-                }
-            );
-            assert_eq!(library.source(), &value);
-        }
-    }
-    #[test]
     fn import_keeps_nonconflicting_ids() {
         let library = Library::read(raw()).unwrap();
         let mut incoming = raw();
@@ -836,56 +496,5 @@ mod tests {
             change.preview()["groups"][2]["presets"][0]["id"],
             "unique-preset"
         );
-    }
-    #[test]
-    fn memory_edits_and_undo_survive_disk_failure_and_retry_archives_every_step() {
-        struct Store {
-            value: Value,
-            archives: Vec<Value>,
-            fail: bool,
-        }
-        impl LibraryArchive for Store {
-            fn archive_and_publish(
-                &mut self,
-                _: &str,
-                expected: &Value,
-                next: &Value,
-                archives: &[Value],
-            ) -> crate::Result<()> {
-                if self.fail {
-                    return Err(crate::ServiceError::message(
-                        crate::ServiceErrorCode::DiskFull,
-                        "fixture disk full",
-                    ));
-                }
-                assert_eq!(&self.value, expected);
-                self.archives.extend_from_slice(archives);
-                self.value = next.clone();
-                Ok(())
-            }
-        }
-        let mut session = LibrarySession::new(Library::read(raw()).unwrap());
-        let mut store = Store {
-            value: raw(),
-            archives: vec![],
-            fail: true,
-        };
-        let change = session.current.remove("p").unwrap();
-        assert!(session.edit(change, &mut store).is_err());
-        assert!(
-            session.current.source()["groups"][0]["presets"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(session.has_unpersisted_work());
-        assert_eq!(store.value, raw());
-        assert!(session.undo(&mut store).is_err());
-        assert_eq!(session.current.source(), &raw());
-        store.fail = false;
-        session.retry(&mut store).unwrap();
-        assert!(!session.has_unpersisted_work());
-        assert_eq!(store.archives.len(), 2);
-        assert_eq!(store.value, raw());
     }
 }

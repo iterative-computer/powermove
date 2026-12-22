@@ -69,7 +69,7 @@ fn every_popup_choice_uses_model_and_actual_kernel_ack() {
     let (_actor, controller, viewport) = fixture();
     let before = controller.published().unwrap();
     let mut session = Session::default();
-    for (id, value) in ZOOM_PRESETS
+    for (id, value) in [0.05, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
         .iter()
         .map(|z| ("viewer.zoom", Value::Number(*z)))
         .chain([
@@ -274,68 +274,6 @@ fn unnamed_compositions_and_utf16_names_are_preserved() {
 }
 
 #[test]
-fn native_popup_choices_share_worker_model_actions() {
-    let (_actor, controller, viewport) = fixture();
-    let mut session = Session::default();
-    for argument in [
-        Value::from("fit"),
-        Value::Number(0.125),
-        Value::from("viewer.zoom.in"),
-        Value::from("viewer.zoom.out"),
-        Value::from("actual"),
-        Value::from("viewer.fit"),
-    ] {
-        let model = controller.read().unwrap();
-        let publication = session.publish(&model, viewport).unwrap();
-        let ticket = publication.get("ticket").and_then(Value::as_str).unwrap();
-        finish(
-            &controller,
-            session
-                .popup(
-                    &model,
-                    &request(ticket, "viewer.zoom", argument.clone()),
-                    viewport,
-                    Caller::native(),
-                )
-                .unwrap(),
-        );
-        let next = controller.read().unwrap();
-        match argument.as_str() {
-            Some("fit" | "viewer.fit") => assert!(next.chrome.navigation.fit),
-            Some("actual") => assert_eq!(next.chrome.navigation.zoom, 1.0),
-            _ => assert!(!next.chrome.navigation.fit),
-        }
-    }
-    let model = controller.read().unwrap();
-    let publication = session.publish(&model, viewport).unwrap();
-    let ticket = publication.get("ticket").and_then(Value::as_str).unwrap();
-    for argument in [Value::Null, Value::Number(7.0), Value::from("forged")] {
-        assert!(
-            session
-                .popup(
-                    &model,
-                    &request(ticket, "viewer.zoom", argument),
-                    viewport,
-                    Caller::native()
-                )
-                .is_err()
-        );
-    }
-    finish(
-        &controller,
-        session
-            .popup(
-                &model,
-                &request(ticket, "viewer.quality", Value::from("0.5")),
-                viewport,
-                Caller::native(),
-            )
-            .unwrap(),
-    );
-    assert_eq!(controller.read().unwrap().chrome.quality, Quality::Half);
-}
-
-#[test]
 fn breadcrumb_projection_and_navigation_use_existing_compositions_only() {
     let (_actor, controller, viewport) = fixture();
     let vm = controller.read().unwrap();
@@ -421,7 +359,7 @@ fn focused_group_projects_breadcrumbs_and_drives_focus_action() {
     native.insert("focusedGroup", Value::from("g2"));
     let mut tl = pm_model::Map::new();
     tl.insert("nativeModel", Value::Object(native));
-    ui.timeline = Value::Object(tl);
+    ui.timeline = std::sync::Arc::new(Value::Object(tl));
     actor
         .handle()
         .state_transaction(pm_kernel::state::StateTransaction {

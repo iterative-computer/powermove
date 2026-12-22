@@ -1866,12 +1866,13 @@ impl Window {
                 // Throttle frame rate based on conditions:
                 // - Thermal pressure (Serious/Critical): cap to ~60fps
                 // - Inactive window (not focused): cap to ~30fps to save energy
-                let min_frame_interval = if request_frame_options.require_presentation
-                    || (!request_frame_options.force_render
-                        && next_frame_callbacks.borrow().is_empty())
-                {
+                let min_frame_interval = if request_frame_options.require_presentation {
                     None
-                } else if !active.get() && !input_rate_tracker.borrow_mut().is_high_rate() {
+                } else if !active.get()
+                    && (request_frame_options.force_render
+                        || !next_frame_callbacks.borrow().is_empty())
+                    && !input_rate_tracker.borrow_mut().is_high_rate()
+                {
                     inactive_frame_interval
                 } else if let Some(ThermalState::Critical | ThermalState::Serious) = thermal_state {
                     Some(Duration::from_micros(16667))
@@ -1921,12 +1922,11 @@ impl Window {
                     }
                 }
 
-                // Keep presenting if input was recently arriving at a high rate (>= 60fps).
-                // Once high-rate input is detected, we sustain presentation for 1 second
-                // to prevent display underclocking during active input.
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
-                    || input_rate_tracker.borrow_mut().is_high_rate();
+                // Present only when explicitly requested or dirty — do not force
+                // ~120 redundant full-window Metal GPU frames for 1 s after every
+                // cursor move/scroll when nothing changed.
+                let needs_present =
+                    request_frame_options.require_presentation || needs_present.get();
 
                 if invalidator.is_dirty() || force_render {
                     measure("frame duration", || {
@@ -1966,10 +1966,7 @@ impl Window {
                 // after this frame (the window was re-invalidated mid-draw, or
                 // animations scheduled next-frame callbacks), re-arm the frame
                 // source explicitly.
-                if invalidator.is_dirty()
-                    || !next_frame_callbacks.borrow().is_empty()
-                    || input_rate_tracker.borrow_mut().is_high_rate()
-                {
+                if invalidator.is_dirty() || !next_frame_callbacks.borrow().is_empty() {
                     invalidator.wake_platform();
                 }
             }
@@ -2878,7 +2875,12 @@ impl Window {
     }
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
+    #[track_caller]
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
+        if crate::view::draw_trace_enabled() {
+            let loc = std::panic::Location::caller();
+            eprintln!("PM_NEXT_FRAME {}:{}", loc.file(), loc.line());
+        }
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
         self.platform_window.schedule_frame();
         // Next-frame callbacks create frame demand without dirtying the
@@ -2898,8 +2900,13 @@ impl Window {
     /// which automatically respects [`App::reduce_motion`]. When using this
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
+    #[track_caller]
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
+        if crate::view::draw_trace_enabled() {
+            let loc = std::panic::Location::caller();
+            eprintln!("PM_RAF {}:{} entity={:?}", loc.file(), loc.line(), entity);
+        }
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
@@ -9707,10 +9714,7 @@ mod tests {
         });
 
         // Once the outer App borrow ends, the preserved callback runs on the next tick.
-        platform.simulate_frame_request(RequestFrameOptions {
-            require_presentation: true,
-            ..Default::default()
-        });
+        platform.simulate_frame_request(RequestFrameOptions::default());
         assert!(
             ran.get(),
             "next-frame callback must not be dropped when a frame request is deferred"

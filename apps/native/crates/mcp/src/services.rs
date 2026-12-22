@@ -267,6 +267,12 @@ pub trait Speech: Send + Sync {
     /// `transcribe_media`'s answer: the transcript page, `transcribing` with
     /// progress while a job runs, or `model-required`.
     fn transcribe(&self, snapshot: &FrozenProject, args: &Value) -> Result<Value>;
+    /// [`Self::transcribe`] for a run that `stopped` says has stopped: its
+    /// wait ends then, and a transcription only stopped runs asked for is
+    /// dropped before it starts.
+    fn transcribe_for_run(&self, snapshot: &FrozenProject, args: &Value, _stopped: &crate::media_tools::Stop) -> Result<Value> {
+        self.transcribe(snapshot, args)
+    }
     /// `generate_captions`: `{status:"running", jobId, progress}` while it
     /// transcribes, then `{status:"done", command}` with the `add_captions`
     /// command the session applies in its own transaction.
@@ -350,7 +356,7 @@ impl ExportChild for NativeExportChild {
 }
 /// The media a media tool reads: an asset or a layer of the project, or a
 /// file by absolute path (not imported).
-fn media_target(p: &Value, args: &Value) -> Result<(Option<Value>, Option<Value>)> {
+pub(crate) fn media_target(p: &Value, args: &Value) -> Result<(Option<Value>, Option<Value>)> {
     // A file by path, read without importing it (an export, any media).
     let file = args["path"].as_str().filter(|s| !s.trim().is_empty());
     Ok(if let Some(path) = file {

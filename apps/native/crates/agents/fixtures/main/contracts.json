@@ -1,57 +1,6 @@
 {
   "reference": "c7f46a05641b23944d3692c9d80f9677c7e1ef1d",
   "synthetic": true,
-  "sources": [
-    {
-      "file": "apps/desktop/src/main/claude/adapter.ts",
-      "sha256": "94936dbfe6790fd48d7d25cd5edffaadb1da267c12a1b3bec5fccbb35df375b3"
-    },
-    {
-      "file": "apps/desktop/src/shared/agent-testing.ts",
-      "sha256": "5c4b96c7d944f3952623e497ebacd7544bec57bbaced5367104b801b65d4d767"
-    },
-    {
-      "file": "apps/desktop/src/shared/agent-models.ts",
-      "sha256": "891f5e1d10aab98199cd9c51145ccf65c4f9c5a3be4b39d405020dc69f4ea58e"
-    },
-    {
-      "file": "apps/desktop/src/renderer/src/core/memory.ts",
-      "sha256": "f8af5ce132862fb2b7b25cee4f833a97c42626b2df62c0dad3290adfc69f894e"
-    },
-    {
-      "file": "apps/desktop/src/renderer/src/core/types/project.ts",
-      "sha256": "b63348d52558889812616d69993a6ed4597b14413cf145fba1383eecd11b56f6"
-    },
-    {
-      "file": "apps/desktop/src/shared/compatible-provider.ts",
-      "sha256": "aa718450dfc13c9828b5578805beace6a77eaf3c42dfb77a33f4622a0b3f57ba"
-    },
-    {
-      "file": "apps/desktop/src/renderer/src/panels/agent/work-groups.ts",
-      "sha256": "556c470bca61164e861266da4f0992565814a670cdcdb5d589195fe5cf77d4fd"
-    },
-    {
-      "file": "apps/desktop/src/renderer/src/panels/agent/markdown.ts",
-      "sha256": "2d4adf66ca163f690413dfa35788843c296d7997b0bebc13ca1956c1d83d0097"
-    },
-    {
-      "file": "apps/desktop/src/shared/agent-media.ts",
-      "sha256": "81857c2f6213eb4214c843f66cb455b75406e21e9115ff17641678f595c26a39"
-    },
-    {
-      "file": "apps/desktop/src/renderer/src/panels/agent/markdown.test.ts",
-      "sha256": "f9609b8db8b2e0667bbe441190dde111083450612b3e089af6ddba06d9cea6ef"
-    },
-    {
-      "file": "apps/desktop/src/shared/visual-reply.ts",
-      "sha256": "7b0b4588ee04e162bfc532f78ed4a5c11ab02a7745a764f73d816093db827496"
-    },
-    {
-      "file": "apps/desktop/src/main/agent-clients.ts",
-      "sha256": "ff694d33ce3be4e4aef44e37a9840556c0c5d9e3064b90677bc49cea61ce604f"
-    }
-  ],
-  "captureSha256": "57d2a2db7bc221b6231a3d6a37706dbd6c1e45d5a034a756e5ee4bcad72fff17",
   "urls": [
     {
       "input": "localhost:11434",

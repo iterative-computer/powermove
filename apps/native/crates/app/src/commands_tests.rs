@@ -143,7 +143,9 @@ fn every_keymap_and_menu_command_has_an_owner(_: &mut TestAppContext) {
     let vector_panels = include_str!("vector_panels.rs");
     let known = |name: &str| {
         route(name, &[]).is_some()
+            || crate::viewer2::command_action(name).is_some()
             || UNAVAILABLE.contains(&name)
+            || name == crate::extensions::LOOK_RESET
             || [session, view, native, surfaces, keyframes, vector_panels]
                 .iter()
                 .any(|s| match_arm(s, name))
@@ -176,7 +178,7 @@ fn a_command_that_cannot_run_is_disabled_and_lives_with_a_selection(cx: &mut Tes
         let p = published(&s.rig.kernel);
         disabled(Some(&p), &layers(s))
     };
-    for name in ["trimIn", "split", "duplicate", "groupLayers", "easyEase"] {
+    for name in ["trimIn", "duplicate", "groupLayers", "easyEase"] {
         assert!(off(&s).contains(name), "{name}");
     }
     assert!(off(&s).contains("text.editSelected"));
@@ -194,6 +196,7 @@ fn a_command_that_cannot_run_is_disabled_and_lives_with_a_selection(cx: &mut Tes
     assert!(off(&s).contains("easyEase"));
     let none = disabled(None, &[]);
     assert!(none.contains("newSolid"));
+    assert!(none.contains("split"));
     assert!(none.contains("workIn"));
 }
 #[gpui::test]
@@ -212,6 +215,41 @@ fn bracket_keys_move_and_trim_at_the_playhead_and_undo_restores(cx: &mut TestApp
     assert_eq!(layer(&s, "l0").out_time, before.out_time + 1.);
     undo(&mut s, cx);
     assert_eq!(layer(&s, "l0").out_time, before.out_time);
+}
+#[gpui::test]
+fn split_without_selection_cuts_only_unlocked_clips_at_the_playhead(cx: &mut TestAppContext) {
+    let mut project: serde_json::Value =
+        serde_json::from_str(&crate::v4_view_tests::project_json(4)).unwrap();
+    project["layers"][1]["lock"] = serde_json::json!(true);
+    for (tracks, chord) in [(false, "cmd+b"), (true, "cmd+shift+d")] {
+        let mut s = stage_project(cx, project.to_string());
+        if tracks {
+            run(&mut s, cx, "timeline.toggleMode", &[]);
+        }
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.toggles().0), tracks);
+        let p = published(&s.rig.kernel);
+        assert!(p.selection.layers().is_empty());
+        assert!(!disabled(Some(&p), &layers(&s)).contains("split"));
+        assert!(disabled(Some(&p), &[]).contains("split"));
+        assert!(disabled(Some(&p), &[layer(&s, "l1")]).contains("split"));
+
+        *s.recorder.time.borrow_mut() = 5.;
+        press(&mut s, cx, chord);
+        assert_eq!(published(&s.rig.kernel).revision(), p.revision());
+        assert!(selected(&s).is_empty());
+
+        *s.recorder.time.borrow_mut() = 1.25;
+        press(&mut s, cx, chord);
+        assert_eq!(layers(&s).len(), 6);
+        assert_eq!(layer(&s, "l0").out_time, 1.25);
+        assert_eq!(layer(&s, "l2").out_time, 1.25);
+        assert_eq!(layer(&s, "l1").out_time, 2.5);
+        assert_eq!(layer(&s, "l3").in_time, 1.5);
+        undo(&mut s, cx);
+        assert_eq!(layers(&s).len(), 4);
+        assert_eq!(layer(&s, "l0").out_time, 2.);
+        assert_eq!(layer(&s, "l2").out_time, 3.);
+    }
 }
 #[gpui::test]
 fn split_duplicate_and_delete_change_the_stack_and_undo_restores(cx: &mut TestAppContext) {
@@ -397,32 +435,32 @@ fn layer_keys_step_the_playhead_and_reveal_keys_show_properties(cx: &mut TestApp
 /// J and K, stopped: the shuttle declines and the keys walk every stop in
 /// the timeline (the shipped `timelineEventTimes`), not only layer ends.
 #[gpui::test]
-fn j_and_k_stop_on_keyframes_markers_and_the_work_area(cx: &mut TestAppContext) {
+fn j_and_k_stop_on_keyframes_and_the_work_area(cx: &mut TestAppContext) {
     let project = r##"{"id":"integration","name":"Stops","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"work":[1,6],"markers":[{"id":"m1","t":4}],"layers":[{"id":"l0","type":"shape","name":"Box","from":0.5,"dur":8,"on":true,"p":{"opacity":{"v":100,"kf":[{"i":"k1","t":1.5,"v":0},{"i":"k2","t":2.5,"v":100}]},"x":{"v":10,"kf":[]},"y":{"v":20,"kf":[]},"sx":{"v":100,"kf":[]},"sy":{"v":100,"kf":[]},"r":{"v":0,"kf":[]}},"d":{"w":100,"h":100},"fx":[]}]}"##;
     let mut s = stage_project(cx, project.into());
     assert_eq!(dispatch("k").0, "nextVisibleEvent");
     assert_eq!(dispatch("j").0, "prevVisibleEvent");
     let mut stops = vec![];
-    for _ in 0..8 {
+    for _ in 0..7 {
         press(&mut s, cx, "k");
         stops.push(*s.recorder.time.borrow());
     }
-    // Layer in, work-area start, a key (layer time 1.5 s), a key, the
-    // marker, the work area's end, layer out, the composition's end.
-    assert_eq!(stops, [0.5, 1., 2., 3., 4., 6., 8.5, 10.]);
+    // Skip the legacy marker at 4 s in both directions.
+    // Layer in, work start, two keys, work end, layer out, composition end.
+    assert_eq!(stops, [0.5, 1., 2., 3., 6., 8.5, 10.]);
     // K at the last stop stays; J walks them back to the start.
     press(&mut s, cx, "k");
     assert_eq!(*s.recorder.time.borrow(), 10.);
     let mut back = vec![];
-    for _ in 0..8 {
+    for _ in 0..7 {
         press(&mut s, cx, "j");
         back.push(*s.recorder.time.borrow());
     }
-    assert_eq!(back, [8.5, 6., 4., 3., 2., 1., 0.5, 0.]);
+    assert_eq!(back, [8.5, 6., 3., 2., 1., 0.5, 0.]);
 }
 /// The shipped palette's Next/Previous Edge and Next/Previous Selected
 /// Event: edges are the composition's ends, layer ends and keyframes (no
-/// work area, no markers); selected events are the selected layers' own.
+/// work area); selected events are the selected layers' own.
 #[gpui::test]
 fn edge_and_selected_event_commands_step_the_playhead(cx: &mut TestAppContext) {
     let project = r##"{"id":"integration","name":"Stops","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"work":[1,6],"markers":[{"id":"m1","t":4}],"layers":[{"id":"l0","type":"shape","name":"Box","from":0.5,"dur":8,"on":true,"p":{"opacity":{"v":100,"kf":[{"i":"k1","t":1.5,"v":0},{"i":"k2","t":2.5,"v":100}]},"x":{"v":10,"kf":[]},"y":{"v":20,"kf":[]},"sx":{"v":100,"kf":[]},"sy":{"v":100,"kf":[]},"r":{"v":0,"kf":[]}},"d":{"w":100,"h":100},"fx":[]},{"id":"l1","type":"shape","name":"Bar","from":3.5,"dur":2,"on":true,"p":{"opacity":{"v":100,"kf":[]},"x":{"v":10,"kf":[]},"y":{"v":20,"kf":[]},"sx":{"v":100,"kf":[]},"sy":{"v":100,"kf":[]},"r":{"v":0,"kf":[]}},"d":{"w":100,"h":100},"fx":[]}]}"##;
@@ -597,41 +635,13 @@ fn a_property_key_chord_falls_through_to_its_other_meaning() {
     }
     assert_eq!(offered, ["timeline.keyProperty:s", "toggleAudioSkimming"]);
 }
-/// The timeline's own keys: a marker at the playhead, the time scale, the
+/// The timeline's own keys: the time scale, the
 /// work area back to the whole composition, and the menu toggles.
 #[gpui::test]
-fn timeline_keys_add_a_marker_zoom_and_fit_and_the_menu_toggles_report_their_state(
+fn timeline_keys_zoom_and_fit_and_the_menu_toggles_report_their_state(
     cx: &mut TestAppContext,
 ) {
     let mut s = stage(cx, 2);
-    let markers = |s: &Stage| -> Vec<f64> {
-        let p = published(&s.rig.kernel);
-        let root = p.snapshot.root().unwrap();
-        let open = pm_kernel::model::open_comp_id(root);
-        let composition = pm_kernel::model::comp_node(root, open.as_deref())
-            .unwrap()
-            .to_value();
-        composition
-            .get("markers")
-            .and_then(Value::as_array)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|m| m.get("t").and_then(Value::as_f64))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    // The numeric keypad's * (After Effects), Shift-8 and Control-8.
-    for chord in ["*", "shift+8", "ctrl+8"] {
-        assert_eq!(dispatch(chord).0, "timeline.addMarker", "{chord}");
-    }
-    *s.recorder.time.borrow_mut() = 2.;
-    press(&mut s, cx, "*");
-    assert_eq!(markers(&s), [2.]);
-    press(&mut s, cx, "*");
-    assert_eq!(markers(&s), [2.], "one marker a frame");
-    undo(&mut s, cx);
-    assert!(markers(&s).is_empty());
     // = and - zoom the time scale (After Effects); \ fits the composition.
     let pps = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.pps());
     press(&mut s, cx, "\\");
@@ -672,7 +682,6 @@ fn timeline_keys_add_a_marker_zoom_and_fit_and_the_menu_toggles_report_their_sta
             .chord
             .clone()
     };
-    assert_eq!(row("Timeline", "timeline.addMarker"), "*");
     assert_eq!(row("Timeline", "timeline.zoomIn"), "=");
     assert_eq!(row("Timeline", "timeline.zoomOut"), "-");
     assert_eq!(row("Timeline", "timeline.fit"), "\\");
@@ -909,7 +918,7 @@ fn copied_keys_paste_at_the_playhead_and_undo_removes_them(cx: &mut TestAppConte
     let count = |s: &Stage| {
         s.surface.read_with(&s.vcx, |t, _| {
             t.model().index.layer("l0").map_or(0, |l| {
-                l.channels.iter().map(|c| c.keys.len()).sum::<usize>()
+                l.channels().iter().map(|c| c.keys.len()).sum::<usize>()
             })
         })
     };
@@ -918,7 +927,7 @@ fn copied_keys_paste_at_the_playhead_and_undo_removes_them(cx: &mut TestAppConte
         let layer = t.model();
         let layer = layer.index.layer("l0").unwrap();
         layer
-            .channels
+            .channels()
             .iter()
             .flat_map(|c| c.keys.iter().map(|k| k.id.clone()))
             .collect()

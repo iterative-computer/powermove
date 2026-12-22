@@ -50,13 +50,6 @@ impl Tap {
         self.filled = (self.filled + frames).min(WINDOW);
     }
 
-    pub fn clear(&mut self) {
-        for r in &mut self.rings {
-            r.fill(0.0);
-        }
-        self.filled = 0;
-    }
-
     /// The levels over the window, per channel (`measureBlock`).
     pub fn levels(&self) -> Vec<Level> {
         self.rings

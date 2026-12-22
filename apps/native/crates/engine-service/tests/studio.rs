@@ -4264,3 +4264,143 @@ fn custom_ortho_and_roll_reach_the_shared_renderer_view_without_document_edits()
         assert_eq!(doc.to_value().unwrap(), before);
     }
 }
+
+/// Review, round one: a still batch stopped part way (a watch cut off by
+/// its script's time) was cancelled whole, so its drawn frames were lost.
+/// Told to finish, it writes the frames it drew as a shorter sequence.
+#[test]
+fn a_still_batch_told_to_finish_keeps_the_frames_it_drew() {
+    use pm_engine_service::jobs::{ExportHandle, ExportRequest};
+    use pm_protocol::{
+        color::OutputColor,
+        common::{FrameRate, SessionId, TickRange},
+        priority::{AlphaOutput, ExportFormat, ExportSettings, JobSpec, JobState, QualityTier},
+    };
+    let doc = document(true, 100.);
+    let snapshot = pm_kernel::DocumentStore::new_untitled(doc.to_value().unwrap()).snapshot();
+    let tps = pm_protocol::common::TICKS_PER_SECOND;
+    let settings = ExportSettings {
+        format: ExportFormat::PngSequence { sixteen_bit: false },
+        alpha: AlphaOutput::None,
+        quality: QualityTier::High,
+        size: Size::new(256, 144),
+        frame_rate: FrameRate::new(30, 1),
+        range: TickRange {
+            start: Ticks::ZERO,
+            end: Ticks::new(tps / 30).unwrap(),
+        },
+        audio: false,
+        audio_index_playhead: None,
+        motion_blur: false,
+        color: OutputColor::SrgbImage,
+        precision: Precision::Float16,
+        dither: false,
+        draft_from_proxies: true,
+        delivery: Default::default(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("batch");
+    let mut request = ExportRequest::new(
+        "agent-still-finish".into(),
+        &snapshot,
+        JobSpec::Export {
+            session: SessionId::new(1).unwrap(),
+            composition: "test".into(),
+            settings,
+        },
+        Default::default(),
+        destination.clone(),
+    )
+    .unwrap();
+    request.preview = true;
+    let asked = 240;
+    request.still_times = Some((0..asked).map(|i| i * tps / 60).collect());
+    let handle = ExportHandle::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_pm-engine-service")),
+        request,
+    )
+    .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while handle.status().progress <= 0. && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    handle.finish();
+    let result = handle.wait().unwrap();
+    assert_eq!(result.state, JobState::Done, "{result:?}");
+    let frames = std::fs::read_dir(&destination)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "png"))
+        .count();
+    assert!((1..asked as usize).contains(&frames), "{frames} of {asked}");
+}
+
+#[test]
+fn still_times_batch_renders_multiple_3d_frames_in_one_child() {
+    use pm_engine_service::jobs::{ExportHandle, ExportRequest};
+    use pm_protocol::{
+        color::OutputColor,
+        common::{FrameRate, SessionId, TickRange},
+        priority::{AlphaOutput, ExportFormat, ExportSettings, JobSpec, JobState, QualityTier},
+    };
+    let doc = document(true, 100.);
+    let snapshot = pm_kernel::DocumentStore::new_untitled(doc.to_value().unwrap()).snapshot();
+    let tps = pm_protocol::common::TICKS_PER_SECOND;
+    let settings = ExportSettings {
+        format: ExportFormat::PngSequence { sixteen_bit: false },
+        alpha: AlphaOutput::None,
+        quality: QualityTier::High,
+        size: Size::new(256, 144),
+        frame_rate: FrameRate::new(30, 1),
+        range: TickRange {
+            start: Ticks::ZERO,
+            end: Ticks::new(tps / 30).unwrap(),
+        },
+        audio: false,
+        audio_index_playhead: None,
+        motion_blur: false,
+        color: OutputColor::SrgbImage,
+        precision: Precision::Float16,
+        dither: false,
+        draft_from_proxies: true,
+        delivery: Default::default(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("batch");
+    let mut request = ExportRequest::new(
+        "agent-still-batch".into(),
+        &snapshot,
+        JobSpec::Export {
+            session: SessionId::new(1).unwrap(),
+            composition: "test".into(),
+            settings,
+        },
+        Default::default(),
+        destination.clone(),
+    )
+    .unwrap();
+    request.preview = true;
+    request.still_times = Some(vec![0, tps / 4, tps / 2, (tps * 3) / 4]);
+    let started = std::time::Instant::now();
+    let result = ExportHandle::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_pm-engine-service")),
+        request,
+    )
+    .unwrap()
+    .wait()
+    .unwrap();
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(result.state, JobState::Done, "{result:?}");
+    let mut frames: Vec<_> = std::fs::read_dir(&destination)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "png"))
+        .collect();
+    frames.sort();
+    assert_eq!(frames.len(), 4, "batch must emit all 4 requested timestamps");
+    for path in &frames {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() > 200, "each PNG frame must contain rendered image data");
+    }
+    eprintln!("AGENT_STILL_BATCH_4F total_ms={elapsed_ms:.1} per_frame_ms={:.1}", elapsed_ms / 4.0);
+}

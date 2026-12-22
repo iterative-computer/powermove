@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, io::Read, path::PathBuf};
+use std::{collections::BTreeMap, io::Read};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalObject {
@@ -34,14 +34,8 @@ impl Record {
     pub fn payload(&self) -> &ExternalObject {
         &self.external[self.payload_index]
     }
-    pub fn payload_path(&self, snapshot: &Snapshot) -> Result<Option<PathBuf>> {
-        snapshot.blob_path(self.database, self.payload().number)
-    }
     pub fn revision(&self) -> Option<&str> {
         self.value.get("revision").and_then(Value::as_str)
-    }
-    pub fn fingerprint(&self) -> Option<&str> {
-        self.value.get("fingerprint").and_then(Value::as_str)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -313,27 +307,6 @@ pub fn encode_prefix(db: u64, store: u64, index: u64) -> Vec<u8> {
     out.extend_from_slice(&store.to_le_bytes()[..s]);
     out.extend_from_slice(&index.to_le_bytes()[..i]);
     out
-}
-
-/// Validate the *syntax* of the legacy sampled identity, without pretending it
-/// is a full-file hash. Matching candidates are checked by `migration`.
-pub fn v2_fingerprint(value: &str) -> Result<(u64, &str)> {
-    let mut p = value.split(':');
-    ensure!(p.next() == Some("v2"), "unsupported legacy fingerprint");
-    let size = p
-        .next()
-        .context("missing fingerprint size")?
-        .parse::<u64>()?;
-    let hash = p.next().context("missing fingerprint hash")?;
-    ensure!(
-        p.next().is_none()
-            && hash.len() == 64
-            && hash
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-        "invalid sampled fingerprint"
-    );
-    Ok((size, hash))
 }
 
 fn key_path(bytes: &[u8]) -> Result<Value> {

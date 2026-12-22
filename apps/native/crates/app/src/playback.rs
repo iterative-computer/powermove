@@ -5,7 +5,36 @@ use objc2::{MainThreadMarker, msg_send};
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use pm_engine_service::layers::PlaybackLayers;
+use pm_protocol::common::{TICKS_PER_SECOND, Ticks};
 use std::{cell::RefCell, rc::Rc};
+
+impl Controller {
+    /// Preview the frame under the graph pointer without moving the playhead
+    /// or drawing a second timeline skimmer through the popup.
+    fn sync_easing_skim(&self, previous: &mut Option<Ticks>, playing: bool, cx: &App) {
+        let frame = self.builtins.timeline.as_ref()
+            .filter(|_| !playing)
+            .and_then(|timeline| timeline.read(cx).easing_hover_time())
+            .and_then(|seconds| {
+                let at = seconds.clamp(0., self.duration());
+                self.rate.frame_start((at * self.rate.to_f64()).round() as i64).ok()
+            })
+            .and_then(|tick| Ticks::new(tick).ok());
+        if frame == *previous {
+            return;
+        }
+        // Leaving the graph can start a normal timeline skim in the same move.
+        let target = frame.or_else(|| {
+            self.skimming.at.and_then(|s| Ticks::new((s * TICKS_PER_SECOND as f64).round() as i64).ok())
+        });
+        if let Some(viewer) = &self.viewer
+            && viewer.skim(target, crate::skimming::input()).is_ok()
+        {
+            *previous = frame;
+        }
+    }
+}
+
 /// When panels hear about the transport: every paused time change, and only
 /// the start and end of playback (S3: no GPUI repaint while playing).
 #[derive(Default)]
@@ -101,21 +130,17 @@ pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32
 /// sRGB token colour as a CGColor (the type lives in objc2-core-graphics).
 macro_rules! cg {
     ($color:expr) => {{
-        let color: u32 = $color;
-        objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
-            ((color >> 16) & 255) as f64 / 255.,
-            ((color >> 8) & 255) as f64 / 255.,
-            (color & 255) as f64 / 255.,
-            1.,
-        )
-        .CGColor()
+        pm_shell::appkit::native_color($color).CGColor()
     }};
 }
 
 /// A `width` pt outline just outside the composition frame (the viewer's
 /// Metal layer), shown only when the comp cannot be told from the surround.
 #[derive(Default)]
-pub struct FrameOutline(Option<Retained<AnyObject>>);
+pub struct FrameOutline {
+    layer: Option<Retained<AnyObject>>,
+    last: Option<(usize, bool, u32, u32, [u64; 4])>,
+}
 impl FrameOutline {
     pub fn show(&mut self, host: &pm_shell::Host, visible: bool, color: u32, width: f32) {
         let metal = host.viewer_layer();
@@ -128,13 +153,30 @@ impl FrameOutline {
     }
 
     fn show_on(&mut self, parent: *mut AnyObject, visible: bool, color: u32, width: f32) {
-        if !visible && self.0.is_none() {
+        if !visible && self.layer.is_none() {
             return;
         }
         unsafe {
+            let bounds: NSRect = msg_send![parent, bounds];
+            let key = (
+                parent as usize,
+                visible,
+                color,
+                width.to_bits(),
+                [
+                    bounds.origin.x.to_bits(),
+                    bounds.origin.y.to_bits(),
+                    bounds.size.width.to_bits(),
+                    bounds.size.height.to_bits(),
+                ],
+            );
+            if self.last == Some(key) {
+                return;
+            }
+            self.last = Some(key);
             let _: () = msg_send![objc2::class!(CATransaction), begin];
             let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
-            let outline = self.0.get_or_insert_with(|| {
+            let outline = self.layer.get_or_insert_with(|| {
                 let l: Retained<AnyObject> =
                     Retained::from_raw(msg_send![objc2::class!(CALayer), new]).unwrap();
                 let _: () = msg_send![parent, addSublayer: &*l];
@@ -142,7 +184,6 @@ impl FrameOutline {
                 let _: () = msg_send![&*l, setAutoresizingMask: 2u32 | 16u32];
                 l
             });
-            let bounds: NSRect = msg_send![parent, bounds];
             let w = width as f64;
             let _: () = msg_send![&**outline, setFrame: NSRect::new(
                 NSPoint::new(-w, -w),
@@ -156,7 +197,7 @@ impl FrameOutline {
 }
 impl Drop for FrameOutline {
     fn drop(&mut self) {
-        if let Some(layer) = &self.0 {
+        if let Some(layer) = &self.layer {
             unsafe {
                 let _: () = msg_send![objc2::class!(CATransaction), begin];
                 let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
@@ -238,10 +279,11 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let host = entity.read(cx).host.clone();
     let mut playhead = None;
     let mut skimmer = None;
+    let mut easing_skim = None;
+    let mut audio_meter = None;
     if let Some(parent) = host.borrow().gpui.layer() {
         unsafe {
             let _: () = msg_send![&*parent,addSublayer:&*layers.timecode];
-            let _: () = msg_send![&*parent,addSublayer:&*layers.playhead];
             let _: () =
                 msg_send![&*layers.timecode,setAlignmentMode:objc2_quartz_core::kCAAlignmentLeft];
             let t = host.borrow().tokens.clone();
@@ -263,6 +305,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 &parent,
                 layers.playhead.clone(),
             ));
+            audio_meter = Some(crate::playhead::AudioMeter::new(&parent));
         }
     }
     let (tx, rx) = async_channel::bounded(1);
@@ -332,22 +375,38 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut last_playing_event = None::<bool>;
     // The playhead as extensions last heard it (`time`), and when.
     let mut last_time_event = None::<(f64, std::time::Instant)>;
+    let mut last_activity_gen = 0u64;
+    let activity_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut last_activity_time = None::<i64>;
     // The display link's next vsync (host seconds): where a playing playhead
     // and timecode will be seen, rather than where the last sample stood.
     let mut vsync = None::<f64>;
     let mut placeholder = None::<Placeholder>;
     cx.spawn(async move|cx| {
+        let mut retry = false;
         loop {
-            if rx.recv().await.is_err() { break; }
+            if retry {
+                // Yield to input even when the render worker is busy. A
+                // paused viewer may have no more display ticks to wake us.
+                cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
+                retry = false;
+                let _ = rx.try_recv();
+            } else if rx.recv().await.is_err() {
+                break;
+            }
             if weak.update(cx, |v,cx| {
+                v.sync_easing_preview(cx);
                 let Some(viewer)=&v.viewer else{
                     link.set_paused(true); *current.borrow_mut()=None; binding=None; placeholder=None;
                     // A closed project (Home stays in the window) leaves no playhead.
+                    if let Some(p)=&mut playhead { p.hide(); p.place_easing(None, NSRect::default()); }
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];let _:()=msg_send![&*layers.playhead,setHidden:true];let _:()=msg_send![&*viewer_time,setHidden:true];}
                     if let Some(s)=&mut skimmer { s.hide(); }
+                    if let Some(m)=&mut audio_meter { m.hide(); }
                     return
                 };
                 let new_viewer = current.borrow().as_ref().map(|v|v.identity()) != Some(viewer.identity());
+                if new_viewer { easing_skim = None; }
                 let layer_id = foreign_types::ForeignType::as_ptr(&host.borrow().viewer_layer()) as usize;
                 if new_viewer || bound_layer != Some(layer_id) {
                     bound_layer = Some(layer_id);
@@ -376,11 +435,17 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }) });
                     }
                 }
-                let tick = ticks.borrow_mut().take();
-                if let Some((target, _)) = tick {
+                // Only consume the phase after acquiring the snapshot. A
+                // newer display tick replaces it while a retry is pending.
+                let Some(sample) = viewer.try_playback_tick(*ticks.borrow()) else {
+                    retry = true;
+                    return;
+                };
+                if let Some((target, _)) = ticks.borrow_mut().take() {
                     vsync = Some(target);
                 }
-                let (status, viewer_stamp) = viewer.tick_and_status(tick);
+                let viewer_stamp = sample.stamp;
+                let status = &sample.status;
                 if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| f.stamp.doc_id == p.snapshot.doc_id) && f.gpu_ok && f.completion_host_seconds.is_some()) { v.pro_media.first_frame_ready(); }
                 if status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer_stamp.is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
                     host.borrow_mut().reveal_viewer_raster();
@@ -423,8 +488,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         crate::error_log::shared(cx).borrow_mut().push("Viewer",e);
                         format!("Viewer: {first} Details are in Window ▸ Error Log.")
                     }
-                }).or_else(|| extension_notice.line(&status))
-                    .or_else(|| failures_line(&status, v.published.as_deref()))
+                }).or_else(|| extension_notice.line(status))
+                    .or_else(|| failures_line(status, v.published.as_deref()))
                     .or_else(|| status.notice());
                 if line!=shown {
                     // Layers newly left out (or back): Properties marks them.
@@ -436,14 +501,54 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     }
                     shown=line;
                 }
-                v.tick_builtins(cx);
+                let time = status.clock.map_or(0., |clock| {
+                    clock.media_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
+                });
+                v.tick_builtins_at(sample.playing, time, cx);
                 let scale=v.host.borrow().window.backingScaleFactor();
-                if let Some(clock)=status.clock { v.watch_run(&clock); v.sync_popout(&clock); v.sync_studio_pane_clock(&clock); }
+                let mut playing_now = sample.playing;
+                if let Some(clock) = status.clock {
+                    playing_now = v.watch_run(&clock, &sample);
+                    v.flush_change_cards(cx);
+                    v.sync_popout(&clock);
+                    v.sync_studio_pane_clock(&clock);
+                }
                 v.sync_studio_panes(cx);
                 if let Some(clock)=status.clock {
                     // Shuttling is a run too: the live timecode shows at every speed.
                     let playing=status.wants_display && clock.state!=pm_protocol::clock::TransportState::Stopped;
-                    let playing_now = v.playing();
+                    v.sync_easing_skim(&mut easing_skim, playing || playing_now, cx);
+                    let cur_ticks = clock.media_time.get();
+                    if playing_now || last_activity_time != Some(cur_ticks) {
+                        last_activity_time = Some(cur_ticks);
+                        last_activity_gen = last_activity_gen.wrapping_add(1);
+                        activity_gen.store(last_activity_gen, std::sync::atomic::Ordering::Release);
+                        if !playing_now {
+                            let expected = last_activity_gen;
+                            let gen_ref = activity_gen.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(3))
+                                    .await;
+                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+                                    return;
+                                }
+                                let _ = this.update(cx, |v, _| {
+                                    if v.playing() {
+                                        return;
+                                    }
+                                    if let Some(runtime) = &v.builtins.runtime {
+                                        runtime.memory_pressure();
+                                    }
+                                    if let Some(host) = &v.extensions.host {
+                                        host.memory_pressure();
+                                    }
+                                    pm_engine_service::memory::pressure_relief();
+                                });
+                            })
+                            .detach();
+                        }
+                    }
                     if last_playing_event != Some(playing_now) {
                         last_playing_event = Some(playing_now);
                         if let Some(runtime) = &v.builtins.runtime {
@@ -457,6 +562,31 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                     "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
                                 }),
                             );
+                        }
+                        if !playing_now {
+                            let expected = last_activity_gen;
+                            let gen_ref = activity_gen.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(3))
+                                    .await;
+                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+                                    return;
+                                }
+                                let _ = this.update(cx, |v, _| {
+                                    if v.playing() {
+                                        return;
+                                    }
+                                    if let Some(runtime) = &v.builtins.runtime {
+                                        runtime.memory_pressure();
+                                    }
+                                    if let Some(host) = &v.extensions.host {
+                                        host.memory_pressure();
+                                    }
+                                    pm_engine_service::memory::pressure_relief();
+                                });
+                            })
+                            .detach();
                         }
                     }
                     // The playhead for extensions (`events.on("time")`): about
@@ -551,8 +681,18 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         let geometry=v.builtins.timeline_place;
                         let seconds=head_time.get()as f64/pm_protocol::common::TICKS_PER_SECOND as f64;
-                        // Playing, the timeline pages to keep its head in sight (v1).
-                        if playing && let Some(t)=&v.builtins.timeline { t.update(cx,|t,cx|t.follow_playhead(seconds,cx)); }
+                        // Both indicators sample the same presentation time, including
+                        // reverse playback, looping and the display link's lookahead.
+                        let easing = v.builtins.timeline.as_ref().and_then(|t| {
+                            t.update(cx, |t, cx| {
+                                if playing { t.follow_playhead(seconds, cx); }
+                                t.easing_playback(seconds, playing, cx)
+                            })
+                        });
+                        if let Some(p) = &mut playhead {
+                            let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(host.gpui.bounds().size.width, height));
+                            p.place_easing(geometry.and(easing), bounds);
+                        }
                         let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
                         // The playhead ends where the tracks do, above the bottom bar.
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
@@ -599,7 +739,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let tall=(r.h-y-foot).max(0.) as f64;
                             if let Some(p)=&mut playhead {
                                 if head_shown {
-                                    p.place(r.x as f64+offset,seconds*pps,r.x as f64+column,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,playing,timeline_tokens);
+                                    p.place(r.x as f64+offset,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,timeline_tokens);
                                     // The Value Graph's readouts ride on the head (v1).
                                     let marks=v.builtins.timeline.as_ref().map(|t|t.read(cx).graph_marks(seconds)).unwrap_or_default();
                                     p.marks(&marks,height,scale,&host.tokens);
@@ -616,19 +756,43 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 _=>s.hide(),
                             }
                         }
+                        if let Some(m)=&mut audio_meter {
+                            if let Some(t)=&v.builtins.timeline {
+                                t.update(cx, |t, _| t.set_native_audio_meter(true));
+                                let (meter_rect, reset_gen) = {
+                                    let t = t.read(cx);
+                                    (t.audio_meter_rect(), t.audio_meter_reset_gen())
+                                };
+                                let place = geometry.zip(meter_rect).map(|((r, y), rect)| {
+                                    (r.x as f64 + rect.x, (r.y + y) as f64 + rect.y)
+                                });
+                                let peaks = status.levels.as_ref().map(|l| {
+                                    std::array::from_fn(|i| {
+                                        l.master.peak.get(i).or(l.master.peak.first()).copied().unwrap_or(0.) as f64
+                                    })
+                                });
+                                m.update(place, height, peaks, playing, reset_gen);
+                            } else {
+                                m.hide();
+                            }
+                        }
                         let _:()=msg_send![objc2::class!(CATransaction),commit];
                     }
-                } else if v.builtins.timeline_place.is_none() {
+                } else {
+                    if let Some(p)=&mut playhead { p.place_easing(None, NSRect::default()); }
+                    if v.builtins.timeline_place.is_some() { return; }
                     // No clock yet (or none any more): still nothing of a
                     // timeline that is not on screen.
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];}
                     if let Some(p)=&mut playhead { p.hide(); }
                     if let Some(s)=&mut skimmer { s.hide(); }
+                    if let Some(m)=&mut audio_meter { m.hide(); }
                 }
             }).is_err(){break;}
         }
         drop(playhead);
         drop(skimmer);
+        drop(audio_meter);
         unsafe {let _:()=msg_send![&*layers.timecode,removeFromSuperlayer];let _:()=msg_send![&*layers.playhead,removeFromSuperlayer];let _:()=msg_send![&*viewer_time,removeFromSuperlayer];}
     }).detach();
 }
@@ -639,22 +803,15 @@ fn failures_line(
     status: &pm_engine_service::ViewerStatus,
     published: Option<&pm_kernel::Published>,
 ) -> Option<String> {
-    let mut ids: Vec<&str> = vec![];
-    for f in &status.layer_failures {
-        if !ids.contains(&f.layer.as_str()) {
-            ids.push(&f.layer);
-        }
-    }
-    let first = *ids.first()?;
+    let first = &status.layer_failures.first()?.layer;
+    let ids: std::collections::BTreeSet<_> =
+        status.layer_failures.iter().map(|f| &f.layer).collect();
     let name = published
         .and_then(|p| {
             let root = p.snapshot.root()?;
             let at = pm_kernel::model::find_layer(root, first)?;
-            let layer = pm_kernel::model::layer_at(root, &at)?.to_value();
-            layer
-                .get("name")
-                .and_then(pm_model::Value::as_str)
-                .map(str::to_owned)
+            let layer = pm_kernel::model::layer_at(root, &at)?;
+            layer.get("name").and_then(crate::node_string)
         })
         .filter(|n| !n.is_empty());
     Some(match (ids.len(), name) {
@@ -764,13 +921,12 @@ fn layer_failure_source(
         let root = p.snapshot.root()?;
         let comp = pm_kernel::model::comp_node(root, Some(&failure.composition)).unwrap_or(root);
         let at = pm_kernel::model::find_layer(comp, &failure.layer)?;
-        Some(pm_kernel::model::layer_at(comp, &at)?.to_value())
+        pm_kernel::model::layer_at(comp, &at)
     });
     match layer
-        .as_ref()
         .and_then(|layer| layer.get("d"))
         .and_then(|data| data.get("definition"))
-        .and_then(pm_model::Value::as_str)
+        .and_then(crate::node_string)
     {
         Some(definition) => definition_failure_source(&failure.layer, definition, contributions),
         None => format!("Layer {}", failure.layer),
@@ -823,14 +979,14 @@ mod placeholder_tests {
 
         // Hidden outline before creation must not touch the viewer layer's sublayers.
         outline.show_on(parent_ptr, false, 0x333333, 1.);
-        assert!(outline.0.is_none());
+        assert!(outline.layer.is_none());
         let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
         assert!(keys.is_null(), "hidden FrameOutline triggered animations");
 
         // Showing and dropping the outline must not attach a CoreAnimation
         // `transition` fade to the viewer Metal layer.
         outline.show_on(parent_ptr, true, 0x333333, 1.);
-        assert!(outline.0.is_some());
+        assert!(outline.layer.is_some());
         let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
         assert!(keys.is_null(), "FrameOutline::show triggered implicit transition");
 

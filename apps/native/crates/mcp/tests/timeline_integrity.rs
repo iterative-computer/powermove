@@ -94,6 +94,35 @@ fn ok(v: Value) -> Value {
 fn text(v: &Value) -> String {
     v["content"][0]["text"].as_str().unwrap_or("").to_owned()
 }
+#[test]
+fn custom_ease_reaches_scale_and_source_time_from_the_typed_api() {
+    let f = Fixture::new();
+    f.clips(&[("clip", 2., 4., 0.)]);
+    let result = ok(f.script(
+        r#"
+        const clip = pm.ids.layer("clip");
+        const ease = [0.0734, 0.9938, 0.9279, 0.9828] as const;
+        await pm.keyframes.set(clip, "scale.x", [
+            { time: 2, value: 180, ease }, { time: 3.2, value: 154.5 }
+        ]);
+        await pm.timeline.remap(clip, [
+            { time: 2, source: 0, ease }, { time: 3.2, source: 2 },
+        ]);
+        "#,
+    ));
+    assert_eq!(result["ok"], true, "{result}");
+    let doc = f.read();
+    let clip = &doc["layers"][0];
+    for keys in [&clip["p"]["scale.x"]["kf"], &clip["d"]["sourceTime"]["kf"]] {
+        assert_eq!(keys[0]["t"].as_f64(), Some(0.), "{keys}");
+        assert_eq!(keys[1]["t"].as_f64(), Some(1.2));
+        assert_eq!(keys[0]["outInterp"], "bezier");
+        assert_eq!(keys[1]["inInterp"], "bezier");
+        assert!((keys[0]["outEase"]["influence"].as_f64().unwrap() - 7.34).abs() < 1e-6);
+        assert!((keys[1]["inEase"]["influence"].as_f64().unwrap() - 7.21).abs() < 1e-6);
+    }
+}
+
 /// Every clip meets the next exactly: no gap, no overlap.
 fn butted(f: &Fixture, what: &str) {
     let t = f.timeline();

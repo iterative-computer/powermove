@@ -1,8 +1,12 @@
 # Releasing Powermove V2
 
-One manual workflow, `.github/workflows/release-v2.yml` (Actions › Release Powermove V2),
-builds, signs, notarizes and publishes a V2 release. Its steps live in
-`apps/native/packaging/release.sh` and `package.py`, so a local dry run runs the same code.
+**Prebuild Powermove V2** runs on pushes to `main`. It compiles unsigned binaries
+on a GitHub-hosted Mac with read-only repository access. It has its own queue.
+A newer push cancels the previous prebuild and leaves production releases alone.
+
+**Release Powermove V2** runs only by hand. It uses the same compiler steps as
+the prebuild. The app gets its version when it is bundled and signed. Only a
+manual publication creates a tag, updates the feeds and marks a release Latest.
 
 A release is one GitHub release `v<version>` marked **Latest**, with five assets:
 
@@ -54,24 +58,84 @@ lane and profile launches never use the public feed (`crates/app/src/updates.rs`
    `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID` (the App Store Connect key
    V1 uses) and `SPARKLE_ED_PRIVATE_KEY`.
 3. **Repository secrets** (V1's, reused as they are): `APPLE_CERTIFICATE_P12` (base64 of the
-   Developer ID Application .p12) and `APPLE_CERTIFICATE_PASSWORD`.
+   Developer ID Application .p12) and `APPLE_CERTIFICATE_PASSWORD`. For crash symbols, set
+   `POSTHOG_CLI_API_KEY`, a PostHog personal API key that may write error tracking
+   symbols (see [Crash symbols](#crash-symbols)).
 4. Actions enabled for the repository.
 
 ## Cutting a release
 
-1. **Dry run.** Run workflow on the release branch with the version (newer than 1.3.2,
-   e.g. `2.0.0`), the notes, and *Dry run* checked. It builds (the first run also builds the
-   V8 sandbox library from source and caches it), signs with the Developer ID, checks V1's
-   requirement and keeps `signed-app-<v>`, `symbols-<v>` and `dry-run-<v>` (DMG and feeds signed
-   with a throwaway key, checked with electron-updater 6.8.3's own parser). Nothing is published.
-2. Install the dry-run DMG on a spare account and open it (not notarized: Control-click › Open).
-   Check that Powermove › Check for Updates… opens Sparkle's window: this is the first launch
-   of a Developer ID build, where the hardened runtime loads Sparkle and the FFmpeg libraries.
-3. **Release.** Run workflow again with the same version and notes and *Dry run* unchecked.
-   Approve the `release` deployment when GitHub asks. The job notarizes and staples the app
-   and the DMG, writes and signs the feeds, checks them with electron-updater, then publishes
-   `v<version>` as Latest (draft first, every asset uploaded, then published).
-4. Within a few hours V1 users have it waiting for their next quit; V2 users within a day.
+Open Actions → Release Powermove V2 → Run workflow. Choose the release branch
+and a version newer than the latest public version. The default is a dry run.
+
+| Goal | Dry run | Prepare only | Build run ID |
+| --- | --- | --- | --- |
+| Check the build and feeds | On | Off | Empty |
+| Prepare a signed, notarized version for later | Off | On | Empty or a successful dry run ID |
+| Publish a prepared version | Off | Off | Successful preparation run ID |
+| Build and publish now | Off | Off | Empty or a successful dry run ID |
+
+A dry run checks signing, the V1 update requirements and both feeds with a
+throwaway feed key. It keeps the signed app, symbols and a test DMG. The DMG
+has not gone through Apple notarization.
+
+To minimize the wait at publication, prepare once the version and commit are
+fixed. Approve the release environment if prompted. This step notarizes and
+staples the app and DMG. It saves the final ZIP and DMG together for seven days
+as `prepared-<version>`. This is a public repository, so treat workflow artifacts
+as public. Test the prepared DMG on a spare account and check Powermove →
+Check for Updates… before publishing.
+
+To publish, enter the number at the end of the preparation run URL as the build
+run ID. Use the same branch, commit and version. Supply the final notes now.
+The workflow checks both tickets, the app signature and update settings, signs
+and tests both feeds, then uploads all five assets to a draft before publishing.
+If you use a dry run ID instead, the workflow also notarizes the app and DMG.
+A changed commit needs a new build. A signed app is retained for 14 days.
+
+### What the workflow reuses
+
+- With an empty build run ID, the workflow looks for a successful push prebuild
+  of the exact `main` commit. The unsigned app binaries, matching crash symbols
+  and FFmpeg build stay together for three days. Missing or expired prebuilds
+  trigger a normal compile. An explicit run ID must match the workflow,
+  repository, branch, commit and version. Downloads from another run must
+  match GitHub's recorded SHA-256 before extraction.
+- The shared compile action reuses V8, Zig, FFmpeg, native media libraries,
+  Bun packages and Rust compiler outputs. FFmpeg verification runs on restore.
+  Rust compilation keeps the distribution profile and packed crash symbols.
+  Look at the cache steps and sccache statistics to distinguish a warm build
+  from a full compile. Signing credentials stay out of these caches.
+
+## Crash symbols
+
+The build job saves `powermove-native.dSYM` as the `symbols-<version>` artifact for
+90 days. After preparation or direct publication, **Upload crash symbols to PostHog**
+sends it to the Powermove project using `POSTHOG_CLI_API_KEY`. Reusing a signed
+dry run takes symbols from that run. Publishing an already prepared archive skips
+the duplicate upload. A missing key or failed upload leaves the release intact.
+
+To retry, set `POSTHOG_CLI_API_KEY` in the environment and use the artifact from
+the exact build. For example, set `RUN_ID` and `VERSION` to the build run ID and
+version number, then run the following from the repository root.
+
+```sh
+gh run download "$RUN_ID" -n "symbols-$VERSION" -D symbols
+dwarfdump --uuid symbols/powermove-native.dSYM
+npm exec --package=@posthog/cli@0.20.2 -- python3 apps/native/packaging/package.py upload-symbols \
+  --directory symbols --version "$VERSION"
+```
+
+The UUID must match the event's `debug_id`. A rebuild of the same version may
+have a different UUID. PostHog uses these symbols for native `$exception` frames.
+For `hang` events the app resolves function names locally. To look up a fallback
+offset such as `powermove+0x1a40`, use the matching arm64 dSYM.
+
+```sh
+offset=0x1a40
+atos -arch arm64 -o symbols/powermove-native.dSYM/Contents/Resources/DWARF/powermove-native \
+  -l 0x100000000 "$(printf '0x%x' $((0x100000000 + offset)))"
+```
 
 ## Cautions
 

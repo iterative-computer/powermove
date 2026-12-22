@@ -118,7 +118,8 @@ pub fn blend_channel(
 /// destination with a blend mode and layer alpha (`FRAG_COMPOSITE`):
 /// unpremultiply both (guarded at α > 0.0001), blend their straight colors,
 /// then retain each premultiplied source where the other is translucent.
-pub fn legacy_composite(mode: BlendMode, src: [f64; 4], dst: [f64; 4], alpha: f64) -> [f64; 4] {
+#[cfg(test)]
+fn legacy_composite(mode: BlendMode, src: [f64; 4], dst: [f64; 4], alpha: f64) -> [f64; 4] {
     let s = src.map(|v| v * alpha);
     let un = |p: [f64; 4]| -> [f64; 3] {
         if p[3] > 0.0001 {

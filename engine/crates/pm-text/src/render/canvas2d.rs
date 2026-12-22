@@ -129,11 +129,6 @@ pub(crate) enum MaskLookup {
 }
 
 impl CanvasMasks {
-    /// Drops every mask and font (idle `forget_glyphs`, critical memory).
-    pub fn clear(&mut self) {
-        self.evict_masks();
-        self.fonts = CoreTextReference::default();
-    }
     /// Drops the masks only: a full mask cache keeps its fonts and their
     /// providers, so the next misses do not copy and parse fonts again.
     fn evict_masks(&mut self) {
@@ -698,10 +693,7 @@ mod tests {
                 "mask eviction must not hide font growth"
             );
         }
-        // This is the clear reached by TextContext::forget_glyphs on idle and
-        // Renderer::trim(0) under critical pressure.
-        cache.clear();
-        assert_eq!(cache.fonts.retained_for_test(), (0, 0));
+        cache.evict_masks();
         assert!(cache.masks.is_empty());
         assert_eq!(cache.bytes, 0);
         let again = cache

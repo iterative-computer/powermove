@@ -183,6 +183,7 @@ pub(super) struct Context<'a> {
     pub halt: &'a Arc<AtomicBool>,
     pub paused: &'a dyn Fn() -> bool,
     pub model: &'a Model,
+    pub user_mcp: &'a crate::user_mcp::Loaded,
     pub stream: &'a mpsc::Sender<StreamChunk>,
     pub approve: &'a mut dyn FnMut(&str, &str) -> bool,
     pub ask_user: &'a mut dyn FnMut(Value) -> Result<BTreeMap<String, Vec<String>>, String>,
@@ -291,7 +292,7 @@ pub(super) fn call(
             result: r,
             exit_code: None,
         }),
-        "mcp" => run_mcp(&args, ctx).map(|r| Outcome {
+        "mcp" => run_mcp(&args, ctx.access, ctx.user_mcp).map(|r| Outcome {
             result: r,
             exit_code: None,
         }),
@@ -359,10 +360,6 @@ fn require_write_permission(ctx: &mut Context<'_>, target: &Path, verb: &str) ->
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// shell (live streaming + Stop/Pause process-group kill + interact/stop)
-// ---------------------------------------------------------------------------
 
 fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<Outcome, String> {
     if ctx.access == Access::Editor {
@@ -611,10 +608,6 @@ fn wait_shell(
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// read_file, write_file, edit_file, glob_files, grep_files
-// ---------------------------------------------------------------------------
 
 fn image_mime(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -934,10 +927,6 @@ fn grep_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     }))
 }
 
-// ---------------------------------------------------------------------------
-// web_fetch & web_search (full network freedom in Project/Computer)
-// ---------------------------------------------------------------------------
-
 fn web_fetch(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     if ctx.access == Access::Editor {
         return Err("web_fetch is outside Editor access. Ask the user to change Access.".into());
@@ -1110,10 +1099,6 @@ fn extract_attr<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     Some(&text[i..i + end])
 }
 
-// ---------------------------------------------------------------------------
-// ask_user_question (interactive Agent panel question card)
-// ---------------------------------------------------------------------------
-
 fn ask_user_question(args: &Value, ctx: &mut Context<'_>) -> Result<ToolResult, String> {
     let questions = args["questions"]
         .as_array()
@@ -1164,10 +1149,6 @@ fn ask_user_question(args: &Value, ctx: &mut Context<'_>) -> Result<ToolResult, 
     let answers = (ctx.ask_user)(card)?;
     Ok(ToolResult::text(json!({"answers": answers}).to_string()))
 }
-
-// ---------------------------------------------------------------------------
-// agent (sub-agents backed by a real child Aero Runtime)
-// ---------------------------------------------------------------------------
 
 fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<ToolResult, String> {
     if ctx.subagent_depth >= 1 {
@@ -1259,6 +1240,7 @@ fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Resul
                 halt: ctx.halt,
                 paused: ctx.paused,
                 model: ctx.model,
+                user_mcp: ctx.user_mcp,
                 stream: ctx.stream,
                 approve: ctx.approve,
                 ask_user: ctx.ask_user,
@@ -1328,10 +1310,6 @@ fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Resul
     runtime.close();
     Err(format!("Sub-agent '{agent_name}' exceeded its time limit."))
 }
-
-// ---------------------------------------------------------------------------
-// skill (discover & read project/user skills)
-// ---------------------------------------------------------------------------
 
 fn skill_dirs(workspace: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![
@@ -1406,16 +1384,10 @@ fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// mcp (external user-configured MCP servers via stdio JSON-RPC)
-// ---------------------------------------------------------------------------
-
-fn run_mcp(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
-    if ctx.access == Access::Editor {
+fn run_mcp(args: &Value, access: Access, loaded: &crate::user_mcp::Loaded) -> Result<ToolResult, String> {
+    if access == Access::Editor {
         return Err("External MCP servers are outside Editor access.".into());
     }
-    let vars: BTreeMap<String, String> = std::env::vars().collect();
-    let loaded = crate::user_mcp::load(crate::Provider::Aero, ctx.access, &vars);
     let action = args["action"].as_str().unwrap_or("list");
     if action == "list" {
         let names: Vec<&str> = loaded.servers.keys().map(String::as_str).collect();
@@ -1530,6 +1502,36 @@ fn run_mcp(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     Ok(ToolResult::text(
         reply.get("result").cloned().unwrap_or(reply).to_string(),
     ))
+}
+
+#[test]
+fn aero_mcp_lists_and_calls_only_servers_from_an_opted_in_launch() {
+    use crate::{Provider::Aero, launch::Environment};
+
+    let home = std::env::temp_dir().join(format!("pm-aero-mcp-{}", std::process::id()));
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers":{"fixture":{"command":"never-start-this"}}}"#,
+    )
+    .unwrap();
+    let mut env = Environment::current(home.clone(), vec![], vec![]);
+    env.vars = BTreeMap::from([("HOME".into(), home.display().to_string())]);
+    let list = |loaded: &crate::user_mcp::Loaded| {
+        let reply = run_mcp(&json!({"action":"list"}), Access::Project, loaded).unwrap();
+        serde_json::from_str::<Value>(&reply.text).unwrap()["servers"].clone()
+    };
+    let call = json!({"action":"call","server":"fixture","tool":"read"});
+    let off = env.user_servers(Aero, Access::Project);
+    assert_eq!(list(&off), json!([]));
+    assert!(matches!(run_mcp(&call, Access::Project, &off), Err(e) if e.contains("No configured MCP server")));
+    env.user_mcp.store(true, Ordering::Release);
+    let on = env.user_servers(Aero, Access::Project);
+    assert!(env.user_servers(Aero, Access::Editor).servers.is_empty());
+    assert!(run_mcp(&call, Access::Editor, &on).is_err());
+    fs::remove_dir_all(home).unwrap();
+    assert_eq!(list(&on), json!(["fixture"]));
+    assert_eq!(list(&off), json!([]));
 }
 
 fn clip_utf8(s: &str, max_bytes: usize) -> String {

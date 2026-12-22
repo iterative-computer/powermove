@@ -119,6 +119,17 @@ impl Component {
             } else {
                 Self::TextField
             }),
+            // A bare `<button>` (no style or class, no control kind, no
+            // metadata) is the kit's push button, titled with its text.
+            // Panels that draw their own buttons style them.
+            "button"
+                if control.is_none()
+                    && !["binding", "style", "class", "metadata"]
+                        .iter()
+                        .any(|k| node.props.contains_key(*k)) =>
+            {
+                Some(Self::PushButton)
+            }
             _ => None,
         }
     }
@@ -245,7 +256,7 @@ pub enum Transition {
     },
 }
 impl Recipe {
-    pub fn new(kind: Component, t: &Tokens, glass_available: bool) -> Self {
+    pub fn new(kind: Component, t: &Tokens) -> Self {
         use Component::*;
         let widget = match kind {
             InspectorRow => Widget::InspectorRow,
@@ -297,7 +308,7 @@ impl Recipe {
         );
         Self {
             widget,
-            material: t.material(kind.surface(), glass_available),
+            material: t.material(kind.surface()),
             content_material: Material::Solid,
             background: if kind == FormGroup {
                 t.colors.fill

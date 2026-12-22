@@ -30,6 +30,7 @@ pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-mcp = { path = "../mcp" }
 pm-ext-history = { path = "../ext-history" }
 pm-export = { path = "../../../../engine/crates/pm-export" }
+pulldown-cmark = { version = "0.13", default-features = false }
 url = "2.5"
 pm-shell = { path = "../shell" }
 pm-telemetry = { path = "../telemetry" }
@@ -108,10 +109,6 @@ harness = false
 name = "composer_return"
 harness = false
 
-[[example]]
-name = "pm-corpus"
-path = "../../../../tools/corpus/main.rs"
-
 [dev-dependencies.gpui]
 package = "gpui-ce"
 path = "../../vendor/gpui-ce/crates/gpui"
@@ -138,8 +135,6 @@ version = "1"
 [dev-dependencies.pm-store-host]
 path = "../store-host"
 
-[dev-dependencies.fs2]
-version = "0.4"
 [dev-dependencies.pm-media]
 path = "../../../../engine/crates/pm-media"
 [dev-dependencies.pm-render]

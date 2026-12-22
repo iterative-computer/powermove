@@ -161,11 +161,11 @@ pub struct TargetPool {
     usage: std::collections::HashMap<Key, KeyUse>,
     // Loan-backed storage that moved out of the idle list can still be
     // sampled by the submitted frame. A new generation still charges it.
-    retained: std::collections::HashMap<wgpu::Texture, (u64, Option<Fence>)>,
+    // Tuple: (bytes, fence, currently_in_free).
+    retained: std::collections::HashMap<wgpu::Texture, (u64, Option<Fence>, bool)>,
+    retained_checked_out_bytes: u64,
     retired: Vec<(u64, Option<Fence>)>,
     eviction_bytes: u64,
-    aged_out_bytes: u64,
-    playback_high_water: u64,
     /// Bytes held by targets in the pool and taken from it.
     live_bytes: u64,
     created: u64,
@@ -181,10 +181,9 @@ impl Default for TargetPool {
             playback_budget: 0,
             usage: Default::default(),
             retained: Default::default(),
+            retained_checked_out_bytes: 0,
             retired: Vec::new(),
             eviction_bytes: 0,
-            aged_out_bytes: 0,
-            playback_high_water: 0,
             live_bytes: 0,
             created: 0,
         }
@@ -219,13 +218,8 @@ impl TargetPool {
         // A discarded target's submitted commands still own its storage.
         // Count that in usage, but keep the reusable working set: trimming
         // it to compensate would force those same allocations next frame.
-        let checked_out = self
-            .retained
-            .iter()
-            .filter(|(texture, _)| !self.free.iter().any(|(_, t, _)| &t.texture == *texture))
-            .map(|(_, (bytes, _))| *bytes)
-            .sum::<u64>();
-        self.playback_budget.saturating_sub(checked_out)
+        self.playback_budget
+            .saturating_sub(self.retained_checked_out_bytes)
     }
 
     pub const FREE_BUDGET: u64 = 48 << 20;
@@ -248,7 +242,6 @@ impl TargetPool {
         let mut i = 0;
         while i < self.free.len() {
             if self.frame.wrapping_sub(self.free[i].2) > Self::MAX_IDLE_FRAMES {
-                self.aged_out_bytes += self.free[i].1.bytes();
                 self.evict(i);
             } else {
                 i += 1;
@@ -299,8 +292,12 @@ impl TargetPool {
             pm_perf::bump(pm_perf::Counter::TargetPoolHits);
             let target = self.free.swap_remove(i).1;
             self.free_bytes -= target.bytes();
-            if let Some((_, done)) = self.retained.get_mut(&target.texture) {
+            if let Some((bytes, done, in_free)) = self.retained.get_mut(&target.texture) {
                 *done = None;
+                if *in_free {
+                    *in_free = false;
+                    self.retained_checked_out_bytes += *bytes;
+                }
             }
             return target;
         }
@@ -372,10 +369,9 @@ impl TargetPool {
             for (_, target, _) in &self.free {
                 self.retained
                     .entry(target.texture.clone())
-                    .or_insert_with(|| (target.bytes(), None));
+                    .or_insert_with(|| (target.bytes(), None, true));
             }
         }
-        self.playback_high_water = self.playback_high_water.max(self.playback_charged());
         if self.retained.is_empty() && self.retired.iter().all(|(_, done)| done.is_some()) {
             return;
         }
@@ -386,7 +382,7 @@ impl TargetPool {
         });
         // A checked-out target may be read from a kept prefix without
         // another pool take. Fence it with every submission until returned.
-        for (_, fence) in self.retained.values_mut() {
+        for (_, fence, _) in self.retained.values_mut() {
             *fence = Some(done.clone());
         }
         for (_, fence) in &mut self.retired {
@@ -404,21 +400,6 @@ impl TargetPool {
             .sum()
     }
 
-    fn playback_charged(&self) -> u64 {
-        self.retained.values().map(|(bytes, _)| *bytes).sum::<u64>() + self.retired_bytes()
-    }
-
-    /// Assigned, charged, high-water, evicted and aged-out nominal pool bytes.
-    pub fn playback_stats(&self) -> (u64, u64, u64, u64, u64) {
-        (
-            self.playback_budget,
-            self.playback_charged(),
-            self.playback_high_water,
-            self.eviction_bytes,
-            self.aged_out_bytes,
-        )
-    }
-
     fn push_free(&mut self, target: Target) {
         let key = Key {
             width: target.width(),
@@ -428,6 +409,12 @@ impl TargetPool {
         };
         if let Some(usage) = self.usage.get_mut(&key) {
             usage.outstanding = usage.outstanding.saturating_sub(1);
+        }
+        if let Some((bytes, _, in_free)) = self.retained.get_mut(&target.texture)
+            && !*in_free
+        {
+            *in_free = true;
+            self.retained_checked_out_bytes -= *bytes;
         }
         self.free_bytes += target.bytes();
         self.free.push((key, target, self.frame));
@@ -487,10 +474,13 @@ impl TargetPool {
     }
 
     fn retire_loan(&mut self, target: &Target) {
-        if let Some((bytes, done)) = self.retained.remove(&target.texture)
-            && !complete(&done)
-        {
-            self.retired.push((bytes, done));
+        if let Some((bytes, done, in_free)) = self.retained.remove(&target.texture) {
+            if !in_free {
+                self.retained_checked_out_bytes -= bytes;
+            }
+            if !complete(&done) {
+                self.retired.push((bytes, done));
+            }
         }
     }
 

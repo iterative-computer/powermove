@@ -3,6 +3,7 @@ import type { Row } from "../contracts";
 import { InspectorPanel } from "../view";
 import { binding, fixture, snapshot } from "./fixture";
 import { Probe } from "./probe";
+import { read } from "../../../test/reader";
 
 const position: Row = {
   id: "vector-point.position",
@@ -70,6 +71,15 @@ test("Point Position's one trailing diamond drives the Path key action", async (
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
+    expect(read(p.commits).lines.slice(-7)).toEqual([
+      'DisclosureTriangle "2 points selected" open',
+      'Group "Position"',
+      '"X"',
+      'NumberInput "Position X" = "22 pixels"',
+      '"Y"',
+      'NumberInput "Position Y" = "40 pixels"',
+      'Button "Keyframe, Position" = "not animated"',
+    ]);
     const mark = p.node("key:vector-point.position");
     const slot = p.result.nodes[String(mark.parent)];
     expect(slot?.props["data-pm-slot"]).toBe("trailing");
@@ -134,6 +144,15 @@ test("Mirroring and Matching use the native popup with typed choices", async () 
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
+    expect(read(p.commits).lines.slice(-7)).toEqual([
+      'DisclosureTriangle "Morph" open',
+      '"Circle"',
+      '"4 points"',
+      '"Star"',
+      '"10 points"',
+      'ComboBox "Mirroring" = "Angle and length": None | Angle | Angle and length',
+      'ComboBox "Matching" = "Auto (6 points added)" (Auto (6 points added)): Auto (6 points added) | Manual',
+    ]);
     const matching = p.node(`value:${rows[1].id}`);
     expect(matching.props).toMatchObject({
       options: [
@@ -152,9 +171,6 @@ test("Mirroring and Matching use the native popup with typed choices", async () 
       { type: "write", binding: "mirroring", value: "angle" },
       { type: "write", binding: "matching", value: "manual" },
     ]);
-    const texts = Object.values(p.result.nodes).map((node) => node.text);
-    expect(texts).toContain("4 points");
-    expect(texts).toContain("10 points");
     expect(p.result.wireDiagnostics).toEqual([]);
   } finally {
     await p.dispose();

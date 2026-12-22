@@ -3,6 +3,42 @@ use crate::{EffectDefinition, Inspector, InspectorError, ParamDefinition};
 use pm_fx_defs::{Definition, catalog::EffectCatalog};
 use pm_kernel::QueryError;
 use pm_model::Value;
+use std::collections::{HashMap, HashSet};
+
+/// Shaderless metadata projection of `EffectCatalog`: Inspector only inspects
+/// parameters, labels, versions, and UI/grade metadata, so dropping GLSL shader
+/// bodies (`frag`, `passes`) avoids retaining ~6 MB of source per panel.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EffectMetadataCatalog {
+    entries: HashMap<(String, u64), Definition>,
+    current: HashSet<String>,
+}
+
+impl EffectMetadataCatalog {
+    fn from_catalog(catalog: &EffectCatalog) -> Self {
+        let mut entries = HashMap::new();
+        for (id, version, def) in catalog.definitions() {
+            let mut stripped = def.clone();
+            stripped.frag.clear();
+            stripped.frag.shrink_to_fit();
+            stripped.metadata.remove("passes");
+            entries.insert((id.to_owned(), version), stripped);
+        }
+        let current = catalog
+            .current_definitions()
+            .map(|d| d.id.clone())
+            .collect();
+        Self { entries, current }
+    }
+
+    fn has_current(&self, id: &str) -> bool {
+        self.current.contains(id)
+    }
+
+    fn get(&self, id: &str, version: u64) -> Option<&Definition> {
+        self.entries.get(&(id.to_owned(), version))
+    }
+}
 
 pub(crate) fn typed(definition: &Definition) -> EffectDefinition {
     EffectDefinition {
@@ -44,17 +80,15 @@ impl Inspector {
         {
             return Err(InspectorError::InvalidInput);
         }
-        let changed = !self
-            .effect_catalog
-            .as_ref()
-            .is_some_and(|old| old.definitions().eq(catalog.definitions()));
+        let metadata = EffectMetadataCatalog::from_catalog(&catalog);
+        let changed = self.effect_catalog.as_ref() != Some(&metadata);
         for d in catalog.current_definitions() {
             self.definitions.insert(d.id.clone(), typed(d));
         }
         if !changed {
             return Ok(());
         }
-        self.effect_catalog = Some(catalog);
+        self.effect_catalog = Some(metadata);
         self.definition_generation = self.definition_generation.wrapping_add(1);
         Ok(())
     }
@@ -88,7 +122,7 @@ impl Inspector {
             return self.definitions.get(id).cloned();
         };
         let version = saved_version(effect)?;
-        if catalog.current(id).is_none() {
+        if !catalog.has_current(id) {
             return self
                 .definitions
                 .get(id)

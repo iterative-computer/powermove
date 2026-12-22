@@ -209,6 +209,9 @@ pub fn channel_label(key: &[u8]) -> Option<&'static str> {
 
 /// `textAnimatorLabel(key)`.
 pub fn text_animator_label(key: &JsString) -> JsValue {
+    if let Some(control) = key.as_str().and_then(crate::text_anim::stagger_control) {
+        return JsValue::from(control.label);
+    }
     let name = match key.as_bytes() {
         b"opacity" => "Opacity",
         b"x" => "Position X",

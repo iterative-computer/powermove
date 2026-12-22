@@ -3,12 +3,12 @@
 //! cannot prevent cancellation, timeouts, or process-group termination.
 use crate::{
     Effects, Event, claude, codex, codex_exec,
-    delivery::{self, Delivery, Surface},
+    delivery::Surface,
     protocol::Lines,
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::OpenOptions,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -20,6 +20,9 @@ use std::{
 mod startup_fallback;
 use startup_fallback::StartupFallback;
 pub(crate) use startup_fallback::{Direction, spawn_project};
+
+const EVENT_CAPACITY: usize = 256;
+
 #[derive(Clone, Debug)]
 pub struct ProcessSpec {
     pub executable: PathBuf,
@@ -54,6 +57,20 @@ pub enum Machine {
     },
 }
 impl Machine {
+    /// A direction `action` took in whose reply waits for the provider's
+    /// answer (`steered`): the App Server can still refuse it.
+    fn awaited(&mut self) -> Option<u64> {
+        match self {
+            Self::Codex(c) => c.take_awaited(),
+            _ => None,
+        }
+    }
+    fn steered(&mut self) -> Vec<(u64, bool)> {
+        match self {
+            Self::Codex(c) => c.take_steered(),
+            _ => vec![],
+        }
+    }
     fn surface(&self) -> Surface {
         match self {
             Self::Codex(_) => Surface::Codex,
@@ -132,6 +149,10 @@ impl Machine {
                 Self::CodexExec { client, .. } if client.run_id() == run => cancel(client.cancel()),
                 _ => warning("No active run with this id".into()),
             },
+            Action::ResolveStall { run, restart } => match self {
+                Self::Codex(c) => optional(c.resolve_stall(&run, restart, now)),
+                _ => warning("This run can't restart its turn".into()),
+            },
             Action::Shutdown => (Effects::default(), true),
         }
     }
@@ -149,6 +170,11 @@ pub enum Action {
         answers: BTreeMap<String, Vec<String>>,
     },
     Cancel(String),
+    /// The person's answer to a stalled turn: keep waiting, or restart it.
+    ResolveStall {
+        run: String,
+        restart: bool,
+    },
     Shutdown,
 }
 struct QueuedAction {
@@ -216,11 +242,6 @@ impl Handle {
                 TrySendError::Disconnected(queued) => TrySendError::Disconnected(queued.action),
             })
     }
-    /// Consume the same mailbox as `try_event`, preserving inspection events as
-    /// typed observations instead of provider callbacks. Choose one drain API.
-    pub fn try_delivery(&self) -> Result<Delivery, mpsc::TryRecvError> {
-        self.try_event().map(|e| delivery::event(self.surface, e))
-    }
     pub fn try_event(&self) -> Result<Event, mpsc::TryRecvError> {
         if let Some(event) = self.pending_events.borrow_mut().pop_front() {
             return Ok(event);
@@ -235,10 +256,10 @@ impl Drop for Handle {
 }
 /// A run without a runtime process (`compatible`): its worker takes the
 /// handle's actions, each with its acceptance reply, and sends its events.
-pub(crate) type Queued = (Action, Option<SyncSender<bool>>);
-pub(crate) fn worker(surface: Surface) -> (Handle, Receiver<Queued>, SyncSender<Event>) {
+pub type Queued = (Action, Option<SyncSender<bool>>);
+pub fn worker(surface: Surface) -> (Handle, Receiver<Queued>, SyncSender<Event>) {
     let (tx, rx) = mpsc::sync_channel::<QueuedAction>(128);
-    let (etx, events) = mpsc::sync_channel(256);
+    let (etx, events) = mpsc::sync_channel(EVENT_CAPACITY);
     let (atx, actions) = mpsc::sync_channel(128);
     thread::spawn(move || {
         for queued in rx {
@@ -265,6 +286,17 @@ enum Input {
 }
 /// Process startup, signing checks, all IO and shutdown occur off the caller.
 pub fn spawn(spec: ProcessSpec, machine: Machine, initial: Vec<Value>) -> Handle {
+    spawn_prepared(spec, machine, initial, None)
+}
+
+pub(crate) type BeforeSpawn = Box<dyn FnOnce(&mut ProcessSpec, &mut Machine, &mut Effects) + Send>;
+
+pub(crate) fn spawn_prepared(
+    spec: ProcessSpec,
+    machine: Machine,
+    initial: Vec<Value>,
+    before_spawn: Option<BeforeSpawn>,
+) -> Handle {
     spawn_process(
         spec,
         machine,
@@ -273,27 +305,33 @@ pub fn spawn(spec: ProcessSpec, machine: Machine, initial: Vec<Value>) -> Handle
             ..Effects::default()
         },
         None,
+        before_spawn,
     )
 }
 
 fn spawn_process(
-    spec: ProcessSpec,
+    mut spec: ProcessSpec,
     mut machine: Machine,
     mut initial: Effects,
     mut fallback: Option<StartupFallback>,
+    before_spawn: Option<BeforeSpawn>,
 ) -> Handle {
     let surface = machine.surface();
     let (tx, rx) = mpsc::sync_channel::<QueuedAction>(128);
-    let (etx, events) = mpsc::sync_channel(256);
+    let (etx, events) = mpsc::sync_channel(EVENT_CAPACITY);
     thread::spawn(move || {
+        if let Some(prepare) = before_spawn {
+            prepare(&mut spec, &mut machine, &mut initial);
+        }
         let mut child = match spec.spawn() {
             Ok(c) => c,
             Err(err) => {
                 let reason = format!("Could not start agent runtime: {err}");
                 if let Some(fallback) = fallback {
-                    fallback.run(rx, etx, &reason);
+                    fallback.run(rx, Outbox::new(etx), &reason);
                     return;
                 }
+                drop(rx);
                 for e in machine.stopped(&reason).events {
                     let _ = etx.send(e);
                 }
@@ -327,7 +365,10 @@ fn spawn_process(
         if let Machine::Codex(c) = &mut machine {
             initial.append(c.start(0));
         }
-        let mut stop = apply(surface, initial, &wtx, &etx, &mut closing).is_err();
+        let mut out = Outbox::new(etx);
+        // Replies held for directions the provider hasn't answered yet.
+        let mut awaiting = BTreeMap::<u64, SyncSender<bool>>::new();
+        let mut stop = apply(surface, initial, &wtx, &mut out, &mut closing).is_err();
         while !stop {
             for _ in 0..128 {
                 let action = match rx.try_recv() {
@@ -347,6 +388,16 @@ fn spawn_process(
                     stop = true;
                     break;
                 }
+                // An action can itself produce events. Bound repeated submissions
+                // during a pause, but always service cancellation and shutdown.
+                if out.backlog.len() >= EVENT_CAPACITY
+                    && !matches!(action.action, Action::Cancel(_))
+                {
+                    if let Some(reply) = action.reply {
+                        let _ = reply.try_send(false);
+                    }
+                    continue;
+                }
                 if let Some(startup) = &mut fallback {
                     match &action.action {
                         Action::Steer {
@@ -364,9 +415,19 @@ fn spawn_process(
                     }
                 }
                 let (effects, accepted) = machine.action(action.action, now());
-                let applied = apply(surface, effects, &wtx, &etx, &mut closing);
+                let awaited = machine.awaited();
+                let applied = apply(surface, effects, &wtx, &mut out, &mut closing);
                 if let Some(reply) = action.reply {
-                    let _ = reply.try_send(accepted && applied.is_ok());
+                    // Before the runtime is ready, a startup fallback carries
+                    // the direction whatever the App Server says.
+                    match awaited {
+                        Some(token) if accepted && applied.is_ok() && fallback.is_none() => {
+                            awaiting.insert(token, reply);
+                        }
+                        _ => {
+                            let _ = reply.try_send(accepted && applied.is_ok());
+                        }
+                    }
                 }
                 if let Err(err) = applied {
                     reason = err.to_string();
@@ -377,7 +438,26 @@ fn spawn_process(
             if stop {
                 break;
             }
-            match irx.recv_timeout(Duration::from_millis(10)) {
+            // While the subscriber's mailbox is full, stop reading stdout: the
+            // pipe fills and the runtime waits, instead of the turn ending.
+            if let Err(err) = out.flush() {
+                reason = err.to_string();
+                break;
+            }
+            // A held reply keeps the panel from reading events, so stdout is
+            // read on until the provider answers the direction.
+            let input = if out.waiting() && awaiting.is_empty() {
+                // Keep servicing actions and provider deadlines. A slow reader
+                // has no deadline of its own and cannot erase a pending result.
+                if let Machine::Codex(c) = &mut machine {
+                    c.unread(now());
+                }
+                thread::sleep(Duration::from_millis(10));
+                Err(mpsc::RecvTimeoutError::Timeout)
+            } else {
+                irx.recv_timeout(Duration::from_millis(10))
+            };
+            match input {
                 Ok(Input::Stdout(bytes)) => {
                     for line in lines.push(&bytes) {
                         let e = match line {
@@ -392,7 +472,7 @@ fn spawn_process(
                             stop = true;
                             break;
                         }
-                        if let Err(err) = apply(surface, e, &wtx, &etx, &mut closing) {
+                        if let Err(err) = apply(surface, e, &wtx, &mut out, &mut closing) {
                             reason = err.to_string();
                             stop = true;
                             break;
@@ -402,7 +482,7 @@ fn spawn_process(
                 Ok(Input::Stderr) => {} // drained on a bounded reader; never forward secrets.
                 Ok(Input::McpStartupWarning(message)) => {
                     if surface == Surface::CodexExec {
-                        let _ = etx.try_send(Event::Warning(message));
+                        let _ = out.push(Event::Warning(message));
                     }
                 }
                 Ok(Input::WriteFailed) => {
@@ -416,7 +496,7 @@ fn spawn_process(
                             reason = failure.to_owned();
                             break;
                         }
-                        let _ = apply(surface, e, &wtx, &etx, &mut closing);
+                        let _ = apply(surface, e, &wtx, &mut out, &mut closing);
                     }
                     eof = true;
                     stop = true;
@@ -429,16 +509,33 @@ fn spawn_process(
                 reason = failure.to_owned();
                 break;
             }
-            if let Err(err) = apply(surface, tick, &wtx, &etx, &mut closing) {
+            if let Err(err) = apply(surface, tick, &wtx, &mut out, &mut closing) {
                 reason = err.to_string();
                 stop = true;
+            }
+            for (token, took) in machine.steered() {
+                if let Some(reply) = awaiting.remove(&token) {
+                    let _ = reply.try_send(took);
+                }
             }
             // Claude consumes user messages queued before stdin closed. Those
             // follow-up turns use the normal run deadline, not the reap grace.
             if matches!(&machine, Machine::Claude(c) if c.awaiting_steered_exit()) {
                 closing = None;
             }
+            // App Server normally lives between turns. Reap an abandoned idle
+            // server, but never interrupt an active turn for a slow panel.
+            if matches!(&machine, Machine::Codex(c) if c.is_idle())
+                && out
+                    .blocked
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(60))
+            {
+                break;
+            }
             if closing.is_some_and(|end| Instant::now() >= end) {
+                if out.waiting() && child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
                 reason = "Agent runtime did not exit after its turn ended.".into();
                 stop = true;
             }
@@ -459,7 +556,7 @@ fn spawn_process(
             let status = child.try_wait().ok().flatten().and_then(|s| s.code());
             let message = read_output(output).ok();
             for e in client.exited(status, message).events {
-                let _ = etx.try_send(e);
+                let _ = out.push(e);
             }
         }
         if eof
@@ -471,12 +568,23 @@ fn spawn_process(
         }
         terminate(&mut child);
         if let Some(fallback) = fallback {
-            fallback.run(rx, etx, &reason);
+            fallback.run(rx, out, &reason);
             return;
         }
-        // A slow subscriber cannot keep the runtime alive. After termination the
-        // final status may wait for its bounded mailbox to drain.
-        for event in machine.stopped(&reason).events {
+        // The panel waits for checked actions before draining. Disconnect them
+        // before any blocking send, once the process has been reaped.
+        drop(rx);
+        // Settled before any blocking send: whatever the provider didn't
+        // answer, the turn didn't take.
+        let stopped = machine.stopped(&reason);
+        for (token, took) in machine.steered() {
+            if let Some(reply) = awaiting.remove(&token) {
+                let _ = reply.try_send(took);
+            }
+        }
+        drop(awaiting);
+        let etx = out.finish();
+        for event in stopped.events {
             if etx.send(event).is_err() {
                 break;
             }
@@ -546,33 +654,87 @@ fn apply(
     surface: Surface,
     e: Effects,
     tx: &SyncSender<Option<Vec<u8>>>,
-    events: &SyncSender<Event>,
+    events: &mut Outbox,
     closing: &mut Option<Instant>,
 ) -> io::Result<()> {
-    for delivery in delivery::ordered(surface, e) {
-        match delivery {
-            Delivery::Wire(v) => {
-                let mut bytes = serde_json::to_vec(&v)?;
-                if bytes.len() > 32 * 1024 * 1024 {
-                    return Err(crate::error("Agent request exceeds 32 MiB"));
-                }
-                bytes.push(b'\n');
-                tx.try_send(Some(bytes))
-                    .map_err(|_| crate::error("Agent runtime is not draining its input"))?;
-            }
-            Delivery::Callback(event) | Delivery::Inspection(event) => {
-                events
-                    .try_send(event)
-                    .map_err(|_| crate::error("Agent event subscriber is not draining events"))?;
-            }
-            Delivery::CloseStdin => {
-                tx.try_send(None)
-                    .map_err(|_| crate::error("Agent runtime is not draining its input"))?;
-                *closing = Some(Instant::now() + Duration::from_secs(2));
-            }
+    for v in e.outgoing {
+        let mut bytes = serde_json::to_vec(&v)?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err(crate::error("Agent request exceeds 32 MiB"));
         }
+        bytes.push(b'\n');
+        tx.try_send(Some(bytes))
+            .map_err(|_| crate::error("Agent runtime is not draining its input"))?;
+    }
+    for event in e.events {
+        events.push(event)?;
+    }
+    if e.close_stdin {
+        // Exec already received EOF at startup. Closing its writer a
+        // second time would report an accepted Stop as rejected.
+        if surface != Surface::CodexExec {
+            tx.try_send(None)
+                .map_err(|_| crate::error("Agent runtime is not draining its input"))?;
+        }
+        *closing = Some(Instant::now() + EXIT_GRACE);
     }
     Ok(())
+}
+
+/// How long a runtime may take to exit after its turn ends.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Keep the rest of the current input chunk in order until the panel
+/// catches up. The worker reads no further chunks while events are pending.
+struct Outbox {
+    tx: SyncSender<Event>,
+    backlog: VecDeque<Event>,
+    blocked: Option<Instant>,
+}
+impl Outbox {
+    fn new(tx: SyncSender<Event>) -> Self {
+        Self {
+            tx,
+            backlog: VecDeque::new(),
+            blocked: None,
+        }
+    }
+    fn push(&mut self, event: Event) -> io::Result<()> {
+        self.backlog.push_back(event);
+        if self.backlog.len() == 1 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    fn waiting(&self) -> bool {
+        !self.backlog.is_empty()
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        while let Some(event) = self.backlog.pop_front() {
+            match self.tx.try_send(event) {
+                Ok(()) => self.blocked = None,
+                Err(TrySendError::Full(event)) => {
+                    self.backlog.push_front(event);
+                    self.blocked.get_or_insert_with(Instant::now);
+                    return Ok(());
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.backlog.clear();
+                    return Err(crate::error("Agent event subscriber closed"));
+                }
+            }
+        }
+        self.blocked = None;
+        Ok(())
+    }
+    /// After the runtime is gone: deliver what is left, then hand back the sender.
+    fn finish(mut self) -> SyncSender<Event> {
+        for event in self.backlog.drain(..) {
+            if self.tx.send(event).is_err() {
+                break;
+            }
+        }
+        self.tx
+    }
 }
 
 fn terminate(child: &mut Child) {
@@ -592,6 +754,54 @@ fn terminate(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
+    fn warning(n: usize) -> Event {
+        Event::Warning(n.to_string())
+    }
+    #[test]
+    fn a_full_mailbox_holds_events_in_order_instead_of_failing() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut out = Outbox::new(tx);
+        for n in 0..5 {
+            out.push(warning(n)).unwrap();
+        }
+        assert!(out.waiting());
+        let mut seen = vec![];
+        while out.waiting() {
+            seen.push(rx.try_recv().unwrap());
+            out.flush().unwrap();
+        }
+        seen.extend(rx.try_iter());
+        let seen: Vec<_> = seen
+            .into_iter()
+            .map(|e| match e {
+                Event::Warning(n) => n,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(seen, ["0", "1", "2", "3", "4"]);
+    }
+    #[test]
+    fn a_minute_without_delivery_does_not_discard_the_pending_reply() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut out = Outbox::new(tx);
+        out.push(warning(0)).unwrap();
+        let reply = Event::Completed {
+            run: "r".into(),
+            result: crate::RunResult::success("done".into(), crate::Access::Editor),
+        };
+        out.push(reply.clone()).unwrap();
+        out.blocked = Some(Instant::now() - Duration::from_secs(65));
+        out.flush().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), warning(0));
+        out.flush().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), reply);
+        assert!(!out.waiting());
+    }
 }
 
 #[cfg(test)]

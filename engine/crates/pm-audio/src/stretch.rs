@@ -66,7 +66,7 @@ pub const CUT_RATE: f64 = 32.0;
 /// not re-analyse and its output follows the speed (`pm-stretch` tests),
 /// and the pitch moves by at most 2.4 cents (at 48 kHz), below hearing.
 pub fn unity_band(sample_rate: u32) -> f64 {
-    2.0 / (sample_rate as f64 * pm_stretch::DEFAULT_INTERVAL_SECONDS).floor()
+    2.0 / pm_stretch::default_sizes(sample_rate).1 as f64
 }
 
 /// Whether a constant rate is stretched (else resampled).
@@ -79,7 +79,7 @@ pub fn stretches_constant(rate: f64, sample_rate: u32) -> bool {
 /// analysis block plus the output latency, so the vocoder has heard a whole
 /// block before the first sample kept.
 pub fn preroll(sample_rate: u32) -> i64 {
-    let block = (sample_rate as f64 * pm_stretch::DEFAULT_BLOCK_SECONDS) as i64;
+    let block = pm_stretch::default_sizes(sample_rate).0 as i64;
     // Output latency of the default preset is under one block.
     let p = 2 * block;
     (p + CONTROL - 1) / CONTROL * CONTROL
@@ -131,7 +131,6 @@ struct Live {
 pub struct StretchRun {
     channels: usize,
     rate: u32,
-    key: u64,
     /// Map points by control index, contiguous from `points_from`.
     points: VecDeque<MapPoint>,
     points_from: i64,
@@ -180,11 +179,10 @@ pub(crate) enum PrepareOutcome {
 }
 
 impl StretchRun {
-    pub fn new(channels: usize, rate: u32, key: u64) -> StretchRun {
+    pub fn new(channels: usize, rate: u32, _key: u64) -> StretchRun {
         StretchRun {
             channels,
             rate,
-            key,
             points: VecDeque::new(),
             points_from: 0,
             buf: vec![Vec::new(); channels],
@@ -208,14 +206,6 @@ impl StretchRun {
     #[cfg(test)]
     pub(crate) fn native_calls(&self) -> u64 {
         self.native_calls
-    }
-
-    pub fn key(&self) -> u64 {
-        self.key
-    }
-
-    pub fn channels(&self) -> usize {
-        self.channels
     }
 
     pub(crate) fn can_continue_at(&self, at: i64) -> bool {
@@ -298,11 +288,6 @@ impl StretchRun {
             // equals a render started where it comes back.
             self.pos = i64::MIN;
         }
-    }
-
-    /// The output range of a starved render the next request may continue.
-    pub fn pending_retry(&self) -> Option<(i64, i64)> {
-        self.pending
     }
 
     /// Offers map points the mixer already evaluated (control indexes from
@@ -904,7 +889,7 @@ mod tests {
                 .unwrap(),
             PrepareOutcome::MissingInput
         );
-        assert_eq!(retry.pending_retry(), Some((start, start + 256)));
+        assert_eq!(retry.pending, Some((start, start + 256)));
         let mut retries = 0;
         loop {
             match retry
@@ -1281,7 +1266,7 @@ mod tests {
                     at += n as i64;
                     assert!(at < starve_at + 4 * GRID);
                 }
-                assert_eq!(run.pending_retry(), Some((at, at + n as i64)));
+                assert_eq!(run.pending, Some((at, at + n as i64)));
                 assert!(target < at || target > at + n as i64);
                 if abandoned {
                     run.abandon_retry();
@@ -1498,7 +1483,7 @@ mod tests {
     /// Run with `cargo test --release -p pm-audio --lib
     /// stretch::tests::measure_gap_catch_up -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "manual stretch gap-catchup timing measurement"]
     fn measure_gap_catch_up() {
         let rate = 48_000;
         let n = 512usize;

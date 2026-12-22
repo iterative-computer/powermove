@@ -618,6 +618,7 @@ pub struct TextGpu {
     /// Conversion scratch of one atlas page, reused across rasters.
     frame_glyphs: FrameGlyphPages,
     item_uniforms: UniformPool,
+    blur_uniforms: crate::exec::UniformPool,
     image_scratch: Vec<f32>,
     /// Ids of atlas pages too large to cache (used by one raster only).
     uncached_pages: u64,
@@ -1264,6 +1265,7 @@ impl TextGpu {
             images: DirectCache::new(IMAGE_CACHE_BYTES),
             frame_glyphs: FrameGlyphPages::default(),
             item_uniforms: UniformPool::default(),
+            blur_uniforms: Default::default(),
             image_scratch: Vec::new(),
             uncached_pages: 0,
             atlas_side: IMAGE_ATLAS_SIDE,
@@ -1369,6 +1371,7 @@ impl TextGpu {
     pub fn begin_frame(&mut self) {
         self.frame_glyphs.submitted();
         self.item_uniforms.reset();
+        self.blur_uniforms.reset();
         self.area_cursor = 0;
         let mut kept = 0;
         self.area_slots.retain(|slot| {
@@ -1408,6 +1411,7 @@ impl TextGpu {
         self.images.limit = IMAGE_CACHE_BYTES;
         self.frame_glyphs = FrameGlyphPages::default();
         self.item_uniforms = UniformPool::default();
+        self.blur_uniforms = Default::default();
         self.image_scratch = Vec::new();
         self.direct.clear();
         self.chunks_retired.clear();
@@ -2171,6 +2175,7 @@ impl TextGpu {
     pub fn end_frame(&mut self) {
         self.frame_glyphs.submitted();
         self.item_uniforms.reset();
+        self.blur_uniforms.reset();
         for target in self.retired.drain(..) {
             self.raster_pool.release(target);
         }
@@ -2188,6 +2193,7 @@ impl TextGpu {
             self.direct_scratch = Vec::new();
             self.image_scratch = Vec::new();
             self.item_uniforms = UniformPool::default();
+        self.blur_uniforms = Default::default();
             self.belt = Default::default();
         }
         if self.images.bytes + self.frame_glyphs.bytes() + self.direct.bytes > bytes {
@@ -2627,7 +2633,7 @@ impl TextGpu {
     /// The separable Gaussian: `passes[axis]` is the (source, target) of the
     /// horizontal (0) then the vertical (1) pass, sharing one weight buffer.
     fn blur_passes(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -2650,20 +2656,19 @@ impl TextGpu {
                 radius: (weights.len() / 2) as u32,
                 axis,
             };
-            let ub = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("pm text blur uniform"),
-                size: size_of::<BlurUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&ub, 0, bytes_of(&uniform));
+            let (ub, ub_offset) = self.blur_uniforms.put(device, bytes_of(&uniform));
+            self.blur_uniforms.flush(queue);
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("pm text Gaussian"),
                 layout: &self.blur_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: ub.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &ub,
+                            offset: ub_offset,
+                            size: std::num::NonZeroU64::new(size_of::<BlurUniform>() as u64),
+                        }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,

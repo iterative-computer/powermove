@@ -10,7 +10,7 @@
 
 use pm_eval::JsValue;
 use pm_model::json::write::{push_quoted, to_canonical_string};
-use pm_model::{JsString, Node, NodeKind, Value};
+use pm_model::{JsString, Value};
 
 #[derive(Default)]
 pub struct Reply {
@@ -90,13 +90,6 @@ impl Reply {
 
     pub fn value(&mut self, v: &Value) {
         self.text.push_str(&to_canonical_string(v));
-    }
-
-    pub fn node(&mut self, n: &Node) {
-        match n.kind() {
-            NodeKind::Number(x) => self.num(*x),
-            _ => self.text.push_str(&to_canonical_string(n)),
-        }
     }
 
     /// Starts an object member: `"key":` (with a comma when not first).

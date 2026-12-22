@@ -1,5 +1,4 @@
-//! The section 11 translation pipeline (amendment 9: the naga path of
-//! spike S3, `docs/engine/spikes/S3.md`, "Pipeline as built").
+//! The section 11 translation pipeline (amendment 9: the naga path).
 //!
 //! 0. **Limits** on the author's program ([`crate::limits::check_source`]).
 //! 1. **ES validation**: glslang's GLSL ES 3.00 front end compiles and links
@@ -97,16 +96,8 @@ pub enum FailureStage {
     Metal,
     /// Submission, readback, or device recovery failed.
     Draw,
-    /// Another guarded draw owns this device generation.
-    DrawBusy,
-    /// A submitted draw did not complete before its wall deadline.
-    DrawDeadline,
     /// The GPU reported device loss.
     DeviceLost,
-    /// Retiring or recreating a failed device did not complete successfully.
-    DeviceRecovery,
-    /// This unchanged source failed earlier and requires explicit host review.
-    DrawQuarantined,
     /// A stage panicked.
     Panic,
 }
@@ -129,11 +120,7 @@ impl FailureStage {
             FailureStage::CompilerResources => "compiler-resources",
             FailureStage::Metal => "metal",
             FailureStage::Draw => "draw",
-            FailureStage::DrawBusy => "draw-busy",
-            FailureStage::DrawDeadline => "draw-deadline",
             FailureStage::DeviceLost => "device-lost",
-            FailureStage::DeviceRecovery => "device-recovery",
-            FailureStage::DrawQuarantined => "draw-quarantined",
             FailureStage::Panic => "panic",
         }
     }
@@ -339,7 +326,7 @@ fn limit_failure(error: &limits::LimitError, line_offset: u32) -> Failure {
 }
 
 /// The vertex stage, prepared once per process (it never changes).
-fn vertex_stage() -> Result<PreparedStage, Failure> {
+pub(crate) fn vertex_stage() -> Result<PreparedStage, Failure> {
     static VERTEX_STAGE: std::sync::OnceLock<Result<PreparedStage, Failure>> =
         std::sync::OnceLock::new();
     VERTEX_STAGE
@@ -357,6 +344,14 @@ fn vertex_stage() -> Result<PreparedStage, Failure> {
 /// line (`WrappedGlsl::body_line_offset`).
 pub fn prepare(fragment: &str, line_offset: u32) -> Result<Prepared, Failure> {
     crate::compiler::prepare(fragment, line_offset, crate::cache::DEFAULT_DEADLINE)
+}
+
+/// Steps 0 to 4 in-process for trusted, compiled-in built-in shaders only.
+/// Untrusted user, extension, or Store GLSL must always use [`prepare`] or
+/// [`crate::Cache::prepare`] so it runs in an isolated, killable compiler
+/// subprocess.
+pub fn prepare_trusted_in_process(fragment: &str, line_offset: u32) -> Result<Prepared, Failure> {
+    prepare_local(fragment, line_offset)
 }
 
 pub(crate) fn prepare_local(fragment: &str, line_offset: u32) -> Result<Prepared, Failure> {
@@ -424,7 +419,7 @@ fn prepare_timed(
     })
 }
 
-fn naga_module(words: &[u32]) -> Result<naga::Module, Failure> {
+pub(crate) fn naga_module(words: &[u32]) -> Result<naga::Module, Failure> {
     let options = naga::front::spv::Options {
         adjust_coordinate_space: true,
         strict_capabilities: false,
@@ -460,6 +455,12 @@ impl Prepared {
     /// Step 5: naga modules for wgpu.
     pub fn finish(&self) -> Result<Program, Failure> {
         crate::compiler::finish(self, crate::cache::DEFAULT_DEADLINE)
+    }
+
+    /// Step 5 in-process for trusted, compiled-in built-in shaders only.
+    /// Untrusted shaders must always use [`Prepared::finish`].
+    pub fn finish_trusted_in_process(&self) -> Result<Program, Failure> {
+        self.finish_local()
     }
 
     /// Compiler-worker entry; never called on the host thread.

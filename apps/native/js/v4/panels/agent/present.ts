@@ -35,21 +35,6 @@ export function workDuration(ms: number): string {
       ? `${Math.floor(seconds / 60)}m ${seconds % 60}s`
       : `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ${seconds % 60}s`;
 }
-/** A thread's last activity, as the thread picker says it. */
-export function relativeOpened(at: number, now: number): string {
-  if (!at) return "";
-  const minutes = Math.max(0, Math.round((now - at) / 60000));
-  if (minutes < 1) return "Just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.round(hours / 24);
-  if (days < 7) return `${days}d ago`;
-  return new Date(at).toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-  });
-}
 
 // ── Tools ────────────────────────────────────────────────────────────────
 
@@ -220,6 +205,25 @@ function activeAction(toolName?: unknown): string {
 }
 const isScriptTool = (toolName: unknown) =>
   /^(run_script|script)$/.test(short(toolName));
+/** What a script still running is doing, as its settled row will say it:
+ * the host reads its source (`scriptIntent`), since the row never carries it. */
+function runningScript(intent: unknown): string {
+  if (intent === "watch") return "Watching footage";
+  if (intent === "note") return "Keeping a note";
+  return "Working in the project";
+}
+/** Powermove's own tool, by its own name: Codex and Aero name it bare,
+ * Claude Code and compatible clients `mcp__powermove__<name>`, exactly. A
+ * server named `powermove__aux` names its tools `mcp__powermove__aux__…`:
+ * another server's tool is never Powermove's. */
+const ownTool = (toolName: unknown): string | undefined => {
+  const name = str(toolName).trim();
+  if (name.startsWith("mcp__powermove__")) {
+    const own = name.slice("mcp__powermove__".length);
+    return own && !own.includes("__") ? own.toLowerCase() : undefined;
+  }
+  return name.toLowerCase().startsWith("mcp__") ? undefined : name.toLowerCase();
+};
 /** True when a string looks like raw JS/TS source rather than a human label. */
 export function looksLikeScript(text: string): boolean {
   const s = text.trim();
@@ -363,19 +367,81 @@ const searchesWeb = (toolName: unknown) =>
  * commands · edited 2 files · searched the web · 1 failed". Powermove's own
  * tools keep their specific words ("inspected the project").
  */
-export function workSummary(steps: Obj[], failures = true): string {
+export function workSummary(
+  steps: Obj[],
+  failures = true,
+  /** A Remembered row under the reply lists the notes kept: the summary
+   * leaves them to it and says only what it doesn't (a note dropped). */
+  remembered = false,
+): string {
   const counts = new Map<string, number>();
   const files = new Set<string>();
   const layers = new Set<string>();
   const recovered = recoveredToolIndices(steps);
   let failed = 0;
+  let untouchedFailures = 0;
+  const scriptEdits: string[] = [];
+  // Scripts that only looked, in their own words ("Check clip 3 of 12").
+  const looks: string[] = [];
+  // Each note's net change over the turn: kept, then dropped again, is
+  // nothing; changed without being kept here is an update.
+  const notes = new Map<string, { added: boolean; updated: boolean; removed: boolean }>();
   for (let i = 0; i < steps.length; i++) {
     const v = steps[i]!;
     if (v.kind !== "tool") continue;
     if (v.status === "error" && !recovered.has(i)) failed++;
     const family = toolFamily(v.toolName);
     const composition = COMPOSITION_EDITS.test(short(v.toolName));
-    const key = composition
+    // What the call did, when its reply said (`trace::effects`): a script
+    // that changed nothing but its notes kept notes, watched footage or only
+    // looked, and a memory call names the note it kept or dropped.
+    const effects = callEffects(v);
+    const memory = Array.isArray(effects.memory) ? effects.memory.map(obj) : [];
+    // A script that failed before it changed anything did nothing but fail.
+    if (v.status === "error" && isScriptTool(v.toolName) && untouched(v)) {
+      untouchedFailures++;
+      continue;
+    }
+    // A script that edited the project in its own words says them.
+    const own = str(v.detail).trim();
+    if (
+      v.status !== "error" && isScriptTool(v.toolName) && effects.changed === true &&
+      !memory.length && own && !looksLikeScript(own)
+    ) {
+      if (!scriptEdits.length) counts.set("script edits", 0);
+      scriptEdits.push(own);
+      continue;
+    }
+    const quiet =
+      v.status !== "error" &&
+      (isScriptTool(v.toolName)
+        ? effects.changed === false || onlyNotes(effects, memory)
+        : memory.length > 0);
+    if (quiet)
+      for (const m of memory) {
+        const id = str(m.id);
+        const note = notes.get(id) ?? { added: false, updated: false, removed: false };
+        if (m.operation === "remove") note.removed = true;
+        else if (m.operation === "update") note.updated = true;
+        else note.added = true;
+        notes.set(id, note);
+      }
+    const watched =
+      Array.isArray(effects.trace) &&
+      effects.trace.some((s) => obj(s).op === "script.watch" && obj(s).ok !== false);
+    const said = [...(memory.length ? ["memory"] : []), ...(watched ? ["watched footage"] : [])];
+    // A look the script named says what it looked at, not "inspected".
+    if (quiet && !said.length && isScriptTool(v.toolName) && own && !looksLikeScript(own)) {
+      if (!looks.length) counts.set("looks", 0);
+      looks.push(own);
+      continue;
+    }
+    const keys = !quiet
+      ? []
+      : said.length
+        ? said
+        : ["inspected the project"];
+    const key = keys[0] ?? (composition
       ? "composition"
       : Object.hasOwn(NAMED, short(v.toolName))
         ? toolAction(v.toolName)
@@ -387,8 +453,8 @@ export function workSummary(steps: Obj[], failures = true): string {
             ? "started a transcription"
             : v.outcome === "needs-model"
               ? "needs a transcription model"
-              : toolAction(v.toolName);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+              : toolAction(v.toolName));
+    for (const one of keys.length ? keys : [key]) counts.set(one, (counts.get(one) ?? 0) + 1);
     if (family === "edit" && !composition && key === "edit" && v.status !== "error")
       for (const f of str(v.detail).split(/,\s*/))
         if (f.trim()) files.add(basename(f.trim()));
@@ -406,24 +472,151 @@ export function workSummary(steps: Obj[], failures = true): string {
         const f = files.size || n;
         return f === 1 ? "edited 1 file" : `edited ${f} files`;
       }
+      case "looks":
+        return lookedAt(looks).replace(/^./, (c) => c.toLowerCase());
+      case "script edits":
+        return scriptEdits.length === 1
+          ? scriptEdits[0]!.replace(/^./, (c) => c.toLowerCase())
+          : `made ${scriptEdits.length} edits`;
       case "composition":
+        // Edits already counted or named say the composition changed.
         return layers.size === 0
-          ? "edited the composition"
+          ? scriptEdits.length ? "" : "edited the composition"
           : layers.size === 1
             ? "edited 1 layer"
             : `edited ${layers.size} layers`;
+      case "memory": {
+        const net = [...notes.values()];
+        const kept = net.filter((m) => m.added && !m.removed).length;
+        const updated = net.filter((m) => !m.added && m.updated && !m.removed).length;
+        const dropped = net.filter((m) => !m.added && m.removed).length;
+        const count = (k: number, one: string, verb: string) =>
+          k === 0 ? "" : k === 1 ? one : `${verb} ${k} notes`;
+        return [
+          ...(remembered
+            ? []
+            : [
+                count(kept, "kept a note", "kept"),
+                count(updated, "updated a note", "updated"),
+              ]),
+          count(dropped, "dropped a note", "dropped"),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+      }
       case "web":
         return many("searched the web", `searched the web ${n} times`);
       case "search":
         return many("searched once", `searched ${n} times`);
       default:
-        return key;
+        // Edits already counted or named say the composition changed.
+        return key === "edited the composition" && scriptEdits.length ? "" : key;
     }
   });
+  if (!parts.some(Boolean) && untouchedFailures) parts.push("changed nothing");
   if (failed && failures) parts.push(`${failed} didn’t finish`);
-  return capital(parts.join(" · "));
+  return capital(parts.filter(Boolean).join(" · "));
 }
 
+/** Verbs a look's label starts with, as the finished group says them. */
+const LOOKED: Record<string, string> = {
+  check: "checked", inspect: "inspected", read: "read", review: "reviewed", scan: "scanned",
+  measure: "measured", compare: "compared", render: "rendered", sample: "sampled", find: "found",
+  list: "listed", preview: "previewed", verify: "verified", probe: "probed", view: "viewed",
+  look: "looked", count: "counted", analyze: "analyzed", test: "tested", load: "loaded", open: "opened",
+};
+/**
+ * What a run of read-only scripts looked at, in their own words: one says
+ * itself; a series that differs only in one number reads as what was done
+ * across its range ("Check clip 1 of 12" … "Check clip 4 of 12": "Checked
+ * clips 1–4 of 12"); others read as the first and how many more. The work
+ * is done, so a known verb always reads in the past ("Checked clip 3 of 12").
+ */
+export function lookedAt(labels: string[]): string {
+  const unique = [...new Set(labels)];
+  const done = (label: string) =>
+    label.replace(/^([A-Za-z]+)/, (verb) => {
+      const past = LOOKED[verb.toLowerCase()];
+      return past ? (verb[0] === verb[0]!.toUpperCase() ? past[0]!.toUpperCase() + past.slice(1) : past) : verb;
+    });
+  if (unique.length <= 1) return done(unique[0] ?? "");
+  const NUMBER = /\d+/;
+  const shape = (l: string) => l.replace(NUMBER, "#");
+  const numbers = unique.map((l) => Number(l.match(NUMBER)?.[0]));
+  if (unique.every((l) => NUMBER.test(l) && shape(l) === shape(unique[0]!))) {
+    const lo = Math.min(...numbers);
+    const hi = Math.max(...numbers);
+    const run = hi - lo + 1 === numbers.length;
+    // The thing counted, many of it: "clip #" reads "clips #".
+    const many = done(shape(unique[0]!)).replace(/\b([A-Za-z]+) #/, (_, noun: string) =>
+      `${/s$/i.test(noun) ? noun : /[^aeiou]y$/i.test(noun) ? `${noun.slice(0, -1)}ies` : `${noun}s`} #`);
+    return many.replace("#", run ? `${lo}–${hi}` : numbers.join(", "));
+  }
+  return unique.length === 2
+    ? `${done(unique[0]!)} · ${done(unique[1]!).replace(/^./, (c) => c.toLowerCase())}`
+    : `${done(unique[0]!)} and ${unique.length - 1} more`;
+}
+
+/** A script's reply, or what its call kept whole, says it changed nothing. */
+function untouched(step: Obj): boolean {
+  return callEffects(step).changed === false || replyObject(str(step.output))?.changed === false;
+}
+/** What a call did (`trace::effects`); a Powermove script's row from
+ * before reads its own reply. */
+function callEffects(step: Obj): Obj {
+  const effects = obj(step.effects);
+  if (Array.isArray(effects.trace) || Array.isArray(effects.memory)) return effects;
+  const own = ownTool(step.toolName);
+  const reply = own === "run_script" || own === "script" ? replyObject(str(step.output)) : undefined;
+  if (!reply || !Array.isArray(reply.trace)) return effects;
+  const calls = reply.trace.map(obj);
+  return {
+    ...reply,
+    memory: calls.filter((call) => call.ok !== false && call.memory).map((call) => obj(call.memory)),
+    count: num(reply.count) ?? calls.length,
+  };
+}
+/** Calls that keep notes or only look: project memory lives in the
+ * project, so a script that only kept notes says it changed it. */
+const NOTES_OR_READS = /^(project_memory\.|script\.watch$|(get|list|read|probe|sample|check)_)/;
+function onlyNotes(effects: Obj, memory: Obj[]): boolean {
+  const calls = Array.isArray(effects.trace) ? effects.trace.map(obj) : [];
+  return (
+    memory.length > 0 &&
+    calls.length > 0 &&
+    calls.length >= (num(effects.count) ?? calls.length) &&
+    calls.every((call) => call.ok === false || NOTES_OR_READS.test(str(call.op) || str(call.tool)))
+  );
+}
+/**
+ * What a turn that ended in an error left in the project: the edits it made
+ * before the error row (since the person's request), and the last one's
+ * own words. `steps` is 0 when the turn did no work at all.
+ */
+export function keptBefore(
+  rows: Row[],
+  errorRow: string,
+): { edits: number; steps: number; label: string } {
+  const at = rows.findIndex((r) => r.id === errorRow || (r.commandId && r.commandId === errorRow));
+  let edits = 0;
+  let steps = 0;
+  let label = "";
+  for (let i = (at < 0 ? rows.length : at) - 1; i >= 0; i--) {
+    const v = rows[i]!.value as Obj;
+    if (v.role === "user" && v.steering !== true) break;
+    if (v.kind !== "tool") continue;
+    steps++;
+    const script = isScriptTool(v.toolName);
+    const changed = script
+      ? callEffects(v).changed === true
+      : COMPOSITION_EDITS.test(short(v.toolName)) && v.status !== "error";
+    if (!changed) continue;
+    edits++;
+    const own = str(v.detail).trim();
+    if (!label && own && !looksLikeScript(own)) label = own;
+  }
+  return { edits, steps, label };
+}
 /** Powermove's edits of the composition, worded as layers, not files. */
 const COMPOSITION_EDITS = /^(apply_commands|edit_layer_strips|edit_3d)$/;
 /** The layers an edit's reply names as changed or new. */
@@ -501,6 +694,8 @@ export interface ScriptTrace {
   steps: ScriptTraceStep[];
   undo: string;
   changed: boolean;
+  /** How many calls the script made, when more than its steps list. */
+  count?: number;
 }
 /** A tool's reply as an object: the JSON itself, an MCP content list, or
  * JSON after a harness's prefix ("Error: {…}"). */
@@ -521,10 +716,11 @@ function replyObject(output: string): Obj | undefined {
   }
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : undefined;
 }
-/** A failed script's reply (`{ok:false, error, failedCall, trace}`), in
- * words a person reads; any other output is not one. */
-export function scriptFailure(output: string): ScriptFailure | undefined {
-  const reply = replyObject(output);
+/** A failed script's reply (`{ok:false, error, failedCall, trace}`), or
+ * what its call kept whole (`trace::effects`), in words a person reads;
+ * any other output is not one. */
+export function scriptFailure(output: string | Obj): ScriptFailure | undefined {
+  const reply = typeof output === "string" ? replyObject(output) : output;
   if (!reply || reply.ok !== false || !Array.isArray(reply.trace) || !str(reply.error)) return undefined;
   const failed = reply.failedCall ? obj(reply.failedCall) : undefined;
   const whole = str(reply.error).trim();
@@ -544,12 +740,13 @@ export function scriptFailure(output: string): ScriptFailure | undefined {
     call: str(failed?.label),
     op: str(failed?.op) || str(failed?.tool),
     args: shape === undefined || shape === null ? "" : JSON.stringify(shape),
-    calls: reply.trace.length,
+    calls: num(reply.count) ?? reply.trace.length,
   };
 }
-/** A succeeding script's structured reply (`{ok:true, trace:[...], undo?}`). */
-export function scriptTrace(output: string): ScriptTrace | undefined {
-  const reply = replyObject(output);
+/** A succeeding script's structured reply (`{ok:true, trace:[...], undo?}`),
+ * or what its call kept whole (`trace::effects`). */
+export function scriptTrace(output: string | Obj): ScriptTrace | undefined {
+  const reply = typeof output === "string" ? replyObject(output) : output;
   if (!reply || reply.ok !== true || !Array.isArray(reply.trace)) return undefined;
   const steps: ScriptTraceStep[] = [];
   for (const item of reply.trace) {
@@ -567,10 +764,12 @@ export function scriptTrace(output: string): ScriptTrace | undefined {
   }
   const undo = cleanUndoLabel(str(reply.undo));
   if (!steps.length && !undo) return undefined;
+  const count = num(reply.count) ?? 0;
   return {
     steps,
     undo,
     changed: reply.changed === true,
+    ...(count > steps.length ? { count } : {}),
   };
 }
 export interface ToolsRow {
@@ -686,8 +885,12 @@ function groupedToolRow(work: Step[]): ToolsRow {
       const thread = obj(v.thread);
       const task = v.task ? obj(v.task) : undefined;
       const rawOutput = task?.status === "cancelled" ? "" : str(v.output);
-      const failure = v.status === "error" ? scriptFailure(rawOutput) : undefined;
-      const trace = v.status !== "error" ? scriptTrace(rawOutput) : undefined;
+      // What the call kept whole beside its cut output (`trace::effects`);
+      // a row from before reads its output.
+      const effects = obj(v.effects);
+      const reply = Array.isArray(effects.trace) ? effects : rawOutput;
+      const failure = v.status === "error" ? scriptFailure(reply) : undefined;
+      const trace = v.status !== "error" ? scriptTrace(reply) : undefined;
       const rawDetail =
         str(v.detail) && str(v.detail) !== str(v.toolName) ? str(v.detail) : "";
       const script = isScriptTool(v.toolName);
@@ -717,8 +920,16 @@ function groupedToolRow(work: Step[]): ToolsRow {
         } else if (generic) {
           rowVerb =
             v.status === "running"
-              ? "Editing the composition"
-              : "Edited the composition";
+              ? runningScript(v.scriptIntent)
+              : v.status === "error"
+                ? failure?.call
+                  ? `Couldn’t ${failure.call.replace(/^./, (c) => c.toLowerCase())}`
+                  : "The script stopped"
+                : effects.lookup === true
+                  ? "Read the pm API"
+                  : untouched(v) || trace?.changed === false
+                    ? "Inspected the project"
+                    : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
           scriptIntents.push(rowVerb);
@@ -730,8 +941,8 @@ function groupedToolRow(work: Step[]): ToolsRow {
           rowTarget === rawDetail.replace(/\s+/g, " ")
         ) {
           rowTarget =
-            trace && trace.steps.length > 1
-              ? `${trace.steps.length} steps`
+            trace && (trace.count ?? trace.steps.length) > 1
+              ? `${trace.count ?? trace.steps.length} calls`
               : trace &&
                   trace.steps.length === 1 &&
                   trace.steps[0]!.label !== rowVerb
@@ -778,6 +989,8 @@ function groupedToolRow(work: Step[]): ToolsRow {
         !looksLikeScript(runningDetail)
       ) {
         title = runningDetail;
+      } else if (isScriptTool(runningStep.v.toolName)) {
+        title = runningScript(runningStep.v.scriptIntent);
       } else {
         title = activeAction(runningStep.v.toolName);
       }
@@ -890,8 +1103,13 @@ export type Entry =
       items: Message[];
       /** The person's own words during the turn (steers): shown while folded. */
       said: Message[];
+      /** The person stopped it. */
+      stopped?: boolean;
+      /** The turn still runs: the directions in it the agent hasn't answered. */
+      live?: { unanswered: Set<string> };
     }
-  | { kind: "working"; key: string; label: string };
+  /** What a finished turn kept in project memory, under its reply. */
+  | { kind: "kept"; key: string; notes: string[]; ids: string[] };
 
 // These messages were saved as errors by earlier desktop versions.
 const stopPlaceholders = new Set([
@@ -1006,10 +1224,68 @@ export function messages(s: Snapshot): Message[] {
   }
   return out;
 }
+const MEMORY_KINDS = new Set(["goal", "constraint", "fact", "decision", "rejected", "feedback", "open"]);
+/**
+ * The notes a turn kept in project memory, in order, by note id: what each
+ * script or memory call committed (its `effects`, read from the whole
+ * reply), so a note changed later reads as it ended and one dropped again
+ * isn't listed. A row saved before calls said so reads its output instead:
+ * a script's trace ("Remember: …") or a direct call's entry.
+ */
+export function rememberedNotes(steps: Obj[]): string[] {
+  return [...new Set(keptMemory(steps).values())];
+}
+/** The ids of the notes a turn kept, for Settings to mark
+ * (`openSettings.keptNotes`); a note read from an old row's output has none. */
+export function rememberedNoteIds(steps: Obj[]): string[] {
+  return [...keptMemory(steps).keys()].filter((id) => !id.startsWith("text:"));
+}
+function keptMemory(steps: Obj[]): Map<string, string> {
+  const notes = new Map<string, string>();
+  for (const step of steps) {
+    if (step.kind !== "tool") continue;
+    const effects = obj(step.effects);
+    if (Array.isArray(effects.memory)) {
+      for (const change of effects.memory.map(obj)) {
+        const id = str(change.id);
+        const text = str(change.text).trim();
+        if (change.operation === "remove") notes.delete(id);
+        else if (id && text) notes.set(id, text);
+      }
+      continue;
+    }
+    // A row saved before calls said what they did reads its own output, if
+    // the call was Powermove's.
+    const own = ownTool(step.toolName);
+    if (!own) continue;
+    const output = str(step.output);
+    if (own === "run_script" || own === "script") {
+      for (const call of scriptTrace(output)?.steps ?? [])
+        if (call.ok && /^project_memory\.(add|update)$/.test(call.op) && call.label.startsWith("Remember: ")) {
+          const text = call.label.slice("Remember: ".length);
+          notes.set(`text:${text}`, text);
+        }
+      continue;
+    }
+    if (own !== "project_memory" && own !== "project") continue;
+    const reply = replyObject(output);
+    const entry = obj(reply?.entry);
+    const text = str(entry.text).trim();
+    if (reply?.ok === true && MEMORY_KINDS.has(str(entry.kind)) && text)
+      notes.set(str(entry.id) || `text:${text}`, text);
+  }
+  return notes;
+}
 const isPrompt = (m: Message) => m.role === "user" && !m.steering;
+/** A turn has one reply: the message its run settled on (`reply`, in as
+ * many rows as it streamed in), or else its last message, what the agent
+ * said after its last step. Any other message (a note between steps, an
+ * answer a repair replaced, a status after the answer) is part of the work. */
 function trailing(steps: Row[]) {
-  let cut = steps.length;
-  while (cut > 0 && steps[cut - 1]!.value.kind === "text") cut--;
+  const settled = steps.filter((step) => step.value.reply === true);
+  if (settled.length)
+    return { work: steps.filter((step) => step.value.reply !== true), reply: settled };
+  const cut = steps.at(-1)?.value.kind === "text" ? steps.length - 1 : steps.length;
   return { work: steps.slice(0, cut), reply: steps.slice(cut) };
 }
 function fold(
@@ -1034,7 +1310,10 @@ function fold(
     reply.push(last);
     end -= 1;
     const before = body[end - 1];
-    if (before?.role === "trace" && !before.steering) {
+    // An answer of its own is the reply, and the prose before it is work; an
+    // error or a result card keeps the words that led to it.
+    const answered = last.value.error !== true && str(last.value.text).trim() !== "";
+    if (!answered && before?.role === "trace" && !before.steering) {
       const split = trailing(before.steps);
       if (split.reply.length) {
         end -= 1;
@@ -1084,9 +1363,94 @@ function fold(
     ...(durations.length ? { durationMs: Math.max(...durations) } : {}),
   };
 }
+const liveWork = (key: string, s: Snapshot, items: Message[], unanswered: Set<string>): Entry => ({
+  kind: "work",
+  key,
+  label: s.elapsedMs === null ? "Working" : `Working for ${workDuration(s.elapsedMs)}`,
+  summary: workSummary(items.flatMap((m) => m.steps.map((row) => row.value as Obj)), true, false),
+  items,
+  said: items.filter((m) => m.role === "user"),
+  live: { unanswered },
+});
+/** The words of a finished turn's reply, whole, as Copy takes them. */
+export function replyText(list: Entry[]): string {
+  return list
+    .flatMap((e) => (e.kind === "message" && e.message.role !== "user" ? [e.message] : []))
+    .flatMap((m) =>
+      m.role === "assistant"
+        ? m.value.error === true || m.value.stopped === true ? [] : [str(m.value.text)]
+        : m.steps.filter((row) => row.value.kind === "text").map((row) => str(row.value.text)))
+    .filter((text) => text.trim() !== "")
+    .join("\n\n");
+}
+/** A long message folds to its first lines (null: it is short enough whole). */
+export function foldedMessage(text: string): string | null {
+  const wide = 44; // characters on a line of a docked panel's bubble
+  const lines = (part: string) => Math.max(1, Math.ceil(part.length / wide));
+  const total = text.split("\n").reduce((sum, part) => sum + lines(part), 0);
+  if (total <= 12) return null;
+  const kept: string[] = [];
+  let room = 8;
+  for (const part of text.split("\n")) {
+    if (lines(part) > room) {
+      if (room > 0) kept.push(part.slice(0, room * wide).replace(/\s+\S*$/, ""));
+      break;
+    }
+    kept.push(part);
+    room -= lines(part);
+  }
+  return kept.join("\n").trimEnd();
+}
+/** One thing a running turn shows: a message whole, or one row of its trace
+ * (`only`: which of a run of tool calls; `aside`: words the agent has worked on
+ * since). */
+export type Latest =
+  | { kind: "message"; message: Message }
+  | { kind: "row"; message: Message; row: Activity; only?: Set<number>; aside?: boolean };
+/** How many of a running turn's latest steps stand in view. */
+export const LATEST_STEPS = 4;
 /**
- * A finished turn reads prompt → "Worked for 2m 30s" → answer; the work it
- * did folds behind that row. The running turn stays open with its timer.
+ * What a running turn shows while its work is folded: its latest steps, a
+ * window that rolls on in place, so a long turn never grows down the panel.
+ * What the person said, asked for or must act on always stays; the step in
+ * flight is the live line's.
+ */
+export function latestWork(items: Message[], keep = LATEST_STEPS): Latest[] {
+  const out: Latest[] = [];
+  let left = keep;
+  for (const message of [...items].reverse()) {
+    if (message.role !== "trace") {
+      out.push({ kind: "message", message });
+      continue;
+    }
+    let aside = false;
+    for (const row of activity(message.steps).reverse()) {
+      if (row.kind === "tools") {
+        aside = true;
+        const only = new Set<number>();
+        for (let i = row.details.length - 1; i >= 0; i--) {
+          const d = row.details[i]!;
+          if (d.status === "running" && !d.task) continue;
+          if (d.needsModel || (d.task && d.status === "running")) only.add(i);
+          else if (left > 0) {
+            only.add(i);
+            left--;
+          }
+        }
+        if (only.size) out.push({ kind: "row", message, row, only });
+      } else if (row.kind === "question") out.push({ kind: "row", message, row });
+      else if (left > 0) {
+        out.push({ kind: "row", message, row, aside });
+        left--;
+      }
+    }
+  }
+  return out.reverse();
+}
+/**
+ * A turn reads prompt → "Worked for 2m 30s" → answer; the work it did folds
+ * behind that row. The running turn has the same row in the same place,
+ * counting ("Working for 12s").
  */
 export function entries(s: Snapshot, list = messages(s)): Entry[] {
   // Queued messages wait above the composer (`s.queue`), not in the thread.
@@ -1111,47 +1475,45 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     });
   let i = 0;
   while (i < list.length && !isPrompt(list[i]!)) plain(list[i++]!);
-  let lastPrompt = -1;
   while (i < list.length) {
     const start = i;
     let end = start + 1;
     while (end < list.length && !isPrompt(list[end]!)) end++;
     i = end;
-    lastPrompt = out.length;
     plain(list[start]!);
     const body = list.slice(start + 1, end);
-    const live = running && end === list.length;
-    const grouped = live ? null : fold(body);
+    if (running && end === list.length) {
+      out.push(liveWork(`work-${list[start]!.key}`, s, body, unanswered));
+      continue;
+    }
+    const grouped = fold(body);
     if (!grouped) {
       body.forEach(plain);
       continue;
     }
+    const work = grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj));
+    const notes = rememberedNotes(work);
+    const ids = rememberedNoteIds(work);
     out.push({
       kind: "work",
       key: `work-${list[start]!.key}`,
       label: grouped.stopped
         ? grouped.durationMs === undefined
           ? "Stopped"
-          : `Stopped after ${workDuration(grouped.durationMs)}`
+          : `You stopped after ${workDuration(grouped.durationMs)}`
         : grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
-      summary: workSummary(
-        grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj)),
-      ),
+      summary: workSummary(work, true, notes.length > 0),
       items: grouped.work,
       said: grouped.work.filter((m) => m.role === "user"),
+      ...(grouped.stopped ? { stopped: true } : {}),
     });
     grouped.reply.forEach(plain);
+    if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes, ids });
   }
-  if (running) {
-    const label = s.stopping
-      ? "Stopping…"
-      : `Working for ${workDuration(s.elapsedMs ?? 0)}`;
-    // The timer sits under the request it answers, above the work.
-    const at = lastPrompt >= 0 ? lastPrompt + 1 : out.length;
-    out.splice(at, 0, { kind: "working", key: "working", label });
-  }
+  if (running && !out.some((e) => e.kind === "work" && e.live))
+    out.push(liveWork("work-live", s, [], unanswered));
   return out;
 }
 
@@ -1227,10 +1589,22 @@ export function modelDisplayName(id: string): string {
 export function nameModels(text: string): string {
   return text.replace(/\bpm\/[a-z0-9-]+\/[A-Za-z0-9._-]*[A-Za-z0-9]/g, (id) => modelDisplayName(id));
 }
+/** An error's words without the provider's request id ("(request id
+ * req_7f3a91)", "Request ID: abc-123"), which Details keeps. */
+export function withoutRequestId(text: string): string {
+  return text
+    .replace(/\s*[([]\s*(?:x-)?request[ _-]?id\s*[:=]?\s*[\w.-]+\s*[)\]]/gi, "")
+    .replace(/[\s.;,]*(?:x-)?request[ _-]?id\s*[:=]?\s*[\w.-]*\d[\w.-]*\.?/gi, "")
+    .trim();
+}
 /** The title of every sign-in failure; the card then offers a sign-in. */
 export const SIGN_IN_TITLE = "Sign-in needs attention";
 /** Diagnostics stay available; nobody has to decipher a transport log. */
-export function presentError(raw: string): ErrorPresentation {
+export function presentError(
+  raw: string,
+  /** Who answered (the provider's name), so the title says who failed. */
+  who?: string,
+): ErrorPresentation {
   const details = raw.trim();
   const text = nameModels(unwrap(details));
   const result = (title: string, message: string) => ({
@@ -1272,9 +1646,9 @@ export function presentError(raw: string): ErrorPresentation {
       "Couldn’t reopen the conversation",
       "Send your request again. If this continues, start a new conversation.",
     );
-  if (/rate.?limit|\b429\b|overloaded|usage limit/i.test(text))
+  if (/rate.?limit|\b429\b|\b503\b|overloaded|usage limit|high demand|over capacity/i.test(text))
     return result(
-      "Agent is temporarily unavailable",
+      who ? `${who} is busy right now` : "Agent is temporarily unavailable",
       "Wait a moment, then send your request again. Check your account if you’ve reached a usage limit.",
     );
   if (
@@ -1291,7 +1665,7 @@ export function presentError(raw: string): ErrorPresentation {
     );
   if (/too long|timed? out|timeout/i.test(text))
     return result(
-      "The request timed out",
+      who ? `${who} took too long to answer` : "The request timed out",
       "Check the current result before trying again; the agent may have completed part of the work.",
     );
   if (/ENOSPC|disk.{0,10}full|no space left/i.test(text))
@@ -1310,7 +1684,11 @@ export function presentError(raw: string): ErrorPresentation {
     )
   )
     return result(
-      "Connection interrupted",
+      who && /stream disconnected|ECONNRESET|connection.{0,30}closed/i.test(text)
+        ? `${who} stopped responding`
+        : who
+          ? `The connection to ${who} was interrupted`
+          : "Connection interrupted",
       "Check your internet connection, then try again.",
     );
   if (
@@ -1322,7 +1700,8 @@ export function presentError(raw: string): ErrorPresentation {
       "The agent couldn’t finish the result",
       "Review any changes already made, then send your request again.",
     );
-  const readable = text.replace(/^(?:The agent failed:\s*|Error:\s*)+/i, "");
+  // A request id is for support, not for reading: it stays in Details.
+  const readable = withoutRequestId(text.replace(/^(?:The agent failed:\s*|Error:\s*)+/i, ""));
   const technical =
     /(?:\b(?:TypeError|ReferenceError|SyntaxError)\b|\bat \S+ \(|thread\/|code -\d+|\b[A-Z_]{4,}:|^[[{])/.test(
       readable,
@@ -1379,27 +1758,18 @@ function normalizeLinkDest(raw: string): string | null {
 }
 
 function trimBareUrl(raw: string): { url: string; trailing: string } {
-  let end = raw.length;
-  while (end > 0) {
-    const ch = raw[end - 1]!;
-    if (/[.,;:!?'"\]}]/.test(ch)) {
-      end--;
-      continue;
-    }
-    if (ch === ")") {
-      const slice = raw.slice(0, end);
-      let opens = 0;
-      let closes = 0;
-      for (const c of slice) {
-        if (c === "(") opens++;
-        else if (c === ")") closes++;
-      }
-      if (closes > opens) {
-        end--;
-        continue;
-      }
-    }
-    break;
+  // Keep paired delimiters in paths, IPv6 hosts and JSON query values.
+  // Only unmatched closers and prose punctuation can trail the link.
+  const closers: string[] = [];
+  let end = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === "(") closers.push(")");
+    else if (ch === "[") closers.push("]");
+    else if (ch === "{") closers.push("}");
+    else if (ch === closers.at(-1)) closers.pop();
+    else if (/[.,;:!?'"\])}]/.test(ch)) continue;
+    end = i + 1;
   }
   return { url: raw.slice(0, end), trailing: raw.slice(end) };
 }
@@ -1499,8 +1869,9 @@ function normalizeImageDest(raw: string): { path: string; remote: boolean } | nu
   if (/^https?:\/\//i.test(dest)) {
     return { path: dest, remote: true };
   }
-  if (/^file:\/\//i.test(dest)) {
-    let local = dest.slice("file://".length);
+  // Inline previews and their buttons must match the native reply media path.
+  if (/^file:\/\//i.test(dest) || dest.startsWith("/") || dest.startsWith("~/")) {
+    let local = dest.replace(/^file:\/\//i, "");
     try {
       local = decodeURIComponent(local);
     } catch {
@@ -1508,11 +1879,7 @@ function normalizeImageDest(raw: string): { path: string; remote: boolean } | nu
     }
     return local ? { path: local, remote: false } : null;
   }
-  if (
-    dest.startsWith("/") ||
-    dest.startsWith("~/") ||
-    IMAGE_PATH_EXT.test(dest)
-  ) {
+  if (IMAGE_PATH_EXT.test(dest)) {
     return { path: dest, remote: false };
   }
   return null;
@@ -1705,6 +2072,10 @@ export function markdown(source: string): Block[] {
     }
     lines.push(line);
   }
+  // A list marker with nothing after it yet (a reply still arriving) is
+  // never drawn as an empty item.
+  while (lines.length && !lines.at(-1)!.trim()) lines.pop();
+  if (lines.length && /^\s*([-*+]|\d{1,3}[.)])\s*$/.test(lines.at(-1)!)) lines.pop();
   const runInline = (s: string) => inline(s, refs.size > 0 ? refs : undefined);
   let para: string[] = [];
   const flush = () => {
@@ -1908,6 +2279,11 @@ export const EFFORT: Record<string, string> = {
 };
 export function effortLabel(id: string) {
   return EFFORT[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
+}
+/** An effort's name where the dock is at its narrowest ("Med"). */
+const EFFORT_SHORT: Record<string, string> = { minimal: "Min", medium: "Med", xhigh: "X-High" };
+export function effortShort(id: string) {
+  return EFFORT_SHORT[id] ?? effortLabel(id);
 }
 export function suggestions(
   access: string,

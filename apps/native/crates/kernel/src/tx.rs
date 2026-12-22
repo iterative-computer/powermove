@@ -1482,7 +1482,6 @@ impl Project {
         }
     }
 
-    // ── writes ──────────────────────────────────────────────────────────────
 
     /// Applies one short write: folds into the open entry, or records it as
     /// its own step. Returns `(changed, folded)`.
@@ -1802,7 +1801,6 @@ impl Project {
         }
     }
 
-    // ── history.* ───────────────────────────────────────────────────────────
 
     fn history(&mut self, caller: Caller, txid: Option<TxId>, call: HistoryCall) -> Handled {
         let writer = caller.writer;
@@ -1976,7 +1974,9 @@ impl Project {
     }
 
     /// [`HistoryCall::TurnBefore`]: the applied records from the oldest one
-    /// `targets` wrote are undone on a copy of the document, newest first.
+    /// `targets` wrote are undone on a copy of the document, newest first;
+    /// with the ids of the layers `targets`' own records added, removed or
+    /// changed (`layers`).
     fn turn_before(&self, targets: &[Writer]) -> Reply {
         let history = self.store.history();
         let records = &history.records()[..history.applied()];
@@ -1990,34 +1990,38 @@ impl Project {
         let Some(first) = records.iter().position(owned) else {
             return Reply::Workspace(Value::Null);
         };
-        let revision = self.revision() + 1;
         let mut before = self.store.current().root().cloned();
-        for record in records[first..].iter().rev() {
+        let mut touched = BTreeSet::new();
+        for (step, record) in records[first..].iter().rev().enumerate() {
+            // Each record is undone as its own revision: the layers it
+            // changed are the ones that revision stamps.
+            let revision = self.revision() + 1 + step as u64;
+            let after = owned(record).then(|| before.clone());
             for op in record.inverse.iter() {
                 match crate::document::apply_one(before, &op, revision) {
                     Ok((node, _)) => before = node,
                     Err(e) => return Reply::Throw(KernelError::Guard(e.to_string())),
                 }
             }
+            if let Some(after) = after {
+                let was: Vec<(&str, &Node)> = layers_by_id(before.as_ref());
+                let ids: HashSet<&str> = was.iter().map(|(id, _)| *id).collect();
+                touched.extend(was.iter().filter(|(_, l)| l.rev() == revision).map(|(id, _)| id.to_string()));
+                touched.extend(
+                    layers_by_id(after.as_ref())
+                        .into_iter()
+                        .filter(|(id, _)| !ids.contains(id))
+                        .map(|(id, _)| id.to_owned()),
+                );
+            }
         }
-        let paths = records[first..]
-            .iter()
-            .filter(|r| owned(r))
-            .flat_map(|r| r.forward.iter())
-            .map(|op| {
-                Value::Array(
-                    op.path()
-                        .iter()
-                        .map(|p| Value::String(p.property_key()))
-                        .collect::<Vec<_>>()
-                        .into(),
-                )
-            })
-            .collect::<Vec<_>>();
         Reply::Workspace(Value::Object(
             [
                 ("before".into(), before.map_or(Value::Null, |n| n.to_value())),
-                ("paths".into(), Value::Array(paths.into())),
+                (
+                    "layers".into(),
+                    Value::Array(touched.into_iter().map(|id| Value::String(id.into())).collect::<Vec<_>>().into()),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -2327,7 +2331,6 @@ impl Project {
         }
     }
 
-    // ── edit.* ──────────────────────────────────────────────────────────────
 
     fn edit_ok(&self, txid: Option<TxId>, folded: Option<u64>, message: &str) -> Ack {
         self.ack(
@@ -2589,7 +2592,6 @@ impl Project {
         }
     }
 
-    // ── gestures ────────────────────────────────────────────────────────────
 
     fn gesture(&mut self, caller: Caller, txid: Option<TxId>, call: GestureCall) -> Ack {
         match call {
@@ -2695,7 +2697,6 @@ impl Project {
         Ok(())
     }
 
-    // ── others ──────────────────────────────────────────────────────────────
 
     fn workspace_call(&mut self, txid: Option<TxId>, call: WorkspaceCall) -> Ack {
         match call {
@@ -3150,6 +3151,26 @@ impl Project {
     }
 }
 
+/// Every layer of every composition (and of a root `layers` list), with
+/// its id.
+fn layers_by_id(root: Option<&Node>) -> Vec<(&str, &Node)> {
+    let Some(root) = root else { return vec![] };
+    let mut lists = vec![root.get("layers")];
+    if let Some(NodeKind::Object(comps)) = root.get("comps").map(Node::kind) {
+        lists.extend(comps.iter().map(|(_, comp)| comp.get("layers")));
+    }
+    lists
+        .into_iter()
+        .flatten()
+        .filter_map(|list| match list.kind() {
+            NodeKind::Array(items) => Some(items.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|l| Some((crate::model::str_of(l.get("id")?)?, l)))
+        .collect()
+}
+
 /// `edit.mutate` may change only the layer tree and compositions (plus the
 /// revision/provenance bookkeeping the kernel owns).
 fn structural_path(path: &[PathPart]) -> bool {
@@ -3411,7 +3432,8 @@ fn same_node(a: &Node, b: &Node) -> bool {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
+#[test]
 fn _assert_send() {
     fn send<T: Send>() {}
     send::<Project>();

@@ -425,11 +425,12 @@ fn main() {
             renderer
                 .set_definitions(&set)
                 .expect("built-in definitions");
-            let issues = pm_render::capability::unsupported_with_definitions_and_fonts(
+            let issues = pm_render::capability::unsupported_for(
                 &p.document,
                 &p.composition,
                 Some(&p.resolver),
-                renderer.effects(),
+                Some(renderer.effects()),
+                true,
             );
             // Text routing is forbidden. Preserve integration's other
             // forbidden classes too; isolation cannot hide those routes.

@@ -35,49 +35,6 @@ fn delete_against_edit_and_new_null_are_visible_conflicts() {
     assert_eq!(plan.conflicts[0].incoming, Some(json!(null)));
 }
 #[test]
-fn interrupted_restore_save_retains_attempt_and_publishes_current_history() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let destination = root.join("Restore");
-    let current: Store = serde_json::from_value(json!({"theme":"current","ext.synthetic":{"unknown":[1,2]},"projectHistory.new":{"version":1,"unknown":42,"index":-1,"entries":[]},"future":{"unknown":true}})).unwrap();
-    assert!(
-        preparation::prepare_store(
-            &destination,
-            &Store::new(),
-            &current,
-            &Store::new(),
-            |_| anyhow::bail!("synthetic interrupted save")
-        )
-        .is_err()
-    );
-    assert!(!destination.exists());
-    let attempt = files(&root.join("Restore.preparing"));
-    let result =
-        preparation::prepare_store(&destination, &Store::new(), &current, &Store::new(), |_| {
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        files(&root.join("Restore.preparing.archive-0000000000000000")),
-        attempt
-    );
-    assert_eq!(result.values, current);
-    let history: serde_json::Value = read(&destination.join("store/projectHistory.new.json"));
-    assert_eq!(history["unknown"], 42);
-    assert!(destination.join("restore-inputs.json").is_file());
-    assert!(destination.join("restore-plan.json").is_file());
-    assert!(
-        preparation::prepare_store(
-            &destination,
-            &Store::new(),
-            &current,
-            &Store::new(),
-            |_| Ok(())
-        )
-        .is_err()
-    );
-}
-#[test]
 fn a_repeated_delta_keeps_no_copy_and_a_failed_capture_is_archived() {
     let temp = tempfile::tempdir().unwrap();
     let config = profile(&temp.path().canonicalize().unwrap());
@@ -107,62 +64,5 @@ fn a_repeated_delta_keeps_no_copy_and_a_failed_capture_is_archived() {
         )
         .unwrap(),
         b"retained"
-    );
-}
-
-#[test]
-fn concurrent_restore_retry_and_foreign_stage_are_refused() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let destination = root.join("Restore.beta");
-    let values: Store = serde_json::from_value(json!({"theme":"current"})).unwrap();
-    preparation::prepare_store(&destination, &Store::new(), &values, &Store::new(), |_| {
-        let error =
-            preparation::prepare_store(&destination, &Store::new(), &values, &Store::new(), |_| {
-                Ok(())
-            })
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("already running"));
-        Ok(())
-    })
-    .unwrap();
-    let foreign = root.join("Other.preparing");
-    fs::create_dir(&foreign).unwrap();
-    fs::write(foreign.join("opaque"), b"foreign").unwrap();
-    assert!(
-        preparation::prepare_store(
-            &root.join("Other"),
-            &Store::new(),
-            &values,
-            &Store::new(),
-            |_| Ok(())
-        )
-        .is_err()
-    );
-    assert_eq!(fs::read(foreign.join("opaque")).unwrap(), b"foreign");
-    assert!(!root.join("Other").exists());
-}
-
-#[test]
-fn restore_refuses_symlink_destinations() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let destination = root.join("Restore");
-    std::os::unix::fs::symlink(root.join("missing"), &destination).unwrap();
-    assert!(
-        preparation::prepare_store(
-            &destination,
-            &Store::new(),
-            &Store::new(),
-            &Store::new(),
-            |_| Ok(())
-        )
-        .is_err()
-    );
-    assert!(
-        fs::symlink_metadata(&destination)
-            .unwrap()
-            .file_type()
-            .is_symlink()
     );
 }

@@ -11,10 +11,7 @@ use std::time::Duration;
 
 use pm_protocol::color::Precision;
 use pm_protocol::common::{PixelRect, Seq, Size};
-use pm_protocol::definitions::{
-    DefinitionKind, DefinitionRemoval, DefinitionSetSnapshot, DefinitionSnapshot,
-    DefinitionsUpdate, UpdateError,
-};
+use pm_protocol::definitions::{DefinitionKind, DefinitionSetSnapshot, DefinitionSnapshot};
 use pm_protocol::error::{ErrorCode, ErrorScope};
 use pm_render::effects::watchdog::{FnTiming, Span, Subject, TimingSource};
 use pm_render::{
@@ -134,17 +131,11 @@ fn gain_params() -> Value {
     json!([{ "type": "number", "key": "gain", "default": 4, "min": 0, "max": 10, "step": null }])
 }
 
-fn update(
-    generation: u64,
-    full: bool,
-    upserts: Vec<DefinitionSnapshot>,
-    removals: Vec<DefinitionRemoval>,
-) -> DefinitionsUpdate {
-    DefinitionsUpdate {
+fn snapshot(generation: u64, definitions: Vec<DefinitionSnapshot>) -> DefinitionSetSnapshot {
+    DefinitionSetSnapshot {
         generation: Seq::new(generation).unwrap(),
-        full,
-        upserts,
-        removals,
+        definitions,
+        missing: Vec::new(),
     }
 }
 
@@ -333,65 +324,34 @@ fn definition_updates_hot_reload_and_removal() {
     let mut r = Renderer::headless().unwrap();
     let mut defs = builtin_definitions().definitions;
     defs.push(raw_effect("gain", GAIN, gain_params(), false));
-    assert!(
-        r.apply_definitions(&update(1, true, defs, vec![]))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(r.set_definitions(&snapshot(1, defs)).unwrap().is_empty());
     let base = render(&mut r, &plain, &res, 0.5, &request()).unwrap();
     let four = render(&mut r, &doc, &res, 0.5, &request()).unwrap();
     // Values above 1.0 pass through (no clamp).
     assert!(four.iter().any(|v| *v > 1.5), "E values above 1 are kept");
     // Hot reload: the same id with other GLSL.
     let half = GAIN.replace("* u_gain", "* u_gain * 0.125");
-    assert!(
-        r.apply_definitions(&update(
-            2,
-            false,
-            vec![raw_effect("gain", &half, gain_params(), false)],
-            vec![]
-        ))
-        .unwrap()
-        .is_empty()
-    );
+    let mut defs = builtin_definitions().definitions;
+    defs.push(raw_effect("gain", &half, gain_params(), false));
+    assert!(r.set_definitions(&snapshot(2, defs)).unwrap().is_empty());
     let reloaded = render(&mut r, &doc, &res, 0.5, &request()).unwrap();
     assert!(max_diff(&reloaded, &four) > 0.5);
     assert!(reloaded.iter().all(|v| *v <= 1.0 + 1e-3));
     // clamp: true limits the output to 0..1.
-    assert!(
-        r.apply_definitions(&update(
-            3,
-            false,
-            vec![raw_effect("gain", GAIN, gain_params(), true)],
-            vec![]
-        ))
-        .unwrap()
-        .is_empty()
-    );
+    let mut defs = builtin_definitions().definitions;
+    defs.push(raw_effect("gain", GAIN, gain_params(), true));
+    assert!(r.set_definitions(&snapshot(3, defs)).unwrap().is_empty());
     let clamped = render(&mut r, &doc, &res, 0.5, &request()).unwrap();
     assert!(clamped.iter().all(|v| *v <= 1.0), "clamp: true");
-    // Removal: the effect is missing and skipped, its data kept.
-    let removal = DefinitionRemoval {
-        id: "gain".into(),
-        kind: DefinitionKind::Effect,
-    };
-    r.apply_definitions(&update(4, false, vec![], vec![removal]))
-        .unwrap();
+    // Removal: the effect is absent from the set and skipped, its data kept.
+    let mut removed_set = snapshot(4, builtin_definitions().definitions);
+    removed_set.missing.push("gain".into());
+    r.set_definitions(&removed_set).unwrap();
+    assert!(r.effects().get(DefinitionKind::Effect, "gain").is_none());
     assert!(r.effects().is_missing(DefinitionKind::Effect, "gain"));
     let removed = render(&mut r, &doc, &res, 0.5, &request()).unwrap();
     assert!(max_diff(&removed, &base) <= 1.0 / 1024.0);
-    // A gap is refused; a full update at a later generation is accepted.
-    assert!(matches!(
-        r.apply_definitions(&update(6, false, vec![], vec![])),
-        Err(UpdateError::Gap { .. })
-    ));
-    r.apply_definitions(&update(9, true, builtin_definitions().definitions, vec![]))
-        .unwrap();
-    assert!(
-        r.effects().is_missing(DefinitionKind::Effect, "gain"),
-        "omitted from a full update"
-    );
-    assert_eq!(r.definitions().generation, Seq::new(9).unwrap());
+    assert_eq!(r.definitions().generation, Seq::new(4).unwrap());
 }
 
 #[test]
@@ -440,7 +400,7 @@ fn refused_programs_are_skipped_and_engine_only_failures_routed() {
     );
     let mut defs = builtin_definitions().definitions;
     defs.extend([broken, sampler3d]);
-    let failures = r.apply_definitions(&update(1, true, defs, vec![])).unwrap();
+    let failures = r.set_definitions(&snapshot(1, defs)).unwrap();
     let code = |id: &str| {
         failures
             .iter()
@@ -1251,9 +1211,8 @@ fn adjustment_layers_run_real_definitions_on_the_stack_beneath() {
     ));
 }
 
-/// `Renderer::set_program_cache_dir` keeps translated GLSL on disk
-/// (`dir/glsl`): a second renderer (the next engine launch) loads the
-/// built-ins from it instead of translating them again.
+/// Installing a catalog leaves trusted programs lazy. A changed shader
+/// still translates on installation and is available to a second renderer.
 #[test]
 fn translated_programs_are_kept_in_the_program_cache_folder() {
     let _gpu = gpu();
@@ -1261,28 +1220,18 @@ fn translated_programs_are_kept_in_the_program_cache_folder() {
     std::fs::remove_dir_all(&dir).ok();
     let mut first = Renderer::headless().unwrap();
     first.set_program_cache_dir(Some(dir.clone()));
-    let started = std::time::Instant::now();
-    assert!(
-        first
-            .set_definitions(&builtin_definitions())
-            .unwrap()
-            .is_empty()
-    );
-    let cold = started.elapsed();
-    let entries = std::fs::read_dir(dir.join("glsl")).unwrap().count();
-    assert_eq!(entries, 20, "one entry per built-in program");
+    let mut set = builtin_definitions();
+    assert!(first.set_definitions(&set).unwrap().is_empty());
+    let entries = || std::fs::read_dir(dir.join("glsl")).map_or(0, |files| files.count());
+    assert_eq!(entries(), 0);
+    let glow = set.definitions.iter_mut().find(|d| d.id.as_str() == "glow").unwrap();
+    glow.glsl.as_mut().unwrap().source.push_str("\n// custom glow");
+    assert!(first.set_definitions(&set).unwrap().is_empty());
+    assert_eq!(entries(), 1);
     let mut second = Renderer::headless().unwrap();
     second.set_program_cache_dir(Some(dir.clone()));
-    let started = std::time::Instant::now();
-    assert!(
-        second
-            .set_definitions(&builtin_definitions())
-            .unwrap()
-            .is_empty()
-    );
-    let warm = started.elapsed();
-    eprintln!("20 built-ins: cold {cold:?}, from the folder {warm:?}");
-    assert!(warm < cold, "loaded from disk: {warm:?} vs {cold:?}");
+    assert!(second.set_definitions(&set).unwrap().is_empty());
+    assert_eq!(entries(), 1);
     // The cached programs draw what fresh ones draw.
     let (doc, res) = document(vec![fx("f1", "glow", json!({}))], None);
     let a = render(&mut first, &doc, &res, 0.5, &request()).unwrap();
@@ -1371,32 +1320,8 @@ fn an_enforced_watchdog_budget_disables_an_overrunning_user_effect_from_the_next
     let kept = render(&mut r, &doc, &res, 0.5, &request()).unwrap();
     assert!(max_diff(&kept, &base) <= 1.0 / 1024.0, "still disabled");
     assert!(r.watchdog_reports(true).is_empty(), "not reported again");
-    // Registered again with the same source (a kernel delta: a register or
-    // a hot reload of that id) re-enables it.
-    let same = set
-        .definitions
-        .iter()
-        .find(|d| d.id.as_str() == "blur")
-        .unwrap()
-        .clone();
-    let generation = r.effects().generation().unwrap().get() + 1;
-    assert!(
-        r.apply_definitions(&update(generation, false, vec![same], vec![]))
-            .unwrap()
-            .is_empty()
-    );
-    let reloaded = render(&mut r, &doc, &res, 0.5, &request()).unwrap();
-    assert_eq!(reloaded, first, "a delta re-registration re-enables it");
-    assert!(r.watchdog_reports(true).is_empty(), "5 ms is within budget");
-    // Over budget again: off again from the next frame.
-    blur_ms.store(300, std::sync::atomic::Ordering::Relaxed);
-    render(&mut r, &doc, &res, 0.5, &request()).unwrap();
-    assert_eq!(r.watchdog_reports(true).len(), 1, "overran again");
-    let off_again = render(&mut r, &doc, &res, 0.5, &request()).unwrap();
-    assert!(max_diff(&off_again, &base) <= 1.0 / 1024.0);
     // A changed source in a full set (a hot reload, a new registration)
-    // re-enables it too.
-    blur_ms.store(5, std::sync::atomic::Ordering::Relaxed);
+    // re-enables it.
     let blur = set
         .definitions
         .iter_mut()

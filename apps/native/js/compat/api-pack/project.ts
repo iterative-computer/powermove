@@ -393,13 +393,6 @@ export interface SelectSceneParam extends SceneParamBase {
 
 export type SceneParam = NumberSceneParam | ColorSceneParam | ToggleSceneParam | SelectSceneParam;
 
-export interface Marker {
-  /** Legacy demo markers predate marker IDs, while Edit.add_marker always adds one. */
-  id?: string;
-  t: number;
-  name: string;
-}
-
 export type ProjectJsonPrimitive = string | number | boolean | null;
 export type ProjectJsonValue =
   | ProjectJsonPrimitive
@@ -437,7 +430,6 @@ export interface Comp {
   comps: Record<string, Comp>;
   /** Asset metadata is owned by the legacy media subsystem and is free-form. */
   assets: Record<string, unknown>;
-  markers: Marker[];
   work: [number, number];
   params: Record<string, SceneParam>;
   revision: number;

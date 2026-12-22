@@ -4,7 +4,6 @@ use gpui::{BackgroundExecutor, Task};
 use std::{
     future::Future,
     pin::Pin,
-    sync::OnceLock,
     task::{Context as TaskContext, Poll, Waker},
 };
 
@@ -14,13 +13,6 @@ enum Work<F: Future> {
     Deferred(Pin<Box<F>>),
     Awaiting(Pin<Box<F>>),
     Ready(F::Output),
-}
-
-fn eager() -> bool {
-    // Same-binary measurement control: 0 restores the old foreground turn
-    // before background work is even submitted.
-    static EAGER: OnceLock<bool> = OnceLock::new();
-    *EAGER.get_or_init(|| std::env::var_os("PM_DRAG_EAGER_WORK").is_none_or(|value| value != "0"))
 }
 
 async fn finish<F>(executor: BackgroundExecutor, work: Work<F>) -> F::Output
@@ -57,7 +49,7 @@ where
     F::Output: Send + 'static,
 {
     let executor = executor.clone();
-    let work = if interactive && eager() {
+    let work = if interactive {
         Work::Started(executor.spawn(work))
     } else {
         Work::Deferred(Box::pin(work))
@@ -77,20 +69,16 @@ where
 {
     let executor = executor.clone();
     let mut work = Box::pin(work);
-    let work = if eager() {
-        // Poll only the request future, never the UI continuation. This sends
-        // the kernel message now, as Controller::call_at does. The UI task
-        // awaits the nonblocking answer directly, with no background relay.
-        // Its initial poll registers the real waker (or reads an early reply).
-        match work
-            .as_mut()
-            .poll(&mut TaskContext::from_waker(Waker::noop()))
-        {
-            Poll::Ready(result) => Work::Ready(result),
-            Poll::Pending => Work::Awaiting(work),
-        }
-    } else {
-        Work::Deferred(work)
+    // Poll only the request future, never the UI continuation. This sends
+    // the kernel message now, as Controller::call_at does. The UI task
+    // awaits the nonblocking answer directly, with no background relay.
+    // Its initial poll registers the real waker (or reads an early reply).
+    let work = match work
+        .as_mut()
+        .poll(&mut TaskContext::from_waker(Waker::noop()))
+    {
+        Poll::Ready(result) => Work::Ready(result),
+        Poll::Pending => Work::Awaiting(work),
     };
     finish(executor, work)
 }

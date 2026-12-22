@@ -39,15 +39,9 @@ fn level(i: usize) -> f64 {
     20.0 + 10.0 * i as f64
 }
 
-fn ffmpeg() -> std::path::PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
-}
+#[path = "../../../test_support/media.rs"]
+mod media;
+use media::ffmpeg;
 
 /// A 20-frame 64 × 64 clip, frame `i` at [`level`], muxed as `path`'s
 /// extension says with `mux` options.
@@ -571,7 +565,12 @@ fn a_clip_is_as_long_as_its_presentation() {
         ("straddle.mp4", 0.7, 2, 3, 19),
     ] {
         let path = dir.0.join(name);
-        let facts = pm_media::facts::media_facts(&path, None).unwrap();
+        let facts = pm_media::facts::media_facts_as(
+            &path,
+            None,
+            pm_media::clip::ClipTiming::Presentation,
+        )
+        .unwrap();
         let length = facts.duration.unwrap();
         assert!(
             (length - seconds).abs() < 1e-6,
@@ -695,30 +694,25 @@ fn source_views_show_the_frame_the_timeline_shows() {
         &[(-1, 200, 1), (0, 800, 1)],
         0,
     );
+    let service = std::sync::Arc::new(pm_media::decode::service::DecodeService::new(
+        pm_media::decode::service::ServiceConfig::default(),
+    ));
     let mut timeline = Renderer::headless().unwrap();
-    let mut monitor = Renderer::headless().unwrap();
     for name in ["empty-edit.mp4", "late-picture.mp4"] {
         let path = dir.0.join(name);
+        let source = pm_media::decode::service::MediaSource::open(&path).unwrap();
         for timing in [None, VERSIONED] {
             let clip = pm_media::clip::ClipTiming::of_asset(timing.map(|t| t as f64));
             let doc = load(&document(0.0, 1.0, timing));
-            let mut reader = pm_media::preview::PreviewReader::open(&path)
-                .unwrap()
-                .with_timing(clip);
             for t in [0.0, 0.1, 0.2, 0.3, 0.44, 0.6, 0.76, 1.1] {
                 let shown = timeline_frame(&mut timeline, &doc, &path, t);
-                let planes = monitor
-                    .source_video_planes(&path, ticks(t), clip, false)
-                    .map(|planes| {
-                        let (size, bytes, _) = planes.expect("presentable planes");
-                        let luma = f64::from(
-                            bytes[(size.height / 2 * size.width + size.width / 2) as usize],
-                        );
-                        nearest_frame((luma - 16.0) * 255.0 / 219.0)
-                    })
-                    .ok();
-                let previewed = reader.frame_at(t).ok().map(|frame| {
-                    let decoded = frame.decoded();
+                let ticks = (t * pm_time::TICKS_PER_SECOND as f64).round() as i64;
+                let previewed = source.select_as(clip, ticks).map(|n| {
+                    let decoded = service
+                        .session(&source, 0, pm_media::vt::DecodePurpose::Export)
+                        .unwrap()
+                        .frame(n)
+                        .unwrap();
                     let (width, height) = (decoded.format.width, decoded.format.height);
                     assert_eq!(decoded.format.bits, 8);
                     // SAFETY: the luma plane holds `height` rows of `stride` bytes.
@@ -730,8 +724,7 @@ fn source_views_show_the_frame_the_timeline_shows() {
                     nearest_frame((f64::from(luma) - 16.0) * 255.0 / 219.0)
                 });
                 assert_eq!(
-                    (planes, previewed),
-                    (shown, shown),
+                    previewed, shown,
                     "{name}, timing {timing:?}, source time {t}"
                 );
             }
@@ -769,11 +762,6 @@ fn a_clip_is_as_long_as_its_asset_reads_it() {
                 pm_media::facts::media_facts_as(&path, None, clip)
                     .unwrap()
                     .duration
-                    .unwrap(),
-                pm_media::preview::PreviewReader::open(&path)
-                    .unwrap()
-                    .with_timing(clip)
-                    .duration()
                     .unwrap(),
             ];
             for length in lengths {

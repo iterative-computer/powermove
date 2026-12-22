@@ -2003,11 +2003,6 @@ impl Clip<'_> {
         Some((release_end(self.levels, self.quiet, w.end, next), w))
     }
 }
-/// The gate on one cut edge (composition seconds): `out` for an edge where
-/// a kept piece ends (a range's start), else where one begins.
-pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
-    place_edge_within(clip, at, out, None, None)
-}
 /// How far past the words a cut names its edge may move (word times are
 /// aligned to the sound, within about this much).
 pub const NAMED_SLACK: f64 = 0.02;
@@ -2750,7 +2745,7 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
         // the cut was flagged as split).
         let at_cut = if r.is_empty() { None } else if ahead { Some(r.start) } else { Some(r.end - 1) };
         let mut run: Option<(usize, usize)> = None;
-        let mut close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
+        let close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
             if let Some((a, b)) = run.take() {
                 let secs = (b - a) as f64 * s.levels.step / s.rate;
                 if secs >= 0.1 {

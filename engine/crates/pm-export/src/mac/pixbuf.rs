@@ -73,10 +73,6 @@ impl PoolHandle {
         Ok(Self(std::sync::Arc::new(Pool::new(format, width, height)?)))
     }
 
-    pub fn from_pool(pool: std::sync::Arc<Pool>) -> Self {
-        Self(pool)
-    }
-
     /// See [`Pool::buffer`] (the encoder thread's copy; never waits).
     pub fn buffer(&self) -> Result<PixelBuffer, Error> {
         self.0.buffer()

@@ -118,8 +118,6 @@ pub struct DocumentSource {
     text: Mutex<pm_render::text::TextContext>,
     capture_id: u64,
     capture_fonts: Option<pm_render::text::host::RenderFonts>,
-    capture_font_factory:
-        Option<Arc<dyn Fn() -> Box<dyn pm_render::text::TextFonts> + Send + Sync>>,
     capture_definitions: pm_protocol::definitions::DefinitionSetSnapshot,
     capture_bindings: Mutex<Option<material_capture::Bindings>>,
     capture_plans: Mutex<HashMap<(String, String), Arc<material_capture::Plan>>>,
@@ -180,7 +178,6 @@ impl DocumentSource {
             shared_resources: None,
             capture_id: NEXT_CAPTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             capture_fonts: None,
-            capture_font_factory: None,
             capture_definitions: Default::default(),
             capture_bindings: Mutex::default(),
             capture_plans: Mutex::default(),
@@ -325,13 +322,6 @@ impl DocumentSource {
             self
         }
     }
-    pub fn with_capture_font_factory(
-        mut self,
-        factory: Arc<dyn Fn() -> Box<dyn pm_render::text::TextFonts> + Send + Sync>,
-    ) -> Self {
-        self.capture_font_factory = Some(factory);
-        self
-    }
     pub fn with_capture_definitions(
         mut self,
         definitions: pm_protocol::definitions::DefinitionSetSnapshot,
@@ -475,8 +465,12 @@ impl DocumentSource {
             .ok_or("Invalid model resource path")?;
         let resource =
             pm_scene3d::render::Resource::load(name, &bytes).map_err(|e| e.to_string())?;
+        let prewarmed_images = imported::prewarm_images(&resource);
         if let (Some(cache), Some(stamp)) = (&self.shared_resources, stamp) {
             cache.put_resource(stamp, resource.clone());
+            if !prewarmed_images.is_empty() {
+                cache.retain_warmed(Vec::new(), prewarmed_images);
+            }
         }
         self.resources
             .lock()
@@ -513,7 +507,7 @@ impl DocumentSource {
                 .iter()
                 .map(|(_, m)| m.pixels.len() * std::mem::size_of::<Vec3>())
                 .sum::<usize>()
-                > 96 * 1024 * 1024
+                > 32 * 1024 * 1024
         {
             cache.remove(0);
         }

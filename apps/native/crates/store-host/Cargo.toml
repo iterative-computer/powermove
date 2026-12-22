@@ -13,6 +13,8 @@ sha1 = "0.10"
 ed25519-dalek = "2"
 flate2 = "1"
 tar = "0.4"
+# The one rule for names history never keeps, and for names this Mac takes for one.
+pm-ext-history = { path = "../ext-history" }
 
 [dev-dependencies]
 tempfile = "3"

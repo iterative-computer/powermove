@@ -12,22 +12,6 @@ string_enum! {
 }
 
 string_enum! {
-    pub enum VectorCap {
-        Butt = "butt",
-        Round = "round",
-        Square = "square",
-    }
-}
-
-string_enum! {
-    pub enum VectorJoin {
-        Miter = "miter",
-        Round = "round",
-        Bevel = "bevel",
-    }
-}
-
-string_enum! {
     pub enum StrokeAlign {
         Inside = "inside",
         Center = "center",
@@ -229,18 +213,10 @@ record! {
     }
 }
 
-record! {
-    /// Lives on the linked group. Individual children store `d.svgId`.
-    pub struct SvgSource {
-        path: JsString = "path",
-        content_hash: JsString = "contentHash",
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::{Channel, ChannelValue, Codec, Layer};
-    use super::PathGeometry;
+    use super::super::{Channel, ChannelValue, Codec};
+    use super::{FollowPath, PathGeometry, ShapeAnimator, VectorPaint, VectorStroke};
     use crate::json::parse;
 
     #[test]
@@ -281,24 +257,28 @@ mod tests {
     }
 
     #[test]
-    fn svg_shape_style_and_animator_params_round_trip() {
-        let json = parse(r##"{
-            "type":"shape","followPath":{"layerId":"target","pathId":"outline","orient":true},
-            "d":{"svgSource":{"path":"mark.svg","contentHash":"example"},"svgId":"mark",
-                "fillRule":"evenodd","importNotes":["Text needs outlines"],
-                "fillPaint":{"kind":"linear","stops":[{"position":0.5,"color":"#fff","opacity":80}]},
-                "strokeStyle":{"cap":"round","align":"inside","dashArray":[3,2],"dashOffset":{"v":0,"kf":[{"t":1,"v":5}]}},
-                "shapeAnimators":[{"id":"a","kind":"wiggle","seed":17},{"id":"b","kind":"repeater","delayFrames":2}]
-            }
-        }"##).unwrap();
-        let layer = Layer::decode(json.clone()).unwrap();
-        assert!(super::super::mismatches(&layer).is_empty());
-        assert_eq!(layer.encode(), json);
-    }
+    fn vector_style_and_animator_params_round_trip() {
+        let follow = parse(r#"{"layerId":"target","pathId":"outline","orient":true}"#).unwrap();
+        let decoded = FollowPath::decode(follow.clone()).unwrap();
+        assert!(super::super::mismatches(&decoded).is_empty());
+        assert_eq!(decoded.encode(), follow);
 
-    #[test]
-    fn legacy_geometry_round_trips_without_adding_defaults() {
-        let json = parse(r#"{"type":"shape","d":{"paths":[{"vertices":[{"id":"v1","p":{"x":{"v":0}}}],"p":{"closed":{"v":true}}}]}}"#).unwrap();
-        assert_eq!(Layer::decode(json.clone()).unwrap().encode(), json);
+        let fill =
+            parse(r##"{"kind":"linear","stops":[{"position":0.5,"color":"#fff","opacity":80}]}"##)
+                .unwrap();
+        let decoded = VectorPaint::decode(fill.clone()).unwrap();
+        assert!(super::super::mismatches(&decoded).is_empty());
+        assert_eq!(decoded.encode(), fill);
+
+        let stroke = parse(r#"{"cap":"round","align":"inside","dashArray":[3,2],"dashOffset":{"v":0,"kf":[{"t":1,"v":5}]}}"#).unwrap();
+        let decoded = VectorStroke::decode(stroke.clone()).unwrap();
+        assert!(super::super::mismatches(&decoded).is_empty());
+        assert_eq!(decoded.encode(), stroke);
+
+        let animators =
+            parse(r#"[{"id":"a","kind":"wiggle","seed":17},{"id":"b","kind":"repeater","delayFrames":2}]"#).unwrap();
+        let decoded = Vec::<ShapeAnimator>::decode(animators.clone()).unwrap();
+        assert!(super::super::mismatches(&decoded).is_empty());
+        assert_eq!(decoded.encode(), animators);
     }
 }

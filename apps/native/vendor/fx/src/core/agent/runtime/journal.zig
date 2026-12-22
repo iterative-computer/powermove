@@ -71,10 +71,9 @@ const naming_version: u8 = 3;
 /// runtime context (D93, D94), whatever else it holds, so an fx that reads
 /// only up to version 3 reports a newer journal instead of an invalid one.
 const notes_version: u8 = 4;
-/// The most event bytes one load accepts, and the most bytes one snapshot
-/// holds: each travels as one host attachment, and an attachment holds at
-/// most one kernel checkpoint. Longer sessions need snapshots.
-pub const max_load_bytes: usize = checkpoint_codec.max_checkpoint_bytes;
+/// Powermove notice (P-JOURNAL): a turn can record many tool results and
+/// compactions before it is quiet enough for a single checkpoint.
+pub const max_load_bytes: usize = 128 * 1024 * 1024;
 pub const max_snapshot_bytes: usize = checkpoint_codec.max_checkpoint_bytes;
 /// The largest `seq` or turn a host can carry: hosts in JavaScript hold them
 /// as numbers.

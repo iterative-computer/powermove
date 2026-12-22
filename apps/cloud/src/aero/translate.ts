@@ -1,6 +1,8 @@
 /* OpenAI Chat Completions in, AI SDK call out. The request shape is what fx's `openai-chat-completions`
    connection writes (apps/native/vendor/fx/src/gateway/chat_completions_protocol.zig): system lane first,
    assistant tool calls, tool results by id, data-URL images, reasoning replay fields, function tools. */
+import { MAX_PCM_BASE64, pcmBytes } from './audio';
+import { prepareVideo, VideoId, VideoResult, type Video } from './video';
 import { z } from 'zod';
 import { jsonSchema, tool, type AssistantModelMessage, type JSONValue, type ModelMessage, type SystemModelMessage, type ToolSet, type UserModelMessage } from 'ai';
 import type { AeroModel, Provider } from './catalogue';
@@ -24,7 +26,7 @@ const Message = z.discriminatedUnion('role', [
     reasoning_content: z.string().nullable().optional(),
     reasoning_details: z.array(ReasoningDetail).nullable().optional(),
   }),
-  z.object({ role: z.literal('tool'), tool_call_id: z.string().min(1).max(256), content: Content }),
+  z.object({ role: z.literal('tool'), video: VideoResult.optional(), pcm16: z.string().max(MAX_PCM_BASE64).optional(), tool_call_id: z.string().min(1).max(256), content: Content }),
 ]);
 /** How deep a JSON value nests (a tool schema's depth). */
 function depth(value: unknown, limit: number, level = 0): number {
@@ -34,7 +36,7 @@ function depth(value: unknown, limit: number, level = 0): number {
   return deepest;
 }
 /** Bounds on what a request may carry. */
-export const LIMITS = { messages: 2_000, tools: 128, schemaBytes: 64 * 1024, toolsBytes: 512 * 1024, schemaDepth: 24 } as const;
+export const LIMITS = { messages: 100_000, tools: 128, schemaBytes: 64 * 1024, toolsBytes: 512 * 1024, schemaDepth: 24 } as const;
 const FunctionTool = z.object({
   type: z.literal('function'),
   function: z.object({
@@ -47,6 +49,7 @@ const FunctionTool = z.object({
 });
 export const ChatRequest = z.object({
   model: z.string().min(1).max(128),
+  video_ids: z.array(VideoId).max(128).optional(),
   messages: z.array(Message).min(1).max(LIMITS.messages),
   stream: z.literal(true),
   stream_options: z.object({ include_usage: z.boolean().optional() }).passthrough().optional(),
@@ -65,7 +68,7 @@ export const ChatRequest = z.object({
 export type ChatRequest = z.infer<typeof ChatRequest>;
 
 /** Why a request that passed the schema can't be sent: the 400's `reason`. */
-export type Unsupported = 'image_url' | 'image_type' | 'image_undecodable' | 'image_too_large' | 'messages_empty' | 'reasoning_effort';
+export type Unsupported = 'video' | 'audio' | 'image_url' | 'image_type' | 'image_undecodable' | 'image_too_large' | 'messages_empty' | 'reasoning_effort';
 export class UnsupportedRequest extends Error {
   constructor(readonly reason: Unsupported) { super(reason); }
 }
@@ -104,9 +107,11 @@ export const IMAGE_LEFT_OUT = '[An earlier image was left out: Aero sends only t
 
 /** Keeps the thread's newest images (at most `IMAGE_LIMITS.count`, at most `IMAGE_LIMITS.totalBase64Bytes` together)
     and turns every older one into a short note, in place. Returns how many were left out. */
-export function leaveOutOldImages(request: ChatRequest): number {
-  let kept = 0;
-  let bytes = 0;
+export function leaveOutOldImages(request: ChatRequest, video: Video | null = null): number {
+  // A native read is one timestamped result. Reserve it as a whole before
+  // applying the remaining image budget to ordinary message images.
+  let kept = video?.frameCount ?? 0;
+  let bytes = video?.frameBytes ?? 0;
   let leftOut = 0;
   for (let m = request.messages.length - 1; m >= 0; m--) {
     const message = request.messages[m]!;
@@ -123,7 +128,7 @@ export function leaveOutOldImages(request: ChatRequest): number {
   return leftOut;
 }
 
-function userContent(content: z.infer<typeof Content>): UserModelMessage['content'] {
+function userContent(content: z.infer<typeof Content>, provider: Provider): UserModelMessage['content'] {
   if (typeof content === 'string') return content;
   return content.map((part) => {
     if (part.type === 'text') return { type: 'text' as const, text: part.text };
@@ -135,7 +140,10 @@ function userContent(content: z.infer<typeof Content>): UserModelMessage['conten
     // Its own header decides what it is and how big: undecodable or oversized images are refused.
     const problem = imageProblem(match[2]!);
     if (problem) throw new UnsupportedRequest(problem === 'too_large' ? 'image_too_large' : 'image_undecodable');
-    return { type: 'image' as const, image: match[2]!, mediaType: imageInfo(match[2]!)!.type };
+    const info = imageInfo(match[2]!)!;
+    const high = provider === 'openai' && Math.max(info.width, info.height) > 2048;
+    return { type: 'image' as const, image: match[2]!, mediaType: info.type,
+      ...(high && { providerOptions: { openai: { imageDetail: 'high' } } }) };
   });
 }
 
@@ -152,6 +160,8 @@ function parseArguments(raw: string): Record<string, unknown> {
 const EPHEMERAL = { cacheControl: { type: 'ephemeral' as const } };
 
 export interface Prepared {
+  video: Video | null;
+  audio: Map<string, string>;
   instructions: SystemModelMessage[];
   messages: ModelMessage[];
   tools: ToolSet | undefined;
@@ -163,12 +173,17 @@ export interface Prepared {
 }
 
 /** Builds the AI SDK call. `cacheKey` is the thread's stable prompt cache key (OpenAI). */
-export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string): Prepared {
+export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string, legacy = false): Prepared {
+  let video: Video | null;
+  try { video = prepareVideo(request); } catch { throw new UnsupportedRequest('video'); }
   const anthropic = model.provider === 'anthropic';
   const instructions: SystemModelMessage[] = [];
   const messages: ModelMessage[] = [];
+  const audio = new Map<string, string>();
   const toolNames = new Map<string, string>();
-  leaveOutOldImages(request);
+  if (legacy) leaveOutOldImages(request, video);
+  let signed = false;
+  let visual = false;
   for (const message of request.messages) {
     switch (message.role) {
       case 'system':
@@ -176,7 +191,8 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
         instructions.push({ role: 'system', content: text(message.content) });
         break;
       case 'user':
-        messages.push({ role: 'user', content: userContent(message.content) });
+        visual ||= Array.isArray(message.content) && message.content.some(part => part.type === 'image_url');
+        messages.push({ role: 'user', content: userContent(message.content, model.provider) });
         break;
       case 'assistant': {
         const content: Exclude<AssistantModelMessage['content'], string> = [];
@@ -185,6 +201,7 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
           if (item.type !== 'reasoning.aero' || item.provider !== model.provider || typeof item.text !== 'string') continue;
           const metadata = replayMetadata(model.provider, item.metadata as Record<string, unknown> | undefined);
           if (Object.keys(metadata).length === 0) continue;
+          signed ||= !!metadata.signature;
           content.push({ type: 'reasoning', text: item.text, providerOptions: { [model.provider]: metadata } });
         }
         const body = text(message.content);
@@ -197,6 +214,12 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
         break;
       }
       case 'tool':
+        if (message.pcm16 !== undefined) {
+          const id = message.tool_call_id;
+          if (model.id !== 'openai/gpt-6.3-astra' || toolNames.get(id) !== 'read_media' ||
+              audio.has(id) || audio.size + (video?.audioCount ?? 0) >= 4 || !pcmBytes(message.pcm16)) throw new UnsupportedRequest('audio');
+          audio.set(id, message.pcm16);
+        }
         messages.push({ role: 'tool', content: [{ type: 'tool-result', toolCallId: message.tool_call_id, toolName: toolNames.get(message.tool_call_id) ?? 'unknown', output: { type: 'text', value: text(message.content) } }] });
         break;
     }
@@ -229,10 +252,12 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
   const effort = request.reasoning_effort ?? model.defaultEffort;
   if (!model.efforts.includes(effort)) throw new UnsupportedRequest('reasoning_effort');
   const providerOptions: Prepared['providerOptions'] = anthropic
-    ? { anthropic: { effort, thinking: { type: 'adaptive', display: 'summarized' }, sendReasoning: true, ...(request.parallel_tool_calls === false && { disableParallelToolUse: true }) } }
+    ? { anthropic: { effort, thinking: { type: 'adaptive', display: 'summarized',
+      ...(signed && visual && { blockBinding: { prefixMismatchBehavior: 'drop_block' } }) }, sendReasoning: true, ...(request.parallel_tool_calls === false && { disableParallelToolUse: true }) } }
     : { openai: { promptCacheKey: cacheKey, reasoningEffort: effort, ...(effort !== 'none' && { reasoningSummary: 'auto' }), store: false, include: ['reasoning.encrypted_content'], ...(request.parallel_tool_calls !== undefined && { parallelToolCalls: request.parallel_tool_calls }) } };
   const choice = request.tool_choice;
   return {
+    video, audio,
     instructions,
     messages,
     tools,

@@ -15,17 +15,20 @@ fn main() {
         match surface.apply_json(&line.expect("stdin")) {
             Ok(wire) => {
                 let appearances = [Scheme::Light, Scheme::Dark].map(|scheme| {
-                    let panel = Panel::prepare(Arc::new(surface.clone()), &Tokens::new(scheme, Accessibility::default()), &Layout::new(), None, false);
+                    let panel = Panel::prepare(Arc::new(surface.clone()), &Tokens::new(scheme, Accessibility::default()), &Layout::new(), None);
                     let ax = panel.accessibility.nodes.iter().map(|(id, node)| json!({
                         "id": id.0, "role": format!("{:?}", node.role()),
                         "label": node.label(), "value": node.value(), "disabled": node.is_disabled(),
                     })).collect::<Vec<_>>();
                     json!({ "diagnostics": panel.diagnostics, "accessibility": ax })
                 });
+                let nodes: std::collections::BTreeMap<_, _> = surface.nodes().iter()
+                    .map(|(id, node)| (*id, node.as_ref()))
+                    .collect();
                 println!(
                     "{}",
                     json!({"accepted":true, "revision":surface.revision(), "wireDiagnostics":wire,
-                    "nodes":surface.nodes(), "focusOrder":focus_order(&surface), "appearances":appearances})
+                    "nodes":nodes, "focusOrder":focus_order(&surface), "appearances":appearances})
                 );
             }
             Err(error) => println!(

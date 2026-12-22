@@ -951,14 +951,6 @@ pub fn morph_geometry(path: &Path) -> Result<pm_model::schema::PathGeometry, Str
         .map_err(|_| "The SVG geometry could not be read.".into())
 }
 
-/// Check the original bytes, including edits that preserve size or timestamp.
-pub fn changed_on_disk(path: &Path, expected_hash: &str) -> bool {
-    match std::fs::read(path) {
-        Ok(bytes) => content_hash(&bytes) != expected_hash,
-        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
-    }
-}
-
 pub struct UpdatedSvg {
     pub revision: u64,
     pub notes: Vec<String>,

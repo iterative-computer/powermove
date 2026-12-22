@@ -4894,7 +4894,6 @@ fn moves_past_the_end_grow_the_composition_and_ripple_trims_close_up() {
     assert_eq!(r["cuts"], json!(["other"]), "the ripple trim is recorded: {r}");
 }
 
-// ---- Programme sections and cut mechanics (w251) ----
 
 /// The source spans the clip's pieces play, in order.
 fn played(f: &Fixture) -> Vec<(f64, f64)> {

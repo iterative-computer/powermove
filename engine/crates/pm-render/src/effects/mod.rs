@@ -67,7 +67,7 @@ struct Entry {
     /// The source hash the status belongs to.
     key: pm_glsl::Key,
     status: Status,
-    prepared: Option<Arc<Prepared>>,
+    prepared: std::sync::OnceLock<Arc<Prepared>>,
     /// Built on first use (the Metal compiler runs there).
     program: Option<GpuProgram>,
     /// The last build failed because of the compiler: built again after
@@ -75,6 +75,442 @@ struct Entry {
     retry: Option<retry::Retry>,
     /// Its shader addresses physical texels ([`physical_idiom`]).
     physical: bool,
+    /// True only when the fragment source matches a compiled-in shipped
+    /// built-in shader verbatim, allowing in-process translation/finish.
+    trusted_builtin: bool,
+    /// Deferred source `(glsl, line_offset)` for verified compiled-in
+    /// built-ins so unused transitions and historical revisions never run
+    /// glslang on open.
+    lazy_source: Option<(String, u32)>,
+    /// Statically proven uniform-only early-return identity guard extracted
+    /// from the top of `main()` (e.g. `if (res >= 0.999) { o = crisp; return; }`).
+    /// When the entire guard holds for a step's evaluated parameters, the shader is
+    /// guaranteed bit-identical to `u_tex` and the entire effect pass is skipped.
+    identity: std::sync::OnceLock<Option<IdentityGuard>>,
+}
+
+impl Entry {
+    // First use may be identity analysis, prewarm, or a draw. All three
+    // must see the same translated program and active uniform blocks.
+    fn prepared(&self, cache: &pm_glsl::Cache, context: &str) -> Result<&Arc<Prepared>, Failure> {
+        if let Some(prepared) = self.prepared.get() {
+            return Ok(prepared);
+        }
+        let (src, offset) = self.lazy_source.as_ref().ok_or_else(|| {
+            Failure::new(pm_glsl::FailureStage::Rewrite, "no prepared program")
+        })?;
+        let translated = prepare_trusted_shared(cache, context, src, *offset);
+        let prepared = translated.as_ref().as_ref().map_err(Clone::clone)?;
+        Ok(self.prepared.get_or_init(|| Arc::new(prepared.clone())))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+#[derive(Debug, Clone)]
+struct IdentityClause {
+    param: String,
+    scale: UniformScale,
+    clamp01: bool,
+    op: CmpOp,
+    rhs: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UniformScale {
+    Multiply(f32),
+    Divide(f32),
+}
+
+impl IdentityClause {
+    fn holds(&self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        // Match uniform1f and GLSL float rounding at comparison boundaries.
+        let mut v = match self.scale {
+            UniformScale::Multiply(n) => value as f32 * n,
+            UniformScale::Divide(n) => value as f32 / n,
+        };
+        if !v.is_finite() {
+            return false;
+        }
+        if self.clamp01 {
+            v = v.clamp(0.0, 1.0);
+        }
+        match self.op {
+            CmpOp::Lt => v < self.rhs,
+            CmpOp::Le => v <= self.rhs,
+            CmpOp::Gt => v > self.rhs,
+            CmpOp::Ge => v >= self.rhs,
+            CmpOp::Eq => v == self.rhs,
+        }
+    }
+}
+
+fn strip_glsl_comments(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let mut rest = source;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("//") {
+            rest = r.find('\n').map_or("", |i| &r[i..]);
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.find("*/").map_or("", |i| &r[i + 2..]);
+            code.push(' ');
+        } else {
+            let c = rest.chars().next().unwrap();
+            code.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    code
+}
+
+fn param_uniform(
+    key: &str,
+    index: usize,
+    color: bool,
+    fragment: Option<&pm_glsl::reflect::Block>,
+    vertex: Option<&pm_glsl::reflect::Block>,
+) -> String {
+    let named = format!("u_{key}");
+    if program::active(fragment, &named) || program::active(vertex, &named) {
+        named
+    } else {
+        format!("{}{index}", if color { "u_c" } else { "u_p" })
+    }
+}
+
+type UniformParams<'a> = std::collections::HashMap<String, Option<&'a str>>;
+
+fn resolve_uniform_param(name: &str, params: &UniformParams<'_>) -> Option<String> {
+    if name == "u_pass" || !is_ident(name) {
+        return None;
+    }
+    Some(params.get(name)?.as_ref()?.to_string())
+}
+
+/// Strip only a pair enclosing the entire expression, preserving call arguments.
+fn unwrap_parens(expr: &str) -> &str {
+    let expr = expr.trim();
+    if let Some(inner) = expr.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let mut depth = 0;
+        for byte in inner.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' if depth == 0 => return expr,
+                b')' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            return inner.trim();
+        }
+    }
+    expr
+}
+
+fn parse_uniform_scale(
+    expr: &str,
+    params: &UniformParams<'_>,
+) -> Option<Uniform> {
+    let e = unwrap_parens(expr);
+    if let Some(inner) = e.strip_prefix("clamp(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 3
+            && parts[1].parse::<f32>().ok() == Some(0.0)
+            && parts[2].parse::<f32>().ok() == Some(1.0)
+            && let Some((param, scale, _)) = parse_uniform_scale(parts[0], params)
+        {
+            return Some((param, scale, true));
+        }
+        return None;
+    }
+    if let Some((lhs, rhs)) = e.split_once('/') {
+        let param = resolve_uniform_param(lhs.trim(), params)?;
+        let denom: f32 = rhs.trim().parse().ok()?;
+        if denom.is_finite() && denom != 0.0 {
+            return Some((param, UniformScale::Divide(denom), false));
+        }
+        return None;
+    }
+    if let Some((lhs, rhs)) = e.split_once('*') {
+        if let Some(param) = resolve_uniform_param(lhs.trim(), params)
+            && let Ok(mult) = rhs.trim().parse::<f32>()
+            && mult.is_finite()
+        {
+            return Some((param, UniformScale::Multiply(mult), false));
+        }
+        if let Some(param) = resolve_uniform_param(rhs.trim(), params)
+            && let Ok(mult) = lhs.trim().parse::<f32>()
+            && mult.is_finite()
+        {
+            return Some((param, UniformScale::Multiply(mult), false));
+        }
+        return None;
+    }
+    let param = resolve_uniform_param(e, params)?;
+    Some((param, UniformScale::Multiply(1.0), false))
+}
+
+fn is_direct_tex_sample(expr: &str) -> bool {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "texture(u_tex,v_st)"
+}
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !s.as_bytes()[0].is_ascii_digit()
+}
+
+#[derive(Debug, Clone)]
+enum IdentityGuard {
+    Unproven,
+    Comparison(IdentityClause),
+    All(Vec<Self>),
+    Any(Vec<Self>),
+}
+
+impl IdentityGuard {
+    fn holds(&self, params: &[plan::Param]) -> bool {
+        match self {
+            Self::Unproven => false,
+            Self::All(terms) => terms.iter().all(|t| t.holds(params)),
+            Self::Any(terms) => terms.iter().any(|t| t.holds(params)),
+            Self::Comparison(c) => params.iter().any(|p| {
+                p.key == c.param && matches!(p.value, plan::Binding::Float(v) if c.holds(v))
+            }),
+        }
+    }
+}
+
+type Uniform = (String, UniformScale, bool);
+
+fn parse_guard(
+    expr: &str,
+    params: &UniformParams<'_>,
+    aliases: &std::collections::HashMap<&str, Option<Uniform>>,
+    remaining: usize,
+) -> Option<IdentityGuard> {
+    let remaining = remaining.checked_sub(1)?;
+    let expr = unwrap_parens(expr);
+    // Split only at the current nesting level, lowest precedence first.
+    for op in ["||", "&&"] {
+        let mut depth = 0usize;
+        let mut start = 0;
+        let mut terms = Vec::new();
+        for (i, c) in expr.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.checked_sub(1)?,
+                _ if i >= start && depth == 0 && expr[i..].starts_with(op) => {
+                    terms.push(parse_guard(&expr[start..i], params, aliases, remaining)?);
+                    start = i + op.len();
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        if start != 0 {
+            terms.push(parse_guard(&expr[start..], params, aliases, remaining)?);
+            return Some(if op == "||" {
+                IdentityGuard::Any(terms)
+            } else {
+                IdentityGuard::All(terms)
+            });
+        }
+    }
+
+    let (lhs, op, rhs) = [
+        (">=", CmpOp::Ge),
+        ("<=", CmpOp::Le),
+        ("==", CmpOp::Eq),
+        (">", CmpOp::Gt),
+        ("<", CmpOp::Lt),
+    ]
+    .into_iter()
+    .find_map(|(sym, op)| expr.split_once(sym).map(|(l, r)| (l.trim(), op, r.trim())))?;
+    let rhs = rhs.parse::<f32>().ok().filter(|n| n.is_finite())?;
+    let (param, scale, clamp01) = match aliases.get(lhs) {
+        // Literal-only terms are safe to ignore as proofs in a disjunction.
+        Some(None) => return Some(IdentityGuard::Unproven),
+        Some(Some(binding)) => binding.clone(),
+        None => parse_uniform_scale(lhs, params)?,
+    };
+    Some(IdentityGuard::Comparison(IdentityClause {
+        param,
+        scale,
+        clamp01,
+        op,
+        rhs,
+    }))
+}
+
+fn parse_identity_clauses(
+    prepared: &Prepared,
+    source: &str,
+    params: &[pm_protocol::definitions::ParamSpec],
+) -> Option<IdentityGuard> {
+    // GLSL line splicing and CR line endings can change where comments end.
+    if source.contains(['\\', '\r']) {
+        return None;
+    }
+    let code = strip_glsl_comments(source);
+    if code.lines().any(|line| {
+        line.trim_start().starts_with('#') && !line.trim_start().starts_with("#version ")
+    }) {
+        return None;
+    }
+    let (header, main) = code.split_once("void main")?;
+    let mut floats = std::collections::HashSet::new();
+    for declaration in header.split([';', '}']) {
+        let mut words = declaration.split_whitespace();
+        if words.next() == Some("uniform") && words.next() == Some("float") {
+            for name in declaration.split_once("float")?.1.split(',').map(str::trim) {
+                if is_ident(name) {
+                    floats.insert(name);
+                }
+            }
+        }
+    }
+    // Reject possible local declarations, including function parameters and
+    // comma-separated declarators. Only global uniforms may declare u_* names.
+    for statement in code.split([';', '}']) {
+        if statement.split_whitespace().next() == Some("uniform") {
+            continue;
+        }
+        for (at, _) in statement.match_indices("u_") {
+            let before = &statement[..at];
+            if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let previous = before.trim_end().chars().next_back();
+            if previous.is_none_or(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ',' | ']')) {
+                return None;
+            }
+        }
+    }
+    let fragment = prepared.fragment.reflection.block.as_ref();
+    let vertex = prepared.vertex.reflection.block.as_ref();
+    let mut bindings = UniformParams::new();
+    for (index, spec) in params.iter().enumerate() {
+        use pm_protocol::definitions::ParamSpec;
+        if matches!(spec, ParamSpec::GradientStops { .. }) {
+            // Generated count and stop uniforms can overwrite numeric guards.
+            return None;
+        }
+        let color = matches!(spec, ParamSpec::Color { .. });
+        let name = param_uniform(spec.key(), index, color, fragment, vertex);
+        let numeric = matches!(spec, ParamSpec::Number { .. })
+            && floats.contains(name.as_str())
+            && program::active(fragment, &name);
+        bindings
+            .entry(name)
+            .and_modify(|p| *p = None)
+            .or_insert(numeric.then_some(spec.key()));
+    }
+    let params = &bindings;
+    let (signature, body) = main.split_once('{')?;
+    if signature.trim() != "()" {
+        return None;
+    }
+    let (prefix, block) = body.split_once('{')?;
+    let mut statements = prefix.split(';');
+    let guard = statements.next_back()?.trim().strip_prefix("if")?.trim();
+    let condition = guard.strip_prefix('(')?.strip_suffix(')')?;
+    let mut samples = std::collections::HashSet::new();
+    let mut aliases = std::collections::HashMap::new();
+    // Only immutable declarations before the first guard. Reject assignments,
+    // swizzles, calls with out parameters and any other unknown side effects.
+    for stmt in statements {
+        let (decl, rhs) = stmt.split_once('=')?;
+        let mut words = decl.split_whitespace();
+        let ty = words.next()?;
+        let name = words.next()?;
+        if !is_ident(name)
+            || words.next().is_some()
+            || name.starts_with("u_")
+            || matches!(name, "v_st" | "o")
+        {
+            return None;
+        }
+        match ty {
+            "vec4" if is_direct_tex_sample(rhs) => {
+                samples.insert(name);
+            }
+            "float" => {
+                let binding = if rhs.trim().parse::<f32>().is_ok_and(f32::is_finite) {
+                    None
+                } else {
+                    Some(parse_uniform_scale(rhs, params)?)
+                };
+                aliases.insert(name, binding);
+            }
+            _ => return None,
+        }
+    }
+    let (block, _) = block.split_once('}')?;
+    let (assignment, ret) = block.split_once(';')?;
+    let (output, rhs) = assignment.split_once('=')?;
+    if ret.trim() != "return;"
+        || output.trim() != "o"
+        || !(is_direct_tex_sample(rhs) || samples.contains(rhs.trim()))
+    {
+        return None;
+    }
+    parse_guard(condition, params, &aliases, 32)
+}
+
+fn is_trusted_builtin_glsl(source: &str, line_offset: u32) -> bool {
+    static TRUSTED: std::sync::OnceLock<std::collections::HashSet<pm_glsl::Key>> =
+        std::sync::OnceLock::new();
+    let set = TRUSTED.get_or_init(|| {
+        let mut keys = std::collections::HashSet::new();
+        for def in builtin_definitions()
+            .definitions
+            .into_iter()
+            .chain(versions::builtin_snapshot().definitions)
+        {
+            if let Some(glsl) = def.glsl {
+                keys.insert(pm_glsl::Key::new(&glsl.source, glsl.body_line_offset, ""));
+            }
+        }
+        keys
+    });
+    set.contains(&pm_glsl::Key::new(source, line_offset, ""))
+}
+
+fn prepare_trusted_shared(
+    cache: &pm_glsl::Cache,
+    context: &str,
+    source: &str,
+    line_offset: u32,
+) -> Arc<Result<Prepared, Failure>> {
+    type SharedMap = std::collections::HashMap<(String, pm_glsl::Key), Arc<Result<Prepared, Failure>>>;
+    static SHARED: std::sync::OnceLock<std::sync::Mutex<SharedMap>> = std::sync::OnceLock::new();
+    let key = (context.to_owned(), cache.key(source, line_offset));
+    if let Ok(guard) = SHARED.get_or_init(Default::default).lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    let prepared = cache.prepare_trusted(source, line_offset);
+    if let Ok(mut guard) = SHARED.get_or_init(Default::default).lock() {
+        if guard.len() < 512 {
+            guard.insert(key, prepared.clone());
+        }
+    }
+    prepared
 }
 
 /// Whether GLSL `source` addresses the physical raster: `texelFetch`,
@@ -150,6 +586,258 @@ mod physical_tests {
             "vec4 c = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0); vec4 d = texelFetch(u_tex, ivec2(gl_FragCoord.xy) + 1, 0);"
         ));
     }
+
+    fn num(key: &str) -> pm_protocol::definitions::ParamSpec {
+        pm_protocol::definitions::ParamSpec::Number {
+            key: key.into(),
+            default: 0.,
+            min: 0.,
+            max: 100.,
+            step: None,
+        }
+    }
+
+    fn parse_guard(
+        source: &str,
+        params: &[pm_protocol::definitions::ParamSpec],
+    ) -> Option<super::IdentityGuard> {
+        let shader = format!(
+            "#version 300 es\nprecision highp float;
+             in vec2 v_st; uniform sampler2D u_tex; uniform int u_pass; out vec4 o;
+             void mutate(inout vec4 c) {{ c *= .5; }} {source}"
+        );
+        let prepared = pm_glsl::pipeline::prepare_trusted_in_process(&shader, 0).unwrap();
+        super::parse_identity_clauses(&prepared, source, params)
+    }
+
+    #[test]
+    fn identity_requires_builtin_origin_even_for_bundled_source() {
+        use pm_protocol::definitions::DefinitionOrigin;
+
+        let mut effects = super::Effects::new("test");
+        let mut set = super::builtin_definitions();
+        set.definitions.retain(|d| d.id.as_str() == "blur");
+        let def = &set.definitions[0];
+        let key = (def.kind, def.id.clone());
+        effects.set_snapshot(&set).unwrap();
+        assert!(effects.identity_guard(&key).is_some());
+        for origin in [
+            DefinitionOrigin::Local,
+            DefinitionOrigin::Fork,
+            DefinitionOrigin::Store,
+        ] {
+            set.definitions[0].origin = origin;
+            effects.set_snapshot(&set).unwrap();
+            assert!(effects.identity_guard(&key).is_none());
+        }
+    }
+
+    #[test]
+    fn identity_rejects_ambiguous_comment_endings() {
+        for source in [
+            r"uniform float u_amount; void main() {
+                // keep the picture when amount is low \
+                if (u_amount < .5) { o = texture(u_tex, v_st); return; }
+                o = vec4(u_amount, 0., 0., 1.); }",
+            "uniform float u_amount;
+             void main() {
+                 if (u_amount < 1.) {
+                     o = texture(u_tex,v_st); // dim\r o *= 0.375;
+                     return;
+                 }
+                 o = vec4(1.);
+             }",
+        ] {
+            assert!(parse_guard(source, &[num("amount")]).is_none());
+        }
+    }
+
+    #[test]
+    fn identity_rebinds_positional_guards_on_reinstall() {
+        let mut effects = super::Effects::new("test");
+        let mut set = super::builtin_definitions();
+        set.definitions.retain(|d| d.id.as_str() == "blur");
+        let def = &mut set.definitions[0];
+        def.params.push(num("second"));
+        let key = (def.kind, def.id.clone());
+        for expected in ["amount", "second"] {
+            effects.set_snapshot(&set).unwrap();
+            let Some(super::IdentityGuard::Comparison(c)) = effects.identity_guard(&key) else {
+                panic!("expected blur guard");
+            };
+            assert_eq!(c.param, expected);
+            set.definitions[0].params.swap(0, 1);
+        }
+    }
+
+    #[test]
+    fn identity_rejects_toggle_falling_back_over_numeric_guard() {
+        let source = "uniform float u_p1;
+            void main() {
+                if (u_p1 < .5) { o = texture(u_tex,v_st); return; }
+                float u_enabled = 1.;
+                o = vec4(u_enabled);
+            }";
+        let toggle = pm_protocol::definitions::ParamSpec::Toggle {
+            key: "enabled".into(),
+            default: true,
+        };
+        let inactive = "uniform float u_p1, u_enabled; void main() {
+            if (u_p1 < .5) { o = texture(u_tex,v_st); return; } o = vec4(1.); }";
+        let params = [num("p1"), toggle];
+        assert!(parse_guard(source, &params).is_none());
+        assert!(parse_guard(inactive, &params).is_none());
+    }
+
+    #[test]
+    fn identity_rejects_shadowed_uniform_after_guard() {
+        let source = "uniform float u_amount; void main() {
+            if (u_amount < .5) { o = texture(u_tex,v_st); return; }
+            float u_amount = 1.; o = vec4(u_amount); }";
+        assert!(parse_guard(source, &[num("amount")]).is_none());
+    }
+
+    #[test]
+    fn identity_rejects_unbound_positional_alias() {
+        let source = "uniform float u_amount, u_p0;
+            void main() { if (u_p0 > .25) { o = texture(u_tex,v_st); return; }
+            o = vec4(u_amount); }";
+        assert!(parse_guard(source, &[num("amount")]).is_none());
+    }
+
+    #[test]
+    fn identity_rejects_gradient_count_overwriting_numeric_guard() {
+        use pm_protocol::definitions::{GradientStop, ParamSpec};
+        let source = "uniform float u_rampCount; void main() {
+            if (u_rampCount < 1.) { o = texture(u_tex,v_st); return; } o = vec4(1.); }";
+        let ramp = ParamSpec::GradientStops {
+            key: "ramp".into(),
+            default: vec![
+                GradientStop { position: 0., color: [0.; 4] },
+                GradientStop { position: 1., color: [1.; 4] },
+            ],
+        };
+        assert!(parse_guard(source, &[num("rampCount")]).is_some());
+        assert!(parse_guard(source, &[num("rampCount"), ramp]).is_none());
+    }
+
+    #[test]
+    fn identity_requires_a_declared_float_and_number_parameter() {
+        let source = "uniform float u_amount; void main() {
+            if (u_amount > .25) { o = texture(u_tex,v_st); return; } o = vec4(0.); }";
+        for ty in ["int", "bool", "vec4"] {
+            let shader = source
+                .replace("float", ty)
+                .replace("u_amount > .25", "float(u_amount) > .25");
+            assert!(parse_guard(&shader, &[num("amount")]).is_none());
+        }
+        let toggle = pm_protocol::definitions::ParamSpec::Toggle {
+            key: "amount".into(),
+            default: false,
+        };
+        assert!(parse_guard(source, &[toggle]).is_none());
+    }
+
+    #[test]
+    fn identity_requires_a_uniform_guard_and_an_untouched_sample() {
+        use super::plan::{Binding, Param};
+        let parse = |body: &str| {
+            parse_guard(
+                &format!("uniform float u_resolve; void main() {{ {body} o = vec4(0.); }}"),
+                &[num("resolve")],
+            )
+        };
+        for body in [
+            "if ((u_resolve < 1. || u_resolve >= 99.) && v_st.x < 0.5) { o = texture(u_tex,v_st); return; }",
+            "if (u_resolve < 1. || texture(u_tex,v_st).r > 0.) { o = texture(u_tex,v_st); return; }",
+            "vec4 c = texture(u_tex,v_st); c.rgb *= 0.5; if (u_resolve < 1.) { o = c; return; }",
+            "vec4 c = texture(u_tex,v_st); mutate(c); if (u_resolve < 1.) { o = c; return; }",
+            "float r = u_resolve; r++; if (r < 1.) { o = texture(u_tex,v_st); return; }",
+        ] {
+            assert!(parse(body).is_none(), "{body}");
+        }
+        let threshold = parse("if (u_resolve < 1.) { o = texture(u_tex,v_st); return; }").unwrap();
+        assert!(!threshold.holds(&[Param {
+            key: "resolve".into(),
+            color: false,
+            value: Binding::Float(1. - f64::EPSILON),
+        }]));
+        let guard = parse("vec4 c = texture(u_tex,v_st); if ((u_resolve < 1. || u_resolve >= 99.) && u_resolve > 0.) { o = c; return; }").unwrap();
+        for (value, expected) in [(0., false), (0.5, true), (50., false), (100., true)] {
+            assert_eq!(
+                guard.holds(&[Param {
+                    key: "resolve".into(),
+                    color: false,
+                    value: Binding::Float(value),
+                }]),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn identity_clauses_detected_for_dot_matrix_blur_and_progressive_blur() {
+        let dm = parse_guard(
+            "uniform float u_resolve; void main() {\n\
+               vec4 crisp = texture(u_tex, v_st);\n\
+               float res = clamp(u_resolve / 100.0, 0.0, 1.0);\n\
+               if (res >= 0.999) { o = crisp; return; }\n\
+               o = vec4(1.0);\n\
+             }",
+            &[num("pitch"), num("resolve")],
+        );
+        let dm = dm.unwrap();
+        assert!(dm.holds(&[super::plan::Param {
+            key: "resolve".into(),
+            color: false,
+            value: super::plan::Binding::Float(100.),
+        }]));
+        let super::IdentityGuard::Comparison(dm) = dm else {
+            panic!("expected one uniform comparison");
+        };
+        assert_eq!(dm.param, "resolve");
+        assert!(dm.holds(100.0));
+        assert!(!dm.holds(50.0));
+
+        let blur = parse_guard(
+            "uniform float u_p0; void main() {\n\
+               float r = u_p0;\n\
+               if (r < .25) { o = texture(u_tex, v_st); return; }\n\
+               vec2 dir = u_pass == 0 ? vec2(1., 0.) : vec2(0., 1.);\n\
+               o = vec4(0.0);\n\
+             }",
+            &[num("amount")],
+        );
+        let super::IdentityGuard::Comparison(blur) = blur.unwrap() else {
+            panic!("expected one uniform comparison");
+        };
+        assert_eq!(blur.param, "amount");
+        assert!(blur.holds(0.0));
+        assert!(!blur.holds(4.0));
+
+        let pb = parse_guard(
+            "uniform float u_mix; void main() {\n\
+               vec4 original = texture(u_tex, v_st);\n\
+               float radius = 5.0;\n\
+               if (radius < 0.001 || u_mix <= 0.0) { o = original; return; }\n\
+               o = vec4(0.0);\n\
+             }",
+            &[num("radius"), num("mix")],
+        );
+        let super::IdentityGuard::Any(terms) = pb.unwrap() else {
+            panic!("expected disjunction");
+        };
+        let [
+            super::IdentityGuard::Unproven,
+            super::IdentityGuard::Comparison(pb),
+        ] = terms.as_slice()
+        else {
+            panic!("expected one provable mix comparison");
+        };
+        assert_eq!(pb.param, "mix");
+        assert!(pb.holds(0.0));
+        assert!(!pb.holds(50.0));
+    }
 }
 
 /// The renderer's definitions and their programs.
@@ -193,6 +881,10 @@ pub struct Effects {
     simple: PixelPipelines,
     /// Programs built ahead of their first frame (decision PROBE-1).
     prewarm: prewarm::Prewarm,
+    /// Cached SHA-256 digest of the active definitions snapshot (invalidated
+    /// whenever definitions change) so material capture never re-serializes
+    /// every shader definition on every frame.
+    definitions_digest: std::sync::OnceLock<[u8; 32]>,
     /// Time frames spent building programs or waiting for builds in
     /// flight (µs; renderer telemetry).
     pub(crate) frame_build_us: u64,
@@ -227,7 +919,7 @@ pub(crate) enum SimpleOp {
     DecodeE,
 }
 
-type PixelPipeline = Arc<std::sync::OnceLock<wgpu::RenderPipeline>>;
+type PixelPipeline = Arc<std::sync::OnceLock<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>>;
 type PixelPipelines = Arc<
     std::sync::Mutex<std::collections::HashMap<(SimpleOp, wgpu::TextureFormat), PixelPipeline>>,
 >;
@@ -392,6 +1084,7 @@ impl Effects {
             dummies: Default::default(),
             simple: Default::default(),
             prewarm: Default::default(),
+            definitions_digest: std::sync::OnceLock::new(),
             frame_build_us: 0,
             scissor_passes: true,
             #[cfg(test)]
@@ -413,51 +1106,16 @@ impl Effects {
         self.cache = Arc::new(pm_glsl::Cache::new(self.context.clone(), dir));
     }
 
+    /// Releases retained SPIR-V translation cache entries from memory while
+    /// keeping compiled GPU pipelines and the on-disk cache intact, and shuts
+    /// down idle prewarm worker threads.
+    pub fn clear_translation_cache(&mut self) {
+        self.cache.clear_memory();
+        self.prewarm.shutdown_idle();
+    }
+
     pub fn configured(&self) -> bool {
         self.configured
-    }
-
-    pub fn generation(&self) -> Option<Seq> {
-        self.set.generation()
-    }
-
-    /// Applies a kernel update (contract 10) and translates what changed.
-    /// Returns the failures of the definitions it upserted, for
-    /// `DefinitionsApplied`.
-    ///
-    /// A delta's upserts are registrations (a register or a hot reload of
-    /// that id): each starts with a fresh watchdog record, so an effect the
-    /// watchdog turned off runs again even when its source is unchanged. A
-    /// full update (session start, after a refused push) re-sends the set
-    /// and keeps the records of unchanged definitions.
-    pub fn apply(&mut self, update: &DefinitionsUpdate) -> Result<Vec<EngineError>, UpdateError> {
-        self.set.apply(update)?;
-        self.configured = true;
-        if update.full {
-            self.missing_ids.clear();
-        }
-        let mut failures = Vec::new();
-        if update.full {
-            let live: std::collections::BTreeSet<_> = update
-                .upserts
-                .iter()
-                .map(|d| (d.kind, d.id.clone()))
-                .collect();
-            self.drop_entries(|k| !live.contains(k));
-        }
-        for removal in &update.removals {
-            let key = (removal.kind, removal.id.clone());
-            self.drop_entries(|k| *k == key);
-        }
-        for snapshot in &update.upserts {
-            if !update.full {
-                self.watchdog.forget(snapshot.kind, &snapshot.id);
-            }
-            if let Some(e) = self.translate(snapshot) {
-                failures.push(e);
-            }
-        }
-        Ok(failures)
     }
 
     /// Replaces every definition with an embedded set (an export job, a
@@ -482,6 +1140,7 @@ impl Effects {
         set.apply(&update)?;
         self.missing_ids = snapshot.missing.iter().cloned().collect();
         self.set = set;
+        self.definitions_digest = std::sync::OnceLock::new();
         self.configured = true;
         let live: std::collections::BTreeSet<_> = snapshot
             .definitions
@@ -489,12 +1148,7 @@ impl Effects {
             .map(|d| (d.kind, d.id.clone()))
             .collect();
         self.drop_entries(|k| !live.contains(k));
-        let mut failures = Vec::new();
-        for snapshot in &snapshot.definitions {
-            if let Some(e) = self.translate(snapshot) {
-                failures.push(e);
-            }
-        }
+        let failures = self.translate_batch(&snapshot.definitions);
         Ok(failures)
     }
 
@@ -510,12 +1164,25 @@ impl Effects {
     /// Forgets every definition: effects and transitions are routed again.
     pub fn clear(&mut self) {
         self.set = DefinitionSet::default();
+        self.definitions_digest = std::sync::OnceLock::new();
         self.configured = false;
         self.missing_ids.clear();
         self.entries.clear();
         self.watchdog.reset();
         self.prewarm = Default::default();
         self.uniforms = Default::default();
+    }
+
+    /// Cached SHA-256 digest of `self.snapshot()` (`definitions` + `missing`).
+    pub(crate) fn definitions_digest(&self) -> [u8; 32] {
+        *self.definitions_digest.get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            let definitions = self.snapshot();
+            let mut h = Sha256::new();
+            h.update(serde_json::to_vec(&definitions.definitions).unwrap_or_default());
+            h.update(serde_json::to_vec(&definitions.missing).unwrap_or_default());
+            h.finalize().into()
+        })
     }
 
     /// The definition set an export job or Collect Project embeds.
@@ -529,6 +1196,56 @@ impl Effects {
         snapshot
     }
 
+    /// Translates a batch of snapshots, preparing cache misses in parallel.
+    fn translate_batch(&mut self, snapshots: &[DefinitionSnapshot]) -> Vec<EngineError> {
+        let mut misses: Vec<usize> = Vec::new();
+        for (i, snapshot) in snapshots.iter().enumerate() {
+            let key = (snapshot.kind, snapshot.id.clone());
+            let Some(glsl) = &snapshot.glsl else {
+                continue;
+            };
+            let source_key = self.cache.key(&glsl.source, glsl.body_line_offset);
+            if self.entries.get(&key).is_some_and(|e| e.key == source_key) {
+                continue;
+            }
+            if is_trusted_builtin_glsl(&glsl.source, glsl.body_line_offset) {
+                // Install lazy entries in the second pass, alongside cache hits.
+                continue;
+            }
+            misses.push(i);
+        }
+        let prepared_misses = if misses.len() > 1 {
+            let cache = &self.cache;
+            pm_model::parallel::map(misses.len(), |idx| {
+                let glsl = snapshots[misses[idx]].glsl.as_ref().unwrap();
+                cache.prepare(&glsl.source, glsl.body_line_offset)
+            })
+        } else {
+            misses
+                .iter()
+                .map(|&snap_idx| {
+                    let glsl = snapshots[snap_idx].glsl.as_ref().unwrap();
+                    self.cache.prepare(&glsl.source, glsl.body_line_offset)
+                })
+                .collect()
+        };
+        let mut miss_iter = misses.into_iter().zip(prepared_misses).peekable();
+        let mut failures = Vec::new();
+        for (i, snapshot) in snapshots.iter().enumerate() {
+            if let Some(&(snap_idx, _)) = miss_iter.peek()
+                && snap_idx == i
+            {
+                let (_, prepared) = miss_iter.next().unwrap();
+                if let Some(e) = self.apply_prepared(snapshot, prepared) {
+                    failures.push(e);
+                }
+            } else if let Some(e) = self.translate(snapshot) {
+                failures.push(e);
+            }
+        }
+        failures
+    }
+
     /// Translates one snapshot (cached by source); reuses the program when
     /// the source did not change.
     fn translate(&mut self, snapshot: &DefinitionSnapshot) -> Option<EngineError> {
@@ -538,12 +1255,49 @@ impl Effects {
             return None;
         };
         let source_key = self.cache.key(&glsl.source, glsl.body_line_offset);
-        if let Some(entry) = self.entries.get(&key)
+        if let Some(entry) = self.entries.get_mut(&key)
             && entry.key == source_key
         {
+            // The program is source-keyed, but positional bindings depend on
+            // the current parameter order and types.
+            if snapshot.kind == DefinitionKind::Effect {
+                entry.identity.take();
+            }
             return definition_error(&snapshot.id, &entry.status);
         }
+        if is_trusted_builtin_glsl(&glsl.source, glsl.body_line_offset) {
+            self.watchdog.forget(snapshot.kind, &snapshot.id);
+            self.entries.insert(
+                key,
+                Entry {
+                    key: source_key,
+                    status: Status::Ready,
+                    prepared: Default::default(),
+                    program: None,
+                    retry: None,
+                    physical: physical_idiom(&glsl.source),
+                    trusted_builtin: true,
+                    lazy_source: Some((glsl.source.clone(), glsl.body_line_offset)),
+                    identity: Default::default(),
+                },
+            );
+            return None;
+        }
         let prepared = self.cache.prepare(&glsl.source, glsl.body_line_offset);
+        self.apply_prepared(snapshot, prepared)
+    }
+
+    fn apply_prepared(
+        &mut self,
+        snapshot: &DefinitionSnapshot,
+        prepared: Arc<Result<Prepared, Failure>>,
+    ) -> Option<EngineError> {
+        let key = (snapshot.kind, snapshot.id.clone());
+        let Some(glsl) = &snapshot.glsl else {
+            self.entries.remove(&key);
+            return None;
+        };
+        let source_key = self.cache.key(&glsl.source, glsl.body_line_offset);
         if let Err(f) = prepared.as_ref()
             && f.stage.retryable()
         {
@@ -565,10 +1319,13 @@ impl Effects {
             Entry {
                 key: source_key,
                 status,
-                prepared,
+                prepared: prepared.map(Into::into).unwrap_or_default(),
                 program: None,
                 retry: None,
                 physical: physical_idiom(&glsl.source),
+                trusted_builtin: false,
+                lazy_source: None,
+                identity: Default::default(),
             },
         );
         error
@@ -590,39 +1347,43 @@ impl Effects {
             .map(|e| &e.status)
     }
 
-    /// Every definition-scoped failure (refused and fallback programs).
-    pub fn failures(&self) -> Vec<EngineError> {
-        self.entries
-            .iter()
-            .filter_map(|((_, id), e)| definition_error(id, &e.status))
-            .collect()
-    }
-
-    /// Whether a definition's GPU program is built (it is on first use, and
-    /// kept while its source does not change).
-    pub fn has_program(&self, kind: DefinitionKind, id: &str) -> bool {
-        self.entries
-            .get(&(kind, DefinitionId::from(id)))
-            .is_some_and(|e| e.program.is_some())
-    }
-
-    /// Keeps translated sources and per-definition policy while releasing
-    /// resources bound to a retiring GPU device. A successful CPU translation
-    /// whose GPU pipeline failed may be tried again on the next device.
-    pub fn release_device(&mut self) -> bool {
-        if !self.watchdog.release_device() {
+    /// Whether `step` is statically proven to execute an early-return identity
+    /// (`o = texture(u_tex, v_st); return;`) for its evaluated parameters.
+    fn is_identity_step(&self, step: &plan::EffectStep) -> bool {
+        if step.clamp
+            || step.backdrop
+            || step.temporal
+            || !step.references.is_empty()
+            || !step.assets.is_empty()
+            || step.spatial.is_some_and(|s| s.grid.is_some() || s.lod > 0)
+        {
             return false;
         }
-        for entry in self.entries.values_mut() {
-            entry.program = None;
-            if entry.prepared.is_some() && matches!(entry.status, Status::NeedsFallback(_)) {
-                entry.status = Status::Ready;
-            }
+        self.identity_guard(&(
+            DefinitionKind::Effect,
+            DefinitionId::from(step.definition.as_str()),
+        ))
+        .is_some_and(|guard| guard.holds(&step.params))
+    }
+
+    fn identity_guard(&self, key: &(DefinitionKind, DefinitionId)) -> Option<&IdentityGuard> {
+        let entry = self.entries.get(key)?;
+        let def = self.set.get(key.0, &key.1)?;
+        // Extensions can reuse bundled source, and snapshots can supply new source.
+        if def.origin != pm_protocol::definitions::DefinitionOrigin::BuiltIn
+            || !entry.trusted_builtin
+            || !matches!(entry.status, Status::Ready)
+        {
+            return None;
         }
-        self.prewarm = Default::default();
-        self.dummies.clear();
-        self.simple = Default::default();
-        true
+        entry
+            .identity
+            .get_or_init(|| {
+                let glsl = def.glsl.as_ref()?;
+                let prepared = entry.prepared(&self.cache, &self.context).ok()?;
+                parse_identity_clauses(prepared, &glsl.source, &def.params)
+            })
+            .as_ref()
     }
 
     /// The source hash of a definition's program (content keys).
@@ -683,7 +1444,7 @@ impl Effects {
         device: &wgpu::Device,
         op: SimpleOp,
         format: wgpu::TextureFormat,
-    ) -> wgpu::RenderPipeline {
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
         Self::pixel_pipeline(&self.simple, device, op, format)
     }
 
@@ -692,7 +1453,7 @@ impl Effects {
         device: &wgpu::Device,
         op: SimpleOp,
         format: wgpu::TextureFormat,
-    ) -> wgpu::RenderPipeline {
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
         let pipeline = pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -718,7 +1479,7 @@ impl Effects {
                     .into(),
                 ),
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let p = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("pm effect pixel pass"),
                 layout: None,
                 vertex: wgpu::VertexState {
@@ -749,7 +1510,9 @@ impl Effects {
                 }),
                 multiview_mask: None,
                 cache: None,
-            })
+            });
+            let layout = p.get_bind_group_layout(0);
+            (p, layout)
         }).clone()
     }
 
@@ -795,26 +1558,17 @@ impl Effects {
         }
     }
 
-    /// Queues the programs of `first` (the definitions a document uses),
-    /// then every other user definition, to be built off the frame thread
-    /// for `format` (decision PROBE-1). Programs already built or in flight
-    /// are skipped. Returns how many were queued.
+    /// Queues the programs of `first` (the definitions a document uses) to be
+    /// built off the frame thread for `format` (decision PROBE-1). Programs
+    /// already built or in flight are skipped; unused user definitions compile
+    /// on first use instead of spending startup CPU and ~12 MB of memory.
     pub fn prewarm(
         &mut self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         first: &[(DefinitionKind, DefinitionId)],
     ) -> usize {
-        let mut order = first.to_vec();
-        for key in self.entries.keys() {
-            let user = self
-                .get(key.0, key.1.as_str())
-                .is_some_and(|d| d.origin != pm_protocol::definitions::DefinitionOrigin::BuiltIn);
-            if user && !order.contains(key) {
-                order.push(key.clone());
-            }
-        }
-        self.queue_prewarm(device, format, &order, false)
+        self.queue_prewarm(device, format, first, false)
     }
 
     pub(crate) fn prewarm_selected(
@@ -842,12 +1596,13 @@ impl Effects {
             } else {
                 index
             }];
-            let Some(entry) = self.entries.get(key) else {
+            let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
-            let (Status::Ready, None, Some(prepared)) =
-                (&entry.status, &entry.program, &entry.prepared)
-            else {
+            if entry.program.is_some() || !matches!(entry.status, Status::Ready) {
+                continue;
+            }
+            let Ok(prepared) = entry.prepared(&self.cache, &self.context) else {
                 continue;
             };
             if entry
@@ -858,10 +1613,14 @@ impl Effects {
             {
                 continue;
             }
-            if self
-                .prewarm
-                .queue(key.clone(), entry.key, prepared.clone(), device, format)
-            {
+            if self.prewarm.queue(
+                key.clone(),
+                entry.key,
+                prepared.clone(),
+                entry.trusted_builtin,
+                device,
+                format,
+            ) {
                 queued += 1;
             }
             if promote {
@@ -871,34 +1630,10 @@ impl Effects {
         queued
     }
 
-    /// Programs built ahead: (built, their µs, frames that waited, their µs,
-    /// still in flight).
-    pub fn prewarm_stats(&self) -> (u64, u64, u64, u64, usize) {
-        let p = &self.prewarm;
-        (p.built, p.built_us, p.waited, p.waited_us, p.pending())
-    }
-
     /// Time spent building or awaiting native programs since the previous
     /// sample, in microseconds. Call from the renderer's worker.
     pub fn take_program_build_us(&mut self) -> u64 {
         std::mem::take(&mut self.frame_build_us)
-    }
-
-    /// Builds a ready definition's GPU pipeline for the working format, as
-    /// its first frame would (the Metal compiler runs here), and returns its
-    /// definition-scoped failure, if any: `ShaderCompile` for a program WebGL
-    /// refuses too, `NotHeadlessRenderable` for one only the fallback runner
-    /// draws (a device refusal turns a ready definition into that). What
-    /// `validate_effect` and the job engine's acknowledgment report.
-    pub fn build(
-        &mut self,
-        device: &wgpu::Device,
-        kind: DefinitionKind,
-        id: &str,
-    ) -> Option<EngineError> {
-        let _ = self.program(device, kind, id, wgpu::TextureFormat::Rgba16Float);
-        self.status(kind, id)
-            .and_then(|status| definition_error(&DefinitionId::from(id), status))
     }
 
     /// The GPU program of a ready definition, built on first use. A build
@@ -964,14 +1699,16 @@ impl Effects {
             let forced: Option<Failure> = None;
             let built = match forced {
                 Some(f) => Err(f),
-                None => entry
-                    .prepared
-                    .as_ref()
-                    .ok_or_else(|| {
-                        Failure::new(pm_glsl::FailureStage::Rewrite, "no prepared program")
-                    })?
-                    .finish()
-                    .and_then(|p| GpuProgram::new(device, p, id)),
+                None => {
+                    let prepared = entry.prepared(&self.cache, &self.context)?;
+                    GpuProgram::from_prepared_cached(
+                        device,
+                        prepared,
+                        id,
+                        entry.trusted_builtin,
+                        Some(&self.cache),
+                    )
+                }
             };
             match built {
                 Ok(p) => {
@@ -1216,6 +1953,17 @@ impl crate::composite::EffectHost for Effects {
             for step in &mut steps {
                 step.raster_space = false;
             }
+        }
+        // Skip steps statically proven to execute an early-return identity
+        // (`o = texture(u_tex, v_st); return;`) for their evaluated parameters
+        // (e.g. `dot-matrix-resolve` at `resolve == 100%`, `blur` at `amount < 0.25`,
+        // `progressive-blur` at `mix <= 0`). When every step on a layer is an
+        // identity, returning `None` avoids offscreen layer isolation, `EncodeE`,
+        // effect shading, and `DecodeE` entirely with bit-identical pixels.
+        // Frame evaluation has resolved expressions and keyframes, but text
+        // buckets still need the base steps to apply per-character overrides.
+        if !pm_eval::text_anim::has_effect_channels(layer) {
+            steps.retain(|step| !self.is_identity_step(step));
         }
         if steps.is_empty() {
             return Ok(Ok(None));
@@ -1488,6 +2236,7 @@ mod tests {
     /// then 200 ms), not once per draw, and a build that works ends it.
     #[test]
     fn draws_during_a_busy_compiler_build_once_per_backoff_window() {
+        retry::advance(std::time::Duration::ZERO);
         use std::time::Duration;
         let gpu = pm_gpu::Gpu::new("build backoff test").unwrap();
         let format = wgpu::TextureFormat::Rgba16Float;
@@ -1513,13 +2262,13 @@ mod tests {
         };
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 1, "one build in the first window");
-        std::thread::sleep(Duration::from_millis(120));
+        retry::advance(Duration::from_millis(120));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 2);
-        std::thread::sleep(Duration::from_millis(120));
+        retry::advance(Duration::from_millis(120));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 2, "the second window is 200 ms");
-        std::thread::sleep(Duration::from_millis(100));
+        retry::advance(Duration::from_millis(100));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 3);
         assert!(matches!(
@@ -1528,7 +2277,7 @@ mod tests {
         ));
         // The compiler is back: the next build after the window works.
         effects.fail_builds = None;
-        std::thread::sleep(Duration::from_millis(420));
+        retry::advance(Duration::from_millis(420));
         effects
             .program(&gpu.device, def.kind, def.id.as_str(), format)
             .unwrap();

@@ -180,7 +180,6 @@ fn check_full_width_bottom_dock(
 pub fn run(session: &mut BenchSession) -> CapabilityBatteryReport {
     let mut tasks = Vec::with_capacity(30);
 
-    // --- Tools & Pre-Placement Creation Defaults (1..=6) ---
     tasks.push(from_script(
         1,
         "Read active tool & shape variant via pm.tools.get()",
@@ -227,7 +226,6 @@ pub fn run(session: &mut BenchSession) -> CapabilityBatteryReport {
         "tools_and_defaults",
     ));
 
-    // --- Full Editor & App Layout Control — "Make It Look Like After Effects" (7..=18) ---
     tasks.push(check_full_width_bottom_dock(
         7,
         "Full-width bottom timeline dock spanning under right dock",
@@ -321,7 +319,6 @@ pub fn run(session: &mut BenchSession) -> CapabilityBatteryReport {
         ),
     ));
 
-    // --- Non-Destructive Panels, Extensions, Fonts & Pro-Editing (19..=24) ---
     let slot_valid = pm_builtins::BUILTIN_SLOTS
         .iter()
         .any(|s| s.starts_with("inspector.section:"))
@@ -391,7 +388,6 @@ pub fn run(session: &mut BenchSession) -> CapabilityBatteryReport {
         ),
     ));
 
-    // --- Baseline Core Editing Tasks (25..=30) ---
     tasks.push(from_script(
         25,
         "Create composition & add text layer via pm.text.add",

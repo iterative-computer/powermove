@@ -53,6 +53,9 @@ impl StudioService {
             .quality
             .ok_or("export calibration needs an explicit sample policy")?;
         let r = self.renderer.as_mut().unwrap();
+        if prepared.width != request.width || prepared.height != request.height {
+            r.resize(request.width, request.height)?;
+        }
         r.live = false;
         r.sampling_policy = q.sampling;
         r.caustics_enabled = q.caustics;

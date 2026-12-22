@@ -526,94 +526,7 @@ impl MaterialPlan {
 /// Today's `PC_MAX_DEPTH`.
 pub const PRECOMP_MAX_DEPTH: u32 = 6;
 
-/// Builds the plan of `composition` at `time` (seconds) into a target of
-/// `width` × `height` at `scale` output pixels per composition pixel.
-#[allow(clippy::too_many_arguments)]
-pub fn build<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-) -> (CompPlan, Build<'r>) {
-    build_with(
-        ev,
-        root_comp,
-        project,
-        time,
-        width,
-        height,
-        scale,
-        assets,
-        None,
-        crate::scene3d::Options3d::default(),
-        None,
-        BuildOptions::default(),
-        None,
-    )
-}
-
-/// [`build`] with an effect host for layers with effects and adjustment
-/// layers.
-#[allow(clippy::too_many_arguments)]
-pub fn build_with_effects<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-    effects: Option<&'r dyn EffectHost>,
-) -> (CompPlan, Build<'r>) {
-    build_with(
-        ev,
-        root_comp,
-        project,
-        time,
-        width,
-        height,
-        scale,
-        assets,
-        effects,
-        crate::scene3d::Options3d::default(),
-        None,
-        BuildOptions::default(),
-        None,
-    )
-}
-
-/// [`build_with_effects`] with the 3D pass's options (view override, mesh
-/// layer definitions), text layout, motion blur, and the level 2
-/// resampler: text and captions layers draw through `text` (its fonts and
-/// glyph caches; `None`: they are unsupported).
-#[allow(clippy::too_many_arguments)]
-pub fn build_with<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-    effects: Option<&'r dyn EffectHost>,
-    options3d: crate::scene3d::Options3d,
-    text: Option<&'r mut crate::text::TextContext>,
-    options: BuildOptions,
-    compat: Option<&'r dyn crate::compat::CompatRasters>,
-) -> (CompPlan, Build<'r>) {
-    build_reusing(
-        ev, root_comp, project, time, width, height, scale, assets, effects, options3d, text,
-        options, compat, None,
-    )
-}
-
-/// [`build_with`] with the renderer's draw reuse.
+/// Builds the plan of `composition` at `time` (seconds) with the renderer's draw reuse.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_reusing<'r>(
     ev: &mut Evaluator,
@@ -859,6 +772,7 @@ pub(crate) fn comp_pass<'d>(
         background(scope.comp)
     };
     let view = b.level_view(scope, width, height, scale);
+    let facts = b.pass_facts(scope.comp, &all);
     // The built-in pixel contract: an effect or transition without an owner
     // binding reads its pixel sizes (`u_texel`, `u_res`, `v_px`,
     // `texelFetch`) on the grid it is drawn on. At another density than the
@@ -872,6 +786,7 @@ pub(crate) fn comp_pass<'d>(
     // addresses physical texels does. A window onto the composition keeps
     // its density.
     if view.is_none()
+        && !b.interactive_rasters()
         && ((scale.0 - 1.0).abs() > 1e-9 || (scale.1 - 1.0).abs() > 1e-9)
         && let Some(host) = b.effects
     {
@@ -887,7 +802,8 @@ pub(crate) fn comp_pass<'d>(
             cached
         } else {
             let mut found = false;
-            for &layer in &all {
+            for &idx in &facts.density_candidates {
+                let layer = all[idx];
                 match host.needs_composition_density(scope, layer, time, b.final_output) {
                     Ok(true) => {
                         found = true;
@@ -991,7 +907,7 @@ pub(crate) fn comp_pass<'d>(
         return plan;
     }
     let parent_id = group_parent.map(|g| node::get(g, b"id").to_js());
-    let facts = b.pass_facts(scope.comp, &all);
+    let has_3d = facts.needs_3d_order_at(time);
     let omit_empty_groups = b.interactive_rasters()
         && b.material.is_none()
         && b.matte_depth == 0
@@ -1008,11 +924,18 @@ pub(crate) fn comp_pass<'d>(
         // Unexpanded children can be ordering barriers in a 3D pass.
         let early_boundary = |layer: &Node, at| {
             omit_empty_groups
-                && !facts.has_3d
+                && !has_3d
                 && (facts.group_outside(layer, at)
                     || (statically_disabled(layer) && facts.has_group_span(layer)))
         };
         let point_edit = point_edit_target(scope, b);
+        let fast_root = group_parent.is_none()
+            && b.material.is_none()
+            && omit_empty_groups
+            && time.is_finite()
+            && !has_3d
+            && point_edit.is_none()
+            && b.matte_depth == 0;
         let compute = |s: &mut Scope<'_, 'd>, groups: &mut Vec<&'d Node>| {
             s.compositing_layers_with(&all, &facts.owners, parent_id.as_ref(), &mut |s, l| {
                 groups.push(l);
@@ -1027,7 +950,15 @@ pub(crate) fn comp_pass<'d>(
                 s.group_creates_compositing_boundary(l, time, blur_on, &known)
             })
         };
-        let result = if b.can_reuse_draws()
+        let result = if fast_root {
+            let active = facts.active_root_layers(&all, time);
+            scope.compositing_layers_from(&all, &facts.owners, active, &mut |s, l| {
+                if early_boundary(l, time) {
+                    return Ok(true);
+                }
+                s.group_creates_compositing_boundary(l, time, blur_on, &known)
+            })
+        } else if b.can_reuse_draws()
             && point_edit.is_none()
             && b.matte_depth == 0
             && let Some(reuse) = b.reuse.as_deref_mut().filter(|r| r.geometry_active)
@@ -1062,7 +993,7 @@ pub(crate) fn comp_pass<'d>(
         b.options3d.view.as_ref(),
         b.precomp_depth == 0,
         b.material.is_none(),
-        facts.has_3d,
+        has_3d,
         b.reuse
             .as_deref_mut()
             .filter(|r| r.geometry_active)
@@ -1088,15 +1019,22 @@ pub(crate) fn comp_pass<'d>(
     let regular_pass = b.material.is_none();
     let outside_span =
         |layer: &Node| regular_pass && pm_eval::evaluator::outside_layer_span(layer, time);
-    let pairs: Vec<_> = pass
-        .iter()
-        .filter(|&&layer| !outside_span(layer))
-        .filter_map(|&layer| {
-            let overlap =
-                pm_eval::cut_transition::overlap(scope.comp.root(), layer, scope.layers(), time)?;
-            overlap.incoming.then_some((layer, overlap.peer))
-        })
-        .collect();
+    let pairs: Vec<_> = if facts.has_paired_transitions {
+        pass.iter()
+            .filter(|&&layer| !outside_span(layer))
+            .filter_map(|&layer| {
+                let overlap = pm_eval::cut_transition::overlap(
+                    scope.comp.root(),
+                    layer,
+                    scope.layers(),
+                    time,
+                )?;
+                overlap.incoming.then_some((layer, overlap.peer))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Very short clips can overlap both neighbouring cuts. Resolve their
     // ordering as a chain, even when the stored stack interleaves the clips.
     for _ in 0..pairs.len() {
@@ -1137,11 +1075,11 @@ pub(crate) fn comp_pass<'d>(
         if outside_span(layer) {
             continue;
         }
-        let id = node::get(layer, b"id").to_js();
-        if facts.matte_sources.contains(&id) {
+        let id = node::get(layer, b"id");
+        if facts.matte_sources.contains_got(&id) {
             continue;
         }
-        let ty = js::layer_type(layer);
+        let ty = js::layer_type_str(layer);
         if omit_empty_groups
             && ty == "group"
             && (facts.group_outside(layer, time) || statically_disabled(layer))
@@ -1161,7 +1099,7 @@ pub(crate) fn comp_pass<'d>(
         // the glyph cache. Ordinary interleaved draws share this wave.
         if !text_run.draws.is_empty()
             && !candidate
-            && (matches!(ty.as_str(), "text" | "captions" | "group" | "precomp")
+            && (matches!(ty.as_ref(), "text" | "captions" | "group" | "precomp")
                 || has("fx")
                 || js::flag(layer, "matteSource"))
         {
@@ -1315,7 +1253,7 @@ fn draw_layer<'d>(
         b.compat_probe_only = true;
         return drawn.map(|_| None);
     }
-    let ty = js::layer_type(layer);
+    let ty = js::layer_type_str(layer);
     if b.precomp_depth == 0
         && !b.forced_on.is_some_and(|p| std::ptr::eq(p, layer))
         && let Some(focus) = b.focus_group.as_deref()
@@ -1324,10 +1262,10 @@ fn draw_layer<'d>(
         if let Some(&(i, duplicate)) = scope.layer_index().strings.get(&focus_id) {
             let focus_layer = &scope.layers()[i];
             let focus_js = JsValue::String(focus_id);
-            let is_focus_group = js::layer_type(focus_layer) == "group"
+            let is_focus_group = js::layer_type_str(focus_layer) == "group"
                 || (duplicate
                     && all.iter().any(|&l| {
-                        js::layer_type(l) == "group"
+                        js::layer_type_str(l) == "group"
                             && pm_eval::js_sem::strict_eq(&node::get(l, b"id").to_js(), &focus_js)
                     }));
             if is_focus_group
@@ -1351,7 +1289,7 @@ fn draw_layer<'d>(
             return Ok(None);
         }
     }
-    if ty != "group" && matches!(ty.as_str(), "null" | "audio") {
+    if ty != "group" && matches!(ty.as_ref(), "null" | "audio") {
         return Ok(None);
     }
     let active = if b.forced_on.is_some_and(|p| std::ptr::eq(p, layer)) {
@@ -1374,9 +1312,10 @@ fn draw_layer<'d>(
     if alpha <= 0.001 {
         return Ok(None);
     }
-    let comp_id = scope.comp.id().to_string_lossy();
+    let comp_id = scope.comp.id();
     let refuse = |b: &mut Build<'_>, f: Feature| {
-        b.unsupported.push(Unsupported::layer(&comp_id, layer, f));
+        b.unsupported
+            .push(Unsupported::layer(&comp_id.to_string_lossy(), layer, f));
     };
     let has_fx = scope.has_renderable_effects(layer, time)?;
     let source_owner = has_fx && node::is_str(node::member(Some(layer), "effectSpace"), "source");
@@ -1506,7 +1445,17 @@ fn draw_layer<'d>(
         ))]));
     }
     let mblur = scope.evaluated(layer, node::member(Some(layer), "mblur"), time, "l.mblur")?;
-    let blur = if mblur.truthy() { b.blur } else { None };
+    let blur = if mblur.truthy() {
+        b.blur.map(|blur| {
+            if b.options3d.studio.is_some() {
+                studio_layer_motion_blur(scope.comp.node(), layer, blur)
+            } else {
+                blur
+            }
+        })
+    } else {
+        None
+    };
     let matted = js::flag(layer, "matteSource");
     let dof = {
         let is_3d = scope.is_3d_layer(layer)?;
@@ -1521,7 +1470,7 @@ fn draw_layer<'d>(
             None
         };
         if camera_dof.is_some() || layer_dof.is_some() {
-            let h = scope.plane_matrix(layer, time, false)?;
+            let h = scope.depth_plane(layer, time)?;
             let (sx, sy) = scale;
             let h_out = plane_at_origin(
                 [
@@ -1540,7 +1489,7 @@ fn draw_layer<'d>(
             pm_eval::space3d::inverse_plane(&h_out).map(|inv| {
                 let scale_px = sx.max(sy).max(0.01);
                 let (focus_w, blur_px) = if let Some((focus_dist, blur_pct)) = camera_dof {
-                    // With a 3D camera, `plane_matrix`'s `w` IS the exact depth
+                    // With a 3D camera, `depth_plane`'s `w` IS the exact depth
                     // from the camera in scene units.
                     (focus_dist.max(0.05), blur_pct * 0.85 * scale_px)
                 } else {
@@ -1680,7 +1629,7 @@ fn draw_layer<'d>(
                 matrix: full,
                 content: Content::Texture {
                     source: Source::Accumulate(Arc::new(CompPlan {
-                        composition: comp_id.clone(),
+                        composition: comp_id.to_string_lossy(),
                         group: true,
                         width,
                         height,
@@ -1818,8 +1767,11 @@ fn draw_layer<'d>(
             .expect("checked above")
             .take_unsupported()
         {
-            b.unsupported
-                .push(Unsupported::layer(&comp_id, layer, Feature::Text(what)));
+            b.unsupported.push(Unsupported::layer(
+                &comp_id.to_string_lossy(),
+                layer,
+                Feature::Text(what),
+            ));
         }
         if let Some((fx_animators, buckets)) = bucketed {
             if buckets.is_empty() {
@@ -1944,7 +1896,7 @@ fn draw_layer<'d>(
                 matrix: full,
                 content: Content::Texture {
                     source: Source::Comp(Arc::new(CompPlan {
-                        composition: comp_id.clone(),
+                        composition: comp_id.to_string_lossy(),
                         group: true,
                         width,
                         height,
@@ -2091,7 +2043,7 @@ fn layer_draw_with_padding<'d>(
     let camera_preview = b.camera_preview() && scope.view_camera.is_some();
     if camera_preview
         && !b.record_projection
-        && matches!(ty.as_str(), "shape" | "solid")
+        && matches!(ty.as_ref(), "shape" | "solid")
         && b.compat
             .is_none_or(|raster| !raster.producing(crate::compat::CompatSource::RasterOverride))
         && !node::truthy(node::member(
@@ -2379,6 +2331,38 @@ pub(crate) fn push_sample_3d<'d>(
     )?;
     b.pass3d.push(ctx);
     Ok(true)
+}
+
+/// Cap motion-blur shutter samples for Studio 3D layers to the composition's
+/// `studioQuality.motionBlurSamples` (default 2, matching the production preset)
+/// so 3D exports do not multiply full path-traced frames by 16–20x.
+fn studio_layer_motion_blur(
+    comp: &pm_model::Node,
+    layer: &pm_model::Node,
+    blur: crate::motion::Blur,
+) -> crate::motion::Blur {
+    let is_object =
+        pm_eval::parenting::Role3d::of(layer) == Some(pm_eval::parenting::Role3d::Object);
+    let ty = js::layer_type(layer);
+    let is_extruded = matches!(ty.as_str(), "text" | "shape")
+        && node::truthy(node::member(Some(layer), "threeD"))
+        && node::truthy(node::member(
+            node::member(node::member(Some(layer), "d"), "extrusion"),
+            "enabled",
+        ));
+    if !is_object && !is_extruded {
+        return blur;
+    }
+    let quality = node::member(Some(comp), "studioQuality");
+    let cap = node::member(quality, "motionBlurSamples")
+        .map(|v| node::to_number(Some(v)))
+        .filter(|n| n.is_finite() && *n >= 1.0)
+        .map(|n| (n.floor() as u32).clamp(1, crate::motion::MAX_SAMPLES))
+        .unwrap_or(2);
+    crate::motion::Blur {
+        samples: blur.samples.min(cap),
+        ..blur
+    }
 }
 
 /// Removes the state [`push_sample_3d`] pushed.
@@ -2927,6 +2911,21 @@ fn native_content_quad<'d>(
                     }
                 };
             }
+            let sequence = crate::footage::is_sequence(record);
+            let mut interpret = crate::footage::interpretation(record);
+            let mut path = path;
+            // Drawn from a proxy or optimized copy: the interpretation as
+            // the copy carries it, or the original when it can't.
+            if let Some(original) = b.assets.original(&asset_id).filter(|o| *o != path) {
+                let i = interpret.take().unwrap_or_default();
+                interpret = match crate::footage::for_copy(i, &path, &original, sequence) {
+                    crate::footage::CopyReading::Copy(i) => i,
+                    crate::footage::CopyReading::Original(i) => {
+                        path = original;
+                        Some(i)
+                    }
+                };
+            }
             if ty == "video"
                 && let Some(manifest) = crate::media::native_sequence(&path)
             {
@@ -2944,7 +2943,6 @@ fn native_content_quad<'d>(
                     &manifest,
                 );
             }
-            let sequence = crate::footage::is_sequence(record);
             if sequence {
                 match crate::media::sequence_rendition(&path) {
                     Ok(true) => {}
@@ -2972,20 +2970,6 @@ fn native_content_quad<'d>(
             let bh = js::or_number(js::get(&d, "h"), hf);
             let fit = js::string(js::get(&d, "fit"));
             let uv = fit_uv(&fit, sw, sh, bw, bh);
-            let mut interpret = crate::footage::interpretation(record);
-            let mut path = path;
-            // Drawn from a proxy or optimized copy: the interpretation as
-            // the copy carries it, or the original when it can't.
-            if let Some(original) = b.assets.original(&asset_id).filter(|o| *o != path) {
-                let i = interpret.take().unwrap_or_default();
-                interpret = match crate::footage::for_copy(i, &original, sequence) {
-                    crate::footage::CopyReading::Copy(i) => i,
-                    crate::footage::CopyReading::Original(i) => {
-                        path = original;
-                        Some(i)
-                    }
-                };
-            }
             let source = if ty == "video" {
                 // Inside motion-blur samples video keeps the center time's
                 // frame (`crate::motion`).
@@ -5272,7 +5256,7 @@ mod tests {
             let comp = Comp::resolve(doc, "c").unwrap();
             let mut ev = Evaluator::new();
             let assets = crate::MapResolver::default();
-            let (plan, b) = build_with(
+            let (plan, b) = build_reusing(
                 &mut ev,
                 &comp,
                 &comp,
@@ -5285,6 +5269,7 @@ mod tests {
                 crate::scene3d::Options3d::default(),
                 None,
                 options,
+                None,
                 None,
             );
             assert!(b.failures.is_empty(), "{:?}", b.failures);

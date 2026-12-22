@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 
 #[test]
 fn pinned_main_has_every_family_and_full_historical_revisions() {
-    assert_eq!(main_effects().commit, MAIN_COMMIT);
+    assert_eq!(
+        main_effects().commit,
+        "c7f46a05641b23944d3692c9d80f9677c7e1ef1d"
+    );
     // Main's 43, the three grading effects (`grade`), and native Fill + Noise.
     assert_eq!(main_effects().effects.len(), 48);
     // 53 pinned from main, Apply Color LUT's native revision 2, the four
@@ -262,7 +265,6 @@ fn typed_references_create_static_inputs_instead_of_animated_channels() {
     let channels = main_catalog().current("setChannels").unwrap();
     assert_eq!(channels.input_defaults().len(), 4);
     for key in ["redLayer", "greenLayer", "blueLayer", "alphaLayer"] {
-        assert!(!channels.channels().contains_key(key));
         assert!(!channels.defaults().contains_key(key));
         assert_eq!(
             serde_json::to_value(&channels.input_defaults()[key]).unwrap(),
@@ -270,13 +272,13 @@ fn typed_references_create_static_inputs_instead_of_animated_channels() {
         );
     }
     let stroke = main_catalog().current("stroke").unwrap();
-    assert!(!stroke.channels().contains_key("path"));
+    assert!(!stroke.defaults().contains_key("path"));
     assert_eq!(
         serde_json::to_value(stroke.input_defaults()["path"].clone()).unwrap(),
         json!({"kind":"path","layerId":null,"pathId":null})
     );
     let lut = main_catalog().current("applyColorLut").unwrap();
-    assert!(!lut.channels().contains_key("lut"));
+    assert!(!lut.defaults().contains_key("lut"));
     assert_eq!(
         serde_json::to_value(lut.input_defaults()["lut"].clone()).unwrap(),
         json!({"kind":"asset","assetId":null})

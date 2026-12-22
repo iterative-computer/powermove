@@ -10,9 +10,6 @@ export { ViewerPanel } from "./panel";
 export { ViewerService } from "./service";
 export * from "./contract";
 
-/** Application built-in registry must register panel id `viewer`, nonclosable.
- * Application and compatibility-provider cutover are deliberately outside this lane.
- */
 export async function mountViewer(options: {
   host: HostClient;
   transport: Transport;

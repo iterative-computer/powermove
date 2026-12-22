@@ -85,6 +85,14 @@ impl PathMaskPipelines {
         }
     }
 
+    /// Drops the reusable path-mask scratch buffers when the renderer goes idle.
+    pub fn clear_scratch(&self) {
+        self.scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffers = Default::default();
+    }
+
     #[cfg(test)]
     fn pipelines(&self) -> Vec<(&'static str, &LazyComputePipeline)> {
         let mut all = self.separable.pipelines().to_vec();

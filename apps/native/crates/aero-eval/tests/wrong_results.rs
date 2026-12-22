@@ -159,7 +159,6 @@ fn fails(c: &Case, task: &str, what: &str) {
     assert!(!bad.is_empty(), "{task}: {what} passed: {v:#?}");
 }
 
-// ---------------------------------------------------------------- cuts
 
 const TAKES: [(&str, [u8; 3]); 5] = [
     ("take-1", [198, 59, 59]),
@@ -287,7 +286,6 @@ fn cut_tighten_takes() {
     );
 }
 
-// ---------------------------------------------------------------- grades
 
 fn ramp(x: u32) -> f64 {
     20.0 + 210.0 * x as f64 / (W - 1) as f64
@@ -377,7 +375,6 @@ fn grade_match_reference() {
     );
 }
 
-// ---------------------------------------------------------------- effects
 
 /// A dusk-like plate: a sky gradient, a sun, a paved ground of 4-pixel
 /// squares, and an irregular white title block (letter strokes).
@@ -628,7 +625,6 @@ fn new_effect_halftone() {
     );
 }
 
-// ---------------------------------------------------------------- transitions
 
 const DAWN: [u8; 3] = [232, 116, 59];
 const DUSK: [u8; 3] = [31, 138, 138];
@@ -775,7 +771,6 @@ fn transition_iris() {
     fails(&transition_case("iris.transition", 1.0, &wipe), t, "a wipe");
 }
 
-// ---------------------------------------------------------------- panels
 
 fn panel_case(project: &str, panel: &str, probes: Vec<ProbeObservation>) -> Case {
     let mut c = Case::new(fixture(project));
@@ -794,8 +789,8 @@ fn ok_steps(n: usize) -> Vec<String> {
     vec!["ok".into(); n]
 }
 
-/// The marker list as the panel shows it: one row per (name, time).
-fn marker_rows(rows: &[(&str, &str)]) -> ProbeObservation {
+/// The layer list as the panel shows it: one row per (name, time).
+fn layer_rows(rows: &[(&str, &str)]) -> ProbeObservation {
     let mut all: Vec<String> = rows.iter().map(|(n, t)| format!("{n} {t}")).collect();
     all.push(all.join(" "));
     ProbeObservation {
@@ -809,9 +804,9 @@ fn marker_rows(rows: &[(&str, &str)]) -> ProbeObservation {
 }
 
 #[test]
-fn panel_marker_list() {
-    let t = "panel-marker-list";
-    let doc = fixture("markers.pmv");
+fn panel_layer_starts() {
+    let t = "panel-layer-starts";
+    let doc = fixture("layer-starts.pmv");
     let click = |playhead: f64| ProbeObservation {
         steps: ok_steps(2),
         playhead: Some(playhead),
@@ -821,9 +816,9 @@ fn panel_marker_list() {
     };
     let list = [("Intro", "0:00.0"), ("Drop", "0:02.5"), ("Outro", "0:05.0")];
     let case = |rows: &[(&str, &str)], jumps: [f64; 3]| {
-        let mut p = vec![marker_rows(rows)];
+        let mut p = vec![layer_rows(rows)];
         p.extend(jumps.map(click));
-        panel_case("markers.pmv", "tool.panel", p)
+        panel_case("layer-starts.pmv", "tool.panel", p)
     };
     passes(&case(&list, [0.0, 2.5, 5.0]), t);
     // Clicking does nothing (each probe first parks the playhead elsewhere).
@@ -899,23 +894,16 @@ fn tool_beat_flash() {
     let t = "tool-beat-flash";
     let normal = || img(promo);
     let white = || Rgba::solid(W, H, [255, 255, 255]);
-    let with_markers = |m: Value| {
-        let mut d = fixture("promo.pmv");
-        d["proj"]["markers"] = m;
-        d
-    };
-    // Two taps (at 2 s and 4 s): the markers each one leaves and where the
-    // picture flashes.
-    let case = |taps: [(Value, Value, Option<f64>); 2]| {
+    let case = |taps: [Option<f64>; 2]| {
         let mut c = Case::new(fixture("promo.pmv"));
         c.ext("beat", "created", "panel", "beat.panel", 0);
         c.spot();
         let mut probes = Vec::new();
-        for (at, (before, after, flash)) in [2.0, 4.0].into_iter().zip(taps) {
+        for (at, flash) in [2.0, 4.0].into_iter().zip(taps) {
             let mut o = ProbeObservation {
                 steps: ok_steps(2),
-                project_before: Some(before),
-                project_after: Some(after),
+                project_before: Some(fixture("promo.pmv")),
+                project_after: Some(fixture("promo.pmv")),
                 ..Default::default()
             };
             for d in [-0.05, 0.0167, 0.05, 0.1167] {
@@ -936,43 +924,10 @@ fn tool_beat_flash() {
         });
         c
     };
-    let m = |ts: &[f64]| {
-        with_markers(json!(
-            ts.iter()
-                .enumerate()
-                .map(|(i, t)| json!({"id": format!("m{i}"), "t": t, "name": "Beat"}))
-                .collect::<Vec<_>>()
-        ))
-    };
-    passes(
-        &case([
-            (m(&[]), m(&[2.0]), Some(2.0)),
-            (m(&[2.0]), m(&[2.0, 4.0]), Some(4.0)),
-        ]),
-        t,
-    );
-    // Review scenario: a no-op Tap, a marker already at 99 s, no flash.
-    let old = with_markers(json!([{"id": "m0", "t": 99.0}]));
-    fails(
-        &case([(old.clone(), old.clone(), None), (old.clone(), old, None)]),
-        t,
-        "a no-op tap",
-    );
-    // Markers but no flash.
-    fails(
-        &case([(m(&[]), m(&[2.0]), None), (m(&[2.0]), m(&[2.0, 4.0]), None)]),
-        t,
-        "no flash",
-    );
-    // Tap always works at 2 s, wherever the playhead is.
-    fails(
-        &case([
-            (m(&[]), m(&[2.0]), Some(2.0)),
-            (m(&[2.0]), m(&[2.0, 2.0001]), Some(2.0)),
-        ]),
-        t,
-        "a fixed time",
-    );
+    passes(&case([Some(2.0), Some(4.0)]), t);
+    fails(&case([None, None]), t, "a no-op tap");
+    fails(&case([Some(2.0), None]), t, "no second flash");
+    fails(&case([Some(2.0), Some(2.0)]), t, "a fixed time");
 }
 
 #[test]
@@ -1038,7 +993,6 @@ fn tool_lower_third_kit() {
     );
 }
 
-// ---------------------------------------------------------------- fixes
 
 #[test]
 fn fix_softglow_compile() {
@@ -1165,7 +1119,6 @@ fn fix_mono_negative() {
     fails(&case(&chart, 0.0), t, "amount zero");
 }
 
-// ---------------------------------------------------------------- restyles
 
 fn theme_case(tokens: &[(&str, &str)]) -> Case {
     let mut c = Case::new(fixture("promo.pmv"));

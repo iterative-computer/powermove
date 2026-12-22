@@ -266,7 +266,9 @@ fn a_wide_prepare_reaches_sideways_and_keeps_names_where_the_view_shows_them() {
     let v = viewport(&t);
     let rx = v.width - v.layer_column;
     let near = s.prepare(v, &t).unwrap();
-    let wide = s.prepare_wide(v, &t, 0., rx).unwrap();
+    let wide = s
+        .prepare_native(v, &t, 0., rx, &mut WaveformCache::default(), None)
+        .unwrap();
     assert_eq!(wide.viewport.width, v.width + 2. * rx);
     assert!((wide.viewport.scroll_time - (v.scroll_time - rx / v.pps)).abs() < 1e-9);
     let op = |f: &Frame, id: &str| f.ops.iter().find(|o| o.id == id).cloned().unwrap();
@@ -1233,22 +1235,28 @@ fn transitions_draw_as_wedges_inside_the_clip_and_are_taken_by_a_press() {
     assert_eq!(ring.bounds, b);
     assert_eq!(ring.stroke, 2.);
     assert_eq!(f.tooltip_at(b.x + 20., b.y + 2.).as_deref(), Some("Transition · 1.00 s"));
+    let hit_transition = |x: f64, y: f64| -> Option<(String, Edge)> {
+        let op = f.transition_at(x, y)?;
+        let layer = op.detail["layer"].as_str()?.to_owned();
+        let edge = if op.detail["edge"] == "in" { Edge::In } else { Edge::Out };
+        Some((layer, edge))
+    };
     let top = b.y + 2.;
     // Inside the In wedge near the top, past the trim zone: the transition.
-    assert_eq!(f.hit_transition(b.x + 20., top), Some(("a".into(), Edge::In)));
+    assert_eq!(hit_transition(b.x + 20., top), Some(("a".into(), Edge::In)));
     // Its grip at the tip.
     assert_eq!(
-        f.hit_transition(b.x + b.width - 1., strip.y + strip.height / 2.),
+        hit_transition(b.x + b.width - 1., strip.y + strip.height / 2.),
         Some(("a".into(), Edge::In))
     );
     // The clip's very edge still trims.
-    assert_eq!(f.hit_transition(b.x + 2., top), None);
+    assert_eq!(hit_transition(b.x + 2., top), None);
     // Under the slope near the floor: the clip itself.
-    assert_eq!(f.hit_transition(b.x + 60., b.y + b.height - 2.), None);
+    assert_eq!(hit_transition(b.x + 60., b.y + b.height - 2.), None);
     // The Out wedge, from its end.
     let o = wedge_out.bounds;
     assert_eq!(
-        f.hit_transition(o.x + o.width - 10., top),
+        hit_transition(o.x + o.width - 10., top),
         Some(("a".into(), Edge::Out))
     );
     // A clip without transitions draws none.

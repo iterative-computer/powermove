@@ -1,8 +1,8 @@
 import { Hono } from 'hono';
 import { and, eq, sql } from 'drizzle-orm';
 import { ApiError, Objects } from '@powermove/registry/wire';
-import { decodeLoose, GitCodecError, hashObject, isSha1Hex, parseCommit, parseTree, sha256Hex } from '@powermove/registry/git';
-import { REGISTRY_LIMITS, UPLOAD_ENVELOPE } from '@powermove/registry/limits';
+import { decodeLoose, encodeLoose, GitCodecError, hashObject, isSha1Hex, parseCommit, parseTree, sha256Hex, type InflateMeter } from '@powermove/registry/git';
+import { REGISTRY_LIMITS, STORED_OBJECT_BYTES, UPLOAD_ENVELOPE } from '@powermove/registry/limits';
 import type { Env } from '../env';
 import { objectLeases, objects } from '../db/schema';
 import { hasReleaseReference } from '../objects/references';
@@ -11,6 +11,8 @@ import { presentShas } from '../objects/presence';
 import { requireSession } from './session';
 import { enforce, rateLimited } from '../abuse';
 
+/** R2 metadata of an object stored as this server's re-deflate; `scripts/release-closure.ts` finds (and with `--apply` rewrites) those without it. */
+export const CANONICAL = 'canonical-v1';
 const leaseExpiry = () => new Date(Date.now() + UPLOAD_ENVELOPE.leaseHours * 3_600_000);
 const envelope = () => new ApiError({ error: 'too_large', limit: 'envelope' });
 type Rejection = 'hash_mismatch' | 'bad_object' | 'too_large' | 'object_conflict';
@@ -47,24 +49,29 @@ export const objectRoutes = new Hono<Env>()
         .onConflictDoUpdate({target:[objectLeases.userId,objectLeases.sha],set:{expiresAt:leaseExpiry()}});
       return !existing;
     });
-    let inflated = 0;
+    // Every inflated byte counts toward the request's budget, a part that is then rejected's too.
+    const meter: InflateMeter = { bytes: 0 };
     const stored: string[] = [], present: string[] = [], rejected: {sha:string;code:Rejection}[] = [];
     for await (const part of parseMultipart(c.req.raw.body, contentType)) {
       const sha = part.name;
       if (!isSha1Hex(sha)) throw new ApiError({ error: 'bad_request', detail: 'invalid object name' });
       if (part.contentType !== 'application/x-git-loose-object') { rejected.push({ sha, code: 'bad_object' }); continue; }
       let decoded: Awaited<ReturnType<typeof decodeLoose>>;
+      const left = UPLOAD_ENVELOPE.inflatedBytesPerRequest - meter.bytes;
       try {
-        decoded = await decodeLoose(part.bytes, REGISTRY_LIMITS.fileBytes + 64);
+        decoded = await decodeLoose(part.bytes, Math.min(REGISTRY_LIMITS.fileBytes + 64, left + 1), meter);
         if (decoded.type === 'tree') parseTree(decoded.body);
         if (decoded.type === 'commit') parseCommit(decoded.body);
       } catch (error) {
+        if (meter.bytes > UPLOAD_ENVELOPE.inflatedBytesPerRequest) throw envelope();
         rejected.push({ sha, code: error instanceof GitCodecError && error.code === 'too_large' ? 'too_large' : 'bad_object' });
         continue;
       }
-      inflated += decoded.body.length;
-      if (inflated > UPLOAD_ENVELOPE.inflatedBytesPerRequest) throw envelope();
+      if (meter.bytes > UPLOAD_ENVELOPE.inflatedBytesPerRequest) throw envelope();
       if (await hashObject(decoded.type, decoded.body) !== sha) { rejected.push({sha,code:'hash_mismatch'}); continue; }
+      // What is stored, and what `/objects` serves, is this server's re-deflate: never the bytes the client chose.
+      const canonicalBytes = await encodeLoose(decoded.type, decoded.body);
+      if (canonicalBytes.length > STORED_OBJECT_BYTES) { rejected.push({sha,code:'too_large'}); continue; }
       const header = new TextEncoder().encode(`${decoded.type} ${decoded.body.length}\0`);
       const canonical = new Uint8Array(header.length + decoded.body.length);
       canonical.set(header);
@@ -98,7 +105,7 @@ export const objectRoutes = new Hono<Env>()
       const key = `objects/${sha}`;
       const current = inserted || existingState === 'claimed' ? null : await c.env.OBJECTS.head(key);
       if (!current) {
-        const put = await c.env.OBJECTS.put(key, part.bytes, { onlyIf: {etagDoesNotMatch:'*'}, customMetadata: {type:decoded.type,size:String(size),sha256} });
+        const put = await c.env.OBJECTS.put(key, canonicalBytes, { onlyIf: {etagDoesNotMatch:'*'}, customMetadata: {type:decoded.type,size:String(size),sha256,stored:CANONICAL} });
         if (!put) {
           const head = await c.env.OBJECTS.head(key);
           if (!head || head.customMetadata?.type !== decoded.type || head.customMetadata?.size !== String(size) || head.customMetadata?.sha256 !== sha256) {

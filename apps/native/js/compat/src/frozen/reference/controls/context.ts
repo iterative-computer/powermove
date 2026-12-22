@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 import { getContext, setContext } from 'svelte';
 
 const ROW_LABEL = Symbol('powermove-control-row-label');

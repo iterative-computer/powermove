@@ -8,7 +8,8 @@ import {
 import { fixture, initial } from "./fixtures";
 import { ExportSheet, workAreaLabel } from "./panel";
 import type { ExportSnapshot } from "./model";
-import { replay } from "./wire";
+import { changes, read } from "../../test/reader";
+import { replay } from "./test/wire";
 
 async function mounted(seed = initial(), queue = false) {
   const f = fixture(seed);
@@ -53,162 +54,384 @@ function check(rows: ReturnType<typeof replay>) {
   }
   return rows.at(-1)!;
 }
-function tree(row: ReturnType<typeof replay>[number], id = 0): unknown {
-  const n = row.nodes[id];
-  return {
-    type: n.type,
-    text: n.text,
-    props: n.props,
-    children: n.children.map((id: number) => tree(row, id)),
-  };
+async function reading(configure: (s: ExportSnapshot) => void = () => {}) {
+  const s = initial();
+  configure(s);
+  const f = await mounted(s);
+  const now = read(f.commits);
+  await f.root.dispose();
+  return now;
 }
-const cases: [string, (s: ExportSnapshot) => void][] = [
+const ready = await reading();
+
+test("a video export, ready to start", () => {
+  expect(ready.lines).toEqual([
+    'Dialog "Export"',
+    'Button "Close export" (Close)',
+    'RadioGroup "Export type"',
+    'RadioButton "Video" on',
+    'RadioButton "Images" off',
+    'RadioButton "Project" off',
+    '"MP4, WebM or ProRes for delivery and editing."',
+    'Group "Export options"',
+    'Group "Output"',
+    '"Container and codec of the exported file."',
+    'ComboBox "Format" = "MP4 · H.264 or HEVC": QuickTime · ProRes | MP4 · H.264 or HEVC | WebM · VP9',
+    '"Video bitrate used for video exports."',
+    'ComboBox "Quality" = "High · 16 Mbps": Draft · 4 Mbps | Social · 8 Mbps | High · 16 Mbps | Max · 40 Mbps',
+    '"Export the work area or the whole composition."',
+    'ComboBox "Range" = "Work area": Work area | Full composition',
+    '"Rendered size relative to the composition, or any pixel size."',
+    'ComboBox "Resolution" = "Full · 1920×1080": Half · 960×540 | Full · 1920×1080 | 2× · 3840×2160 | Custom size…',
+    '"Frames written per second of exported video."',
+    'ComboBox "Frame Rate" = "30 fps": 23.976 fps | 24 fps | 25 fps | 29.97 fps | 30 fps | 50 fps | 59.94 fps | 60 fps',
+    'Group "Destination"',
+    '"Launch Film.mp4"',
+    'Button "Choose…"',
+    'Group "Rendering"',
+    '"HEVC is 10-bit and smaller than H.264 at the same quality."',
+    'ComboBox "Codec" = "H.264": H.264 | HEVC · 10-bit',
+    '"How the file labels its color. The picture is the same either way."',
+    'ComboBox "Color Tag" = "Rec.709 (QuickTime and Safari)": Rec.709 (QuickTime and Safari) | Rec.709',
+    '"Render motion blur for moving layers."',
+    'Switch "Motion Blur" on',
+    '"Mix composition audio into the video."',
+    'Switch "Include Audio" on',
+    '"Read proxy media where it exists, for a quick draft. Otherwise exports always read originals."',
+    'Switch "Use Proxies (Draft)" off',
+    'Group "Captions"',
+    '"Draw captions into the picture."',
+    'Switch "Burn In Captions" on',
+    '"Also write a subtitle file beside the video."',
+    'ComboBox "Caption File" = "None": None | SubRip (.srt) | WebVTT (.vtt)',
+    'Group "Presets"',
+    '"Load a set of export settings you saved earlier."',
+    'ComboBox "Saved Preset" = "Choose Preset": Choose Preset',
+    '"Name these settings to reuse them in any project."',
+    'TextInput "Save as Preset" = ""',
+    'Button "Save" disabled',
+    '"Color: sRGB. ProRes uses tagged BT.709 primaries and sRGB transfer. Transparent output uses straight alpha."',
+    'Group "No exports yet"',
+    'Status "300 frames · 10 s · 1920×1080"',
+    'Group "Export actions"',
+    'Button "Queue" off (Show queue and history)',
+    'Button "Add to Queue"',
+    'Button "Export"',
+  ]);
+});
+
+test.each<[string, (s: ExportSnapshot) => void, string[]]>([
   [
-    "empty (no project, sheet absent)",
-    (s) => {
-      s.project = null;
-    },
-  ],
-  ["selected video", () => {}],
-  [
-    "known capabilities (loading N/A)",
+    "a format this Mac cannot write",
     (s) => {
       s.capabilities.mp4 = {
         available: false,
         reason: "H.264 MP4 export is unavailable on this Mac",
       };
     },
+    [
+      '~ ComboBox "Format" = "MP4 · H.264 or HEVC": QuickTime · ProRes | MP4 · H.264 or HEVC (disabled) | WebM · VP9',
+      '- Status "300 frames · 10 s · 1920×1080"',
+      '+ Status "H.264 MP4 export is unavailable on this Mac"',
+      '~ Button "Add to Queue" disabled',
+      '~ Button "Export" disabled',
+    ],
   ],
   [
-    "disabled audio and unset work area",
+    "no audio and no work area",
     (s) => {
       s.project!.hasAudio = false;
       s.project!.hasWorkArea = false;
     },
+    [
+      '~ ComboBox "Range" = "Work area · not set": Work area · not set | Full composition',
+      '- "Mix composition audio into the video."',
+      '+ "No audio layers in this project."',
+      '~ Switch "Include Audio" on disabled',
+    ],
   ],
   [
-    "ProRes alpha",
+    "ProRes with a transparent background",
     (s) => {
       s.options.format = "prores";
       s.options.alpha = true;
     },
+    [
+      '- "Video bitrate used for video exports."',
+      '- ComboBox "Quality"',
+      '~ ComboBox "Format" = "QuickTime · ProRes"',
+      '+ "422 HQ for editing and delivery, 4444 to keep transparency."',
+      '+ ComboBox "Profile" = "ProRes 4444": ProRes 422 Proxy | ProRes 422 LT | ProRes 422 | ProRes 422 HQ | ProRes 4444 | ProRes 4444 XQ',
+      '- "Launch Film.mp4"',
+      '+ "Launch Film.mov"',
+      '- "HEVC is 10-bit and smaller than H.264 at the same quality."',
+      '- ComboBox "Codec"',
+      '+ "Timecode of the first frame, as HH:MM:SS:FF, or ;FF for drop-frame. Leave empty to use the composition\'s time."',
+      '+ TextInput "Start Timecode" = ""',
+      '+ "Sample format of the audio track."',
+      '+ ComboBox "Audio Format" = "24-bit PCM": 24-bit PCM | 16-bit PCM | 32-bit float PCM',
+      '+ "Keep the background see-through, with straight alpha."',
+      '+ Switch "Transparent Background" on',
+    ],
   ],
   [
-    "PNG sequence",
+    "WebM",
+    (s) => {
+      s.options.format = "webm";
+    },
+    [
+      '~ ComboBox "Format" = "WebM · VP9"',
+      '- "Launch Film.mp4"',
+      '+ "Launch Film.webm"',
+      '- "HEVC is 10-bit and smaller than H.264 at the same quality."',
+      '- ComboBox "Codec"',
+      '- "How the file labels its color. The picture is the same either way."',
+      '- ComboBox "Color Tag"',
+    ],
+  ],
+  [
+    "a PNG sequence",
     (s) => {
       s.options.format = "png";
     },
+    [
+      '~ RadioButton "Video" off',
+      '~ RadioButton "Images" on',
+      '- "MP4, WebM or ProRes for delivery and editing."',
+      '+ "A single frame, or every frame as a PNG sequence."',
+      '- "Video bitrate used for video exports."',
+      '- ComboBox "Quality"',
+      '~ ComboBox "Format" = "PNG sequence": PNG sequence | Still frame (PNG)',
+      '+ "16-bit keeps smooth gradients for grading and compositing."',
+      '+ ComboBox "Depth" = "8-bit": 8-bit | 16-bit',
+      '- "Launch Film.mp4"',
+      '+ "Launch Film.png"',
+      '- "HEVC is 10-bit and smaller than H.264 at the same quality."',
+      '- ComboBox "Codec"',
+      '- "How the file labels its color. The picture is the same either way."',
+      '- ComboBox "Color Tag"',
+      '- "Mix composition audio into the video."',
+      '- Switch "Include Audio"',
+      '+ "Keep the background see-through, with straight alpha."',
+      '+ Switch "Transparent Background" off',
+      '- "Also write a subtitle file beside the video."',
+      '- ComboBox "Caption File"',
+    ],
   ],
   [
-    "still",
-    (s) => {
-      s.options.format = "still";
-      s.project!.summary = "1920×1080 · frame at 00:00:00:00";
-    },
-  ],
-  [
-    "project",
-    (s) => {
-      s.options.format = "json";
-      s.project!.summary = "Launch Film.pmv";
-    },
-  ],
-  [
-    "no captions",
+    "no captions layer",
     (s) => {
       s.project!.captionLayers = 0;
     },
+    [
+      '- Group "Captions"',
+      '- "Draw captions into the picture."',
+      '- Switch "Burn In Captions"',
+      '- "Also write a subtitle file beside the video."',
+      '- ComboBox "Caption File"',
+    ],
   ],
   [
-    "multiple captions",
+    "two captions layers",
     (s) => {
       s.project!.captionLayers = 2;
     },
+    [
+      '- "Also write a subtitle file beside the video."',
+      '+ "Also write one subtitle file per captions layer beside the video."',
+    ],
   ],
   [
-    "custom size",
+    "a custom size",
     (s) => {
       s.options.scale = "custom";
     },
+    [
+      '~ ComboBox "Resolution" = "Custom size…"',
+      '+ Group "Size"',
+      '+ "Exact pixel size to render; keeps the composition aspect."',
+      '+ NumberInput "Width" = "1920 pixels"',
+      '+ "×"',
+      '+ NumberInput "Height" = "1080 pixels" (Exact pixel size to render; keeps the composition aspect.)',
+    ],
   ],
   [
-    "inline invalid size",
+    "a size too large to render",
     (s) => {
       s.options.scale = "custom";
       s.options.width = 8193;
     },
+    [
+      '~ ComboBox "Resolution" = "Custom size…"',
+      '+ Group "Size"',
+      '+ "Exact pixel size to render; keeps the composition aspect."',
+      '+ NumberInput "Width" = "8193 pixels"',
+      '+ "×"',
+      '+ NumberInput "Height" = "1080 pixels" (Exact pixel size to render; keeps the composition aspect.)',
+      '+ "Enter a size from 16 to 8192 px."',
+      '~ Button "Add to Queue" disabled',
+      '~ Button "Export" disabled',
+    ],
   ],
   [
-    "choosing destination (no progress)",
-    (s) => {
-      s.run = { phase: "choosingDestination" };
-    },
-  ],
-  [
-    "preparing",
-    (s) => {
-      s.run = { phase: "preparing" };
-    },
-  ],
-  [
-    "rendering with preview and ETA",
-    (s) => {
-      s.run = {
-        phase: "rendering",
-        frame: 120,
-        total: 300,
-        elapsed: 2,
-        eta: 120,
-        preview: "fixture:frame",
-      };
-    },
-  ],
-  [
-    "finishing",
-    (s) => {
-      s.run = { phase: "finishing" };
-    },
-  ],
-  [
-    "cancelling",
-    (s) => {
-      s.run = { phase: "cancelling" };
-    },
-  ],
-  [
-    "failed",
-    (s) => {
-      s.run = {
-        phase: "failed",
-        message: "Reconnect the source and try again.",
-      };
-    },
-  ],
-  [
-    "done (completion banner)",
+    "an export that just finished",
     (s) => {
       s.run = { phase: "done", path: "fixture.mp4" };
     },
+    [
+      "+ Status",
+      '+ "Export complete"',
+      '+ Button "Show in Finder"',
+      '+ Button "Done"',
+    ],
   ],
-  [
-    "cancelled (sheet absent)",
-    (s) => {
-      s.run = { phase: "cancelled" };
-    },
-  ],
-];
-for (const [name, configure] of cases)
-  test(`wire snapshot: ${name}`, async () => {
-    const s = initial();
-    configure(s);
-    const f = await mounted(s);
-    if (!f.commits.length) {
-      expect(f.root.host.root.children).toHaveLength(0);
-      expect([]).toMatchSnapshot();
-    } else expect(tree(check(replay(f.commits)))).toMatchSnapshot();
-    await f.root.dispose();
+])("%s changes only what it must", async (_, configure, expected) => {
+  expect(changes(ready, await reading(configure))).toEqual(expected);
+});
+
+test("a still frame asks for nothing that needs time", async () => {
+  const still = await reading((s) => {
+    s.options.format = "still";
+    s.project!.summary = "1920×1080 · frame at 00:00:00:00";
   });
-test("hover/focus use system controls; op tree stays stable, with one selected kind stop", async () => {
+  expect(still.lines).toContain(
+    'ComboBox "Format" = "Still frame (PNG)": PNG sequence | Still frame (PNG)',
+  );
+  expect(still.lines).toContain('Status "1920×1080 · frame at 00:00:00:00"');
+  expect(still.tabStops).toEqual([
+    "Close export",
+    "Images",
+    "Format",
+    "Depth",
+    "Resolution",
+    "Choose…",
+    "Motion Blur",
+    "Transparent Background",
+    "Burn In Captions",
+    "Saved Preset",
+    "Save as Preset",
+    "Queue",
+    "Add to Queue",
+    "Export",
+  ]);
+});
+
+test("a project export offers only where to put the file", async () => {
+  const project = await reading((s) => {
+    s.options.format = "json";
+    s.project!.summary = "Launch Film.pmv";
+  });
+  expect(project.lines).toEqual([
+    'Dialog "Export"',
+    'Button "Close export" (Close)',
+    'RadioGroup "Export type"',
+    'RadioButton "Video" off',
+    'RadioButton "Images" off',
+    'RadioButton "Project" on',
+    '"An editable .pmv with every layer and its media."',
+    'Group "Export options"',
+    'Group "Output"',
+    '"Container and codec of the exported file."',
+    'ComboBox "Format" = "Project file (.pmv)": Project file (.pmv)',
+    '"Keep every layer editable"',
+    '"Save a portable Powermove project with its media, effects, keyframes and composition settings."',
+    'Group "Destination"',
+    '"Launch Film.pmv"',
+    'Button "Choose…"',
+    'Group "No exports yet"',
+    'Status "Launch Film.pmv"',
+    'Group "Export actions"',
+    'Button "Queue" off (Show queue and history)',
+    'Button "Add to Queue"',
+    'Button "Export"',
+  ]);
+});
+
+test("while the destination is chosen, every field waits", async () => {
+  const choosing = await reading((s) => {
+    s.run = { phase: "choosingDestination" };
+  });
+  expect(choosing.lines.slice(-4)).toEqual([
+    'ProgressIndicator "Export in progress"',
+    '"Queue"',
+    'Button "Add to Queue" disabled',
+    'Button "Export" disabled',
+  ]);
+  expect(choosing.tabStops).toEqual(["Queue"]);
+});
+
+test("a failed export keeps the settings in view and offers to try again", async () => {
+  const failed = await reading((s) => {
+    s.run = {
+      phase: "failed",
+      message: "Reconnect the source and try again.",
+    };
+  });
+  expect(changes(ready, failed).filter((l) => l.startsWith("+"))).toEqual([
+    "+ Status",
+    '+ "Reconnect the source and try again."',
+    '+ Button "Close"',
+    '+ Button "Try Again"',
+  ]);
+  expect(failed.tabStops).toEqual([
+    "Close export",
+    "Close",
+    "Try Again",
+    "Queue",
+  ]);
+});
+
+const RUNNING = (progress: string[], cancel: string, value = "") => [
+  'Dialog "Export"',
+  'Heading "Exporting “Launch Film”"',
+  'Button "Close export" (Close)',
+  'Group "Current export"',
+  'GenericContainer "Frame last exported"',
+  `ProgressIndicator "Export progress"${value}`,
+  ...progress.map((line) => JSON.stringify(line)),
+  `Button ${cancel}`,
+  'GenericContainer "Render queue and history"',
+  'Group "No exports yet"',
+  'Group "Export actions"',
+  'Button "Queue" off disabled (Show queue and history)',
+  `ProgressIndicator "Export in progress"${value}`,
+  '"Queue"',
+];
+test.each<[ExportSnapshot["run"], string[]]>([
+  [{ phase: "preparing" }, RUNNING(["Preparing…"], '"Cancel"')],
+  [
+    {
+      phase: "rendering",
+      frame: 120,
+      total: 300,
+      elapsed: 2,
+      eta: 120,
+      preview: "fixture:frame",
+    },
+    RUNNING(
+      ["Frame 120 of 300 · 40 %", "About 2 min left"],
+      '"Cancel"',
+      ' = "0.4"',
+    ),
+  ],
+  [{ phase: "finishing" }, RUNNING(["Finishing…"], '"Cancel"')],
+  [{ phase: "cancelling" }, RUNNING(["Cancelling…"], '"Cancelling…" disabled')],
+])("a running export shows its progress and Cancel: %p", async (run, lines) => {
+  const now = await reading((s) => {
+    s.run = run;
+  });
+  expect(now.lines).toEqual(lines);
+});
+
+test("there is no sheet without a project or after a cancelled export", async () => {
+  const closed: ((s: ExportSnapshot) => void)[] = [
+    (s) => (s.project = null),
+    (s) => (s.run = { phase: "cancelled" }),
+  ];
+  for (const configure of closed)
+    expect((await reading(configure)).lines).toEqual([]);
+});
+test("hover and focus are the system's: the sheet itself does not change", async () => {
   const f = await mounted();
   const before = check(replay(f.commits));
   const segment = [...f.root.host.nodes.values()].find(
@@ -217,9 +440,8 @@ test("hover/focus use system controls; op tree stays stable, with one selected k
   await event(f.root, segment.id, "pointermove");
   await event(f.root, segment.id, "focus");
   await f.root.flush();
-  const after = check(replay(f.commits, 0, segment.id));
-  expect(tree(after)).toEqual(tree(before));
-  expect(tree(after)).toMatchSnapshot();
+  const after = check(replay(f.commits, {}, segment.id));
+  expect(after.nodes).toEqual(before.nodes);
   const order = after.focusOrder.map((id: number) => after.nodes[id].props.id);
   // Focus follows the output form, then advanced controls and the pinned actions.
   expect(
@@ -255,8 +477,15 @@ test("hover/focus use system controls; op tree stays stable, with one selected k
 });
 test("all 16 scheme/accessibility combinations pass real native validation", async () => {
   const f = await mounted();
-  for (let appearance = 0; appearance < 16; appearance++)
-    check(replay(f.commits, appearance));
+  for (let mask = 0; mask < 16; mask++)
+    check(
+      replay(f.commits, {
+        light: !!(mask & 1),
+        contrast: !!(mask & 2),
+        transparency: !!(mask & 4),
+        motion: !!(mask & 8),
+      }),
+    );
   await f.root.dispose();
 });
 test("a kind's page shows on the click; its plan is asked for after", async () => {
@@ -984,6 +1213,47 @@ test("footer routes Add to Queue and Export to their existing commands", async (
     ).toBe(true);
     await f.root.dispose();
   }
+});
+const done = { phase: "done", path: "/Exports/Opening.mp4" } as const;
+const failed = { phase: "failed", message: "Disk is full." } as const;
+test.each<[string, ExportSnapshot["run"], string, object]>([
+  ["export.showInFinder", done, "export.showInFinder", {}],
+  ["export.done", done, "export.dismiss", {}],
+  ["export.close", failed, "export.closeFailure", {}],
+  ["export.retry", failed, "export.retry", {}],
+  ["export.queue.render", { phase: "idle" }, "export.queue.render", {}],
+  [
+    "export.queue.clear",
+    { phase: "idle" },
+    "export.queue.action",
+    { id: 0, action: "clear" },
+  ],
+])("%s sends its command", async (id, run, command, args) => {
+  const seed = initial();
+  seed.run = run;
+  seed.queue = queueFixture().filter((job) => job.status !== "Rendering");
+  const f = await mounted(seed, id.startsWith("export.queue"));
+  await event(f.root, named(f.root, id).id, "click");
+  await f.root.flush();
+  const sent = f.requests.flatMap(({ operation }) =>
+    operation.type === "command" ? [operation] : [],
+  );
+  expect(sent[0]).toMatchObject({ command, args });
+  await f.root.dispose();
+});
+test("a preset is saved under the typed name, and choosing it brings its options back", async () => {
+  const f = await mounted();
+  f.model.namePreset("Review");
+  await f.root.render(<ExportSheet model={f.model} anchor={0} />);
+  await event(f.root, named(f.root, "export.savePreset").id, "click");
+  await f.root.flush();
+  expect(f.model.state.presets.map((p) => p.name)).toEqual(["Review"]);
+  await f.root.render(<ExportSheet model={f.model} anchor={0} />);
+  const value = f.model.state.presets[0]!.id;
+  await event(f.root, named(f.root, "export.preset").id, "change", { value });
+  await f.root.flush();
+  expect(f.model.chosenPreset).toBe(value);
+  await f.root.dispose();
 });
 test("Choose shows only the destination filename with the full path as its tooltip", async () => {
   const f = await mounted();

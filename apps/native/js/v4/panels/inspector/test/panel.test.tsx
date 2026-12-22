@@ -3,38 +3,92 @@ import type { InspectorSnapshot, Row } from "../contracts";
 import { InspectorPanel, rowMenu } from "../view";
 import { fixture, snapshot, binding, numberRow } from "./fixture";
 import { Probe } from "./probe";
+import type { Json } from "../../../src";
+import { changes, read } from "../../../test/reader";
 
-const cases = [
-  "empty",
-  "composition",
-  "selected",
-  "font-loading",
-  "hover",
-  "focus",
-  "editing",
-  "scrubbing",
-  "animated",
-  "key-at-playhead",
-  "expression",
-  "mixed",
-  "partial-applicability",
-  "locked",
-  "disabled",
-  "error",
-  "drop",
-  "playing",
-  "60000-selected",
-  "collapsed",
-  "audio",
+async function show(
+  change: (value: InspectorSnapshot, row: Row) => void = () => {},
+  act: (p: Probe) => Promise<void> | void = () => {},
+) {
+  const value = snapshot();
+  change(value, value.sections[0].rows[0]);
+  const f = fixture(value);
+  const p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    await act(p);
+    const { nodes } = p.root.inspect();
+    // Every control is one of the kit's, so it looks and answers like the rest.
+    for (const { type, props } of nodes)
+      if (/^(button|input|textarea|canvas|webview)$/.test(type))
+        expect(props).toHaveProperty("data-pm-component");
+    const props = (id: string) => nodes.find((n) => n.props.id === id)?.props;
+    return { ...read(p.commits), props, requests: f.native };
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+}
+const usual = await show();
+const ALIGN = [
+  "Left",
+  "Horizontal Centres",
+  "Right",
+  "Top",
+  "Vertical Centres",
+  "Bottom",
 ];
-function state(name: string): InspectorSnapshot {
-  const value = snapshot(),
-    row = value.sections[0].rows[0];
-  if (name === "empty") {
+const align = (to: string, state = "") =>
+  ALIGN.map(
+    (edge) =>
+      `Button "Align ${edge}"${state} (Align ${edge}\nAnchor points · To ${to})`,
+  );
+const distribute = (state = "") =>
+  ["Horizontally", "Vertically"].map(
+    (way) =>
+      `Button "Distribute ${way}"${state} (Distribute ${way}\nEvenly space anchor points)`,
+  );
+const changed = (lines: string[]) => lines.map((line) => `~ ${line}`);
+
+test("one text layer: who it is, how to align it, then its values", () => {
+  expect(usual.lines).toEqual([
+    'Group "Properties"',
+    'Button "Add Effect"',
+    'Heading "Headline, text layer"',
+    '"Headline"',
+    '"· Text"',
+    'Group "Align"',
+    ...align("composition"),
+    ...distribute(" disabled"),
+    'DisclosureTriangle "Transform" open',
+    'Button "Keyframe, Opacity" = "not animated"',
+    '"Opacity"',
+    'NumberInput "Opacity" = "100 percent"',
+  ]);
+  expect(usual.tabStops).toEqual([
+    "Add Effect",
+    "Align Left",
+    "Transform",
+    "Keyframe, Opacity",
+    "Opacity",
+  ]);
+});
+
+test("without a project it says what to do", async () => {
+  const empty = await show((value) => {
     value.target = { kind: "no-project" };
     value.sections = [];
-  }
-  if (name === "composition") {
+  });
+  expect(empty.lines).toEqual([
+    'Group "Properties"',
+    'Group "No Composition"',
+    '"Open a project to start editing."',
+  ]);
+});
+
+test("with no layer selected it shows the composition", async () => {
+  const composition = await show((value) => {
     value.target = { kind: "composition", key: "C" };
     value.sections = [
       {
@@ -43,9 +97,7 @@ function state(name: string): InspectorSnapshot {
         collapsed: false,
         rows: [
           numberRow("width", "Width"),
-          numberRow("height", "Height"),
           numberRow("fps", "Frame Rate"),
-          numberRow("duration", "Duration"),
           {
             id: "bg",
             label: "Background",
@@ -58,126 +110,215 @@ function state(name: string): InspectorSnapshot {
         ],
       },
     ];
+  });
+  expect(composition.lines).toEqual([
+    'Group "Properties"',
+    'DisclosureTriangle "Composition" open',
+    'Button "Keyframe, Width" = "not animated"',
+    '"Width"',
+    'NumberInput "Width" = "100 percent"',
+    'Button "Keyframe, Frame Rate" = "not animated"',
+    '"Frame Rate"',
+    'NumberInput "Frame Rate" = "100 percent"',
+    'ColorWell "Background" = "#F5F3EF"',
+    '"Select a layer to edit its properties."',
+  ]);
+});
+
+/** This many layers selected, of different kinds and opacities. */
+const several = (count: number) => (value: InspectorSnapshot, row: Row) => {
+  if (value.target.kind !== "layers") throw new Error("expected layers");
+  value.target.count = count;
+  value.target.sharedType = null;
+  if (row.control.kind === "number") row.control.axes[0].mixed = true;
+};
+test("several layers say how many, align to each other and can be spread out", async () => {
+  for (const count of [3, 60_000]) {
+    const many = await show(several(count));
+    expect(changes(usual, many)).toEqual([
+      '- Heading "Headline, text layer"',
+      '- "Headline"',
+      '- "· Text"',
+      `+ Heading "${count} layers selected"`,
+      `+ "${count} Layers" (Headline)`,
+      '+ "· Mixed"',
+      ...changed([...align("selection"), ...distribute()]),
+    ]);
+    expect(many.props("value:opacity:0")).toMatchObject({ mixed: true });
   }
-  if (name === "font-loading")
-    value.sections[0].rows = [
-      {
-        id: "font",
-        label: "Font",
-        control: {
-          kind: "font",
-          options: [],
-          value: "",
-          binding: binding("font"),
-        },
-      },
-    ];
-  if (name === "animated") row.animation = "animated";
-  if (name === "key-at-playhead") row.animation = "key-at-playhead";
-  if (name === "expression")
-    row.expression = {
-      binding: binding("expr"),
-      source: "time * 2",
-      error: null,
-    };
-  if (
-    name === "mixed" ||
-    name === "60000-selected" ||
-    name === "partial-applicability"
-  ) {
-    if (value.target.kind === "layers") {
-      value.target.count = name === "60000-selected" ? 60000 : 3;
-      value.target.sharedType = null;
-    }
-    if (row.control.kind === "number") row.control.axes[0].mixed = true;
-  }
-  if (name === "disabled") row.disabled = true;
-  if (name === "locked") {
+});
+
+test("a locked layer shows its values and changes nothing", async () => {
+  const locked = await show((value, row) => {
     row.locked = true;
     if (value.target.kind === "layers") value.target.first.locked = true;
-  }
-  if (name === "error") row.error = { kind: "number" };
-  if (name === "playing") value.playing = true;
-  if (name === "collapsed") value.sections[0].collapsed = true;
-  if (name === "audio" && value.target.kind === "layers") {
-    value.target.first.audio = true;
-    value.target.first.acceptsEffects = false;
-    value.target.first.type = "audio";
-    value.target.first.typeLabel = "Audio";
-  }
-  return value;
-}
-for (const name of cases)
-  test(`spec §3: ${name} six-op tree, native validator and AX snapshot`, async () => {
-    const f = fixture(state(name)),
-      p = new Probe();
-    await f.session.start();
-    try {
-      await p.render(<InspectorPanel session={f.session} />);
-      let native = undefined;
-      if (name === "drop")
-        await p.drive("inspector:content", "dragover", {
-          drag: {
-            types: ["application/x-powermove-effect"],
-            data: { type: "blur" },
-            effect: "copy",
-          },
-        });
-      if (name === "font-loading") await p.drive("value:font", "click");
-      if (name === "hover")
-        await p.drive("value:opacity:0", "pointermove", { x: 1, y: 1 });
-      if (name === "focus") await p.drive("value:opacity:0", "focus");
-      if (name === "editing")
-        native = p
-          .native(
-            { control: { type: "focus", id: "value:opacity:0" } },
-            { control: { type: "input", id: "value:opacity:0", text: "*2" } },
-          )
-          .at(-1)?.edits;
-      if (name === "scrubbing")
-        native = p
-          .native(
-            { scrub: { type: "begin", id: "value:opacity:0", x: 0, y: 0 } },
-            { scrub: { type: "sample", x: 20, y: 0 } },
-          )
-          .at(-1)?.edits;
-      expect(p.result.accepted).toBe(true);
-      expect(p.result.diagnostics).toEqual([]);
-      expect(p.result.wireDiagnostics).toEqual([]);
-      expect(p.result.accessibility).toHaveLength(
-        Object.keys(p.result.nodes).length,
-      );
-      // useId's prefix depends on the Preact root counter, not authored identity.
-      const normalized = JSON.parse(
-        JSON.stringify({
-          ops: p.commits.flatMap((c) => c.ops),
-          tree: p.result.nodes,
-          ax: p.result.accessibility,
-          focus: p.result.focusOrder,
-          native,
-          requests: f.native,
-        }).replace(/P\d+-\d+/g, "generated-label"),
-      );
-      expect(
-        [
-          "ops",
-          ...normalized.ops.map((op: unknown) => JSON.stringify(op)),
-          "tree",
-          ...Object.values(normalized.tree).map((node) => JSON.stringify(node)),
-          "accessibility",
-          ...normalized.ax.map((node: unknown) => JSON.stringify(node)),
-          JSON.stringify({
-            focus: normalized.focus,
-            native: normalized.native,
-            requests: normalized.requests,
-          }),
-        ].join("\n"),
-      ).toMatchSnapshot();
-    } finally {
-      await p.dispose();
-      await f.session.dispose();
-    }
   });
+  expect(changes(usual, locked)).toEqual([
+    '~ Button "Add Effect" disabled',
+    "+ (Locked layers can’t be edited.)",
+    ...changed(align("composition", " disabled")),
+    '+ Group "Opacity" (Locked layers can’t be edited.)',
+    '~ Button "Keyframe, Opacity" = "not animated" disabled',
+    '~ NumberInput "Opacity" = "100 percent" disabled',
+  ]);
+  expect(locked.tabStops).toEqual(["Transform"]);
+});
+
+test("an audio layer has nothing to align and takes no effects", async () => {
+  const audio = await show((value) => {
+    if (value.target.kind !== "layers") throw new Error("expected layers");
+    Object.assign(value.target.first, {
+      audio: true,
+      acceptsEffects: false,
+      type: "audio",
+      typeLabel: "Audio",
+    });
+  });
+  expect(audio.lines).toEqual([
+    'Group "Properties"',
+    'Heading "Headline, audio layer"',
+    '"Headline"',
+    '"· Audio"',
+    'DisclosureTriangle "Transform" open',
+    'Button "Keyframe, Opacity" = "not animated"',
+    '"Opacity"',
+    'NumberInput "Opacity" = "100 percent"',
+  ]);
+});
+
+test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
+  [
+    "an animated value",
+    (_, row) => (row.animation = "animated"),
+    ['~ Button "Keyframe, Opacity" = "animated"'],
+  ],
+  [
+    "a keyframe under the playhead",
+    (_, row) => (row.animation = "key-at-playhead"),
+    ['~ Button "Keyframe, Opacity" = "keyframe at playhead"'],
+  ],
+  [
+    "a value driven by an expression",
+    (_, row) =>
+      (row.expression = {
+        binding: binding("expr"),
+        source: "time * 2",
+        error: null,
+      }),
+    ['+ TextInput "Expression for Opacity" = "time * 2"'],
+  ],
+  [
+    "a value that cannot be edited now",
+    (_, row) => (row.disabled = true),
+    [
+      '~ Button "Keyframe, Opacity" = "not animated" disabled',
+      '~ NumberInput "Opacity" = "100 percent" disabled',
+    ],
+  ],
+  [
+    "a value that was not a number",
+    (_, row) => (row.error = { kind: "number" }),
+    ['+ Status "Enter a number."'],
+  ],
+  [
+    "a closed section",
+    (value) => (value.sections[0].collapsed = true),
+    [
+      '- Button "Keyframe, Opacity"',
+      '- "Opacity"',
+      '- NumberInput "Opacity"',
+      '~ DisclosureTriangle "Transform" closed',
+    ],
+  ],
+  ["playback leaves the fields as they are", (v) => (v.playing = true), []],
+])("%s", async (_, change, expected) => {
+  expect(changes(usual, await show(change))).toEqual(expected);
+});
+
+test("an expression stands under the value it drives", async () => {
+  const { lines } = await show((_, row) => {
+    row.expression = { binding: binding("expr"), source: "t", error: null };
+  });
+  expect(lines.slice(-2)).toEqual([
+    'NumberInput "Opacity" = "100 percent"',
+    'TextInput "Expression for Opacity" = "t"',
+  ]);
+});
+
+test("pointing at a field, or focusing it, rewrites nothing: the system draws both", async () => {
+  for (const type of ["pointermove", "focus"])
+    expect(
+      changes(
+        usual,
+        await show(undefined, (p) => p.drive("value:opacity:0", type)),
+      ),
+    ).toEqual([]);
+});
+
+test("an effect dragged over the panel lights it up", async () => {
+  const over = await show(undefined, (p) =>
+    p.drive("inspector:content", "dragover", {
+      drag: {
+        types: ["application/x-powermove-effect"],
+        data: { type: "blur" },
+        effect: "copy",
+      },
+    }),
+  );
+  expect(usual.props("inspector:content")?.state).toMatchObject({
+    drop: false,
+  });
+  expect(over.props("inspector:content")).toMatchObject({
+    state: { drop: true },
+    style: { background: { token: "colors.accent_wash" } },
+  });
+});
+
+test("the font button asks for the native font menu while fonts load", async () => {
+  const font = await show(
+    (value) => {
+      value.sections[0].rows = [
+        {
+          id: "font",
+          label: "Font",
+          control: {
+            kind: "font",
+            options: [],
+            value: "",
+            binding: binding("font"),
+          },
+        },
+      ];
+    },
+    (p) => p.drive("value:font", "click"),
+  );
+  expect(font.lines.at(-1)).toBe('Button "Font"');
+  expect(font.requests).toEqual([
+    { type: "font-menu", row: "font", anchor: expect.any(Number), current: "" },
+  ]);
+});
+
+test("typing in a number writes nothing yet; scrubbing it writes at once", async () => {
+  const id = "value:opacity:0";
+  await show(undefined, (p) => {
+    const edits = (...requests: Json[]) => p.native(...requests).at(-1)?.edits;
+    expect(
+      edits(
+        { control: { type: "focus", id } },
+        { control: { type: "input", id, text: "*2" } },
+      ),
+    ).toEqual([]);
+    expect(
+      edits(
+        { scrub: { type: "begin", id, x: 0, y: 0 } },
+        { scrub: { type: "sample", x: 20, y: 0 } },
+      ),
+    ).toEqual([
+      { type: "begin", binding: "opacity" },
+      { type: "write", binding: "opacity", value: 110 },
+    ]);
+  });
+});
 
 test("Camera headings show the layer type when it adds context", async () => {
   for (const name of ["Camera", "Main Cam"]) {
@@ -620,7 +761,7 @@ test("60000 selection renders the same bounded rows and preserves stable IDs on 
     await p.render(<InspectorPanel session={f.session} />);
     const count = Object.keys(p.result.nodes).length,
       id = p.node("value:opacity:0").id;
-    f.model.value = state("60000-selected");
+    several(60_000)(f.model.value, f.model.value.sections[0].rows[0]);
     f.publish();
     await f.session.settled();
     await p.flush();
@@ -667,6 +808,128 @@ test("the Time section's three actions send their section actions", async () => 
     expect(p.named("Freeze Frame").id).toBe(
       p.node("section-action:time:freeze-frame").id,
     );
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
+test("Stagger edits the curve directly without displaying coordinate fields", async () => {
+  const s = snapshot();
+  const values = [0.25, 0.75, 0.68, 1];
+  const coordinates = ["X1", "Y1", "X2", "Y2"].map((label, i) => {
+    const row = numberRow("ta.a.bezier" + label, label);
+    if (row.control.kind === "number") row.control.axes[0].value = values[i];
+    return row;
+  });
+  s.sections = [{
+    id: "animators", title: "Text Animators", collapsed: false, rows: [],
+    animators: [{id:"a", name:"Stagger", rows:[
+      {id:"animator.a.easing", label:"Ease", control:{kind:"choice", binding:binding("ease"),
+        value:"customBezier",options:[{v:"customBezier",label:"Custom Bézier"}]}},
+      ...coordinates, numberRow("ta.a.amount", "Amount"), numberRow("ta.a.appear", "Appear")
+    ]}]
+  }];
+  const f = fixture(s), p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    const id = "animator-curve:a";
+    expect(p.node(id).props.value).toEqual(values);
+    expect(p.node("value:ta.a.appear:0")).toBeDefined();
+    expect(() => p.named("Coordinates")).toThrow();
+    for (const coordinate of coordinates)
+      expect(() => p.node(`value:${coordinate.id}:0`)).toThrow();
+    const next = [0.55, -0.1, 0.68, 1];
+    await p.drive(id, "input", {value: next});
+    expect(p.node(id).props.value).toEqual(next);
+    expect(f.model.intents).toEqual([]);
+    await p.drive(id, "change", {value: next});
+    expect(f.model.intents).toEqual([{type:"stagger-curve",row:"animator.a.easing",handle:"ease",curve:next}]);
+    await p.drive("reset-curve:a", "click");
+    expect(f.model.intents.at(-1)).toMatchObject({
+      type: "stagger-curve", curve: [0.33, 1, 0.68, 1],
+    });
+    await p.drive(p.named("More options").id, "click");
+    expect(p.node("value:ta.a.amount:0")).toBeDefined();
+    await p.drive(p.named("Stagger").id, "click");
+    expect(() => p.node(id)).toThrow();
+    expect(p.named("Remove Stagger")).toBeDefined();
+    expect(f.errors).toEqual([]);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
+test("Custom Spring previews Bounce and Speed and edits the existing tracks only on commit", async () => {
+  const s = snapshot();
+  const settings = [
+    ["springStiffness", 100], ["springDamping", 10], ["springMass", 1], ["duration", 0.6],
+  ] as const;
+  const rows = settings.map(([key, value]) => {
+    const row = numberRow("ta.a." + key, key);
+    if (row.control.kind === "number") row.control.axes[0].value = value;
+    return row;
+  });
+  s.sections = [{
+    id: "animators", title: "Text Animators", collapsed: false, rows: [],
+    animators: [{ id: "a", name: "Spring", rows: [
+      { id: "animator.a.easing", label: "Ease", control: {
+        kind: "choice", binding: binding("ease"), value: "customSpring",
+        options: [{ v: "customSpring", label: "Custom Spring" }],
+      } },
+      ...rows,
+    ] }],
+  }];
+  const f = fixture(s), p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    const graph = () => p.node("spring-graph:ta.a.springDamping").props.metadata;
+    const bounce = "spring-bounce:ta.a.springDamping";
+    const speed = "spring-speed:ta.a.duration";
+    expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.6] });
+    expect(p.node(speed).props.value).toBe(1);
+    expect(() => p.node("animator-curve:a")).toThrow();
+    for (const row of rows) expect(() => p.node(`value:${row.id}:0`)).toThrow();
+    await p.drive(bounce, "input", { value: "0" });
+    expect(graph()).toEqual({ springGraph: [100, 20, 1, 0.6] });
+    await p.drive(bounce, "input", { value: "50.3" });
+    expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.6] });
+    await p.drive(speed, "input", { value: "2" });
+    expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.3] });
+    expect(f.model.intents).toEqual([]);
+    await p.drive(speed, "change", { value: 2 });
+    await p.drive(bounce, "change", { value: 0 });
+    expect(f.model.intents).toEqual([
+      { type: "set-value", row: "ta.a.duration", value: 0.3 },
+      { type: "set-value", row: "ta.a.springDamping", value: 20 },
+    ]);
+    const plot = "spring-graph:ta.a.springDamping";
+    const press = () => p.drive(plot, "pointerdown", { button: 0, x: 150, y: 60 });
+    await press();
+    await p.drive(plot, "pointermove", { x: 145, y: 40 });
+    expect(Number(p.node(bounce).props.value)).toBeCloseTo(70.25);
+    expect(f.model.intents).toHaveLength(2);
+    await p.drive(plot, "pointercancel");
+    expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.6] });
+    await press();
+    await p.drive(plot, "pointermove", { x: 140, y: 40 });
+    await p.drive(plot, "pointerup", { x: 65, y: 40 });
+    expect(f.model.intents).toHaveLength(3);
+    expect(f.model.intents.at(-1)).toMatchObject({ row: "ta.a.springDamping" });
+    await press();
+    await p.drive(plot, "pointermove", { x: 60, y: 55 });
+    expect(p.node(speed).props.value).toBe(2);
+    await p.drive(plot, "pointerup", { x: 60, y: 55 });
+    expect(f.model.intents).toHaveLength(4);
+    expect(f.model.intents.at(-1)).toMatchObject({ row: "ta.a.duration", value: 0.3 });
+    await p.drive("spring-key:ta.a.springDamping", "click");
+    expect(f.model.intents.at(-1)).toMatchObject({ type: "key", row: "ta.a.springDamping" });
+    await p.drive(p.named("More options").id, "click");
+    for (const row of rows) expect(p.node(`value:${row.id}:0`).props.binding).toBe(row.id);
+    expect(f.errors).toEqual([]);
   } finally {
     await p.dispose();
     await f.session.dispose();

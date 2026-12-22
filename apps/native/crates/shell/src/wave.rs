@@ -122,10 +122,6 @@ impl WaveState {
     pub fn on_finish(&mut self, callback: impl FnMut(bool, &mut App) + 'static) {
         self.on_finish = Some(Box::new(callback));
     }
-    pub fn set_reduced_motion(&mut self, motion: ReducedMotion, window: &mut Window) {
-        self.reduced_motion = motion;
-        window.refresh();
-    }
     pub fn set_style(
         &mut self,
         style: WaveStyle,
@@ -237,12 +233,6 @@ impl WaveState {
             self.renderer = Some(made?);
         }
         Ok(self.renderer.as_mut().unwrap())
-    }
-    /// `prepare` from inside a render: both children are pictured on the
-    /// next paint, before the run that needs them.
-    pub fn prepare_now(&mut self) {
-        self.release();
-        self.prepare = true;
     }
     /// Captures both children on the next paint, even while idle.
     pub fn prepare(&mut self, window: &mut Window) {

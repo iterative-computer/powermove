@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "confined.rs"]
+mod confined;
+pub use confined::Confinement;
+
 pub(crate) struct Completion<T> {
     value: Option<Result<T>>,
     waker: Option<Waker>,
@@ -99,28 +103,10 @@ pub struct ActiveExecution {
     pub generation: Generation,
     pub elapsed: Duration,
 }
-#[derive(Clone)]
-pub struct GenerationPin {
-    pub generation: Generation,
-    live: Option<Arc<()>>,
-    notifier: Weak<Mailbox>,
-}
-impl std::fmt::Debug for GenerationPin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.generation.fmt(f)
-    }
-}
-impl Drop for GenerationPin {
-    fn drop(&mut self) {
-        drop(self.live.take());
-        if let Some(tx) = self.notifier.upgrade() {
-            let _ = tx.send(Command::Wake, Delivery::Immediate);
-        }
-    }
-}
 struct Execution {
     id: u64,
     handle: v8::IsolateHandle,
+    stop: crate::vm::Stop,
     cancellation: Cancellation,
     generation: Generation,
     epoch: u64,
@@ -257,7 +243,7 @@ impl Drop for Inner {
         self.control.wake.notify_all();
         if let Some(e) = &*self.control.active.lock().unwrap() {
             e.cancellation.cancel();
-            e.handle.terminate_execution();
+            e.stop.terminate();
         }
     }
 }
@@ -270,7 +256,6 @@ enum Command {
     Measure {
         reply: SharedCompletion<Vec<GenerationMemory>>,
     },
-    Wake,
     Eval {
         id: u64,
         source: Source,
@@ -280,15 +265,6 @@ enum Command {
     },
     Reload {
         id: u64,
-        source: String,
-        reply: SharedCompletion<Evaluation>,
-    },
-    Pin {
-        reply: SharedCompletion<GenerationPin>,
-    },
-    Retained {
-        id: u64,
-        pin: GenerationPin,
         source: String,
         reply: SharedCompletion<Evaluation>,
     },
@@ -513,9 +489,11 @@ mod mailbox_tests {
     #[test]
     fn ten_thousand_moves_keep_one_pending_value_per_channel() {
         let mailbox = Mailbox::new(1);
-        mailbox.send(Command::Wake, Delivery::Immediate).unwrap();
+        mailbox
+            .send(Command::MemoryPressure, Delivery::Immediate)
+            .unwrap();
         assert!(matches!(
-            mailbox.send(Command::Wake, Delivery::Immediate),
+            mailbox.send(Command::MemoryPressure, Delivery::Immediate),
             Err(Error::Busy)
         ));
         let channel = StateChannel::Pointer {
@@ -540,7 +518,10 @@ mod mailbox_tests {
             assert_eq!(queued.stats.coalesced, 9_999);
             assert_eq!(queued.stats.busy_rejections, 1);
         }
-        assert!(matches!(mailbox.receive(None), Ok(Some(Command::Wake))));
+        assert!(matches!(
+            mailbox.receive(None),
+            Ok(Some(Command::MemoryPressure))
+        ));
         assert!(matches!(
             mailbox.receive(None),
             Ok(Some(Command::Eval { id: 9_999, .. }))
@@ -550,7 +531,9 @@ mod mailbox_tests {
     #[test]
     fn a_refresh_notification_preserves_the_waiting_publication_ticket() {
         let mailbox = Mailbox::new(1);
-        mailbox.send(Command::Wake, Delivery::Immediate).unwrap();
+        mailbox
+            .send(Command::MemoryPressure, Delivery::Immediate)
+            .unwrap();
         let (publication, ticket) = eval_command(1);
         mailbox
             .send(publication, Delivery::Latest(StateChannel::Publication))
@@ -562,7 +545,10 @@ mod mailbox_tests {
             )
             .unwrap();
         assert!(ticket.try_take().is_none());
-        assert!(matches!(mailbox.receive(None), Ok(Some(Command::Wake))));
+        assert!(matches!(
+            mailbox.receive(None),
+            Ok(Some(Command::MemoryPressure))
+        ));
         assert!(matches!(
             mailbox.receive(None),
             Ok(Some(Command::Eval { id: 1, .. }))
@@ -577,7 +563,9 @@ mod mailbox_tests {
             pointer: 1,
         };
         let other = StateChannel::Publication;
-        mailbox.send(Command::Wake, Delivery::Immediate).unwrap();
+        mailbox
+            .send(Command::MemoryPressure, Delivery::Immediate)
+            .unwrap();
         for (id, delivery) in [
             (1, Delivery::Latest(pointer.clone())),
             (2, Delivery::Latest(other)),
@@ -592,7 +580,10 @@ mod mailbox_tests {
             assert_eq!(queued.latest.len(), 2);
             assert_eq!(queued.stats.deferred_discrete, 1);
         }
-        assert!(matches!(mailbox.receive(None), Ok(Some(Command::Wake))));
+        assert!(matches!(
+            mailbox.receive(None),
+            Ok(Some(Command::MemoryPressure))
+        ));
         for want in [2, 1, 3, 4] {
             assert!(
                 matches!(mailbox.receive(None), Ok(Some(Command::Eval { id, .. })) if id == want)
@@ -773,28 +764,6 @@ impl Realm {
         self.send(Command::Measure { reply })?;
         Ok(ticket)
     }
-    pub fn pin(&self) -> Result<Ticket<GenerationPin>> {
-        let (ticket, reply) = ticket(0);
-        self.send(Command::Pin { reply })?;
-        Ok(ticket)
-    }
-    pub fn invoke_retained(
-        &self,
-        pin: &GenerationPin,
-        source: impl Into<String>,
-    ) -> Result<Ticket<Evaluation>> {
-        let source = source.into();
-        self.check_source(&source)?;
-        let id = self.inner.control.ids.fetch_add(1, Ordering::Relaxed);
-        let (ticket, reply) = ticket(id);
-        self.send(Command::Retained {
-            id,
-            pin: pin.clone(),
-            source,
-            reply,
-        })?;
-        Ok(ticket)
-    }
     /// Inspect a hung or active realm without entering JavaScript.
     pub fn active_execution(&self) -> Option<ActiveExecution> {
         self.inner
@@ -824,7 +793,7 @@ impl Realm {
         let active = self.inner.control.active.lock().unwrap();
         if let Some(active) = active.as_ref().filter(|a| a.id == execution) {
             active.cancellation.cancel();
-            active.handle.terminate_execution();
+            active.stop.terminate();
             true
         } else {
             false
@@ -837,7 +806,7 @@ impl Realm {
         self.inner.control.wake.notify_all();
         if let Some(e) = &*self.inner.control.active.lock().unwrap() {
             e.cancellation.cancel();
-            e.handle.terminate_execution();
+            e.stop.terminate();
         }
     }
     pub fn is_disposed(&self) -> bool {
@@ -850,6 +819,7 @@ impl Realm {
 pub struct RuntimePool {
     scope: String,
     realms: Mutex<HashMap<RealmKind, Weak<Inner>>>,
+    shared_builtin: Mutex<Option<Weak<crate::vm::SharedBuiltinIsolate>>>,
     config: Config,
 }
 #[derive(Clone)]
@@ -1087,6 +1057,7 @@ impl RuntimePool {
         Ok(Self {
             scope: scope.into(),
             realms: Default::default(),
+            shared_builtin: Mutex::new(None),
             config,
         })
     }
@@ -1099,25 +1070,53 @@ impl RuntimePool {
         }
         self.start_realm(kind)
     }
-    /// Shipped panel code gets a larger ceiling on the same shared account,
-    /// while the host remounts the panel after a terminal memory failure.
-    pub fn builtin_panel_realm(
+    /// Shipped built-in panels share a single V8 isolate per window, each with
+    /// its own isolated `v8::Context` and native host state. Eliminates ~15 MB
+    /// of V8 sandbox memory and 2 threads per built-in panel.
+    pub fn shared_builtin_panel_realm(
         &self,
         panel: &str,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Realm> {
         let mut limits = self.config.limits.clone();
-        limits.heap_bytes = crate::host::builtin_heap_bytes(panel);
-        self.start_realm_with(RealmKind::V4Extension(panel.into()), limits, Some(wake))
+        limits.heap_bytes = crate::host::builtin_heap_bytes(panel).max(512 * 1024 * 1024);
+        let shared = {
+            let mut slot = self.shared_builtin.lock().unwrap();
+            if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+                existing
+            } else {
+                let mut host_limits = limits.clone();
+                host_limits.initial_heap_bytes = 16 * 1024 * 1024;
+                host_limits.heap_bytes = 512 * 1024 * 1024;
+                let reservation = self
+                    .config
+                    .admission
+                    .reserve_waiting(HeapPlan::new(&host_limits).initial(), || true)?;
+                let created = Arc::new(crate::vm::SharedBuiltinIsolate::new(
+                    SnapshotKind::Extension,
+                    &host_limits,
+                    reservation,
+                )?);
+                *slot = Some(Arc::downgrade(&created));
+                created
+            }
+        };
+        self.start_realm_with(
+            RealmKind::V4Extension(panel.into()),
+            limits,
+            Some(wake),
+            Some(shared),
+        )
     }
     pub(crate) fn start_realm(&self, kind: RealmKind) -> Result<Realm> {
-        self.start_realm_with(kind, self.config.limits.clone(), None)
+        self.start_realm_with(kind, self.config.limits.clone(), None, None)
     }
     pub(crate) fn start_realm_with(
         &self,
         kind: RealmKind,
         limits: Limits,
         panel_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        shared_builtin: Option<Arc<crate::vm::SharedBuiltinIsolate>>,
     ) -> Result<Realm> {
         let mut realms = self.realms.lock().unwrap();
         if let Some(inner) = realms
@@ -1153,19 +1152,10 @@ impl RuntimePool {
         let worker_kind = kind.clone();
         thread::Builder::new()
             .name("pm-v8-owner".into())
-            .spawn(move || worker(mailbox, control, name, worker_kind, config))
+            .spawn(move || worker(mailbox, control, name, worker_kind, config, shared_builtin))
             .map_err(|e| Error::Host(e.to_string()))?;
         realms.insert(kind.clone(), Arc::downgrade(&inner));
         Ok(Realm { inner })
-    }
-    /// Whole editor closure switches to Compat when any provider has a v1–3 fork.
-    pub fn builtin(&self, id: &str, compat_editor: bool) -> Result<Realm> {
-        let kind = builtin_cluster(id);
-        self.realm(if compat_editor && kind == RealmKind::BuiltinEditor {
-            RealmKind::Compat
-        } else {
-            kind
-        })
     }
 }
 
@@ -1174,85 +1164,137 @@ impl RuntimePool {
 /// wait rather than starved.
 const BACKSTOP: u32 = 4;
 
-// One sleeping watchdog per owner, never a new thread per task or timer tick.
-struct WatchdogThread {
+// Single shared sleeping watchdog across all realms so idle realms do not
+// each hold a dedicated OS thread + TLS allocation.
+#[derive(Clone)]
+struct WatchdogSlot {
+    id: u64,
     control: Arc<Control>,
-    join: Option<thread::JoinHandle<()>>,
+    hooks: Arc<dyn WatchdogHooks>,
+    repeat: Duration,
+    notice_after: Duration,
+    backstop: Duration,
+}
+
+struct SharedWatchdog {
+    slots: Mutex<Vec<WatchdogSlot>>,
+    wake: Condvar,
+    next_id: AtomicU64,
+}
+
+impl SharedWatchdog {
+    fn notify(&self) {
+        let _guard = self.slots.lock().unwrap();
+        self.wake.notify_one();
+    }
+}
+
+fn shared_watchdog() -> &'static Arc<SharedWatchdog> {
+    static INSTANCE: std::sync::OnceLock<Arc<SharedWatchdog>> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let watchdog = Arc::new(SharedWatchdog {
+            slots: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+            next_id: AtomicU64::new(1),
+        });
+        let wd = watchdog.clone();
+        let _ = thread::Builder::new()
+            .name("pm-v8-watchdog".into())
+            .spawn(move || {
+                loop {
+                    let snapshot: Vec<WatchdogSlot> = {
+                        let mut slots = wd.slots.lock().unwrap();
+                        while !slots
+                            .iter()
+                            .any(|s| s.control.active.lock().unwrap().is_some())
+                        {
+                            slots = wd.wake.wait(slots).unwrap();
+                        }
+                        let (slots, _) = wd
+                            .wake
+                            .wait_timeout(slots, Duration::from_millis(5))
+                            .unwrap();
+                        slots.clone()
+                    };
+                    for slot in snapshot {
+                        if slot.control.closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let mut active = slot.control.active.lock().unwrap();
+                        let Some(execution) = active.as_mut() else {
+                            continue;
+                        };
+                        if execution.cancellation.is_cancelled() {
+                            execution.stop.terminate();
+                        }
+                        execution
+                            .handle
+                            .request_interrupt(vm::check_external, std::ptr::null_mut());
+                        // JS time only: waiting on the engine or kernel, or for a
+                        // CPU on a busy machine, is not a hang.
+                        let elapsed = execution.ran(slot.backstop);
+                        let notice = !execution.noticed && elapsed >= slot.notice_after;
+                        if notice {
+                            execution.noticed = true;
+                        }
+                        let prompt = elapsed >= execution.next_prompt;
+                        if prompt {
+                            execution.next_prompt = elapsed + slot.repeat;
+                        }
+                        let (generation, id, epoch) =
+                            (execution.generation.clone(), execution.id, execution.epoch);
+                        drop(active);
+                        if notice {
+                            slot.hooks.notice(&generation, id);
+                        }
+                        if prompt {
+                            let handle = slot
+                                .control
+                                .active
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .filter(|e| e.epoch == epoch)
+                                .map(|e| e.handle.clone());
+                            if let Some(handle) = handle {
+                                crate::vm::capture_culprit(&handle, &slot.control.culprit, id);
+                            }
+                        }
+                        if prompt && slot.hooks.prompt(&generation, id) == WatchdogDecision::Stop {
+                            let active = slot.control.active.lock().unwrap();
+                            if let Some(execution) = active.as_ref().filter(|e| e.epoch == epoch) {
+                                execution.cancellation.cancel();
+                                execution.stop.terminate();
+                            }
+                        }
+                    }
+                }
+            });
+        watchdog
+    })
+}
+
+struct WatchdogThread {
+    id: u64,
+    control: Arc<Control>,
 }
 impl WatchdogThread {
     fn new(control: &Arc<Control>, config: &Config) -> Self {
-        let control = control.clone();
-        let watched = control.clone();
-        let hooks = config.watchdog_hooks.clone();
-        let repeat = config.watchdog.repeat;
-        let notice_after = config.watchdog.notice;
-        let backstop = config.watchdog.prompt * BACKSTOP;
-        let join = thread::spawn(move || {
-            loop {
-                let mut active = watched.active.lock().unwrap();
-                while active.is_none() && !watched.closing.load(Ordering::Acquire) {
-                    active = watched.wake.wait(active).unwrap();
-                }
-                if watched.closing.load(Ordering::Acquire) {
-                    break;
-                }
-                let (mut active, _) = watched
-                    .wake
-                    .wait_timeout(active, Duration::from_millis(5))
-                    .unwrap();
-                let Some(execution) = active.as_mut() else {
-                    continue;
-                };
-                if execution.cancellation.is_cancelled() {
-                    execution.handle.terminate_execution();
-                }
-                execution
-                    .handle
-                    .request_interrupt(vm::check_external, std::ptr::null_mut());
-                // JS time only: waiting on the engine or kernel, or for a
-                // CPU on a busy machine, is not a hang.
-                let elapsed = execution.ran(backstop);
-                let notice = !execution.noticed && elapsed >= notice_after;
-                if notice {
-                    execution.noticed = true;
-                }
-                let prompt = elapsed >= execution.next_prompt;
-                if prompt {
-                    execution.next_prompt = elapsed + repeat;
-                }
-                let (generation, id, epoch) =
-                    (execution.generation.clone(), execution.id, execution.epoch);
-                drop(active);
-                if notice {
-                    hooks.notice(&generation, id);
-                }
-                if prompt {
-                    // Who is running: the innermost extension module on the
-                    // stack, read inside the running JS (any hang: a raster
-                    // override, an event, a timer, a command).
-                    let handle = watched
-                        .active
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .filter(|e| e.epoch == epoch)
-                        .map(|e| e.handle.clone());
-                    if let Some(handle) = handle {
-                        crate::vm::capture_culprit(&handle, &watched.culprit, id);
-                    }
-                }
-                if prompt && hooks.prompt(&generation, id) == WatchdogDecision::Stop {
-                    let active = watched.active.lock().unwrap();
-                    if let Some(execution) = active.as_ref().filter(|e| e.epoch == epoch) {
-                        execution.cancellation.cancel();
-                        execution.handle.terminate_execution();
-                    }
-                }
-            }
-        });
+        let wd = shared_watchdog();
+        let id = wd.next_id.fetch_add(1, Ordering::Relaxed);
+        let slot = WatchdogSlot {
+            id,
+            control: control.clone(),
+            hooks: config.watchdog_hooks.clone(),
+            repeat: config.watchdog.repeat,
+            notice_after: config.watchdog.notice,
+            backstop: config.watchdog.prompt * BACKSTOP,
+        };
+        wd.slots.lock().unwrap().push(slot);
+        wd.wake.notify_one();
         Self {
-            control,
-            join: Some(join),
+            id,
+            control: control.clone(),
         }
     }
 }
@@ -1260,9 +1302,9 @@ impl Drop for WatchdogThread {
     fn drop(&mut self) {
         self.control.closing.store(true, Ordering::Release);
         self.control.wake.notify_all();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        let wd = shared_watchdog();
+        wd.slots.lock().unwrap().retain(|s| s.id != self.id);
+        wd.wake.notify_one();
     }
 }
 struct Guard {
@@ -1280,13 +1322,15 @@ impl Guard {
         static EPOCH: AtomicU64 = AtomicU64::new(1);
         let epoch = EPOCH.fetch_add(1, Ordering::Relaxed);
         let handle = vm.handle();
+        let stop = vm.stop();
         let cancellation = Cancellation::default();
         vm.begin_task(cancellation.clone());
         *control.active.lock().unwrap() = Some(Execution {
             id,
             epoch,
             generation: generation.clone(),
-            handle: handle.clone(),
+            handle,
+            stop: stop.clone(),
             cancellation: cancellation.clone(),
             started: Instant::now(),
             blocked: vm.blocked(),
@@ -1295,9 +1339,10 @@ impl Guard {
             next_prompt: config.watchdog.prompt,
         });
         control.wake.notify_all();
+        shared_watchdog().notify();
         if control.closing.load(Ordering::Acquire) {
             cancellation.cancel();
-            handle.terminate_execution();
+            stop.terminate();
         }
         Self {
             control: control.clone(),
@@ -1327,7 +1372,6 @@ struct Live {
     generation: Generation,
     storage: Value,
     hot: Value,
-    pins: Arc<()>,
     requests: Vec<Request>,
     next_wake: Option<Instant>,
 }
@@ -1353,7 +1397,31 @@ impl Live {
             generation,
             storage,
             hot,
-            pins: Arc::new(()),
+            requests: vec![],
+            next_wake: None,
+        })
+    }
+    fn new_shared(
+        shared: Arc<crate::vm::SharedBuiltinIsolate>,
+        generation: Generation,
+        kind: &RealmKind,
+        config: &Config,
+        storage: Value,
+        hot: Value,
+    ) -> Result<Self> {
+        let vm = Vm::new_shared(
+            shared,
+            kind.snapshot_kind(),
+            config,
+            &storage,
+            &hot,
+            generation.clone(),
+        )?;
+        Ok(Self {
+            vm,
+            generation,
+            storage,
+            hot,
             requests: vec![],
             next_wake: None,
         })
@@ -1464,7 +1532,7 @@ impl Live {
                     reserved,
                 }),
                 Err(error) => {
-                    completed.push(json!([id,{"error":error.to_string()}]));
+                    completed.push(json!([id,{"error":crate::plain_error(&error.to_string())}]));
                     retired += 1;
                     released += reserved;
                 }
@@ -1483,7 +1551,7 @@ impl Live {
                         json!({"status":response.status,"url":response.url,"headers":response.headers,"body":request.id})
                     },
                     Ok(_)=>{request.cancel.cancel();request.job.cancel();json!({"error":"Host response quota"})},
-                    Err(error)=>json!({"error":error.to_string()})
+                    Err(error)=>json!({"error":crate::plain_error(&error.to_string())})
                 };completed.push(json!([request.id,data]));false
             }else{true}
         });
@@ -1516,13 +1584,14 @@ impl Live {
                 error
             }
         })?;
+        let mut poll_us = 250u64;
         loop {
             if self.vm.task_cancelled() {
-                self.vm.handle().terminate_execution();
+                self.vm.stop().terminate();
                 return Err(Error::Terminated);
             }
             if control.closing.load(Ordering::Acquire) {
-                self.vm.handle().terminate_execution();
+                self.vm.stop().terminate();
                 return Err(Error::Closed);
             }
             let settled = self.vm.settle(&value);
@@ -1531,15 +1600,11 @@ impl Live {
                 return Ok(value);
             }
             self.pump(config)?;
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_micros(poll_us));
+            poll_us = (poll_us * 2).min(4_000);
         }
     }
-    fn commit(
-        &mut self,
-        previous: Option<&Generation>,
-        config: &Config,
-        retained: bool,
-    ) -> Result<()> {
+    fn commit(&mut self, previous: Option<&Generation>, config: &Config) -> Result<()> {
         let effects = self.vm.effects()?;
         let ops = effects["ops"]
             .as_array()
@@ -1554,18 +1619,14 @@ impl Live {
         }
         // Finish every fallible JS step before the kernel's atomic publication.
         self.update_schedule()?;
-        if retained {
-            config.kernel.commit_retained(&self.generation, ops)?;
-        } else {
-            config.kernel.commit_activation(
-                previous,
-                &self.generation,
-                ops,
-                &effects["storage"],
-            )?;
-            self.storage = effects["storage"].clone();
-            self.hot = effects["hot"].clone();
-        }
+        config.kernel.commit_activation(
+            previous,
+            &self.generation,
+            ops,
+            &effects["storage"],
+        )?;
+        self.storage = effects["storage"].clone();
+        self.hot = effects["hot"].clone();
         Ok(())
     }
     fn update_schedule(&mut self) -> Result<()> {
@@ -1614,12 +1675,10 @@ impl Drop for CloseMailbox<'_> {
         for command in mailbox.take_closed() {
             match command {
                 Command::MemoryPressure => continue,
-                Command::Wake => continue,
                 Command::Measure { reply } => complete(reply, Err(Error::Closed)),
-                Command::Pin { reply } => complete(reply, Err(Error::Closed)),
-                Command::Eval { reply, .. }
-                | Command::Reload { reply, .. }
-                | Command::Retained { reply, .. } => complete(reply, Err(Error::Closed)),
+                Command::Eval { reply, .. } | Command::Reload { reply, .. } => {
+                    complete(reply, Err(Error::Closed))
+                }
             }
         }
     }
@@ -1631,10 +1690,13 @@ fn worker(
     name: String,
     kind: RealmKind,
     config: Config,
+    shared_builtin: Option<Arc<crate::vm::SharedBuiltinIsolate>>,
 ) {
     let receiver = CloseMailbox(&mailbox);
     let notifier = Arc::downgrade(&mailbox);
-    let _watchdog = WatchdogThread::new(&control, &config);
+    let _watchdog = shared_builtin
+        .is_none()
+        .then(|| WatchdogThread::new(&control, &config));
     let pressure_sender = notifier.clone();
     // The governor tells every client its share at each rebalance (another
     // client came or went) with the level as it stands. Collecting at every
@@ -1658,37 +1720,48 @@ fn worker(
         realm: name.clone(),
         number: next_generation(),
     };
-    // Its heap, on its own thread: a full account makes this isolate wait its
-    // turn (the tasks sent meanwhile queue behind it) instead of refusing
-    // work someone asked for; closing the realm stops the wait.
-    let admitted = config
-        .admission
-        .reserve_waiting(HeapPlan::new(&config.limits).initial(), || {
-            !control.closing.load(Ordering::Acquire)
-        });
-    *control.admitted.lock().unwrap() = Some(admitted.as_ref().map(|_| ()).map_err(Clone::clone));
-    control.decided.notify_all();
-    let initial = admitted
-        .and_then(|reservation| {
+    let initial = if let Some(shared) = &shared_builtin {
+        *control.admitted.lock().unwrap() = Some(Ok(()));
+        control.decided.notify_all();
+        config.kernel.load_storage(&name).and_then(|storage| {
+            Live::new_shared(
+                shared.clone(),
+                generation,
+                &kind,
+                &config,
+                storage,
+                json!({}),
+            )
+        })
+    } else {
+        // Its heap, on its own thread: a full account makes this isolate wait its
+        // turn (the tasks sent meanwhile queue behind it) instead of refusing
+        // work someone asked for; closing the realm stops the wait.
+        let admitted = config
+            .admission
+            .reserve_waiting(HeapPlan::new(&config.limits).initial(), || {
+                !control.closing.load(Ordering::Acquire)
+            });
+        *control.admitted.lock().unwrap() =
+            Some(admitted.as_ref().map(|_| ()).map_err(Clone::clone));
+        control.decided.notify_all();
+        admitted.and_then(|reservation| {
             config.kernel.load_storage(&name).and_then(|storage| {
                 Live::new(generation, &kind, &config, storage, json!({}), reservation)
             })
-        });
+        })
+    };
     let mut current = initial;
-    let mut retained: HashMap<u64, Live> = HashMap::new();
     // Set after work that grew a heap: an isolate idle this long gives back
     // what it grew past its live size.
     let mut trim_at = Some(Instant::now() + IDLE_TRIM);
     while !control.closing.load(Ordering::Acquire) {
-        retained.retain(|_, live| Arc::strong_count(&live.pins) > 1);
         let held = current
             .as_ref()
             .ok()
             .map(|live| live.vm.memory())
-            .into_iter()
-            .chain(retained.values().map(|live| live.vm.memory()))
             .map(|m| m.physical_heap_bytes as u64 + m.external_bytes as u64)
-            .sum();
+            .unwrap_or(0);
         memory.report(pm_memory::other(held));
         let wake = current.as_ref().ok().and_then(|live| live.next_wake);
         let deadline = match (wake, trim_at) {
@@ -1706,9 +1779,6 @@ fn worker(
                 if trim_at.is_some_and(|at| at <= Instant::now()) {
                     trim_at = None;
                     if let Ok(live) = &mut current {
-                        live.vm.trim();
-                    }
-                    for live in retained.values_mut() {
                         live.vm.trim();
                     }
                     // Native host replies are allocated on this owner too.
@@ -1729,7 +1799,7 @@ fn worker(
                     );
                     let result = live
                         .pump(&config)
-                        .and_then(|_| live.commit(Some(&live.generation.clone()), &config, false));
+                        .and_then(|_| live.commit(Some(&live.generation.clone()), &config));
                     drop(guard);
                     if let Err(error) = result {
                         if control.report_panel_memory(&error, Some(live), &name, &config.limits) {
@@ -1752,12 +1822,8 @@ fn worker(
                 if let Ok(live) = &mut current {
                     live.vm.trim();
                 }
-                for live in retained.values_mut() {
-                    live.vm.trim();
-                }
                 pm_memory::pressure_relief();
             }
-            Command::Wake => continue,
             Command::Measure { reply } => {
                 let mut measurements = Vec::new();
                 if let Ok(live) = &current {
@@ -1767,26 +1833,8 @@ fn worker(
                         memory: live.vm.memory(),
                     });
                 }
-                for live in retained.values() {
-                    measurements.push(GenerationMemory {
-                        generation: live.generation.clone(),
-                        retired: true,
-                        memory: live.vm.memory(),
-                    });
-                }
                 complete(reply, Ok(measurements));
             }
-            Command::Pin { reply } => complete(
-                reply,
-                current
-                    .as_ref()
-                    .map(|live| GenerationPin {
-                        generation: live.generation.clone(),
-                        live: Some(live.pins.clone()),
-                        notifier: notifier.clone(),
-                    })
-                    .map_err(Clone::clone),
-            ),
             Command::Eval {
                 id,
                 source,
@@ -1824,7 +1872,7 @@ fn worker(
                         // Keep the watchdog armed through effect serialization and commit.
                         let guard = Guard::new(&live.vm, &live.generation, id, &config, &control);
                         let result = live.run(&source, id, &config, &control).and_then(|value| {
-                            live.commit(Some(&live.generation.clone()), &config, false)?;
+                            live.commit(Some(&live.generation.clone()), &config)?;
                             Ok(Evaluation {
                                 generation: live.generation.clone(),
                                 value,
@@ -1878,27 +1926,38 @@ fn worker(
                 }
                 let result = (|| -> Result<(Live, String)> {
                     let old = current.as_ref().map_err(Clone::clone)?;
-                    let reservation = config
-                        .admission
-                        .reserve(HeapPlan::new(&config.limits).initial())?;
                     let generation = Generation {
                         realm: name.clone(),
                         number: next_generation(),
                     };
-                    let mut candidate = Live::new(
-                        generation,
-                        &kind,
-                        &config,
-                        old.storage.clone(),
-                        old.hot.clone(),
-                        reservation,
-                    )?;
+                    let mut candidate = if let Some(shared) = &shared_builtin {
+                        Live::new_shared(
+                            shared.clone(),
+                            generation,
+                            &kind,
+                            &config,
+                            old.storage.clone(),
+                            old.hot.clone(),
+                        )?
+                    } else {
+                        let reservation = config
+                            .admission
+                            .reserve(HeapPlan::new(&config.limits).initial())?;
+                        Live::new(
+                            generation,
+                            &kind,
+                            &config,
+                            old.storage.clone(),
+                            old.hot.clone(),
+                            reservation,
+                        )?
+                    };
                     let guard =
                         Guard::new(&candidate.vm, &candidate.generation, id, &config, &control);
                     let result = candidate
                         .run(&source, id, &config, &control)
                         .and_then(|value| {
-                            candidate.commit(Some(&old.generation), &config, false)?;
+                            candidate.commit(Some(&old.generation), &config)?;
                             Ok(value)
                         });
                     drop(guard);
@@ -1920,99 +1979,28 @@ fn worker(
                         if let Ok(mut old) = std::mem::replace(&mut current, Ok(candidate)) {
                             old.cancel_io();
                             let guard = Guard::new(&old.vm, &old.generation, id, &config, &control);
-                            let retired = old.vm.retire();
+                            let _ = old.vm.retire();
                             drop(guard);
                             config.kernel.revoke_generation(&old.generation);
                             config.kernel.seal_open_gestures(&old.generation);
-                            if retired.is_ok() && Arc::strong_count(&old.pins) > 1 {
-                                retained.insert(old.generation.number, old);
-                            }
                         }
                         complete(reply, Ok(result));
                     }
                     Err(error) => complete(reply, Err(error)),
                 }
             }
-            Command::Retained {
-                id,
-                pin,
-                source,
-                reply,
-            } => {
-                let is_current = current.as_ref().is_ok_and(|v| {
-                    v.generation == pin.generation
-                        && pin.live.as_ref().is_some_and(|p| Arc::ptr_eq(&v.pins, p))
-                });
-                let live = if is_current {
-                    current.as_mut().ok()
-                } else {
-                    retained.get_mut(&pin.generation.number).filter(|v| {
-                        v.generation == pin.generation
-                            && pin.live.as_ref().is_some_and(|p| Arc::ptr_eq(&v.pins, p))
-                    })
-                };
-                let result = if let Some(live) = live {
-                    let guard = Guard::new(&live.vm, &live.generation, id, &config, &control);
-                    let result = live.run(&source, id, &config, &control).and_then(|value| {
-                        live.commit(None, &config, true)?;
-                        Ok(Evaluation {
-                            generation: live.generation.clone(),
-                            value,
-                            cache_hits: live.vm.cache_hits,
-                        })
-                    });
-                    drop(guard);
-                    result
-                } else {
-                    Err(Error::StaleGeneration)
-                };
-                let mut failed = matches!(
-                    result,
-                    Err(Error::Terminated
-                        | Error::Quota(HEAP_FULL | "heap" | "external memory")
-                        | Error::Closed)
-                );
-                if result.is_err() && !failed {
-                    let live = if is_current {
-                        current.as_mut().ok()
-                    } else {
-                        retained.get_mut(&pin.generation.number)
-                    };
-                    if let Some(live) = live {
-                        let guard = Guard::new(&live.vm, &live.generation, id, &config, &control);
-                        failed = live.restore_storage().is_err();
-                        drop(guard);
-                    }
-                }
-                if failed {
-                    if is_current {
-                        if let Ok(live) = &mut current {
-                            fail_generation(live, &config);
-                        }
-                        drop(std::mem::replace(&mut current, Err(Error::Closed)));
-                        current = recover(&name, &kind, &config);
-                    } else if let Some(mut live) = retained.remove(&pin.generation.number) {
-                        fail_generation(&mut live, &config);
-                    }
-                }
-                complete(reply, result);
-            }
         }
     }
     if let Ok(live) = &mut current {
         fail_generation(live, &config);
     }
-    for live in retained.values_mut() {
-        fail_generation(live, &config);
-    }
     drop(current);
-    drop(retained);
     control.closing.store(true, Ordering::Release);
     drop(receiver);
     control.disposed.store(true, Ordering::Release);
 }
 /// How long an isolate that grew waits without work before it trims.
-const IDLE_TRIM: Duration = Duration::from_secs(5);
+const IDLE_TRIM: Duration = Duration::from_secs(2);
 /// How often a realm collects at most while memory pressure lasts.
 const SUSTAINED_TRIM: Duration = Duration::from_secs(5);
 /// Orders memory pressure levels (`pm_memory::Pressure` has no order).

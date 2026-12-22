@@ -99,14 +99,26 @@ fn every_memory_write_operation_and_validation_precedence_matches_main() {
         let expected = oracle(
             json!({"operation":"apply","entries":entries,"arguments":args,"now":1000,"id":"new"}),
         );
+        // Native memory keeps facts too (PMV-7): main's kinds, plus fact.
+        let expected = expected["error"]
+            .as_str()
+            .unwrap()
+            .replace("constraint, decision", "constraint, fact, decision");
         assert_eq!(
             memory::apply(&entries, &args, 1000.0, "new", "agent")
                 .err()
                 .unwrap()
                 .message,
-            expected["error"]
+            expected
         );
     }
+    let fact = json!({"operation":"add","kind":"fact","text":" IMG_6476 0:02-0:05: the power bank changes hands ","why":"The story's beat"});
+    let plan = memory::apply(&entries, &fact, 1000.0, "fact-1", "agent").unwrap();
+    assert_eq!(
+        plan.entry,
+        json!({"id":"fact-1","kind":"fact","text":"IMG_6476 0:02-0:05: the power bank changes hands","author":"agent","createdAt":1000.0,"updatedAt":1000.0,"why":"The story's beat"})
+    );
+    assert_eq!(plan.entries.len(), entries.len() + 1);
 }
 #[test]
 fn over_capacity_notes_retire_finished_history_before_standing_guidance() {

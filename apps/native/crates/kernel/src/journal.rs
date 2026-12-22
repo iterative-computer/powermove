@@ -152,7 +152,6 @@ pub struct CheckpointState {
     pub workspace: Value,
 }
 
-// ── background durability ──────────────────────────────────────────────────
 
 struct SyncTarget {
     /// The project whose journal segment this is.
@@ -535,7 +534,8 @@ impl Drop for Durability {
     }
 }
 
-// ── the journal ─────────────────────────────────────────────────────────────
+
+type InitialCheckpoint = Box<dyn FnOnce() -> CheckpointState + Send + Sync>;
 
 /// One session's journal (owned by the kernel actor).
 pub struct Journal {
@@ -550,7 +550,7 @@ pub struct Journal {
     bytes: u64,
     revisions: u64,
     /// Checkpoint 0, held back while the session's state is its base.
-    deferred: Option<Box<CheckpointState>>,
+    deferred: Option<InitialCheckpoint>,
     /// The base and every state a save published since: what a file or slot
     /// may hold that this session's work descends from.
     bases: Vec<Ancestor>,
@@ -857,6 +857,24 @@ impl Journal {
         saved: bool,
         ancestors: Vec<Ancestor>,
     ) -> io::Result<Journal> {
+        Self::create_with(
+            durability, project_dir, project, base, initial.revision, move || initial,
+            supersedes, saved, ancestors,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_with(
+        durability: &Durability,
+        project_dir: &Path,
+        project: &str,
+        base: &str,
+        revision: u64,
+        initial: impl FnOnce() -> CheckpointState + Send + Sync + 'static,
+        supersedes: Vec<PathBuf>,
+        saved: bool,
+        ancestors: Vec<Ancestor>,
+    ) -> io::Result<Journal> {
         // Built under a name recovery never reads, and published under its
         // session name only once its header is durable: a kill in between
         // leaves no empty newest session to hide (and later delete) the
@@ -900,13 +918,13 @@ impl Journal {
                 bases: &bases,
                 start,
                 segment: 0,
-                revision: initial.revision,
+                revision,
             },
         )?;
         fs::rename(&staging, &dir)?;
         sync_dir(project_dir)?;
         let checkpoint_bytes = Arc::new(AtomicU64::new(0));
-        let mut deferred = None;
+        let mut deferred: Option<InitialCheckpoint> = None;
         if saved {
             if !supersedes.is_empty() {
                 durability.submit(Job::Retire(supersedes));
@@ -918,7 +936,7 @@ impl Journal {
                 project: project.to_owned(),
                 base: base.to_owned(),
                 segment: 0,
-                state: Box::new(initial),
+                state: Box::new(initial()),
                 bases: bases.clone(),
                 supersedes,
                 measured: checkpoint_bytes.clone(),
@@ -972,7 +990,7 @@ impl Journal {
                 project: self.project.clone(),
                 base: self.base.clone(),
                 segment: 0,
-                state: initial,
+                state: Box::new(initial()),
                 bases: self.bases.clone(),
                 supersedes: Vec::new(),
                 measured: self.checkpoint_bytes.clone(),
@@ -1374,7 +1392,6 @@ fn encode_tap(tap: &Tap) -> Value {
     Value::Object(m)
 }
 
-// ── checkpoints ─────────────────────────────────────────────────────────────
 
 struct HashingFile<W: Write> {
     out: W,
@@ -1559,7 +1576,6 @@ fn load_checkpoint(
     })
 }
 
-// ── recovery ────────────────────────────────────────────────────────────────
 
 /// Recovered state.
 #[derive(Debug)]

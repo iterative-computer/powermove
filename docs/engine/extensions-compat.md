@@ -29,7 +29,6 @@ compatibility path, why it exists, and the invariants it keeps.
 | The compatibility context | `renderer/src/kernel/compat-context.ts` (`CompatContextHost`), wired in `kernel/install.ts` |
 | Provisional revisions | `engine-doc/barrier.ts`, `engine-connection/install.ts` (`flushSoon`), `engine-connection/session.ts`, `engine-connection/patch-coalesce.ts`, `pm-node` `present/render.rs` |
 | Today's export format ids | `shared/delivery.ts` (`storedFormatId`), `core/export-defaults.ts` |
-| Corpus and gates | `engine/fixtures/compat-corpus/`, `e2e/engine-*compat*.spec.ts`, `e2e/engine-customization-corpus.spec.ts`, `main/extensions/rebase-corpus.test.ts` |
 
 ## The raster override
 
@@ -317,27 +316,11 @@ Documents and presets store today's export format ids where they exist
 reading `project.exportDefaults` see what today's app wrote. Every app
 reader migrates (`migrateFormat`).
 
-## The corpus
-
-- Forks of every shipped built-in, laid out as `api.extensions.fork`
-  writes them, and the oldest viewer source that still renders today
-  (`fixtures/compat-corpus/oldest-viewer`, checked byte for byte against
-  git).
-- An override by id of every built-in contribution
-  (`fixtures/compat-corpus/override-builtins`).
-- The API probe at apiVersion 1, 2 and 3, trusted and as a full-access
-  Store install, compared member by member with today's answers in the same
-  window; compiled probes for the released 3D view, navigation and gizmo
-  members in each of those contexts; the sandbox probe as a Store install.
-- The rebase gates: a modified fork rebased onto the current viewer.
+## The 3D view API
 
 The `v1.2.0` tag exposes `scene3d` view, navigation and gizmo methods, but
 not `Scene3DViewportAPI` or `getRendering`. Those names came from an
 unreleased October 2026 branch and are not apiVersion 1–3 release contracts.
-The checked-in "shipped" viewer matches source at `470eeaf3`, the oldest viewer
-matches `c2139713`, and neither source calls those names. The 3D probes therefore
-exercise the tagged API while the unmodified viewer forks continue to guard
-the behavior of extensions users could already have installed.
 
 ## Measuring
 

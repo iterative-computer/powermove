@@ -22,3 +22,4 @@ oxc_parser = "=0.152.0"
 oxc_semantic = "=0.152.0"
 oxc_span = "=0.152.0"
 oxc_transformer = "=0.152.0"
+zstd = { version = "0.14", default-features = false }

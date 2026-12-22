@@ -650,7 +650,6 @@ fn raster_edges_are_the_exact_pixel_coverage_at_every_level() {
 
 #[test]
 fn near_plane_raster_coverage_survives_sampling_and_mattes() {
-    use pm_eval::space3d::default_camera_25d;
     use pm_render::OutputKind;
     use pm_render::plan::Content;
     use pm_render::sampling::gpu::placement;
@@ -663,7 +662,6 @@ fn near_plane_raster_coverage_survives_sampling_and_mattes() {
     let mut resolver = MapResolver::default();
     resolver.paths.insert("src".into(), path);
     let mut renderer = Renderer::headless().unwrap();
-    renderer.set_plane_camera(Some(default_camera_25d(f64::from(W), f64::from(H))));
 
     // The tilt puts the image's top corners behind the eye. The rotation
     // gives it two angled sides in the frame, ending in a slanted bottom.

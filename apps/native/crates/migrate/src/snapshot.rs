@@ -270,17 +270,6 @@ impl Snapshot {
     pub fn leveldb(&self) -> PathBuf {
         self.root.join("leveldb")
     }
-    pub fn complete(&self) -> bool {
-        self.inventory.complete
-    }
-    pub fn blob_counts(&self) -> (usize, u64, usize, u64) {
-        (
-            self.inventory.blob_files_before,
-            self.inventory.blob_bytes_before,
-            self.inventory.blobs.len(),
-            self.inventory.blobs.values().map(|s| s.size).sum(),
-        )
-    }
     pub fn identity(&self) -> Result<String> {
         Ok(blake3::hash(&serde_json::to_vec(&self.inventory)?)
             .to_hex()
@@ -344,31 +333,6 @@ impl Snapshot {
                     .is_some_and(|t| t.as_nanos() == stamp.modified)
         });
         Ok((unchanged && crate::linked::valid_file(&path, stamp.size)).then_some(path))
-    }
-    /// Materialize one captured identity into a caller-owned batch. A changed,
-    /// replaced or missing source is refused; never read it as the old snapshot.
-    pub fn copy_blob(
-        &self,
-        database: u64,
-        number: u64,
-        destination: &Path,
-        min_free: u64,
-    ) -> Result<()> {
-        let relative = PathBuf::from(format!(
-            "{database:x}/{:02x}/{number:x}",
-            (number >> 8) & 255
-        ));
-        let stamp = self
-            .inventory
-            .deferred_blobs
-            .get(&relative)
-            .context("blob was not deferred by this snapshot")?;
-        self.ensure_destination(
-            destination
-                .parent()
-                .context("blob destination needs parent")?,
-        )?;
-        self.copy_deferred(&relative, stamp, destination, min_free)
     }
     fn copy_deferred(
         &self,

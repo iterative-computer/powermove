@@ -24,9 +24,7 @@ use pm_eval::space3d::Rect;
 use pm_eval::text_anim::UnitKind;
 use pm_eval::text_geom::text_content;
 use pm_eval::text_measure::CompatMeasure;
-use pm_eval::{
-    Comp, EvalHooks, Evaluator, JsThrow, JsValue, PropAddress, PropId, Scope, ValueKind, Via,
-};
+use pm_eval::{Comp, EvalHooks, Evaluator, JsThrow, JsValue, Scope};
 use pm_model::json::parse_bytes;
 use pm_model::{Document, JsString, Node, Value};
 use pm_text::answers::{Answers, ReplayResolver};
@@ -257,9 +255,6 @@ pub struct Engine {
     fonts: Fonts,
     /// Model assets and 3D caches (picks and bounds).
     models: crate::geometry::Models,
-    /// The last `ev_id` answer when it was not a number (for `value_json`).
-    last: JsValue,
-    last_kind: ValueKind,
     pub stats: Stats,
 }
 
@@ -416,42 +411,13 @@ impl Engine {
             labels,
             fonts: Fonts::new(),
             models: crate::geometry::Models::default(),
-            last: JsValue::Undefined,
-            last_kind: ValueKind::Number,
             stats: Stats::default(),
         }
     }
 
-    // ── the document ──────────────────────────────────────────────────────
 
     pub fn revision(&self) -> u64 {
         self.doc.revision()
-    }
-
-    // ── 3D model assets ───────────────────────────────────────────────────
-
-    /// Adds or replaces model asset `id` for 3D picks and bounds
-    /// ([`crate::geometry::Models::set`]).
-    pub fn set_model(
-        &mut self,
-        id: &str,
-        kind: crate::geometry::ModelKind,
-        bytes: &[u8],
-    ) -> Result<(), String> {
-        self.models.set(id, kind, bytes)
-    }
-
-    pub fn forget_model(&mut self, id: &str) {
-        self.models.forget(id);
-    }
-
-    pub fn clear_models(&mut self) {
-        self.models.clear();
-    }
-
-    /// The model asset ids the mirror holds.
-    pub fn model_ids(&self) -> Vec<String> {
-        self.models.ids().into_iter().map(str::to_owned).collect()
     }
 
     pub fn document(&self) -> &Document {
@@ -470,21 +436,7 @@ impl Engine {
         self.consistency = consistency;
         self.ev.reset();
         self.detached.clear();
-        self.last = JsValue::Undefined;
-        self.last_kind = ValueKind::Number;
         self.stats.resyncs += 1;
-    }
-
-    /// Refresh caches from a worker clone of this exact tree, without resetting
-    /// evaluator state. The native owner validates revision and root identity.
-    pub fn refresh_document(
-        &mut self,
-        document: Document,
-        consistency: pm_model::consistency::ConsistencyHash,
-    ) {
-        debug_assert_eq!(document.revision(), self.doc.revision());
-        self.doc = document;
-        self.consistency = consistency;
     }
 
     /// Replaces the mirror with the canonical project JSON at `revision`
@@ -526,125 +478,10 @@ impl Engine {
         self.doc
             .apply_ops_at(&ops, revision)
             .map_err(|e| ApplyError::Mismatch(e.to_string()))?;
-        self.ev.document_patched(&self.doc, base, &ops);
         self.stats.batches += 1;
         self.stats.ops += ops.len() as u64;
         Ok(ops.len())
     }
-
-    /// Incremental local integrity digest; the canonical wire hash is separate.
-    pub fn consistency_hash(&mut self) -> String {
-        self.consistency.digest(self.doc.root())
-    }
-
-    /// The canonical hash (contract 5), or `None` for an undefined document.
-    pub fn hash(&self) -> Option<String> {
-        self.doc.canonical_hash()
-    }
-
-    /// The canonical serialization of the mirror.
-    pub fn to_json(&self) -> String {
-        self.doc
-            .root()
-            .map(pm_model::json::write::to_canonical_string)
-            .unwrap_or_default()
-    }
-
-    // ── the fast path ─────────────────────────────────────────────────────
-
-    /// Interns `{comp, layer, key, via}` (`via`: `"channel"`, `"find"`, or a
-    /// member path of strings inside the layer).
-    pub fn intern(&mut self, request: &Value) -> Option<PropId> {
-        let s = |k: &str| get(request, k).and_then(Value::as_js_string).cloned();
-        let comp = s("comp")?;
-        let layer = s("layer")?;
-        let key = s("key")?;
-        let via = match get(request, "via")? {
-            Value::String(v) if v.as_str() == Some("channel") => Via::Channel,
-            Value::String(v) if v.as_str() == Some("find") => Via::Find,
-            Value::Array(parts) => Via::Member(
-                parts
-                    .iter()
-                    .map(|p| match p {
-                        Value::String(s) => Some(s.clone()),
-                        // Array indexes are member keys too (`fx.0.p.amount`).
-                        Value::Number(n) => Some(JsString::from(ryu_js::Buffer::new().format(*n))),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            ),
-            _ => return None,
-        };
-        Some(self.ev.intern(PropAddress {
-            comp,
-            layer,
-            key,
-            via,
-        }))
-    }
-
-    pub fn release(&mut self, id: PropId) {
-        self.ev.release(id);
-    }
-
-    /// One id at time `t`; a non-number answer is kept for [`Engine::last_json`].
-    pub fn ev_id(&mut self, id: PropId, t: f64) -> (ValueKind, f64) {
-        match self.ev.ev_id(&self.doc, id, t) {
-            Ok(JsValue::Number(n)) => {
-                self.last_kind = ValueKind::Number;
-                (ValueKind::Number, n)
-            }
-            Ok(v) => {
-                self.last = v;
-                self.last_kind = ValueKind::Other;
-                (ValueKind::Other, f64::NAN)
-            }
-            Err(e) => {
-                self.last = JsValue::String(JsString::from(e.message.as_str()));
-                self.last_kind = ValueKind::Threw;
-                (ValueKind::Threw, f64::NAN)
-            }
-        }
-    }
-
-    /// The last non-number answer of [`Engine::ev_id`] (or the thrown message).
-    pub fn last_json(&self) -> String {
-        let mut out = Reply::new();
-        out.js(&self.last);
-        out.text
-    }
-
-    pub fn last_special(&self) -> bool {
-        matches!(&self.last, JsValue::Undefined)
-            || matches!(&self.last, JsValue::Number(n) if !n.is_finite())
-    }
-
-    pub fn ev_batch(&mut self, ids: &[u32], t: f64, out: &mut [f64], kinds: &mut [u8]) {
-        let ids: Vec<PropId> = ids.iter().map(|&i| PropId::from_index(i)).collect();
-        let mut k = vec![ValueKind::Number; ids.len()];
-        self.ev.ev_batch(&self.doc, &ids, t, out, &mut k);
-        for ((dst, src), &id) in kinds.iter_mut().zip(k).zip(&ids) {
-            *dst = src as u8
-                | if self.expression_error(id).is_some() {
-                    0x80
-                } else {
-                    0
-                };
-        }
-    }
-
-    /// Diagnostics for incremental plan reuse (not on the evaluation path).
-    pub fn evaluation_cache_stats(&self) -> pm_eval::CacheStats {
-        self.ev.cache_stats()
-    }
-
-    /// The expression error recorded for an id's channel, if any.
-    pub fn expression_error(&self, id: PropId) -> Option<&str> {
-        let a = self.ev.address(id)?;
-        self.ev.expression_error_at(a)
-    }
-
-    // ── fonts ─────────────────────────────────────────────────────────────
 
     /// Merges registry answers (`{ faces, answers }` JSON from main).
     pub fn add_font_answers(&mut self, json: &[u8]) -> Result<(), String> {
@@ -690,17 +527,6 @@ impl Engine {
         format!("{{\"misses\":{misses},\"pending\":{pending}}}")
     }
 
-    /// Drops every answer and face (after a registry generation change).
-    /// The seeds stay: they describe the renderer, not the registry.
-    pub fn clear_fonts(&mut self) {
-        let outlines = self.fonts.outlines;
-        let seeds = std::mem::take(&mut self.fonts.seeds);
-        self.fonts = Fonts::new();
-        self.fonts.outlines = outlines;
-        self.fonts.seeds = seeds;
-        self.fonts.rebuild();
-    }
-
     /// The editor renderer's font cache seeds (`{ seeds: FontCacheSeed[] }`
     /// or a bare array, main's `engine-fonts:seeds`): level 1 measures as
     /// that renderer does (amendment 19, docs/engine/text.md). Returns
@@ -729,29 +555,6 @@ impl Engine {
     }
     pub fn set_font_outlines(&mut self, outlines: bool) {
         self.fonts.outlines = outlines;
-    }
-
-    // ── queries ───────────────────────────────────────────────────────────
-
-    /// Sets the labels `allProps` reports for an extension definition.
-    pub fn set_definition(&mut self, request: &Value) {
-        let Some(id) = get(request, "id").and_then(Value::as_str) else {
-            return;
-        };
-        let label = get(request, "label")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let params = get(request, "params")
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| Some((k.to_string_lossy(), v.as_str()?.to_owned())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Ok(mut defs) = self.labels.defs.write() {
-            defs.insert(id.to_owned(), (label, params));
-        }
     }
 
     /// Answers one JSON request. The reply is `{"ok":value}`, `{"throw":

@@ -30,8 +30,7 @@ overwrite policy, and file mode (agent exports use `0o600`).
 | H.264 High | `420v` | 8-bit 1..254 | 1 code | on from 1.5 bits per pixel per frame (`H264_DITHER_BITS_PER_PIXEL`, measured in `tests/dither_delivery.rs`); off below, where the encoder codes the noise for no less banding (EXPORT-DITHER-1) |
 | PNG, 8-bit | RGBA8 | 0..255 | 1 code | on |
 
-`convert.rs` is S2's prototype pass (`docs/engine/spikes/S2.md`) in
-f64 on the CPU: Rec.709 matrix; chroma of rendered frames band-limited by the tent
+`convert.rs` is the reference conversion, in f64 on the CPU: Rec.709 matrix; chroma of rendered frames band-limited by the tent
 kernel at each output's siting (`[1, 2, 1] / 4` across on the co-sited column for
 4:2:2 and 4:2:0 type 0, `[1, 3, 3, 1] / 8` between rows for 4:2:0), and of untouched
 footage (`Renderer::pass_through`, a 4:2:x Rec.709 source at the output's siting) by
@@ -44,7 +43,7 @@ fallback when no GPU pass runs.
 ### Dither
 
 The 64×64 void-and-cluster tile is generated with `libm::exp`, so it is identical on
-every platform; its SHA-256 is pinned in `dither.rs`. macOS's own `exp` gives a tile
+every platform; its SHA-256 is pinned in `pm-color/src/dither.rs`. macOS's own `exp` gives a tile
 that differs in 15 of 4,096 ranks (S2's prototype used it), which is why the portable
 `exp` is used. Offsets are `(rank + 0.5)/4096 − 0.5`; each frame and channel shifts the
 tile by `pcg_hash(frame × 4 + channel)`. Values on the output grid and neutral chroma

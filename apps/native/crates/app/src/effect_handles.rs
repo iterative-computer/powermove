@@ -360,8 +360,7 @@ impl GizmoSurface {
         if self.effect_drag.is_some() {
             return;
         }
-        self.effect_read += 1;
-        self.effect_again = false;
+        self.effect_read.bump();
         let published = self.kernel.published(&self.project);
         let Some(p) = published.filter(|p| !p.selection.layers().is_empty() && !self.host.playing(cx)) else {
             self.clear_effect_controls(cx);
@@ -376,12 +375,9 @@ impl GizmoSurface {
             self.clear_effect_controls(cx);
             return;
         }
-        if self.effect_out {
-            self.effect_again = true;
+        let Some(ticket) = self.effect_read.start(()) else {
             return;
-        }
-        self.effect_out = true;
-        let ticket = self.effect_read;
+        };
         let index = cached.cloned();
         let time = self.host.time(cx);
         let kernel = self.kernel.clone();
@@ -393,12 +389,12 @@ impl GizmoSurface {
         cx.spawn(async move |this, cx| {
             let (index, controls) = read.await;
             let _ = this.update(cx, |s, cx| {
-                s.effect_out = false;
+                s.effect_read.end();
                 s.effect_index = Some(index);
-                if s.effect_read == ticket && s.effect_drag.is_none() {
+                if s.effect_read.is_current(ticket) && s.effect_drag.is_none() {
                     s.adopt_effect_controls(controls, cx);
                 }
-                if s.effect_again {
+                if s.effect_read.take_pending().is_some() {
                     s.effects_reread(cx);
                 }
             });

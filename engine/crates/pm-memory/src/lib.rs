@@ -202,8 +202,8 @@ fn default_budget() -> u64 {
     }
     // Leave the rest of a bounded footprint for the document, UI, live JS,
     // driver and in-flight work. Scale smoothly (~1.4% of RAM, 224–384 MiB) so
-    // heavy 1080p timelines with overlapping 4K video and 150+ text layers
-    // never thrash caches on 16–32+ GiB Macs.
+    // heavy 1080p/4K timelines never thrash TargetPool or kill active video
+    // decoders mid-playback (idle release reclaims caches once paused).
     ((ram >> 30) * 14 * MIB).clamp(224 * MIB, 384 * MIB)
 }
 static ALLOCATOR_RELIEF: OnceLock<fn()> = OnceLock::new();

@@ -27,6 +27,12 @@ pub trait KernelData {
         channels: Option<&[String]>,
         time: Option<f64>,
     ) -> Result<QuerySnapshot, String>;
+    /// Read the current revision without materializing a full project snapshot.
+    /// Defaults to querying `Query::Project` for adapters that don't override it.
+    fn current_revision(&mut self, identity: &Identity) -> Result<u64, String> {
+        self.query(identity, &Query::Project, None, None)
+            .map(|s| s.revision)
+    }
     /// Route edits/commands to KernelHandle::call/call_with, settings to
     /// state_transaction, bindings to the actor. Admit expectedRevision and
     /// writer generation atomically there, with request-ID -> txid dedupe.
@@ -40,8 +46,89 @@ pub trait KernelData {
 struct Subscription {
     query: Query,
     channels: Option<Vec<String>>,
-    last: QuerySnapshot,
+    last_revision: u64,
+    last_hash: (u64, u64),
     sequence: u64,
+}
+
+/// Deterministic 128-bit streaming content hash over a JSON value without cloning
+/// or retaining the value tree in memory.
+fn hash_json_value(value: &Value) -> (u64, u64) {
+    struct Hasher {
+        h1: u64,
+        h2: u64,
+    }
+    impl Hasher {
+        fn new() -> Self {
+            Self {
+                h1: 0xcbf29ce484222325,
+                h2: 0x9e3779b97f4a7c15,
+            }
+        }
+        #[inline]
+        fn write_u64(&mut self, x: u64) {
+            self.h1 = (self.h1 ^ x).wrapping_mul(0x100000001b3);
+            self.h2 = (self.h2.rotate_left(27) ^ x.wrapping_mul(0xbf58476d1ce4e5b9))
+                .wrapping_mul(0x94d049bb133111eb);
+        }
+        #[inline]
+        fn write_bytes(&mut self, bytes: &[u8]) {
+            self.write_u64(bytes.len() as u64);
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(chunk);
+                self.write_u64(u64::from_le_bytes(buf));
+            }
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                let mut buf = [0u8; 8];
+                buf[..rem.len()].copy_from_slice(rem);
+                self.write_u64(u64::from_le_bytes(buf));
+            }
+        }
+        fn visit(&mut self, value: &Value) {
+            match value {
+                Value::Null => self.write_u64(1),
+                Value::Bool(b) => self.write_u64(if *b { 2 } else { 3 }),
+                Value::Number(n) => {
+                    self.write_u64(4);
+                    if let Some(u) = n.as_u64() {
+                        self.write_u64(1);
+                        self.write_u64(u);
+                    } else if let Some(i) = n.as_i64() {
+                        self.write_u64(2);
+                        self.write_u64(i as u64);
+                    } else if let Some(f) = n.as_f64() {
+                        self.write_u64(3);
+                        self.write_u64(f.to_bits());
+                    }
+                }
+                Value::String(s) => {
+                    self.write_u64(5);
+                    self.write_bytes(s.as_bytes());
+                }
+                Value::Array(items) => {
+                    self.write_u64(6);
+                    self.write_u64(items.len() as u64);
+                    for item in items {
+                        self.visit(item);
+                    }
+                }
+                Value::Object(map) => {
+                    self.write_u64(7);
+                    self.write_u64(map.len() as u64);
+                    for (k, v) in map {
+                        self.write_bytes(k.as_bytes());
+                        self.visit(v);
+                    }
+                }
+            }
+        }
+    }
+    let mut h = Hasher::new();
+    h.visit(value);
+    (h.h1, h.h2)
 }
 
 /// Use behind HostRouter for bounded request/ack journaling and lost-ack fencing.
@@ -87,25 +174,27 @@ impl<K: KernelData> HostDataService<K> {
                 subscription.channels.as_deref(),
                 None,
             )?;
-            if snapshot.revision > SAFE_INTEGER || snapshot.revision < subscription.last.revision {
+            if snapshot.revision > SAFE_INTEGER || snapshot.revision < subscription.last_revision {
                 return Err("stale/invalid kernel publication".into());
             }
-            if snapshot != subscription.last {
+            let hash = hash_json_value(&snapshot.value);
+            if snapshot.revision != subscription.last_revision || hash != subscription.last_hash {
                 if subscription.sequence == SAFE_INTEGER {
                     return Err("publication sequence exhausted".into());
                 }
-                changes.push((id.clone(), snapshot));
+                changes.push((id.clone(), snapshot, hash));
             }
         }
         Ok(changes
             .into_iter()
-            .map(|(id, snapshot)| {
+            .map(|(id, snapshot, hash)| {
                 let subscription = self
                     .subscriptions
                     .get_mut(&id)
                     .expect("staged subscription");
                 subscription.sequence += 1;
-                subscription.last = snapshot.clone();
+                subscription.last_revision = snapshot.revision;
+                subscription.last_hash = hash;
                 HostPublication {
                     version: HOST_API_VERSION,
                     realm: self.identity.realm.clone(),
@@ -170,23 +259,27 @@ impl<K: KernelData> KernelQueue for HostDataService<K> {
                 }
                 let snapshot =
                     self.snapshot(query, channels.as_deref(), None, request.expected_revision)?;
+                let hash = hash_json_value(&snapshot.value);
                 registration = Some((
                     subscription.clone(),
                     Subscription {
                         query: query.clone(),
                         channels: channels.clone(),
-                        last: snapshot.clone(),
+                        last_revision: snapshot.revision,
+                        last_hash: hash,
                         sequence: 0,
                     },
                 ));
                 snapshot
             }
             HostOperation::Unsubscribe { subscription } => {
-                let snapshot =
-                    self.snapshot(&Query::Project, None, None, request.expected_revision)?;
+                let revision = self.kernel.current_revision(&self.identity)?;
+                if revision < request.expected_revision || revision > SAFE_INTEGER {
+                    return Err("stale/invalid kernel query publication".into());
+                }
                 removal = Some(subscription.clone());
                 QuerySnapshot {
-                    revision: snapshot.revision,
+                    revision,
                     value: Value::Null,
                 }
             }

@@ -477,13 +477,12 @@ impl Renderer {
                 .ok_or_else(|| RenderError::Request("No material project".into()))?,
         )?;
         let font = self.text.fonts.as_ref().map_or(0, |f| f.generation());
-        let definitions = self.definitions();
+        let def_digest = self.effects.definitions_digest();
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
         digest.update(request.source_key.as_bytes());
         digest.update(format!("{color:?}:{font}").as_bytes());
-        digest.update(serde_json::to_vec(&definitions.definitions).unwrap_or_default());
-        digest.update(serde_json::to_vec(&definitions.missing).unwrap_or_default());
+        digest.update(def_digest);
         let stamp = format!("{:x}", digest.finalize());
         let source = format!(
             "{stamp}:{}x{}:{}",
@@ -703,12 +702,7 @@ impl Renderer {
             &target.texture,
             buffer,
         )?;
-        let pixels = straight_rgba8(
-            read.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]),
-            color.working,
-            false,
-            read.len() / 4,
-        );
+        let pixels = straight_rgba8_f32(&read, color.working, false);
         self.give_rgba(read);
         let frame = Arc::new(MaterialPixels {
             key: key.clone(),
@@ -734,22 +728,16 @@ impl Renderer {
             let pixels = self.material.readback.try_with_mapped_rows(
                 pending.ticket,
                 |data, row_bytes, padded, height| {
-                    let (bytes, decode): (usize, fn(&[u8]) -> f32) = match pending.format {
-                        wgpu::TextureFormat::Rgba8Unorm => (1, |code| f32::from(code[0]) / 255.),
-                        wgpu::TextureFormat::Rgba16Float => (2, |code| {
-                            pm_gpu::readback::half_to_f32(u16::from_le_bytes([code[0], code[1]]))
-                        }),
-                        wgpu::TextureFormat::Rgba32Float => (4, |code| {
-                            f32::from_le_bytes([code[0], code[1], code[2], code[3]])
-                        }),
-                        _ => unreachable!("material readback uses a working texture format"),
-                    };
-                    let rgba = data.chunks_exact(padded).take(height).flat_map(|row| {
-                        row[..row_bytes]
-                            .chunks_exact(bytes * 4)
-                            .map(move |pixel| std::array::from_fn(|c| decode(&pixel[c * bytes..])))
-                    });
-                    straight_rgba8(rgba, pending.working, true, pending.width as usize * height)
+                    straight_rgba8_mapped(
+                        data,
+                        row_bytes,
+                        padded,
+                        height,
+                        pending.width as usize,
+                        pending.format,
+                        pending.working,
+                        true,
+                    )
                 },
                 PLAYBACK_READBACK_BYTES,
             );
@@ -779,38 +767,148 @@ impl Renderer {
     }
 }
 
-fn straight_rgba8(
-    read: impl Iterator<Item = [f32; 4]>,
-    working: WorkingEncoding,
-    preview: bool,
-    pixel_count: usize,
-) -> Vec<u8> {
+fn linear_display_lut() -> &'static [u8] {
     use pm_color::transfer::working_to_display;
     static DISPLAY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     const LAST: usize = u16::MAX as usize;
-    let code = |value: f64| (value * 255.).round().clamp(0., 255.) as u8;
-    let display = (preview && working == WorkingEncoding::LinearLight).then(|| {
-        DISPLAY.get_or_init(|| {
+    DISPLAY
+        .get_or_init(|| {
             (0..=LAST)
-                .map(|i| code(working_to_display(working, i as f64 / LAST as f64)))
+                .map(|i| {
+                    (working_to_display(WorkingEncoding::LinearLight, i as f64 / LAST as f64)
+                        * 255.)
+                        .round()
+                        .clamp(0., 255.) as u8
+                })
                 .collect()
         })
-    });
-    let mut pixels = Vec::with_capacity(pixel_count * 4);
-    for pixel in read {
-        let alpha = f64::from(pixel[3]);
-        for channel in &pixel[..3] {
+        .as_slice()
+}
+
+#[inline]
+fn encode_pixel(pixel: [f32; 4], working: WorkingEncoding, display: Option<&[u8]>) -> [u8; 4] {
+    use pm_color::transfer::working_to_display;
+    const LAST: f64 = u16::MAX as f64;
+    let code = |value: f64| (value * 255.).round().clamp(0., 255.) as u8;
+    let alpha = f64::from(pixel[3]);
+    let mut out = [0u8; 4];
+    if let Some(table) = display {
+        for c in 0..3 {
             let value = if alpha > 0. {
-                f64::from(*channel) / alpha
+                f64::from(pixel[c]) / alpha
             } else {
                 0.
             };
-            pixels.push(match display {
-                Some(table) => table[(value.clamp(0., 1.) * LAST as f64).round() as usize],
-                None => code(working_to_display(working, value)),
-            });
+            out[c] = table[(value.clamp(0., 1.) * LAST).round() as usize];
         }
-        pixels.push(code(alpha));
+    } else {
+        for c in 0..3 {
+            let value = if alpha > 0. {
+                f64::from(pixel[c]) / alpha
+            } else {
+                0.
+            };
+            out[c] = code(working_to_display(working, value));
+        }
+    }
+    out[3] = code(alpha);
+    out
+}
+
+fn straight_rgba8_f32(read: &[f32], working: WorkingEncoding, preview: bool) -> Vec<u8> {
+    let display = (preview && working == WorkingEncoding::LinearLight).then(linear_display_lut);
+    let pixel_count = read.len() / 4;
+    let mut pixels = vec![0u8; pixel_count * 4];
+    if pixel_count >= 16_384 {
+        let workers = pm_model::parallel::workers();
+        let chunk_px = pixel_count.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (src, dst) in read
+                .chunks(chunk_px * 4)
+                .zip(pixels.chunks_mut(chunk_px * 4))
+            {
+                scope.spawn(move || {
+                    for (p, o) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                        o.copy_from_slice(&encode_pixel([p[0], p[1], p[2], p[3]], working, display));
+                    }
+                });
+            }
+        });
+    } else {
+        for (p, o) in read.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+            o.copy_from_slice(&encode_pixel([p[0], p[1], p[2], p[3]], working, display));
+        }
+    }
+    pixels
+}
+
+#[allow(clippy::too_many_arguments)]
+fn straight_rgba8_mapped(
+    data: &[u8],
+    row_bytes: usize,
+    padded: usize,
+    height: usize,
+    width: usize,
+    format: wgpu::TextureFormat,
+    working: WorkingEncoding,
+    preview: bool,
+) -> Vec<u8> {
+    let display = (preview && working == WorkingEncoding::LinearLight).then(linear_display_lut);
+    let mut pixels = vec![0u8; width * height * 4];
+    let convert_rows = |start_row: usize, out_rows: &mut [u8]| {
+        let rows = out_rows.len() / (width * 4);
+        for r in 0..rows {
+            let src_row = &data[(start_row + r) * padded..(start_row + r) * padded + row_bytes];
+            let dst_row = &mut out_rows[r * width * 4..(r + 1) * width * 4];
+            match format {
+                wgpu::TextureFormat::Rgba16Float => {
+                    for (px, o) in src_row.chunks_exact(8).zip(dst_row.chunks_exact_mut(4)) {
+                        let p = [
+                            pm_gpu::readback::half_to_f32(u16::from_le_bytes([px[0], px[1]])),
+                            pm_gpu::readback::half_to_f32(u16::from_le_bytes([px[2], px[3]])),
+                            pm_gpu::readback::half_to_f32(u16::from_le_bytes([px[4], px[5]])),
+                            pm_gpu::readback::half_to_f32(u16::from_le_bytes([px[6], px[7]])),
+                        ];
+                        o.copy_from_slice(&encode_pixel(p, working, display));
+                    }
+                }
+                wgpu::TextureFormat::Rgba8Unorm => {
+                    for (px, o) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        let p = [
+                            f32::from(px[0]) / 255.,
+                            f32::from(px[1]) / 255.,
+                            f32::from(px[2]) / 255.,
+                            f32::from(px[3]) / 255.,
+                        ];
+                        o.copy_from_slice(&encode_pixel(p, working, display));
+                    }
+                }
+                wgpu::TextureFormat::Rgba32Float => {
+                    for (px, o) in src_row.chunks_exact(16).zip(dst_row.chunks_exact_mut(4)) {
+                        let p = [
+                            f32::from_le_bytes([px[0], px[1], px[2], px[3]]),
+                            f32::from_le_bytes([px[4], px[5], px[6], px[7]]),
+                            f32::from_le_bytes([px[8], px[9], px[10], px[11]]),
+                            f32::from_le_bytes([px[12], px[13], px[14], px[15]]),
+                        ];
+                        o.copy_from_slice(&encode_pixel(p, working, display));
+                    }
+                }
+                _ => unreachable!("material readback uses a working texture format"),
+            }
+        }
+    };
+    if width * height >= 16_384 && height >= 8 {
+        let workers = pm_model::parallel::workers().min(height);
+        let rows_per = height.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (idx, chunk) in pixels.chunks_mut(rows_per * width * 4).enumerate() {
+                let start_row = idx * rows_per;
+                scope.spawn(move || convert_rows(start_row, chunk));
+            }
+        });
+    } else {
+        convert_rows(0, &mut pixels);
     }
     pixels
 }
@@ -886,9 +984,8 @@ mod tests {
             input.extend_from_slice(&[value * 0.25, value * 0.1, 0.25, 0.25]);
         }
         let working = WorkingEncoding::LinearLight;
-        let pixels = || input.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]);
-        let preview = straight_rgba8(pixels(), working, true, input.len() / 4);
-        let exact = straight_rgba8(pixels(), working, false, input.len() / 4);
+        let preview = straight_rgba8_f32(&input, working, true);
+        let exact = straight_rgba8_f32(&input, working, false);
         assert_eq!(&preview[..4], &[0; 4]);
         assert_eq!(&preview[preview.len() - 4..], &[255, 170, 255, 64]);
         assert!(preview.iter().zip(exact).all(|(a, b)| a.abs_diff(b) <= 1));

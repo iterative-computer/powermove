@@ -37,7 +37,7 @@
 //! TypeScript except where it depends on object insertion order, which the
 //! engine does not keep (noted on each function).
 
-use crate::json::{JsString, Map, Value, js_trim};
+use crate::json::{JsString, Map, Value};
 use crate::patch::{Patch, PathPart};
 
 /// Fields that belong to a composition rather than to the project. Must equal
@@ -80,22 +80,8 @@ pub const COMPOSITION_FIELDS: [&str; 15] = [
     "studioQuality",
 ];
 
-/// Composition fields that may be absent; cleared rather than inherited when
-/// the open composition changes.
-pub const OPTIONAL_COMP_FIELDS: [&str; 5] =
-    ["fpsRational", "audioGain", "audioLimit", "audioFx", "studioQuality"];
-
 fn is_comp_field(key: &str) -> bool {
     COMPOSITION_FIELDS.contains(&key)
-}
-
-/// Top-level project key for a key on a stored composition (`COMP_TO_ROOT`).
-fn comp_to_root(key: &str) -> Option<&'static str> {
-    match key {
-        "id" => Some("compId"),
-        "name" => Some("compName"),
-        _ => COMPOSITION_FIELDS.iter().copied().find(|f| *f == key),
-    }
 }
 
 /// Key on a stored composition for a top-level project key (`ROOT_TO_COMP`).
@@ -127,16 +113,6 @@ pub fn project_of(document: &Value) -> &Value {
     match document.get("proj") {
         Some(proj) if proj.is_truthy() => proj,
         _ => document,
-    }
-}
-
-/// [`project_of`] for an owned document.
-pub fn into_project(document: Value) -> Value {
-    match document {
-        Value::Object(mut map) if map.get("proj").is_some_and(Value::is_truthy) => {
-            map.remove("proj").unwrap_or(Value::Null)
-        }
-        other => other,
     }
 }
 
@@ -318,200 +294,4 @@ pub fn canonicalize_patches(
         }
     }
     (f, b)
-}
-
-/// `realizePatches(patches, project)`: canonical patches translated onto a
-/// stored project whose open composition is `project.compId`.
-pub fn realize_patches(patches: &[Patch], project: &Value) -> Vec<Patch> {
-    let root = open_comp_key(project);
-    let mut out = Vec::new();
-    for patch in patches {
-        let path = &patch.path;
-        if path.is_empty() {
-            let rotated = match (&root, patch.exists, &patch.value) {
-                (Some(root), true, Some(value @ Value::Object(_)))
-                    if value.get("compId") != Some(&Value::String(root.clone()))
-                        && value
-                            .get("comps")
-                            .and_then(Value::as_object)
-                            .and_then(|c| c.get_key(root))
-                            .is_some_and(Value::is_truthy) =>
-                {
-                    Some(rotate_project(value.clone(), root))
-                }
-                _ => None,
-            };
-            out.push(match rotated {
-                Some(value) => Patch::set(Vec::new(), value),
-                None => patch.clone(),
-            });
-            continue;
-        }
-        let addresses_root = matches!(
-            (&root, path.first(), path.get(1)),
-            (Some(r), Some(PathPart::Key(c)), Some(PathPart::Key(id))) if c == "comps" && id == r
-        );
-        if addresses_root {
-            if path.len() == 2 {
-                if let (true, Some(Value::Object(value))) = (patch.exists, &patch.value) {
-                    for (key, v) in value {
-                        if let Some(root_key) = key.as_str().and_then(comp_to_root)
-                            && root_key != "compId"
-                        {
-                            out.push(Patch::set(vec![PathPart::from(root_key)], v.clone()));
-                        }
-                    }
-                    for key in OPTIONAL_COMP_FIELDS {
-                        if !value.contains_key(key) {
-                            out.push(Patch::delete(vec![PathPart::from(key)]));
-                        }
-                    }
-                }
-                continue;
-            }
-            let field = path[2].property_key();
-            if let Some(root_key) = field.as_str().and_then(comp_to_root) {
-                let mut realized = vec![PathPart::from(root_key)];
-                realized.extend_from_slice(&path[3..]);
-                out.push(Patch {
-                    path: realized,
-                    ..patch.clone()
-                });
-            }
-            continue;
-        }
-        out.push(patch.clone());
-    }
-    out
-}
-
-/// `rootComp(project)`: the open composition as a stand-alone record.
-fn root_comp(project: &Map) -> Map {
-    let mut comp = Map::new();
-    if let Some(id) = project.get("compId") {
-        comp.insert("id", id.clone());
-    }
-    if let Some(name) = project.get("compName") {
-        comp.insert("name", name.clone());
-    }
-    for key in COMPOSITION_FIELDS {
-        if let Some(v) = project.get(key) {
-            comp.insert(key, v.clone());
-        }
-    }
-    comp
-}
-
-/// `rotateProject(project, id)`: the stored project with composition `id`
-/// open. Returns the input when `id` is empty, already open, or not a stored
-/// composition.
-pub fn rotate_project(project: Value, id: &JsString) -> Value {
-    if !project.is_truthy() || id.as_bytes().is_empty() {
-        return project;
-    }
-    if project.get("compId") == Some(&Value::String(id.clone())) {
-        return project;
-    }
-    let Some(Value::Object(target)) = project
-        .get("comps")
-        .and_then(Value::as_object)
-        .and_then(|c| c.get_key(id))
-        .cloned()
-    else {
-        return project;
-    };
-    let Value::Object(mut next) = project else {
-        return project;
-    };
-    let mut comps = Map::new();
-    if let Some(Value::Object(stored)) = next.get("comps") {
-        for (key, comp) in stored {
-            if key != id {
-                comps.insert(key.clone(), comp.clone());
-            }
-        }
-    }
-    if let Some(open) = next.get("compId").filter(|v| v.is_truthy()) {
-        let key = open.to_js_string();
-        comps.insert(key, Value::Object(root_comp(&next)));
-    }
-    next.insert("comps", Value::Object(comps));
-    next.insert("compId", Value::String(id.clone()));
-    let name = match target.get("name") {
-        Some(n) if n.is_truthy() => n.clone(),
-        _ => Value::from("Comp"),
-    };
-    next.insert("compName", name);
-    for key in COMPOSITION_FIELDS {
-        match target.get(key) {
-            Some(v) => {
-                next.insert(key, v.clone());
-            }
-            None if OPTIONAL_COMP_FIELDS.contains(&key) => {
-                next.remove(key);
-            }
-            None => {}
-        }
-    }
-    for key in ["layers", "markers"] {
-        if next.get(key).and_then(Value::as_array).is_none() {
-            next.insert(key, Value::Array(Vec::new()));
-        }
-    }
-    let work_ok = matches!(next.get("work"), Some(Value::Array(w)) if w.len() == 2);
-    if !work_ok {
-        let dur = next.get("dur").cloned().unwrap_or(Value::Null);
-        next.insert("work", Value::Array(vec![Value::from(0), dur]));
-    }
-    Value::Object(next)
-}
-
-/// `normalizeCompositions(project, uid)`: gives the open composition an id
-/// and name and flattens nested `comp.comps` maps from older files into the
-/// project's one `comps` map.
-///
-/// When the same composition id appears more than once across nesting levels,
-/// TypeScript keeps the first in depth-first insertion order; this keeps the
-/// first in depth-first code-point order of ids.
-pub fn normalize_compositions(project: &mut Value, mut uid: impl FnMut(&str) -> String) {
-    let Value::Object(map) = project else {
-        return;
-    };
-    if open_comp_key(&Value::Object(map.clone())).is_none() {
-        map.insert("compId", Value::from(uid("C")));
-    }
-    let name_ok = matches!(map.get("compName"), Some(Value::String(s)) if s.as_str().is_none_or(|t| !js_trim(t).is_empty()));
-    if !name_ok {
-        let name = match map.get("name") {
-            Some(n) if n.is_truthy() => n.to_js_string(),
-            _ => JsString::from("Comp 1"),
-        };
-        map.insert("compName", Value::String(name));
-    }
-    let open = open_comp_key(&Value::Object(map.clone())).expect("set above");
-    let mut flat = Map::new();
-    fn visit(comps: Value, open: &JsString, flat: &mut Map) {
-        let Value::Object(comps) = comps else { return };
-        for (id, comp) in comps {
-            let Value::Object(mut comp) = comp else {
-                continue;
-            };
-            if id == *open {
-                continue;
-            }
-            let nested = comp.insert("comps", Value::Object(Map::new()));
-            comp.insert("id", Value::String(id.clone()));
-            let first = flat.get_key(&id).is_none();
-            if first {
-                flat.insert(id.clone(), Value::Object(comp));
-            }
-            if let Some(nested) = nested {
-                visit(nested, open, flat);
-            }
-        }
-    }
-    if let Some(comps) = map.remove("comps") {
-        visit(comps, &open, &mut flat);
-    }
-    map.insert("comps", Value::Object(flat));
 }

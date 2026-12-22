@@ -146,11 +146,6 @@ test("Position menu has Electron dimension and easing labels with lock guards", 
   ).toBe(true);
 });
 
-test("property menu offers Save Animation Preset", async () => {
- const {rowMenu}=await import("../property-menu");
- expect(rowMenu({id:"opacity",label:"Opacity",control:{kind:"readonly",text:"100"}} as any).some(item=>item.action==="save-preset" && item.enabled)).toBe(true);
-});
-
 test("Text Animator Add menu dispatches chosen property or effect control and removable rows offer Remove from Animator", async () => {
   const f = menuFixture();
   await f.session.start();

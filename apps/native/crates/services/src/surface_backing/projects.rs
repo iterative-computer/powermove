@@ -22,7 +22,6 @@ pub trait NotesHost {
 pub struct NoteDraft {
     pub text: String,
     pub focused: bool,
-    pub read_only: bool,
     pub failure: Option<ServiceErrorCode>,
     published: String,
     due: Option<u64>,
@@ -43,7 +42,6 @@ impl Notes {
                 text: published.clone(),
                 published,
                 focused: false,
-                read_only: false,
                 due: None,
                 inflight: None,
                 failure: None,
@@ -52,21 +50,6 @@ impl Notes {
     }
     pub fn draft(&self, session: &Session) -> Option<&NoteDraft> {
         self.drafts.get(session)
-    }
-    pub fn set_read_only(&mut self, session: &Session, read_only: bool) -> Result<()> {
-        self.drafts.get_mut(session).ok_or_else(stale)?.read_only = read_only;
-        Ok(())
-    }
-    pub fn detach(&mut self) {
-        self.current = None;
-    }
-    pub fn focus(&mut self, session: &Session, focused: bool) -> Result<()> {
-        let d = self.drafts.get_mut(session).ok_or_else(stale)?;
-        d.focused = focused;
-        if !focused && d.due.is_none() && d.inflight.is_none() && d.failure.is_none() {
-            d.text = d.published.clone();
-        }
-        Ok(())
     }
     pub fn observe(&mut self, session: &Session, text: String) -> Result<()> {
         let d = self.drafts.get_mut(session).ok_or_else(stale)?;
@@ -87,9 +70,6 @@ impl Notes {
     }
     pub fn input(&mut self, session: &Session, text: String, now_ms: u64) -> Result<()> {
         let d = self.drafts.get_mut(session).ok_or_else(stale)?;
-        if d.read_only {
-            return Err(invalid("notes are read-only"));
-        }
         d.text = text;
         d.due = Some(now_ms.saturating_add(NOTES_DEBOUNCE_MS));
         d.failure = None;
@@ -142,7 +122,8 @@ impl Notes {
         }
         Ok(())
     }
-    pub fn can_release(&self, session: &Session) -> bool {
+    #[cfg(test)]
+    pub(crate) fn can_release(&self, session: &Session) -> bool {
         self.drafts
             .get(session)
             .is_none_or(|d| d.text == d.published && d.inflight.is_none() && d.failure.is_none())
@@ -179,19 +160,6 @@ pub fn save_take(host: &mut impl RecordHost, before: &Records, take: Value) -> R
         revision: replace(host, "takes", before, &after)?,
         oldest_archived,
     })
-}
-/// Immediate Delete's Undo is valid only until the next status/mutation. It
-/// doesn't expose a general archive browser or discard the retained generation.
-pub fn undo_take_delete(
-    host: &mut impl RecordHost,
-    current: &Records,
-    before_delete: &Records,
-    deleted_revision: u64,
-) -> Result<u64> {
-    if current.revision != deleted_revision {
-        return Err(stale());
-    }
-    replace(host, "takes", current, &before_delete.entries)
 }
 pub fn archive_take(host: &mut impl RecordHost, before: &Records, take_id: &str) -> Result<u64> {
     before.find(take_id)?;

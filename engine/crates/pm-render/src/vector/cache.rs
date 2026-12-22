@@ -898,11 +898,6 @@ impl VectorCache {
         self.entries.len()
     }
 
-    /// Whether nothing is cached.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// The cache's standing bound: at most `max_bytes` and `max_entries`
     /// outside the working set of the frame being recorded (a frame's own
     /// textures are never evicted while it records, so one frame may
@@ -1209,7 +1204,9 @@ impl VectorCache {
                         &clip,
                         precision,
                     )? {
-                        queue.submit([encoder.finish()]);
+                        pm_gpu::autoreleasepool(|| {
+                            queue.submit([encoder.finish()]);
+                        });
                         self.svg_fallback_reason = None;
                         return Ok(self.insert(key, texture, bytes, recording));
                     }
@@ -1298,7 +1295,9 @@ impl VectorCache {
                 self.svg_unpaintable_rasters.insert(plan.key);
                 return Ok(None);
             };
-            queue.submit([encoder.finish()]);
+            pm_gpu::autoreleasepool(|| {
+                queue.submit([encoder.finish()]);
+            });
             self.insert(raster_key, texture.clone(), bytes, false);
             texture
         };
@@ -2063,7 +2062,9 @@ impl VectorCache {
             }
         }
         if let Some(own) = own {
-            queue.submit([own.finish()]);
+            pm_gpu::autoreleasepool(|| {
+                queue.submit([own.finish()]);
+            });
             self.own_slots.reset(SLOT_KEEP_BYTES);
         }
         // A direct resolve is its own submission. An enclosing frame can

@@ -243,7 +243,7 @@ fn a_panel_moved_down_its_own_dock_stays_in_it() {
                 .unwrap();
             assert_eq!(p.target, DropTarget::Split { dock: ed, group: 2 }, "{y}");
             let mut next = l.clone();
-            next.move_stack_to("inspector", p.target).unwrap();
+            next.move_to("inspector", p.target, true).unwrap();
             let (d, _, _) = next.find("inspector").unwrap();
             assert_eq!(next.docks[d].id, "right");
             assert!(rect_of(&next, bounds, "inspector").y > rect_of(&next, bounds, "fxbrowser").y);
@@ -474,7 +474,8 @@ fn a_double_click_puts_two_panels_back_at_their_heights() {
             if heights(&l) == heights(&start) {
                 continue;
             }
-            assert!(l.reset_split(d, bounds, &t), "{d:?}");
+            let shown = l.geometry(bounds, &t);
+            assert!(l.reset_split(d, bounds, &t, &shown, None), "{d:?}");
             let (a, b) = heights(&l);
             let (a0, b0) = heights(&start);
             assert!(

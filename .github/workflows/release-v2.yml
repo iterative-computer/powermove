@@ -1,16 +1,12 @@
 name: Release Powermove V2
-# Run by hand only (Actions › Release Powermove V2 › Run workflow). A dry run
-# (the default) builds, signs with the Developer ID certificate, checks the
-# V1 → V2 update requirements and keeps the outputs as workflow artifacts. A
-# real run (dry_run unchecked) then waits for approval in the protected
-# `release` environment, notarizes and staples, signs the Sparkle feed and
-# publishes the GitHub release that V1 (electron-updater) and V2 (Sparkle) read.
-# Steps: docs/native/release.md. Scripts: apps/native/packaging/release.sh.
+# Manual only. Dry runs sign and test with a throwaway feed key. Prepare-only
+# runs also notarize the versioned archives, leaving publication to a later run.
+# See docs/native/release.md for the inputs and reuse rules.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version (x.y.z, newer than V1 1.3.2; the tag is v<version>)
+        description: Version (x.y.z, newer than the latest release)
         required: true
         type: string
       notes:
@@ -23,8 +19,13 @@ on:
         required: true
         type: boolean
         default: true
+      prepare_only:
+        description: With Dry run OFF, notarize and save the ZIP and DMG without publishing
+        required: false
+        type: boolean
+        default: false
       build_run_id:
-        description: Optional existing build run ID to reuse signed-app-<version> (skips build)
+        description: Optional successful dry run or prepared run ID for this exact commit and version
         required: false
         type: string
         default: ''
@@ -37,113 +38,53 @@ env:
   PM_RELEASE_VERSION: ${{ inputs.version }}
   PM_RELEASE_REPO: ${{ github.repository }}
   MACOSX_DEPLOYMENT_TARGET: '26.0'
-  V8_COMMIT: 2768994f664e8a6e3aba27503606c58339136e2a
 jobs:
   build:
-    if: ${{ inputs.build_run_id == '' }}
+    if: ${{ inputs.build_run_id == '' || inputs.dry_run }}
     runs-on: macos-26
     timeout-minutes: 340
+    permissions:
+      actions: read
+      contents: read
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      PM_FFMPEG_DIR: ${{ github.workspace }}/target/ffmpeg
       PM_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_ED_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check the version, the tag and the runner
+        with:
+          persist-credentials: false
+      - name: Check version and find a completed prebuild of this exact commit
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
+          INVALID_MODE: ${{ inputs.dry_run && (inputs.prepare_only || inputs.build_run_id != '') }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          [[ $PM_RELEASE_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be x.y.z"; exit 1; }
-          python3 -c 'import sys; sys.exit(tuple(map(int,sys.argv[1].split("."))) <= (1,3,2))' "$PM_RELEASE_VERSION" \
-            || { echo "::error::V1's updater only moves forward: use a version newer than 1.3.2"; exit 1; }
-          if gh release view "v$PM_RELEASE_VERSION" -R "$PM_RELEASE_REPO" >/dev/null 2>&1; then
-            echo "::error::release v$PM_RELEASE_VERSION already exists"; exit 1
-          fi
-          test -n "$PM_SPARKLE_PUBLIC_KEY" || { echo "::error::set the SPARKLE_ED_PUBLIC_KEY repository variable"; exit 1; }
-      - name: Free runner disk (never runs on a developer Mac)
+          if [[ "$INVALID_MODE" == true ]]; then echo "::error::Turn off Dry run when preparing or reusing a build"; exit 1; fi
+          python3 apps/native/packaging/release_artifacts.py check
+          python3 apps/native/packaging/release_artifacts.py prebuild
+      - uses: ./.github/actions/compile-native
+        if: steps.source.outputs.kind == 'compile'
+      - name: Restore the exact binaries and validate their FFmpeg build
+        if: steps.source.outputs.kind == 'native'
         run: |
           set -euo pipefail
-          sudo rm -rf /Library/Developer/CoreSimulator/Volumes /Library/Developer/CoreSimulator/Images
-          sudo rm -rf "$HOME/Library/Developer/CoreSimulator/Caches" /Users/runner/Library/Android /usr/local/share/dotnet
-          df -h /
-      - name: Toolchains
-        run: |
-          set -euo pipefail
-          export PM_ZIG_HOME="$RUNNER_TEMP/zig"
-          echo "PM_ZIG_HOME=$PM_ZIG_HOME" >> "$GITHUB_ENV"
-          echo "PM_FFMPEG_DIR=$RUNNER_TEMP/ffmpeg/out" >> "$GITHUB_ENV"
-          rustup toolchain install 1.96.1 --profile minimal
-          brew install llvm@21 meson ninja pkg-config autoconf automake libtool cmake xz openssl@3 graphicsmagick
-          echo "LIBCLANG_PATH=$(brew --prefix llvm@21)/lib" >> "$GITHUB_ENV"
-          echo "PM_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
-          apps/native/vendor/fx/install-zig.sh
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
+          mkdir -p "$CARGO_TARGET_DIR"
+          tar -xf "$RUNNER_TEMP/prebuild/native.tar" -C "$CARGO_TARGET_DIR"
+          command -v pkg-config || brew install pkg-config
+          engine/third_party/ffmpeg/verify.sh "$PM_FFMPEG_DIR"
       - uses: actions/setup-node@v4
+        if: steps.source.outputs.kind == 'native'
         with:
           node-version: '22'
-      # The V8 sandbox build (rusty_v8 152.2.0) the app links, as native-v8.yml
-      # builds it; cached by its bindings.
-      - uses: actions/checkout@v4
-        with:
-          repository: denoland/rusty_v8
-          ref: 2768994f664e8a6e3aba27503606c58339136e2a
-          path: upstream-v8
-          submodules: recursive
-          fetch-depth: 1
-      - uses: actions/cache/restore@v4
-        with:
-          path: upstream-v8/target/release/gn_out
-          key: release-v8-arm64-152.2.0-sandbox-rust1.96.1-gn-v2-${{ runner.os }}
-      - name: Verify cached V8 bytes
-        id: cached-v8
+      - name: Fetch verified bundle inputs and test packaging
         run: |
           set -euo pipefail
-          if [[ -d upstream-v8/target/release/gn_out ]] && (cd upstream-v8/target/release/gn_out && shasum -a 256 -c <<'HASHES' >/dev/null 2>&1
-          6da40ff4a76e455222ddf2a902ab60d2e0d69a76b652d90267de4a33e47ff31f  src_binding.rs
-          HASHES
-          ) && [[ -s upstream-v8/target/release/gn_out/obj/librusty_v8.a ]]; then echo 'valid=true' >> "$GITHUB_OUTPUT"; else echo 'valid=false' >> "$GITHUB_OUTPUT"; fi
-      - name: Build V8 with the sandbox from source
-        if: steps.cached-v8.outputs.valid != 'true'
-        working-directory: upstream-v8
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/upstream-v8/target
-          V8_FROM_SOURCE: '1'
-          GN_ARGS: 'v8_enable_sandbox=true v8_enable_pointer_compression=true v8_enable_pointer_compression_shared_cage=true v8_enable_external_code_space=true symbol_level=0 mac_deployment_target="14.0"'
-        run: |
-          set -euo pipefail
-          cargo +1.96.1 build --locked --release --lib --features v8_enable_sandbox
-          cd target/release/gn_out
-          # The archive's bytes depend on the runner's SDK, so the pinned source commit, the
-          # GN args above and the generated bindings are what we verify.
-          shasum -a 256 -c <<'HASHES'
-          6da40ff4a76e455222ddf2a902ab60d2e0d69a76b652d90267de4a33e47ff31f  src_binding.rs
-          HASHES
-      # Saved as soon as it is built, so a later step failing never costs the
-      # next run the V8 build again.
-      - uses: actions/cache/save@v4
-        if: steps.cached-v8.outputs.valid != 'true'
-        with:
-          path: upstream-v8/target/release/gn_out
-          key: release-v8-arm64-152.2.0-sandbox-rust1.96.1-gn-v2-${{ runner.os }}
-      - name: Inputs (V8, FFmpeg, JS, Sparkle, and speech runtime)
-        run: |
-          set -euo pipefail
-          echo "RUSTY_V8_ARCHIVE=$GITHUB_WORKSPACE/upstream-v8/target/release/gn_out/obj/librusty_v8.a" >> "$GITHUB_ENV"
-          echo "RUSTY_V8_SRC_BINDING_PATH=$GITHUB_WORKSPACE/upstream-v8/target/release/gn_out/src_binding.rs" >> "$GITHUB_ENV"
-          PM_FFMPEG_OUT="$PM_FFMPEG_DIR" PM_FFMPEG_WORK="$RUNNER_TEMP/ffmpeg/work" \
-            PM_FFMPEG_DOWNLOADS="$RUNNER_TEMP/ffmpeg/downloads" engine/third_party/ffmpeg/build.sh
-          for d in apps/native/js/*/; do
-            if [ -f "$d/package.json" ]; then (cd "$d" && bun install --frozen-lockfile); fi
-          done
+          brew install openssl@3 graphicsmagick
+          echo "PM_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
           apps/native/packaging/release-inputs.sh "$RUNNER_TEMP/inputs" >> "$GITHUB_ENV"
-      - name: Test packaging and the feed
-        run: python3 -m unittest discover -s apps/native/packaging/tests -p 'test_*.py'
-      - name: Build release binaries
-        run: apps/native/packaging/release.sh build
+          python3 -m unittest discover -s apps/native/packaging/tests -p 'test_*.py'
       # As V1's release.yml: a temporary keychain on the search list for the job.
       - name: Import Developer ID certificate
         env:
@@ -174,6 +115,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: signed-app-${{ inputs.version }}
+          compression-level: 0
           path: ${{ runner.temp }}/signed-app.zip
           if-no-files-found: error
           retention-days: 14
@@ -218,8 +160,11 @@ jobs:
     if: ${{ always() && !cancelled() && !inputs.dry_run && (needs.build.result == 'success' || (inputs.build_run_id != '' && needs.build.result == 'skipped')) }}
     runs-on: macos-26
     timeout-minutes: 90
-    # Protected: a required reviewer approves before anything is notarized or published.
+    # Only manual, non-dry runs reach this environment.
     environment: release
+    outputs:
+      # Prepared archives already went through symbol upload during preparation.
+      source_kind: ${{ steps.source.outputs.kind }}
     permissions:
       actions: read
       contents: write
@@ -227,31 +172,52 @@ jobs:
       PM_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_ED_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the release and verify any reused artifact
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+        run: |
+          set -euo pipefail
+          python3 apps/native/packaging/release_artifacts.py check
+          if [[ -n "$BUILD_RUN_ID" ]]; then
+            python3 apps/native/packaging/release_artifacts.py candidate
+          fi
       - uses: actions/download-artifact@v4
-        if: ${{ inputs.build_run_id == '' }}
+        if: inputs.build_run_id == ''
         with:
           name: signed-app-${{ inputs.version }}
-          path: ${{ runner.temp }}
-      - uses: actions/download-artifact@v4
-        if: ${{ inputs.build_run_id != '' }}
-        with:
-          name: signed-app-${{ inputs.version }}
-          path: ${{ runner.temp }}
-          run-id: ${{ inputs.build_run_id }}
-          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/signed
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Inputs
+      - name: Check signature, version and update identity
+        env:
+          PREPARED: ${{ steps.source.outputs.kind == 'prepared' }}
         run: |
           set -euo pipefail
-          brew install openssl@3 graphicsmagick
-          echo "PM_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
-          apps/native/packaging/release-inputs.sh "$RUNNER_TEMP/inputs" sparkle >> "$GITHUB_ENV"
           mkdir "$RUNNER_TEMP/out"
-          ditto -x -k "$RUNNER_TEMP/signed-app.zip" "$RUNNER_TEMP/out"
-          python3 apps/native/packaging/package.py continuity "$RUNNER_TEMP/out/Powermove.app"
+          zip="$RUNNER_TEMP/signed/signed-app.zip"
+          if [[ "$PREPARED" == true ]]; then
+            base="$RUNNER_TEMP/release/Powermove-$PM_RELEASE_VERSION-mac-arm64"
+            zip="$base.zip"
+            codesign --verify --strict "$base.dmg"
+            xcrun stapler validate "$base.dmg"
+          else
+            brew install graphicsmagick
+          fi
+          ditto -x -k "$zip" "$RUNNER_TEMP/out"
+          app="$RUNNER_TEMP/out/Powermove.app"
+          python3 apps/native/packaging/package.py continuity "$app"
+          python3 apps/native/packaging/release_artifacts.py verify-app
+          if [[ "$PREPARED" == true ]]; then
+            xcrun stapler validate "$app"
+            python3 apps/native/packaging/package.py verify-helpers "$app"
+          fi
       - name: Import Developer ID certificate (signs the DMG)
+        if: steps.source.outputs.kind != 'prepared'
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -273,6 +239,7 @@ jobs:
           test -n "$identity"
           echo "PM_CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: Notarize and staple the app
+        if: steps.source.outputs.kind != 'prepared'
         env:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           PM_NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
@@ -288,7 +255,26 @@ jobs:
           python3 apps/native/packaging/package.py continuity "$RUNNER_TEMP/out/Powermove.app"
           apps/native/packaging/release.sh archive "$RUNNER_TEMP/out/Powermove.app" "$RUNNER_TEMP/release"
           python3 apps/native/packaging/package.py notarize "$RUNNER_TEMP/release/Powermove-$PM_RELEASE_VERSION-mac-arm64.dmg"
+      - name: Save the notarized candidate without publishing
+        if: inputs.prepare_only
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-${{ inputs.version }}
+          path: |
+            ${{ runner.temp }}/release/*.dmg
+            ${{ runner.temp }}/release/*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - name: Get pinned feed tools
+        if: ${{ !inputs.dry_run && !inputs.prepare_only }}
+        run: |
+          set -euo pipefail
+          test -x /opt/homebrew/opt/openssl@3/bin/openssl || brew install openssl@3
+          echo "PM_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+          apps/native/packaging/release-inputs.sh "$RUNNER_TEMP/inputs" sparkle >> "$GITHUB_ENV"
       - name: Feeds for V1 (electron-updater) and V2 (Sparkle)
+        if: ${{ !inputs.dry_run && !inputs.prepare_only }}
         env:
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
           NOTES: ${{ inputs.notes }}
@@ -308,6 +294,7 @@ jobs:
       # Draft first, every asset up, then published as Latest: V1 reads
       # /releases/latest and its latest-mac.yml; V2 reads the latest appcast.xml.
       - name: Publish the release
+        if: ${{ !inputs.dry_run && !inputs.prepare_only }}
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ inputs.notes }}
@@ -326,3 +313,36 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/sparkle.key"
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
+  symbols:
+    needs: release
+    if: ${{ always() && needs.release.result == 'success' && needs.release.outputs.source_kind != 'prepared' }}
+    runs-on: macos-26
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The validated signed app may come from an earlier dry run.
+      - uses: actions/download-artifact@v4
+        with:
+          name: symbols-${{ inputs.version }}
+          path: ${{ runner.temp }}/symbols
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run_id || github.run_id }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install PostHog CLI
+        run: npm install --prefix "$RUNNER_TEMP/posthog" --no-audit --no-fund @posthog/cli@0.20.2
+      - name: Upload crash symbols to PostHog
+        env:
+          POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_CLI_API_KEY }}
+        run: |
+          export PATH="$RUNNER_TEMP/posthog/node_modules/.bin:$PATH"
+          python3 apps/native/packaging/package.py upload-symbols \
+            --directory "$RUNNER_TEMP/symbols" --version "$PM_RELEASE_VERSION"

@@ -998,6 +998,37 @@ impl<'d> Scope<'_, 'd> {
             .map(|r| rect_bounds(r.x0, r.y0, r.x1, r.y1)))
     }
 
+    /// Transform a host-measured local box directly into the group's space.
+    pub(crate) fn group_object_box(
+        &mut self,
+        layer: &'d Node,
+        time: f64,
+        inverse: &Mat4,
+        host: &dyn LayerHost,
+    ) -> JsResult<Option<Box3>> {
+        // Recipe animation can replace both the authored source and its
+        // offset. Let the scene evaluate those together.
+        let Some(source) = layer
+            .get("d")
+            .and_then(|d| d.get("data")?.get("object"))
+            .filter(|o| !node::truthy(o.get("generation")))
+            .and_then(|o| o.get("source"))
+        else {
+            return Ok(None);
+        };
+        let Some((min, max)) = host.group_object_bounds(
+            source,
+            self.project.root().get("assets"),
+            (time - node::to_number(layer.get("from"))).max(0.0),
+        ) else {
+            return Ok(None);
+        };
+        let world = self.world3d(layer, time, false)?;
+        Ok(Some(
+            Box3 { min, max }.transformed(&m3::multiply(inverse, &world)),
+        ))
+    }
+
     /// `modelGroupBounds(PM, group, time)` (the caller checked
     /// `isModelGroup`), with its depth extent (`z0`, `z1`).
     pub fn model_group_bounds3d(
@@ -1006,10 +1037,6 @@ impl<'d> Scope<'_, 'd> {
         time: f64,
         host: &mut dyn LayerHost,
     ) -> JsResult<Option<Bounds>> {
-        let Some(g) = host.geometry() else {
-            return Err(host_only("model group bounds"));
-        };
-        let scene = self.composition_scene3d(time, g)?;
         let inverse = m3::invert(&self.world3d(group, time, false)?);
         let gid = node::get(group, b"id").to_js();
         let mut b = Box3::EMPTY;
@@ -1023,6 +1050,14 @@ impl<'d> Scope<'_, 'd> {
             }
             match Role3d::of(child) {
                 Some(Role3d::Object) => {
+                    if let Some(bounds) = self.group_object_box(child, time, &inverse, host)? {
+                        b.union(&bounds);
+                        continue;
+                    }
+                    let g = host
+                        .geometry()
+                        .ok_or_else(|| host_only("model group bounds"))?;
+                    let scene = self.composition_scene3d(time, g)?;
                     let id = node::to_js_string(node::member(Some(child), "id")).to_string_lossy();
                     if let Some(o) = scene.scene.object_box(&id) {
                         b.union(&o.transformed(&inverse));

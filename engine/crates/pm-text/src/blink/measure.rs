@@ -517,7 +517,7 @@ pub struct MeasureMemo {
 }
 
 /// Measurements kept per session.
-const MEASURE_MEMO_BYTES: usize = 8 * 1024 * 1024;
+const MEASURE_MEMO_BYTES: usize = 4 * 1024 * 1024;
 
 fn memo_hash(setup: &FontSetup, text: &[u16]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -585,10 +585,6 @@ impl MeasureMemo {
             bytes,
         });
         self.bytes += bytes;
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
     }
 }
 

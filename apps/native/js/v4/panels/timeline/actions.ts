@@ -1,5 +1,4 @@
 import type { Modifiers } from "./model";
-import type { Json } from "../../src/protocol";
 
 /** Native hit-test/field actions. Times are composition seconds; drag samples
  * are totals from pointer-down. The Rust worker owns previews and history. */
@@ -98,18 +97,3 @@ export type NativeAction = (
   | ({ type: "proEdit"; linked?: boolean } & ProEdit)
 ) & { document?: string; revision?: string };
 
-/** Production built-in service action; source bytes/JSON come from migration or
- * explicit import. Library inspection supplies the exact stateRevision. */
-export type EasingLibraryAction = {
-  type: "easingLibrary";
-  stateRevision: string;
-} & (
-  | { action: "import"; source: Json; ids?: string[] }
-  | { action: "addGroup"; id: string; name: string }
-  | { action: "save"; group: string; id: string; name: string; curve: Json }
-  | { action: "duplicate"; id: string; newId: string; name: string }
-  | { action: "color"; id: string; color: string }
-  | { action: "rename"; id: string; name: string }
-  | { action: "move"; id: string; group: string; before?: string }
-  | { action: "archive"; id: string }
-);

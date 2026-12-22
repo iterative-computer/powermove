@@ -20,8 +20,10 @@ use std::sync::Arc;
 /// the layer ids its steps wrote.
 #[derive(Default)]
 pub struct Before {
-    layers: HashMap<String, Value>,
-    touched: HashSet<String>,
+    pub(crate) layers: HashMap<String, Value>,
+    pub(crate) touched: HashSet<String>,
+    /// Layers other runs added while the turn ran ([`others_added`]).
+    pub(crate) others: HashSet<String>,
 }
 
 /// The Controller's review state.
@@ -48,13 +50,9 @@ fn value(node: Option<&pm_model::Node>) -> Value {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null)
 }
-fn num(v: &Value) -> f64 {
-    let v = if v.get("v").is_some() { &v["v"] } else { v };
-    v.as_f64().unwrap_or(0.)
-}
 
 /// The open composition's layers as JSON (`pm-mcp`'s shape), in stack order.
-fn layers(p: &Published) -> Vec<Value> {
+pub(crate) fn layers(p: &Published) -> Vec<Value> {
     let Some(root) = p.snapshot.root() else {
         return vec![];
     };
@@ -99,14 +97,43 @@ pub fn read_before(kernel: &KernelHandle, project: &str, comp: &str, writers: &[
         .into_iter()
         .filter_map(|l| Some((l["id"].as_str()?.to_owned(), l)))
         .collect();
-    let touched = doc["paths"]
+    let touched = doc["layers"]
         .as_array()
         .into_iter()
         .flatten()
-        .flat_map(|p| p.as_array().cloned().unwrap_or_default())
-        .filter_map(|s| s.as_str().map(str::to_owned))
+        .filter_map(|id| id.as_str().map(str::to_owned))
         .collect();
-    Some(Before { layers, touched })
+    Some(Before { layers, touched, others: HashSet::new() })
+}
+
+/// The layers of composition `comp` (`now`) that other runs added while a
+/// turn ran. `writers`: every run's writers from the turn's first on, in
+/// the order each first wrote, and whether it is the turn's. A writer is
+/// credited with what came in from its first step to the next writer's.
+pub fn others_added(
+    kernel: &KernelHandle,
+    project: &str,
+    comp: &str,
+    now: &[Value],
+    writers: &[(Writer, bool)],
+) -> HashSet<String> {
+    let ids = |layers: &mut dyn Iterator<Item = String>| layers.collect::<HashSet<String>>();
+    let now = ids(&mut now.iter().filter_map(|l| l["id"].as_str().map(str::to_owned)));
+    let befores: Vec<(bool, HashSet<String>)> = writers
+        .iter()
+        .filter_map(|(writer, own)| {
+            let before = read_before(kernel, project, comp, &[*writer])?;
+            Some((*own, ids(&mut before.layers.into_keys())))
+        })
+        .collect();
+    let mut others = HashSet::new();
+    for (i, (own, at)) in befores.iter().enumerate() {
+        if !own {
+            let next = befores.get(i + 1).map_or(&now, |(_, next)| next);
+            others.extend(next.difference(at).cloned());
+        }
+    }
+    others
 }
 
 /// The review of `layers` (the open composition), with the turn's
@@ -406,11 +433,6 @@ pub fn differences(old: &Value, new: &Value) -> Vec<String> {
     lines
 }
 
-/// Seconds a step's change starts at: a layer's In.
-pub fn start_of(layers: &[Value], id: &str) -> Option<f64> {
-    layers.iter().find(|l| l["id"] == id).and_then(|l| l["from"].as_f64())
-}
-
 impl State {
     /// Follows who edited last: a person's own edit after the agent's (a
     /// committed edit from the interface) settles the turn's marks, so the
@@ -574,6 +596,7 @@ mod tests {
             .into_iter()
             .collect(),
             touched: ["A".to_owned()].into_iter().collect(),
+            others: HashSet::new(),
         };
         let layers = vec![
             json!({"id": "A", "type": "video", "from": 0, "dur": 4, "d": {"asset": "m1", "gain": 0.708},

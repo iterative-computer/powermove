@@ -4,15 +4,14 @@
 //! on workers and acknowledge them; kernel writes return nonblocking futures.
 //! See docs/native/panels/agentpanel.md for tagged evidence and integration limits.
 pub mod activity;
+pub mod changes;
 pub mod composer;
 pub mod input;
 pub mod interaction;
-pub mod kernel;
 pub mod model;
 pub mod placement;
 pub mod questions;
 pub mod runtime;
-pub mod store;
 pub mod v4;
 pub mod view;
 
@@ -39,5 +38,3 @@ impl std::fmt::Display for Error {
         }
     }
 }
-
-pub mod work_groups;

@@ -578,7 +578,15 @@ pub fn after_launch(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) 
         return;
     }
     cx.set_global(Profile(profile.clone()));
-    start_sparkle(cx);
+    // Defer loading Sparkle.framework off the first-window critical path;
+    // `check_now` loads it on demand if invoked before the timer fires.
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(2))
+            .await;
+        let _ = cx.update(start_sparkle);
+    })
+    .detach();
     let source = fixture(&profile);
     let current = current_version();
     let work = cx.background_executor().spawn({

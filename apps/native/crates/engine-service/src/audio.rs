@@ -25,7 +25,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -145,18 +145,13 @@ impl Drop for SimDevice {
 }
 
 /// Decoded audio kept per viewer.
-const SOURCE_BUDGET: usize = 24 * 1024 * 1024;
+const SOURCE_BUDGET: usize = 16 * 1024 * 1024;
 const DECODE_WORKERS: usize = 2;
 
 // The audio control thread is ordinary-priority. Keep these clock reads and
 // the diagnostic write out of pm-audio's real-time producer and callback.
-fn control_profile_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("PM_AUDIO_PROFILE").is_some())
-}
-
 fn play_receive_stamp(ctl: &AudioCtl) -> Option<u64> {
-    (control_profile_enabled()
+    (pm_audio::profile::enabled()
         && matches!(
             ctl,
             AudioCtl::Play { .. } | AudioCtl::Transport(TransportCommand::Play { .. })
@@ -430,7 +425,7 @@ impl AudioLink {
                 .unwrap_or_else(|e| e.into_inner())
                 .ingress_request_us = Some(pm_audio::clock::host_now_us());
         }
-        let sent_us = (control_profile_enabled() && matches!(&ctl, AudioCtl::Play { .. }))
+        let sent_us = (pm_audio::profile::enabled() && matches!(&ctl, AudioCtl::Play { .. }))
             .then(pm_audio::clock::host_now_us);
         let _ = self.tx.send(ctl);
         if let Some(sent_us) = sent_us {
@@ -530,6 +525,9 @@ impl Control {
             pending.store(share, std::sync::atomic::Ordering::Release);
         });
         let mut had_playback = false;
+        let mut idle_since: Option<Instant> = None;
+        let mut idle_trimmed = false;
+        const DEVICE_IDLE_PAUSE: Duration = Duration::from_secs(2);
         loop {
             let share = requested.swap(u64::MAX, std::sync::atomic::Ordering::AcqRel);
             if share != u64::MAX || (!had_playback && self.playback.is_some()) {
@@ -548,7 +546,43 @@ impl Control {
                 ),
                 ..Default::default()
             });
-            let timeout = self.wait().min(Duration::from_millis(250));
+            // Pause the CoreAudio HAL stream after 2 s of paused silence so it
+            // stops firing 750 Hz real-time callbacks while the editor is idle.
+            let audio_idle = self.playback.is_some()
+                && !self.running()
+                && !self.levels_running
+                && self.skim.next_due().is_none()
+                && self.pending_commands.is_empty()
+                && !self.dirty
+                && self.watch_until.is_none_or(|w| Instant::now() >= w);
+            let idle_pause_wait = if audio_idle {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                let elapsed = since.elapsed();
+                if elapsed >= DEVICE_IDLE_PAUSE {
+                    if let Some(playback) = &self.playback {
+                        playback.pause_device();
+                        if !idle_trimmed {
+                            playback.release_idle_cache();
+                            crate::memory::pressure_relief();
+                            idle_trimmed = true;
+                        }
+                    }
+                    None
+                } else {
+                    Some(DEVICE_IDLE_PAUSE - elapsed)
+                }
+            } else {
+                idle_since = None;
+                idle_trimmed = false;
+                None
+            };
+            let max_idle = if self.playback.is_some() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(5)
+            };
+            let timeout = self.wait().min(max_idle);
+            let timeout = idle_pause_wait.map_or(timeout, |w| timeout.min(w));
             let first = match self.rx.recv_timeout(timeout) {
                 Ok(ctl) => Some(ctl),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -642,9 +676,9 @@ impl Control {
                     due.saturating_duration_since(Instant::now())
                 })
             }
-            // Paused preparation and device health continue changing
-            // without controls or levels; keep diagnostics current too.
-            _ if feeding => LEVELS_INTERVAL,
+            // Paused and settled: wake calmly for diagnostics instead of
+            // polling at 30 Hz forever while nothing is playing.
+            _ if feeding => Duration::from_secs(2),
             _ => Duration::from_secs(3600),
         };
         // Levels while the device plays (or is about to).
@@ -1185,7 +1219,7 @@ impl Control {
         let Some(playback) = &self.playback else {
             return None;
         };
-        let profiled = control_profile_enabled();
+        let profiled = pm_audio::profile::enabled();
         let mut timing = ProjectTiming {
             start_us: profiled.then(pm_audio::clock::host_now_us).unwrap_or(0),
             ..ProjectTiming::default()

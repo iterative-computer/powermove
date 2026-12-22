@@ -248,6 +248,13 @@ def bundle(executable, destination, channel, version, build,
         if compile_assets:
             run(["install_name_tool", "-rpath", "@executable_path/../lib",
                  "@executable_path/../Frameworks", target])
+    # LaunchServices treats executables in MacOS as the editor. Give MCP a
+    # Helpers entry point without duplicating the signed engine, and keep
+    # its sibling tools discoverable relative to current_exe().
+    (contents / "Helpers").mkdir()
+    (contents / "Helpers/pm-mcp").symlink_to("../MacOS/" + EXECUTABLE)
+    for tool in (*HELPERS, "ffmpeg", "ffprobe"):
+        (contents / "Helpers" / tool).symlink_to("../MacOS/" + tool)
     # The app and the tools link FFmpeg's libraries by @rpath (libavformat.63.dylib
     # and so on): each goes into Frameworks under that name, and the executable
     # loses the build machine's absolute rpath so it loads only what it carries.
@@ -647,9 +654,8 @@ def symbols(executable, destination, version, build, run=run, line_tables=True):
     target = destination / (executable.name + ".dSYM")
     packed = executable.with_name(executable.name + ".dSYM")
     if packed.is_dir():
-        # [profile.dist] packs line-table debuginfo into a .dSYM before stripping
-        # symbols from the shipped Mach-O; Cargo links it beside the binary from
-        # deps/. A dsymutil of the stripped binary would hold no line tables.
+        # Cargo links the packed .dSYM beside the binary from deps/. The
+        # shipped Mach-O retains function names but has no line tables.
         shutil.copytree(packed.resolve(), target)
         # Its DWARF file carries Cargo's hashed name; tools expect the executable's.
         for dwarf in (target / "Contents/Resources/DWARF").iterdir():
@@ -659,15 +665,22 @@ def symbols(executable, destination, version, build, run=run, line_tables=True):
         run(["dsymutil", executable, "-o", target])
     if line_tables and not has_rust_line_tables(target):
         raise ValueError(f"{target} has no Rust line tables: crash reports would not symbolicate")
+    if os.environ.get("POSTHOG_CLI_API_KEY") or os.environ.get("POSTHOG_CLI_DRY_RUN") == "1":
+        upload_symbols(destination, version, build, executable.name, run)
+
+
+def upload_symbols(destination, version, build, executable="powermove-native", run=run):
+    """Upload an existing symbols artifact, without rebuilding or signing."""
     dry = os.environ.get("POSTHOG_CLI_DRY_RUN") == "1"
     if not os.environ.get("POSTHOG_CLI_API_KEY") and not dry:
-        print("No POSTHOG_CLI_API_KEY: the dSYM is written; the upload is skipped.")
-        return
+        raise ValueError("Set POSTHOG_CLI_API_KEY to upload crash symbols")
+    if not (destination / (executable + ".dSYM")).is_dir():
+        raise ValueError("Missing dSYM in the symbols directory")
     os.environ.setdefault("POSTHOG_CLI_HOST", POSTHOG_APP_HOST)
     os.environ.setdefault("POSTHOG_CLI_PROJECT_ID", POSTHOG_PROJECT)
     run(["posthog-cli"] + (["--dry-run"] if dry else []) + [
         "dsym", "upload", "--directory", destination,
-        "--main-dsym", executable.name + ".dSYM",
+        "--main-dsym", executable + ".dSYM",
         "--release-name", "powermove", "--release-version", version, "--build", build,
         "--skip-on-conflict"])
 
@@ -704,6 +717,9 @@ def main():
     symbol_set.add_argument("--build", required=True)
     symbol_set.add_argument("--no-line-tables", action="store_true",
                             help="a debug-profile proof bundle, built without debuginfo")
+    upload = commands.add_parser("upload-symbols")
+    upload.add_argument("--directory", required=True, type=Path)
+    upload.add_argument("--version", required=True)
     feed = commands.add_parser("feeds")
     feed.add_argument("--zip", required=True, type=Path)
     feed.add_argument("--destination", required=True, type=Path)
@@ -745,6 +761,8 @@ def main():
     elif args.command == "symbols":
         symbols(args.executable, args.destination, args.version, args.build,
                 line_tables=not args.no_line_tables)
+    elif args.command == "upload-symbols":
+        upload_symbols(args.directory, args.version, args.version)
     elif args.command == "verify-sparkle-archive":
         verify_sparkle_archive(args.artifact)
     elif args.command == "sign":

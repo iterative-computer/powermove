@@ -290,146 +290,17 @@ fn dock(id: &str, size: Option<f32>, groups: Vec<Group>) -> Dock {
     }
 }
 impl Layout {
-    /// A built-in workspace's layout (the design one for any other id).
     /// Whether `id` is a workspace Powermove ships, with its own preset layout.
     pub fn has_preset(id: &str) -> bool {
-        matches!(id, "after-effects" | "premiere-pro" | "davinci-resolve" | "powermove")
-            || crate::workspace::preset(id).is_some()
+        id == "powermove" || crate::workspace::preset(id).is_some()
     }
+    /// A built-in workspace's layout (the design one for any other id).
     pub fn preset(id: &str) -> Self {
-        match id {
-            "after-effects" => return Self::after_effects_preset(),
-            "premiere-pro" => return Self::premiere_pro_preset(),
-            "davinci-resolve" => return Self::davinci_resolve_preset(),
-            "powermove" => return Self::preset(crate::workspace::FALLBACK),
-            _ => {}
-        }
         crate::workspace::layout(
             &crate::workspace::preset(id)
                 .or_else(|| crate::workspace::preset(crate::workspace::FALLBACK))
                 .unwrap_or_default(),
         )
-    }
-
-    /// Authentic Adobe After Effects workspace geometry:
-    /// - Full-width bottom timeline spanning under the right dock (`full_width_bottom: true`)
-    /// - Left column with Project (`assets`) tabbed with Effect Controls (`layer-effects`)
-    /// - Center Composition viewer (`viewer`)
-    /// - Right column with stacked Properties (`inspector`), Effects & Presets + Easing (`fxbrowser` + `easing`), and Agent (`agent`)
-    pub fn after_effects_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "after-effects".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(280.),
-                    vec![group(&["assets", "layer-effects"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![
-                        group(&["inspector"], None),
-                        group(&["fxbrowser", "easing"], Some(260.)),
-                        group(&["agent"], Some(280.)),
-                    ],
-                ),
-                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
-            ],
-        }
-    }
-
-    /// Adobe Premiere Pro workspace geometry.
-    pub fn premiere_pro_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "premiere-pro".into(),
-            full_width_bottom: false,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(260.),
-                    vec![group(&["assets", "fxbrowser"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock("bottom", Some(320.), vec![group(&["timeline"], None)]),
-                dock(
-                    "right",
-                    Some(300.),
-                    vec![group(&["inspector", "layer-effects", "color"], None)],
-                ),
-            ],
-        }
-    }
-
-    /// DaVinci Resolve workspace geometry.
-    pub fn davinci_resolve_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "davinci-resolve".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(260.),
-                    vec![group(&["assets", "fxbrowser"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![
-                        group(&["inspector", "color"], None),
-                        group(&["scopes"], Some(220.)),
-                    ],
-                ),
-                dock("bottom", Some(280.), vec![group(&["timeline"], None)]),
-            ],
-        }
-    }
-
-    /// Final Cut Pro preset layout: Browser/Libraries on the left, Viewer in
-    /// the center, full-height Inspector on the right, and a full-width
-    /// magnetic-style Timeline across the bottom.
-    pub fn final_cut_pro_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "final-cut-pro".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(310.),
-                    vec![group(&["assets"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![group(&["inspector"], None)],
-                ),
-                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
-            ],
-        }
     }
 
     /// Exports the complete layout tree as JSON, preserving all docks,
@@ -1076,13 +947,13 @@ impl Layout {
         let bh = bottom.map_or(0., |(_, d)| {
             folded_band(d, t)
                 .unwrap_or(d.size.unwrap_or(DEFAULT_TIMELINE).max(dock_floor(d, t)))
-                .min((bounds.h - upper_least(bounds, t) - gap).max(0.))
+                .min((bounds.h - upper_least(t) - gap).max(0.))
         });
         let bg = if bottom.is_some() { gap } else { 0. };
         let th = top.map_or(0., |(_, d)| {
             folded_band(d, t)
                 .unwrap_or(d.size.unwrap_or(DEFAULT_TOP).max(dock_floor(d, t)))
-                .min((bounds.h - bh - bg - upper_least(bounds, t) - gap).max(0.))
+                .min((bounds.h - bh - bg - upper_least(t) - gap).max(0.))
         });
         let tg = if top.is_some() { gap } else { 0. };
         let upper = bounds.h - bh - bg;
@@ -1593,7 +1464,7 @@ impl Layout {
             // The original app: at least `band_least` (and its panels'
             // floors), leaving `band_room` for the columns.
             let least = dock_floor(&self.docks[divider.dock], t).max(t.metrics.band_least);
-            let most = (bounds.h - other - upper_least(bounds, t) - gap).max(least);
+            let most = (bounds.h - other - upper_least(t) - gap).max(least);
             // The bottom band grows as its top edge moves up; the top band
             // as its bottom edge moves down.
             let grow = if self.docks[divider.dock].id == "top" {
@@ -2191,11 +2062,9 @@ impl Layout {
         }
         Ok(())
     }
-    /// Header drags retain tab order, active tab and the stack's size.
-    pub fn move_stack_to(&mut self, id: &str, target: DropTarget) -> anyhow::Result<()> {
-        self.move_to(id, target, true)
-    }
-    fn move_to(&mut self, id: &str, target: DropTarget, stack: bool) -> anyhow::Result<()> {
+    /// Moves a panel, or with `stack` its whole stack: header drags retain
+    /// tab order, active tab and the stack's size.
+    pub fn move_to(&mut self, id: &str, target: DropTarget, stack: bool) -> anyhow::Result<()> {
         let (di, gi, ti) = self
             .find(id)
             .ok_or_else(|| anyhow::anyhow!("Unknown panel"))?;
@@ -2460,11 +2329,7 @@ impl Layout {
     }
     /// Before a splitter between two panels is dragged: a folded one beside
     /// it opens again (the original app), so the drag has room to work in.
-    pub fn expand_beside(&mut self, divider: &Divider) -> bool {
-        self.expand_visible_beside(divider, divider.group.map(|i| i + 1))
-    }
-
-    pub(crate) fn expand_visible_beside(&mut self, divider: &Divider, next: Option<usize>) -> bool {
+    pub fn expand_beside(&mut self, divider: &Divider, next: Option<usize>) -> bool {
         let Some(i) = divider.group else {
             // A folded band's own splitter: its stacks open to its size.
             return self.docks.get_mut(divider.dock).is_some_and(|d| {
@@ -2485,36 +2350,11 @@ impl Layout {
         }
         changed
     }
-    /// A dock's size as its workspace shipped it (the original app's
-    /// double-click on a dock's splitter); false for a divider between panels.
     /// A double-click on a divider between two panels: each goes back to
     /// its height in the workspace as shipped (a panel the preset has in
     /// this dock), else the two share their room equally. The rest of the
     /// dock keeps what it shows.
-    pub fn reset_split(&mut self, divider: &Divider, bounds: Rect, t: &Tokens) -> bool {
-        self.reset_split_impl(divider, bounds, t, None)
-    }
-    pub fn reset_split_with_panel_heights(
-        &mut self,
-        divider: &Divider,
-        bounds: Rect,
-        t: &Tokens,
-        natural: &BTreeMap<String, f32>,
-    ) -> bool {
-        self.reset_split_impl(divider, bounds, t, Some(natural))
-    }
-    fn reset_split_impl(
-        &mut self,
-        divider: &Divider,
-        bounds: Rect,
-        t: &Tokens,
-        natural: Option<&BTreeMap<String, f32>>,
-    ) -> bool {
-        let geometry = self.geometry_impl(bounds, t, natural);
-        self.reset_split_from_geometry(divider, bounds, t, &geometry, natural)
-    }
-
-    pub(crate) fn reset_split_from_geometry(
+    pub fn reset_split(
         &mut self,
         divider: &Divider,
         bounds: Rect,
@@ -2864,9 +2704,8 @@ pub fn group_least(g: &Group, t: &Tokens) -> f32 {
 /// The least height of the row above the timeline: a share of the docking
 /// area, so a short window shrinks the timeline too and the viewer never
 /// collapses to a header.
-fn upper_least(bounds: Rect, t: &Tokens) -> f32 {
+fn upper_least(t: &Tokens) -> f32 {
     // The original app leaves `band_room` above the timeline's dock.
-    let _ = bounds;
     t.metrics.band_room.max(t.metrics.min_panel)
 }
 /// A band dock (the timeline's row) whose stacks are all folded is only
@@ -3024,6 +2863,20 @@ fn side_group_heights(
             }
         })
         .collect();
+    // Beside the Agent, Properties is no taller than what it shows: a saved
+    // share past its content would be blank space the Agent's conversation
+    // could use. Longer fields keep the share and scroll inside it.
+    if groups.iter().any(|g| !g.collapsed && is_agent_panel(g.active())) {
+        for (g, h) in groups.iter().zip(&mut heights) {
+            if !g.collapsed
+                && g.size.is_none()
+                && is_properties(g.active())
+                && let Some(content) = natural.get(g.active()).copied().filter(|c| c.is_finite() && *c > 0.)
+            {
+                *h = h.min(content.max(side_group_resize_floor(g, t, Some(content))));
+            }
+        }
+    }
     // Properties follows its content while another open panel shares the
     // column; its saved splitter height also takes precedence over spare space.
     let fills_column = |g: &Group| !g.collapsed && g.size.is_none() && !is_properties(g.active());
@@ -3075,6 +2928,34 @@ fn side_group_heights(
             over -= take;
         }
         let _ = over;
+    }
+    // A column holding the Agent keeps its composer in view: what still
+    // overflows comes out of Properties (which scrolls its own fields) and
+    // of splitter shares, down to the heights they can be resized to, before
+    // the column scrolls. A fixed size, and a finite panel's controls, stay.
+    if let Some(agent) = groups.iter().position(|g| !g.collapsed && is_agent_panel(g.active())) {
+        let over = heights.iter().sum::<f32>() - available;
+        if over > 0. {
+            let slacks: Vec<f32> = groups
+                .iter()
+                .zip(&heights)
+                .enumerate()
+                .map(|(i, (g, &h))| {
+                    let soft = is_properties(g.active()) || bases.contains_key(&g.tabs[0]);
+                    if i == agent || g.collapsed || g.size.is_some() || !soft {
+                        return 0.;
+                    }
+                    (h - side_group_resize_floor(g, t, natural.get(g.active()).copied())).max(0.)
+                })
+                .collect();
+            let total: f32 = slacks.iter().sum();
+            if total > 0. {
+                let take = over.min(total);
+                for (h, slack) in heights.iter_mut().zip(&slacks) {
+                    *h -= *slack * take / total;
+                }
+            }
+        }
     }
 
     let mut extra = (available - heights.iter().sum::<f32>()).max(0.);
@@ -3188,6 +3069,67 @@ fn a_column_showing_the_agent_scrolls_instead_of_crushing_panels() {
     assert_eq!(h[2], 220.);
     assert_eq!(h[3], 240.);
     assert_eq!(h[4], 330.);
+}
+
+#[cfg(test)]
+#[test]
+fn the_agents_composer_stays_in_a_short_windows_column() {
+    let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let group = |tabs: &[&str], size: Option<f32>| Group {
+        tabs: tabs.iter().map(|id| (*id).to_owned()).collect(),
+        active: 0,
+        collapsed: false,
+        size,
+    };
+    // Design's right column in a 900 pt window, and a 13" screen's
+    // shorter one: Properties above the Agent and its draft.
+    let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], Some(280.))];
+    for (window, viewport) in [(900., 568.), (800., 468.)] {
+        let agent = t.agent_panel_minimum_height() + 40.;
+        let natural = BTreeMap::from([("inspector".to_owned(), 355.), ("agent".to_owned(), agent)]);
+        let h = side_group_heights(&groups, viewport, window, &t, &natural, &BTreeMap::new());
+        assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{window}: {h:?}");
+        assert!(h[1] >= agent.max(280.) - 0.5, "{window}: {h:?}");
+        assert!(h[0] >= 150. - 0.5, "{window}: {h:?}");
+        // Splitter shares are soft too: a dragged Properties gives way as
+        // the draft grows.
+        let bases = BTreeMap::from([("inspector".to_owned(), 300.), ("agent".to_owned(), 260.)]);
+        let tall = BTreeMap::from([("inspector".to_owned(), 355.), ("agent".to_owned(), agent + 60.)]);
+        let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], None)];
+        let h = side_group_heights(&groups, viewport, window, &t, &tall, &bases);
+        assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{window}: {h:?}");
+        assert!(h[1] >= agent + 60. - 0.5, "{window}: {h:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn properties_beside_the_agent_is_no_taller_than_its_fields() {
+    let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let group = |tabs: &[&str], size: Option<f32>| Group {
+        tabs: tabs.iter().map(|id| (*id).to_owned()).collect(),
+        active: 0,
+        collapsed: false,
+        size,
+    };
+    // Design's saved right column: a Properties share and a sized Agent.
+    let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], Some(344.6))];
+    let bases = BTreeMap::from([("inspector".to_owned(), 512.4)]);
+    let viewport = 816.;
+    let agent = t.agent_panel_minimum_height();
+    // No layer selected: the composition's few fields, and the Agent takes
+    // the rest of the column.
+    let idle = BTreeMap::from([("inspector".to_owned(), 240.), ("agent".to_owned(), agent)]);
+    let h = side_group_heights(&groups, viewport, 900., &t, &idle, &bases);
+    assert_eq!(h[0], 240., "{h:?}");
+    assert!((h.iter().sum::<f32>() + t.metrics.dock_gap - viewport).abs() < 0.5, "{h:?}");
+    // A layer's long fields keep the share, scroll inside it, and the
+    // Agent keeps its room.
+    let long = BTreeMap::from([("inspector".to_owned(), 1400.), ("agent".to_owned(), agent)]);
+    let h = side_group_heights(&groups, viewport, 900., &t, &long, &bases);
+    assert!(h[0] <= 512.4 && h[0] >= 150., "{h:?}");
+    assert!(h[1] >= 344.6 - 0.5, "{h:?}");
+    assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{h:?}");
 }
 
 #[cfg(test)]
@@ -3496,67 +3438,6 @@ pub fn layout_name(name: &str) -> anyhow::Result<String> {
 }
 /// Share of the docking area an edge-dock preview covers (the outer 25 %).
 pub const EDGE_ZONE: f32 = 0.25;
-/// Empty state for a panel with nothing to show (language §9/§14): a
-/// `heading`, one `reading` line and an optional action (label, command).
-pub fn empty_state(
-    id: &str,
-) -> (
-    &'static str,
-    &'static str,
-    Option<(&'static str, &'static str)>,
-) {
-    match id {
-        "assets" => (
-            "No Media",
-            "Import files or drag them here.",
-            Some(("Import…", "import")),
-        ),
-        "inspector" => (
-            "No Selection",
-            "Select a layer to see its properties.",
-            None,
-        ),
-        "layer-effects" => ("No Selection", "Select a layer to see its effects.", None),
-        "fxbrowser" => (
-            "No Effects",
-            "Installed effects and presets appear here.",
-            None,
-        ),
-        "viewer" | "timeline" => (
-            "No Composition",
-            "Open a project to start editing.",
-            Some(("Open…", "open")),
-        ),
-        "gradient-controls" => ("No Gradient", "Select a gradient layer to edit it.", None),
-        "takes" => ("No Takes", "Takes you record appear here.", None),
-        "shader" => (
-            "No Shader",
-            "Select a shader layer to edit its source.",
-            None,
-        ),
-        "perf" => (
-            "No Measurements",
-            "Play the composition to measure it.",
-            None,
-        ),
-        "notes" => (
-            "No Notes",
-            "Notes you add to this project appear here.",
-            None,
-        ),
-        "color" => ("No Selection", "Select a layer to grade it.", None),
-        "easing" => (
-            "No Keyframes",
-            "Select keyframes in the timeline to ease them.",
-            None,
-        ),
-        "scopes" => ("No Picture", "Open a composition to see its scopes.", None),
-        "mixer" => ("No Audio", "No audio in this composition.", None),
-        "captions" => ("No Captions", "Open a project to see its captions.", None),
-        "transcript" => ("No Transcript", "Open a project to read what its clips say.", None),
-        _ => ("Nothing Here", "This panel has nothing to show yet.", None),
-    }
-}
 /// The panels one window offers: the built-ins, then what its extensions
 /// contribute (id, title), in Window ▸ Panels order. A contributed panel
 /// docks, tabs and persists like a built-in.
@@ -3619,30 +3500,6 @@ pub fn readable_title(id: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn builtin_title(id: &str) -> &str {
-    match id {
-        "assets" => "Project",
-        "layer-effects" => "Effect Controls",
-        "viewer" => "Viewer",
-        "timeline" => "Timeline",
-        "inspector" => "Properties",
-        "fxbrowser" => "Effects",
-        "agent" => "Agent",
-        "gradient-controls" => "Gradient",
-        "takes" => "Takes",
-        "shader" => "Shader",
-        "perf" => "Performance",
-        "notes" => "Notes",
-        "color" => "Color",
-        "easing" => "Easing",
-        "scopes" => "Scopes",
-        "mixer" => "Mixer",
-        "captions" => "Captions",
-        "transcript" => "Transcript",
-        "workspaces" => "Workspaces",
-        _ => id,
-    }
-}
 /// The viewer is the one panel always open; it keeps its stack to itself.
 pub const VIEWER: &str = "viewer";
 /// A panel the person can close, park or hide.
@@ -3653,29 +3510,51 @@ pub fn closable(id: &str) -> bool {
 pub fn stacks(id: &str) -> bool {
     id != VIEWER
 }
-/// Every built-in panel, in Window ▸ Panels order.
-pub const PANELS: [&str; 19] = [
-    "assets",
-    "layer-effects",
-    "viewer",
-    "timeline",
-    "inspector",
-    "fxbrowser",
-    "gradient-controls",
-    "takes",
-    "shader",
-    "perf",
-    "notes",
-    "color",
-    "easing",
-    "scopes",
-    "mixer",
-    "captions",
-    "transcript",
-    "workspaces",
-    // Docked when pinned from its popover (agent-panel.md §1).
-    "agent",
+/// What an empty panel says (language §9/§14): a heading, a reading line and
+/// an optional action (label, command).
+pub type EmptyState = (&'static str, &'static str, Option<(&'static str, &'static str)>);
+const NOTHING: EmptyState = ("Nothing Here", "This panel has nothing to show yet.", None);
+/// Every built-in panel, in Window ▸ Panels order: its id, its title and what
+/// it says with nothing to show.
+#[rustfmt::skip]
+const BUILTINS: [(&str, &str, EmptyState); 19] = [
+    ("assets", "Project", ("No Media", "Import files or drag them here.", Some(("Import…", "import")))),
+    ("layer-effects", "Effect Controls", ("No Selection", "Select a layer to see its effects.", None)),
+    ("viewer", "Viewer", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
+    ("timeline", "Timeline", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
+    ("inspector", "Properties", ("No Selection", "Select a layer to see its properties.", None)),
+    ("fxbrowser", "Effects", ("No Effects", "Installed effects and presets appear here.", None)),
+    ("gradient-controls", "Gradient", ("No Gradient", "Select a gradient layer to edit it.", None)),
+    ("takes", "Takes", ("No Takes", "Takes you record appear here.", None)),
+    ("shader", "Shader", ("No Shader", "Select a shader layer to edit its source.", None)),
+    ("perf", "Performance", ("No Measurements", "Play the composition to measure it.", None)),
+    ("notes", "Notes", ("No Notes", "Notes you add to this project appear here.", None)),
+    ("color", "Color", ("No Selection", "Select a layer to grade it.", None)),
+    ("easing", "Easing", ("No Keyframes", "Select keyframes in the timeline to ease them.", None)),
+    ("scopes", "Scopes", ("No Picture", "Open a composition to see its scopes.", None)),
+    ("mixer", "Mixer", ("No Audio", "No audio in this composition.", None)),
+    ("captions", "Captions", ("No Captions", "Open a project to see its captions.", None)),
+    ("transcript", "Transcript", ("No Transcript", "Open a project to read what its clips say.", None)),
+    ("workspaces", "Workspaces", NOTHING),
+    ("agent", "Agent", NOTHING),
 ];
+/// The built-in panels' ids, in that order.
+pub const PANELS: [&str; 19] = {
+    let mut ids = [""; 19];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = BUILTINS[i].0;
+        i += 1;
+    }
+    ids
+};
+/// What panel `id` says with nothing to show.
+pub fn empty_state(id: &str) -> EmptyState {
+    BUILTINS.iter().find(|row| row.0 == id).map_or(NOTHING, |row| row.2)
+}
+fn builtin_title(id: &str) -> &str {
+    BUILTINS.iter().find(|row| row.0 == id).map_or(id, |row| row.1)
+}
 /// Window edges that can receive a docked panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edge {
@@ -4181,7 +4060,7 @@ mod control_plane_layout_tests {
 
     #[test]
     fn after_effects_preset_gives_full_width_bottom_timeline_and_stops_right_above_bottom() {
-        let layout = Layout::after_effects_preset();
+        let layout = Layout::preset("after-effects");
         assert!(layout.full_width_bottom);
         assert_eq!(layout.workspace, "after-effects");
         let tokens = pm_design::Tokens::new(

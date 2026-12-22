@@ -164,9 +164,10 @@ impl Writer {
                 .build()
         };
         let settings = match a.codec {
-            AudioCodec::Pcm16 => pcm(16, false),
-            AudioCodec::Pcm24 => pcm(24, false),
-            AudioCodec::PcmF32 => pcm(32, true),
+            AudioCodec::Pcm16 | AudioCodec::Pcm24 | AudioCodec::PcmF32 => {
+                let (bits, float) = a.codec.pcm_layout().unwrap();
+                pcm(bits, float)
+            }
             AudioCodec::Aac => unsafe {
                 Dict::new()
                     .u32(key(AVFormatIDKey), kAudioFormatMPEG4AAC)
@@ -205,17 +206,13 @@ impl Writer {
         // The source the engine hands over: the output's own integer samples for
         // 16 and 24-bit PCM (the engine rounds and dithers, so the bytes are its
         // own and deterministic), interleaved f32 otherwise.
-        let (bits, flags) = match a.codec {
-            AudioCodec::Pcm16 => (
-                16,
-                kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-            ),
-            AudioCodec::Pcm24 => (
-                24,
-                kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-            ),
-            _ => (32, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked),
-        };
+        let (bits, float) = a.codec.pcm_layout().unwrap_or((32, true));
+        let flags = kAudioFormatFlagIsPacked
+            | if float {
+                kAudioFormatFlagIsFloat
+            } else {
+                kAudioFormatFlagIsSignedInteger
+            };
         let bytes = bits / 8 * a.channels as u32;
         let asbd = AudioStreamBasicDescription {
             mSampleRate: a.sample_rate as f64,

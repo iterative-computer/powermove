@@ -8,6 +8,22 @@ fn doc(text: &str) -> Document {
     Document::new(Some(parse(text).unwrap()), 1)
 }
 
+#[test]
+fn interning_preserves_deeply_nested_arrays_and_objects_on_a_worker() {
+    let text = format!("{}42{}", r#"[0,{"nested":"#.repeat(240), "},1]".repeat(240));
+    let document = doc(&text);
+    let mut node = document.root().unwrap();
+    for _ in 0..240 {
+        let NodeKind::Array(items) = node.kind() else { panic!("array") };
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].kind(), &NodeKind::Number(0.));
+        assert_eq!(items[2].kind(), &NodeKind::Number(1.));
+        node = items[1].get("nested").unwrap();
+    }
+    assert_eq!(node.kind(), &NodeKind::Number(42.));
+    assert_eq!(node.rev(), 1);
+}
+
 fn v(text: &str) -> Value {
     parse(text).unwrap()
 }
@@ -220,18 +236,18 @@ fn type_changes_rebuild_the_node() {
 fn resync_reconciles_against_the_mirror() {
     let mut d = doc(PROJECT);
     let mut value = d.to_value().unwrap();
-    let outcome = d.resync(Some(value.clone()), 5);
+    let outcome = d.resync_node(Some(Node::from_value(value.clone(), 5)), 5);
     assert!(!outcome.changed);
     assert_eq!(d.root().unwrap().rev(), 1);
     value
         .as_object_mut()
         .unwrap()
         .insert("assets", v(r#"{"x":{"id":"x"}}"#));
-    let outcome = d.resync(Some(value), 6);
+    let outcome = d.resync_node(Some(Node::from_value(value, 6)), 6);
     assert!(outcome.changed);
     assert_eq!(rev(&d, path!["assets"]), 6);
     assert_eq!(rev(&d, path!["comps"]), 1);
-    assert!(d.resync(None, 7).changed);
+    assert!(d.resync_node(None, 7).changed);
     assert!(d.root().is_none());
 }
 
@@ -372,7 +388,7 @@ fn a_resync_reconciled_against_another_mirror_shares_what_did_not_change() {
     // Two sessions (or two resyncs) of one large document hold one tree
     // plus what differs, with unchanged nodes keeping their revisions.
     let base = doc(PROJECT);
-    let same = Document::reconciled(&base, Some(v(PROJECT)), 4);
+    let same = Document::reconciled_node(&base, Some(Node::from_value(v(PROJECT), 4)), 4);
     assert_eq!(same.revision(), 4);
     let shared = |a: &Document, b: &Document, at: &[PathPart]| match (
         a.lookup(at).unwrap().kind(),
@@ -385,7 +401,7 @@ fn a_resync_reconciled_against_another_mirror_shares_what_did_not_change() {
     assert!(shared(&base, &same, &[]));
     assert_eq!(rev(&same, layers()), 1);
     let edited = PROJECT.replace(r#""name": "B""#, r#""name": "B2""#);
-    let next = Document::reconciled(&same, Some(v(&edited)), 5);
+    let next = Document::reconciled_node(&same, Some(Node::from_value(v(&edited), 5)), 5);
     assert!(shared(&same, &next, &path!["comps", "C1", "layers", 0]));
     assert!(shared(&same, &next, &path!["comps", "C1", "layers", 2]));
     assert!(!shared(&same, &next, &path!["comps", "C1", "layers", 1]));
@@ -474,17 +490,14 @@ fn parsing_straight_into_a_tree_and_reconciling_trees_match_the_value_path() {
             Node::from_value(v(&a), 3),
             "{a}"
         );
-        // Reconciling a parsed tree equals reconciling the parsed value.
+        // Reconciling a parsed tree matches building from Value and keeps base untouched.
         let base = Document::new(Some(v(&a)), 1);
-        let mut by_value = base.clone();
-        by_value.resync(Some(v(&b)), 2);
         let mut by_node = base.clone();
         by_node.resync_node(Some(Node::parse_bytes(b.as_bytes(), 2).unwrap()), 2);
-        assert_eq!(by_value, by_node, "{a} -> {b}");
-        let shared_value = Document::reconciled(&base, Some(v(&b)), 2);
         let shared_node =
             Document::reconciled_node(&base, Some(Node::parse_bytes(b.as_bytes(), 2).unwrap()), 2);
-        assert_eq!(shared_value, shared_node, "{a} -> {b}");
+        assert_eq!(by_node, shared_node, "{a} -> {b}");
+        assert_eq!(by_node.to_value(), Some(v(&b).json_normalized()), "{a} -> {b}");
         assert_eq!(base, Document::new(Some(v(&a)), 1), "the base is untouched");
     }
     assert!(Node::parse_bytes(b"{\"a\":", 1).is_err());
@@ -544,7 +557,7 @@ fn every_new_value_and_change_takes_a_new_edition() {
     fresh(d.edition());
     let value = d.to_value();
     let revision = d.revision() + 1;
-    d.resync(value, revision);
+    d.resync_node(value.map(|v| Node::from_value(v, revision)), revision);
     fresh(d.edition());
     let e = d.edition();
     let _ = (d.root(), d.to_value(), d.canonical_hash());

@@ -1,6 +1,6 @@
 use super::{
-    FaceSource, FallbackManifest, FamilyInfo, MANIFEST_SAMPLES, ManifestFace, ProjectDescriptors,
-    ProjectStyle, ScriptFallback, StyleInfo, content_key, select_face, source_key, web_synthesis,
+    FaceSource, FallbackManifest, MANIFEST_SAMPLES, ManifestFace, ProjectDescriptors,
+    ScriptFallback, content_key, select_face, source_key, web_synthesis,
 };
 use crate::font::{FaceFacts, FaceId, FaceInfo, FontBytes, FontDesc, FontResolver, WebDescriptors};
 use crate::sfnt::build_sfnt;
@@ -16,10 +16,9 @@ use objc2_core_text::{
     CTFontManagerCreateFontDescriptorFromData, CTFontSymbolicTraits, CTFontTableOptions,
     CTFontUIFontType, kCTFontCascadeListAttribute, kCTFontDisplayNameAttribute,
     kCTFontFamilyNameAttribute, kCTFontFamilyNameKey, kCTFontNameAttribute,
-    kCTFontStyleNameAttribute, kCTFontStyleNameKey, kCTFontSymbolicTrait, kCTFontTraitsAttribute,
-    kCTFontURLAttribute, kCTFontVariationAttribute, kCTFontVariationAxesAttribute,
-    kCTFontVariationAxisIdentifierKey, kCTFontVariationAxisMaximumValueKey,
-    kCTFontVariationAxisMinimumValueKey, kCTFontWeightTrait,
+    kCTFontStyleNameAttribute, kCTFontSymbolicTrait, kCTFontTraitsAttribute, kCTFontURLAttribute,
+    kCTFontVariationAttribute, kCTFontVariationAxisIdentifierKey,
+    kCTFontVariationAxisMaximumValueKey, kCTFontVariationAxisMinimumValueKey, kCTFontWeightTrait,
 };
 use objc2_foundation::{NSArray, NSNumber, NSString};
 use std::collections::{HashMap, HashSet};
@@ -352,13 +351,6 @@ impl CoreTextRegistry {
         usage
     }
 
-    pub fn faces(&self) -> impl Iterator<Item = (FaceId, &FaceInfo)> {
-        self.faces
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (i as FaceId, &f.info))
-    }
-
     /// Increments whenever project fonts or sources change, and with every
     /// change of the installed fonts. Answers given under an older
     /// generation may be stale (a family that resolved to an installed font
@@ -387,7 +379,6 @@ impl CoreTextRegistry {
         self.manifests.clear();
     }
 
-    // ------------------------------------------------------------ project fonts
 
     /// Registers a project font face under `family` (a `FontFace(family,
     /// data, descriptors)` added to the document). Project families take
@@ -423,35 +414,6 @@ impl CoreTextRegistry {
         self.sources.insert(family.to_string(), (data, blob));
         self.changed();
         Ok(())
-    }
-
-    /// Makes CoreText ready to find fallbacks for `face` (answers are
-    /// unchanged). CoreText gives a font its fallback cascade on its first
-    /// fallback lookup, reading the character sets of the fonts after it:
-    /// 6-20 ms in a fresh process (a check mark: 6 ms with Times as the
-    /// primary, 18 ms with a font registered from data), then well under a
-    /// millisecond for every later character. A frame that first shows a
-    /// character its font lacks waited for that; asking once ahead, for a
-    /// code point no font has (so the whole cascade is read), moves it off
-    /// the frame. The lookup goes through the face's own font object, the
-    /// one its fallback lookups use.
-    pub fn warm_fallback(&self, face: FaceId) {
-        let Some(face) = self.faces.get(face as usize) else {
-            return;
-        };
-        let string = char_string(UNASSIGNED);
-        let range = CFRange {
-            location: 0,
-            length: string.length(),
-        };
-        let _ = unsafe { face.ct.for_string(&string, range) };
-    }
-
-    /// Removes every project font and source (a project closed).
-    pub fn clear_project_fonts(&mut self) {
-        self.project.clear();
-        self.sources.clear();
-        self.changed();
     }
 
     fn changed(&mut self) {
@@ -496,7 +458,6 @@ impl CoreTextRegistry {
         ))
     }
 
-    // ------------------------------------------------------------ enumeration
 
     /// Installed families (`CTFontManagerCopyAvailableFontFamilyNames`)
     /// followed by project families not already listed, in order.
@@ -513,69 +474,6 @@ impl CoreTextRegistry {
             }
         }
         out
-    }
-
-    /// One family's faces and whether any of them is variable.
-    pub fn family_info(&mut self, family: &str) -> Option<FamilyInfo> {
-        self.sync_system();
-        let project: Vec<StyleInfo> = self
-            .project
-            .iter()
-            .filter(|p| p.family.eq_ignore_ascii_case(family))
-            .map(|p| StyleInfo {
-                name: unsafe { p.ct.name(kCTFontStyleNameKey) }
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
-                postscript_name: unsafe { p.ct.post_script_name() }.to_string(),
-                weight: p.descriptors.weight.0,
-                italic: p.descriptors.style != ProjectStyle::Normal,
-            })
-            .collect();
-        if !project.is_empty() {
-            let variable = self
-                .project
-                .iter()
-                .filter(|p| p.family.eq_ignore_ascii_case(family))
-                .any(|p| !crate::font::axes(p.data.as_slice(), 0).is_empty());
-            return Some(FamilyInfo {
-                name: family.to_string(),
-                styles: project,
-                variable,
-                project: true,
-            });
-        }
-        let all = unsafe { CTFontCollection::from_available_fonts(None) };
-        let list = unsafe { all.matching_font_descriptors_for_family(&cfstr(family), None) }?;
-        // SAFETY: the array holds CTFontDescriptors.
-        let list: CFRetained<CFArray<CTFontDescriptor>> =
-            unsafe { CFRetained::cast_unchecked(list) };
-        let mut styles = Vec::new();
-        let mut variable = false;
-        for desc in list.iter() {
-            let (sym, weight) = descriptor_traits(&desc);
-            let string = |key: &CFString| {
-                unsafe { desc.attribute(key) }
-                    .and_then(|v| v.downcast::<CFString>().ok())
-                    .map(|s| s.to_string())
-                    .unwrap_or_default()
-            };
-            styles.push(StyleInfo {
-                name: string(unsafe { kCTFontStyleNameAttribute }),
-                postscript_name: string(unsafe { kCTFontNameAttribute }),
-                weight: weight.map(to_css_weight).unwrap_or(NORMAL_WEIGHT) as f32,
-                italic: sym.unwrap_or(0) & TRAIT_ITALIC != 0,
-            });
-            if !variable {
-                variable = unsafe { desc.attribute(kCTFontVariationAxesAttribute) }.is_some();
-            }
-        }
-        styles.sort_by(|a, b| a.weight.total_cmp(&b.weight).then(a.italic.cmp(&b.italic)));
-        Some(FamilyInfo {
-            name: family.to_string(),
-            styles,
-            variable,
-            project: false,
-        })
     }
 
     /// The faces of `family` as font sources, for level 2 layout: a project
@@ -769,7 +667,6 @@ impl CoreTextRegistry {
         manifest
     }
 
-    // ------------------------------------------------------------ answers
 
     /// Answers a batch of resolver queries (a replay's misses, or the
     /// families a document names on open) with the records of every face
@@ -793,7 +690,6 @@ impl CoreTextRegistry {
         Ok(crate::answers::answer_batch(self, queries))
     }
 
-    // ------------------------------------------------------------ bytes and subsets
 
     /// The bytes of a blob a face reads.
     pub fn blob(&self, key: &str) -> Option<FontBytes> {
@@ -821,22 +717,6 @@ impl CoreTextRegistry {
         self.subsets.insert((key.to_string(), index), bytes.clone());
         Ok(bytes)
     }
-
-    /// Face `index` of blob `key` whole, outlines included, as a single-face
-    /// font (`subset::whole_face`). Not cached: a host loads each face once.
-    pub fn whole(&self, key: &str, index: u32) -> Result<Vec<u8>, RegistryError> {
-        let data = self
-            .blobs
-            .get(key)
-            .ok_or_else(|| RegistryError::UnknownBlob(key.to_string()))?;
-        crate::subset::whole_face(data.as_slice(), index).map_err(|source| RegistryError::Subset {
-            blob: key.to_string(),
-            index,
-            source,
-        })
-    }
-
-    // ------------------------------------------------------------ faces
 
     fn file_bytes(&mut self, path: &std::path::Path) -> Option<(FontBytes, String)> {
         if let Some(f) = self.files.get(path) {
@@ -1057,7 +937,6 @@ impl CoreTextRegistry {
         None
     }
 
-    // ------------------------------------------------------------ matching
 
     /// `BestStyleMatchForFamilyNS`.
     fn best_style_match_ns(
@@ -1409,7 +1288,7 @@ struct FontFiles {
     bytes: usize,
 }
 fn font_file_snapshot(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<FontBytes> {
-    const LIMIT: usize = 16 * 1024 * 1024;
+    const LIMIT: usize = 8 * 1024 * 1024;
     static FILES: std::sync::OnceLock<std::sync::Mutex<FontFiles>> = std::sync::OnceLock::new();
     let files = FILES.get_or_init(Default::default);
     let stamp = FontFileStamp::new(path, meta);
@@ -1726,9 +1605,6 @@ fn alternate_family(family: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
-/// A noncharacter no font maps ([`CoreTextRegistry::warm_fallback`]).
-const UNASSIGNED: u32 = 0x10FFFD;
 
 fn char_string(ch: u32) -> CFRetained<CFString> {
     let s = char::from_u32(ch)

@@ -14,7 +14,9 @@ mod access;
 #[cfg(test)]
 #[path = "../../../vendor/gpui-ce/crates/gpui_macos/src/native_text_selection.rs"]
 mod native_text_selection;
+mod new_from_media;
 mod after_open;
+mod agent_changes;
 mod agent_coedit;
 mod agent_glow;
 mod agent_clients;
@@ -68,6 +70,7 @@ mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
 mod infinite_drag;
+mod interface_motion;
 mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
@@ -116,6 +119,7 @@ mod migration_report;
 mod mixer_panel;
 mod audio_fixes;
 mod audio_graph;
+mod spring_graph;
 mod notes_panel;
 mod notifications;
 mod panel_bridge;
@@ -163,6 +167,9 @@ mod skimming;
 mod smoke;
 mod storage;
 mod pages;
+mod code_highlight;
+mod info_button;
+mod store_button;
 mod store_motion;
 mod store_window;
 #[cfg(test)]
@@ -183,6 +190,7 @@ mod transcription;
 mod dialogue;
 mod transcripts;
 mod updates;
+mod user_mcp;
 mod whats_new_sheet;
 mod v4_compile;
 mod v4_control;
@@ -196,7 +204,6 @@ mod v4_view_tests;
 mod ui_latency_bench;
 mod gesture_publish;
 mod studio_panes;
-mod studio_estimate_probe;
 mod viewer2;
 mod vector_panels;
 mod viewer_overlays;
@@ -248,7 +255,6 @@ fn profile_refusal(
 ) -> Option<String> {
     if args.first().is_some_and(|a| {
         a == "--engine-job"
-            || a == "--studio3d-estimate-probe"
             || a == "--smoke"
             || a == "--gate-p1-smoke"
     }) {
@@ -401,8 +407,37 @@ mod profile_guard_tests {
     }
 }
 
+/// AppKit registers even a windowless host as the editor when launched from
+/// Contents/MacOS. Finder can then send it the editor's reopen event (-600).
+/// Enter through the bundle's Helpers link before starting AppKit. exec keeps
+/// existing client commands, the PID, stdio and signal delivery intact.
+#[cfg(target_os = "macos")]
+fn enter_mcp_helper(args: &[std::ffi::OsString]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe()?;
+    let Some(dir) = exe.parent().filter(|dir| dir.ends_with("Contents/MacOS")) else {
+        return Ok(()); // Already in Helpers, or running a bare development binary.
+    };
+    let helper = dir.with_file_name("Helpers").join("pm-mcp");
+    let target = std::fs::read_link(&helper).context("Missing Powermove MCP helper link")?;
+    let name = exe.file_name().context("Missing executable name")?;
+    anyhow::ensure!(
+        target == std::path::Path::new("../MacOS").join(name)
+            && std::env::args_os().next().as_deref() != Some(helper.as_os_str()),
+        "Invalid Powermove MCP helper link"
+    );
+    Err(std::process::Command::new(helper).args(args).exec()).context("Start Powermove MCP helper")
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
+    let eval_host = args.iter().any(|a| a == "--listen");
+    #[cfg(target_os = "macos")]
+    if mcp_mode || eval_host {
+        enter_mcp_helper(&args)?;
+    }
     // First, before anything is opened: a development build never starts
     // without a profile of its own (`profile_refusal`).
     let info_plist = std::env::current_exe()
@@ -465,27 +500,24 @@ fn main() -> Result<()> {
             mode => stage_capture::run(PathBuf::from(out), mode == Some("stills"), false),
         };
     }
-    if args.first().is_some_and(|a| a == "--cold-playback-bench") {
-        return pro_media::cold_playback_bench();
-    }
     let headless = args
         .first()
         .is_some_and(|a| a == "--engine-job" || a == "--smoke" || a == "--gate-p1-smoke")
-        || args.iter().any(|a| a == "--powermove-mcp" || a == "--listen")
-        || args.first().is_some_and(|a| a == "--studio3d-estimate-probe");
+        || mcp_mode
+        || eval_host;
     if !headless {
         platform::route_sigterm();
-    } else if args.iter().any(|a| a == "--powermove-mcp" || a == "--listen") {
+    } else if mcp_mode || eval_host {
         headless_input::route_signals();
-    }
-    if args.first().is_some_and(|a| a == "--studio3d-estimate-probe") {
-        return studio_estimate_probe::run(&args[1..]);
     }
     if args.first().is_some_and(|a| a == "--engine-job") {
         return pm_engine_service::jobs::run_child();
     }
     if args.first().is_some_and(|a| a == "--smoke") {
+        #[cfg(debug_assertions)]
         return pm_shell::smoke();
+        #[cfg(not(debug_assertions))]
+        anyhow::bail!("--smoke needs a development build");
     }
     if args.first().is_some_and(|a| a == "--gate-p1-smoke") {
         let manifest = args
@@ -493,8 +525,6 @@ fn main() -> Result<()> {
             .context("Usage: powermove-native --gate-p1-smoke <manifest.json>")?;
         return smoke::run(PathBuf::from(manifest));
     }
-    let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
-    let eval_host = args.iter().any(|a| a == "--listen");
     let mut eval_exports = None;
     let mut launch = None;
     let mut agent_run = None;
@@ -680,6 +710,7 @@ fn main() -> Result<()> {
                 })
             }));
             automation.agent_projects = Some(Arc::new(pm_agents::launch::grants::project));
+            automation.agent_asked = Some(Arc::new(pm_agents::launch::grants::asked));
         }
         // The server itself starts once the library is attached (first_run).
         Ok((actor, engine, mcp_host, tools))
@@ -793,6 +824,7 @@ fn main() -> Result<()> {
                 entity.update(cx, |c, cx| {
                     c.apply_skimming(cx);
                     c.load_skimming(cx);
+                    crate::interface_motion::follow(cx);
                     c.load_playback(cx);
                 });
                 // Each window owns its project: MCP's slot for this window, and
@@ -823,31 +855,10 @@ fn main() -> Result<()> {
                 entry::register(&entity, window.window_handle(), cx);
                 providers::init(profile.clone(), cx);
                 agent_clients::init(profile.clone(), cx);
-                if let Some(ns) = platform::ns_window(window) {
+                if let Some(ns) = pm_shell::appkit::ns_window(window) {
                     updates::after_launch(profile.clone(), ns, cx);
                 }
                 perf_gate::install(&entity, cx);
-                if let Some(section) = std::env::var_os("PM_NATIVE_OPEN_SETTINGS")
-                    .and_then(|v| v.into_string().ok())
-                    .filter(|v| !v.is_empty())
-                {
-                    let weak = entity.downgrade();
-                    let handle = window.window_handle();
-                    cx.spawn(async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(1200))
-                            .await;
-                        let _ = handle.update(cx, |_, window, cx| {
-                            if let Some(c) = weak.upgrade() {
-                                c.update(cx, |v, cx| {
-                                    v.builtins.settings_page = Some(section);
-                                    v.show_builtin("settings", window, cx);
-                                });
-                            }
-                        });
-                    })
-                    .detach();
-                }
                 Rc::new(session::Bridge(entity))
             }
         }),

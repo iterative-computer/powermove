@@ -62,6 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             inspection_tool_names: vec![],
             external_mcp_servers: json!({}),
             ask_outside_sandbox: false,
+            automated: false,
         };
         options.launch(
             spec,

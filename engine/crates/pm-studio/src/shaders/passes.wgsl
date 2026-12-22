@@ -26,7 +26,7 @@ fn data_pass(@builtin(global_invocation_id) gid:vec3u){
     if(kind==4u){value=vec4f((tris[u32(hit.tri)].uv2m.z+1.)/65535.,0.,0.,1.);}
     if(kind==5u){
       var total=0.;var visible=0.;
-      if(P.opts.y==0u && (u32(sf.m.policy.y)&2u)!=0u){
+      if((P.opts.y&1u)==0u && (u32(sf.m.policy.y)&2u)!=0u){
         for(var k=0;k<32;k++){
           if(P.counts.x==0u){break;}
           let i=choose_light(sf.p);let l=light_at(i);let sample=sample_light(l,sf.p);

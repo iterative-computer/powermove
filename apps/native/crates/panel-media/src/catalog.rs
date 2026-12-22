@@ -1,6 +1,6 @@
-use crate::{Error, number, object, text};
+use crate::{Error, text};
 use pm_kernel::{Published, Snapshot};
-use pm_model::Value;
+use pm_model::{Document, Node, NodeKind, Value};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -190,7 +190,9 @@ pub struct Catalog {
     pub folders: BTreeMap<String, Folder>,
     pub compositions: BTreeMap<String, Composition>,
     pub(crate) asset_order: Vec<String>,
-    pub(crate) root: Arc<Value>,
+    /// Shared immutable document tree (zero-copy `Arc` clone from snapshot).
+    /// Avoids materializing a full `pm_model::Value` clone of large projects.
+    pub(crate) document: Arc<Document>,
     children: HashMap<Option<String>, Vec<String>>,
     pub(crate) composition_order: Vec<String>,
 }
@@ -198,7 +200,9 @@ pub struct Catalog {
 impl Catalog {
     pub(crate) fn unused_assets(&self) -> impl Iterator<Item = &String> {
         let mut used = HashSet::new();
-        collect_composition_media_ids(&self.root, &mut used);
+        if let Some(root) = self.document.root() {
+            collect_node_composition_media_ids(root, &mut used);
+        }
         self.asset_order
             .iter()
             .filter(move |id| !used.contains(id.as_str()))
@@ -230,28 +234,31 @@ impl Catalog {
         snapshot: Snapshot,
         compare: impl Fn(&str, &str) -> Ordering,
     ) -> Result<Self, Error> {
-        let root = snapshot.document.to_value().ok_or(Error::InvalidMedia)?;
+        let root = snapshot.document.root().ok_or(Error::InvalidMedia)?;
         let stamp = Stamp {
             project,
             document: snapshot.doc_id,
             revision: snapshot.revision,
         };
         let mut folders = BTreeMap::new();
-        for (id, f) in object(&root, "assetFolders")
+        for (id, f) in node_object(root, "assetFolders")
             .into_iter()
-            .filter(|(_, f)| f.as_object().is_some())
+            .filter(|(_, f)| matches!(f.kind(), NodeKind::Object(_)))
         {
             folders.insert(
                 id.to_owned(),
                 Folder {
                     id: id.into(),
-                    name: text(f, "name")
+                    name: node_text(f, "name")
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("Untitled Folder")
                         .into(),
-                    parent: text(f, "parent").filter(|s| *s != id).map(str::to_owned),
+                    parent: node_text(f, "parent").filter(|s| *s != id).map(str::to_owned),
                     items: 0,
-                    link: f.get("link").and_then(|v| text(v, "path")).map(|path| FolderLink { path: path.into() }),
+                    link: f
+                        .get("link")
+                        .and_then(|v| node_text(v, "path"))
+                        .map(|path| FolderLink { path: path.into() }),
                     sync: None,
                 },
             );
@@ -286,30 +293,30 @@ impl Catalog {
         for id in cycles {
             folders.get_mut(&id).unwrap().parent = None;
         }
-        let refs = reference_counts(&root);
-        let assets: BTreeMap<_, _> = object(&root, "assets")
+        let refs = node_reference_counts(root);
+        let assets: BTreeMap<_, _> = node_object(root, "assets")
             .into_iter()
-            .filter(|(_, a)| a.as_object().is_some())
+            .filter(|(_, a)| matches!(a.kind(), NodeKind::Object(_)))
             .map(|(id, a)| {
                 let asset = Asset {
                     id: id.into(),
-                    name: text(a, "name").unwrap_or("").into(),
-                    kind: text(a, "kind").unwrap_or("").into(),
-                    folder: text(a, "folder")
+                    name: node_text(a, "name").unwrap_or("").into(),
+                    kind: node_text(a, "kind").unwrap_or("").into(),
+                    folder: node_text(a, "folder")
                         .filter(|s| folders.contains_key(*s))
                         .map(str::to_owned),
-                    width: number(a, "w"),
-                    height: number(a, "h"),
-                    duration: number(a, "dur"),
-                    bytes: number(a, "size"),
-                    format: text(a, "format").map(str::to_owned),
-                    source_path: text(a, "sourcePath")
+                    width: node_number(a, "w"),
+                    height: node_number(a, "h"),
+                    duration: node_number(a, "dur"),
+                    bytes: node_number(a, "size"),
+                    format: node_text(a, "format").map(str::to_owned),
+                    source_path: node_text(a, "sourcePath")
                         .filter(|s| !s.is_empty())
-                        .or_else(|| text(a, "path"))
+                        .or_else(|| node_text(a, "path"))
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
-                    triangles: number(a, "triangles"),
-                    vertices: number(a, "vertices"),
+                    triangles: node_number(a, "triangles"),
+                    vertices: node_number(a, "vertices"),
                     references: refs.get(id).copied().unwrap_or(0),
                 };
                 (id.to_owned(), asset)
@@ -359,25 +366,20 @@ impl Catalog {
                 folders.get_mut(&id).unwrap().items = n;
             }
         }
-        let open = text(&root, "compId");
-        let mut comp_values: Vec<_> = object(&root, "comps");
+        let open = node_text(root, "compId");
+        let mut comp_values: Vec<_> = node_object(root, "comps");
         // Canonical documents store the open composition in comps too.
         if let Some(id) = open
             && !comp_values.iter().any(|(k, _)| *k == id)
         {
-            comp_values.push((id, &root));
+            comp_values.push((id, root));
         }
         let mut uses: HashMap<String, usize> = HashMap::new();
         let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
         for (parent, comp) in &comp_values {
-            for l in comp
-                .get("layers")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if text(l, "type") == Some("precomp")
-                    && let Some(target) = l.get("d").and_then(|d| text(d, "comp"))
+            for l in node_array(comp, "layers") {
+                if node_text(l, "type") == Some("precomp")
+                    && let Some(target) = l.get("d").and_then(|d| node_text(d, "comp"))
                 {
                     *uses.entry(target.into()).or_default() += 1;
                     reverse
@@ -397,24 +399,24 @@ impl Catalog {
         }
         let compositions: BTreeMap<_, _> = comp_values
             .iter()
-            .filter(|(_, c)| c.as_object().is_some())
+            .filter(|(_, c)| matches!(c.kind(), NodeKind::Object(_)))
             .map(|(id, c)| {
                 (
                     id.to_string(),
                     Composition {
                         id: id.to_string(),
-                        name: text(c, "name")
+                        name: node_text(c, "name")
                             .filter(|s| !s.is_empty())
                             .unwrap_or("Comp")
                             .into(),
-                        width: number(c, "w"),
-                        height: number(c, "h"),
-                        duration: number(c, "dur"),
-                        fps: number(c, "fps"),
+                        width: node_number(c, "w"),
+                        height: node_number(c, "h"),
+                        duration: node_number(c, "dur"),
+                        fps: node_number(c, "fps"),
                         open: open == Some(*id),
                         can_nest: open.is_some() && !blocked.contains(*id),
                         uses: uses.get(*id).copied().unwrap_or(0),
-                        background: text(c, "bg").map(str::to_owned),
+                        background: node_text(c, "bg").map(str::to_owned),
                         poster: None,
                     },
                 )
@@ -423,8 +425,9 @@ impl Catalog {
         let mut composition_order: Vec<_> = compositions.keys().cloned().collect();
         composition_order
             .sort_by(|a, b| compare(&compositions[a].name, &compositions[b].name).then(a.cmp(b)));
-        let asset_order = pm_kernel::asset_order::keys(&root)
+        let asset_order = pm_kernel::asset_order::node_keys(root)
             .into_iter()
+            .map(|id| id.to_string())
             .filter(|id| assets.contains_key(id))
             .collect();
         Ok(Self {
@@ -434,7 +437,7 @@ impl Catalog {
             compositions,
             asset_order,
             composition_order,
-            root: Arc::new(root),
+            document: Arc::clone(&snapshot.document),
             children,
         })
     }
@@ -469,10 +472,11 @@ impl Catalog {
                 break;
             }
             at = self.valid_folder(
-                self.root
-                    .get("assetFolders")
+                self.document
+                    .root()
+                    .and_then(|r| r.get("assetFolders"))
                     .and_then(|f| f.get(&id))
-                    .and_then(|f| text(f, "parent")),
+                    .and_then(|f| node_text(f, "parent")),
             );
         }
         false
@@ -542,19 +546,37 @@ fn natural(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-pub(crate) fn layers(root: &Value) -> impl Iterator<Item = &Value> {
-    root.get("comps")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|c| c.values())
-        .chain(std::iter::once(root))
-        .flat_map(|c| {
-            c.get("layers")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
+fn node_text<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
+    match node.get(key)?.kind() {
+        NodeKind::String(s) => s.as_str(),
+        _ => None,
+    }
 }
+
+fn node_number(node: &Node, key: &str) -> Option<f64> {
+    match node.get(key)?.kind() {
+        NodeKind::Number(n) if n.is_finite() => Some(*n),
+        _ => None,
+    }
+}
+
+fn node_array<'a>(node: &'a Node, key: &str) -> &'a [Node] {
+    match node.get(key).map(Node::kind) {
+        Some(NodeKind::Array(items)) => items.as_slice(),
+        _ => &[],
+    }
+}
+
+fn node_object<'a>(node: &'a Node, key: &str) -> Vec<(&'a str, &'a Node)> {
+    match node.get(key).map(Node::kind) {
+        Some(NodeKind::Object(map)) => map
+            .iter()
+            .filter_map(|(k, v)| k.as_str().map(|s| (s, v)))
+            .collect(),
+        _ => vec![],
+    }
+}
+
 pub(crate) fn layer_asset(l: &Value) -> Option<&str> {
     l.get("d")
         .and_then(|d| text(d, "asset"))
@@ -571,64 +593,95 @@ pub(crate) fn layer_asset(l: &Value) -> Option<&str> {
                 .or_else(|| text(d, "assetId"))
         })
 }
+
+fn node_layers(root: &Node) -> impl Iterator<Item = &Node> {
+    let comps = match root.get("comps").map(Node::kind) {
+        Some(NodeKind::Object(map)) => Some(map.values()),
+        _ => None,
+    };
+    comps
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(root))
+        .flat_map(|c| node_array(c, "layers").iter())
+}
+
+fn node_layer_asset(l: &Node) -> Option<&str> {
+    l.get("d")
+        .and_then(|d| node_text(d, "asset"))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if node_text(l, "type") != Some("extension") {
+                return None;
+            }
+            let d = l.get("d")?.get("data")?;
+            d.get("object")
+                .and_then(|o| o.get("source"))
+                .and_then(|s| node_text(s, "assetId"))
+                .filter(|s| !s.is_empty())
+                .or_else(|| node_text(d, "assetId"))
+        })
+}
+
 /// Include references held by layer effects and extension payloads as well as
 /// the layer's own source. A LUT used only by an effect is still in use.
-fn collect_composition_media_ids<'a>(comp: &'a Value, ids: &mut HashSet<&'a str>) {
-    if let Some(layers) = comp.get("layers").and_then(Value::as_array) {
-        for layer in layers {
-            collect_layer_media_ids(layer, ids);
-        }
+fn collect_node_composition_media_ids<'a>(comp: &'a Node, ids: &mut HashSet<&'a str>) {
+    for layer in node_array(comp, "layers") {
+        collect_node_layer_media_ids(layer, ids);
     }
-    if let Some(comps) = comp.get("comps").and_then(Value::as_object) {
+    if let Some(NodeKind::Object(comps)) = comp.get("comps").map(Node::kind) {
         for child in comps.values() {
-            collect_composition_media_ids(child, ids);
+            collect_node_composition_media_ids(child, ids);
         }
     }
 }
 
-fn collect_layer_media_ids<'a>(value: &'a Value, ids: &mut HashSet<&'a str>) {
-    match value {
-        Value::Object(fields) => {
+fn collect_node_layer_media_ids<'a>(node: &'a Node, ids: &mut HashSet<&'a str>) {
+    match node.kind() {
+        NodeKind::Object(fields) => {
             ids.extend(
                 ["asset", "assetId", "svgSourceAsset"]
                     .into_iter()
-                    .filter_map(|key| text(value, key)),
+                    .filter_map(|key| node_text(node, key)),
             );
-            if let Some(maps) = value.get("maps").and_then(Value::as_object) {
-                ids.extend(maps.values().filter_map(Value::as_str));
+            if let Some(NodeKind::Object(maps)) = node.get("maps").map(Node::kind) {
+                ids.extend(maps.values().filter_map(|v| match v.kind() {
+                    NodeKind::String(s) => s.as_str(),
+                    _ => None,
+                }));
             }
             for child in fields.values() {
-                collect_layer_media_ids(child, ids);
+                collect_node_layer_media_ids(child, ids);
             }
         }
-        Value::Array(items) => {
-            for item in items {
-                collect_layer_media_ids(item, ids);
+        NodeKind::Array(items) => {
+            for item in items.iter() {
+                collect_node_layer_media_ids(item, ids);
             }
         }
         _ => {}
     }
 }
-fn reference_counts(root: &Value) -> HashMap<String, usize> {
+
+fn node_reference_counts(root: &Node) -> HashMap<String, usize> {
     let mut out = HashMap::new();
-    for l in layers(root) {
-        if let Some(a) = layer_asset(l) {
+    for l in node_layers(root) {
+        if let Some(a) = node_layer_asset(l) {
             *out.entry(a.into()).or_default() += 1;
         }
-        if let Some(a) = l.get("d").and_then(|d| text(d, "svgSourceAsset")) {
+        if let Some(a) = l.get("d").and_then(|d| node_text(d, "svgSourceAsset")) {
             *out.entry(a.into()).or_default() += 1;
         }
         if let Some(d) = l.get("d").and_then(|d| d.get("data")) {
             let objects = d.get("object").into_iter().map(|o| (o, true)).chain(
                 d.get("scene")
-                    .and_then(|s| s.get("objects"))
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
+                    .map(|s| node_array(s, "objects"))
+                    .unwrap_or(&[])
+                    .iter()
                     .map(|o| (o, false)),
             );
             for (o, single) in objects {
-                if let Some(a) = o.get("source").and_then(|s| text(s, "assetId")) {
+                if let Some(a) = o.get("source").and_then(|s| node_text(s, "assetId")) {
                     // The single extension object's source was counted above.
                     if !single {
                         *out.entry(a.into()).or_default() += 1;
@@ -636,10 +689,12 @@ fn reference_counts(root: &Value) -> HashMap<String, usize> {
                 }
                 for (_, a) in o
                     .get("material")
-                    .map(|m| object(m, "maps"))
+                    .map(|m| node_object(m, "maps"))
                     .unwrap_or_default()
                 {
-                    if let Some(a) = a.as_str() {
+                    if let NodeKind::String(s) = a.kind()
+                        && let Some(a) = s.as_str()
+                    {
                         *out.entry(a.into()).or_default() += 1;
                     }
                 }

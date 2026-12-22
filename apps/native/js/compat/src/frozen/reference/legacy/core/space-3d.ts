@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 type Mat3 = [
     number,
     number,
@@ -127,12 +127,6 @@ export function planeMatrix(PM: any, L: any, T: number, positioning = false): Ma
     }
     const m = world3D(PM, L, T, positioning), comp = PM.curComp?.() || PM.proj, cx = comp.w / 2, cy = comp.h / 2, f = Math.max(1, comp.w) * perspectiveAmount(PM, L, T) / 36;
     return [m[0] + cx * m[2] / f, m[1] + cy * m[2] / f, m[2] / f, m[4] + cx * m[6] / f, m[5] + cy * m[6] / f, m[6] / f, m[12] + cx * m[14] / f, m[13] + cy * m[14] / f, 1 + m[14] / f];
-}
-/** A front-facing plane with constant perspective divide is exactly affine.
- * Tilted or behind-camera planes retain the full perspective source path. */
-export function affinePlane(m: Readonly<Mat3>): [number, number, number, number, number, number] | null {
-    if (m[2] !== 0 || m[5] !== 0 || m[8] <= 0.0001 || !m.every(Number.isFinite)) return null;
-    return [m[0] / m[8], m[1] / m[8], m[3] / m[8], m[4] / m[8], m[6] / m[8], m[7] / m[8]];
 }
 export function projectPoint(m: Readonly<Mat3>, p: {
     x: number;

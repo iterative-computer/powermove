@@ -27,13 +27,6 @@ use crate::node;
 use crate::scope::{Scope, js_max, js_min};
 use crate::transform::Mat2d;
 
-/// `TEXT_ANIMATOR_PROPERTIES`: offsets are added at full weight; scale and
-/// opacity are target percentages.
-pub const PROPERTIES: [&str; 11] = [
-    "opacity", "x", "y", "scale", "scaleX", "scaleY", "rotation", "skew", "tracking", "blur",
-    "color",
-];
-
 /// Parse an animator effect-control channel key (`fx.<effectId>.<paramKey>`).
 pub fn parse_effect_channel(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("fx.")?;
@@ -346,6 +339,126 @@ const SPRING: crate::easing::SpringConfig = crate::easing::SpringConfig {
     mass: 1.0,
 };
 
+/// Optional Stagger controls are created when the user selects their mode.
+/// Keep the renderer's limits and the editor's accepted range identical.
+pub struct StaggerControl {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+}
+
+impl StaggerControl {
+    fn read(&self, values: &Content) -> f64 {
+        num(get(values, self.key), self.default).clamp(self.min, self.max)
+    }
+}
+
+const fn control(
+    key: &'static str,
+    label: &'static str,
+    default: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+) -> StaggerControl {
+    StaggerControl {
+        key,
+        label,
+        default,
+        min,
+        max,
+        step,
+    }
+}
+
+pub const APPEAR: StaggerControl = control("appear", "Appear", 0., 0., 100., 1.);
+pub const BEZIER_CONTROLS: [StaggerControl; 4] = [
+    control("bezierX1", "X1", 0.33, 0., 1., 0.01),
+    control("bezierY1", "Y1", 1., -5., 5., 0.01),
+    control("bezierX2", "X2", 0.68, 0., 1., 0.01),
+    control("bezierY2", "Y2", 1., -5., 5., 0.01),
+];
+pub const SPRING_CONTROLS: [StaggerControl; 3] = [
+    control(
+        "springStiffness",
+        "Stiffness",
+        SPRING.stiffness,
+        1.,
+        2000.,
+        1.,
+    ),
+    control("springDamping", "Damping", SPRING.damping, 0.1, 80., 0.1),
+    control("springMass", "Mass", SPRING.mass, 0.1, 20., 0.1),
+];
+
+pub fn stagger_controls(easing: &str) -> &'static [StaggerControl] {
+    match easing {
+        "customBezier" => &BEZIER_CONTROLS,
+        "customSpring" => &SPRING_CONTROLS,
+        _ => &[],
+    }
+}
+
+pub fn stagger_control(key: &str) -> Option<&'static StaggerControl> {
+    BEZIER_CONTROLS
+        .iter()
+        .chain(&SPRING_CONTROLS)
+        .chain([&APPEAR])
+        .find(|c| c.key == key)
+}
+
+// Resolve the curve once per animator, including the spring's settling time.
+// The bounded shared cache also handles continuously keyframed spring settings.
+enum CustomEase {
+    Bezier(crate::easing::Bezier),
+    Spring(std::sync::Arc<[f32]>, f64),
+}
+
+impl CustomEase {
+    fn new(easing: Option<&Node>, values: &Content) -> Option<Self> {
+        if node::is_str(easing, "customBezier") {
+            let [x1, y1, x2, y2] = BEZIER_CONTROLS.map(|c| c.read(values));
+            Some(Self::Bezier(crate::easing::bezier(x1, y1, x2, y2)))
+        } else if node::is_str(easing, "customSpring") {
+            Some(Self::spring(SPRING_CONTROLS.map(|c| c.read(values))))
+        } else {
+            None
+        }
+    }
+
+    fn spring([stiffness, damping, mass]: [f64; 3]) -> Self {
+        let cfg = crate::easing::SpringConfig { stiffness, damping, mass };
+        Self::Spring(
+            crate::easing::shared_spring_table(cfg),
+            crate::easing::spring_duration(cfg),
+        )
+    }
+
+    fn eval(&self, progress: f64) -> f64 {
+        let t = clamp01(progress);
+        if t <= 0. || t >= 1. {
+            return t;
+        }
+        match self {
+            Self::Bezier(curve) => curve.eval(t),
+            Self::Spring(table, settle) => crate::easing::spring_lookup(table, t * settle),
+        }
+    }
+}
+
+/// The inspector plots one unit's eased progress using the playback curve,
+/// including its exact endpoints and any overshoot.
+pub fn stagger_spring_samples(mut parameters: [f64; 3]) -> [f32; 241] {
+    for (value, spec) in parameters.iter_mut().zip(SPRING_CONTROLS) {
+        *value = value.clamp(spec.min, spec.max);
+    }
+    let spring = CustomEase::spring(parameters);
+    std::array::from_fn(|i| spring.eval(i as f64 / 240.) as f32)
+}
+
 /// `easeProgress(PM, easing, progress)`: eased progress for a stagger unit.
 pub fn ease_progress(
     springs: &mut crate::easing::SpringTables,
@@ -376,14 +489,6 @@ pub fn ease_progress(
 pub fn stagger_length(values: &Content, count: usize, order: Order) -> f64 {
     js_max(0.0, num(get(values, "duration"), 0.5))
         + js_max(0.0, num(get(values, "stagger"), 0.0)) * rank_span(order, count)
-}
-
-/// `staggerWindow(values, count, order)`: start, duration, cascade, end.
-pub fn stagger_window(values: &Content, count: usize, order: Order) -> [f64; 4] {
-    let start = num(get(values, "delay"), 0.0);
-    let duration = js_max(0.0, num(get(values, "duration"), 0.5));
-    let cascade = js_max(0.0, num(get(values, "stagger"), 0.0)) * rank_span(order, count);
-    [start, duration, cascade, start + duration + cascade]
 }
 
 /// JavaScript's `\s` (WhiteSpace and LineTerminator).
@@ -713,24 +818,40 @@ impl<'d> Scope<'_, 'd> {
         let order = Order::of(a);
         let seed = num_node(node::member(a, "seed"), 1.0);
         let local = time - num_node(node::member(Some(layer), "from"), 0.0);
+        let easing = node::member(a, "easing");
+        let custom = if mode == Mode::Stagger {
+            CustomEase::new(easing, values)
+        } else {
+            None
+        };
+        // Appear scrubs the entire cascade, preserving order, spacing, split
+        // text offsets and per-unit easing. Automatic timing stays unchanged.
+        let appear = (mode == Mode::Stagger && node::is_str(node::member(a, "timing"), "appear"))
+            .then(|| APPEAR.read(values) / 100.);
+        let elapsed_start = match appear {
+            Some(fraction) => fraction * stagger_length(values, total, order),
+            None => local - num(get(values, "delay"), 0.0),
+        };
         let mut weights = Vec::with_capacity(count);
         for i in 0..count {
             let rank = unit_rank(order, offset + i, total, seed);
             let w = match mode {
                 Mode::Stagger => {
                     let duration = js_max(0.0, num(get(values, "duration"), 0.5));
-                    let elapsed = local
-                        - num(get(values, "delay"), 0.0)
-                        - rank * js_max(0.0, num(get(values, "stagger"), 0.0));
-                    let progress = if duration > 0.0 {
-                        elapsed / duration
-                    } else if elapsed >= 0.0 {
-                        1.0
-                    } else {
-                        0.0
+                    let elapsed =
+                        elapsed_start - rank * js_max(0.0, num(get(values, "stagger"), 0.0));
+                    let progress = match appear {
+                        // Exact endpoints even for a zero-duration typewriter.
+                        Some(t @ (0.0 | 1.0)) => t,
+                        _ if duration > 0.0 => elapsed / duration,
+                        Some(t) if elapsed_start == 0.0 => t,
+                        _ if elapsed >= 0.0 => 1.0,
+                        _ => 0.0,
                     };
-                    let eased =
-                        ease_progress(self.ev.springs(), node::member(a, "easing"), progress);
+                    let eased = match &custom {
+                        Some(curve) => curve.eval(progress),
+                        None => ease_progress(self.ev.springs(), easing, progress),
+                    };
                     if node::is_str(node::member(a, "direction"), "out") {
                         eased
                     } else {
@@ -1042,6 +1163,72 @@ pub fn unit_count(layout: &GlyphLayout, unit: UnitKind) -> usize {
 mod tests {
     use super::*;
     use pm_text::compat::Unit;
+
+    fn stagger_weights(options: &str, channels: &str, count: usize, time: f64) -> Vec<f64> {
+        let source = format!(
+            r#"{{"compId":"root","w":320,"h":180,"fps":30,"dur":3,
+            "layers":[{{"id":"t","type":"text","from":0,"d":{{"animators":[{{
+                "mode":"stagger","id":"a",{options},"p":{{{channels}}}
+            }}]}}}}]}}"#
+        );
+        let doc = pm_model::Document::new(Some(pm_model::json::parse(&source).unwrap()), 0);
+        let comp = crate::comp::Comp::resolve(&doc, "root").unwrap();
+        let mut ev = crate::evaluator::Evaluator::new();
+        let mut scope = Scope::new(&mut ev, &comp, &comp);
+        let layer = &comp.layers()[0];
+        let (a, values) = scope
+            .text_controls(layer, time)
+            .unwrap()
+            .animators
+            .remove(0);
+        scope.unit_weights(layer, a, &values, count, time)
+    }
+
+    #[test]
+    fn appear_keys_scrub_the_cascade_and_auto_ignores_saved_keys() {
+        let channels = r#""delay":{"v":2},"duration":{"v":1},"stagger":{"v":1},
+            "appear":{"v":0,"kf":[{"i":"a","t":0,"v":0},{"i":"b","t":2,"v":100}]}"#;
+        let manual = r#""easing":"linear","timing":"appear","order":"reverse""#;
+        assert_eq!(stagger_weights(manual, channels, 3, 0.), [1., 1., 1.]);
+        assert_eq!(stagger_weights(manual, channels, 3, 1.), [1., 0.5, 0.]);
+        assert_eq!(stagger_weights(manual, channels, 3, 2.), [0., 0., 0.]);
+        let auto = r#""easing":"linear","timing":"auto""#;
+        assert_eq!(stagger_weights(auto, channels, 3, 2.5), [0.5, 1., 1.]);
+        let instant = r#""duration":{"v":0},"stagger":{"v":0},"appear":{"v":50}"#;
+        assert_eq!(stagger_weights(manual, instant, 2, 0.), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn spring_graph_tracks_rendered_progress_and_overshoot() {
+        let points = stagger_spring_samples([170., 11., 1.]);
+        assert!(points.iter().any(|&p| p > 1.1));
+        for i in [0, 24, 48, 72, 120, 240] {
+            let weight = stagger_weights(
+                r#""easing":"customSpring""#, r#""duration":{"v":1}"#, 1, i as f64 / 240.,
+            )[0];
+            assert_eq!(points[i], (1. - weight) as f32);
+        }
+        let damped = stagger_spring_samples([170., 32., 1.]);
+        assert!(damped.iter().all(|&p| p <= 1.));
+    }
+
+    #[test]
+    fn stagger_custom_curves_use_authored_parameters_and_keep_endpoints() {
+        let bezier = r#""easing":"customBezier""#;
+        let linear = r#""duration":{"v":1},"bezierX1":{"v":0.25},"bezierY1":{"v":0.25},
+            "bezierX2":{"v":0.75},"bezierY2":{"v":0.75}"#;
+        assert_eq!(stagger_weights(bezier, linear, 1, 0.25), [0.75]);
+        let back = r#""duration":{"v":1},"bezierY1":{"v":2},"bezierY2":{"v":2}"#;
+        assert!(stagger_weights(bezier, back, 1, 0.5)[0] < 0.);
+        let spring = r#""easing":"customSpring""#;
+        let duration = r#""duration":{"v":1}"#;
+        let preset = stagger_weights(r#""easing":"spring""#, duration, 1, 0.1);
+        assert_eq!(stagger_weights(spring, duration, 1, 0.1), preset);
+        let tuned = r#""duration":{"v":1},"springDamping":{"v":25},"springMass":{"v":2}"#;
+        assert_ne!(stagger_weights(spring, tuned, 1, 0.1), preset);
+        assert_eq!(stagger_weights(spring, tuned, 1, 0.), [1.]);
+        assert_eq!(stagger_weights(spring, tuned, 1, 1.), [0.]);
+    }
 
     #[test]
     fn parse_effect_channel_splits_fx_id_and_param_key() {

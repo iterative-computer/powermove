@@ -109,16 +109,19 @@ fn email_sign_in_handle_remember_and_sign_out() {
     assert_eq!(named.identity(), "@maker");
     let remembered = account(run(&mut s, CloudWork::RememberInstalls(true))).unwrap();
     assert!(remembered.remember_installs);
-    s.host
-        .record_install(
-            "5a1c0000-0000-4000-8000-000000000001",
-            Some("5a1c0000-0000-4000-8000-0000000000a2"),
-        )
-        .unwrap();
+    // Reported with the app's API, as the Store holds every install route
+    // to it; what shows is the count the Store answers with. An update is
+    // reported too and counts nothing.
+    for release in ["5a1c0000-0000-4000-8000-0000000000a2", "5a1c0000-0000-4000-8000-0000000000a3"] {
+        let count = s
+            .host
+            .record_install("5a1c0000-0000-4000-8000-000000000001", Some(release))
+            .unwrap();
+        assert_eq!(count, Some(1));
+    }
     assert_eq!(s.fixture.lock().unwrap().installs.len(), 1);
-    s.host
-        .record_install("5a1c0000-0000-4000-8000-000000000001", None)
-        .unwrap();
+    let count = s.host.record_install("5a1c0000-0000-4000-8000-000000000001", None).unwrap();
+    assert_eq!(count, Some(0));
     assert!(s.fixture.lock().unwrap().installs.is_empty());
     assert!(matches!(
         run(&mut s, CloudWork::SignOut),
@@ -351,7 +354,7 @@ fn maker() -> (Setup, std::path::PathBuf) {
 }
 fn publish(s: &mut Setup, profile: &std::path::Path, version: &str) -> Result<String, String> {
     use pm_services::surfaces::publishing::Draft;
-    let prepared = crate::publish::prepare(&mut s.host, profile, "my-glow", true)?;
+    let prepared = crate::publish::prepare(&mut s.host, profile, "my-glow", &|_, _| Ok(()))?;
     let mut draft = Draft::for_plan(&prepared.plan);
     draft.version = version.into();
     draft.name = "My Glow".into();
@@ -361,17 +364,17 @@ fn publish(s: &mut Setup, profile: &std::path::Path, version: &str) -> Result<St
         .form(&prepared.plan)
         .map_err(|p| format!("{:?}", p[0].problem))?;
     let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000)?;
-    assert_eq!(
-        frozen.confirmation().0,
-        format!("Publish maker/my-glow {version}?")
-    );
+    // The listing's name (the fixture Store names its listing by its slug
+    // once published), never `handle/slug`.
+    let name = if prepared.plan.first_publish { "My Glow" } else { "my-glow" };
+    assert_eq!(frozen.confirmation().0, format!("Publish {name} {version}?"));
     crate::publish::upload(&mut s.host, profile, &prepared, frozen)
 }
 
 #[test]
 fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
     let (mut s, profile) = maker();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert!(plan.first_publish);
@@ -379,7 +382,7 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
     assert_eq!(plan.suggested_version, "0.9.0");
     assert_eq!(
         publish(&mut s, &profile, "0.9.0").unwrap(),
-        "Published maker/my-glow 0.9.0."
+        "Published My Glow 0.9.0."
     );
     {
         let fixture = s.fixture.lock().unwrap();
@@ -405,7 +408,7 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
         "export default 2;\n",
     )
     .unwrap();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert!(!plan.first_publish);
@@ -417,7 +420,7 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
     );
     assert_eq!(
         publish(&mut s, &profile, "0.9.1").unwrap(),
-        "Published maker/my-glow 0.9.1."
+        "Published my-glow 0.9.1."
     );
     let fixture = s.fixture.lock().unwrap();
     let releases = &fixture.releases["maker/my-glow"];
@@ -427,6 +430,340 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
         std::fs::read_to_string(profile.join("extensions/my-glow/manifest.json")).unwrap();
     assert!(manifest.contains("\"version\": \"0.9.1\""));
     assert!(manifest.find("\"id\"").unwrap() < manifest.find("\"version\"").unwrap());
+}
+
+/// A withdrawn release still holds its version and stays the listing's
+/// head: the next publish suggests a version above it and descends from it,
+/// read as the owner (only the owner is told the head).
+#[test]
+fn publish_after_a_withdrawn_release_goes_above_it_and_on_its_head() {
+    let (mut s, profile) = maker();
+    let index = profile.join("extensions/my-glow/src/index.ts");
+    publish(&mut s, &profile, "1.0.0").unwrap();
+    std::fs::write(&index, "export default 1;\n").unwrap();
+    publish(&mut s, &profile, "1.0.1").unwrap();
+    s.fixture
+        .lock()
+        .unwrap()
+        .withdrawn
+        .insert("maker/my-glow@1.0.1".into());
+    std::fs::write(&index, "export default 2;\n").unwrap();
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
+        .unwrap()
+        .plan;
+    assert_eq!(plan.suggested_version, "1.0.2");
+    // The withdrawn version is named on the page, before anything is sent.
+    assert_eq!(plan.withdrawn, ["1.0.1"]);
+    assert_eq!(publish(&mut s, &profile, "1.0.1").unwrap_err(), "VersionWithdrawn");
+    assert_eq!(
+        publish(&mut s, &profile, "1.0.2").unwrap(),
+        "Published my-glow 1.0.2."
+    );
+    let fixture = s.fixture.lock().unwrap();
+    let releases = &fixture.releases["maker/my-glow"];
+    assert_eq!(releases[2].3.as_deref(), Some(releases[1].1.as_str()));
+}
+
+/// A publish is a push: the release joins the extension's history as the
+/// Store's newest release and its version, and the history is linked to it.
+#[test]
+fn publishing_links_the_extensions_history_to_the_release() {
+    let (mut s, profile) = maker();
+    let folder = profile.join("extensions/my-glow");
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::key(&folder, "my-glow");
+    let published = s.fixture.clone();
+    let commit = |n: usize| {
+        let fixture = published.lock().unwrap();
+        pm_ext_history::ObjectId::from_hex(fixture.releases["maker/my-glow"][n].1.as_bytes())
+            .unwrap()
+    };
+    let you = pm_ext_history::Author::person(None);
+    // Edited and recorded here before the first publish.
+    history
+        .record(&key, &folder, &you, "Edited on this Mac")
+        .unwrap();
+    publish(&mut s, &profile, "0.9.0").unwrap();
+    let first = commit(0);
+    assert_eq!(history.remote_head(&key).unwrap(), Some(first));
+    assert_eq!(history.tag(&key, "0.9.0").unwrap(), Some(first));
+    let head = history.head(&key).unwrap().unwrap();
+    assert_eq!(head.message, "Published 0.9.0 to the Store");
+    assert_eq!(
+        history.merge_base(&key, head.id, first).unwrap(),
+        Some(first)
+    );
+    // History's newest version is the folder: nothing new to record.
+    assert_eq!(history.record(&key, &folder, &you, "x").unwrap(), None);
+    std::fs::write(folder.join("src/index.ts"), "export default 2;\n").unwrap();
+    publish(&mut s, &profile, "0.9.1").unwrap();
+    let second = commit(1);
+    assert_eq!(history.remote_head(&key).unwrap(), Some(second));
+    let head = history.head(&key).unwrap().unwrap();
+    assert_eq!(
+        history.merge_base(&key, head.id, second).unwrap(),
+        Some(second)
+    );
+    assert_eq!(
+        history.merge_base(&key, second, first).unwrap(),
+        Some(first)
+    );
+}
+
+/// The first publish of a fork of a Store extension names the release it
+/// started from, and its first commit descends from that release's.
+#[test]
+fn a_store_forks_first_publish_names_its_origin_release_and_descends_from_it() {
+    let (mut s, profile) = maker();
+    let origin_commit = "1".repeat(40);
+    s.fixture.lock().unwrap().releases.insert(
+        "other/soft-glow".into(),
+        vec![("1.0.0".into(), origin_commit.clone(), "2".repeat(40), None)],
+    );
+    let manifest = profile.join("extensions/my-glow/manifest.json");
+    let forked = |from: &str| {
+        format!(
+            "{{\n  \"id\": \"my-glow\",\n  \"name\": \"My Glow\",\n  \"version\": \"0.9.0\",\n  \"apiVersion\": 3,\n  \"permissions\": [],\n  \"forkedFrom\": \"{from}\"\n}}\n"
+        )
+    };
+    std::fs::write(&manifest, forked("other/soft-glow@9.9.9")).unwrap();
+    let error = publish(&mut s, &profile, "0.9.0").unwrap_err();
+    assert!(error.contains("isn’t on the Store"), "{error}");
+    std::fs::write(&manifest, forked("other/soft-glow@1.0.0")).unwrap();
+    publish(&mut s, &profile, "0.9.0").unwrap();
+    let fixture = s.fixture.lock().unwrap();
+    let release = &fixture.releases["maker/my-glow"][0];
+    assert_eq!(release.3.as_deref(), Some(origin_commit.as_str()));
+    assert_eq!(
+        fixture.origins["maker/my-glow"],
+        "5a1c0000-0000-4000-8000-000000000100"
+    );
+}
+
+/// An installed Store extension edited here publishes as the person's own
+/// listing, a fork: it names the release it was installed from, its first
+/// commit descends from that release's, and the folder lists in Made by You.
+/// Unedited, or failing in the sandbox, it says why and publishes nothing.
+#[test]
+fn an_edited_store_install_publishes_as_a_fork_of_its_release() {
+    use crate::store_window_tests::{GLOW_OLD, GLOW_REPO, release_files};
+    let (mut s, profile) = maker();
+    let folder = profile.join("extensions/soft-glow");
+    let (files, origin_commit) = release_files(GLOW_OLD);
+    std::fs::create_dir_all(&folder).unwrap();
+    for (path, bytes) in &files {
+        let path = folder.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    std::fs::write(
+        folder.join(".powermove-store.json"),
+        serde_json::json!({"repoId":GLOW_REPO,"releaseId":GLOW_OLD,
+            "publisher":"5a1c0000-0000-4000-8000-0000000000ff"})
+        .to_string(),
+    )
+    .unwrap();
+    let ok = &|_: &str, _: &[(String, Vec<u8>)]| Ok(());
+    let unedited = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok)
+        .err()
+        .unwrap();
+    assert!(unedited.contains("Change it first"), "{unedited}");
+    // The edit: its shader is gone and its code is new.
+    std::fs::remove_dir_all(folder.join("shaders")).unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    // The confined run's reason is the check's, and it blocks the publish.
+    let failing = &|_: &str, _: &[(String, Vec<u8>)]| Err("It ran out of memory.".to_owned());
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "soft-glow", failing).unwrap();
+    assert_eq!(prepared.sandbox_problem.as_deref(), Some("It ran out of memory."));
+    assert!(crate::publish::plan_problem(&prepared.plan).is_some());
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok).unwrap();
+    assert!(prepared.plan.first_publish);
+    finish(&mut s, &profile, &prepared, "1.0.0").unwrap();
+    {
+        let fixture = s.fixture.lock().unwrap();
+        let release = &fixture.releases["maker/soft-glow"][0];
+        assert_eq!(release.3.as_deref(), Some(origin_commit.as_str()));
+        assert_eq!(fixture.origins["maker/soft-glow"], GLOW_OLD);
+    }
+    // The upload named the release it started from, as the Store asks of a
+    // fork, but the folder stays the working copy of that release: no
+    // fork-only fields, and History keeps the listing's own 1.0.0 as the base
+    // its next update merges against. The fork's 1.0.0 is named apart.
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).unwrap()).unwrap();
+    assert!(manifest.get("forkedFrom").is_none(), "{manifest}");
+    assert_eq!(manifest["version"], "1.0.0");
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    let listing = crate::publish::provenance(&profile)["soft-glow"]["published"]["repoId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fork = history.published(&key, &listing, "1.0.0").unwrap().unwrap();
+    assert_ne!(fork.to_string(), origin_commit);
+    assert_ne!(history.tag(&key, "1.0.0").unwrap(), Some(fork));
+    assert_ne!(history.remote_head(&key).unwrap(), Some(fork));
+    // Its folder is the person's now: Made by You lists it, and its next
+    // version updates their listing, not a second fork.
+    let yours = crate::store_window::yours(&profile);
+    assert!(yours.iter().any(|item| item.id == "soft-glow" && item.published.is_some()));
+    std::fs::write(folder.join("index.ts"), "export default function () { }\n").unwrap();
+    let next = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok).unwrap();
+    assert!(!next.plan.first_publish);
+    finish(&mut s, &profile, &next, "1.0.1").unwrap();
+    let fixture = s.fixture.lock().unwrap();
+    assert_eq!(fixture.releases["maker/soft-glow"].len(), 2);
+}
+
+/// Hand run blocker B: a fork published under the same version as the
+/// release it was installed from, then updated from the original, keeps its
+/// edits. The merge base is the original's release, never the fork's own
+/// release of the same version (whose files are the edited folder's).
+#[test]
+fn a_fork_published_at_its_originals_version_keeps_its_edits_through_the_originals_update() {
+    use crate::store_window_tests::{GLOW_NEW, GLOW_OLD, GLOW_REPO};
+    use pm_compat_runner::store_install;
+    let (mut s, profile) = maker();
+    let kernel = Mutex::new(pm_kernel::Kernel::new(pm_kernel::KernelConfig::default()));
+    let source = store_install::Source {
+        origin: s.origin,
+        trust: pm_store_host::artifact::TrustStore::default(),
+        signed: false,
+    };
+    let install = |release: &str, version: &str, asks: &[String]| {
+        store_install::install_from(
+            &source,
+            &kernel,
+            &profile,
+            "native",
+            &store_install::Request {
+                release,
+                repo: GLOW_REPO,
+                extension: "soft-glow",
+                version,
+                declared: Some(asks),
+                approved: asks,
+            },
+        )
+    };
+    install(GLOW_OLD, "1.0.0", &[]).unwrap();
+    let folder = profile.join("extensions/soft-glow");
+    std::fs::write(folder.join("README.md"), "Forked line\n").unwrap();
+    let ok = &|_: &str, _: &[(String, Vec<u8>)]| Ok(());
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok).unwrap();
+    assert!(prepared.plan.first_publish);
+    let mut draft = pm_services::surfaces::publishing::Draft::for_plan(&prepared.plan);
+    draft.version = "1.0.0".into();
+    draft.name = "Soft Glow".into();
+    draft.category = "effects".into();
+    crate::publish::draft_reasons(&prepared, &mut draft);
+    let form = draft.form(&prepared.plan).unwrap();
+    let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000).unwrap();
+    crate::publish::upload(&mut s.host, &profile, &prepared, frozen).unwrap();
+    let updated = install(GLOW_NEW, "1.1.0", &["network".to_owned()]).unwrap();
+    assert_eq!(updated.edits, store_install::Edits::Kept);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("README.md")).unwrap(),
+        "Forked line\n"
+    );
+    let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+    assert!(manifest.contains("1.1.0"), "{manifest}");
+}
+
+/// Hand run 2: a fork published at another version than its folder's
+/// manifest names keeps its edits through the original's next update. The
+/// person restored a version from before the original's last update (its
+/// manifest names the older version), published their own version as
+/// 1.0.2 (the folder stays the original's working copy), and the original
+/// then published 1.2.0. The version is the release's, never the person's
+/// edit, and Updates names the release installed, not the folder's manifest.
+#[test]
+fn a_restored_fork_published_at_its_own_version_keeps_its_edits_through_the_originals_update() {
+    use crate::store_window_tests::{GLOW_NEW, GLOW_NEXT, GLOW_OLD, GLOW_REPO};
+    use pm_compat_runner::store_install;
+    let (mut s, profile) = maker();
+    let kernel = Mutex::new(pm_kernel::Kernel::new(pm_kernel::KernelConfig::default()));
+    let source = store_install::Source {
+        origin: s.origin,
+        trust: pm_store_host::artifact::TrustStore::default(),
+        signed: false,
+    };
+    let install = |release: &str, version: &str, asks: &[String]| {
+        store_install::install_from(
+            &source,
+            &kernel,
+            &profile,
+            "native",
+            &store_install::Request {
+                release,
+                repo: GLOW_REPO,
+                extension: "soft-glow",
+                version,
+                declared: Some(asks),
+                approved: asks,
+            },
+        )
+    };
+    let network = ["network".to_owned()];
+    install(GLOW_OLD, "1.0.0", &[]).unwrap();
+    let folder = profile.join("extensions/soft-glow");
+    let manifest = || std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+    std::fs::write(folder.join("README.md"), "Forked line\n").unwrap();
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    let saved = history
+        .record(&key, &folder, &pm_ext_history::Author::person(None), "Edited on this Mac")
+        .unwrap()
+        .unwrap();
+    let updated = install(GLOW_NEW, "1.1.0", &network).unwrap();
+    assert_eq!(updated.edits, store_install::Edits::Kept);
+    // Restore the version saved before that update: 1.0.0's manifest.
+    crate::extension_history::restore(&profile, &kernel, "soft-glow", &saved.to_string(), &[])
+        .unwrap();
+    assert!(manifest().contains("\"1.0.0\""), "{}", manifest());
+    // Updates names the release installed, not the folder's manifest.
+    let installed = crate::store_window::scan(&kernel, &profile);
+    assert_eq!(installed[0].version, "1.1.0");
+    // Publish Your Version… as 1.0.2: only the upload says so.
+    let ok = &|_: &str, _: &[(String, Vec<u8>)]| Ok(());
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "soft-glow", ok).unwrap();
+    assert!(prepared.plan.first_publish);
+    let mut draft = pm_services::surfaces::publishing::Draft::for_plan(&prepared.plan);
+    draft.version = "1.0.2".into();
+    draft.name = "Soft Glow".into();
+    draft.category = "effects".into();
+    crate::publish::draft_reasons(&prepared, &mut draft);
+    let form = draft.form(&prepared.plan).unwrap();
+    let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000).unwrap();
+    crate::publish::upload(&mut s.host, &profile, &prepared, frozen).unwrap();
+    assert!(manifest().contains("\"1.0.0\""), "{}", manifest());
+    // The original's next release: the edits stay, its version comes in.
+    let updated = install(GLOW_NEXT, "1.2.0", &network).unwrap();
+    assert_eq!(updated.edits, store_install::Edits::Kept);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("README.md")).unwrap(),
+        "Forked line\n"
+    );
+    let now: serde_json::Value = serde_json::from_str(&manifest()).unwrap();
+    assert_eq!(now["version"], "1.2.0");
+    assert!(now.get("forkedFrom").is_none(), "{now}");
+    assert_eq!(crate::store_window::scan(&kernel, &profile)[0].version, "1.2.0");
+}
+
+/// The publish scan names code loaded at run time apart from the checks: it
+/// is out of the scan's reach, so it is said, but it blocks nothing.
+#[test]
+fn a_dynamic_import_is_named_and_does_not_block_publishing() {
+    let (mut s, profile) = maker();
+    std::fs::write(
+        profile.join("extensions/my-glow/src/index.ts"),
+        "export default async function () {\n  await import('./more.js');\n}\n",
+    )
+    .unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap();
+    assert_eq!(prepared.plan.dynamic_imports, ["src/index.ts:2"]);
+    assert_eq!(crate::publish::plan_problem(&prepared.plan), None);
+    publish(&mut s, &profile, "0.9.0").unwrap();
 }
 
 /// Publishes `prepared` as `version` the way the sheet and confirmation do.
@@ -444,7 +781,10 @@ fn finish(
     crate::publish::draft_reasons(prepared, &mut draft);
     let form = draft.form(&prepared.plan).unwrap();
     let frozen = crate::publish::freeze(prepared, &form, 1_800_000_000)?;
-    assert!(frozen.confirmation().1.contains("2 files"));
+    let (_, detail) = frozen.confirmation();
+    assert!(detail.contains("2 files"));
+    // Plain words: no hashes or history jargon.
+    assert!(!detail.contains(&frozen.tree_sha[..12]) && !detail.contains("Snapshot"));
     crate::publish::upload(&mut s.host, profile, prepared, frozen)
 }
 fn uploaded(s: &Setup, needle: &[u8]) -> bool {
@@ -460,7 +800,7 @@ fn uploaded(s: &Setup, needle: &[u8]) -> bool {
 fn publish_uploads_the_files_it_checked_not_ones_added_while_the_sheet_was_open() {
     let (mut s, profile) = maker();
     let folder = profile.join("extensions/my-glow");
-    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", true).unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap();
     assert_eq!(crate::publish::plan_problem(&prepared.plan), None);
     // While the sheet is open, a credential lands in a new file and an old one.
     let key = format!("AKIA{}", "B".repeat(16));
@@ -468,7 +808,7 @@ fn publish_uploads_the_files_it_checked_not_ones_added_while_the_sheet_was_open(
     std::fs::write(folder.join("src/index.ts"), format!("// {key}\n")).unwrap();
     assert_eq!(
         finish(&mut s, &profile, &prepared, "0.9.0").unwrap(),
-        "Published maker/my-glow 0.9.0."
+        "Published My Glow 0.9.0."
     );
     assert!(!uploaded(&s, key.as_bytes()));
     assert!(uploaded(&s, b"export default function () {}"));
@@ -491,7 +831,7 @@ fn publish_refuses_a_linked_folder_and_never_follows_a_swapped_one() {
     std::fs::rename(&folder, &real).unwrap();
     std::os::unix::fs::symlink(&outside, &folder).unwrap();
     assert_eq!(
-        crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+        crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
             .err()
             .as_deref(),
         Some("This extension’s folder is a link. Only a real folder can be published.")
@@ -500,7 +840,7 @@ fn publish_refuses_a_linked_folder_and_never_follows_a_swapped_one() {
     // and the version goes back into it, not into what the link names.
     std::fs::remove_file(&folder).unwrap();
     std::fs::rename(&real, &folder).unwrap();
-    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", true).unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap();
     std::fs::rename(&folder, &real).unwrap();
     std::os::unix::fs::symlink(&outside, &folder).unwrap();
     assert!(finish(&mut s, &profile, &prepared, "1.0.0").is_ok());
@@ -518,8 +858,61 @@ fn publish_refuses_a_linked_folder_and_never_follows_a_swapped_one() {
     );
 }
 
+/// A v4 surface publishes as any extension does; its checks name what its
+/// `api` calls need when it runs confined, as the Store's own scan does.
 #[test]
-fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_out_mac() {
+fn a_v4_extension_publishes_with_the_permissions_its_calls_need() {
+    use pm_services::surfaces::publishing::Draft;
+    let (mut s, profile) = maker();
+    let folder = profile.join("extensions/my-tally");
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = |permissions: &str| {
+        format!("{{\"id\":\"my-tally\",\"name\":\"My Tally\",\"version\":\"1.0.0\",\"apiVersion\":4,\"entry\":\"index.tsx\",\"contributes\":[\"panels\"],\"permissions\":{permissions}}}")
+    };
+    std::fs::write(folder.join("manifest.json"), manifest("[]")).unwrap();
+    std::fs::write(
+        folder.join("index.tsx"),
+        "export function activate(ctx) {\n  ctx.commands.register({ id: 'reset', title: 'Reset' }, () => {});\n  ctx.clipboard.writeText('tally');\n  ctx.fs.homeDir();\n}\nexport const view = () => <text>Tally</text>;\n",
+    )
+    .unwrap();
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-tally", &|_, _| Ok(()))
+        .unwrap()
+        .plan;
+    assert_eq!(plan.listing["category"], "panels");
+    let needs: Vec<_> = plan
+        .permission_findings
+        .iter()
+        .map(|f| (f["line"].as_u64().unwrap(), f["needs"].as_str().unwrap()))
+        .collect();
+    assert_eq!(needs, [(3, "clipboard"), (4, "full-access")]);
+    assert!(crate::publish::plan_problem(&plan).is_some());
+    // Declared, it publishes; full access means it runs only once trusted.
+    std::fs::write(
+        folder.join("manifest.json"),
+        manifest("[\"clipboard\",\"full-access\"]"),
+    )
+    .unwrap();
+    let prepared = crate::publish::prepare(&mut s.host, &profile, "my-tally", &|_, _| Ok(())).unwrap();
+    assert!(crate::publish::plan_problem(&prepared.plan).is_none());
+    assert_eq!(
+        prepared.plan.sandbox,
+        pm_services::surfaces::publishing::SandboxState::FullAccess
+    );
+    let mut draft = Draft::for_plan(&prepared.plan);
+    draft.name = "My Tally".into();
+    crate::publish::draft_reasons(&prepared, &mut draft);
+    let form = draft.form(&prepared.plan).unwrap();
+    let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000).unwrap();
+    assert_eq!(
+        crate::publish::upload(&mut s.host, &profile, &prepared, frozen).unwrap(),
+        "Published My Tally 1.0.0."
+    );
+    let fixture = s.fixture.lock().unwrap();
+    assert_eq!(fixture.releases["maker/my-tally"].len(), 1);
+}
+
+#[test]
+fn publish_refuses_secrets_undeclared_permissions_and_a_signed_out_mac() {
     let (mut s, profile) = maker();
     let folder = profile.join("extensions/my-glow");
     std::fs::write(
@@ -527,7 +920,7 @@ fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_ou
         format!("const k = \"AKIA{}\";\n", "A".repeat(16)),
     )
     .unwrap();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert!(
@@ -536,7 +929,7 @@ fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_ou
             .contains("looks like a secret")
     );
     std::fs::write(folder.join("src/key.ts"), "await fetch(url)\n").unwrap();
-    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
         .plan;
     assert!(
@@ -551,107 +944,17 @@ fn publish_refuses_secrets_undeclared_permissions_store_installs_and_a_signed_ou
     )
     .unwrap();
     assert!(publish(&mut s, &profile, "0.9.0").is_ok());
-    // Never an extension the Store installed, and never signed out.
-    let store = profile.join("extensions/from-store");
-    std::fs::create_dir_all(&store).unwrap();
-    std::fs::write(store.join(".powermove-store.json"), "{}").unwrap();
-    assert!(crate::publish::prepare(&mut s.host, &profile, "from-store", true).is_err());
+    // Never signed out.
     assert!(matches!(
         run(&mut s, CloudWork::SignOut),
         Ok(CloudReply::SignedOut)
     ));
     assert_eq!(
-        crate::publish::prepare(&mut s.host, &profile, "my-glow", true)
+        crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
             .err()
             .as_deref(),
         Some("Sign in to publish.")
     );
-}
-
-#[test]
-fn a_model_provider_is_discovered_tested_and_saved_with_its_key_in_the_vault() {
-    use crate::providers::Host;
-    use crate::store_window_tests::MODEL_KEY;
-    use pm_services::surfaces::{
-        agent_auth::ProviderInput,
-        providers::{ConfigureWork, DiscoveryWork},
-    };
-    let fixture = Arc::new(Mutex::new(Fixture::default()));
-    let origin = serve_with(0, fixture);
-    let endpoint = format!("{origin}v1");
-    let profile = tempfile::tempdir().unwrap();
-    let vault = Memory::default();
-    let keys = vault.clone();
-    let mut host = Host {
-        profile: profile.path().to_owned(),
-        keys: Box::new(move |_| Box::new(keys.clone())),
-    };
-    let ticket = || Flight::default().start();
-    // Discovery lists models that can call tools, with what they read.
-    let found = DiscoveryWork {
-        ticket: ticket(),
-        endpoint: endpoint.clone(),
-        key: None,
-        has_saved_key: false,
-    }
-    .run(&mut host)
-    .result
-    .unwrap();
-    let ids: Vec<_> = found.models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["fixture-chat", "fixture-vision"]);
-    assert_eq!(found.hidden, 1);
-    assert_eq!(found.models[1].vision, Some(true));
-    // A wrong key is refused and nothing is saved.
-    let input = ProviderInput::prepare(&endpoint, "fixture-chat", false, "wrong", None).unwrap();
-    let refused = ConfigureWork {
-        ticket: ticket(),
-        input,
-    }
-    .run(&mut host)
-    .result;
-    assert_eq!(
-        refused.unwrap_err().code,
-        pm_services::ServiceErrorCode::PermissionDenied
-    );
-    assert!(host.saved().is_none());
-    // The right one connects after a real chat completion.
-    let input = ProviderInput::prepare(&endpoint, "fixture-vision", true, MODEL_KEY, None).unwrap();
-    let config = ConfigureWork {
-        ticket: ticket(),
-        input,
-    }
-    .run(&mut host)
-    .result
-    .unwrap();
-    assert!(config.has_key);
-    let saved = host.saved().unwrap();
-    assert_eq!(saved["model"], "fixture-vision");
-    assert_eq!(saved["vision"], true);
-    // The key is in the vault, never in the saved connection.
-    assert_eq!(host.saved_key(&endpoint).as_deref(), Some(MODEL_KEY));
-    let file = std::fs::read_to_string(profile.path().join("agent-provider.json")).unwrap();
-    assert!(!file.contains(MODEL_KEY));
-    // Keeping the saved key: a blank entry reuses it for the same address only.
-    let input = ProviderInput::prepare(
-        &endpoint,
-        "fixture-chat",
-        false,
-        "",
-        Some((&endpoint, MODEL_KEY)),
-    )
-    .unwrap();
-    assert!(
-        ConfigureWork {
-            ticket: ticket(),
-            input
-        }
-        .run(&mut host)
-        .result
-        .is_ok()
-    );
-    host.disconnect().unwrap();
-    assert!(host.saved().is_none());
-    assert_eq!(host.saved_key(&endpoint).as_deref(), Some(MODEL_KEY));
 }
 
 #[test]
@@ -865,8 +1168,6 @@ fn sign_out_deletes_a_keychain_session(cx: &mut gpui::TestAppContext) {
     let relaunched = Http::new(origin, keychain(), profile.path().to_owned());
     assert!(!relaunched.signed_in());
 }
-
-// ---- Human verification (v1 client.test.ts) ----
 
 /// One request as the scripted registry saw it.
 #[derive(Clone, Debug)]
@@ -1389,5 +1690,51 @@ fn contact_support_opens_the_page_signed_in_with_a_ticket_or_anonymously(
             .filter(|s| s.path == "/v1/support/ticket")
             .count(),
         2
+    );
+}
+
+/// A stored session whose account couldn't be read at launch (the registry
+/// down, no account cached): the app reads it again, so Settings and Home
+/// show the account, never Sign In, once the registry answers.
+#[gpui::test]
+fn an_account_unread_at_launch_is_read_again(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    cx.executor().allow_parking();
+    let down = Arc::new(AtomicBool::new(true));
+    let registry = down.clone();
+    let (origin, seen) = scripted(Arc::new(move |path, _, _| match path {
+        "/v1/me" if registry.load(Ordering::SeqCst) => (503, "{}".into()),
+        "/v1/me" => (200, r#"{"user":{"id":"u","email":"person@example.com"},"publisher":{"handle":"person"},"settings":{"rememberInstalls":true}}"#.into()),
+        _ => (404, "{}".into()),
+    }));
+    let sealed = serde_json::json!({"origin":origin,"token":"session","expiresAt":"2099-01-01T00:00:00.000Z"})
+        .to_string()
+        .into_bytes();
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().to_owned();
+    cx.update(|cx| {
+        crate::cloud::init_with(
+            path.clone(),
+            origin,
+            move || Http::new(origin, Box::new(crate::cloud::Memory(Some(sealed))), path),
+            cx,
+        )
+    });
+    let asked = || seen.lock().unwrap().iter().filter(|s| s.path == "/v1/me").count();
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if asked() > 0 && cx.update(|cx| crate::cloud::fact(cx)["revision"] != 1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!cx.update(|cx| signed_in(cx)), "an account it never read");
+    down.store(false, Ordering::SeqCst);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    settle(cx, signed_in);
+    assert_eq!(
+        cx.update(|cx| crate::cloud::fact(cx))["email"],
+        "person@example.com"
     );
 }

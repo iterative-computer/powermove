@@ -53,10 +53,6 @@ impl HarnessId {
             Self::None => "none",
         }
     }
-    /// Whether a run would reach a paid model unless it is replayed.
-    pub fn uses_model(self) -> bool {
-        self != Self::None
-    }
 }
 
 /// Where the harness's model requests go. Always explicit, so a replay can
@@ -228,8 +224,6 @@ impl Harness for NoHarness {
         }
     }
 }
-
-// ---------------------------------------------------------------- CLIs
 
 pub struct Cli(pub HarnessId);
 
@@ -666,8 +660,6 @@ impl StreamParser for ClaudeParser {
         self.failed.clone()
     }
 }
-
-// ---------------------------------------------------------------- Aero
 
 /// `aero/run` params: one Aero session, run to completion inside the host the
 /// runner holds, bound to the project and revision the runner opened.

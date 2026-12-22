@@ -623,7 +623,6 @@ impl WelcomeView {
                                     .text_color(rgb(c.text))
                                     .hover_style(|s| s.bg(rgba(alpha(c.text, ink().wash))))
                             })
-                            .cursor_pointer()
                             .child(lead)
                             .child(chip.label)
                             .on_click(cx.listener(move |v, _, _, cx| v.act(&act, cx)))
@@ -989,7 +988,6 @@ impl WelcomeView {
                     .aria_label(label.clone())
                     .aria_selected(active)
                     .tab_index(0)
-                    .cursor_pointer()
                     .min_w(px(72.))
                     .h(px(26.))
                     .px(px(14.))
@@ -1574,7 +1572,7 @@ impl WelcomeView {
                 .when(open == Some(id), |d| d.bg(rgba(alpha(c.text, ink().well))))
                 .hover_style(|s| s.bg(rgba(alpha(c.text, ink().well))))
                 .when(!sent, |d| {
-                    d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                    d.on_click(cx.listener(move |v, _, _, cx| {
                         v.composer_menu =
                             if v.composer_menu == Some(id) { None } else { Some(id) };
                         cx.notify();
@@ -1670,8 +1668,7 @@ impl WelcomeView {
                 window,
             ))
             .when(ready, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(|v, _, _, cx| v.act("send", cx)))
+                d.on_click(cx.listener(|v, _, _, cx| v.act("send", cx)))
             });
         let add = div()
             .flex_none()
@@ -1740,7 +1737,6 @@ impl WelcomeView {
                         .flex()
                         .items_center()
                         .hover_style(|s| s.bg(rgba(alpha(c.text, ink().well))))
-                        .cursor_pointer()
                         .children(mark)
                         .child(
                             div()
@@ -2072,7 +2068,6 @@ impl WelcomeView {
             .border(px(0.5))
             .border_color(hsla(0., 0., 1., 0.18))
             .hover_style(|s| s.bg(rgba(alpha(c.panel, 0.96))))
-            .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
@@ -2982,7 +2977,7 @@ impl WelcomeView {
         }
         let first = self.sheet_height == 0.;
         self.sheet_height = height;
-        let Some(ns) = crate::settings_window::gpui_view(window).and_then(|v| v.window()) else {
+        let Some(ns) = crate::appkit::ns_window(window) else {
             return;
         };
         let animate = !first && !self.tokens.accessibility.reduce_motion;
@@ -4067,7 +4062,6 @@ const LIST_ROWS_SHOWN: usize = 4;
 /// The agent request card's inset from the stage's other half, at its sides
 /// and at its top and bottom.
 const REQUEST_INSET: f32 = 28.;
-const REQUEST_TOP: f32 = 48.;
 /// A floating window's shadow on the stage: the warm field's long drop,
 /// then a tight contact shadow.
 fn window_shadow() -> Vec<BoxShadow> {
@@ -4569,18 +4563,8 @@ pub fn open_welcome(
 /// and in light mode they drew dark text on it (owner's friend, launch night).
 #[cfg(target_os = "macos")]
 fn dark_appkit(window: &Window) {
-    use objc2_app_kit::{
-        NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSView,
-    };
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-    if let Some(window) = view.window() {
+    use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua};
+    if let Some(window) = crate::appkit::ns_window(window) {
         window.setAppearance(
             NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
         );

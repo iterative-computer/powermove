@@ -134,43 +134,6 @@ impl DrawCommand {
         self.clips.len()
     }
 }
-impl Command {
-    pub fn source_key(&self) -> Option<SourceKey> {
-        match self {
-            Self::Draw(d) => match &d.paint {
-                FrozenPaint::Image { source, .. } => Some(source.key),
-                _ => None,
-            },
-            Self::Put { .. } => None,
-        }
-    }
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::Draw(d) if d.clear => "clear",
-            Self::Draw(_) => "draw",
-            Self::Put { .. } => "put-image-data",
-        }
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ContextAttributes {
-    pub alpha: bool,
-    pub color_space: &'static str,
-    pub color_type: &'static str,
-}
-/// The target must complete synchronously, retaining its own copy when necessary.
-/// It must preserve the JS canvas/context wrappers; this hook never replaces them.
-pub trait PromotionTarget {
-    fn present(&mut self, snapshot: &PromotionSnapshot) -> Result<()>;
-}
-#[derive(Debug, Clone)]
-pub struct PromotionSnapshot {
-    pub key: SourceKey,
-    pub pixels: Arc<ImageData>,
-    pub state: DrawingState,
-    pub path: Path,
-    pub saved_states: Vec<DrawingState>,
-}
 
 pub struct Canvas {
     id: u64,
@@ -183,7 +146,6 @@ pub struct Canvas {
     commands: Vec<Command>,
     surface: CpuRasterizer,
     rendered: usize,
-    promoted: Option<SourceKey>,
     /// How `fillText` weights glyphs: today's Canvas2D by default.
     text_smoothing: Smoothing,
 }
@@ -201,7 +163,6 @@ impl Canvas {
             commands: Vec::new(),
             surface,
             rendered: 0,
-            promoted: None,
             text_smoothing: Smoothing::Canvas2d,
         })
     }
@@ -227,13 +188,6 @@ impl Canvas {
     }
     pub fn commands(&self) -> &[Command] {
         &self.commands
-    }
-    pub fn context_attributes(&self) -> ContextAttributes {
-        ContextAttributes {
-            alpha: true,
-            color_space: "srgb",
-            color_type: "unorm8",
-        }
     }
     pub fn is_context_lost(&self) -> bool {
         false
@@ -782,11 +736,20 @@ impl Canvas {
         let mut data = ImageData::new(sw.unsigned_abs(), sh.unsigned_abs())?;
         self.flush()?;
         self.surface.read_into(x, y, &mut data);
+        if x == 0
+            && y == 0
+            && data.width() == self.width
+            && data.height() == self.height
+            && self.surface.tile_bytes() >= 4 * 1024 * 1024
+        {
+            self.surface.compact_with_base(Arc::new(data.clone()));
+        }
         Ok(data)
     }
     pub fn snapshot(&mut self) -> Result<Source> {
         // ImageData forbids zero size; zero-sized canvases have no drawable source.
         let pixels = Arc::new(self.get_image_data(0, 0, self.width as i32, self.height as i32)?);
+        self.surface.compact_with_base(pixels.clone());
         Ok(Source {
             key: self.key(),
             pixels,
@@ -814,49 +777,10 @@ impl Canvas {
         self.path.clear();
         self.commands.clear();
         self.rendered = 0;
-        self.promoted = None;
         Ok(())
-    }
-    pub fn promote(&mut self, target: &mut impl PromotionTarget) -> Result<SourceKey> {
-        let source = self.snapshot()?;
-        let snapshot = PromotionSnapshot {
-            key: source.key,
-            pixels: source.pixels,
-            state: self.state.clone(),
-            path: self.path.clone(),
-            saved_states: self.stack.clone(),
-        };
-        target.present(&snapshot)?;
-        self.promoted = Some(snapshot.key);
-        Ok(snapshot.key)
     }
     /// A cloned canvas retains dimensions but starts with default state and empty pixels.
     pub fn clone_blank(&self, new_id: u64) -> Result<Self> {
         Self::new(new_id, self.width, self.height)
-    }
-    /// OffscreenCanvas transfer consumes the bitmap while retaining drawing state/path.
-    pub fn transfer_to_image_bitmap(&mut self) -> Result<Source> {
-        let source = self.snapshot()?;
-        let version = self.version.checked_add(1).ok_or(Error::Capacity)?;
-        let surface = CpuRasterizer::new(self.width, self.height)?;
-        self.surface = surface;
-        self.commands.clear();
-        self.rendered = 0;
-        self.version = version;
-        Ok(source)
-    }
-    /// Commit edits from a promoted backing only if no native writes intervened.
-    /// A stale page may never overwrite a newer authored version.
-    pub fn import_promoted(&mut self, expected: SourceKey, image: ImageData) -> Result<()> {
-        if self.key() != expected || self.promoted != Some(expected) {
-            return Err(Error::VersionConflict);
-        }
-        if (image.width(), image.height()) != self.size() {
-            return Err(Error::IndexSize);
-        }
-        self.put_image_data(image, 0, 0, None)
-    }
-    pub fn promoted_version(&self) -> Option<SourceKey> {
-        self.promoted
     }
 }

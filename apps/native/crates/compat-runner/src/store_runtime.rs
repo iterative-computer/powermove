@@ -1,17 +1,20 @@
 //! Permissioned IPC boundary for the confined Store helper. Invoke on workers;
 //! AppKit never waits for this runtime or for the kernel owner.
-use crate::{KernelStoreAdapter, StoreAuthority};
+use crate::{
+    KernelStoreAdapter, StoreAuthority,
+    store_host::{Refused, refusal},
+};
 use pm_kernel::state::StateOp;
 use pm_runtime_v8::*;
 use pm_store_host::{
     adapter::StoreSession,
     install::StoreKernel,
-    permission::{MethodPolicy, Permission},
+    permission::{self, MethodPolicy, Permission},
 };
 use serde_json::{Value, json};
 use std::io::Read;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -41,6 +44,63 @@ pub trait StoreViews: Send + Sync {
     fn panel(&self, id: &str, open: bool);
     /// Restart only this helper, retiring partial mounts and owned callbacks.
     fn reload(&self);
+    /// A call the trusted host API answers as this extension ([`brokered`]),
+    /// handed to the window's realm. Its number goes back to the helper,
+    /// whose promise settles when the realm answers: the helper never waits
+    /// on the window. `None`: nothing here can answer it.
+    fn broker(&self, _request: Value) -> Option<u64> {
+        None
+    }
+    /// Its registrations changed.
+    fn registered(&self) {}
+}
+/// What the shipped app's broker answered with its trusted host API acting
+/// as the calling extension: edits, playback, toasts and questions. The
+/// native policy already admitted the call (`project:write` for the edits).
+fn brokered(method: &str, args: &[Value]) -> bool {
+    if method == "extensions-list" {
+        return true;
+    }
+    let (Some(namespace), Some(member)) = (
+        args.first().and_then(Value::as_str),
+        args.get(1).and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    method == "invoke"
+        && matches!(
+            (namespace, member),
+            (
+                "project",
+                "apply" | "select" | "setTime" | "play" | "pause" | "undo" | "redo" | "snapshot"
+            ) | ("transport", "step")
+                | ("ui", "toast" | "confirm" | "icon" | "copy" | "openExternal")
+                | (
+                    "assets",
+                    "get" | "readText" | "pick" | "import" | "importUrl"
+                )
+                | ("palette", "open")
+                | ("events", "emit")
+                | ("extensions", "setUp")
+                | ("media", "getImportDefaults")
+        )
+}
+/// The grant a Store RPC is checked against: `invoke`'s namespace and
+/// member, or the method itself.
+fn policy_method(method: &str, args: &[Value]) -> Result<String> {
+    if method != "invoke" {
+        return Ok(method.to_owned());
+    }
+    let part = |index: usize, what| {
+        args.get(index)
+            .and_then(Value::as_str)
+            .ok_or(Error::Invalid(what))
+    };
+    Ok(format!(
+        "{}.{}",
+        part(0, "Store namespace")?,
+        part(1, "Store member")?
+    ))
 }
 pub struct StoreRuntimeHost {
     kernel: Arc<dyn StoreAuthority>,
@@ -50,6 +110,8 @@ pub struct StoreRuntimeHost {
     project: String,
     reports: Mutex<(Vec<Value>, usize)>,
     views: Option<Arc<dyn StoreViews>>,
+    /// Host file tokens of files the person picked for it (`assets.pick`).
+    picked: Mutex<BTreeSet<String>>,
 }
 impl StoreRuntimeHost {
     pub fn new(
@@ -67,11 +129,32 @@ impl StoreRuntimeHost {
             dispatch,
             reports: Mutex::new((vec![], 0)),
             views: None,
+            picked: Mutex::default(),
+        }
+    }
+    /// Files the person picked for it, which it may import.
+    pub fn grant_files<'a>(&self, tokens: impl Iterator<Item = &'a str>) {
+        let mut picked = self.picked.lock().unwrap();
+        for token in tokens {
+            if picked.len() < 256 {
+                picked.insert(token.to_owned());
+            }
         }
     }
     pub fn with_views(mut self, views: Arc<dyn StoreViews>) -> Self {
         self.views = Some(views);
         self
+    }
+    /// A brokered call, checked again when the window runs it: the grant
+    /// or the install may have changed since the helper asked.
+    pub fn admits(&self, request: &Value) -> Result<()> {
+        let method = request["method"]
+            .as_str()
+            .ok_or(Error::Invalid("Store RPC method"))?;
+        let args = request["args"]
+            .as_array()
+            .ok_or(Error::Invalid("Store RPC arguments"))?;
+        self.admit(&*self.kernel, &policy_method(method, args)?)
     }
     fn admit(&self, kernel: &dyn StoreAuthority, method: &str) -> Result<()> {
         let id = self.session.data_store.extension.as_str();
@@ -81,11 +164,24 @@ impl StoreRuntimeHost {
             .get(id)
             .is_some_and(|entry| entry.installed && entry.enabled)
         {
-            return Err(Error::Host("Store extension is not enabled".into()));
+            return Err(refusal(kernel, id, Refused::Off));
         }
+        let adapter = KernelStoreAdapter::new(kernel);
         self.session
-            .authorize(&KernelStoreAdapter::new(kernel), &self.policy, method)
-            .map_err(|_| Error::Host("Store permission or revision refused".into()))
+            .authorize(&adapter, &self.policy, method)
+            .map_err(|_| {
+                let missing = |needs: &BTreeSet<Permission>| {
+                    needs.iter().copied().find(|p| {
+                        permission::request(&adapter, &self.session.data_store.extension, *p)
+                            .map_or(true, |a| !matches!(a, permission::Admission::Granted))
+                    })
+                };
+                let why = match self.policy.required(method) {
+                    None => Refused::FullAccess,
+                    Some(needs) => missing(needs).map_or(Refused::Changed, Refused::Needs),
+                };
+                refusal(kernel, id, why)
+            })
     }
     /// A helper reveals and closes its own panels only.
     fn panel_call(&self, args: &[Value]) -> Option<Value> {
@@ -232,7 +328,8 @@ impl StoreRuntimeHost {
         Ok(Some(json!({})))
     }
     /// Private diagnostics only; callers must not publish source strings.
-    pub fn private_reports(&self) -> Vec<Value> {
+    #[cfg(test)]
+    fn private_reports(&self) -> Vec<Value> {
         self.reports.lock().unwrap().0.clone()
     }
 }
@@ -290,21 +387,27 @@ impl EngineProxy for StoreRuntimeHost {
         let args = input["args"]
             .as_array()
             .ok_or(Error::Invalid("Store RPC arguments"))?;
-        let policy_method = if method == "invoke" {
-            format!(
-                "{}.{}",
-                args.first()
-                    .and_then(Value::as_str)
-                    .ok_or(Error::Invalid("Store namespace"))?,
-                args.get(1)
-                    .and_then(Value::as_str)
-                    .ok_or(Error::Invalid("Store member"))?
-            )
-        } else {
-            method.to_owned()
-        };
+        let policy_method = policy_method(method, args)?;
         let kernel = &*self.kernel;
         self.admit(kernel, &policy_method)?;
+        if method == "invoke"
+            && args[0] == "assets"
+            && args[1] == "import"
+            && !args[2][0]["picked"]
+                .as_str()
+                .is_some_and(|token| self.picked.lock().unwrap().contains(token))
+        {
+            let id = self.session.data_store.extension.as_str();
+            return Err(refusal(kernel, id, Refused::Unpicked));
+        }
+        if brokered(method, args) {
+            let call = self
+                .views
+                .as_ref()
+                .and_then(|views| views.broker(input.clone()))
+                .ok_or_else(|| Error::Host("This works only in a project window.".into()))?;
+            return Ok(json!({"deferred": call}));
+        }
         let panel = (method == "invoke" && args[0] == "panels")
             .then(|| self.panel_call(args))
             .flatten();
@@ -318,6 +421,13 @@ impl EngineProxy for StoreRuntimeHost {
                 }
             },
         };
+        // What it contributes changed: the window shows it, even when it
+        // registers after it started (an activation that waited on the window).
+        if ["register", "dispose-registration"].contains(&method)
+            && let Some(views) = &self.views
+        {
+            views.registered();
+        }
         budget.check()?;
         if serde_json::to_vec(&reply)
             .map_err(|_| Error::Invalid("Store RPC reply"))?
@@ -404,6 +514,23 @@ impl WatchdogHooks for StoreRuntimeHost {
     }
 }
 
+/// The manifest a Store extension runs with: the one its release was
+/// admitted with, read the way discovery reads every manifest
+/// ([`crate::manifest::parse`]), so admission and execution hold one
+/// representation. `name` stands in only for a record admitted before
+/// display names were kept.
+pub(crate) fn running_manifest(
+    admitted: &pm_store_host::permission::Manifest,
+    name: &str,
+) -> Result<Value> {
+    let mut value =
+        serde_json::to_value(admitted).map_err(|_| Error::Invalid("Store release"))?;
+    if admitted.name.is_empty() {
+        value["name"] = json!(name);
+    }
+    crate::manifest::parse(&value).map_err(|_| Error::Invalid("Store release"))
+}
+
 /// The frozen asynchronous facade runs in a real confined helper, never a
 /// trusted Compat realm. Only copied JSON and callback ids cross its IPC.
 pub struct StoreCompatRunner {
@@ -417,16 +544,6 @@ impl StoreCompatRunner {
         bundle: &str,
         init: &Value,
     ) -> Result<Self> {
-        Self::with_prelude(executable, host, bundle, init, "")
-    }
-    /// Comparison-only prelude, evaluated in the confined helper before code.
-    pub fn with_prelude(
-        executable: &Path,
-        host: Arc<StoreRuntimeHost>,
-        bundle: &str,
-        init: &Value,
-        prelude: &str,
-    ) -> Result<Self> {
         if init["id"] != host.session.data_store.extension.as_str()
             || init["manifest"]["id"] != init["id"]
         {
@@ -438,14 +555,10 @@ impl StoreCompatRunner {
                 .load(&host.session.data_store.extension)
                 .map_err(|_| Error::Invalid("Store installation"))?
                 .ok_or(Error::Invalid("Store installation"))?;
-            let manifest = state
-                .active
-                .ok_or(Error::Invalid("Store release"))?
-                .manifest;
-            let provided: pm_store_host::permission::Manifest =
-                serde_json::from_value(init["manifest"].clone())
-                    .map_err(|_| Error::Invalid("Store facade manifest"))?;
-            if provided != manifest
+            let active = state.active.ok_or(Error::Invalid("Store release"))?;
+            let manifest = active.effective();
+            let name = init["manifest"]["name"].as_str().unwrap_or_default();
+            if init["manifest"] != running_manifest(manifest, name)?
                 || init["apiVersion"] != manifest.api_version
                 || !(1..=3).contains(&manifest.api_version)
             {
@@ -471,9 +584,6 @@ impl StoreCompatRunner {
             helper: pool.helper(&cluster)?,
             _pool: pool,
         };
-        if !prelude.is_empty() {
-            runner.eval(prelude)?;
-        }
         runner.eval(include_str!("globals.js"))?;
         runner.eval(bundle)?;
         runner.eval(include_str!("store-bootstrap.js"))?;
@@ -533,28 +643,49 @@ pub fn store_method_policy() -> pm_store_host::Result<MethodPolicy> {
         "storage.set",
         "storage.delete",
         "commands.run",
+        "keybindings.unbind",
         "panels.open",
         "panels.close",
         "panels.refresh",
         "panels.isOpen",
+        "project.snapshot",
+        "ui.toast",
+        "ui.confirm",
+        "ui.icon",
+        "palette.open",
+        "events.emit",
+        "extensions.setUp",
+        "media.getImportDefaults",
+        // Asks the person in a sheet every time (`bootstrap.js` `storeLink`).
+        "ui.openExternal",
+        "assets.get",
     ] {
         policy.register(name.into(), BTreeSet::new())?;
     }
-    for name in [
-        "project.apply",
-        "project.select",
-        "project.setTime",
-        "project.play",
-        "project.pause",
-        "project.undo",
-        "project.redo",
-        "transport.step",
-    ] {
-        policy.register(name.into(), [Permission::ProjectWrite].into())?;
+    for (permission, methods) in v3_gated_methods() {
+        for name in methods {
+            policy.register(name, [permission].into())?;
+        }
     }
-    policy.register("fetch".into(), [Permission::Network].into())?;
-    policy.register("ui.copy".into(), [Permission::Clipboard].into())?;
+    // As the shipped app's broker: a file or the project's media needs
+    // `assets`; a download needs `network` too.
+    for name in ["assets.pick", "assets.import", "assets.readText"] {
+        policy.register(name.into(), [Permission::Assets].into())?;
+    }
+    policy.register(
+        "assets.importUrl".into(),
+        [Permission::Assets, Permission::Network].into(),
+    )?;
     Ok(policy)
+}
+
+/// The gated methods by permission, from the table the Store's publish scan reads too.
+fn v3_gated_methods() -> BTreeMap<Permission, Vec<String>> {
+    let table: Value = serde_json::from_str(include_str!(
+        "../../../../../packages/registry/src/v3-permissions.json"
+    ))
+    .expect("v3-permissions.json is JSON");
+    serde_json::from_value(table["methods"].clone()).expect("v3-permissions.json methods")
 }
 
 #[cfg(test)]
@@ -571,6 +702,20 @@ mod tests {
         collections::BTreeMap,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn the_v3_gate_reads_the_shared_table() {
+        let methods = v3_gated_methods();
+        assert_eq!(methods[&Permission::Network], ["fetch"]);
+        assert_eq!(methods[&Permission::Clipboard], ["ui.copy"]);
+        assert!(
+            methods[&Permission::ProjectWrite]
+                .iter()
+                .any(|m| m == "transport.step")
+        );
+        assert_eq!(methods.len(), 3);
+        store_method_policy().unwrap();
+    }
 
     #[derive(Default)]
     struct Dispatch {
@@ -629,7 +774,7 @@ mod tests {
                 publisher_identity: PublisherIdentity::default(),
                 release_id: "synthetic-release".into(),
                 bundle: "0".repeat(64),
-                local_overlay: None,
+                running: None,
                 proof: SignedRelease {
                     statement: ReleaseStatement {
                         format: 1,
@@ -649,6 +794,7 @@ mod tests {
                 PermissionDecision {
                     publisher: "synthetic-publisher".into(),
                     decision: Decision::Allow,
+                    release: None,
                 },
             )]),
         };
@@ -689,11 +835,21 @@ mod tests {
             host.call(
                 &generation(),
                 "store.rpc",
-                &json!({"method":"invoke","args":["project","apply",[]]}),
+                &json!({"method":"invoke","args":["commands","run",["synthetic-store.go"]]}),
                 budget()
             )
             .is_err()
         );
+        assert_eq!(dispatch.calls.load(Ordering::Relaxed), 1);
+        // An edit goes to the window's realm (`brokered`), never to dispatch;
+        // with no window to answer it, it is refused.
+        let apply = host.call(
+            &generation(),
+            "store.rpc",
+            &json!({"method":"invoke","args":["project","apply",[]]}),
+            budget(),
+        );
+        assert!(apply.is_err_and(|e| e.to_string().contains("only in a project window")));
         assert_eq!(dispatch.calls.load(Ordering::Relaxed), 1);
         {
             let mut store = KernelStoreAdapter::new(&*kernel);
@@ -711,14 +867,26 @@ mod tests {
                 .compare_exchange(&host.session.data_store.extension, Some(1), &state)
                 .unwrap();
         }
-        assert!(
-            host.call(
+        // A refusal is one sentence the extension can show as it is.
+        let refused = |namespace: &str, member: &str| match host
+            .call(
                 &generation(),
                 "store.rpc",
-                &json!({"method":"invoke","args":["project","apply",[]]}),
-                budget()
+                &json!({"method":"invoke","args":[namespace,member,[]]}),
+                budget(),
             )
-            .is_err()
+            .unwrap_err()
+        {
+            Error::Host(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            refused("project", "apply"),
+            "Synthetic Store fixture needs permission to edit your project to do this."
+        );
+        assert_eq!(
+            refused("fs", "homeDir"),
+            "Synthetic Store fixture needs full access to do this."
         );
         assert!(
             host.call(&generation(), "kernel.call", &json!({}), budget())
@@ -844,6 +1012,95 @@ mod tests {
         );
         assert!(dispatch.failures().is_empty());
     }
+    /// The audit's blocker: an extension that binds a key, contributes a menu
+    /// or a palette provider, or sets import defaults starts confined, and
+    /// its binding names its own command in the realm's chord form.
+    #[test]
+    fn every_contribution_kind_starts_confined_and_bindings_reach_the_kernel() {
+        let (kernel, original, _, init) = fixture();
+        let dispatch = Arc::new(
+            crate::KernelStoreDispatch::new(
+                pm_kernel::tx::Writer {
+                    realm: 72,
+                    generation: 1,
+                },
+                original.session.clone(),
+            )
+            .unwrap(),
+        );
+        let host = Arc::new(StoreRuntimeHost::new(
+            kernel.clone(),
+            "synthetic-project".into(),
+            original.session.clone(),
+            store_method_policy().unwrap(),
+            dispatch.clone(),
+        ));
+        let executable = std::env::var_os("PM_STORE_HELPER_BIN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("pm-store-helper")
+            });
+        let runner =
+            StoreCompatRunner::new(&executable, host.clone(), crate::STORE_BUNDLE, &init).unwrap();
+        let result = runner
+            .activate(
+                "var ExtCheckModule={async default(api){
+                api.commands.register({id:`${api.id}.apply`,label:'Apply',run:()=>1});
+                api.keybindings.bind({key:'Shift+Option+E',command:`${api.id}.apply`});
+                api.keybindings.bind({key:'cmd+k',command:'apply'});
+                api.palette.registerProvider(()=>[]);
+                api.menus.contribute('panel:context',()=>[]);
+                api.status.register({id:'state',text:()=>'Ready'});
+                api.theme.register({id:'dusk',name:'Dusk',tokens:{}});
+                api.effects.register({id:'soft',name:'Soft'});
+                api.media.registerImportDefaults({anchor:{x:0.5,y:1}});
+                api.events.on('project:changed',()=>{});}}",
+            )
+            .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        let bindings = || {
+            let kernel = kernel.lock().unwrap();
+            kernel
+                .state()
+                .registries
+                .get("keybindings")
+                .into_iter()
+                .flatten()
+                .map(|entry| pm_model::json::to_canonical_string(&entry.definition))
+                .collect::<Vec<_>>()
+        };
+        let all = bindings().join(",");
+        assert!(
+            all.contains(r#""chord":"alt+shift+e""#)
+                && all.contains(r#""command":"synthetic-store.apply""#)
+                && all.contains(r#"cmd+k::synthetic-store.apply""#),
+            "{all}"
+        );
+        for registry in ["palette", "menus", "status", "themes", "effects", "services"] {
+            let kernel = kernel.lock().unwrap();
+            assert!(
+                kernel.state().registries.get(registry).is_some_and(|r| !r.is_empty()),
+                "{registry}"
+            );
+        }
+        runner
+            .eval("__storeCheck.api.keybindings.unbind('cmd+k')")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bindings().len() != 1 {
+            assert!(Instant::now() < deadline, "{:?}", bindings());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        runner.dispose().unwrap();
+        assert!(bindings().is_empty());
+        assert!(dispatch.failures().is_empty());
+    }
     #[test]
     fn frozen_store_facade_runs_in_confined_helper_and_private_storage_survives_helper_replacement()
     {
@@ -864,25 +1121,7 @@ mod tests {
             executable.is_file(),
             "build pm-runtime-v8's pm-store-helper before this suite"
         );
-        let fixture = include_str!("../../../../../tools/extcheck/clock-fixture.mjs").replacen(
-            "export function installClockFixture",
-            "function installClockFixture",
-            1,
-        );
-        let fixture = format!("(()=>{{{fixture}\ninstallClockFixture(globalThis,0x504d5032);}})()");
-        let runner =
-            StoreCompatRunner::with_prelude(&executable, host.clone(), bundle, &init, &fixture)
-                .unwrap();
-        assert_eq!(
-            runner.json("[Date.now(),performance.now()]").unwrap(),
-            json!([1_600_000_060_000_u64, 60_000])
-        );
-        assert_eq!(
-            runner
-                .json("__extcheckClock.advance(16).then(()=>performance.now())")
-                .unwrap(),
-            60_016
-        );
+        let runner = StoreCompatRunner::new(&executable, host.clone(), bundle, &init).unwrap();
         let pid = runner.status().pid;
         let result = runner
             .activate(

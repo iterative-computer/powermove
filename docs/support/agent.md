@@ -24,6 +24,15 @@ Aero lets you pick a model and an effort level. The model picker lists the model
 
 Note: the plan is called Aerolite, and the agent is called Aero. There is no separate "Aero" plan for sale.
 
+## Can the agent listen to audio and watch clips?
+
+Yes. Every agent watches footage: it sees frames of the span in order, each with its time. To have it hear the sound itself, choose **GPT-6.3 Astra**, in Codex or in Aero. Other models get what was said and where speech, music and silence fall instead, and say so. Attach a recording or name an imported clip, then ask something like “Find the first drum hit after the speaker stops and check whether the picture cuts on it.”
+
+- **Codex and Claude Code** watch your edit as it plays, a clip where it sits, an imported file or an attached recording, up to 48 frames and two minutes of sound a watch. With GPT-6.3 Astra in Codex, they hear the finished mix too.
+- **Aero with GPT-6.3 Astra** reads source clips and attached recordings with OpenAI’s native video reader. It picks the time range, frame rate, crop and resolution, up to 16 frames and 30 seconds of sound per read. To check your edit as it plays it watches the timeline, which in Aero gives it frames and what was said, not the mix.
+
+A brief visual event can fall between frames, so ask for a closer look around a specific time when precision matters.
+
 ## How do I connect Claude Code or Codex?
 
 Open Settings › Providers. There are three groups:

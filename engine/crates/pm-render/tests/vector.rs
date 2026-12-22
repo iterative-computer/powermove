@@ -561,11 +561,11 @@ fn svg_fallbacks_are_counted_and_named_per_layer() {
                 .unwrap();
             assert!(other.svg_fallbacks.is_empty() && !warned(&other));
         }
-        let scope = pm_perf::Scope::begin();
+        let before = pm_perf::snapshot();
         let frame = renderer
             .render(&doc, "Ptest-root", ticks(0.0), &request, &resolver)
             .unwrap();
-        let counts = scope.finish();
+        let counts = pm_perf::snapshot().since(&before);
         assert_eq!(
             counts.get(pm_perf::Counter::SvgFallbackFeature),
             u64::from(drawn),

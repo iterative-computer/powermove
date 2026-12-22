@@ -9,7 +9,8 @@ export class GitCodecError extends Error {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+// A BOM stays a character, so it never passes as part of a header.
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -55,7 +56,10 @@ async function compress(bytes: Uint8Array): Promise<Uint8Array> {
   return reading;
 }
 
-async function collect(stream: ReadableStream<Uint8Array>, max = Number.MAX_SAFE_INTEGER): Promise<Uint8Array> {
+/** Counts inflated bytes across calls, including those of objects that later fail. */
+export interface InflateMeter { bytes: number }
+
+async function collect(stream: ReadableStream<Uint8Array>, max = Number.MAX_SAFE_INTEGER, meter?: InflateMeter): Promise<Uint8Array> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -64,6 +68,7 @@ async function collect(stream: ReadableStream<Uint8Array>, max = Number.MAX_SAFE
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
+      if (meter) meter.bytes += value.length;
       if (size > max) {
         await reader.cancel();
         throw new GitCodecError('too_large');
@@ -78,11 +83,12 @@ export async function encodeLoose(type: GitObjectType, body: Uint8Array): Promis
   return compress(objectBytes(type, body));
 }
 
-export async function decodeLoose(bytes: Uint8Array, maxInflatedBytes: number): Promise<{ type: GitObjectType; body: Uint8Array }> {
+/** A loose object's exact `type size\0` header (ASCII, no BOM, whitespace or leading zeros) and body. */
+export async function decodeLoose(bytes: Uint8Array, maxInflatedBytes: number, meter?: InflateMeter): Promise<{ type: GitObjectType; body: Uint8Array }> {
   let inflated: Uint8Array;
   try {
     const stream = new DecompressionStream('deflate');
-    const reading = collect(stream.readable, maxInflatedBytes);
+    const reading = collect(stream.readable, maxInflatedBytes, meter);
     const writer = stream.writable.getWriter();
     try { await writer.write(bytes as BufferSource); await writer.close(); }
     catch (error) { try { await reading; } catch (readError) { if (readError instanceof GitCodecError) throw readError; } throw error; }

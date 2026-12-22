@@ -53,7 +53,7 @@ fn heard(rig: &Rig, doc: Document) -> Vec<usize> {
 #[test]
 fn every_listed_stream_is_heard() {
     let dir = temp_dir("audio-streams");
-    let mut command = std::process::Command::new(ffmpeg());
+    let mut command = std::process::Command::new(common::media::ffmpeg());
     command.args(["-hide_banner", "-loglevel", "error", "-y"]);
     command.args([
         "-f",
@@ -141,7 +141,7 @@ fn a_silent_surround_stream_does_not_change_a_mono_stream() {
     write_wav(&wav, SR, &[clicks(SR as usize, &[CLICKS[0]], 0.9)]);
     for layout in ["5.1", "quad"] {
         let file = dir.join(format!("{layout}.mov"));
-        let status = std::process::Command::new(ffmpeg())
+        let status = std::process::Command::new(common::media::ffmpeg())
             .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(&wav)
             .args(["-f", "lavfi", "-t", "1", "-i"])
@@ -177,7 +177,7 @@ fn a_silent_surround_stream_does_not_change_a_mono_stream() {
     channels[2] = clicks(SR as usize, &[CLICKS[1]], 0.9);
     write_wav(&surround, SR, &channels);
     let file = dir.join("centre.mov");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&wav)
         .arg("-i")
@@ -214,7 +214,7 @@ fn an_unlisted_wide_clip_does_not_change_a_listed_stream() {
     let silent = dir.join("silent.wav");
     write_wav(&silent, SR, &[vec![0.0; SR as usize]]);
     let listed = dir.join("listed.mov");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&click)
         .arg("-i")
@@ -269,7 +269,7 @@ fn a_listed_mp3_stream_is_the_one_heard() {
     let tone = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tone.mp3");
     for name in ["two.mkv", "two.mov"] {
         let file = dir.join(name);
-        let status = std::process::Command::new(ffmpeg())
+        let status = std::process::Command::new(common::media::ffmpeg())
             .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(&tone)
             .args(["-t", "0.5", "-i"])
@@ -323,8 +323,16 @@ fn a_spatial_audio_track_never_silences_the_stereo_one() {
     let wav = dir.join("click.wav");
     write_wav(&wav, SR, &[clicks(SR as usize, &[CLICKS[0]], 0.9)]);
     let plain = dir.join("plain.mov");
-    let status = std::process::Command::new(ffmpeg())
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+    let status = std::process::Command::new(common::media::ffmpeg())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
         .arg("testsrc2=size=64x64:rate=25:duration=1")
         .arg("-i")
         .arg(&wav)

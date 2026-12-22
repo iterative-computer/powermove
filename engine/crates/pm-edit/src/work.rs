@@ -97,11 +97,6 @@ impl<'o> Edit<'o> {
         })
     }
 
-    /// The composition being edited.
-    pub fn comp_id(&self) -> &JsString {
-        &self.comp
-    }
-
     /// The document as the kernel left it so far.
     pub fn document(&self) -> &Document {
         &self.doc
@@ -187,19 +182,6 @@ impl<'o> Edit<'o> {
         }
         let revision = self.doc.revision() + 1;
         self.doc.apply_at(&patches, revision).map_err(internal)?;
-        Ok(())
-    }
-
-    /// Applies operations (leaf patches or id-keyed operations).
-    pub fn write_ops(&mut self, ops: Vec<Op>) -> JsResult<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        for op in &ops {
-            self.note(op.path());
-        }
-        let revision = self.doc.revision() + 1;
-        self.doc.apply_ops_at(&ops, revision).map_err(internal)?;
         Ok(())
     }
 

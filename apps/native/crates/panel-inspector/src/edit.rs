@@ -36,7 +36,7 @@ impl Binding {
             Self::Content { layer, field } => Some(PropertyId::new(layer, format!("c.{field}"))),
             Self::Layer { layer, field } => Some(PropertyId::new(
                 layer,
-                format!("l.{}", storage_field(field)),
+                format!("l.{}", pm_kernel::model::layer_storage_key(field)),
             )),
             _ => None,
         }
@@ -64,13 +64,6 @@ impl Binding {
             },
             _ => self.clone(),
         }
-    }
-}
-fn storage_field(field: &str) -> &str {
-    match field {
-        "visible" => "on",
-        "motionBlur" => "mblur",
-        _ => field,
     }
 }
 
@@ -117,6 +110,14 @@ pub struct EditSession {
     linked_scale: HashMap<Binding, (Vec<(Binding, f64)>, bool)>,
 }
 impl Inspector {
+    pub fn bound_property(&self, binding: &Binding) -> Option<PropertyId> {
+        if let Binding::Content { layer, field } = binding
+            && field == "weight"
+        {
+            return Some(PropertyId::new(layer, self.weight_path(layer)));
+        }
+        binding.property_id()
+    }
     pub(crate) fn translate(
         &self,
         primary: &str,
@@ -215,7 +216,14 @@ impl Inspector {
                             field.as_bytes(),
                         ))
                     {
-                        out.push(binding.retarget(target, None));
+                        if field == "weight" && self.weight_axis(target).is_some() {
+                            out.push(Binding::Content {
+                                layer: target.into(),
+                                field: "fontAxis.wght".into(),
+                            });
+                        } else {
+                            out.push(binding.retarget(target, None));
+                        }
                     }
                 }
                 _ => out.push(binding.retarget(target, None)),
@@ -230,8 +238,8 @@ impl Inspector {
     ) -> Result<Value, InspectorError> {
         match binding {
             Binding::Property(id) => self.evaluate(id, time),
-            Binding::Content { layer, field } => {
-                match self.evaluate(&PropertyId::new(layer, format!("c.{field}")), time) {
+            Binding::Content { .. } => {
+                match self.evaluate(&self.bound_property(binding).expect("content"), time) {
                     Err(InspectorError::MissingProperty(_)) => Ok(Value::Null),
                     result => result,
                 }
@@ -239,7 +247,7 @@ impl Inspector {
             Binding::Layer { layer, field } => {
                 let value = self
                     .layer_node(layer)?
-                    .get(storage_field(field))
+                    .get(pm_kernel::model::layer_storage_key(field))
                     .map(pm_model::Node::to_value)
                     .unwrap_or(if field == "continuousRaster" {
                         Value::Bool(false)
@@ -249,7 +257,7 @@ impl Inspector {
                 );
                 if value.get("kf").is_some() {
                     self.evaluate(
-                        &PropertyId::new(layer, format!("l.{}", storage_field(field))),
+                        &PropertyId::new(layer, format!("l.{}", pm_kernel::model::layer_storage_key(field))),
                         time,
                     )
                 } else {
@@ -507,6 +515,14 @@ impl Inspector {
             }
             Binding::Content { layer, field } => {
                 let mut patch = Map::new();
+                let value = if field == "fontAxis.wght"
+                    && value.as_f64().is_some()
+                    && self.needs_weight_axis(layer)?
+                {
+                    crate::content::axis_channel(value)
+                } else {
+                    value
+                };
                 patch.insert(field.as_str(), value);
                 ContentCommand::Set {
                     layer_id: layer.clone(),
@@ -622,9 +638,6 @@ impl Inspector {
         action: PropertyAction,
         time: f64,
     ) -> Result<Request, InspectorError> {
-        if !time.is_finite() {
-            return Err(InspectorError::InvalidInput);
-        }
         let mut targets = Vec::new();
         let mut seen = HashSet::new();
         for id in ids {
@@ -635,6 +648,19 @@ impl Inspector {
                     targets.push(id);
                 }
             }
+        }
+        self.property_action_targets(caller, ids, targets, action, time)
+    }
+    pub(crate) fn property_action_targets(
+        &mut self,
+        caller: Caller,
+        ids: &[PropertyId],
+        targets: Vec<PropertyId>,
+        action: PropertyAction,
+        time: f64,
+    ) -> Result<Request, InspectorError> {
+        if !time.is_finite() {
+            return Err(InspectorError::InvalidInput);
         }
         let mut commands = Vec::new();
         let remove = !targets.is_empty()
@@ -648,6 +674,17 @@ impl Inspector {
                 .is_some_and(|p| !array(p.get("kf")).is_empty())
         });
         for id in targets {
+            if id.path == "c.fontAxis.wght" && self.needs_weight_axis(&id.layer)? {
+                let value = self.evaluate(&id, time)?;
+                commands.extend(self.value_commands(
+                    &Binding::Content {
+                        layer: id.layer.clone(),
+                        field: "fontAxis.wght".into(),
+                    },
+                    value,
+                    time,
+                )?);
+            }
             match &action {
                 PropertyAction::Diamond if remove => {
                     if let Some(k) = self.key_at(&id, time)? {

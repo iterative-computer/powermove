@@ -52,6 +52,14 @@ pub(super) struct AudioState {
     pub(super) query_builds: std::cell::Cell<usize>,
     ops: Vec<Op>,
     meters: [Meter; 2],
+    /// Position of the audio meter panel in timeline-local coordinates when
+    /// the layer column is wide enough to show it.
+    meter_rect: Option<Rect>,
+    /// True when `playback.rs` drives the live meter through a CALayer overlay
+    /// (S3: zero GPUI repaints during playback).
+    native_meter: bool,
+    /// Bumped when the user clicks the clip latch so the CALayer meter clears too.
+    meter_reset_gen: u64,
     // Font size and measured text width of the clock in the same header.
     clock_width: Option<(f32, f32)>,
     sampled: Option<Instant>,
@@ -330,7 +338,7 @@ impl TimelineSurface {
                             .unwrap_or(fallback)
                     };
                 let gain_channel = layer
-                    .channels
+                    .channels()
                     .iter()
                     .find(|channel| channel.path == gain_path);
                 let animated_gain = gain_channel.is_some_and(|channel| {
@@ -641,43 +649,21 @@ impl TimelineSurface {
             op.opacity = 0.72;
         }
     }
+    /// Position of the audio meter panel in timeline-local points, if visible.
+    pub fn audio_meter_rect(&self) -> Option<Rect> {
+        self.audio.meter_rect
+    }
+    /// Monotonic counter incremented when the user clicks the clip-latch reset.
+    pub fn audio_meter_reset_gen(&self) -> u64 {
+        self.audio.meter_reset_gen
+    }
+    /// Enables the CoreAnimation audio meter overlay driven by `playback.rs`
+    /// so live audio levels never force 30 Hz GPUI full-window repaints.
+    pub fn set_native_audio_meter(&mut self, on: bool) {
+        self.audio.native_meter = on;
+    }
     fn audio_frame(&mut self, frame: &mut AudioFrame, cx: &mut Context<Self>) {
         self.audio.painted = Some(Instant::now());
-        if !self.audio.running {
-            self.audio.running = true;
-            cx.spawn(async move |this, cx| {
-                let mut active = true;
-                loop {
-                    let wait = if active {
-                        Duration::from_millis(33)
-                    } else {
-                        Duration::from_millis(120)
-                    };
-                    cx.background_executor().timer(wait).await;
-                    let next = this
-                        .update(cx, |s, cx| {
-                            let live = s.audio.tap.changed(s.delegate.audio_peaks(cx))
-                                || s.audio.drag.is_some()
-                                || s.audio
-                                    .meters
-                                    .iter()
-                                    .any(|m| m.peak_db > -60. || m.hold_db > -60.);
-                            // Keep live/hold ballistics at 30 Hz, but never
-                            // repaint an idle silent timeline on a heartbeat.
-                            if live {
-                                cx.notify();
-                            }
-                            live
-                        })
-                        .ok();
-                    match next {
-                        Some(live) => active = live,
-                        None => break,
-                    }
-                }
-            })
-            .detach();
-        }
         let now = Instant::now();
         let dt = self
             .audio
@@ -694,9 +680,7 @@ impl TimelineSurface {
                 let _ = meter.step(0., 0., dt);
             }
         }
-        // The meter stays between the transport controls and the column's
-        // routing button. Preserve the column width at which the meter
-        // appears, even though Play and Time now sit farther to the left.
+        // Keep the meter clear of the transport and timecode on the left.
         let m = &self.tokens.metrics;
         let size = self.tokens.typography.timecode;
         if self.audio.clock_width.is_none_or(|(previous, _)| previous != size) {
@@ -705,27 +689,27 @@ impl TimelineSurface {
         }
         let clock_width = self.audio.clock_width.unwrap().1 + m.border;
         let minimum_meter_left = m.inset + 3. * m.control + m.hit + 3. * m.gap + clock_width;
-        // Account for conditional trailing buttons beside `timeline:graph`:
-        // `timeline:graph-options` (•••) when the Graph Editor is open, and
-        // `timeline:hide-shy` when shy layers exist or Hide Shy is active.
+        // Snapping is always present. Reserve another
+        // slot for each optional button in the timeline toolbar.
         let graph_open =
             self.model.graph_display != pm_panel_timeline::GraphDisplay::DopeSheet;
         let shy_shown = self.model.hide_shy
             || self.model.index.layers.iter().any(|layer| layer.shy);
         let trailing_count = 1 + usize::from(graph_open) + usize::from(shy_shown);
-        let x = if trailing_count > 1 {
-            let buttons_left = frame.viewport.layer_column
-                - f64::from(m.inset)
-                - (trailing_count as f64) * f64::from(m.hit)
-                - ((trailing_count - 1) as f64) * f64::from(m.gap);
-            // Meter panel spans `[x - 4, x + 88]`; leave a full `m.gap` clearance
-            // left of `timeline:graph-options` / `timeline:hide-shy`.
-            (buttons_left - f64::from(m.gap) - 88.).min(frame.viewport.layer_column - 120.)
-        } else {
-            frame.viewport.layer_column - 120.
+        let gap = match self.model.chrome.toolbar_density {
+            pm_panel_timeline::ToolbarDensity::Comfortable => self.tokens.space.md,
+            _ => m.gap,
         };
-        if x - 4. >= f64::from(minimum_meter_left) {
+        let buttons_left = frame.viewport.layer_column
+            - f64::from(m.inset.max(gap))
+            - trailing_count as f64 * f64::from(m.hit)
+            - (trailing_count - 1) as f64 * f64::from(gap);
+        // The meter panel spans [x - 4, x + 88], including the clip indicators.
+        let x = buttons_left - f64::from(gap) - 88.;
+        let meter_visible = x - 4. >= f64::from(minimum_meter_left);
+        if meter_visible {
             let top = (self.tokens.metrics.ruler as f64 - 8.) / 2.;
+            self.audio.meter_rect = Some(Rect::new(x - 4., top - 3., 92., 14.));
             frame.ops.push(op(
                 "audio-meter-panel".into(),
                 Rect::new(x - 4., top - 3., 92., 14.),
@@ -761,6 +745,57 @@ impl TimelineSurface {
                     if meter.clipped { 0xdf625c } else { 0x454545 },
                 ));
             }
+        } else {
+            self.audio.meter_rect = None;
+        }
+        // Only run the GPUI meter repaint fallback when no native CALayer meter
+        // overlay is attached, the meter actually fits on screen, and there is
+        // live signal or decay to animate; exit when idle so no background timer
+        // keeps waking the CPU.
+        if !self.audio.native_meter
+            && meter_visible
+            && !self.audio.running
+            && (peaks.is_some_and(|p| p[0].abs() > 0. || p[1].abs() > 0.)
+                || self
+                    .audio
+                    .meters
+                    .iter()
+                    .any(|m| m.peak_db > -60. || m.hold_db > -60.))
+        {
+            self.audio.running = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |s, cx| {
+                            if s.audio.native_meter || s.audio.meter_rect.is_none() {
+                                s.audio.running = false;
+                                return false;
+                            }
+                            let incoming = s.delegate.audio_peaks(cx);
+                            let signal = incoming.is_some_and(|(p, _, _)| p[0].abs() > 0. || p[1].abs() > 0.);
+                            let live = (signal && s.audio.tap.changed(incoming))
+                                || s.audio.drag.is_some()
+                                || s.audio
+                                    .meters
+                                    .iter()
+                                    .any(|m| m.peak_db > -60. || m.hold_db > -60.);
+                            if live {
+                                cx.notify();
+                            } else {
+                                s.audio.running = false;
+                            }
+                            live
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         if let Some(d) = &self.audio.drag {
             let db = 20. * d.value.max(0.000001).log10();
@@ -827,6 +862,7 @@ impl TimelineSurface {
             for m in &mut self.audio.meters {
                 m.clear_clip();
             }
+            self.audio.meter_reset_gen = self.audio.meter_reset_gen.wrapping_add(1);
             cx.notify();
             return true;
         }
@@ -1632,6 +1668,12 @@ mod gesture_tests {
 
             let closed = measure(surface, cx).expect("meter visible with graph closed");
 
+            let snap_left = column - f64::from(m.inset.max(m.gap) + m.hit);
+            assert!(
+                closed.x + closed.width <= snap_left - f64::from(m.gap),
+                "the clip indicators must clear Snapping"
+            );
+
             let mut model = (*surface.model).clone();
             model.graph_display = pm_panel_timeline::GraphDisplay::Graph;
             surface.model = Arc::new(model);
@@ -1644,8 +1686,7 @@ mod gesture_tests {
             );
             // The right edge of the meter panel must clear `timeline:graph-options`
             // (2nd button from right edge) by a full `m.gap`.
-            let graph_options_left =
-                column - f64::from(m.inset) - 2. * f64::from(m.hit) - f64::from(m.gap);
+            let graph_options_left = snap_left - stride;
             assert!(
                 with_graph.x + with_graph.width <= graph_options_left - f64::from(m.gap) + 0.01,
                 "meter right edge {} did not leave gap before Graph Options left {}",

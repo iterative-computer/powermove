@@ -1,5 +1,7 @@
 # RFC 02: `FrameRequest` and `FrameDescriptor`
 
+> Frame requests and descriptors remain in use. The bridge release message and its surface pool ledger have been retired.
+
 Status: draft, version 0. Module: `pm_protocol::frame`. Gates Phase 2;
 freezes when Phase 2 starts. Owners: Engine and platform (bridge side),
 Viewer and settings UI (viewer side).

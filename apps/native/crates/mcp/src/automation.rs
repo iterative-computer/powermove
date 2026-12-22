@@ -59,6 +59,16 @@ pub trait EngineHook: Send + Sync {
     ) -> Result<Value> {
         self.capture(request)
     }
+    /// [`Self::capture_snapshot`] that stops drawing when `stop` says so
+    /// (pm.watch: the script's Stop, its time running out, the run ending).
+    fn capture_snapshot_until(
+        &self,
+        request: &CaptureRequest,
+        snapshot: &crate::services::FrozenProject,
+        _stop: &crate::media_tools::Stop,
+    ) -> Result<Value> {
+        self.capture_snapshot(request, snapshot)
+    }
     fn scene3d_assets(
         &self,
         _snapshot: &crate::services::FrozenProject,
@@ -182,6 +192,11 @@ pub trait EngineHook: Send + Sync {
     fn beats(&self, _: &crate::media_tools::BeatsRequest) -> Result<Value> {
         Err(Error::unavailable("engine beat reading"))
     }
+    /// What a span sounds like, mono at the rate asked, with where it holds
+    /// speech, music and silence and how loud it is (`pm.watch`).
+    fn sound(&self, _: &crate::media_tools::SoundRequest) -> Result<crate::media_tools::Sound> {
+        Err(Error::unavailable("engine span sound"))
+    }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,
 /// interact_panel, capture_panel, computer_use_panel, set_panel_layout and the
@@ -191,6 +206,8 @@ pub type AgentGrants = Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Syn
 pub type AgentWorkspace = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 /// The project a grant token's run was started from (none for an app thread).
 pub type AgentProjects = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Where the person was as they last told a grant token's run something.
+pub type AgentAsked = Arc<dyn Fn(&str) -> Option<pm_agents::launch::Asked> + Send + Sync>;
 pub trait SurfaceHook: Send + Sync {
     fn call(&self, tool: &str, project: Option<&str>, args: &Value) -> Result<Value>;
 }
@@ -284,6 +301,7 @@ pub struct Automation {
     pub agent_grants: Option<AgentGrants>,
     pub agent_workspace: Option<AgentWorkspace>,
     pub agent_projects: Option<AgentProjects>,
+    pub agent_asked: Option<AgentAsked>,
     pub media_registry: Option<Arc<dyn crate::media::MediaRegistry>>,
     pub media_importer: Option<Arc<dyn crate::services::MediaImporter>>,
     pub speech: Option<Arc<dyn crate::services::Speech>>,
@@ -361,6 +379,7 @@ impl Automation {
             agent_grants: None,
             agent_workspace: None,
             agent_projects: None,
+            agent_asked: None,
             media_registry: None,
             media_importer: None,
             speech: None,
@@ -1219,7 +1238,7 @@ impl Automation {
                 .ok_or_else(|| Error::invalid("output must be sdr, pq or hlg"))?,
         };
         let peak = args["masteringPeak"].as_f64().unwrap_or(1000.0);
-        let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{},"markers":[]});
+        let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{}});
         pm_kernel::model::set_new_project_output(&mut value, output, peak)
             .map_err(Error::invalid)?;
         if let Some(host) = self.app() {

@@ -23,6 +23,10 @@ pub(crate) struct Encoded {
 }
 enum Kind {
     Raster(Arc<ImageData>),
+    /// Large rasters (> 256 KiB decoded) decode lazily on first `.pixels()`
+    /// call so `<img>` elements that only send `bytes` to WebKit never hold
+    /// multi-megabyte RGBA buffers in Rust memory.
+    LazyRaster(OnceLock<Arc<ImageData>>),
     Svg(Box<usvg::Tree>),
 }
 
@@ -90,14 +94,19 @@ impl Encoded {
         let decoded = rgba_bytes(width, height)?;
         let cost = decoded + encoded;
         admit(cost)?;
-        let pixels = decode_raster(bytes, width, height).ok_or_else(invalid)?;
+        let kind = if decoded >= 4 * 1024 {
+            Kind::LazyRaster(OnceLock::new())
+        } else {
+            let pixels = decode_raster(bytes, width, height).ok_or_else(invalid)?;
+            Kind::Raster(Arc::new(pixels))
+        };
         Ok(Self {
             bytes: bytes.into(),
             mime: sniff(bytes).unwrap_or(mime).into(),
-            width: pixels.width(),
-            height: pixels.height(),
+            width: width as u32,
+            height: height as u32,
             cost,
-            kind: Kind::Raster(Arc::new(pixels)),
+            kind,
         })
     }
     /// The raster an SVG gets at `scale` times its intrinsic size (capped at
@@ -122,7 +131,7 @@ impl Encoded {
                 f64::from(tree.size().width()),
                 f64::from(tree.size().height()),
             ),
-            Kind::Raster(_) => (f64::from(self.width), f64::from(self.height)),
+            Kind::Raster(_) | Kind::LazyRaster(_) => (f64::from(self.width), f64::from(self.height)),
         }
     }
     /// Pixels to draw: a raster's own, or an SVG rendered at `size` (from
@@ -130,6 +139,14 @@ impl Encoded {
     pub fn pixels(&self, size: Option<(u32, u32)>) -> Result<Arc<ImageData>> {
         match (&self.kind, size) {
             (Kind::Raster(pixels), _) => Ok(pixels.clone()),
+            (Kind::LazyRaster(cell), _) => {
+                if let Some(pixels) = cell.get() {
+                    return Ok(pixels.clone());
+                }
+                let pixels = decode_raster(&self.bytes, u64::from(self.width), u64::from(self.height))
+                    .ok_or_else(|| Error::Host("The source image cannot be decoded.".into()))?;
+                Ok(cell.get_or_init(|| Arc::new(pixels)).clone())
+            }
             (Kind::Svg(tree), Some((pw, ph))) => {
                 let (w, h) = self.natural();
                 let mut pixmap = tiny_skia::Pixmap::new(pw, ph)

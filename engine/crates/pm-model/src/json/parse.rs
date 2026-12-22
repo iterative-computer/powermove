@@ -44,6 +44,16 @@ pub trait TreeBuilder {
     fn prebuilt(&mut self, _pos: usize) -> Option<(Self::Out, usize)> {
         None
     }
+    /// Optionally parse a large container slice (`layers` / `comps`) in parallel.
+    #[inline(always)]
+    fn parse_parallel_slice(
+        &mut self,
+        _text: &str,
+        _depth: usize,
+        _units: &[Unit],
+    ) -> Option<Self::Out> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -69,6 +79,9 @@ impl TreeBuilder for ValueBuilder {
     fn object(&mut self, members: &mut Vec<(JsString, Value)>, start: usize) -> Value {
         Value::Object(Map::from_members(members, start))
     }
+    fn parse_parallel_slice(&mut self, text: &str, depth: usize, units: &[Unit]) -> Option<Value> {
+        parse_value_slice_parallel(text, depth, units)
+    }
 }
 
 /// Parses JSON text exactly as `JSON.parse` does for a JavaScript string with
@@ -81,7 +94,7 @@ pub fn parse(text: &str) -> Result<Value, ParseError> {
 
 /// [`parse`] into the tree `builder` makes.
 pub fn parse_with<B: TreeBuilder>(text: &str, builder: &mut B) -> Result<B::Out, ParseError> {
-    let mut parser = Parser::new(text.as_bytes(), 0, 0);
+    let mut parser = Parser::new_str(text, 0, 0);
     parser.skip_whitespace();
     let value = parser.value(builder)?;
     parser.skip_whitespace();
@@ -89,18 +102,6 @@ pub fn parse_with<B: TreeBuilder>(text: &str, builder: &mut B) -> Result<B::Out,
         return Err(parser.error("unexpected data after JSON value"));
     }
     Ok(value)
-}
-
-/// [`parse_bytes`] into the tree `builder` makes.
-pub fn parse_bytes_with<B: TreeBuilder>(
-    bytes: &[u8],
-    builder: &mut B,
-) -> Result<B::Out, ParseError> {
-    let text = core::str::from_utf8(bytes).map_err(|e| ParseError {
-        offset: e.valid_up_to(),
-        message: "invalid UTF-8",
-    })?;
-    parse_with(text, builder)
 }
 
 /// Inputs smaller than this parse on one thread.
@@ -117,6 +118,79 @@ pub struct Unit {
     pub start: usize,
     pub end: usize,
     pub depth: usize,
+}
+
+/// Scans a single JSON container starting at `start` (`{` or `[`), returning
+/// its exclusive end offset and parallel parse units (offsets relative to
+/// `start`) in ONE pass. Returns `None` if malformed or depth exceeds `MAX_DEPTH`.
+fn scan_value_units(bytes: &[u8], start: usize) -> Option<(usize, Vec<Unit>)> {
+    let first = *bytes.get(start)?;
+    if first != b'{' && first != b'[' {
+        return None;
+    }
+    let mut open: Vec<usize> = Vec::with_capacity(16);
+    let mut pending: Vec<Unit> = Vec::new();
+    let mut in_string = false;
+    let mut escape = false;
+    open.push(0);
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if in_string {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            i = string_stop(bytes, i);
+            if i == bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            } else {
+                escape = true;
+            }
+            i += 1;
+            continue;
+        }
+        i = skip_value_stop(bytes, i);
+        if i == bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                if open.len() >= MAX_DEPTH {
+                    return None;
+                }
+                open.push(i - start);
+            }
+            b'}' | b']' => {
+                let Some(open_rel) = open.pop() else {
+                    return None;
+                };
+                let end_rel = i - start + 1;
+                if end_rel - open_rel <= UNIT_MAX_BYTES {
+                    while pending.last().is_some_and(|unit| unit.start > open_rel) {
+                        pending.pop();
+                    }
+                    if end_rel - open_rel >= UNIT_MIN_BYTES {
+                        pending.push(Unit {
+                            start: open_rel,
+                            end: end_rel,
+                            depth: open.len(),
+                        });
+                    }
+                }
+                if open.is_empty() {
+                    return Some((i + 1, pending));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The units of a parallel parse, in source order, found by one pass over
@@ -176,6 +250,10 @@ impl UnitScanner {
                 i += 1;
                 continue;
             }
+            i = skip_value_stop(bytes, i);
+            if i == bytes.len() {
+                break;
+            }
             match bytes[i] {
                 b'"' => self.string = true,
                 b'{' | b'[' => {
@@ -229,6 +307,7 @@ impl UnitScanner {
 
     /// The first byte a unit not yet handed out can start at: the text
     /// before it is no longer needed for units.
+    #[cfg(test)]
     pub fn needed_from(&self) -> usize {
         let open = self
             .open
@@ -272,27 +351,65 @@ fn string_stop(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// A unit's value, parsed from its own text ahead of the parse of the whole
-/// (as the text arrives), and the SHA-256 of that text. The whole parse uses
-/// it only where the bytes there have the same digest.
-pub struct Prebuilt<T> {
-    pub unit: Unit,
-    pub digest: [u8; 32],
-    pub value: T,
+/// First byte at or after `i` that is `"`, `\`, or a control character (< 0x20).
+#[inline]
+fn string_token_stop(bytes: &[u8], mut i: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = ONES * 0x20;
+    let equal = |word: u64, b: u8| {
+        let x = word ^ (ONES * u64::from(b));
+        x.wrapping_sub(ONES) & !x & HIGH
+    };
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("8 bytes"));
+        // Any byte < 0x20 (without borrow from high-bit bytes >= 0x80):
+        // `(word.wrapping_sub(CTRL) & !word & HIGH)` sets bit 7 iff byte < 0x20.
+        let found = equal(word, b'"')
+            | equal(word, b'\\')
+            | (word.wrapping_sub(CTRL) & !word & HIGH);
+        if found != 0 {
+            return i + (found.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return i;
+        }
+        i += 1;
+    }
+    i
 }
 
-/// Parses the text of one unit (`text`, inside `depth` enclosing containers)
-/// as [`parse_bytes_parallel`]'s workers do; `None` when it is not exactly one
-/// well-formed UTF-8 JSON value.
-pub fn parse_unit_with<B: TreeBuilder>(
-    text: &[u8],
-    depth: usize,
-    builder: &mut B,
-) -> Option<B::Out> {
-    core::str::from_utf8(text).ok()?;
-    let mut parser = Parser::new(text, 0, depth);
-    let value = parser.value(builder).ok()?;
-    (parser.pos == text.len()).then_some(value)
+/// First byte at or after `i` that is `"`, `{`, `[`, `}`, or `]`.
+#[inline]
+fn skip_value_stop(bytes: &[u8], mut i: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let equal = |word: u64, b: u8| {
+        let x = word ^ (ONES * u64::from(b));
+        x.wrapping_sub(ONES) & !x & HIGH
+    };
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("8 bytes"));
+        let found = equal(word, b'"')
+            | equal(word, b'{')
+            | equal(word, b'[')
+            | equal(word, b'}')
+            | equal(word, b']');
+        if found != 0 {
+            return i + (found.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < bytes.len()
+        && !matches!(bytes[i], b'"' | b'{' | b'[' | b'}' | b']')
+    {
+        i += 1;
+    }
+    i
 }
 
 /// The skeleton pass of a parallel parse: `inner` builds everything but the
@@ -347,99 +464,41 @@ pub fn parse_bytes_parallel<B: TreeBuilder + Clone + Send + Sync>(
 where
     B::Out: Send,
 {
-    parse_bytes_parallel_prebuilt(bytes, builder, Vec::new(), false)
-}
-
-/// [`parse_bytes_parallel`] with units already parsed as the text arrived
-/// ([`UnitScanner`], [`parse_unit_with`]). With `complete`, `prebuilt` are
-/// every unit of the text, so it is not scanned again. A unit whose text is
-/// not exactly the bytes at its place is parsed again here; any unit set the
-/// whole parse cannot place falls back to one thread, as malformed text does.
-pub fn parse_bytes_parallel_prebuilt<B: TreeBuilder + Clone + Send + Sync>(
-    bytes: &[u8],
-    builder: &mut B,
-    prebuilt: Vec<Prebuilt<B::Out>>,
-    complete: bool,
-) -> Result<B::Out, ParseError>
-where
-    B::Out: Send,
-{
     let text = core::str::from_utf8(bytes).map_err(|e| ParseError {
         offset: e.valid_up_to(),
         message: "invalid UTF-8",
     })?;
-    parse_text_parallel(text, builder, prebuilt, complete)
+    parse_text_parallel(text, builder)
 }
 
-/// [`parse_bytes_parallel_prebuilt`] of text already known to be UTF-8.
+/// [`parse_bytes_parallel`] of text already known to be UTF-8.
 fn parse_text_parallel<B: TreeBuilder + Clone + Send + Sync>(
     text: &str,
     builder: &mut B,
-    prebuilt: Vec<Prebuilt<B::Out>>,
-    complete: bool,
 ) -> Result<B::Out, ParseError>
 where
     B::Out: Send,
 {
     let bytes = text.as_bytes();
-    if prebuilt.is_empty() && (bytes.len() < PARALLEL_MIN_BYTES || crate::parallel::workers() < 2) {
+    if bytes.len() < PARALLEL_MIN_BYTES || crate::parallel::workers() < 2 {
         return parse_with(text, builder);
     }
-    let units = if complete {
-        Some(prebuilt.iter().map(|p| p.unit).collect::<Vec<_>>())
-    } else {
-        units(bytes)
-    };
-    let Some(units) = units.filter(|units| units.len() > 1) else {
+    let Some(units) = units(bytes).filter(|units| units.len() > 1) else {
         return parse_with(text, builder);
     };
-    // The prebuilt value of each unit, where its text is the text there.
-    let mut given: Vec<Option<B::Out>> = (0..units.len()).map(|_| None).collect();
-    let mut digests: Vec<Option<[u8; 32]>> = vec![None; units.len()];
-    let mut next = 0;
-    for p in prebuilt {
-        while next < units.len() && units[next].start < p.unit.start {
-            next += 1;
-        }
-        if next < units.len() && units[next] == p.unit {
-            given[next] = Some(p.value);
-            digests[next] = Some(p.digest);
-        }
-    }
-    let exact = crate::parallel::map(units.len(), |i| {
-        let unit = &units[i];
-        digests[i].is_some_and(|digest| {
-            unit.end <= bytes.len() && digest == crate::hash::sha256(&bytes[unit.start..unit.end])
-        })
-    });
     let shared = &*builder;
     let parsed = crate::parallel::map(units.len(), |i| {
-        if exact[i] {
-            return Some(None);
-        }
         let unit = &units[i];
         if unit.end > bytes.len() {
             return None;
         }
-        let mut parser = Parser::new(bytes, unit.start, unit.depth);
+        let mut parser = Parser::new_str(text, unit.start, unit.depth);
         let value = parser.value(&mut shared.clone()).ok()?;
-        (parser.pos == unit.end).then_some(Some(value))
+        (parser.pos == unit.end).then_some(value)
     });
-    let Some(parsed) = parsed.into_iter().collect::<Option<Vec<_>>>() else {
+    let Some(values) = parsed.into_iter().collect::<Option<Vec<_>>>() else {
         return parse_with(text, builder);
     };
-    let values: Vec<B::Out> = parsed
-        .into_iter()
-        .zip(given)
-        .zip(exact)
-        .map(|((parsed, given), exact)| {
-            if exact {
-                given.expect("exact units are given")
-            } else {
-                parsed.expect("parsed here")
-            }
-        })
-        .collect();
     let mut assemble = Assemble {
         inner: builder,
         units: units.iter().zip(values).peekable(),
@@ -448,6 +507,65 @@ where
         Ok(value) if assemble.units.peek().is_none() => Ok(value),
         _ => parse_with(text, builder),
     }
+}
+
+/// Parses a trusted-UTF-8 JSON container slice (`layers` or `comps`) in parallel
+/// starting at nesting depth `base_depth`, using pre-scanned `units`. Returns
+/// `None` on any unexpected structure or syntax error so the caller falls back
+/// to exact serial parsing.
+fn parse_value_slice_parallel(text: &str, base_depth: usize, units: &[Unit]) -> Option<Value> {
+    if units.len() <= 1 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let parsed = crate::parallel::map(units.len(), |i| {
+        let unit = &units[i];
+        if unit.end > bytes.len() || base_depth + unit.depth > MAX_DEPTH {
+            return None;
+        }
+        let mut parser = Parser::new_str(text, unit.start, base_depth + unit.depth);
+        let value = parser.value(&mut ValueBuilder).ok()?;
+        (parser.pos == unit.end).then_some(value)
+    });
+    let values: Vec<Value> = parsed.into_iter().collect::<Option<Vec<_>>>()?;
+    let mut inner = ValueBuilder;
+    let mut assemble = Assemble {
+        inner: &mut inner,
+        units: units.iter().zip(values).peekable(),
+    };
+    let mut parser = Parser::new_str(text, 0, base_depth);
+    parser.skip_whitespace();
+    let value = parser.value(&mut assemble).ok()?;
+    parser.skip_whitespace();
+    (parser.pos == bytes.len() && assemble.units.peek().is_none()).then_some(value)
+}
+
+/// Validates a trusted-UTF-8 JSON container slice (such as `history`) in parallel
+/// with exact RFC 8259 grammar and depth checks, using pre-scanned `units`.
+/// Returns `false` on any error or mismatch so the caller falls back to serial `discard()`.
+fn validate_json_slice_parallel(bytes: &[u8], base_depth: usize, units: &[Unit]) -> bool {
+    if units.len() <= 1 {
+        return false;
+    }
+    let ok = crate::parallel::map(units.len(), |i| {
+        let unit = &units[i];
+        if unit.end > bytes.len() || base_depth + unit.depth > MAX_DEPTH {
+            return false;
+        }
+        let mut parser: Parser<'_, ()> = Parser::new(bytes, unit.start, base_depth + unit.depth);
+        parser.discard().is_ok() && parser.pos == unit.end
+    });
+    if !ok.into_iter().all(|v| v) {
+        return false;
+    }
+    let mut iter = units.iter().peekable();
+    let mut parser: Parser<'_, ()> = Parser::new(bytes, 0, base_depth);
+    parser.skip_whitespace();
+    if parser.discard_with_skip(&mut iter).is_err() {
+        return false;
+    }
+    parser.skip_whitespace();
+    parser.pos == bytes.len() && iter.peek().is_none()
 }
 
 /// Parses UTF-8 bytes; invalid sequences fail (use [`parse_file_text`] for
@@ -466,7 +584,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Value, ParseError> {
 /// [`parse`] on several threads for a large input ([`parse_bytes_parallel`]):
 /// the same value and the same errors.
 pub fn parse_parallel(text: &str) -> Result<Value, ParseError> {
-    parse_text_parallel(text, &mut ValueBuilder, Vec::new(), false)
+    parse_text_parallel(text, &mut ValueBuilder)
 }
 
 /// A large file parses on several threads ([`parse_bytes_parallel`]): the
@@ -476,29 +594,49 @@ pub fn parse_file_text(bytes: &[u8]) -> Result<Value, ParseError> {
     parse_parallel(&String::from_utf8_lossy(bytes))
 }
 
-/// Read a project container, retiring the obsolete migration recovery archive.
-/// Its raw value is scanned only; it is never expanded into a model tree.
-/// Active undo lives in the envelope's bounded `history`, not this member.
-pub fn parse_project_file(bytes: &[u8]) -> Result<Value, ParseError> {
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    let text = String::from_utf8_lossy(bytes);
-    parse_project_text(&text, false).map(|(document, _)| document)
+pub(crate) struct ParsedProjectAssets {
+    pub proj_assets: Option<Vec<JsString>>,
+    pub root_assets: Option<Vec<JsString>>,
+    pub doc_proj_assets: Option<Vec<JsString>>,
+    pub doc_assets: Option<Vec<JsString>>,
+}
+
+impl ParsedProjectAssets {
+    fn empty() -> Self {
+        Self {
+            proj_assets: None,
+            root_assets: None,
+            doc_proj_assets: None,
+            doc_assets: None,
+        }
+    }
+
+    pub(crate) fn for_pmv4(self) -> Option<Vec<JsString>> {
+        self.proj_assets.or(self.root_assets)
+    }
+
+    pub(crate) fn for_pmv3(self) -> Option<Vec<JsString>> {
+        self.doc_proj_assets.or(self.doc_assets)
+    }
 }
 
 fn parse_project_text(
     text: &str,
     extract_history: bool,
-) -> Result<(Value, Option<Range<usize>>), ParseError> {
-    let mut parser = Parser::new(text.as_bytes(), 0, 0);
+    pmv3: bool,
+) -> Result<(Value, Option<Range<usize>>, ParsedProjectAssets), ParseError> {
+    let mut parser = Parser::new_str(text, 0, 0);
     parser.retire_archive = true;
     parser.extract_history = extract_history;
+    parser.extract_history_pmv3 = pmv3;
+    parser.parallel = text.len() >= PARALLEL_MIN_BYTES && crate::parallel::workers() >= 2;
     parser.skip_whitespace();
     let value = parser.value(&mut ValueBuilder)?;
     parser.skip_whitespace();
     if parser.pos != parser.bytes.len() {
         return Err(parser.error("unexpected data after JSON value"));
     }
-    Ok((value, parser.history_range))
+    Ok((value, parser.history_range, parser.assets))
 }
 
 /// The validated top-level history in an owned document buffer.
@@ -569,6 +707,108 @@ impl<'a> JsonSlice<'a> {
     }
 }
 
+/// Result of parsing a project file's text in place without taking ownership,
+/// allowing callers (like `read_pmv4`) to run SHA-256 verification in parallel.
+pub(crate) struct ParsedProjectStr {
+    pub document: Value,
+    pub history_range: Option<Range<usize>>,
+    pub asset_order: Option<Vec<JsString>>,
+    pub pmv3: bool,
+}
+
+pub(crate) fn parse_project_str(
+    text: &str,
+    extract_history: bool,
+    pmv3: bool,
+) -> Result<ParsedProjectStr, ParseError> {
+    let content = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let base = text.len() - content.len();
+    let (document, range, assets) = parse_project_text(content, extract_history, pmv3)?;
+    let asset_order = if pmv3 {
+        assets.for_pmv3()
+    } else {
+        assets.for_pmv4()
+    };
+    let history_range = range.map(|r| base + r.start..base + r.end);
+    Ok(ParsedProjectStr {
+        document,
+        history_range,
+        asset_order,
+        pmv3,
+    })
+}
+
+impl ParsedProjectStr {
+    pub(crate) fn finish_history_text(
+        self,
+        history_text: Option<String>,
+    ) -> (Value, Option<RawHistory>, Option<Vec<JsString>>) {
+        let mut document = self.document;
+        let Some(text) = history_text else {
+            return (document, None, self.asset_order);
+        };
+        let range = 0..text.len();
+        if self.pmv3 {
+            let is_wrapped = document
+                .get("document")
+                .and_then(|d| d.get("proj"))
+                .is_some_and(Value::is_truthy);
+            if !is_wrapped {
+                if let Some(doc_obj) = document
+                    .as_object_mut()
+                    .and_then(|m| m.get_mut("document"))
+                    .and_then(Value::as_object_mut)
+                {
+                    doc_obj.insert("history", JsonSlice(&text).parse());
+                }
+                return (document, None, self.asset_order);
+            }
+            return (document, Some(RawHistory { text, range }), self.asset_order);
+        }
+        if !document.get("proj").is_some_and(Value::is_truthy) {
+            document
+                .as_object_mut()
+                .unwrap()
+                .insert("history", JsonSlice(&text).parse());
+            return (document, None, self.asset_order);
+        }
+        (document, Some(RawHistory { text, range }), self.asset_order)
+    }
+
+    pub(crate) fn finish(self, text: String) -> (Value, Option<RawHistory>, Option<Vec<JsString>>) {
+        let mut document = self.document;
+        let Some(range) = self.history_range else {
+            return (document, None, self.asset_order);
+        };
+        if self.pmv3 {
+            let is_wrapped = document
+                .get("document")
+                .and_then(|d| d.get("proj"))
+                .is_some_and(Value::is_truthy);
+            if !is_wrapped {
+                if let Some(doc_obj) = document
+                    .as_object_mut()
+                    .and_then(|m| m.get_mut("document"))
+                    .and_then(Value::as_object_mut)
+                {
+                    doc_obj.insert("history", JsonSlice(&text[range]).parse());
+                }
+                return (document, None, self.asset_order);
+            }
+            return (document, Some(RawHistory { text, range }), self.asset_order);
+        }
+        if !document.get("proj").is_some_and(Value::is_truthy) {
+            document
+                .as_object_mut()
+                .unwrap()
+                .insert("history", JsonSlice(&text[range]).parse());
+            return (document, None, self.asset_order);
+        }
+        (document, Some(RawHistory { text, range }), self.asset_order)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn parse_project_file_with_history(
     bytes: Vec<u8>,
 ) -> Result<(Value, Option<RawHistory>), ParseError> {
@@ -576,23 +816,9 @@ pub(crate) fn parse_project_file_with_history(
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     };
-    let content = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let base = text.len() - content.len();
-    let (mut document, range) = parse_project_text(content, true)?;
-    let Some(range) = range else {
-        return Ok((document, None));
-    };
-    let range = base + range.start..base + range.end;
-    // A bare project can have an authored property called history. Only
-    // a wrapped document treats this property as the undo/redo envelope.
-    if !document.get("proj").is_some_and(Value::is_truthy) {
-        document
-            .as_object_mut()
-            .unwrap()
-            .insert("history", JsonSlice(&text[range]).parse());
-        return Ok((document, None));
-    }
-    Ok((document, Some(RawHistory { text, range })))
+    let parsed = parse_project_str(&text, true, false)?;
+    let (doc, history, _) = parsed.finish(text);
+    Ok((doc, history))
 }
 
 /// `Object.keys` of the object at `path` in JSON text this module already
@@ -614,6 +840,10 @@ pub fn member_order(bytes: &[u8], path: &[&str]) -> Option<Vec<JsString>> {
         }
         scan.skip_value().map(|()| true)
     })?;
+    Some(order_object_keys(keys))
+}
+
+fn order_object_keys(mut keys: Vec<JsString>) -> Vec<JsString> {
     // Integer keys come first, ascending, whatever the text's order was.
     let index = |key: &JsString| {
         let text = key.as_str()?;
@@ -630,13 +860,13 @@ pub fn member_order(bytes: &[u8], path: &[&str]) -> Option<Vec<JsString>> {
         .filter_map(|key| index(key).map(|n| (n, key.clone())))
         .collect();
     if integers.is_empty() {
-        return Some(keys);
+        return keys;
     }
     integers.sort_by_key(|(n, _)| *n);
     keys.retain(|key| index(key).is_none());
     let mut ordered: Vec<_> = integers.into_iter().map(|(_, key)| key).collect();
     ordered.extend(keys);
-    Some(ordered)
+    ordered
 }
 
 struct Scan<'a> {
@@ -671,6 +901,9 @@ impl Scan<'_> {
         self.whitespace();
         let mut depth = 0usize;
         loop {
+            if depth > 0 {
+                self.pos = skip_value_stop(self.bytes, self.pos);
+            }
             match *self.bytes.get(self.pos)? {
                 b'"' => {
                     self.skip_string()?;
@@ -751,6 +984,7 @@ impl Scan<'_> {
 
 struct Parser<'a, O> {
     bytes: &'a [u8],
+    str_ref: Option<&'a str>,
     pos: usize,
     depth: usize,
     /// The members and elements of the containers being parsed, innermost
@@ -762,23 +996,36 @@ struct Parser<'a, O> {
     items: Vec<O>,
     retire_archive: bool,
     extract_history: bool,
+    extract_history_pmv3: bool,
+    parallel: bool,
     history_range: Option<Range<usize>>,
     path: Vec<JsString>,
+    assets: ParsedProjectAssets,
 }
 
 impl<'a, O> Parser<'a, O> {
     fn new(bytes: &'a [u8], pos: usize, depth: usize) -> Self {
         Parser {
             bytes,
+            str_ref: None,
             pos,
             depth,
             members: Vec::new(),
             items: Vec::new(),
             retire_archive: false,
             extract_history: false,
+            extract_history_pmv3: false,
+            parallel: false,
             history_range: None,
             path: Vec::new(),
+            assets: ParsedProjectAssets::empty(),
         }
+    }
+
+    fn new_str(text: &'a str, pos: usize, depth: usize) -> Self {
+        let mut p = Self::new(text.as_bytes(), pos, depth);
+        p.str_ref = Some(text);
+        p
     }
 
     fn error(&self, message: &'static str) -> ParseError {
@@ -846,11 +1093,26 @@ impl<'a, O> Parser<'a, O> {
     fn object<B: TreeBuilder<Out = O>>(&mut self, b: &mut B) -> Result<O, ParseError> {
         // Members are collected, then sorted once into a map.
         let base = self.members.len();
+        let track_assets = self.retire_archive
+            && self.depth <= 3
+            && self.depth == self.path.len()
+            && self.path.last().and_then(JsString::as_str) == Some("assets");
+        let mut asset_keys = if track_assets { Some(Vec::new()) } else { None };
+        let mut asset_seen = if track_assets {
+            Some(std::collections::HashSet::new())
+        } else {
+            None
+        };
         self.object_members(|parser| {
             let key = parser.string()?;
             parser.property_separator()?;
-            let project = parser.retire_archive
-                && parser.depth == parser.path.len() + 1
+            if let (Some(keys), Some(seen)) = (&mut asset_keys, &mut asset_seen)
+                && seen.insert(key.clone())
+            {
+                keys.push(key.clone());
+            }
+            let at_top_path = parser.retire_archive && parser.depth == parser.path.len() + 1;
+            let project = at_top_path
                 && (parser.path.is_empty()
                     || parser.path.iter().map(|k| k.as_str()).eq([Some("proj")])
                     || parser
@@ -863,6 +1125,18 @@ impl<'a, O> Parser<'a, O> {
                         .iter()
                         .map(|k| k.as_str())
                         .eq([Some("document"), Some("proj")]));
+            let is_history = parser.extract_history
+                && key.as_str() == Some("history")
+                && if parser.extract_history_pmv3 {
+                    parser.depth == 2
+                        && parser
+                            .path
+                            .iter()
+                            .map(|k| k.as_str())
+                            .eq([Some("document")])
+                } else {
+                    parser.depth == 1
+                };
             if project && key.as_str() == Some("native3dHistoryArchive") {
                 let mut scan = Scan {
                     bytes: parser.bytes,
@@ -871,24 +1145,89 @@ impl<'a, O> Parser<'a, O> {
                 scan.skip_value()
                     .ok_or_else(|| parser.error("unterminated migration archive"))?;
                 parser.pos = scan.pos;
-            } else if parser.extract_history && parser.depth == 1 && key.as_str() == Some("history")
-            {
+            } else if is_history {
                 let start = parser.pos;
-                parser.discard()?;
+                parser.discard_value_fast()?;
                 parser.history_range = Some(start..parser.pos);
             } else {
-                if parser.retire_archive {
+                let push_path = parser.retire_archive && parser.depth <= 3;
+                if push_path {
                     parser.path.push(key.clone());
                 }
-                let value = parser.value(b)?;
-                if parser.retire_archive {
+                let value = if parser.parallel
+                    && parser.depth <= 3
+                    && matches!(key.as_str(), Some("layers" | "comps"))
+                    && matches!(parser.peek(), Some(b'[' | b'{'))
+                    && let Some(full_str) = parser.str_ref
+                {
+                    let start = parser.pos;
+                    if let Some((end, scanned_units)) = scan_value_units(parser.bytes, start)
+                        && end - start >= PARALLEL_MIN_BYTES
+                        && let Some(val) = b.parse_parallel_slice(
+                            &full_str[start..end],
+                            parser.depth,
+                            &scanned_units,
+                        )
+                    {
+                        parser.pos = end;
+                        val
+                    } else {
+                        parser.value(b)?
+                    }
+                } else {
+                    parser.value(b)?
+                };
+                if push_path {
                     parser.path.pop();
                 }
                 parser.members.push((key, value));
             }
             Ok(())
         })?;
+        if let Some(keys) = asset_keys {
+            let ordered = order_object_keys(keys);
+            let p: Vec<Option<&str>> = self.path.iter().map(|k| k.as_str()).collect();
+            match p.as_slice() {
+                [Some("proj"), Some("assets")] if self.assets.proj_assets.is_none() => {
+                    self.assets.proj_assets = Some(ordered);
+                }
+                [Some("assets")] if self.assets.root_assets.is_none() => {
+                    self.assets.root_assets = Some(ordered);
+                }
+                [Some("document"), Some("proj"), Some("assets")]
+                    if self.assets.doc_proj_assets.is_none() =>
+                {
+                    self.assets.doc_proj_assets = Some(ordered);
+                }
+                [Some("document"), Some("assets")] if self.assets.doc_assets.is_none() => {
+                    self.assets.doc_assets = Some(ordered);
+                }
+                _ => {}
+            }
+        }
         Ok(b.object(&mut self.members, base))
+    }
+
+    /// Fast parallel-capable validation for a discarded JSON value (such as the
+    /// multi-hundred-megabyte `history` envelope). Falls back to serial
+    /// `discard()` if anything looks non-standard or malformed so error
+    /// messages and byte offsets remain identical.
+    fn discard_value_fast(&mut self) -> Result<(), ParseError> {
+        if self.parallel && self.peek() == Some(b'{') {
+            let start = self.pos;
+            if let Some((end, scanned_units)) = scan_value_units(self.bytes, start)
+                && end - start >= PARALLEL_MIN_BYTES
+                && validate_json_slice_parallel(
+                    &self.bytes[start..end],
+                    self.depth,
+                    &scanned_units,
+                )
+            {
+                self.pos = end;
+                return Ok(());
+            }
+        }
+        self.discard()
     }
 
     fn array<B: TreeBuilder<Out = O>>(&mut self, b: &mut B) -> Result<O, ParseError> {
@@ -971,6 +1310,33 @@ impl<'a, O> Parser<'a, O> {
         }
     }
 
+    fn discard_with_skip(&mut self, units: &mut core::iter::Peekable<core::slice::Iter<'_, Unit>>) -> Result<(), ParseError> {
+        if let Some(&unit) = units.peek()
+            && unit.start == self.pos
+        {
+            units.next();
+            self.pos = unit.end;
+            return Ok(());
+        }
+        match self.peek() {
+            Some(b'{') => self.object_members(|parser| {
+                parser.string_token::<false>()?;
+                parser.property_separator()?;
+                parser.discard_with_skip(units)
+            }),
+            Some(b'[') => self.container_items(b']', "expected ',' or ']'", |parser| {
+                parser.discard_with_skip(units)
+            }),
+            Some(b'"') => self.string_token::<false>().map(|_| ()),
+            Some(b't') => self.expect_literal(b"true"),
+            Some(b'f') => self.expect_literal(b"false"),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.number_token(),
+            None => Err(self.error("unexpected end of input")),
+            Some(_) => Err(self.error("unexpected token")),
+        }
+    }
+
     fn hex4(&mut self) -> Result<u16, ParseError> {
         let digits = self
             .bytes
@@ -994,31 +1360,34 @@ impl<'a, O> Parser<'a, O> {
     fn string_token<const BUILD: bool>(&mut self) -> Result<Option<JsString>, ParseError> {
         self.pos += 1; // opening quote
         let start = self.pos;
-        // Fast path: no escapes.
-        while let Some(&b) = self.bytes.get(self.pos) {
-            match b {
-                b'"' => {
-                    let value = if BUILD {
-                        let text = core::str::from_utf8(&self.bytes[start..self.pos])
-                            .map_err(|_| self.error("invalid UTF-8"))?;
-                        Some(JsString::from(text))
-                    } else {
-                        None
+        // Fast path: 8-byte SWAR scan for `"`, `\`, or control chars (< 0x20).
+        self.pos = string_token_stop(self.bytes, self.pos);
+        if let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                let value = if BUILD {
+                    let text = match self.str_ref {
+                        Some(s) => &s[start..self.pos],
+                        None => core::str::from_utf8(&self.bytes[start..self.pos])
+                            .map_err(|_| self.error("invalid UTF-8"))?,
                     };
-                    self.pos += 1;
-                    return Ok(value);
-                }
-                b'\\' => break,
-                0x00..=0x1f => return Err(self.error("bad control character in string literal")),
-                _ => self.pos += 1,
+                    Some(JsString::from(text))
+                } else {
+                    None
+                };
+                self.pos += 1;
+                return Ok(value);
+            } else if b < 0x20 {
+                return Err(self.error("bad control character in string literal"));
             }
         }
         let mut builder = BUILD.then(|| Wtf8Builder::with_capacity(self.pos - start + 16));
         if let Some(builder) = &mut builder {
-            builder.push_str(
-                core::str::from_utf8(&self.bytes[start..self.pos])
+            let text = match self.str_ref {
+                Some(s) => &s[start..self.pos],
+                None => core::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| self.error("invalid UTF-8"))?,
-            );
+            };
+            builder.push_str(text);
         }
         loop {
             let Some(&b) = self.bytes.get(self.pos) else {
@@ -1141,7 +1510,7 @@ mod tests {
         let bytes = format!(
             "\u{feff} {{ \"history\": false, \"proj\": {{\"layers\":[{{\"history\":[1]}}]}}, \"hi\\u0073tory\" : {raw}  , \"ws\": null }}"
         ).into_bytes();
-        let mut expected = parse_project_file(&bytes).unwrap();
+        let mut expected = parse_file_text(&bytes).unwrap();
         let expected_history = expected.as_object_mut().unwrap().remove("history").unwrap();
         let (document, history) = parse_project_file_with_history(bytes).unwrap();
         assert_eq!(document, expected);
@@ -1172,7 +1541,7 @@ mod tests {
             r#"{"proj":{},"history":[] ,}"#,
             r#"{"proj":{},"history":[] } garbage"#,
         ] {
-            let expected = parse_project_file(text.as_bytes()).unwrap_err();
+            let expected = parse_file_text(text.as_bytes()).unwrap_err();
             let actual = parse_project_file_with_history(text.as_bytes().to_vec())
                 .err()
                 .unwrap();
@@ -1189,14 +1558,14 @@ mod tests {
             br#"{"name":"bare","history":[{"data":"unchanged"}]}"#,
         ] {
             let (document, history) = parse_project_file_with_history(bytes.to_vec()).unwrap();
-            assert_eq!(document, parse_project_file(bytes).unwrap());
+            assert_eq!(document, parse_file_text(bytes).unwrap());
             assert!(history.is_none());
         }
         let bytes = b"{\"proj\":{},\"history\":\"\xff\"}";
         let (_, history) = parse_project_file_with_history(bytes.to_vec()).unwrap();
         assert_eq!(
             history.unwrap().json().parse(),
-            parse_project_file(bytes)
+            parse_file_text(bytes)
                 .unwrap()
                 .get("history")
                 .unwrap()
@@ -1244,7 +1613,7 @@ mod tests {
     fn keeps_lone_surrogates() {
         let v = parse(r#""a\ud800b""#).unwrap();
         let s = v.as_js_string().unwrap();
-        assert!(s.has_lone_surrogates());
+        assert_eq!(s.as_str(), None);
         assert_eq!(
             s.utf16_units().collect::<Vec<_>>(),
             vec![0x61, 0xd800, 0x62]
@@ -1436,65 +1805,6 @@ mod tests {
         // Malformed text: no units at the end.
         assert!(scan_in_pieces(&text.as_bytes()[..text.len() - 3], &[1 << 16]).is_none());
         assert!(scan_in_pieces(b"[1]]", &[1]).is_none());
-    }
-
-    #[test]
-    fn prebuilt_units_build_the_same_tree_and_mismatched_ones_are_parsed_again() {
-        let text = large_document();
-        let bytes = text.as_bytes();
-        let expected = parse(&text).unwrap();
-        let prebuilt = |change: &dyn Fn(usize, &mut Prebuilt<Value>)| -> Vec<Prebuilt<Value>> {
-            scan_in_pieces(bytes, &[1 << 16])
-                .unwrap()
-                .into_iter()
-                .enumerate()
-                .map(|(i, (unit, text))| {
-                    let value = parse_unit_with(&text, unit.depth, &mut ValueBuilder).unwrap();
-                    let digest = crate::hash::sha256(&text);
-                    let mut p = Prebuilt {
-                        unit,
-                        digest,
-                        value,
-                    };
-                    change(i, &mut p);
-                    p
-                })
-                .collect()
-        };
-        // Every unit given: the text is not scanned again.
-        assert!(
-            parse_bytes_parallel_prebuilt(bytes, &mut ValueBuilder, prebuilt(&|_, _| {}), true)
-                .unwrap()
-                == expected
-        );
-        // A unit whose text was not the bytes there (another file, a changed
-        // byte) is never used, though its value would place.
-        let stale = prebuilt(&|i, p| {
-            if i == 3 {
-                p.digest[5] ^= 1;
-                p.value = Value::Null;
-            }
-        });
-        assert!(
-            parse_bytes_parallel_prebuilt(bytes, &mut ValueBuilder, stale, true).unwrap()
-                == expected
-        );
-        // Some units given, the rest scanned and parsed here.
-        let some: Vec<_> = prebuilt(&|_, _| {}).into_iter().step_by(3).collect();
-        assert!(
-            parse_bytes_parallel_prebuilt(bytes, &mut ValueBuilder, some, false).unwrap()
-                == expected
-        );
-        // A unit list that cannot be placed falls back to one thread.
-        let mut moved = prebuilt(&|_, _| {});
-        moved[2].unit.start += 1;
-        assert!(
-            parse_bytes_parallel_prebuilt(bytes, &mut ValueBuilder, moved, true).unwrap()
-                == expected
-        );
-        // A unit's own text must be one whole value.
-        assert!(parse_unit_with(b"[1,2] ", 0, &mut ValueBuilder).is_none());
-        assert!(parse_unit_with(b"[\"\xff\"]", 0, &mut ValueBuilder).is_none());
     }
 
     #[test]

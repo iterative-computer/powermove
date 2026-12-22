@@ -6,9 +6,6 @@ use std::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SnapshotKind {
-    Editor,
-    Rest,
-    Agent,
     Extension,
     Compat,
     Compiler,
@@ -17,9 +14,6 @@ pub enum SnapshotKind {
 impl SnapshotKind {
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Editor => "editor",
-            Self::Rest => "rest",
-            Self::Agent => "agent",
             Self::Extension => "extension",
             Self::Compat => "compat",
             Self::Compiler => "compiler",
@@ -71,7 +65,7 @@ pub struct CodeCache {
 }
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<CacheKey, Vec<u8>>,
+    entries: HashMap<CacheKey, Arc<[u8]>>,
     bytes: usize,
 }
 impl CodeCache {
@@ -82,6 +76,9 @@ impl CodeCache {
         }
     }
     pub fn get(&self, key: CacheKey) -> Option<Vec<u8>> {
+        self.get_shared(key).map(|bytes| bytes.to_vec())
+    }
+    pub(crate) fn get_shared(&self, key: CacheKey) -> Option<Arc<[u8]>> {
         self.inner.lock().unwrap().entries.get(&key).cloned()
     }
     pub fn insert(&self, key: CacheKey, data: Vec<u8>) {
@@ -97,6 +94,6 @@ impl CodeCache {
             c.bytes = 0;
         }
         c.bytes += data.len();
-        c.entries.insert(key, data);
+        c.entries.insert(key, Arc::from(data));
     }
 }

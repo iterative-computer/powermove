@@ -59,8 +59,12 @@ export function useToolState(explicitHost?: HostClient): ToolStateHook {
   const client =
     explicitHost ??
     contextHost ??
-    ((globalThis as Record<string, unknown>).__pmToolHost as HostClient | undefined) ??
-    ((globalThis as Record<string, unknown>).__pmHost as HostClient | undefined) ??
+    ((globalThis as Record<string, unknown>).__pmToolHost as
+      | HostClient
+      | undefined) ??
+    ((globalThis as Record<string, unknown>).__pmHost as
+      | HostClient
+      | undefined) ??
     null;
   const subId = useId();
   const [state, setState] = useState<ToolState>(DEFAULT_TOOL_STATE);

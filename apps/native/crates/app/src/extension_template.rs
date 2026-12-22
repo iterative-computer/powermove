@@ -6,7 +6,7 @@ use crate::{
 use gpui::App;
 use objc2::{AnyThread, runtime::AnyObject};
 use objc2_app_kit::{NSBezelStyle, NSButton, NSColor, NSForegroundColorAttributeName, NSWindow};
-use objc2_foundation::{NSAttributedString, NSDictionary, NSString};
+use objc2_foundation::{NSAttributedString, NSDictionary};
 use pm_compat_runner::manifest;
 use pm_design::Tokens;
 use serde_json::{Value, json};

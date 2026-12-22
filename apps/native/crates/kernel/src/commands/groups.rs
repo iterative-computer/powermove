@@ -8,11 +8,58 @@
 
 use std::collections::HashSet;
 
-use pm_eval::bounds::NoHost;
-use pm_model::{Map, Value};
+use pm_eval::bounds::LayerHost;
+use pm_model::{Map, Node, Value};
+use pm_wasm::geometry::{GeomHost, Models};
 
 use super::{Cx, layers, values};
 use crate::error::CommandError;
+
+/// Measure Studio objects directly from the scratch document. Mixed groups
+/// and legacy scenes also need the evaluator's projected geometry queries.
+pub(super) struct GroupHost<'a>(GeomHost<'a>);
+
+impl<'a> GroupHost<'a> {
+    pub(super) fn new(models: &'a mut Models) -> Self {
+        Self(GeomHost::new(models, &Value::Null))
+    }
+}
+
+impl LayerHost for GroupHost<'_> {
+    fn geometry(&mut self) -> Option<&mut dyn pm_eval::query3d::Geometry3d> {
+        Some(&mut self.0)
+    }
+
+    fn group_object_bounds(
+        &self,
+        source: &Node,
+        assets: Option<&Node>,
+        local_time: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        use pm_scene3d::geometry::{AssetGeometry, RetainedAssets, local_bounds};
+
+        let bounds = if let Some(id) = source.get("assetId").and_then(crate::model::str_of) {
+            let record = assets?.get(id)?;
+            let fields = pm_scene3d::node_fields(record, &["kind", "native3dBounds"]);
+            let record = pm_scene3d::from_model(&Value::Object(fields)).ok()?;
+            RetainedAssets.bounds(id, &record, local_time).ok()?
+        } else {
+            // Procedural nature sources have no mesh in the document.
+            if source.get("nature").is_some() {
+                return Some(([0.; 3], [0.; 3]));
+            }
+            let source = pm_scene3d::from_model(&source.to_value()).ok()?;
+            local_bounds(
+                &source,
+                &RetainedAssets,
+                &serde_json::Value::Null,
+                local_time,
+            )
+            .ok()?
+        };
+        Some((bounds.min, bounds.max))
+    }
+}
 
 /// Group commands. A locked target refuses the whole command.
 #[derive(Clone, Debug, PartialEq)]
@@ -247,7 +294,9 @@ pub(super) fn group(
         let time = values::finite(time, "time")?;
         let mut measure = cx.measure(false)?;
         cx.kernel(comp.as_deref(), |edit| {
-            pm_edit::groups::group_placement(edit, index, time, &mut *measure, &mut NoHost)
+            let mut models = Models::default();
+            let mut host = GroupHost::new(&mut models);
+            pm_edit::groups::group_placement(edit, index, time, &mut *measure, &mut host)
                 .map(|_| ())
         })?;
         cx.check_fonts()?;

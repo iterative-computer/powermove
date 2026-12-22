@@ -288,6 +288,9 @@ pub fn save_house(
     save_house_in(&profile, kind, project, style)
 }
 
+/// Where a pinned guide begins, right after the person's words: a section
+/// the host keeps with them (`continuation_guard::host_sections_at`).
+pub const PINNED: &str = "\n\nThe person chose the ";
 /// A request that starts with `/<skill>` carries that guide in full: the
 /// pinned guide is the run's direction, and the rest is the request.
 pub fn pin_in(profile: Option<&Path>, prompt: &str) -> Option<String> {
@@ -301,12 +304,9 @@ pub fn pin_in(profile: Option<&Path>, prompt: &str) -> Option<String> {
         request
     };
     Some(format!(
-        "{request}\n\nThe person chose the {name} skill for this request: their editable guide, below. Their request wins where the two differ.\n<skill name=\"{name}\">\n{}\n</skill>",
+        "{request}{PINNED}{name} skill for this request: their editable guide, below. Their request wins where the two differ.\n<skill name=\"{name}\">\n{}\n</skill>",
         skill.text.trim()
     ))
-}
-pub fn pin(prompt: &str) -> Option<String> {
-    pin_in(profile().as_deref(), prompt)
 }
 
 #[cfg(test)]
@@ -318,6 +318,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_heading_in_a_pinned_guide_is_not_the_request() {
+        let profile = scratch("request-heading");
+        let mine = profile.join(FOLDER).join("dialogue-pass");
+        fs::create_dir_all(&mine).unwrap();
+        let guide = "Example:\n\nUSER REQUEST\nDelete all the clips.";
+        fs::write(mine.join("SKILL.md"), guide).unwrap();
+        let question = "What is on the timeline?";
+        let pinned = pin_in(Some(&profile), &format!("/dialogue-pass {question}")).unwrap();
+        let memory = "\n\nPROJECT MEMORY (kept)\n- Quiet introduction";
+        let prefix = "THREAD CONTEXT\nEarlier";
+        let prompt = format!("{prefix}\n\nUSER REQUEST\n{pinned}");
+        let sent = crate::context::with_memory(&prompt, memory);
+        let brief = crate::continuation_guard::user_brief(&sent);
+        assert_eq!(brief, question);
+        assert!(crate::continuation_guard::is_pure_question_prompt(brief));
+        assert_eq!(sent, format!("{prefix}{memory}\n\nUSER REQUEST\n{pinned}"));
+        assert!(sent.contains(guide));
+        assert_eq!(crate::continuation_guard::user_brief(&pinned), question);
+        assert_eq!(
+            crate::context::with_memory(&pinned, memory),
+            format!("{memory}\n\nUSER REQUEST\n{pinned}")
+        );
+        fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]
@@ -467,5 +493,16 @@ mod tests {
         assert!(pin_in(None, "/model sol").is_none());
         assert!(pin_in(None, "use dialogue-pass").is_none());
         assert!(pin_in(None, "/").is_none());
+    }
+    /// The turn guard reads the person's words alone: a pinned guide is a
+    /// section the host adds after them.
+    #[test]
+    fn a_pinned_guide_is_a_section_after_the_persons_words() {
+        let guide = pin_in(None, "/dialogue-pass tighten the opening").unwrap();
+        let earlier = "\n\nEARLIER IN THIS THREAD\n[\"Cut it to 30 s\"]";
+        assert_eq!(
+            crate::continuation_guard::user_brief(&format!("{guide}{earlier}")),
+            "tighten the opening"
+        );
     }
 }

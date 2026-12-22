@@ -62,14 +62,14 @@ test('real JS mutation and page-feedback JSON roundtrip through the Rust admissi
     process.env.PM_REMOTE_DOM_WIRE_BIN
       ? [process.env.PM_REMOTE_DOM_WIRE_BIN]
       : [
-          'flock',
-          '/tmp/pm-build.lock',
           'cargo',
           'run',
           '--quiet',
           '--locked',
           '--manifest-path',
-          join(root, '../../crates/remote-dom/standalone/Cargo.toml'),
+          join(root, '../../Cargo.toml'),
+          '--package',
+          'pm-remote-dom',
           '--example',
           'wire'
         ],

@@ -142,7 +142,7 @@ impl Catalog {
                 .map(|a| format!("Deleted {}", a.name)),
             _ => None,
         };
-        let mut next = (*self.root).clone();
+        let mut next = self.document.to_value().ok_or(Error::InvalidMedia)?;
         let mut created = None;
         let mut removed_layers = vec![];
         let mut rename_label = None;
@@ -314,7 +314,8 @@ impl Catalog {
         })
     }
     fn command_next(&self, command: Command) -> Result<Value, Error> {
-        let mut scratch = DocumentStore::new_untitled((*self.root).clone());
+        let mut scratch =
+            DocumentStore::new_untitled(self.document.to_value().ok_or(Error::InvalidMedia)?);
         scratch
             .execute(command, Origin::Interface)
             .map_err(|e| Error::Kernel(e.to_string()))?;
@@ -349,7 +350,7 @@ impl Catalog {
         {
             return Err(Error::MissingItem);
         }
-        let mut next = (*self.root).clone();
+        let mut next = self.document.to_value().ok_or(Error::InvalidMedia)?;
         // Folders from disk, parents first: each keeps its name unless a
         // folder beside it already has it.
         let mut made = HashSet::new();

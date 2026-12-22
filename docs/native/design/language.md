@@ -21,7 +21,7 @@ variant `quiet`; `pm_shell::sidebar_frame`; source-list rows (`ListItem`,
 `TreeItem`) are rounded; `pm_shell::resize_from_top`;
 `NativeControl::stretch` (a `SegmentedControl` with `flexGrow`); a sheet's
 `data-pm-slot="body"`; a `Switch` in a sheet; `translucency.glass_menu`;
-`Kit::menu_light` and `Kit::menu_heading`; a `transient::Choice` has a
+`Kit::menu_light`; a `transient::Choice` has a
 `category` and a `checked` state (`Choice::new(..).within(..).checked(..)`).
 One change of meaning: `transient::Picker::selected` is gone. A menu has no
 selected row; it has the keyboard's row (`keyed`) and the pointer's (`hover`),
@@ -31,8 +31,9 @@ and `lit()` is the one that shows. `Kit::menu_row` no longer washes itself.
 
 Seven roles per appearance, chosen in OKLCH (`Colors::of`): an ink, four
 grounds (window, panel, recess, viewer), a floating surface and the accent.
-Dark is warm stone (hue about 55°, chroma under 0.01); light is cool paper
-(hue 286°). Everything else neutral is the ink over a ground at an alpha step:
+Dark is deep stone, one hue (56°) on every ground, with a panel one small
+step above the window; light is cool paper (hue 286°). Panels are solid in both. Everything else neutral is the ink over
+a ground at an alpha step:
 
 | Step | Role |
 |---|---|
@@ -138,8 +139,7 @@ Real system material through AppKit, for what the system itself makes glass:
 - The window ground is a tint over a behind-window blur.
 
 The viewer, the timeline and dense panels are solid. Glass has no hover of its
-own and no drawn bloom or rim. Reduce Transparency makes every material solid;
-before macOS 26 glass falls back to the matching visual effect.
+own and no drawn bloom or rim. Reduce Transparency makes every material solid.
 
 ## Motion
 
@@ -215,7 +215,7 @@ share their parts, in AppKit (`native::Popup`) and drawn (`Kit::menu`):
   state for both.
 - Rows are the Body role with a check column when any row has a state,
   section headings in the Caption role and the muted ink
-  (`Kit::menu_heading`; the palette lists a command under its menu), and
+  (the palette lists a command under its menu), and
   shortcut hints right-aligned in the faint ink.
 - Keys: the arrows, Home and End move the highlight (wrapping), Return
   chooses the lit row and does nothing when none is lit, Escape closes. The
@@ -339,7 +339,7 @@ panels built from `InspectorRow`), from the kit, so a panel never sets it:
   `metrics.value_column`. A trailing control (a scale's link) stands
   outside the value column.
 - A split value (Position, Scale, Anchor Point) is two wells with no X or
-  Y letters: the values first, as After Effects shows them; the row's
+  Y letters: the values first; the row's
   label names the property. A locked layer shows each value once, dimmed,
   in the same wells.
 - Three ranks, one size apart at most: the panel's title (Title), then the
@@ -474,13 +474,42 @@ ruler 24, layer rows 30 (strip 26), property rows 22, bottom bar 24.
   scale's aspect link stands before its value, one glyph whose ink says
   linked or not.
 - The graph is the same piece: the tracks' ground, the ruler's time lines
-  and the markers' lines running on through it, curves and keys in the ink,
+  running on through it, curves and keys in the ink,
   value labels in the muted ink. Beside the dope sheet it takes the lower
   half from the first row edge there, so it never cuts a strip or a row of
   keys in two. With no curve to show it says how to get one, in its middle.
 - A strip too short for three letters of its name shows its colour alone.
 - Playing changes the playhead layer and the timecode only: the canvas, the
   bar and the rows are not repainted.
+
+## Editing
+
+- One intent is one Undo step, with a name. A drag, scrub or slider pull begins,
+  updates and commits one gesture; typing commits on Return or on leaving the
+  field; a command over several layers is one transaction. Escape puts everything
+  back and leaves no history.
+- An expensive, broad or generated change is previewed first, and the preview
+  says what will change. Apply makes the change, and one Undo takes it back.
+- A multi-selection stays whole unless the command is defined for one item.
+- Delete directly when Undo brings it back. Ask first only when the change
+  cascades, cannot be undone or removes files outside the project, and say what
+  goes.
+- A placeholder never looks like real content. Loading never blocks what still
+  works, and a long task can be stopped.
+- Colour, hover and motion are never the only sign of a state. Every action is
+  reachable from the keyboard and has an accessible name, and a menu, popover or
+  sheet gives focus back to what opened it.
+- A panel works at its narrowest width: labels give way before values and
+  controls do.
+
+## Words
+
+- Panels are nouns (Media, Properties), commands are verbs (Add Effect), sections
+  name what is in them (Transform).
+- An empty state says what belongs there or what to do next. An error says what
+  failed and how to fix it, in one sentence.
+- No exclamation marks, no “Oops”, no marketing, and no Submit or Continue when
+  there is a real verb.
 
 ## Three mistakes to avoid
 

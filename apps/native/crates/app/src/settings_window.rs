@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc};
 
 /// Settings follows the user's appearance and accessibility preferences.
 pub(crate) fn base_tokens(editor: &pm_design::Tokens) -> pm_design::Tokens {
-    pm_design::Tokens::new(editor.scheme, editor.accessibility)
+    pm_shell::theme::hold_still(pm_design::Tokens::new(editor.scheme, editor.accessibility))
 }
 
 thread_local! {
@@ -153,7 +153,11 @@ pub(crate) fn install(
     let runtime = owner.update(cx, |v, cx| {
         v.builtins.settings_chrome = Some(chrome.clone());
         v.builtins.settings_history = History::default();
-        v.builtins.settings_form = Some(form::Form::new(chrome.page()));
+        let mut form = form::Form::new(chrome.page());
+        if let Some(section) = v.builtins.settings_reveal.take() {
+            form.reveal(&section);
+        }
+        v.builtins.settings_form = Some(form);
         v.mount_settings_form(cx);
         v.builtins.runtime.clone()
     });
@@ -368,10 +372,7 @@ impl Controller {
         };
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
-                editor.update(cx, |v, cx| {
-                    v.builtins.settings_page = Some("project".into());
-                    v.show_builtin("settings", window, cx);
-                })
+                editor.update(cx, |v, cx| v.open_settings("project", window, cx))
             });
         });
     }
@@ -508,7 +509,8 @@ mod tests {
 
 /// Settings comes forward on `page` (the billing return link brings
 /// Settings › Account): in the editor hosting it, else the first one.
-pub(crate) fn show_page(page: &'static str, cx: &mut App) {
+pub(crate) fn show_page(page: impl Into<String>, cx: &mut App) {
+    let page = page.into();
     let editors = crate::entry::editor_windows(cx);
     let host = HOST.with(|h| h.borrow().clone()).and_then(|w| w.upgrade());
     let Some((editor, window)) = editors
@@ -521,10 +523,7 @@ pub(crate) fn show_page(page: &'static str, cx: &mut App) {
     };
     cx.defer(move |cx| {
         let _ = window.update(cx, |_, window, cx| {
-            editor.update(cx, |v, cx| {
-                v.builtins.settings_page = Some(page.into());
-                v.show_builtin("settings", window, cx);
-            })
+            editor.update(cx, |v, cx| v.open_settings(page, window, cx))
         });
     });
 }

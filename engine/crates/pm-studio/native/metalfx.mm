@@ -34,10 +34,12 @@ extern "C" void *studio_metalfx_create(void *rawDevice, void *rawQueue, unsigned
             d.specularAlbedoTextureFormat=MTLPixelFormatRGBA16Float;d.normalTextureFormat=MTLPixelFormatRGBA16Float;
             d.roughnessTextureFormat=MTLPixelFormatR32Float;
             d.specularHitDistanceTextureFormat=MTLPixelFormatR32Float;d.specularHitDistanceTextureEnabled=YES;
+            d.reactiveMaskTextureFormat=MTLPixelFormatR32Float;d.reactiveMaskTextureEnabled=YES;
+            d.denoiseStrengthMaskTextureFormat=MTLPixelFormatR32Float;d.denoiseStrengthMaskTextureEnabled=YES;
             d.outputTextureFormat=MTLPixelFormatRGBA16Float;
-            // Return the usable scaler immediately; MetalFX optimizes its
-            // pipelines in the background instead of pausing a resolution step.
-            d.autoExposureEnabled=YES;d.requiresSynchronousInitialization=NO;
+            // Disable auto-exposure so dark/low-albedo scenes and display
+            // backdrops keep exact Cycles radiometric exposure with zero drift.
+            d.autoExposureEnabled=NO;d.requiresSynchronousInitialization=NO;
             id<MTLFXTemporalDenoisedScaler> scaler=[d newTemporalDenoisedScalerWithDevice:device];
             if (!scaler) return nullptr;
             auto *ctx=new StudioMetalFX;ctx->scaler=scaler;ctx->queue=(__bridge id<MTLCommandQueue>)rawQueue;
@@ -69,7 +71,10 @@ extern "C" bool studio_metalfx_encode(void *context,void **textures,const float 
             s.motionTexture=(__bridge id<MTLTexture>)textures[2];s.diffuseAlbedoTexture=(__bridge id<MTLTexture>)textures[3];
             s.specularAlbedoTexture=(__bridge id<MTLTexture>)textures[4];s.normalTexture=(__bridge id<MTLTexture>)textures[5];
             s.roughnessTexture=(__bridge id<MTLTexture>)textures[6];
-            s.specularHitDistanceTexture=(__bridge id<MTLTexture>)textures[8];s.outputTexture=(__bridge id<MTLTexture>)textures[7];
+            s.specularHitDistanceTexture=(__bridge id<MTLTexture>)textures[8];
+            s.reactiveMaskTexture=(__bridge id<MTLTexture>)textures[9];
+            s.denoiseStrengthMaskTexture=(__bridge id<MTLTexture>)textures[10];
+            s.outputTexture=(__bridge id<MTLTexture>)textures[7];
             s.preExposure=1.f;s.motionVectorScaleX=1.f;s.motionVectorScaleY=1.f;
             s.jitterOffsetX=jitterX;s.jitterOffsetY=jitterY;s.shouldResetHistory=reset;s.depthReversed=NO;
             simd_float4x4 v,p;std::memcpy(&v,view,64);std::memcpy(&p,projection,64);s.worldToViewMatrix=v;s.viewToClipMatrix=p;

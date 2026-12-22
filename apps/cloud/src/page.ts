@@ -35,6 +35,9 @@ p{margin:8px 0 0;color:var(--tx-2);text-wrap:pretty;max-width:32ch}
 [hidden]{display:none!important}
 `;
 
+export const escapeHtml = (value: string): string =>
+  value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+
 /** A centered, branded card. `body` is trusted markup; escape anything user-derived before passing it. */
 export function page({ title, nonce, body, foot = '', head = '' }: { title: string; nonce: string; body: string; foot?: string; head?: string }): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${head}<title>${title} · Powermove</title><style nonce="${nonce}">${style}</style></head><body><div class="brand">${mark}Powermove</div><main class="card">${body}</main>${foot ? `<p class="foot">${foot}</p>` : ''}</body></html>`;

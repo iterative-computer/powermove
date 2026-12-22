@@ -201,7 +201,12 @@ export class HostClient {
    * `from`–`to`, to draw a clip's sound: `{ peaks }`, or `{ pending: true }`
    * while it is read (ask again shortly). */
   async waveform(asset: string, from: number, to: number, count: number) {
-    const ack = await this.command("media.waveform", { asset, from, to, count });
+    const ack = await this.command("media.waveform", {
+      asset,
+      from,
+      to,
+      count,
+    });
     return ack.value as { peaks?: number[]; pending?: boolean };
   }
   /** Selects clips by id (`add` keeps the rest selected), as clicking them does. */

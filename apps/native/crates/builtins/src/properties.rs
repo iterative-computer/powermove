@@ -10,6 +10,8 @@ use pm_panel_inspector::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod vector;
+#[cfg(test)]
+mod text_weight_tests;
 
 #[derive(Default)]
 pub struct Properties {
@@ -208,7 +210,7 @@ impl Properties {
         };
         let mut runtime_error = None;
         for binding in &bindings {
-            if let Some(id) = binding.property_id() {
+            if let Some(id) = model.bound_property(binding) {
                 runtime_error = runtime_error.or(model
                     .expression_error(&id, time)
                     .map_err(|e| e.to_string())?);
@@ -340,6 +342,15 @@ impl Properties {
         let mut sections = vec![];
         if let Some(layer) = model.primary().map(str::to_owned) {
             let kind = target["first"]["type"].as_str().unwrap_or_default();
+            if kind == "text" {
+                model
+                    .bind_text_weights(|family| {
+                        let facts = self.fonts.entry(family.into())
+                            .or_insert_with(|| font_facts(family));
+                        facts.axes.iter().find(|axis| axis.tag == "wght").cloned()
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
             let audio = kind == "audio";
             let mut vector_sections = self.vector_sections(model, &layer, time)?;
             let vector_shape = vector_sections.iter().any(|section| section["id"] == "vector-fill");
@@ -397,70 +408,10 @@ impl Properties {
                         contributed.as_ref().map_or("", |p| p.label.as_str()),
                         "",
                     ),
-                    Binding::Content { field, .. } => match field.as_str() {
-                        "text" => ("content.text", "Text", ""),
-                        "font" => ("content.font", "Font", ""),
-                        "weight" => ("content.weight", "Weight", ""),
-                        "align" => ("content.align", "Align", ""),
-                        "size" => ("content.size", "Size", "px"),
-                        "tracking" => ("content.tracking", "Tracking", "px"),
-                        "leading" => ("content.leading", "Leading", ""),
-                        "color" => (
-                            "content.color",
-                            if audio || target["first"]["type"] == "text" {
-                                "Color"
-                            } else {
-                                "Fill"
-                            },
-                            "",
-                        ),
-                        "w" => ("content.w", "Width", "px"),
-                        "h" => ("content.h", "Height", "px"),
-                        "shape" => ("content.shape", "Shape", ""),
-                        "radius" => ("content.radius", "Corner Radius", "px"),
-                        "radiusTL" => ("content.radiusTL", "Top Left", "px"),
-                        "radiusTR" => ("content.radiusTR", "Top Right", "px"),
-                        "radiusBL" => ("content.radiusBL", "Bottom Left", "px"),
-                        "radiusBR" => ("content.radiusBR", "Bottom Right", "px"),
-                        "smoothing" => ("content.smoothing", "Corner Smoothing", "%"),
-                        "independentCorners" => {
-                            ("content.independentCorners", "Independent Corners", "")
-                        }
-                        "stroke" => ("content.stroke", "Stroke", "px"),
-                        "strokeColor" => ("content.strokeColor", "Stroke Color", ""),
-                        "points" => ("content.points", "Points", ""),
-                        "fit" => ("content.fit", "Fit in Box", ""),
-                        "trim" => ("content.trim", "Trim Start", "s"),
-                        "speed" => ("content.speed", "Speed", ""),
-                        "timeRemap" => ("content.timeRemap", "Time Remap", ""),
-                        "sourceTime" => ("content.sourceTime", "Source Time", "s"),
-                        "gain" => ("content.gain", "Gain", ""),
-                        "fadeIn" => ("content.fadeIn", "Fade In", "s"),
-                        "fadeOut" => ("content.fadeOut", "Fade Out", "s"),
-                        "audioMuted" => ("content.audioMuted", "Mute Audio", ""),
-                        "audioGain" => ("content.audioGain", "Gain", ""),
-                        // DESIGN-TODO(opus): per-kind structured/contributed and
-                        // variable-font-axis control details need design review.
-                        // Retain authored data; no generic replacement control.
-                        _ => continue,
+                    _ => match field.row {
+                        Some(row) => (row.id, row.label, row.unit),
+                        None => continue,
                     },
-                    Binding::Layer { field, .. } => match field.as_str() {
-                        "parent" => ("layer.parent", "Parent", ""),
-                        "matteSource" => ("layer.matteSource", "Track Matte", ""),
-                        "threeD" => ("layer.threeD", "3D", ""),
-                        "continuousRaster" => ("layer.continuousRaster", "Rasterize", ""),
-                        "solo" => ("layer.solo", "Solo", ""),
-                        "visible" => ("layer.visible", "Visible", ""),
-                        "color" => ("layer.color", "Label Color", ""),
-                        _ => continue,
-                    },
-                    Binding::Property(id) => match id.path.as_str() {
-                        "l.blend" => ("layer.blend", "Blend Mode", ""),
-                        "l.mblur" => ("layer.mblur", "Motion Blur", ""),
-                        "l.matteMode" => ("layer.matteMode", "Matte Mode", ""),
-                        _ => continue,
-                    },
-                    _ => continue,
                 };
                 let state = match model.binding_state(&field.binding, time) {
                     Ok(state) => state,
@@ -522,10 +473,23 @@ impl Properties {
                                     json!({"v":800,"label":"Extra Bold"}),
                                     json!({"v":900,"label":"Black"}),
                                 ];
+                                if let Some(axis) = model.weight_axis(&layer) {
+                                    options.retain(|o| {
+                                        let w = o["v"].as_f64().unwrap();
+                                        axis.min.is_none_or(|min| w >= min)
+                                            && axis.max.is_none_or(|max| w <= max)
+                                    });
+                                    // Some older fonts use a scale like 0.5–3.2. Their
+                                    // numeric axis is the only meaningful weight control.
+                                    if options.is_empty() {
+                                        continue;
+                                    }
+                                }
                                 if let Some(weight) = value.as_f64()
-                                    && !options.iter().any(|o| o["v"] == value)
+                                    && !options.iter().any(|o| o["v"].as_f64() == Some(weight))
                                 {
-                                    options.push(json!({"v":weight,"label":weight.to_string()}));
+                                    let label = format!("{weight:.2}");
+                                    options.push(json!({"v":weight,"label":label.trim_end_matches('0').trim_end_matches('.')}));
                                     options.sort_by(|a, b| {
                                         a["v"]
                                             .as_f64()
@@ -1085,12 +1049,15 @@ impl Properties {
                                 "spring",
                                 "power",
                                 "linear",
+                                "customBezier",
+                                "customSpring",
                             ],
                         ),
+                        ("timing", "Timing", "auto", vec!["auto", "appear"]),
                     ] {
                         let mode = animator["mode"].as_str().unwrap_or("range");
                         if (field == "shape" && mode != "range")
-                            || (field == "easing" && mode != "stagger")
+                            || (matches!(field, "easing" | "timing") && mode != "stagger")
                         {
                             continue;
                         }
@@ -1123,6 +1090,10 @@ impl Properties {
                                     "cubicIn" => "Ease in",
                                     "backOut" => "Back out",
                                     "spring" => "Spring",
+                                    "customBezier" => "Custom Bézier",
+                                    "customSpring" => "Custom Spring",
+                                    "auto" => "Automatic",
+                                    "appear" => "Keyframe Appear",
                                     "power" => "Power",
                                     "linear" => "Linear",
                                     _ => v,
@@ -1133,8 +1104,14 @@ impl Properties {
                         rows.push(json!({"id":path,"label":label,"locked":!model.editable(&layer),"control":{"kind":"choice","binding":lease,"value":value,"options":options}}));
                     }
                     // Selector timing/range channels (non-removable).
-                    for (key, label, unit) in [
+                    use pm_eval::text_anim::{APPEAR, stagger_control, stagger_controls};
+                    let stagger = animator["mode"] == "stagger";
+                    let manual = stagger && animator["timing"] == "appear";
+                    let easing = animator["easing"].as_str().unwrap_or_default();
+                    let custom = stagger_controls(if stagger { easing } else { "" });
+                    let selectors = [
                         ("amount", "Amount", "%"),
+                        (APPEAR.key, APPEAR.label, "%"),
                         ("delay", "Start", "s"),
                         ("duration", "Duration", "s"),
                         ("stagger", "Stagger", "s"),
@@ -1144,8 +1121,11 @@ impl Properties {
                         ("smoothness", "Softness", "%"),
                         ("speed", "Speed", ""),
                         ("spread", "Spread", ""),
-                    ] {
-                        if animator["p"].get(key).is_none() {
+                    ];
+                    for (key, label, unit) in custom.iter().map(|c| (c.key, c.label, "")).chain(selectors) {
+                        if (key == "appear" && !manual) || (key == "delay" && manual)
+                            || animator["p"].get(key).is_none()
+                        {
                             continue;
                         }
                         let path = format!("ta.{id}.{key}");
@@ -1161,7 +1141,14 @@ impl Properties {
                         } else {
                             "static"
                         };
-                        let control = json!({"kind":"number","axes":[{"binding":lease,"value":super::data::wire(&state.value),"unit":unit,"step":if matches!(key,"delay"|"duration"|"stagger") {0.01} else {1.0},"precision":2}]});
+                        let step = if matches!(key, "delay" | "duration" | "stagger") { 0.01 } else { 1.0 };
+                        let mut axis = json!({"binding":lease,"value":super::data::wire(&state.value),"unit":unit,"step":step,"precision":2});
+                        if let Some(spec) = stagger_control(key) {
+                            axis["step"] = json!(spec.step);
+                            axis["min"] = json!(spec.min);
+                            axis["max"] = json!(spec.max);
+                        }
+                        let control = json!({"kind":"number","axes":[axis]});
                         let mut row = json!({"id":path,"label":label,"locked":!model.editable(&layer),"animation":animation,"control":control});
                         if let Some(expression) = self.expression(
                             model,
@@ -3687,7 +3674,7 @@ impl Properties {
             .and_then(|(path, _)| path.strip_prefix("animator."))
         {
             let (id, field) = control.rsplit_once('.').ok_or("Invalid animator field")?;
-            if !matches!(field, "unit" | "order" | "shape" | "easing") {
+            if !matches!(field, "unit" | "order" | "shape" | "easing" | "timing") {
                 return Err("Invalid animator field".into());
             }
             let layer = model.primary().ok_or("No selected layer")?.to_owned();
@@ -3705,10 +3692,8 @@ impl Properties {
                 .iter_mut()
                 .find(|a| a.get("id").and_then(pm_model::Value::as_str) == Some(id))
                 .ok_or("Animator removed")?;
-            animator
-                .as_object_mut()
-                .ok_or("Invalid animator")?
-                .insert(field, value);
+            pm_panel_inspector::text_animators::set_selector(animator, field, value)
+                .map_err(|e| e.to_string())?;
             let mut patch = pm_model::Map::new();
             patch.insert("animators", animators);
             return Ok(Request::new(
@@ -3922,6 +3907,55 @@ impl Properties {
         Ok(layer)
     }
 
+    /// Commit one handle drag as one edit. Only write changed coordinates so
+    /// the untouched handle never gains a keyframe at the playhead.
+    fn stagger_curve(
+        &self,
+        model: &mut Inspector,
+        caller: Caller,
+        intent: &Value,
+        time: f64,
+    ) -> Result<Option<Request>, String> {
+        let row = intent["row"].as_str().ok_or("Missing easing row")?;
+        let id = row.strip_prefix("animator.").and_then(|r| r.strip_suffix(".easing"))
+            .ok_or("Invalid easing row")?;
+        let layer = model.primary().ok_or("No selected layer")?.to_owned();
+        if model.selected_layers().len() != 1 || !model.editable(&layer)
+            || self.document != Some(model.document_id()) || self.selection != model.selected_layers()
+            || self.handles.get(row).map(String::as_str) != Some(intent["handle"].as_str().ok_or("Missing curve binding")?)
+        {
+            return Err("The selected animator changed or is locked".into());
+        }
+        let record = model.layer(&layer).map_err(|e| e.to_string())?;
+        let active = record.get("d").and_then(|d| d.get("animators"))
+            .and_then(pm_model::Value::as_array).into_iter().flatten().any(|a| {
+                let field = |key: &str| a.get(key).and_then(pm_model::Value::as_str);
+                field("id") == Some(id) && field("mode") == Some("stagger")
+                    && field("easing") == Some("customBezier")
+            });
+        if !active {
+            return Err("Select Custom Bézier first".into());
+        }
+        let curve: [f64; 4] = serde_json::from_value(intent["curve"].clone())
+            .map_err(|_| "Expected four curve coordinates")?;
+        let mut bindings = Vec::new();
+        let mut values = Vec::new();
+        for (spec, value) in pm_eval::text_anim::BEZIER_CONTROLS.iter().zip(curve) {
+            let path = format!("ta.{id}.{}", spec.key);
+            let binding = Binding::Property(PropertyId::new(&layer, &path));
+            let state = model.binding_state(&binding, time).map_err(|e| e.to_string())?;
+            let value = value.clamp(spec.min, spec.max);
+            if state.value.as_f64() != Some(value) {
+                bindings.push(binding);
+                values.push(pm_model::Value::Number(value));
+            }
+        }
+        if bindings.is_empty() {
+            return Ok(None);
+        }
+        model.set_many(caller, &bindings, &values, time).map(Some).map_err(|e| e.to_string())
+    }
+
     pub fn intent(
         &mut self,
         model: &mut Inspector,
@@ -3929,6 +3963,9 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Option<Request>, String> {
+        if intent["type"] == "stagger-curve" {
+            return self.stagger_curve(model, caller, intent, time);
+        }
         if intent["type"] == "vector-action" {
             return self.vector_intent(model, caller, intent, time);
         }
@@ -4661,7 +4698,11 @@ impl Properties {
             && result.is_ok()
             && let Some(layer) = model.primary()
         {
-            let focus_path = synthetic_channel.as_deref().unwrap_or(path);
+            let focus_path = if row == "content.weight" {
+                model.weight_path(layer)
+            } else {
+                synthetic_channel.as_deref().unwrap_or(path)
+            };
             self.commands
                 .push(("timeline.focusGraph".into(), vec![json!(layer), json!(focus_path)]));
         }

@@ -35,6 +35,28 @@ impl From<ExtensionId> for String {
     }
 }
 
+/// A release version as the registry accepts it (`^\d{1,6}\.\d{1,6}\.\d{1,6}$`),
+/// compared as numbers: `01.2.0` is 1.2.0, and 1.10.0 is newer than 1.9.0.
+/// Releases published with leading zeros keep working; this is the one
+/// version rule for installs, updates and publishing on this Mac (the
+/// cloud's publish check, `pm_services`' `release_version`, is the same rule).
+pub fn release_version(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let mut out = [0; 3];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+/// Whether `next` is a newer release version than `installed`.
+pub fn newer(next: &str, installed: &str) -> bool {
+    matches!((release_version(next), release_version(installed)), (Some(n), Some(i)) if n > i)
+}
+
 /// Stable profile-scoped key; never derive it from a release, panel or PID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataStoreIdentity {
@@ -77,50 +99,5 @@ impl DataStoreIdentity {
             &k[16..20],
             &k[20..32]
         ))
-    }
-}
-
-/// v1.2.0 uses a shared Chromium profile plus an app:// host, not a per-ID
-/// persist: partition. Snapshot reader ownership is first-launch/migrate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyImportPlan {
-    pub extension: ExtensionId,
-    pub origin: String,
-    pub json_storage_key: String,
-    pub snapshot_shared_profile: bool,
-    pub preserve_unknown_records: bool,
-    pub import_cookies_into_renderer: bool,
-}
-impl LegacyImportPlan {
-    pub fn v1_2_0(id: ExtensionId) -> Self {
-        let normalized = id
-            .as_str()
-            .split('-')
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
-        let slug = normalized.chars().take(20).collect::<String>();
-        let slug = slug.trim_matches('-');
-        let digest = Sha256::digest(id.as_str().as_bytes());
-        let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
-        let mut code = String::new();
-        for index in 0..26 {
-            let bit = index * 5;
-            let pair = u16::from(digest[bit / 8]) << 8 | u16::from(digest[bit / 8 + 1]);
-            code.push(alphabet[((pair >> (11 - bit % 8)) & 31) as usize] as char);
-        }
-        let host = if slug.is_empty() {
-            format!("x-{code}")
-        } else {
-            format!("x-{slug}-{code}")
-        };
-        Self {
-            json_storage_key: format!("ext.{}", id.as_str()),
-            extension: id,
-            origin: format!("app://{host}"),
-            snapshot_shared_profile: true,
-            preserve_unknown_records: true,
-            import_cookies_into_renderer: false,
-        }
     }
 }

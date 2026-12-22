@@ -114,7 +114,8 @@ pub(crate) fn scene() -> anyhow::Result<(
         ));
     }
     let opening = Instant::now();
-    let opened = pm_kernel::open_project(std::path::Path::new(&project), Default::default())?;
+    let opened =
+        pm_kernel::open_project_deferred(std::path::Path::new(&project), Default::default())?;
     let store = pm_kernel::document::DocumentStore::open(opened);
     OPEN_US.store(
         opening.elapsed().as_micros() as u64,

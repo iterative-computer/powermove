@@ -12,6 +12,7 @@ import * as protocol from "../src/protocol";
 import * as hostApi from "../src/host-api";
 import * as components from "../src/components";
 import * as memo from "../src/memo";
+import * as clock from "../src/clock";
 import * as renderer from "../src/renderer";
 import * as builtin from "../src/builtin";
 import {
@@ -206,6 +207,7 @@ const RUNTIME: Record<string, any> = {
   "powermove/host-api": hostApi,
   "powermove/components": components,
   "powermove/memo": memo,
+  "powermove/clock": clock,
   "powermove/renderer": renderer,
   // The same module namespace the shipped panels import. The linker exposes
   // every runtime export automatically, including helpers added in the future.
@@ -216,8 +218,6 @@ const hot = {
   data: {} as Record<string, Json>,
   disposers: [] as ((data: Record<string, Json>) => void)[],
 };
-
-// ---- Commands, Themes, Effects, Transitions, Layers --------------------------
 
 const commands = new Map<
   string,
@@ -305,8 +305,6 @@ const themeApi: Themes = {
   },
 };
 
-// ---- Context Menus -----------------------------------------------------------
-
 type MenuItem =
   | "-"
   | { header: string }
@@ -381,8 +379,6 @@ async function gatherMenu(location: string, ctx: Record<string, Json>) {
   }
   return JSON.stringify(out);
 }
-
-// ---- Layer 1: Toolbar, Panel Header, Menu Bar --------------------------------
 
 function contributeChrome<K, T>(
   entries: Map<K, T>,
@@ -589,8 +585,6 @@ const menuBarApi: MenuBar = {
   },
 };
 
-// ---- Layer 2: Viewer Overlays & Interactive Tools ----------------------------
-
 let overlay: { root: any; component: any; interactive: boolean } | null = null;
 let viewerFrame: Json = { x: 0, y: 0, width: 0, height: 0, scale: 1 };
 let activeToolId: string | null = null;
@@ -706,8 +700,6 @@ const toolsApi: Tools = {
   },
 };
 
-// ---- Layer 3: Composable Built-in Panel Slots --------------------------------
-
 const slotRoots = new Map<SlotId, { root: any; component: () => unknown }>();
 function slotsFor(env: { rootOptions: any }): Slots {
   const contribute = (slot: SlotId, component: () => unknown) => {
@@ -753,8 +745,6 @@ function slotsFor(env: { rootOptions: any }): Slots {
     assetsToolbar: (c) => contribute("assets.toolbar", c),
   };
 }
-
-// ---- Layer 5: Lifecycle Events, Workspace, Dialogs ---------------------------
 
 const eventListeners = new Map<
   EditorEventName,
@@ -806,8 +796,6 @@ const dialogsApi: Dialogs = {
   confirm: (opts) => platform("ext.dialogs.confirm", opts),
   alert: (opts) => platform("ext.dialogs.alert", opts),
 };
-
-// ---- Layer 6: Native Capabilities (fs, storage, net, clipboard, media, shell)
 
 const fsApi: Fs = {
   homeDir: () => platform("ext.fs.homeDir", {}),
@@ -877,8 +865,6 @@ const viewerApi: Viewer = {
   setSkimming: (state) => platform("ext.viewer.setSkimming", (state ?? {}) as Json),
 };
 
-// ---- Timeline Chrome & Clip Painter ------------------------------------------
-
 let clipPainter: ((clips: Json[]) => unknown) | null = null;
 const timelineApi: Timeline = {
   chrome(patch) {
@@ -899,8 +885,6 @@ const timelineApi: Timeline = {
     };
   },
 };
-
-// ---- Extension Mount ---------------------------------------------------------
 
 async function mountExtension(
   id: string,

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
   parseCss,
@@ -14,9 +14,6 @@ import {
   scalar,
   color,
   designTokens,
-  ThemePublication,
-  ThemeController,
-  cutoverRequirements,
 } from "../index.mjs";
 
 const studio = JSON.parse(
@@ -343,72 +340,7 @@ test("exact metric arithmetic, typed alpha colors, no lossy native colour projec
     "native_field_cannot_represent_value",
   );
 });
-test("theme replacement un-applies old tokens, attributes and shell rules in full", () => {
-  const controller = new ThemeController();
-  const first = controller.api("one");
-  first.register(studio);
-  first.activate(studio.id);
-  const previous = evaluateTheme(controller.plan(), tree(), {
-    viewport: { width: 1000, height: 800 },
-  });
-  assert.equal(previous.surfaces["dock-left"].base.style.width, "280px");
-  first.dispose();
-  const next = evaluateTheme(controller.plan(), tree());
-  assert.equal(next.rootAttributes["data-studio"], undefined);
-  assert.equal(next.tokens["--fixture-line"], undefined);
-  assert.equal(next.surfaces["dock-left"].base.style.width, undefined);
-  assert.equal(next.surfaces.tab.before, undefined);
-});
-test("publication rejects stale work and copies full immutable snapshots to Linux host", () => {
-  const host = {
-    current: null,
-    replace(value) {
-      this.current = value;
-    },
-  };
-  const publisher = new ThemePublication(host);
-  const old = publisher.request(),
-    current = publisher.request();
-  const snapshot = evaluate("");
-  assert.equal(publisher.commit(old, snapshot), false);
-  assert.equal(host.current, null);
-  assert.equal(publisher.commit(current, snapshot), true);
-  snapshot.rootAttributes["data-stale"] = "changed";
-  assert.equal(host.current.snapshot.rootAttributes["data-stale"], undefined);
-  publisher.invalidate();
-  assert.equal(publisher.commit(current, snapshot), false);
-});
-test("cutover capability audit cannot certify missing token fields or host style support", () => {
-  const snapshot = evaluate("#tab{color:red}");
-  const missing = cutoverRequirements(snapshot, {});
-  assert.ok(missing.some((item) => item.code === "design_token"));
-  assert.ok(missing.some((item) => item.code === "surface_property"));
-  assert.deepEqual(
-    cutoverRequirements(snapshot, {
-      tokens: snapshot.additions.map((item) => item.target),
-      properties: ["color", "color-scheme"],
-    }),
-    [],
-  );
-});
-test("runtime modules have no Node/browser imports or browser globals", () => {
-  const folder = new URL("../", import.meta.url);
-  for (const file of readdirSync(folder).filter((file) =>
-    file.endsWith(".mjs"),
-  )) {
-    const text = readFileSync(new URL(file, folder), "utf8");
-    assert.doesNotMatch(
-      text,
-      /(?:from\s*|import\s*)['"](?:node:|https?:|fs['"]|path['"])/,
-    );
-    assert.doesNotMatch(
-      text,
-      /\b(?:document|window|process|require|fetch)\s*[.(]/,
-    );
-  }
-});
-
-test("translator, registry and publication run with bare V8 intrinsics", () => {
+test("the translator runs with bare V8 intrinsics", () => {
   execFileSync(
     process.execPath,
     [

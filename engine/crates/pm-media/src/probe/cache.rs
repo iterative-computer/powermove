@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_ENTRIES: usize = 16;
-const MAX_BYTES: usize = 64 << 20;
+const MAX_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Version {

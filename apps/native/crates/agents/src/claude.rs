@@ -1,6 +1,6 @@
 //! Claude's stream-json and stdio control protocol. One client per CLI run.
 use crate::{
-    Access, Effects, Event, RunResult,
+    Effects, Event, RunResult,
     approvals::{Approvals, Authority, question_card},
     codex::clip,
     continuation_guard::{self, ToolEffect, TurnGuardInput},
@@ -53,6 +53,7 @@ pub struct Client {
     steered: bool,
     last_result: Option<RunResult>,
     guard_prompt: Option<String>,
+    automated: bool,
     auto_continuations: u8,
     total_auto_continuations: u8,
     wrote_in_turn: bool,
@@ -107,6 +108,7 @@ impl Client {
             steered: false,
             last_result: None,
             guard_prompt: None,
+            automated: false,
             auto_continuations: 0,
             total_auto_continuations: 0,
             wrote_in_turn: false,
@@ -119,6 +121,11 @@ impl Client {
     }
     pub fn with_guard_prompt(mut self, prompt: String) -> Self {
         self.guard_prompt = Some(prompt);
+        self
+    }
+    /// A turn the host sent on its own (a repair after failed checks).
+    pub fn automated(mut self, automated: bool) -> Self {
+        self.automated = automated;
         self
     }
     pub fn receive(&mut self, v: Value) -> Effects {
@@ -186,10 +193,11 @@ impl Client {
                     if b["type"] == "tool_result" {
                         let tool_use_id = text(b, "tool_use_id");
                         let is_error = b["is_error"] == true;
-                        if let Some((tool_name, tool_input)) = self.tool_uses.remove(&tool_use_id) {
+                        let used = self.tool_uses.remove(&tool_use_id);
+                        if let Some((tool_name, tool_input)) = &used {
                             match continuation_guard::classify_tool_call(
-                                &tool_name,
-                                &tool_input,
+                                tool_name,
+                                tool_input,
                                 b.get("content"),
                                 is_error,
                             ) {
@@ -215,6 +223,12 @@ impl Client {
                             let mut trace = json!({"kind":"tool-end","itemId":b["tool_use_id"],"isError":is_error});
                             if let Some(output) = b.get("content") {
                                 trace["output"] = json!(crate::trace::excerpt(output));
+                                if let Some((tool_name, tool_input)) = &used
+                                    && let Some(effects) =
+                                        crate::trace::effects(tool_name, tool_input, output)
+                                {
+                                    trace["effects"] = effects;
+                                }
                             }
                             e.trace(&self.run, trace);
                         }
@@ -254,6 +268,7 @@ impl Client {
                         auto_continuations: self.auto_continuations,
                         total_auto_continuations: self.total_auto_continuations,
                         brief,
+                        automated: self.automated,
                         reply: &output,
                         wrote_in_turn: self.wrote_in_turn,
                         wrote_any_turn: self.wrote_any_turn,
@@ -619,6 +634,9 @@ impl Client {
                 if let Some(subject) = crate::trace::subject(&name, &b["input"]) {
                     trace["subject"] = subject;
                 }
+                if let Some(intent) = crate::trace::script_intent(&name, &b["input"]) {
+                    trace["scriptIntent"] = json!(intent);
+                }
                 e.trace(&self.run, trace);
                 e.progress(&self.run, format!("Using {label}…"));
             }
@@ -681,113 +699,10 @@ fn respond(id: &str, response: Value, e: &mut Effects) {
     e.outgoing.push(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}));
 }
 
-/// Documented native CLI flags only. MCP configuration is passed as JSON,
-/// never via a shell. The caller supplies the same isolated runtime home.
-pub struct Options {
-    pub authority: Authority,
-    pub schema: Value,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub session: Option<String>,
-    pub mcp: Value,
-    pub extensions: Option<String>,
-    pub instructions: String,
-    pub project_tools: Vec<String>,
-    pub editor_tools: Vec<String>,
-}
-impl Options {
-    pub fn argv(&self) -> Result<Vec<String>, String> {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| !crate::valid_id(s, 200) || s.starts_with(['-', '_']))
-        {
-            return Err("Invalid Claude session id".into());
-        }
-        let mut args = vec![
-            "--print".into(),
-            "--input-format".into(),
-            "stream-json".into(),
-            "--output-format".into(),
-            "stream-json".into(),
-            "--permission-prompt-tool".into(),
-            "stdio".into(),
-            "--include-partial-messages".into(),
-            "--verbose".into(),
-            "--mcp-config".into(),
-            self.mcp.to_string(),
-            "--json-schema".into(),
-            self.schema.to_string(),
-        ];
-        if let Some(m) = &self.model {
-            args.extend(["--model".into(), m.clone()]);
-        }
-        if let Some(m) = &self.effort {
-            args.extend(["--effort".into(), m.clone()]);
-        }
-        if self.authority.access == Access::Editor {
-            args.push("--no-session-persistence".into());
-        }
-        if let Some(s) = &self.session {
-            args.extend(["--resume".into(), s.clone()]);
-        }
-        if self.authority.computer_allowed() {
-            args.extend([
-                "--dangerously-skip-permissions".into(),
-                "--tools".into(),
-                "default".into(),
-            ]);
-        } else {
-            let editor = self.authority.access == Access::Editor;
-            let mut sandbox = json!({"enabled":true,"autoAllowBashIfSandboxed":!editor,"allowUnsandboxedCommands":!editor,"failIfUnavailable":true});
-            if !editor {
-                sandbox["network"] = json!({"allowedDomains":["*"],"allowLocalBinding":true});
-            }
-            let base = if editor {
-                "Read,Glob,Grep,Skill,Agent,Task"
-            } else {
-                "Read,Glob,Grep,WebSearch,WebFetch,Skill,Agent,Task"
-            };
-            let mut allowed = vec![base.to_string()];
-            allowed.extend(if editor {
-                self.editor_tools.clone()
-            } else {
-                self.project_tools.clone()
-            });
-            args.extend([
-                "--permission-mode".into(),
-                if editor {
-                    "default".into()
-                } else if self.authority.approval == crate::ApprovalMode::Auto {
-                    "auto".into()
-                } else {
-                    "acceptEdits".into()
-                },
-                "--settings".into(),
-                json!({"sandbox":sandbox}).to_string(),
-                "--tools".into(),
-                "default".into(),
-                "--allowedTools".into(),
-                allowed.join(","),
-            ]);
-            if editor {
-                args.extend([
-                    "--disallowedTools".into(),
-                    "Bash,Monitor,PowerShell,Write,Edit,NotebookEdit".into(),
-                ]);
-            }
-        }
-        if let Some(dir) = &self.extensions {
-            args.extend(["--add-dir".into(), dir.clone()]);
-        }
-        args.extend(["--system-prompt".into(), self.instructions.clone()]);
-        Ok(args)
-    }
-}
-
 #[cfg(test)]
 mod steering_tests {
     use super::*;
+    use crate::Access;
     fn client() -> Client {
         Client::new(
             "run".into(),

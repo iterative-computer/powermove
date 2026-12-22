@@ -43,7 +43,7 @@ fn dedup_delta<T: Copy>(
 mod macos {
     use super::EventStamp;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSCursor, NSEvent, NSEventType};
+    use objc2_app_kit::{NSApplication, NSCursor, NSEvent, NSEventMask, NSEventType};
     use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
     use std::ffi::c_void;
 
@@ -189,6 +189,53 @@ mod macos {
         }
     }
 
+    pub struct HandleLock(Retained<objc2::runtime::AnyObject>);
+
+    impl HandleLock {
+        pub fn engage(motion: std::rc::Rc<super::HandleDelta>) -> Option<Self> {
+            let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
+            if !app.isActive() {
+                return None;
+            }
+            let window = app.keyWindow()?.windowNumber();
+            // Only a real handle press in this window may capture the cursor.
+            let event = app.currentEvent()?;
+            if event.r#type() != NSEventType::LeftMouseDown || event.windowNumber() != window {
+                return None;
+            }
+            let mask = NSEventMask::LeftMouseDragged;
+            // Lock in place. Warping to the viewer center contaminates the first
+            // relative movement with the distance from the original cursor.
+            // Listen before hit testing so starting over a native control works too.
+            let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+                let e = unsafe { event.as_ref() };
+                if e.windowNumber() == window {
+                    motion.push(e.deltaX(), e.deltaY());
+                }
+                event.as_ptr()
+            });
+            unsafe {
+                let monitor = NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler)?;
+                if CGAssociateMouseAndMouseCursorPosition(0) != 0 {
+                    NSEvent::removeMonitor(&monitor);
+                    return None;
+                }
+                NSCursor::hide();
+                Some(Self(monitor))
+            }
+        }
+    }
+
+    impl Drop for HandleLock {
+        fn drop(&mut self) {
+            unsafe {
+                NSEvent::removeMonitor(&self.0);
+                let _ = CGAssociateMouseAndMouseCursorPosition(1);
+                NSCursor::unhide();
+            }
+        }
+    }
+
     pub fn delta_x() -> Option<(EventStamp, f64)> {
         let ev = current_drag_event()?;
         let dx = ev.deltaX();
@@ -331,6 +378,72 @@ impl PointerLock {
 impl Drop for PointerLock {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Only native motion events add input. A repaint, a timer tick and the
+/// viewer's mouse callback can all drain it, but each delta is applied once.
+#[derive(Default)]
+struct HandleDelta(Cell<(f64, f64)>);
+
+impl HandleDelta {
+    fn push(&self, dx: f64, dy: f64) {
+        if dx.is_finite() && dy.is_finite() {
+            let (x, y) = self.0.get();
+            self.0.set((x + dx, y + dy));
+        }
+    }
+
+    fn take(&self) -> Option<(f64, f64)> {
+        let delta = self.0.take();
+        (delta != (0., 0.)).then_some(delta)
+    }
+}
+
+/// A Bézier drag owns its cursor lock. Without native capture, use the
+/// pointer position directly so normal drags work on every platform.
+pub(crate) struct HandleMotion {
+    #[cfg(all(target_os = "macos", not(test)))]
+    lock: Option<macos::HandleLock>,
+    delta: std::rc::Rc<HandleDelta>,
+    position: gpui::Point<gpui::Pixels>,
+    #[cfg(test)]
+    simulated: Cell<bool>,
+}
+
+impl HandleMotion {
+    pub(crate) fn begin(at: gpui::Point<gpui::Pixels>) -> Self {
+        let delta = std::rc::Rc::new(HandleDelta::default());
+        Self {
+            #[cfg(all(target_os = "macos", not(test)))]
+            lock: macos::HandleLock::engage(delta.clone()),
+            delta,
+            position: at,
+            #[cfg(test)]
+            simulated: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn sample(&mut self, at: gpui::Point<gpui::Pixels>) -> gpui::Point<gpui::Pixels> {
+        #[cfg(all(target_os = "macos", not(test)))]
+        let locked = self.lock.is_some();
+        #[cfg(test)]
+        let locked = self.simulated.get();
+        #[cfg(all(not(target_os = "macos"), not(test)))]
+        let locked = false;
+        if !locked {
+            return at;
+        }
+        if let Some((dx, dy)) = self.delta.take() {
+            self.position += gpui::point(gpui::px(dx as f32), gpui::px(dy as f32));
+        }
+        self.position
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_delta(&self, x: f64, y: f64) {
+        self.simulated.set(true);
+        self.delta.push(x, y);
     }
 }
 

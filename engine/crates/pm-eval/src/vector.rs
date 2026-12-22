@@ -470,13 +470,11 @@ pub fn migrate_project(
     if !comps.values().any(needs_migration) {
         return false;
     }
-    let root = Node::from_value(project.clone(), 0);
-    let open = pm_model::canonical::open_comp_id(project)
+    let root = Node::from_value_ref(project, 0);
+    let open_id = pm_model::canonical::open_comp_id(project).map(str::to_owned);
+    let open = open_id
+        .as_deref()
         .and_then(|id| crate::Comp::in_root(&root, id, 0).ok());
-    let mut evaluator = crate::Evaluator::new();
-    if let Some(engine) = expressions {
-        evaluator = evaluator.with_expressions(engine);
-    }
     let Some(comps) = project
         .as_object_mut()
         .and_then(|p| p.get_mut("comps"))
@@ -484,6 +482,11 @@ pub fn migrate_project(
     else {
         return false;
     };
+    let workers = pm_model::parallel::workers();
+    let mut evaluator = crate::Evaluator::new();
+    if let Some(engine) = expressions.clone() {
+        evaluator = evaluator.with_expressions(engine);
+    }
     for (id, comp) in comps.iter_mut() {
         if !needs_migration(comp) {
             continue;
@@ -492,7 +495,6 @@ pub fn migrate_project(
         let Ok(source) = crate::Comp::in_root(&root, id, 0) else {
             continue;
         };
-        let mut scope = Scope::new(&mut evaluator, &source, open.as_ref().unwrap_or(&source));
         let Some(layers) = comp
             .as_object_mut()
             .and_then(|c| c.get_mut("layers"))
@@ -500,71 +502,128 @@ pub fn migrate_project(
         else {
             continue;
         };
-        for (layer, before) in layers.iter_mut().zip(scope.layers()) {
-            let Some(layer) = layer.as_object_mut() else {
-                continue;
-            };
-            if let Some(d) = layer.get_mut("d").and_then(Value::as_object_mut) {
-                let original = node::member(Some(before), "d");
-                let paths = node::array(node::member(original, "paths")).unwrap_or_default();
-                let mut modifiers = Vec::new();
-                if let Some(dest) = d.get_mut("paths").and_then(Value::as_array_mut) {
-                    for (path, prior) in dest.iter_mut().zip(paths) {
-                        let Some(id) = values_id(path).map(str::to_owned) else {
-                            continue;
-                        };
-                        write_migrated_path(&mut scope, before, prior, path, &format!("g.{id}"));
-                        let Some(p) = path.get("p") else { continue };
-                        for (kind, fields) in [
-                            (
-                                "trim",
-                                [
-                                    ("trimStart", "start", 0.0),
-                                    ("trimEnd", "end", 100.0),
-                                    ("trimOffset", "offset", 0.0),
-                                ]
-                                .as_slice(),
-                            ),
-                            (
-                                "repeater",
-                                [
-                                    ("copies", "copies", 1.0),
-                                    ("repeatX", "x", 30.0),
-                                    ("repeatY", "y", 0.0),
-                                    ("repeatRotation", "rotation", 0.0),
-                                ]
-                                .as_slice(),
-                            ),
-                        ] {
-                            if let Some(mut record) = migrated_animator(p, &id, kind, fields) {
-                                if kind == "trim" {
-                                    record.insert("mode", Value::from("individually"));
-                                }
-                                modifiers.push(Value::Object(record));
+        let open_ref = open.as_ref().unwrap_or(&source);
+        let source_layers = source.layers();
+        let count = layers.len().min(source_layers.len());
+        #[cfg(not(target_arch = "wasm32"))]
+        if workers >= 2 && count >= 16 {
+            let threads = workers.min(count / 4).max(1);
+            let chunk_size = count.div_ceil(threads);
+            let expr_ref = expressions.as_ref();
+            let root_ref = &root;
+            let open_id_ref = open_id.as_deref();
+            std::thread::scope(|s| {
+                let mut layer_chunks = layers[..count].chunks_mut(chunk_size);
+                let mut before_chunks = source_layers[..count].chunks(chunk_size);
+                let first_layers = layer_chunks.next();
+                let first_before = before_chunks.next();
+                let handles: Vec<_> = layer_chunks
+                    .zip(before_chunks)
+                    .map(|(l_chunk, b_chunk)| {
+                        s.spawn(move || {
+                            let Ok(local_source) = crate::Comp::in_root(root_ref, id, 0) else {
+                                return;
+                            };
+                            let local_open = open_id_ref
+                                .and_then(|oid| crate::Comp::in_root(root_ref, oid, 0).ok());
+                            let mut ev = crate::Evaluator::new();
+                            if let Some(engine) = expr_ref {
+                                ev = ev.with_expressions(engine.clone());
                             }
-                        }
+                            let mut scope = Scope::new(
+                                &mut ev,
+                                &local_source,
+                                local_open.as_ref().unwrap_or(&local_source),
+                            );
+                            for (layer, before) in l_chunk.iter_mut().zip(b_chunk) {
+                                migrate_one_layer(&mut scope, before, layer);
+                            }
+                        })
+                    })
+                    .collect();
+                if let (Some(l_chunk), Some(b_chunk)) = (first_layers, first_before) {
+                    let mut scope = Scope::new(&mut evaluator, &source, open_ref);
+                    for (layer, before) in l_chunk.iter_mut().zip(b_chunk) {
+                        migrate_one_layer(&mut scope, before, layer);
                     }
                 }
-                if !modifiers.is_empty() && d.get("shapeAnimators").is_none() {
-                    d.insert("shapeAnimators", Value::Array(modifiers));
+                for h in handles {
+                    h.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
                 }
-            }
-            if let Some(dest) = layer.get_mut("masks").and_then(Value::as_array_mut) {
-                let original = node::array(node::member(Some(before), "masks")).unwrap_or_default();
-                for (mask, prior) in dest.iter_mut().zip(original) {
-                    let Some(id) = values_id(mask).map(str::to_owned) else {
-                        continue;
-                    };
-                    if let Some(path) = mask.as_object_mut().and_then(|m| m.get_mut("path"))
-                        && let Some(prior) = node::member(Some(prior), "path")
-                    {
-                        write_migrated_path(&mut scope, before, prior, path, &format!("mp.{id}"));
+            });
+            continue;
+        }
+        let mut scope = Scope::new(&mut evaluator, &source, open_ref);
+        for (layer, before) in layers.iter_mut().zip(source_layers) {
+            migrate_one_layer(&mut scope, before, layer);
+        }
+    }
+    true
+}
+
+fn migrate_one_layer<'d>(scope: &mut Scope<'_, 'd>, before: &'d Node, layer: &mut Value) {
+    let Some(layer) = layer.as_object_mut() else {
+        return;
+    };
+    if let Some(d) = layer.get_mut("d").and_then(Value::as_object_mut) {
+        let original = node::member(Some(before), "d");
+        let paths = node::array(node::member(original, "paths")).unwrap_or_default();
+        let mut modifiers = Vec::new();
+        if let Some(dest) = d.get_mut("paths").and_then(Value::as_array_mut) {
+            for (path, prior) in dest.iter_mut().zip(paths) {
+                let Some(id) = values_id(path).map(str::to_owned) else {
+                    continue;
+                };
+                write_migrated_path(scope, before, prior, path, &format!("g.{id}"));
+                let Some(p) = path.get("p") else { continue };
+                for (kind, fields) in [
+                    (
+                        "trim",
+                        [
+                            ("trimStart", "start", 0.0),
+                            ("trimEnd", "end", 100.0),
+                            ("trimOffset", "offset", 0.0),
+                        ]
+                        .as_slice(),
+                    ),
+                    (
+                        "repeater",
+                        [
+                            ("copies", "copies", 1.0),
+                            ("repeatX", "x", 30.0),
+                            ("repeatY", "y", 0.0),
+                            ("repeatRotation", "rotation", 0.0),
+                        ]
+                        .as_slice(),
+                    ),
+                ] {
+                    if let Some(mut record) = migrated_animator(p, &id, kind, fields) {
+                        if kind == "trim" {
+                            record.insert("mode", Value::from("individually"));
+                        }
+                        modifiers.push(Value::Object(record));
                     }
                 }
             }
         }
+        if !modifiers.is_empty() && d.get("shapeAnimators").is_none() {
+            d.insert("shapeAnimators", Value::Array(modifiers));
+        }
     }
-    true
+    if let Some(dest) = layer.get_mut("masks").and_then(Value::as_array_mut) {
+        let original = node::array(node::member(Some(before), "masks")).unwrap_or_default();
+        for (mask, prior) in dest.iter_mut().zip(original) {
+            let Some(id) = values_id(mask).map(str::to_owned) else {
+                continue;
+            };
+            if let Some(path) = mask.as_object_mut().and_then(|m| m.get_mut("path"))
+                && let Some(prior) = node::member(Some(prior), "path")
+            {
+                write_migrated_path(scope, before, prior, path, &format!("mp.{id}"));
+            }
+        }
+    }
 }
 
 fn values_id(value: &Value) -> Option<&str> {

@@ -60,6 +60,21 @@
       "cacheWrite": 2.5,
       "cacheWriteLong": 4,
       "output": 10
+    },
+    "openai/gpt-6.3-astra": {
+      "input": 8,
+      "cachedInput": 0.4,
+      "cacheWrite": 10,
+      "cacheWriteLong": 20,
+      "output": 40,
+      "long": {
+        "above": 272000,
+        "input": 16,
+        "cachedInput": 0.8,
+        "cacheWrite": 20,
+        "cacheWriteLong": 40,
+        "output": 60
+      }
     }
   }
 }

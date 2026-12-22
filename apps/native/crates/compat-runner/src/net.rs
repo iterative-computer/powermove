@@ -104,6 +104,20 @@ fn admit(url: &str, reach: Reach) -> Result<()> {
     }
 }
 
+/// Whether a redirect may go on to `next`, its `count`th hop: each hop is held
+/// to the request's own rules before it is contacted.
+fn hop(count: usize, next: &str, reach: Reach) -> Result<()> {
+    let limit = if reach == Reach::Media {
+        MEDIA_REDIRECTS
+    } else {
+        MAX_REDIRECTS
+    };
+    if count > limit {
+        return Err(Error::Host("Too many redirects".into()));
+    }
+    admit(next, reach)
+}
+
 /// Credentials set for one origin never follow a redirect to another.
 fn same_origin(a: &str, b: &str) -> bool {
     match (Url::parse(a), Url::parse(b)) {
@@ -176,16 +190,7 @@ mod system {
                 let delivery = self.ivars();
                 let mut count = delivery.redirects.lock().unwrap();
                 *count += 1;
-                let limit = if delivery.reach == Reach::Media {
-                    MEDIA_REDIRECTS
-                } else {
-                    MAX_REDIRECTS
-                };
-                let allowed = if *count > limit {
-                    Err(Error::Host("Too many redirects".into()))
-                } else {
-                    admit(&next, delivery.reach)
-                };
+                let allowed = hop(*count, &next, delivery.reach);
                 drop(count);
                 if let Err(error) = allowed {
                     *delivery.failure.lock().unwrap() = Some(error);
@@ -648,5 +653,64 @@ mod tests {
         }
         assert!(admit("https://93.184.216.34/", Reach::Public).is_ok());
         assert!(admit("http://127.0.0.1/", Reach::Open).is_ok());
+    }
+    /// A public start that redirects into this Mac or its network is refused
+    /// at that hop, before the hop is contacted.
+    #[test]
+    fn a_confined_redirect_into_a_local_address_is_refused() {
+        for next in [
+            "https://127.0.0.1/admin",
+            "https://localhost:8443/",
+            "https://10.0.0.1/",
+            "https://192.168.1.20/printer",
+            "https://169.254.169.254/latest/meta-data",
+            "http://93.184.216.34/",
+        ] {
+            let refused = hop(1, next, Reach::Public);
+            assert!(
+                matches!(&refused, Err(Error::Host(m)) if m.contains("Extensions cannot reach")),
+                "{next}: {refused:?}"
+            );
+        }
+        hop(1, "https://93.184.216.34/next", Reach::Public).unwrap();
+        assert!(hop(MAX_REDIRECTS + 1, "https://93.184.216.34/", Reach::Public).is_err());
+        // Trusted code follows a redirect anywhere.
+        hop(1, "http://127.0.0.1/", Reach::Open).unwrap();
+    }
+    /// A confined request to this Mac or a private address fails before it
+    /// connects; the same request from trusted code goes through.
+    #[test]
+    fn a_confined_request_to_a_local_address_never_connects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let request = |url: String| FetchRequest {
+            url,
+            method: "GET".into(),
+            headers: vec![],
+            body: vec![],
+            max_response_bytes: 1024,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+        for url in [
+            format!("https://127.0.0.1:{port}/"),
+            format!("http://127.0.0.1:{port}/"),
+            format!("https://localhost:{port}/"),
+            "https://10.255.255.1/".to_owned(),
+            "https://192.168.0.1/".to_owned(),
+        ] {
+            let refused = send(request(url.clone()), Reach::Public);
+            assert!(
+                matches!(&refused, Err(Error::Host(m)) if m.contains("Extensions cannot reach")),
+                "{url}: {refused:?}"
+            );
+        }
+        assert!(listener.accept().is_err(), "a refused request connected");
+        let (port, server) = serve(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        ]);
+        let reply = send(request(format!("http://127.0.0.1:{port}/")), Reach::Open).unwrap();
+        assert_eq!(reply.body, b"ok");
+        server.join().unwrap();
     }
 }

@@ -58,9 +58,10 @@ pub(crate) struct Models {
     project_catalog: Option<(u64, Catalog)>,
     transition_registry:
         Option<std::sync::Arc<BTreeMap<String, Vec<pm_kernel::state::Registration>>>>,
-    pub facts: Value,
+    pub facts: std::sync::Arc<Value>,
     pub fields: BTreeMap<String, String>,
     pub platform: Vec<(String, Value)>,
+    pub typed_platform: Vec<crate::PlatformAction>,
     /// The export the viewer last measured a 3D estimate for (size, length,
     /// revision), so the sheet asks once per change.
     pub export_estimate_key: Option<String>,
@@ -94,10 +95,6 @@ pub(crate) struct Models {
     /// The checks' worker reports here: the stamp last asked for, and the
     /// last finished check with its stamp.
     pub export_probe: std::sync::Arc<std::sync::Mutex<Probe>>,
-    /// The open composition as a value, for the sheet's 3D quality, by
-    /// document, revision and composition: converting a real project's
-    /// composition took 0.2 to 0.3 s, twice on every plan.
-    pub export_comp: Option<(String, std::sync::Arc<Value>)>,
     /// The Export sheet is open (PM-376): only then does its subscription
     /// plan the export and check the encoders, which opened audio decoders
     /// and held the panels' thread half a second on every edit and undo.
@@ -196,9 +193,10 @@ impl Models {
             project: ProjectBridge::default(),
             project_catalog: None,
             transition_registry: None,
-            facts: json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false}),
+            facts: std::sync::Arc::new(json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false})),
             fields: BTreeMap::new(),
             platform: vec![],
+            typed_platform: vec![],
             export_estimate_key: None,
             export_estimate_seen: (String::new(), 0),
             agent,
@@ -219,7 +217,6 @@ impl Models {
             originals: Default::default(),
             export_probe_stamp: String::new(),
             export_probe: Default::default(),
-            export_comp: None,
             export_open: false,
         })
     }
@@ -318,6 +315,7 @@ impl Backend {
             self.native.properties.originals = self.native.originals.clone();
         }
         let started = std::time::Instant::now();
+        self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
         model.begin_readout();
         let snapshot = self.native.properties.snapshot(model, time, playing);
@@ -449,8 +447,12 @@ impl Backend {
                     );
                     let state = self
                         .model
-                        .as_mut()
-                        .ok_or("No open project")?
+                        .get_or_insert_with(|| {
+                            pm_panel_inspector::Inspector::new(
+                                p.clone(),
+                                pm_panel_inspector::EffectClipboard::default(),
+                            )
+                        })
                         .binding_state(&binding, time)
                         .map_err(|e| format!("{e:?}"))?;
                     let value = wire(&state.value);
@@ -791,14 +793,12 @@ impl Backend {
             .map_err(|e| format!("{e:?}"))?;
         if let Some(outcome) = reply.outcome.as_mut() {
             for effect in outcome.effects.drain(..) {
-                self.native.platform.push((
-                    "project.effect".into(),
-                    serde_json::to_value(pm_panel_media::HostRequest {
+                self.native
+                    .typed_platform
+                    .push(crate::PlatformAction::Project(pm_panel_media::HostRequest {
                         owner: catalog.stamp.clone(),
                         effect,
-                    })
-                    .map_err(|e| e.to_string())?,
-                ));
+                    }));
             }
             if let Some(edit) = outcome.edit.take() {
                 let prepared = catalog
@@ -862,23 +862,10 @@ impl Backend {
         let mut snapshot = window
             .snapshot(panel, range, crate::agent_host::now_ms())
             .map_err(|e| format!("{e:?}"))?;
-        // The images, videos and sounds each reply names, for its cards.
-        let home = reply_home();
-        for item in snapshot["rows"]["items"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            let value = &mut item["value"];
-            let media: Vec<Value> = reply_media(value, &home)
-                .iter()
-                .map(
-                    |m| json!({"kind":m.kind_name(),"path":m.path,"name":m.name,"remote":m.remote}),
-                )
-                .collect();
-            if !media.is_empty() {
-                value["media"] = json!(media);
-            }
+        // A preview completing during this read must get a newer publication.
+        let sequence = link.sequence();
+        if let Some(rows) = snapshot["rows"]["items"].as_array_mut() {
+            crate::agent_media::decorate(link, active, rows, &reply_home());
         }
         // A step's media or layer, by its name in this project (v1 settles
         // "Sampling interview.mov…"): the row says what it worked on.
@@ -926,8 +913,21 @@ impl Backend {
             }
         }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
+        // What each of this thread's turns changed: its Changes card.
+        snapshot["changes"] = json!(pm_panel_agentpanel::changes::publish(
+            &self.native.facts["agentChanges"],
+            panel.project(),
+            session.conversation.values(),
+        ));
         let (connection, reason) = self.native.agent_link.connection(provider);
         let signed_out = connection == "unavailable" && self.native.agent_link.signed_out(provider);
+        // A sign-in waiting on the browser offers its page again; one that
+        // stopped says why (a download that couldn't finish, say).
+        let status = self.native.agent_link.accounts().map(|a| a.status(provider));
+        let sign_in_page = status.as_ref().is_some_and(|s| s.sign_in_url.is_some());
+        let sign_in_failure = status
+            .filter(|s| s.state == pm_agents::account::State::Disconnected)
+            .and_then(|s| s.detail);
         let finding_models = self
             .native
             .agent_link
@@ -999,7 +999,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":self.native.agent_link.sequence(),"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -1035,8 +1035,14 @@ impl Backend {
                         .and_then(pm_model::Value::as_str)
                         .map(str::to_owned)
                 };
+                let slot_manifest = e
+                    .source
+                    .get("storeHostV1")
+                    .and_then(|slot| slot.get("active"))
+                    .and_then(|active| active.get("manifest"));
                 let includes = host
                     .and_then(|h| h.get("contributes"))
+                    .or_else(|| slot_manifest.and_then(|manifest| manifest.get("contributes")))
                     .and_then(pm_model::Value::as_array)
                     .map(|kinds| {
                         kinds
@@ -1059,7 +1065,15 @@ impl Backend {
                 let about = if missing {
                     "Unavailable: its folder can't be reached.".to_owned()
                 } else {
-                    text("about").unwrap_or_default()
+                    // Before any window ran it, the admitted release says what it does.
+                    text("about")
+                        .or_else(|| {
+                            slot_manifest
+                                .and_then(|manifest| manifest.get("description"))
+                                .and_then(pm_model::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default()
                 };
                 let replaces = host
                     .and_then(|h| h.get("replaces"))
@@ -1078,17 +1092,32 @@ impl Backend {
                 } else {
                     extension_kind(&includes)
                 };
-                json!({"id":e.id,"name":text("name").unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
+                let name = extension_name(e);
+                let friendly: Vec<String> = includes
+                    .iter()
+                    .map(|kind| pm_services::surfaces::store::includes_text(std::slice::from_ref(kind)))
+                    .collect();
+                json!({"id":e.id,"name":name.unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
                     // A D11 Stop turns it off for this run, not in the saved choice.
-                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":includes,
+                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
                     "isFork":is_fork,"replaces":replaces,
+                    // From the Store: its row shows the Store's picture of it.
+                    "store":slot_manifest.is_some(),
                     "attention":attention,
+                    // Access its files ask for that the person hasn't
+                    // allowed, as the window that tried to start it said.
+                    "waiting":host
+                        .and_then(|h| h.get("health"))
+                        .filter(|h| h.get("state").and_then(pm_model::Value::as_str) == Some("needs-consent"))
+                        .and_then(|h| h.get("asks"))
+                        .and_then(pm_model::Value::as_array)
+                        .map(|asks| pm_services::surfaces::store::waiting_text(
+                            &asks.iter().filter_map(pm_model::Value::as_str).map(str::to_owned).collect::<Vec<_>>())),
                     "attentionError":(attention == Some("error")).then(|| host
                         .and_then(|h| h.get("health"))
                         .and_then(|h| h.get("error"))
                         .and_then(pm_model::Value::as_str)
-                        // `Host("…")`: the host's own wrapper, not the reason.
-                        .map(|e| e.strip_prefix("Host(\"").and_then(|e| e.strip_suffix("\")")).unwrap_or(e)))
+                        .map(pm_runtime_v8::plain_error))
                         .flatten(),"author":author.filter(|name| name != "agent"),
                     "shortcuts":[],"files":[],"variables":[],"canArchive":can_archive})
             })
@@ -1096,6 +1125,12 @@ impl Backend {
         // Like kinds together, in the order the page lists them, then by name.
         // Each row's switch is a local control: its lease only names it.
         let mut extensions = extensions;
+        // History, for the extension whose page asked for it.
+        let history = &self.native.facts["extensionHistory"];
+        if let Some(e) = extensions.iter_mut().find(|e| e["id"] == history["id"]) {
+            e["history"] = history["versions"].clone();
+            e["waiting"] = history["waiting"].clone();
+        }
         for e in &mut extensions {
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));
             let lease = self.fields(&json!([name]))?;
@@ -1164,14 +1199,19 @@ impl Backend {
                     "resolved":note.get("resolved")==Some(&pm_model::Value::Bool(true))})
             }).collect::<Vec<_>>();
             publication["memory"] =
-                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries});
+                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries,"forget":true});
+            if let Some(kept) = self.native.facts["settingsKeptNotes"].as_array() {
+                publication["memory"]["keptNotes"] = json!(kept);
+            }
         }
         // Settings › Shortcuts, General › Timeline and Storage show with or
         // without a project.
         let timeline_rows = self.timeline_rows();
+        let interface_rows = self.interface_rows();
         let storage_rows = self.storage_rows();
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(timeline_rows);
+            rows.extend(interface_rows);
             rows.extend(shortcut_rows);
             let cache_limit = rows
                 .iter()
@@ -1207,7 +1247,7 @@ impl Backend {
             if let Some(id) = row["id"].as_str() {
                 targets.insert(
                     id.to_owned(),
-                    json!({"action":row["action"],"target":target}),
+                    json!({"action":row["action"],"secondary":row["secondaryAction"],"target":target}),
                 );
             }
         }
@@ -2117,23 +2157,48 @@ impl Backend {
             .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
         self.native.export["project"] = json!({"id":p.project,"name":name,"width":width,"height":height,"hasAudio":plan.has_audio,"captionLayers":plan.captions,"hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),"duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),"summary":plan.summary,"note":plan.note});
         // A composition with 3D layers offers a per-export 3D quality; the sheet
-        // names the composition's own preset as the default choice.
-        let comp_key = format!(
-            "{}:{}:{:?}",
-            p.snapshot.doc_id,
-            p.revision(),
-            p.snapshot.open_comp()
-        );
-        if self
-            .native
-            .export_comp
+        // names the composition's own preset as the default choice. Inspect the
+        // revisioned tree directly instead of materializing and caching a full
+        // serde_json::Value copy of a multi-thousand-layer composition (~250 MB).
+        let has_3d = comp
+            .get("layers")
+            .and_then(|n| match n.kind() {
+                pm_model::NodeKind::Array(layers) => Some(layers),
+                _ => None,
+            })
+            .is_some_and(|layers| {
+                layers.iter().any(|l| {
+                    l.get("d")
+                        .and_then(|d| d.get("definition"))
+                        .and_then(|v| match v.kind() {
+                            pm_model::NodeKind::String(s) => s.as_str(),
+                            _ => None,
+                        })
+                        .is_some_and(|def| {
+                            matches!(
+                                def,
+                                "powermove.3d.object"
+                                    | "powermove.3d.light"
+                                    | "powermove.3d.camera"
+                            )
+                        })
+                })
+            });
+        let comp_stub = has_3d.then(|| {
+            let mut stub = serde_json::Map::new();
+            stub.insert(
+                "layers".into(),
+                json!([{ "d": { "definition": "powermove.3d.object" } }]),
+            );
+            if let Some(q) = comp.get("studioQuality") {
+                stub.insert("studioQuality".into(), wire(&q.to_value()));
+            }
+            Value::Object(stub)
+        });
+        if let Some((_, label)) = comp_stub
             .as_ref()
-            .is_none_or(|(key, _)| *key != comp_key)
+            .and_then(|c| pm_panel_studio3d::properties::export_quality(c, None))
         {
-            self.native.export_comp = Some((comp_key, std::sync::Arc::new(wire(&comp.to_value()))));
-        }
-        let comp_value = self.native.export_comp.as_ref().unwrap().1.clone();
-        if let Some((_, label)) = pm_panel_studio3d::properties::export_quality(&comp_value, None) {
             self.native.export["project"]["studio"] = json!({ "saved": label });
             // Which filter cleans the frames: a build without Open Image
             // Denoise uses the engine's own, and the sheet says so.
@@ -2147,7 +2212,9 @@ impl Backend {
         let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
         if let (Some(settings), Some((policy, label))) = (
             plan.settings.as_ref(),
-            pm_panel_studio3d::properties::export_quality(&comp_value, choice),
+            comp_stub
+                .as_ref()
+                .and_then(|c| pm_panel_studio3d::properties::export_quality(c, choice)),
         ) {
             let (w, h, frames) = (
                 settings.size.width,
@@ -2426,7 +2493,7 @@ impl Backend {
                 if layer.effectively_locked {
                     continue;
                 }
-                for channel in &layer.channels {
+                for channel in layer.channels() {
                     let sel: Vec<bool> = channel
                         .keys
                         .iter()
@@ -2623,6 +2690,7 @@ impl Backend {
         let value = match command {
             "panel.inspector" => {
                 self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+                self.ensure_model()?;
                 let request = self.native.properties.intent(
                     self.model.as_mut().ok_or("No open project")?,
                     self.caller,
@@ -2656,6 +2724,7 @@ impl Backend {
                         .parameter_write(handle, &args["value"], time)
                         .map(NativeCommand::Kernel);
                 }
+                self.ensure_model()?;
                 let request = self.native.properties.write(
                     self.model.as_mut().ok_or("No open project")?,
                     self.caller,
@@ -2691,38 +2760,9 @@ impl Backend {
                         return Ok(NativeCommand::Kernel(request));
                     }
                     pm_panel_viewerchrome::Effect::Host(action) => {
-                        use pm_panel_viewerchrome::{HostAction, TransportAction};
-                        let action = match action {
-                            HostAction::Transport(action) => match action {
-                                TransportAction::Seek(time) => json!({"kind":"seek","time":time}),
-                                TransportAction::Step(frames) => {
-                                    json!({"kind":"command","name":"stepFrames","args":[frames]})
-                                }
-                                TransportAction::Toggle => json!({"kind":"command","name":"play"}),
-                                TransportAction::Start => {
-                                    json!({"kind":"command","name":"gotoStart"})
-                                }
-                                TransportAction::End => json!({"kind":"command","name":"gotoEnd"}),
-                                TransportAction::WorkIn => {
-                                    json!({"kind":"command","name":"gotoWorkIn"})
-                                }
-                                TransportAction::WorkOut => {
-                                    json!({"kind":"command","name":"gotoWorkOut"})
-                                }
-                                TransportAction::Pause => json!({"kind":"pause"}),
-                            },
-                            HostAction::OpenComposition(id) => {
-                                json!({"kind":"openComposition","id":id})
-                            }
-                            HostAction::FocusGroup(id) => {
-                                json!({"kind":"focusGroup","id":id})
-                            }
-                            HostAction::Command { id, args } => {
-                                json!({"kind":"command","name":id,"args":args.iter().map(wire).collect::<Vec<_>>()})
-                            }
-                            other => json!({"kind":"unavailable","action":format!("{other:?}")}),
-                        };
-                        self.native.platform.push(("viewer.action".into(), action));
+                        self.native
+                            .typed_platform
+                            .push(crate::PlatformAction::Viewer(action));
                         Value::Null
                     }
                 }
@@ -2759,7 +2799,26 @@ impl Backend {
                         if let Some(accounts) = link.accounts()
                             && provider != pm_agents::Provider::Compatible
                         {
-                            accounts.connect(provider);
+                            // Sign In Again (a run said the sign-in expired)
+                            // asks the provider even while its runtime still
+                            // reports the old one.
+                            if action["again"] == true {
+                                accounts.sign_in_again(provider);
+                            } else {
+                                accounts.connect(provider);
+                            }
+                        }
+                        drop(state);
+                        link.touch();
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if matches!(action["type"].as_str(), Some("openSignInPage" | "cancelSignIn")) {
+                        if let Some(accounts) = link.accounts() {
+                            if action["type"] == "cancelSignIn" {
+                                accounts.cancel(provider);
+                            } else {
+                                accounts.open_sign_in(provider)?;
+                            }
                         }
                         drop(state);
                         link.touch();
@@ -2795,7 +2854,7 @@ impl Backend {
                         {
                             return Err("The attachment's thread changed.".into());
                         }
-                        let input = json!({"paths":action["paths"], "project":state.panel.project(), "thread":thread});
+                        let input = json!({"paths":action["paths"], "media":action["media"], "project":state.panel.project(), "thread":thread});
                         drop(state);
                         self.native
                             .platform
@@ -2824,6 +2883,37 @@ impl Backend {
                             .push(("agent.cut".into(), action.clone()));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
+                    if pm_panel_agentpanel::changes::Action::is_change(
+                        action["type"].as_str().unwrap_or_default(),
+                    ) {
+                        // A Changes card: the window plays, compares, undoes
+                        // or points at what the card it was shown lists.
+                        let cards = pm_panel_agentpanel::changes::publish(
+                            &self.native.facts["agentChanges"],
+                            state.panel.project(),
+                            state
+                                .panel
+                                .session(&thread)
+                                .map_err(|e| format!("{e:?}"))?
+                                .conversation
+                                .values(),
+                        );
+                        let change = pm_panel_agentpanel::changes::Action::read(action, &cards)
+                            .map_err(|e| format!("{e:?}"))?;
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.changes".into(), change.to_json()));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if action["type"] == "copy" {
+                        let text = action["text"].as_str().unwrap_or_default().to_owned();
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.copy".into(), json!({ "text": text })));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
                     if action["type"] == "openMedia" {
                         // Only a file or address one of this thread's replies
                         // (archived conversation or live active-run trace) names.
@@ -2838,14 +2928,12 @@ impl Backend {
                             .values()
                             .flat_map(prose_rows)
                             .chain(session.trace.rows.values())
-                            .flat_map(|row| reply_media(row, &home))
-                            .find(|m| m.path == path)
+                            .find_map(|row| crate::agent_media::action(
+                                row, &home, path, action["reveal"] == true, &link.files,
+                            ))
                             .ok_or("This file can't be opened from here.")?;
                         drop(state);
-                        self.native.platform.push((
-                            "agent.media".into(),
-                            json!({"path":media.path,"remote":media.remote,"reveal":action["reveal"] == true}),
-                        ));
+                        self.native.platform.push(("agent.media".into(), media));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openResultPanel" {
@@ -3061,6 +3149,7 @@ impl Backend {
                                 effect.kind,
                                 EffectKind::Send { .. }
                                     | EffectKind::Stop
+                                    | EffectKind::ResolveStall { .. }
                                     | EffectKind::Answer { .. }
                             ) =>
                         {
@@ -3076,15 +3165,30 @@ impl Backend {
                     let now = crate::agent_host::now_ms();
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
-                        EffectKind::OpenSettings(page) => Some((
-                            "agent.settings",
-                            json!({
+                        EffectKind::OpenSettings(page) => {
+                            let mut input = json!({
                                 "section": match page {
                                     SettingsPage::Account => "account",
                                     SettingsPage::Providers => "providers",
+                                    SettingsPage::Memory => "memory",
                                 }
-                            }),
-                        )),
+                            });
+                            if matches!(page, SettingsPage::Memory) {
+                                let mut seen = std::collections::BTreeSet::new();
+                                let kept: Vec<_> = args["action"]["keptNotes"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Value::as_str)
+                                    .filter(|id| {
+                                        !id.trim().is_empty() && id.len() <= 120 && seen.insert(*id)
+                                    })
+                                    .take(100)
+                                    .collect();
+                                input["keptNotes"] = json!(kept);
+                            }
+                            Some(("agent.settings", input))
+                        }
                         EffectKind::OpenSpeechSettings => {
                             Some(("agent.settings", json!({"section":"transcription"})))
                         }
@@ -3455,6 +3559,7 @@ fn profile_key(key: &str) -> bool {
             | "openProjectsIn"
             | "shareUsageData"
             | "autoDownloadUpdates"
+            | "agentUserMcpServers"
     )
 }
 
@@ -3485,18 +3590,6 @@ pub(crate) fn layer_numbers(p: &Published) -> bool {
 /// The home folder `~/` paths in replies resolve against.
 fn reply_home() -> std::path::PathBuf {
     std::env::var_os("HOME").map(Into::into).unwrap_or_default()
-}
-/// The media an agent's prose names: an assistant message, or a text step of
-/// a run's trace (one row each in the panel); none for anything else.
-fn reply_media(
-    row: &Value,
-    home: &std::path::Path,
-) -> Vec<pm_services::surfaces::agent_reply::ReplyMedia> {
-    let prose = (row["role"] == "assistant" && row["error"] != true) || row["kind"] == "text";
-    if !prose {
-        return Vec::new();
-    }
-    pm_services::surfaces::agent_reply::reply_media(row["text"].as_str().unwrap_or_default(), home)
 }
 /// Every row of a stored message that can carry agent prose.
 fn prose_rows(message: &Value) -> Vec<&Value> {
@@ -3572,6 +3665,27 @@ pub(crate) fn extension_kind(contributes: &[String]) -> &'static str {
     } else {
         "Other"
     }
+}
+/// An extension's name as people see it: as its host last read it, else,
+/// before any window ran it, the one its Store release was admitted with.
+/// `None`: neither is known (its id is all there is).
+pub fn extension_name(entry: &pm_kernel::state::ExtensionEntry) -> Option<String> {
+    let text = |value: Option<&pm_model::Value>| {
+        value
+            .and_then(pm_model::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+    };
+    text(entry.source.get("hostRecord").and_then(|h| h.get("name"))).or_else(|| {
+        text(
+            entry
+                .source
+                .get("storeHostV1")
+                .and_then(|slot| slot.get("active"))
+                .and_then(|active| active.get("manifest"))
+                .and_then(|manifest| manifest.get("name")),
+        )
+    })
 }
 /// The health the extension host already publishes. Off is a separate choice.
 pub(crate) fn extension_attention(host: Option<&pm_model::Value>) -> Option<&'static str> {

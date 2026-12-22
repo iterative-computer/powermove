@@ -1,7 +1,8 @@
 //! Window ▸ Store against a fixture Store on this Mac that follows the
 //! registry's wire contract (packages/registry/src/wire) and signs its
 //! releases with a test key, driven by clicks as a person would.
-use crate::store_window::{Page, Services, StoreWindow};
+use crate::store_window::{Load, Page, Services, StoreWindow};
+use pm_services::surfaces::store::KINDS;
 use ed25519_dalek::{Signer, SigningKey};
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
 use pm_compat_runner::store_install;
@@ -24,7 +25,12 @@ pub const GLOW_REPO: &str = "5a1c0000-0000-4000-8000-000000000001";
 pub const NOTES_REPO: &str = "5a1c0000-0000-4000-8000-000000000002";
 pub const GLOW_OLD: &str = "5a1c0000-0000-4000-8000-0000000000a1";
 pub const GLOW_NEW: &str = "5a1c0000-0000-4000-8000-0000000000a2";
+/// Soft Glow 1.2.0: served by id only, never listed, for a test that needs
+/// the original's next release after 1.1.0.
+pub const GLOW_NEXT: &str = "5a1c0000-0000-4000-8000-0000000000a3";
 pub const NOTES_ONE: &str = "5a1c0000-0000-4000-8000-0000000000b1";
+pub const TALLY_REPO: &str = "5a1c0000-0000-4000-8000-000000000003";
+pub const TALLY_ONE: &str = "5a1c0000-0000-4000-8000-0000000000c1";
 const PUBLISHER: &str = "fixture-publisher";
 const KEY_ID: &str = "fixture-key";
 const SEED: [u8; 32] = [9; 32];
@@ -47,7 +53,7 @@ type Release = (
     &'static str,
     &'static str,
 );
-const RELEASES: [Release; 3] = [
+const RELEASES: [Release; 5] = [
     (
         GLOW_OLD,
         GLOW_REPO,
@@ -72,10 +78,72 @@ const RELEASES: [Release; 3] = [
         "2.0.0",
         "2026-09-19T09:00:00Z",
     ),
+    (
+        TALLY_ONE,
+        TALLY_REPO,
+        "tally-panel",
+        "Tally",
+        "1.0.0",
+        "2026-10-20T09:00:00Z",
+    ),
+    (
+        GLOW_NEXT,
+        GLOW_REPO,
+        "soft-glow",
+        "Soft Glow",
+        "1.2.0",
+        "2026-12-01T09:00:00Z",
+    ),
 ];
+/// The extension API a release is written for: Tally is a v4 surface.
+fn api_version(release: &Release) -> u64 {
+    if release.1 == TALLY_REPO { 4 } else { 3 }
+}
+/// Tally: a v4 panel that counts clicks, offers a command, adds a null layer
+/// (an editing command, under `project:write`), and asks for the home folder,
+/// which a Store extension is refused (it needs full access). It declares the
+/// clipboard and `project:write`, which installing it grants.
+const TALLY_TSX: &str = "import { Section } from 'powermove/ui';
+import { useState } from 'powermove/hooks';
+
+let ctx: any;
+export function activate(context: any) {
+  ctx = context;
+  context.commands.register({ id: 'reset', title: 'Reset Tally' }, () => {});
+}
+
+export function view() {
+  const [count, setCount] = useState(0);
+  const [note, setNote] = useState('');
+  const findHome = () =>
+    ctx.fs.homeDir().then(setNote, (e: any) => setNote(String(e?.message ?? e)));
+  const addNull = () =>
+    ctx.workspace.runCommand('newNull').then(
+      () => setNote('Added a null layer'),
+      (e: any) => setNote(String(e?.message ?? e)),
+    );
+  return (
+    <Section title=\"Tally\">
+      <text id=\"tally:count\">{`Tallied ${count}`}</text>
+      <button id=\"tally:add\" role=\"button\" label=\"Tally\" onClick={() => setCount(count + 1)}>Tally</button>
+      <button id=\"tally:home\" role=\"button\" label=\"Find home folder\" onClick={findHome}>Find home folder</button>
+      <button id=\"tally:null\" role=\"button\" label=\"Add null layer\" onClick={addNull}>Add null layer</button>
+      <text id=\"tally:note\">{note}</text>
+    </Section>
+  );
+}
+";
 fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     let (_, _, id, name, version, _) = *release;
-    let network = release.0 == GLOW_NEW;
+    if id == "tally-panel" {
+        let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":4,
+            "entry":"index.tsx","permissions":["clipboard","project:write"]});
+        return vec![
+            ("manifest.json".into(), manifest.to_string().into_bytes()),
+            ("index.tsx".into(), TALLY_TSX.as_bytes().to_vec()),
+        ];
+    }
+    let network = release.0 == GLOW_NEW || release.0 == GLOW_NEXT;
     let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":3,
         "permissions": if network { vec!["network"] } else { Vec::new() },
         "links": if network { vec!["https://preview.example"] } else { Vec::new() }});
@@ -84,11 +152,72 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     } else {
         "export default function(api: any){api.commands.register({id:'note',label:'Add Shot Note',run(){}});}"
     };
-    vec![
+    let mut files = vec![
         ("manifest.json".into(), manifest.to_string().into_bytes()),
         ("index.ts".into(), source.as_bytes().to_vec()),
-    ]
+    ];
+    if id == "soft-glow" {
+        files.push(("shaders/glow.frag".into(), GLOW_FRAG.as_bytes().to_vec()));
+    }
+    if id == "shot-notes" {
+        files.push(("README.md".into(), NOTES_README.as_bytes().to_vec()));
+    }
+    files
 }
+/// What the listing's page reads under its table.
+const NOTES_README: &str = "# Shot Notes
+
+Notes beside every shot. They stay with the **project**, and `Add Shot Note` puts one at \
+the playhead.
+
+## Use it
+
+1. Park the playhead on a shot.
+2. Choose **Add Shot Note** from the command palette.
+3. Type, then press Return.
+   - Notes sort by timecode.
+   - An empty note removes itself.
+
+> Works best with one note a shot.
+
+### Fields
+
+| Name | Shown as | What it does |
+| --- | --- | --- |
+| Note | Text | What to remember about the shot |
+| Status | Tag | Whether it still needs work |
+
+```ts
+api.commands.register({ id: 'note', label: 'Add Shot Note' });
+```
+
+## Credits
+
+Based on the [slate notes](https://example.com/slate).
+";
+/// A shader in a folder, so the Store page's file list has one to open.
+const GLOW_FRAG: &str = "precision mediump float;
+
+uniform sampler2D u_source;
+uniform float u_amount;
+varying vec2 v_uv;
+
+// Highlights above the knee bloom outwards; the rest passes through.
+const float KNEE = 0.62;
+
+vec3 bloom(vec2 uv) {
+\tvec3 sum = vec3(0.0);
+\tfor (int i = -4; i <= 4; i++) {
+\t\tsum += max(texture2D(u_source, uv + vec2(float(i) * 0.004, 0.0)).rgb - KNEE, 0.0);
+\t}
+\treturn sum / 9.0;
+}
+
+void main() {
+\tvec4 base = texture2D(u_source, v_uv);
+\tgl_FragColor = vec4(base.rgb + bloom(v_uv) * u_amount, base.a);
+}
+";
 fn archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),
@@ -136,20 +265,81 @@ fn signed(release: &Release) -> (SignedRelease, Vec<u8>) {
         bytes,
     )
 }
+/// A release as the Store keeps it in Git: its commit (after the release
+/// before it in its listing), its tree, and its objects as `/objects`
+/// frames them.
+/// A fixture release's files and commit, as the Store serves them.
+pub fn release_files(id: &str) -> (Vec<(String, Vec<u8>)>, String) {
+    let release = RELEASES.iter().find(|r| r.0 == id).unwrap();
+    (files(release), git(release).0)
+}
+fn git(release: &Release) -> (String, String, Vec<u8>) {
+    use pm_services::surfaces::publish_tree::{self, Input, Kind};
+    let inputs: Vec<Input> = files(release)
+        .into_iter()
+        .map(|(path, bytes)| Input { path, bytes })
+        .collect();
+    let snapshot = publish_tree::snapshot(&inputs).unwrap();
+    let parent = RELEASES
+        .iter()
+        .take_while(|r| r.0 != release.0)
+        .filter(|r| r.1 == release.1)
+        .last()
+        .map(|r| git(r).0);
+    let message = format!("fixture/{} {}", release.2, release.4);
+    let commit = publish_tree::encode_commit(
+        &snapshot.tree_sha,
+        parent.as_deref(),
+        "fixture",
+        1_790_000_000,
+        &message,
+    );
+    let sha = publish_tree::hash_object(Kind::Commit, &commit);
+    let mut frames = Vec::new();
+    let all = std::iter::once((sha.clone(), Kind::Commit, commit)).chain(
+        snapshot
+            .objects
+            .into_iter()
+            .map(|o| (o.sha, o.kind, o.body)),
+    );
+    for (id, kind, body) in all {
+        let loose = publish_tree::encode_loose(kind, &body);
+        frames.extend((0..20).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
+        frames.extend((loose.len() as u32).to_be_bytes());
+        frames.extend(loose);
+    }
+    (sha, snapshot.tree_sha, frames)
+}
 fn summary(release: &Release) -> Value {
-    let size = archive(&files(release)).len();
-    json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":3,"sizeBytes":size,"fileCount":2,"yankedAt":null})
+    let files = files(release);
+    let size = archive(&files).len();
+    json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":api_version(release),"sizeBytes":size,"fileCount":files.len(),"yankedAt":null})
+}
+/// A fixture Store from before Soft Glow 1.1.0 (`serve_fixture_store`, for
+/// installing the older release on screen and then updating it).
+static BEFORE_UPDATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn released() -> impl DoubleEndedIterator<Item = &'static Release> {
+    let before = BEFORE_UPDATE.load(std::sync::atomic::Ordering::Relaxed);
+    RELEASES
+        .iter()
+        .filter(move |r| r.0 != GLOW_NEXT && !(before && r.0 == GLOW_NEW))
 }
 fn listing(repo: &str) -> Value {
-    let latest = RELEASES.iter().rev().find(|r| r.1 == repo).unwrap();
-    let (category, tagline, permissions) = if repo == GLOW_REPO {
-        (
+    let latest = released().rev().find(|r| r.1 == repo).unwrap();
+    let (category, tagline, permissions) = match repo {
+        GLOW_REPO => (
             "effects",
             "A soft bloom for highlights.",
-            json!(["network"]),
-        )
-    } else {
-        ("panels", "Notes beside every shot.", json!([]))
+            // Only 1.1.0 asks for it.
+            if latest.0 == GLOW_NEW { json!(["network"]) } else { json!([]) },
+        ),
+        TALLY_REPO => (
+            "panels",
+            "Count anything, one click at a time.",
+            json!(["clipboard", "project:write"]),
+        ),
+        _ => ("panels", "Notes beside every shot.", json!([])),
     };
     let icon_url = if repo == GLOW_REPO {
         json!(format!("/v1/store/icons/{GLOW_ICON_HASH}.png"))
@@ -165,21 +355,23 @@ fn detail(repo: &str) -> Value {
     let mut value = listing(repo);
     value["about"] = Value::Null;
     value["moderation"] = json!("none");
-    value["releases"] = RELEASES
-        .iter()
+    value["releases"] = released()
         .rev()
         .filter(|r| r.1 == repo)
         .map(|r| {
             let mut release = summary(r);
+            let (commit, tree, _) = git(r);
             release["repoId"] = json!(repo);
+            release["commitSha"] = json!(commit);
+            release["treeSha"] = json!(tree);
             release["notes"] = json!(if r.4 == "1.1.0" {
                 "Smoother falloff."
             } else {
                 "First release."
             });
-            release["manifest"] = json!({"id":r.2,"name":r.3,"version":r.4,"apiVersion":3,
-                "contributes":[if repo == GLOW_REPO {"effects"} else {"commands"}],
-                "vars":[],"permissions": if r.0 == GLOW_NEW { vec!["network"] } else { Vec::new() },"links": if r.0 == GLOW_NEW { vec!["https://preview.example"] } else { Vec::new() },"forkedFrom":null,
+            release["manifest"] = json!({"id":r.2,"name":r.3,"version":r.4,"apiVersion":api_version(r),
+                "contributes":[match repo { GLOW_REPO => "effects", TALLY_REPO => "panels", _ => "commands" }],
+                "vars":[],"permissions": match r.0 { GLOW_NEW => vec!["network"], TALLY_ONE => vec!["clipboard", "project:write"], _ => Vec::new() },"links": if r.0 == GLOW_NEW { vec!["https://preview.example"] } else { Vec::new() },"forkedFrom":null,
                 "description":"Synthetic fixture extension."});
             release
         })
@@ -204,6 +396,35 @@ pub struct Account {
     pub releases: std::collections::BTreeMap<String, Vec<Published>>,
     /// A Store that answers for one release with another's envelope and archive.
     pub replay: Option<(&'static str, &'static str)>,
+    /// A Store from before releases were served as git objects.
+    pub no_objects: bool,
+    /// The release each new listing named as its origin (`originReleaseId`).
+    pub origins: std::collections::BTreeMap<String, String>,
+    /// What a fork's first release named in `forkedFrom`: its lineage,
+    /// which every later release must name too.
+    pub lineage: std::collections::BTreeMap<String, String>,
+    /// Withdrawn releases, as `handle/slug@version`.
+    pub withdrawn: std::collections::BTreeSet<String>,
+}
+/// The manifest of an uploaded commit's tree, as the registry reads it.
+fn uploaded_manifest(a: &Account, commit: &str) -> Option<Value> {
+    let inflated = |sha: &str| -> Option<&[u8]> {
+        let object = a.objects.get(sha)?;
+        Some(&object[object.iter().position(|b| *b == 0)? + 1..])
+    };
+    let body = std::str::from_utf8(inflated(commit)?).ok()?;
+    let tree = body.lines().next()?.strip_prefix("tree ")?;
+    let mut rest = inflated(tree)?;
+    while !rest.is_empty() {
+        let nul = rest.iter().position(|b| *b == 0)?;
+        let name = &rest[rest.iter().position(|b| *b == b' ')? + 1..nul];
+        let sha: String = rest[nul + 1..nul + 21].iter().map(|b| format!("{b:02x}")).collect();
+        if name == b"manifest.json" {
+            return serde_json::from_slice(inflated(&sha)?).ok();
+        }
+        rest = &rest[nul + 21..];
+    }
+    None
 }
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -278,15 +499,26 @@ fn cloud(
             let releases = a.releases.get(coordinate)?;
             let (handle, slug) = coordinate.split_once('/')?;
             let id = |i: usize| format!("5a1c0000-0000-4000-8000-{:012x}", 0x100 + i);
-            let latest = releases.len() - 1;
-            json(json!({"repoId":"5a1c0000-0000-4000-8000-0000000000dd",
+            let withdrawn = |version: &str| a.withdrawn.contains(&format!("{coordinate}@{version}"));
+            let latest = (0..releases.len()).rev().find(|i| !withdrawn(&releases[*i].0))?;
+            // As the registry: only the owner reads the listing's head.
+            let head = (authed && a.handle.as_deref() == Some(handle))
+                .then(|| releases.last().map(|r| r.1.clone()))
+                .flatten();
+            let lineage = a.lineage.get(coordinate).and_then(|from| {
+                let (origin, version) = from.rsplit_once('@')?;
+                let (handle, slug) = origin.split_once('/')?;
+                Some(json!({"handle":handle,"slug":slug,"version":version}))
+            });
+            json(json!({"repoId":"5a1c0000-0000-4000-8000-0000000000dd","head":head,
                 "owner":{"id":"5a1c0000-0000-4000-8000-0000000000ee","handle":handle,"tombstoned":false,"verified":false},
                 "slug":slug,"name":slug,"tagline":"","category":"effects","iconUrl":null,"visibility":"public",
                 "latest":{"id":id(latest),"version":releases[latest].0,"publishedAt":"2026-11-09T00:00:00Z","apiVersion":3,"yankedAt":null},
-                "permissions":[],"installCount":0,"forkCount":0,"licence":"MIT","forkedFrom":null,
+                "permissions":[],"installCount":0,"forkCount":0,"licence":"MIT","forkedFrom":lineage,
                 "createdAt":"2026-11-09T00:00:00Z","updatedAt":"2026-11-09T00:00:00Z","about":null,"moderation":"none",
                 "releases":releases.iter().enumerate().rev().map(|(i, r)| json!({"id":id(i),"version":r.0,"commitSha":r.1,
-                    "publishedAt":"2026-11-09T00:00:00Z","yankedAt":null,"notes":null,"apiVersion":3,"manifest":{}})).collect::<Vec<_>>()}))
+                    "publishedAt":"2026-11-09T00:00:00Z","yankedAt":withdrawn(&r.0).then_some("2026-11-10T00:00:00Z"),
+                    "notes":null,"apiVersion":3,"manifest":{}})).collect::<Vec<_>>()}))
         }
         // The registry's Google page, played by the review: it answers with
         // the return link a browser would follow.
@@ -373,12 +605,15 @@ fn cloud(
                     }
                     json(json!({"ok":true}))
                 }
-                ("POST", "/v1/installs") => {
-                    a.installs.push((
-                        request["repoId"].as_str()?.to_owned(),
-                        request["releaseId"].as_str()?.to_owned(),
-                    ));
-                    Some((204, vec![]))
+                // Held to the app's API, as the Store holds every install
+                // route: it answers with the listing's count as it stands.
+                ("POST", "/v1/installs") if query.contains("api=4") => {
+                    let repo = request["repoId"].as_str()?.to_owned();
+                    let changed = !a.installs.iter().any(|(r, _)| *r == repo);
+                    a.installs.retain(|(r, _)| *r != repo);
+                    a.installs.push((repo.clone(), request["releaseId"].as_str()?.to_owned()));
+                    let count = a.installs.iter().filter(|(r, _)| *r == repo).count();
+                    json(json!({"changed":changed,"installCount":count}))
                 }
                 ("POST", "/v1/objects/missing") => {
                     let missing: Vec<&str> = request["shas"]
@@ -458,6 +693,26 @@ fn cloud(
                         return fail(422, "object_missing");
                     }
                     let version = request["version"].as_str()?.to_owned();
+                    // As the registry: a release goes on the listing's head,
+                    // and a fork's always names its lineage.
+                    let forked = uploaded_manifest(&a, &commit)
+                        .and_then(|m| m["forkedFrom"].as_str().map(str::to_owned));
+                    let head = a.releases.get(rest).and_then(|r| r.last()).map(|r| r.1.clone());
+                    if a.releases.contains_key(rest) && parent != head {
+                        return fail(409, "head_moved");
+                    }
+                    match a.lineage.get(rest) {
+                        Some(lineage) if forked.as_ref() != Some(lineage) => {
+                            return fail(422, "manifest_invalid");
+                        }
+                        _ => {}
+                    }
+                    if let Some(origin) = request["originReleaseId"].as_str() {
+                        a.origins.insert(rest.to_owned(), origin.to_owned());
+                        if let Some(from) = forked {
+                            a.lineage.insert(rest.to_owned(), from);
+                        }
+                    }
                     let releases = a.releases.entry(rest.to_owned()).or_default();
                     if releases.iter().any(|r| r.0 == version) {
                         return fail(409, "version_exists");
@@ -472,10 +727,11 @@ fn cloud(
                         "release":{"id":id,"version":version,"commitSha":commit,"treeSha":tree}}),
                     )
                 }
-                ("DELETE", p) => {
+                ("DELETE", p) if query.contains("api=4") => {
                     let repo = p.strip_prefix("/v1/installs/")?;
+                    let before = a.installs.len();
                     a.installs.retain(|(r, _)| r != repo);
-                    Some((204, vec![]))
+                    json(json!({"changed":a.installs.len() < before,"installCount":0}))
                 }
                 _ => None,
             }
@@ -486,12 +742,25 @@ fn cloud(
 fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let json = |v: Value| (200, v.to_string().into_bytes());
-    let all = [GLOW_REPO, NOTES_REPO];
+    // As the registry: an app that names no extension API runs up to 3, and
+    // is offered only what it can run.
+    let api: u64 = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "api")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(3);
+    let runs = |release: &Release| api_version(release) <= api;
+    let all: Vec<&str> = [GLOW_REPO, NOTES_REPO, TALLY_REPO]
+        .into_iter()
+        .filter(|repo| released().rev().find(|r| r.1 == *repo).is_some_and(runs))
+        .collect();
+    let listed = |repos: &[&str]| -> Vec<Value> {
+        repos.iter().filter(|r| all.contains(r)).map(|r| listing(r)).collect()
+    };
     match (method, path) {
         ("GET", "/v1/store/browse") => json(json!({"sections":[
-            {"id":"featured","title":"Featured","items":[listing(GLOW_REPO),listing(NOTES_REPO)]},
-            {"id":"new","title":"New","items":[listing(GLOW_REPO)]},
-            {"id":"panels","title":"Panels","items":[listing(NOTES_REPO)]}]})),
+            {"id":"featured","title":"Featured","items":listed(&[GLOW_REPO, NOTES_REPO, TALLY_REPO])},
+            {"id":"new","title":"New","items":listed(&[GLOW_REPO])},
+            {"id":"panels","title":"Panels","items":listed(&[NOTES_REPO, TALLY_REPO])}]})),
         ("GET", "/v1/store/extensions") => {
             let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
                 .into_owned()
@@ -526,12 +795,13 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                 .flatten()
                 .map(|item| {
                     let repo = item["repoId"].as_str().unwrap_or_default();
-                    let latest = RELEASES.iter().rev().find(|r| r.1 == repo);
-                    json!({"repoId":repo,"state":if latest.is_some() {"ok"} else {"removed"},
+                    let newest = released().rev().find(|r| r.1 == repo);
+                    let latest = newest.filter(|r| runs(r));
+                    json!({"repoId":repo,"state":if newest.is_some() {"ok"} else {"removed"},
                         "ownerPublisherId":"5a1c0000-0000-4000-8000-0000000000ff","current":{"yanked":false},
                         "latest":latest.map(|r| json!({"releaseId":r.0,"version":r.4,"treeSha":"a".repeat(40),
-                            "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"apiVersion":3})),
-                        "handle":"fixture","slug":latest.map(|r| r.2)})
+                            "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"apiVersion":api_version(r)})),
+                        "handle":"fixture","slug":newest.map(|r| r.2)})
                 })
                 .collect();
             json(json!({ "items": items }))
@@ -546,15 +816,25 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                     None => (404, br#"{"error":"not_found"}"#.to_vec()),
                 };
             }
-            let release = path
-                .strip_prefix("/v1/store/releases/")
-                .and_then(|rest| rest.split_once('/'))
-                .and_then(|(id, what)| Some((RELEASES.iter().find(|r| r.0 == id)?, what)));
+            let release = path.strip_prefix("/v1/store/releases/").and_then(|rest| {
+                let (id, what) = rest.split_once('/').unwrap_or((rest, ""));
+                Some((RELEASES.iter().find(|r| r.0 == id)?, what))
+            });
             match release {
+                // The registry's record of a release.
+                Some((r, "")) => {
+                    let (commit, tree, _) = git(r);
+                    json(
+                        json!({"id":r.0,"repoId":r.1,"version":r.4,"commitSha":commit,"treeSha":tree,
+                        "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"manifest":{"id":r.2},
+                        "handle":"fixture","slug":r.2}),
+                    )
+                }
                 Some((release, "signature")) => {
                     json(serde_json::to_value(signed(release).0).unwrap())
                 }
                 Some((release, "tar")) => (200, signed(release).1),
+                Some((release, "objects")) => (200, git(release).2),
                 _ => (404, br#"{"error":"not_found"}"#.to_vec()),
             }
         }
@@ -615,15 +895,22 @@ fn serve_delayed(port: u16, account: Arc<Mutex<Account>>, delay: Duration) -> St
                     Some((asked, served)) => path.replace(asked, served),
                     None => path.to_owned(),
                 };
-                let (status, reply) = cloud(method, path, &head, &body, &account)
-                    .unwrap_or_else(|| route(method, path, &body));
+                let no_objects = account.lock().unwrap().no_objects;
+                // The app names its API version on every Store read (`?api=4`).
+                let bare = path.split_once('?').map_or(path.as_str(), |(bare, _)| bare);
+                let (status, reply) = if no_objects && bare.ends_with("/objects") {
+                    (404, br#"{"error":"not_found"}"#.to_vec())
+                } else {
+                    cloud(method, path, &head, &body, &account)
+                        .unwrap_or_else(|| route(method, path, &body))
+                };
                 // A redirect's body is where it goes.
                 let location = if status == 302 {
                     format!("Location: {}\r\n", String::from_utf8_lossy(&reply))
                 } else {
                     String::new()
                 };
-                let kind = if path.ends_with("/tar") {
+                let kind = if bare.ends_with("/tar") {
                     "application/gzip"
                 } else {
                     "application/json"
@@ -661,6 +948,10 @@ fn serve_fixture_store() {
         .ok()
         .and_then(|ms| ms.parse().ok())
         .map_or(Duration::ZERO, Duration::from_millis);
+    BEFORE_UPDATE.store(
+        std::env::var_os("PM_FIXTURE_STORE_BEFORE_UPDATE").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let origin = serve_delayed(port, Arc::default(), delay);
     println!("--dev-store-origin {origin} --dev-store-key {}", key_spec());
     println!("emailed sign-in code: {CODE}");
@@ -714,6 +1005,17 @@ fn services(f: &Fixture, signed: bool) -> Services {
                 signed: true,
             })
         }),
+    }
+}
+/// A build without a Store key: releases install by the registry's record.
+fn registry(f: &Fixture) -> Services {
+    Services {
+        source: Some(Arc::new(store_install::Source {
+            origin: f.origin,
+            trust: TrustStore::default(),
+            signed: false,
+        })),
+        ..services(f, true)
     }
 }
 struct NoVault;
@@ -807,6 +1109,69 @@ fn ready<T>(load: &crate::store_window::Load<T>) -> bool {
     matches!(load, crate::store_window::Load::Ready(_))
 }
 
+/// Waits for a worker's answer to put `selector` on screen.
+fn shown(cx: &mut VisualTestContext, selector: &'static str) {
+    let start = Instant::now();
+    while {
+        cx.run_until_parked();
+        cx.debug_bounds(selector).is_none()
+    } {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{selector} never showed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[::core::prelude::v1::test]
+fn store_source_browses_folders_and_opens_files_in_the_page() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    settle(&view, cx, "files ahead", |v| v.source_ready());
+    // A release without a README has its listing's About.
+    assert!(cx.debug_bounds("store-about").is_some());
+    assert!(cx.debug_bounds("store-readme").is_none());
+    assert!(cx.debug_bounds("store-api").is_some());
+
+    // Read 3 Files: the facts and About give way to the tree, open on the
+    // release's entry file.
+    click(cx, "store-source-toggle");
+    shown(cx, "store-code-lines");
+    assert!(cx.debug_bounds("store-source-toggle").is_none());
+    assert!(cx.debug_bounds("store-about").is_none());
+    let bounds = |cx: &mut VisualTestContext, id| cx.debug_bounds(id);
+    let folder = bounds(cx, "store-folder-shaders").unwrap();
+    let nested = bounds(cx, "store-file-2").unwrap();
+    let file = bounds(cx, "store-file-1").expect("index.ts");
+    assert!(folder.top() < nested.top() && nested.top() < file.top());
+
+    // A folder closes over its files and opens again; the text stays.
+    click(cx, "store-folder-shaders");
+    assert!(cx.debug_bounds("store-file-2").is_none());
+    assert!(cx.debug_bounds("store-code").is_some());
+    click(cx, "store-folder-shaders");
+    click(cx, "store-file-2");
+    shown(cx, "store-code-lines");
+
+    // Details: the facts and About return.
+    click(cx, "store-source-back");
+    assert!(cx.debug_bounds("store-source-toggle").is_some());
+    assert!(cx.debug_bounds("store-code").is_none());
+    assert!(cx.debug_bounds("store-about").is_some());
+
+    // One with a README shows that, not About.
+    click(cx, "store-back");
+    shown(cx, "store-row-shot-notes");
+    click(cx, "store-row-shot-notes");
+    shown(cx, "store-readme");
+    assert!(cx.debug_bounds("store-about").is_none());
+}
+
 #[::core::prelude::v1::test]
 fn slow_detail_keeps_its_page_shape_and_stale_replies_cannot_replace_it() {
     let f = Fixture {
@@ -846,19 +1211,7 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
     settle(&view, cx, "detail", |v| {
         v.detail.as_ref().is_some_and(|(_, load)| ready(load))
     });
-    let info = cx.debug_bounds("store-trust-info").expect("trust info");
-    assert!(cx.debug_bounds("store-trust-popover").is_none());
-    cx.simulate_mouse_move(info.center(), None, Modifiers::default());
-    cx.run_until_parked();
-    let popover = cx
-        .debug_bounds("store-trust-popover")
-        .expect("permission popover");
-    assert!(popover.top() >= info.bottom());
-    assert!(popover.left() < info.left());
-    let back = cx.debug_bounds("store-back").expect("breadcrumb");
-    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("store-trust-popover").is_none());
+    assert!(cx.debug_bounds("store-trust-info").is_some());
     // Version history shows every release, newest first.
     click(cx, "store-version-history");
     assert!(cx.debug_bounds("store-version-1.1.0").is_some());
@@ -870,9 +1223,20 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
         v.action(detail)
     });
     assert_eq!(action.label(), "Install");
+    // Final review 2: it asks for network, and with no alert to ask in,
+    // nothing installs.
+    crate::store_window::consent_answer::set(None);
+    click(cx, "store-action");
+    settle(&view, cx, "unasked", |v| v.message.is_some());
+    assert!(
+        view.read_with(cx, |v, _| v.message.clone())
+            .is_some_and(|m| m.contains("couldn’t ask you"))
+    );
+    assert!(!f.profile.path().join("extensions/soft-glow").exists());
+    crate::store_window::consent_answer::set(Some(true));
     click(cx, "store-action");
     settle(&view, cx, "install", |v| {
-        v.busy.is_none() && v.message.is_some()
+        v.busy.is_none() && v.message.as_deref().is_some_and(|m| m.contains("installed"))
     });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
@@ -900,23 +1264,234 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
     assert!(view.read_with(cx, |v, _| v.detail.is_none()));
 }
 
+/// A v4 extension shared through the Store: installed with a click, it runs
+/// in its confined helper and its panel is drawn from the surface it commits,
+/// as a local one's is; what it calls passes its grants first.
+#[::core::prelude::v1::test]
+fn a_v4_extension_installs_from_the_store_and_runs_confined() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| {
+        ready(&v.shelves) && ready(&v.library)
+    });
+    click(cx, "store-row-tally-panel");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    crate::store_window::consent_answer::set(Some(true));
+    click(cx, "store-action");
+    settle(&view, cx, "install", |v| {
+        v.busy.is_none() && v.message.is_some()
+    });
+    assert_eq!(
+        view.read_with(cx, |v, _| v.message.clone()).as_deref(),
+        Some("Tally is installed.")
+    );
+    let found = pm_compat_runner::discovery::scan(&[f.profile.path().join("extensions")]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].store.as_ref().unwrap()["releaseId"], TALLY_ONE);
+
+    // A window on this profile: the extension host compiles it as a confined
+    // surface, and the panel host mounts it with its grants.
+    let actor = pm_kernel::KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(r##"{"id":"tally","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[],"fx":[]}"##).unwrap();
+    kernel
+        .open("tally", pm_kernel::OpenSource::Untitled(project))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let host = pm_compat_runner::host::ExtensionHost::start(pm_compat_runner::host::HostConfig {
+        kernel: kernel.clone(),
+        project: "tally".into(),
+        roots: crate::extensions::roots(f.profile.path()),
+        cache: f.profile.path().join("extension-cache"),
+        owner: None,
+        text: None,
+        frames: None,
+        rasters: None,
+        clipboard: None,
+        vars: None,
+        wake: Arc::new(|| {}),
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let surface = loop {
+        if let Some(surface) = host
+            .surfaces()
+            .into_iter()
+            .find(|s| s["id"] == "tally-panel")
+        {
+            break surface;
+        }
+        assert!(Instant::now() < deadline, "{:?}", host.records());
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(surface["graph"]["confined"], true);
+    // Installing from the page that listed its permissions granted them.
+    let admit = host.store_admission()("tally-panel").unwrap();
+    admit("platform.enqueue/ext.clipboard.writeText").unwrap();
+    admit("platform.enqueue/ext.workspace.runCommand").unwrap();
+    assert!(admit("platform.enqueue/ext.net.fetch").is_err());
+    let mut panels = pm_builtins::Builtins::new(kernel.clone(), "tally", || {}).unwrap();
+    panels.confine_store(host.store_admission());
+    let finish = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                return result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "the extension did not answer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    finish(
+        panels
+            .mount_extension("tally-panel", &surface["graph"], None)
+            .unwrap(),
+    );
+    let until = |panels: &mut pm_builtins::Builtins, wanted: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = panels.take_publications().into_iter().rev().find(|p| {
+                p.surface
+                    .nodes()
+                    .values()
+                    .any(|node| node.text.contains(wanted))
+            });
+            if let Some(found) = found {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{wanted}: {:?}",
+                panels.take_errors()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let press = |panels: &pm_builtins::Builtins, p: &pm_builtins::Publication, id: &str| {
+        let node = p
+            .surface
+            .nodes()
+            .values()
+            .find(|node| node.props.get("id") == Some(&json!(id)))
+            .unwrap()
+            .id;
+        let event = "click";
+        finish(
+            panels
+                .event(
+                    "tally-panel",
+                    p.generation,
+                    p.surface.revision(),
+                    node,
+                    event,
+                    Default::default(),
+                )
+                .unwrap(),
+        );
+    };
+    let shown = until(&mut panels, "Tallied 0");
+    let (_, commands) = panels.commands_since(0).unwrap();
+    assert_eq!(commands[0]["title"], "Reset Tally");
+    press(&panels, &shown, "tally:add");
+    let counted = until(&mut panels, "Tallied 1");
+    // An editing command runs under the granted project:write.
+    press(&panels, &counted, "tally:null");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let request = loop {
+        if let Some(found) = panels
+            .take_platform_requests()
+            .into_iter()
+            .find(|r| r.operation == "ext.workspace.runCommand")
+        {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(request.input["name"], "newNull");
+    // The home folder is outside what a Store extension can reach.
+    press(&panels, &counted, "tally:home");
+    // The panel shows one plain sentence, never the host's error chain.
+    let refused = "Tally needs full access to do this.";
+    let shown = until(&mut panels, refused);
+    let texts: Vec<_> = shown.surface.nodes().values().map(|n| &n.text).collect();
+    assert!(texts.iter().any(|text| *text == refused), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.contains("Host(")),
+        "{texts:?}"
+    );
+    panels.unmount_extension("tally-panel");
+    panels.close();
+    drop(host);
+    actor.shutdown();
+}
+
 #[::core::prelude::v1::test]
 fn kinds_and_search_narrow_the_catalog() {
     let f = fixture();
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
     settle(&view, cx, "storefront", |v| ready(&v.shelves));
-    click(cx, "store-filter-panels");
+    // The kind is the header's text action, a menu (as Home's sort).
+    assert!(cx.debug_bounds("store-kind").is_some());
+    assert!(cx.debug_bounds("store-sort").is_some());
+    let panels = KINDS.iter().position(|(kind, _)| *kind == "panels");
+    view.update(cx, |v, cx| v.set_kind_filter(panels, cx));
     settle(&view, cx, "panels", |v| {
-        v.page == Page::Extensions && cx_rows(v) == ["shot-notes"]
+        v.page == Page::Extensions && cx_rows(v) == ["shot-notes", "tally-panel"]
     });
-    click(cx, "store-filter-all");
+    view.update(cx, |v, cx| v.set_kind_filter(None, cx));
     assert_eq!(view.read_with(cx, |v, _| v.page), Page::Extensions);
     view.update(cx, |v, cx| v.set_query("glow", cx));
     settle(&view, cx, "search", |v| cx_rows(v) == ["soft-glow"]);
     assert!(cx.debug_bounds("store-row-soft-glow").is_some());
     view.update(cx, |v, cx| v.set_query("nothing like it", cx));
     settle(&view, cx, "no results", |v| cx_rows(v).is_empty());
+}
+/// The Store's count after an install or uninstall shows at once in every
+/// copy of its listing, not after the cached pages expire: the count it
+/// answered with, never one added here (an update, or a report the Store
+/// had already, counts nothing).
+#[::core::prelude::v1::test]
+fn a_counted_install_shows_at_once() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves));
+    let counts = |v: &StoreWindow, repo: &str| -> Vec<u64> {
+        let Load::Ready(shelves) = &v.shelves else { return vec![] };
+        shelves
+            .iter()
+            .flat_map(|s| &s.listings)
+            .filter(|l| l.repo_id == repo)
+            .map(|l| l.install_count)
+            .collect()
+    };
+    let (repo, before) = view.read_with(cx, |v, _| {
+        let Load::Ready(shelves) = &v.shelves else { unreachable!() };
+        let listing = &shelves[0].listings[0];
+        (listing.repo_id.clone(), counts(v, &listing.repo_id))
+    });
+    assert!(!before.is_empty());
+    // The count the Store answered with, as it is: never one added here.
+    for _ in 0..2 {
+        view.update(cx, |v, _| v.counted(&repo, 7));
+    }
+    let after = view.read_with(cx, |v, _| counts(v, &repo));
+    assert_eq!(after, vec![7; before.len()]);
+    // Its page, too: the count there is the page's own copy.
+    let glow = pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+    view.update(cx, |v, cx| v.open_detail(glow, cx));
+    settle(&view, cx, "detail", |v| v.detail.as_ref().is_some_and(|d| ready(&d.1)));
+    let page = |v: &StoreWindow| match &v.detail {
+        Some((_, Load::Ready(detail))) => detail.listing.install_count,
+        _ => unreachable!(),
+    };
+    view.update(cx, |v, _| v.counted(GLOW_REPO, 2));
+    assert_eq!(view.read_with(cx, |v, _| page(v)), 2);
 }
 fn cx_rows(v: &StoreWindow) -> Vec<String> {
     v.rows_for_tests()
@@ -938,6 +1513,8 @@ fn library_shows_an_update_notice_and_updates_then_uninstall_archives() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -983,6 +1560,177 @@ fn library_shows_an_update_notice_and_updates_then_uninstall_archives() {
     );
 }
 
+/// An update through the Store's git objects merges edits made on this Mac,
+/// and the message line says what became of them.
+fn update_with_an_edit(edit: (&str, &str), said: &str, then: impl FnOnce(&std::path::Path)) {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = registry(&f).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    let release = Some(git(&RELEASES[0]).0);
+    let named = |id: Option<pm_ext_history::ObjectId>| id.map(|id| id.to_string());
+    assert_eq!(named(history.head(&key).unwrap().map(|v| v.id)), release);
+    assert_eq!(named(history.tag(&key, "1.0.0").unwrap()), release);
+    let folder = profile.join("extensions/soft-glow");
+    std::fs::write(folder.join(edit.0), edit.1).unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, registry(&f));
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
+    settle(&view, cx, "update notice", |v| {
+        matches!(&v.library, crate::store_window::Load::Ready(items)
+            if items.len() == 1 && items[0].update.as_ref().is_some_and(|u| u.0 == "1.1.0"))
+    });
+    click(cx, "store-update-soft-glow");
+    settle(&view, cx, "update", |v| {
+        v.busy.is_none() && v.message.is_some()
+    });
+    assert_eq!(
+        view.read_with(cx, |v, _| v.message.clone()).as_deref(),
+        Some(said)
+    );
+    // Edits that clashed are a click away, in the extension's History.
+    if said.contains("History") {
+        shown(cx, "store-show-history");
+    } else {
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("store-show-history").is_none());
+    }
+    let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+    assert!(manifest.contains("1.1.0"), "{manifest}");
+    assert_eq!(
+        named(history.remote_head(&key).unwrap()),
+        Some(git(&RELEASES[1]).0)
+    );
+    then(&folder);
+}
+
+#[::core::prelude::v1::test]
+fn an_update_keeps_an_edit_that_fits_the_new_release_and_says_so() {
+    let edited = GLOW_FRAG.replace("KNEE = 0.62", "KNEE = 0.5");
+    update_with_an_edit(
+        ("shaders/glow.frag", &edited),
+        "Soft Glow is updated, and your edits are kept.",
+        |folder| {
+            assert_eq!(
+                std::fs::read_to_string(folder.join("shaders/glow.frag")).unwrap(),
+                edited
+            );
+        },
+    );
+}
+
+#[::core::prelude::v1::test]
+fn a_clashing_edit_installs_the_update_and_says_where_the_edit_is() {
+    update_with_an_edit(
+        (
+            "manifest.json",
+            r#"{"id":"soft-glow","name":"Soft Glow","version":"1.0.0","apiVersion":3,"description":"Mine"}"#,
+        ),
+        "Soft Glow is updated. Your edits to manifest.json clashed with it, so they’re in History, one version back.",
+        |folder| {
+            let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+            assert!(!manifest.contains("Mine"));
+        },
+    );
+}
+
+#[::core::prelude::v1::test]
+fn a_store_without_release_objects_still_installs_from_its_archive() {
+    let account = Arc::new(Mutex::new(Account {
+        no_objects: true,
+        ..Account::default()
+    }));
+    let f = fixture_with(account);
+    let profile = f.profile.path().canonicalize().unwrap();
+    let installed = store_install::install_from(
+        &registry(&f).source.unwrap(),
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_NEW,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.1.0",
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
+        },
+    )
+    .unwrap();
+    assert_eq!(installed.id, "soft-glow");
+    assert!(
+        profile
+            .join("extensions/soft-glow/shaders/glow.frag")
+            .is_file()
+    );
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    assert_eq!(history.remote_head(&key).unwrap(), None);
+
+    // Its page still shows the release's files: this Mac's history has them.
+    let mut cx = TestAppContext::single();
+    let (_view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    click(cx, "store-source-toggle");
+    shown(cx, "store-folder-shaders");
+}
+
+/// The files are fetched when the listing opens, so reading them shows them
+/// at once.
+#[::core::prelude::v1::test]
+fn a_listings_files_are_ready_before_they_are_asked_for() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    settle(&view, cx, "files ahead", |v| v.source_ready());
+    assert!(cx.debug_bounds("store-folder-shaders").is_none());
+    click(cx, "store-source-toggle");
+    assert!(cx.debug_bounds("store-folder-shaders").is_some());
+    // Two highlights in the tree never touch.
+    let upper = cx.debug_bounds("store-folder-shaders").unwrap();
+    let lower = cx.debug_bounds("store-file-2").unwrap();
+    assert!(lower.top() - upper.bottom() >= gpui::px(1.));
+}
+
+/// A release not installed here, on a Store that doesn't send git objects,
+/// still shows its files: read from its archive, held to the registry's
+/// record of it.
+#[::core::prelude::v1::test]
+fn a_release_on_a_store_without_objects_shows_its_files_from_its_archive() {
+    let f = fixture_with(Arc::new(Mutex::new(Account {
+        no_objects: true,
+        ..Account::default()
+    })));
+    let mut cx = TestAppContext::single();
+    let (_view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    click(cx, "store-source-toggle");
+    shown(cx, "store-folder-shaders");
+}
+
 /// PM-435: a Library card that just runs has its switch in the corner and
 /// turns the extension off and on without uninstalling it; its "…" menu has
 /// v1.2.0's rest (Check for Updates, Show in Finder, Uninstall…).
@@ -1001,6 +1749,8 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1035,6 +1785,8 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         .map(|r| r.0)
         .collect();
     assert_eq!(rows[0], "Check for Updates", "{rows:?}");
+    // Edited here, it can be published as the person's own version.
+    assert_eq!(rows[1], "Publish Your Version…", "{rows:?}");
     assert_eq!(rows[rows.len() - 2..], ["", "Uninstall…"], "{rows:?}");
     assert!(
         !rows.iter().any(|r| r.starts_with("Turn")),
@@ -1045,6 +1797,149 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         "closed unchosen"
     );
     assert!(running(&f));
+}
+
+/// An install that couldn't start says so where it's listed, in plain
+/// words, with the way to its details; and Made by You reads this Mac again
+/// each time it's shown.
+#[::core::prelude::v1::test]
+fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let health = |record: &str| {
+        use pm_compat_runner::StoreAuthority;
+        let kernel = f.kernel.as_ref();
+        let mut entry = kernel.state().extensions["soft-glow"].clone();
+        if let Some(source) = entry.source.as_object_mut() {
+            source.insert("hostRecord", pm_model::json::parse(record).unwrap());
+        }
+        kernel
+            .transact(pm_kernel::state::StateTransaction {
+                ops: vec![pm_kernel::state::StateOp::Extension(entry)],
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    health(
+        r#"{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Store registration backend not attached for this kind\\\")\")"}}"#,
+    );
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-details-soft-glow");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.start_problem("soft-glow")).as_deref(),
+        Some("It uses something Store extensions can’t do yet.")
+    );
+    // Files that don't build say so in plain words; the compiler's are for
+    // the log.
+    health(r#"{"health":{"state":"build-error","error":"index.ts:3:4: ERROR: Expected \";\" but found \"}\""}}"#);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.start_problem("soft-glow")).as_deref(),
+        Some("Its code couldn’t be built, so it can’t start.")
+    );
+    // Made by You: a folder added since the window opened is listed when
+    // the page is shown again.
+    let folder = profile.join("extensions/made-later");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"made-later","name":"Made Later","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
+    settle(&view, cx, "made by you", |v| {
+        v.yours.iter().any(|item| item.id == "made-later")
+    });
+    shown(cx, "store-yours-made-later");
+    // What an action said floats over the page's foot: nothing under it moves.
+    let before = cx.debug_bounds("store-yours-made-later").unwrap();
+    view.update(cx, |v, cx| {
+        v.message = Some("Made Later is ready in Made by You.".into());
+        cx.notify();
+    });
+    shown(cx, "store-message");
+    assert_eq!(cx.debug_bounds("store-yours-made-later").unwrap(), before);
+    // Back from a page opened over Made by You reads this Mac again too.
+    let glow = pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+    view.update(cx, |v, cx| v.open_detail(glow, cx));
+    let folder = profile.join("extensions/made-on-back");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"made-on-back","name":"Made On Back","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    view.update(cx, |v, cx| v.back(cx));
+    settle(&view, cx, "made by you after back", |v| {
+        v.yours.iter().any(|item| item.id == "made-on-back")
+    });
+}
+
+/// Hand run D: an install whose files ask for access the person hasn't
+/// allowed (an edit here) says it waits for their OK, with Allow…; allowed,
+/// it is listed as any other.
+#[::core::prelude::v1::test]
+fn an_install_waiting_on_the_persons_ok_says_so_with_allow() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let manifest_path = profile.join("extensions/soft-glow/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["permissions"] = json!(["clipboard"]);
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-allow-soft-glow");
+    assert_eq!(
+        pm_services::surfaces::store::waiting_text(&["clipboard".into()]),
+        "Waiting for your OK to use the clipboard"
+    );
+    assert_eq!(
+        crate::store_window::waiting_words("Soft Glow", &["clipboard".into()]).0,
+        "Allow Soft Glow to use the clipboard?"
+    );
+    store_install::allow_waiting(f.kernel.as_ref(), &profile, "soft-glow", &["clipboard".into()]).unwrap();
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    settle(&view, cx, "allowed", |v| {
+        matches!(&v.library, crate::store_window::Load::Ready(items)
+            if items.iter().any(|item| item.id == "soft-glow" && item.waiting.is_empty()))
+    });
+    assert!(cx.debug_bounds("store-allow-soft-glow").is_none());
 }
 
 /// PM-503: Turn Off / Turn On (the card menu's rows, the switch) never waits
@@ -1082,6 +1977,8 @@ fn turning_an_extension_off_never_waits_on_the_kernel_where_it_is_asked() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1127,6 +2024,8 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1146,7 +2045,7 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
     });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
-        Some("This release isn't the one the Store page offered, so it wasn't installed.")
+        Some("Couldn’t update Soft Glow. This release isn't the one the Store page offered, so it wasn't installed.")
     );
     assert!(!profile.join("extensions/.archive").exists());
     let manifest =
@@ -1212,6 +2111,8 @@ fn capture_utility_store() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1289,7 +2190,7 @@ fn offline_store_and_catalog_retry_without_exposing_transport_details() {
     blocked.store(false, Ordering::SeqCst);
     click(cx, "store-retry");
     settle(&view, cx, "retried catalog", |v| {
-        cx_rows(v) == ["shot-notes"]
+        cx_rows(v) == ["shot-notes", "tally-panel"]
     });
 }
 
@@ -1383,8 +2284,13 @@ fn the_storefront_last_seen_draws_at_once_and_stays_up_offline() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(cx.debug_bounds("store-retry").is_none());
+    // The storefront stays; the one offline state with Try Again leads the
+    // list, seen without scrolling (hand run 2: it sat under the last row).
+    shown(cx, "store-retry");
     assert_eq!(view.read_with(cx, |v, _| shelf_titles(v)), Some(seen));
+    if let Some(row) = cx.debug_bounds("store-row-soft-glow") {
+        assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+    }
 }
 
 /// What the Store installed here is listed before the Store has answered
@@ -1404,6 +2310,8 @@ fn the_library_lists_installs_before_the_store_answers() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1455,10 +2363,6 @@ fn a_made_extension_with_a_broken_manifest_says_why() {
     assert_eq!(made.len(), 1);
     let why = made[0].broken.clone().expect("listed as broken");
     assert!(why.contains("author") && why.contains("\"user\""), "{why}");
-    assert_eq!(
-        crate::store_window::broken_status(&why),
-        "Author is invalid. Open Details."
-    );
 }
 
 #[::core::prelude::v1::test]
@@ -1501,23 +2405,6 @@ fn words_a_manifest_lists_each_invalid_field() {
     .unwrap();
     let made = crate::store_window::yours(profile.path());
     let issues = made[0].broken.as_deref().expect("listed as broken");
-    use crate::store_window::broken_status;
-    assert_eq!(
-        broken_status(issues),
-        "Name is missing or invalid. Open Details."
-    );
-    assert_eq!(
-        broken_status(r#"invalid "displayName""#),
-        "Name is missing or invalid. Open Details."
-    );
-    assert_eq!(
-        broken_status(r#"invalid "version" (x.y.z)"#),
-        "Version is missing or invalid. Open Details."
-    );
-    assert_eq!(
-        broken_status("unexpected end of input"),
-        "This extension needs a fix. Open Details."
-    );
     assert_eq!(issues.lines().count(), 3);
     for field in ["name", "version", "author"] {
         assert!(issues.contains(&format!("\"{field}\"")), "{issues}");
@@ -1582,6 +2469,7 @@ fn words_publish_with_no_account_service_has_no_dead_sign_in_button() {
 #[::core::prelude::v1::test]
 fn store_window_populates_listing_detail_and_library_sizes() {
     let f = fixture();
+    crate::store_window::consent_answer::set(Some(true));
     let folder = f.profile.path().join("extensions/made-here");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -1656,7 +2544,7 @@ fn yours_reads_published_coordinate_from_provenance() {
 }
 
 #[::core::prelude::v1::test]
-fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
+fn an_extension_made_here_with_the_same_id_is_not_the_listing_and_blocks_install() {
     let f = fixture();
     let folder = f.profile.path().join("extensions/soft-glow");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1684,17 +2572,14 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
         };
         v.action(detail)
     });
-    assert_eq!(
-        action,
-        pm_services::surfaces::store::DetailAction::Installed
-    );
-    assert!(!action.enabled());
+    // Only sharing the id, it isn't this listing: not "Installed".
+    assert_eq!(action, pm_services::surfaces::store::DetailAction::Install);
     assert!(
         cx.debug_bounds("store-detail-more").is_none(),
         "local extensions must not expose Store Uninstall"
     );
 
-    // Clicking the disabled Installed button must not start an install or overwrite local files.
+    // Get says why it can't install, and never overwrites the local files.
     click(cx, "store-action");
     assert!(view.read_with(cx, |v, _| v.busy.is_none()));
     assert_eq!(
@@ -1711,6 +2596,10 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
                 extension: "soft-glow".into(),
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
+                declared: Some(vec![]),
+                approved: vec![],
+                handle: None,
+                replace: false,
             },
             cx,
         );
@@ -1719,9 +2608,9 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
     let message = view
         .read_with(cx, |v, _| v.message.clone())
         .unwrap_or_default();
-    assert!(
-        message.contains("already installed locally"),
-        "expected local-install refusal, got: {message}"
+    assert_eq!(
+        message,
+        "Soft Glow can’t be installed beside the Soft Glow you made on this Mac. Delete yours in Settings › Extensions first."
     );
 }
 
@@ -1740,6 +2629,8 @@ fn already_installed_store_extension_blocks_reinstall() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1778,6 +2669,10 @@ fn already_installed_store_extension_blocks_reinstall() {
                 extension: "soft-glow".into(),
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
+                declared: Some(vec![]),
+                approved: vec![],
+                handle: None,
+                replace: false,
             },
             cx,
         );
@@ -1835,6 +2730,30 @@ fn store_window_fetches_and_caches_listing_icons_and_omits_new_shelf() {
     });
 }
 
+const SOURCE_SAMPLE: &str = r##"import { defineEffect, type Params } from "@powermove/api";
+import frag from "./shaders/glow.frag";
+
+/** How far the glow spreads, in pixels. */
+const MAX_RADIUS = 128;
+
+interface GlowParams extends Params {
+  radius: number;
+  tint?: string;
+}
+
+// One pass: blur what's bright, then add it back.
+export default defineEffect<GlowParams>({
+  id: "soft-glow",
+  name: "Soft Glow",
+  params: { radius: { type: "number", default: 24, max: MAX_RADIUS } },
+  async render(ctx, { radius, tint = "#ffffff" }) {
+    const pass = await ctx.shader(frag);
+    if (radius <= 0 || !pass) return null;
+    return pass.draw({ u_radius: Math.min(radius, MAX_RADIUS), tint: `${tint}ff` });
+  },
+});
+"##;
+
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_store_redesign() {
@@ -1855,6 +2774,8 @@ fn capture_store_redesign() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1893,11 +2814,6 @@ fn capture_store_redesign() {
     });
     for (name, hover, owner) in [
         ("store-redesign-detail", None, false),
-        (
-            "store-redesign-sandbox-info",
-            Some("store-trust-info"),
-            false,
-        ),
         ("store-redesign-owner", None, true),
     ] {
         capture_with_hover(name, hover, |_, cx| {
@@ -1916,16 +2832,64 @@ fn capture_store_redesign() {
         });
     }
 
-    for (name, failed, in_list, progress) in [
-        ("store-redesign-publish-open", false, false, false),
-        ("store-redesign-publish-list-preview", false, true, false),
-        ("store-redesign-publish-check-expanded", true, false, false),
-        ("store-redesign-publishing", false, false, true),
+    let paths: Vec<String> = files(&RELEASES[1])
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    for (name, file) in [
+        ("store-redesign-source", ("index.ts", SOURCE_SAMPLE)),
+        ("store-redesign-source-shader", ("shaders/glow.frag", GLOW_FRAG)),
+    ] {
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+                view.store_capture_account();
+                let item =
+                    pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+                view.open_detail(item, cx);
+                view.store_capture_source(paths.clone(), (file.0.into(), file.1.into()));
+                view
+            })
+        });
+    }
+
+    // The same pages while the Store hasn't answered.
+    let slow = Fixture {
+        origin: Box::leak(
+            serve_delayed(0, Arc::default(), Duration::from_secs(60)).into_boxed_str(),
+        ),
+        ..fixture()
+    };
+    for (name, detail) in [
+        ("store-redesign-loading", false),
+        ("store-redesign-detail-loading", true),
+    ] {
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(services(&slow, true), pm_shell::tokens(), cx);
+                if detail {
+                    let item =
+                        pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO))
+                            .unwrap();
+                    view.open_detail(item, cx);
+                }
+                view
+            })
+        });
+    }
+
+    for (name, failed, progress) in [
+        ("store-redesign-publish-open", false, false),
+        ("store-redesign-publish-check-expanded", true, false),
+        ("store-redesign-publishing", false, true),
     ] {
         capture(name, |_, cx| {
             cx.new(|cx| {
                 let mut view = StoreWindow::new(services(&f, false), pm_shell::tokens(), cx);
-                view.store_capture_publish(failed, in_list, progress);
+                view.store_capture_publish(failed, progress);
+                if failed {
+                    view.store_capture_issues();
+                }
                 view
             })
         });
@@ -1961,7 +2925,9 @@ fn capture_store_redesign() {
             powermove: None,
             secrets: None,
             net: None,
+            media: None,
             keychain_prefix: String::new(),
+            user_mcp: Default::default(),
         },
         Arc::new(|_| Ok(())),
     );
@@ -2056,7 +3022,7 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
         let mut tokens = pm_shell::tokens();
         tokens.accessibility.reduce_motion = true;
         v.set_tokens(tokens, cx);
-        v.store_capture_publish(true, false, false);
+        v.store_capture_publish(true, false);
         cx.notify();
     });
     cx.run_until_parked();
@@ -2091,4 +3057,227 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
     click(cx, "store-agent-sidebar-close");
     assert!(!view.read_with(cx, |v, _| v.store_publish_agent_open()));
     assert!(cx.debug_bounds("store-publish-issues").is_some());
+}
+
+/// Code loaded at run time is named under the checks as a note: the checks
+/// still pass and publishing stays open.
+#[::core::prelude::v1::test]
+fn publish_notes_code_loaded_at_run_time_without_failing_a_check() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, false));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
+    view.update(cx, |v, cx| {
+        v.store_capture_publish(false, false);
+        v.store_capture_dynamic_imports(&["index.ts:4", "panel.ts:9"]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-publish-dynamic-imports").is_some());
+    assert!(cx.debug_bounds("store-publish-check-Access").is_some());
+    assert!(cx.debug_bounds("store-publish-issues").is_none());
+}
+
+/// An original and its fork share an extension id: the fork's listing isn't
+/// "Installed" because the original is, Get asks before replacing it, and
+/// the original's history stays in History.
+#[::core::prelude::v1::test]
+fn a_fork_is_not_installed_because_its_original_is_and_replacing_it_asks_first() {
+    const FORK_REPO: &str = "5a1c0000-0000-4000-8000-0000000000f1";
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront and library", |v| {
+        ready(&v.shelves) && matches!(&v.library, Load::Ready(items) if items.len() == 1)
+    });
+    click(cx, "store-row-soft-glow");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    let (original, fork) = view.read_with(cx, |v, _| {
+        let Load::Ready(detail) = &v.detail.as_ref().unwrap().1 else {
+            unreachable!()
+        };
+        let mut fork = detail.clone();
+        fork.listing.repo_id = FORK_REPO.into();
+        fork.listing.handle = "forker".into();
+        (v.action(detail), v.action(&fork))
+    });
+    assert_ne!(original, pm_services::surfaces::store::DetailAction::Install);
+    assert_eq!(fork, pm_services::surfaces::store::DetailAction::Install);
+
+    let pick = |replace| crate::store_window::Pick {
+        release: GLOW_NEW.into(),
+        repo: FORK_REPO.into(),
+        extension: "soft-glow".into(),
+        version: "1.1.0".into(),
+        name: "Soft Glow".into(),
+        declared: Some(vec!["network".into()]),
+        approved: vec!["network".into()],
+        handle: Some("forker".into()),
+        replace,
+    };
+    // Never replaced unasked.
+    view.update(cx, |v, cx| v.install(pick(false), cx));
+    assert!(view.read_with(cx, |v, _| v.busy.is_none()));
+    let marker = profile.join("extensions/soft-glow").join(pm_ext_history::STORE_MARKER);
+    let repo_of = || -> String {
+        let marker: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        marker["repoId"].as_str().unwrap_or_default().to_owned()
+    };
+    assert_eq!(repo_of(), GLOW_REPO);
+    // Agreed to: the fork replaces it, and the original's history is kept.
+    view.update(cx, |v, cx| v.install(pick(true), cx));
+    settle(&view, cx, "replaced", |v| v.busy.is_none() && v.message.is_some());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.message.clone()).as_deref(),
+        Some("Soft Glow by @forker is installed.")
+    );
+    assert_eq!(repo_of(), FORK_REPO);
+    let history = pm_ext_history::History::new(&profile);
+    let kept = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    assert!(history.keys().contains(&kept), "{:?}", history.keys());
+    assert!(!history.log(&kept, 10).unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn replacing_words_name_both_publishers_and_the_kept_history() {
+    let (title, body) = crate::store_window::replace_words("Shot Notes", Some("mara"), Some("powermove"));
+    assert_eq!(title, "Replace Shot Notes by @mara with @powermove’s version?");
+    assert!(body.contains("History"));
+    assert!(!body.contains("git") && !body.contains("commit"));
+    let (title, _) = crate::store_window::replace_words("Shot Notes", None, None);
+    assert_eq!(title, "Replace Shot Notes with this version?");
+}
+
+fn offline_services(f: &Fixture) -> Services {
+    let mut svc = services(f, true);
+    svc.client = Arc::new(|| {
+        Err(pm_services::ServiceError::message(
+            pm_services::ServiceErrorCode::Offline,
+            "synthetic offline",
+        ))
+    });
+    svc
+}
+
+/// Offline, Updates says the Store can't be reached (with Try Again), never
+/// "Everything is up to date" with nothing installed from it.
+#[::core::prelude::v1::test]
+fn updates_offline_shows_the_offline_state_not_up_to_date() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, offline_services(&f));
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
+    shown(cx, "store-retry");
+    // One place says it: the page, not a toast too.
+    assert_eq!(view.read_with(cx, |v, _| v.message.clone()), None);
+}
+
+/// Offline with Store installs: their update check fails, so Updates shows
+/// the offline state.
+#[::core::prelude::v1::test]
+fn updates_offline_with_installs_shows_the_offline_state() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, offline_services(&f));
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
+    shown(cx, "store-retry");
+    // Installed works offline: the same state leads its page, above the
+    // installs, and no toast says it again.
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-retry");
+    let row = cx.debug_bounds("store-installed-soft-glow").unwrap();
+    assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+    assert_eq!(view.read_with(cx, |v, _| v.message.clone()), None);
+}
+
+#[::core::prelude::v1::test]
+fn made_by_you_offline_shows_the_offline_state() {
+    let f = fixture();
+    let folder = f.profile.path().join("extensions/my-ext");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"my-ext","name":"My Ext","version":"1.0.0","apiVersion":3,"author":"user"}"#,
+    )
+    .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, offline_services(&f));
+    view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
+    shown(cx, "store-retry");
+    // What was made here still shows, under it.
+    let row = cx.debug_bounds("store-yours-my-ext").unwrap();
+    assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+}
+
+/// Leaving the catalogue clears its search: no other page filters by it.
+#[::core::prelude::v1::test]
+fn another_section_clears_the_catalogue_search() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_query("glow", cx));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    assert_eq!(view.read_with(cx, |v, _| v.query.clone()), "");
+}
+
+/// Back from an editor or Finder: the page that is open reads this Mac again
+/// (an edit made meanwhile shows without leaving the page), and a busy
+/// Store doesn't.
+#[::core::prelude::v1::test]
+fn returning_to_the_store_reads_this_mac_again() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
+    settle(&view, cx, "made by you", |v| matches!(v.library, Load::Ready(_)));
+    let folder = profile.join("extensions/made-elsewhere");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"made-elsewhere","name":"Made Elsewhere","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default function () {}\n").unwrap();
+    view.update(cx, |v, cx| v.returned(cx));
+    settle(&view, cx, "made by you", |v| {
+        v.yours.iter().any(|item| item.id == "made-elsewhere")
+    });
+    shown(cx, "store-yours-made-elsewhere");
 }

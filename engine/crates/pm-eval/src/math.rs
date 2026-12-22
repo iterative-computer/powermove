@@ -37,11 +37,6 @@ pub fn asin(x: f64) -> f64 {
 }
 
 #[inline]
-pub fn acos(x: f64) -> f64 {
-    libm::acos(x)
-}
-
-#[inline]
 pub fn atan(x: f64) -> f64 {
     libm::atan(x)
 }
@@ -49,61 +44,6 @@ pub fn atan(x: f64) -> f64 {
 #[inline]
 pub fn atan2(y: f64, x: f64) -> f64 {
     libm::atan2(y, x)
-}
-
-#[inline]
-pub fn sinh(x: f64) -> f64 {
-    libm::sinh(x)
-}
-
-#[inline]
-pub fn cosh(x: f64) -> f64 {
-    libm::cosh(x)
-}
-
-#[inline]
-pub fn tanh(x: f64) -> f64 {
-    libm::tanh(x)
-}
-
-#[inline]
-pub fn exp(x: f64) -> f64 {
-    libm::exp(x)
-}
-
-#[inline]
-pub fn expm1(x: f64) -> f64 {
-    libm::expm1(x)
-}
-
-#[inline]
-pub fn log(x: f64) -> f64 {
-    libm::log(x)
-}
-
-#[inline]
-pub fn log1p(x: f64) -> f64 {
-    libm::log1p(x)
-}
-
-#[inline]
-pub fn log2(x: f64) -> f64 {
-    libm::log2(x)
-}
-
-#[inline]
-pub fn log10(x: f64) -> f64 {
-    libm::log10(x)
-}
-
-#[inline]
-pub fn cbrt(x: f64) -> f64 {
-    libm::cbrt(x)
-}
-
-#[inline]
-pub fn hypot(x: f64, y: f64) -> f64 {
-    libm::hypot(x, y)
 }
 
 /// `Math.pow(x, y)` and `x ** y`, with ECMAScript's special cases where they
@@ -118,12 +58,6 @@ pub fn pow(x: f64, y: f64) -> f64 {
         return f64::NAN;
     }
     libm::pow(x, y)
-}
-
-/// `Math.sqrt` (correctly rounded on every target).
-#[inline]
-pub fn sqrt(x: f64) -> f64 {
-    x.sqrt()
 }
 
 /// Degrees to radians the way the legacy code writes it: `deg * Math.PI / 180`

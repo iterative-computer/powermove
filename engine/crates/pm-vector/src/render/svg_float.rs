@@ -107,6 +107,95 @@ pub enum FloatNode {
     Group(FloatGroup),
 }
 
+struct OutlineJob {
+    path: BezPath,
+    transform: Affine,
+    rule: usvg::FillRule,
+}
+
+fn fill_outlines(nodes: &mut [FloatNode], iter: &mut std::vec::IntoIter<BezPath>) {
+    for node in nodes {
+        match node {
+            FloatNode::Draw(draw) => {
+                if let Some(resolved) = iter.next() {
+                    draw.outline = resolved;
+                }
+            }
+            FloatNode::Group(group) => {
+                fill_outlines(&mut group.children, iter);
+                if let Some(clip) = &mut group.clip {
+                    fill_outlines(clip, iter);
+                }
+                if let Some(mask) = &mut group.mask {
+                    fill_outlines(mask, iter);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_jobs(jobs: Vec<OutlineJob>) -> Vec<BezPath> {
+    use crate::render::scene::{CoverageItem, FillRule, ItemStyle, OutlineScratch};
+    let resolve_one = |job: OutlineJob, scratch: &mut OutlineScratch| -> BezPath {
+        CoverageItem {
+            path: job.path,
+            transform: job.transform,
+            style: ItemStyle::Fill(match job.rule {
+                usvg::FillRule::NonZero => FillRule::NonZero,
+                usvg::FillRule::EvenOdd => FillRule::EvenOdd,
+            }),
+            color: [1.0; 4],
+        }
+        .device_outline_with(scratch)
+    };
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(8);
+    if workers < 2 || jobs.len() < 8 {
+        let mut scratch = OutlineScratch::default();
+        let mut out = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            out.push(resolve_one(job, &mut scratch));
+        }
+        return out;
+    }
+    let threads = workers.min(jobs.len() / 2).max(1);
+    let chunk_size = jobs.len().div_ceil(threads);
+    let mut chunks: Vec<Vec<OutlineJob>> = Vec::with_capacity(threads);
+    let mut iter = jobs.into_iter();
+    while iter.len() > 0 {
+        chunks.push(iter.by_ref().take(chunk_size).collect());
+    }
+    let parts: Vec<Vec<BezPath>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            handles.push(s.spawn(move || {
+                let mut scratch = OutlineScratch::default();
+                let mut out = Vec::with_capacity(chunk.len());
+                for job in chunk {
+                    out.push(resolve_one(job, &mut scratch));
+                }
+                out
+            }));
+        }
+        let mut results = Vec::with_capacity(handles.len());
+        for h in handles {
+            results.push(
+                h.join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            );
+        }
+        results
+    });
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(total);
+    for part in parts {
+        merged.extend(part);
+    }
+    merged
+}
+
 impl SvgDocument {
     /// The paint tree under the authored transform. `None` selects the
     /// established resvg path for features the float painter cannot draw.
@@ -116,7 +205,10 @@ impl SvgDocument {
         }
         let tree: &usvg::Tree = &self.tree;
         with_stack(self.depth, || {
-            let mut nodes = children(tree.root(), transform)?;
+            let mut jobs = Vec::new();
+            let mut nodes = children(tree.root(), transform, &mut jobs)?;
+            let resolved = resolve_jobs(jobs);
+            fill_outlines(&mut nodes, &mut resolved.into_iter());
             attach_resolutions(&mut nodes, &self.filter_res);
             if !clip.is_empty() {
                 let mut outline = BezPath::new();
@@ -146,22 +238,30 @@ impl SvgDocument {
     }
 }
 
-fn children(group: &usvg::Group, transform: Affine) -> Option<Vec<FloatNode>> {
+fn children(
+    group: &usvg::Group,
+    transform: Affine,
+    jobs: &mut Vec<OutlineJob>,
+) -> Option<Vec<FloatNode>> {
     let mut out = Vec::new();
     for node in group.children() {
         match node {
-            usvg::Node::Path(p) => path(p, transform, &mut out)?,
-            usvg::Node::Group(g) => out.extend(group_node(g, transform)?),
-            usvg::Node::Text(t) => out.extend(group_node(t.flattened(), transform)?),
+            usvg::Node::Path(p) => path(p, transform, &mut out, jobs)?,
+            usvg::Node::Group(g) => out.extend(group_node(g, transform, jobs)?),
+            usvg::Node::Text(t) => out.extend(group_node(t.flattened(), transform, jobs)?),
             usvg::Node::Image(_) => return None,
         }
     }
     Some(out)
 }
 
-fn group_node(g: &usvg::Group, parent: Affine) -> Option<Vec<FloatNode>> {
+fn group_node(
+    g: &usvg::Group,
+    parent: Affine,
+    jobs: &mut Vec<OutlineJob>,
+) -> Option<Vec<FloatNode>> {
     let t = parent * affine(g.transform());
-    let mut children = children(g, t)?;
+    let mut children = children(g, t, jobs)?;
     if !g.should_isolate() {
         return Some(children);
     }
@@ -183,12 +283,12 @@ fn group_node(g: &usvg::Group, parent: Affine) -> Option<Vec<FloatNode>> {
         return Some(children);
     }
     let clip = if let Some(c) = g.clip_path() {
-        Some(clip_path(c, t)?)
+        Some(clip_path(c, t, jobs)?)
     } else {
         None
     };
     let (mask, mask_luminance) = if let Some(m) = g.mask() {
-        (Some(mask(m, t)?), m.kind() == usvg::MaskType::Luminance)
+        (Some(mask(m, t, jobs)?), m.kind() == usvg::MaskType::Luminance)
     } else {
         (None, false)
     };
@@ -211,18 +311,18 @@ fn group_node(g: &usvg::Group, parent: Affine) -> Option<Vec<FloatNode>> {
     })])
 }
 
-fn clip_path(c: &usvg::ClipPath, t: Affine) -> Option<Vec<FloatNode>> {
+fn clip_path(c: &usvg::ClipPath, t: Affine, jobs: &mut Vec<OutlineJob>) -> Option<Vec<FloatNode>> {
     // The clip's geometry is painted opaque white. Its own clip path is an
     // intersection, represented by a nested isolated group.
     let parent = t;
     let t = t * affine(c.transform());
-    let children = clip_children(c.root(), t)?;
+    let children = clip_children(c.root(), t, jobs)?;
     if let Some(outer) = c.clip_path() {
         Some(vec![FloatNode::Group(FloatGroup {
             children,
             opacity: 1.0,
             blend: usvg::BlendMode::Normal,
-            clip: Some(clip_path(outer, parent)?),
+            clip: Some(clip_path(outer, parent, jobs)?),
             mask: None,
             mask_luminance: false,
             filters: Vec::new(),
@@ -232,14 +332,18 @@ fn clip_path(c: &usvg::ClipPath, t: Affine) -> Option<Vec<FloatNode>> {
     }
 }
 
-fn clip_children(group: &usvg::Group, t: Affine) -> Option<Vec<FloatNode>> {
+fn clip_children(
+    group: &usvg::Group,
+    t: Affine,
+    jobs: &mut Vec<OutlineJob>,
+) -> Option<Vec<FloatNode>> {
     let mut out = Vec::new();
     for node in group.children() {
         match node {
             usvg::Node::Path(p) if p.is_visible() => {
                 if let Some(f) = p.fill() {
                     let rule = f.rule();
-                    let outline = outline(&bez(p.data()), t, rule);
+                    let outline = push_outline(bez(p.data()), t, rule, jobs);
                     out.push(FloatNode::Draw(FloatDraw {
                         outline,
                         paint: FloatPaint::Solid([1.0; 4]),
@@ -248,13 +352,13 @@ fn clip_children(group: &usvg::Group, t: Affine) -> Option<Vec<FloatNode>> {
             }
             usvg::Node::Group(g) => {
                 let gt = t * affine(g.transform());
-                let mut nested = clip_children(g, gt)?;
+                let mut nested = clip_children(g, gt, jobs)?;
                 if let Some(c) = g.clip_path() {
                     nested = vec![FloatNode::Group(FloatGroup {
                         children: nested,
                         opacity: 1.0,
                         blend: usvg::BlendMode::Normal,
-                        clip: Some(clip_path(c, gt)?),
+                        clip: Some(clip_path(c, gt, jobs)?),
                         mask: None,
                         mask_luminance: false,
                         filters: Vec::new(),
@@ -262,15 +366,15 @@ fn clip_children(group: &usvg::Group, t: Affine) -> Option<Vec<FloatNode>> {
                 }
                 out.extend(nested);
             }
-            usvg::Node::Text(text) => out.extend(clip_children(text.flattened(), t)?),
+            usvg::Node::Text(text) => out.extend(clip_children(text.flattened(), t, jobs)?),
             _ => {}
         }
     }
     Some(out)
 }
 
-fn mask(m: &usvg::Mask, t: Affine) -> Option<Vec<FloatNode>> {
-    let mut nodes = children(m.root(), t)?;
+fn mask(m: &usvg::Mask, t: Affine, jobs: &mut Vec<OutlineJob>) -> Option<Vec<FloatNode>> {
+    let mut nodes = children(m.root(), t, jobs)?;
     let r = m.rect();
     let region = Rect::new(
         f64::from(r.left()),
@@ -283,10 +387,11 @@ fn mask(m: &usvg::Mask, t: Affine) -> Option<Vec<FloatNode>> {
         opacity: 1.0,
         blend: usvg::BlendMode::Normal,
         clip: Some(vec![FloatNode::Draw(FloatDraw {
-            outline: outline(
-                &region.to_path(FLATTEN_TOLERANCE),
+            outline: push_outline(
+                region.to_path(FLATTEN_TOLERANCE),
                 t,
                 usvg::FillRule::NonZero,
+                jobs,
             ),
             paint: FloatPaint::Solid([1.0; 4]),
         })]),
@@ -300,7 +405,7 @@ fn mask(m: &usvg::Mask, t: Affine) -> Option<Vec<FloatNode>> {
             opacity: 1.0,
             blend: usvg::BlendMode::Normal,
             clip: None,
-            mask: Some(mask(inner, t)?),
+            mask: Some(mask(inner, t, jobs)?),
             mask_luminance: inner.kind() == usvg::MaskType::Luminance,
             filters: Vec::new(),
         })];
@@ -308,11 +413,16 @@ fn mask(m: &usvg::Mask, t: Affine) -> Option<Vec<FloatNode>> {
     Some(nodes)
 }
 
-fn path(p: &usvg::Path, t: Affine, out: &mut Vec<FloatNode>) -> Option<()> {
+fn path(
+    p: &usvg::Path,
+    t: Affine,
+    out: &mut Vec<FloatNode>,
+    jobs: &mut Vec<OutlineJob>,
+) -> Option<()> {
     if !p.is_visible() {
         return Some(());
     }
-    let fill = |out: &mut Vec<FloatNode>| -> Option<()> {
+    let fill = |out: &mut Vec<FloatNode>, jobs: &mut Vec<OutlineJob>| -> Option<()> {
         let Some(f) = p.fill() else {
             return Some(());
         };
@@ -322,12 +432,12 @@ fn path(p: &usvg::Path, t: Affine, out: &mut Vec<FloatNode>) -> Option<()> {
         }
         let paint = paint(f.paint(), f.opacity().get(), t)?;
         out.push(FloatNode::Draw(FloatDraw {
-            outline: outline(&bez(p.data()), t, f.rule()),
+            outline: push_outline(bez(p.data()), t, f.rule(), jobs),
             paint,
         }));
         Some(())
     };
-    let stroke = |out: &mut Vec<FloatNode>| -> Option<()> {
+    let stroke = |out: &mut Vec<FloatNode>, jobs: &mut Vec<OutlineJob>| -> Option<()> {
         let Some(s) = p.stroke() else {
             return Some(());
         };
@@ -361,19 +471,19 @@ fn path(p: &usvg::Path, t: Affine, out: &mut Vec<FloatNode>) -> Option<()> {
             FLATTEN_TOLERANCE / scale / 4.0,
         );
         out.push(FloatNode::Draw(FloatDraw {
-            outline: outline(&expanded, t, usvg::FillRule::NonZero),
+            outline: push_outline(expanded, t, usvg::FillRule::NonZero, jobs),
             paint,
         }));
         Some(())
     };
     match p.paint_order() {
         usvg::PaintOrder::FillAndStroke => {
-            fill(out)?;
-            stroke(out)?;
+            fill(out, jobs)?;
+            stroke(out, jobs)?;
         }
         usvg::PaintOrder::StrokeAndFill => {
-            stroke(out)?;
-            fill(out)?;
+            stroke(out, jobs)?;
+            fill(out, jobs)?;
         }
     }
     Some(())
@@ -442,16 +552,16 @@ fn paint(p: &usvg::Paint, opacity: f32, t: Affine) -> Option<FloatPaint> {
     })
 }
 
-fn outline(path: &BezPath, transform: Affine, rule: usvg::FillRule) -> BezPath {
-    use crate::render::scene::{CoverageItem, FillRule, ItemStyle};
-    CoverageItem {
-        path: path.clone(),
+fn push_outline(
+    path: BezPath,
+    transform: Affine,
+    rule: usvg::FillRule,
+    jobs: &mut Vec<OutlineJob>,
+) -> BezPath {
+    jobs.push(OutlineJob {
+        path,
         transform,
-        style: ItemStyle::Fill(match rule {
-            usvg::FillRule::NonZero => FillRule::NonZero,
-            usvg::FillRule::EvenOdd => FillRule::EvenOdd,
-        }),
-        color: [1.0; 4],
-    }
-    .device_outline()
+        rule,
+    });
+    BezPath::new()
 }

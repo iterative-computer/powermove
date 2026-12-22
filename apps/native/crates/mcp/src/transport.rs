@@ -47,6 +47,99 @@ enum Listener {
     Unix(UnixListener),
 }
 
+#[cfg(unix)]
+impl Listener {
+    fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        match self {
+            Self::Tcp(l) => l.as_raw_fd(),
+            Self::Unix(l) => l.as_raw_fd(),
+        }
+    }
+}
+
+/// Self-pipe used to wake `libc::poll` on shutdown or handoff with zero idle
+/// polling wakeups (replaces the old 100 Hz `park_timeout(10ms)` loop).
+#[cfg(unix)]
+struct WakePipe {
+    read_fd: std::os::unix::io::RawFd,
+    write_fd: std::os::unix::io::RawFd,
+}
+
+#[cfg(unix)]
+impl WakePipe {
+    fn new() -> std::io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for POSIX `pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for &fd in &fds {
+            // SAFETY: valid freshly opened pipe fds.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        // SAFETY: writing 1 byte to a nonblocking pipe fd is async-signal-safe and lock-free.
+        unsafe {
+            let _ = libc::write(self.write_fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 32];
+        // SAFETY: nonblocking read from our owned pipe read end.
+        while unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+
+    fn wait_ready(&self, listener_fd: std::os::unix::io::RawFd) {
+        let mut fds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` points to 2 valid `pollfd` structs; blocks until a
+        // client connects or `wake()` writes to the self-pipe.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if fds[1].revents & libc::POLLIN != 0 {
+            self.drain();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        // SAFETY: we exclusively own both descriptors for the lifetime of `WakePipe`.
+        unsafe {
+            let _ = libc::close(self.read_fd);
+            let _ = libc::close(self.write_fd);
+        }
+    }
+}
+
 enum Stream {
     Tcp(TcpStream),
     Unix(UnixStream),
@@ -278,6 +371,8 @@ pub fn has_running_host(profile: &Path) -> Result<bool> {
 pub trait ToolConnection {
     /// The grant token of the provider run whose tool server this is, if any.
     fn bind_agent_run(&mut self, _token: &str) {}
+    /// The client's own name and version (`initialize`'s `clientInfo`).
+    fn bind_client(&mut self, _name: &str, _version: &str) {}
     fn list(&mut self) -> Result<Value>;
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value>;
     /// [`Self::invoke`], with the call's progress lines (`pm.progress`)
@@ -297,6 +392,9 @@ pub trait ToolConnection {
 impl ToolConnection for McpSession {
     fn bind_agent_run(&mut self, run: &str) {
         self.set_agent_run(run);
+    }
+    fn bind_client(&mut self, name: &str, version: &str) {
+        self.set_client(name, version);
     }
     fn list(&mut self) -> Result<Value> {
         Ok(self.tools())
@@ -352,6 +450,10 @@ impl<T: ToolConnection> Rpc<T> {
                     return error(id, -32600, "Already initialized");
                 }
                 self.initialized = true;
+                let client = &m["params"]["clientInfo"];
+                if let Some(name) = client["name"].as_str() {
+                    self.session.bind_client(name, client["version"].as_str().unwrap_or_default());
+                }
                 let versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
                 let version = m["params"]["protocolVersion"]
                     .as_str()
@@ -550,6 +652,8 @@ struct ServerHandoff {
     handler: Arc<dyn HandoffHandler>,
     gate: Mutex<bool>,
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_pipe: Arc<WakePipe>,
     handoff_client: Arc<AtomicU64>,
     accept_thread: Arc<OnceLock<thread::Thread>>,
     accept_done: Arc<(Mutex<bool>, Condvar)>,
@@ -572,6 +676,8 @@ impl ServerHandoff {
         self.handler.check()?;
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake_pipe.wake();
         if let Some(thread) = self.accept_thread.get() {
             thread.unpark();
         }
@@ -682,6 +788,11 @@ fn connection_with_handoff<T: ToolConnection>(
                 {
                     active.bind_agent_run(run);
                 }
+                if let Some(name) = m["client"]["name"].as_str()
+                    && let Some(active) = session.as_mut()
+                {
+                    active.bind_client(name, m["client"]["version"].as_str().unwrap_or_default());
+                }
                 reader.get_ref().set_read_timeout(None)?;
                 write_json(&mut stream, &json!({"id":id,"result":{"connected":true}}))?;
                 continue;
@@ -709,6 +820,13 @@ fn connection_with_handoff<T: ToolConnection>(
                 break;
             }
             let reply = match m["method"].as_str() {
+                // The client's own name and version, once it says them.
+                Some("client") => {
+                    if let (Some(name), Some(active)) = (m["params"]["name"].as_str(), session.as_mut()) {
+                        active.bind_client(name, m["params"]["version"].as_str().unwrap_or_default());
+                    }
+                    json!({"id":id,"result":{}})
+                }
                 Some("tools/list") => {
                     let active = session
                         .as_mut()
@@ -758,6 +876,8 @@ fn connection_with_handoff<T: ToolConnection>(
 /// and removes only this instance's descriptor. It never logs the credential.
 pub struct LoopbackServer {
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_pipe: Arc<WakePipe>,
     clients: Arc<Mutex<std::collections::HashMap<u64, Stream>>>,
     socket: Option<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
@@ -863,6 +983,10 @@ impl LoopbackServer {
         std::fs::remove_file(temp)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        #[cfg(unix)]
+        let wake_pipe = Arc::new(WakePipe::new()?);
+        #[cfg(unix)]
+        let worker_wake_pipe = wake_pipe.clone();
         let clients = Arc::new(Mutex::new(std::collections::HashMap::<u64, Stream>::new()));
         let sockets = clients.clone();
         let handoff_client = Arc::new(AtomicU64::new(0));
@@ -874,6 +998,8 @@ impl LoopbackServer {
                 handler,
                 gate: Mutex::new(false),
                 stop: stop.clone(),
+                #[cfg(unix)]
+                wake_pipe: wake_pipe.clone(),
                 handoff_client: handoff_client.clone(),
                 accept_thread: accept_thread.clone(),
                 accept_done: accept_done.clone(),
@@ -927,7 +1053,10 @@ impl LoopbackServer {
                         }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::park_timeout(Duration::from_millis(10))
+                        #[cfg(unix)]
+                        worker_wake_pipe.wait_ready(listener.raw_fd());
+                        #[cfg(not(unix))]
+                        thread::park_timeout(Duration::from_millis(50));
                     }
                     Err(e) => {
                         eprintln!("MCP listener: {e}");
@@ -953,6 +1082,8 @@ impl LoopbackServer {
         });
         Ok(Self {
             stop,
+            #[cfg(unix)]
+            wake_pipe,
             clients,
             socket,
             worker: Some(worker),
@@ -965,6 +1096,8 @@ impl LoopbackServer {
     }
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake_pipe.wake();
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             let _ = worker.join();
@@ -1215,7 +1348,11 @@ pub fn proxy_stdio(profile: &Path, agent_run: Option<String>) -> Result<()> {
         Bridge::open(profile, agent_run)?,
     )
 }
-fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, BufReader<Stream>)> {
+fn bridge_channel(
+    profile: &Path,
+    agent_run: Option<&str>,
+    client: Option<&(String, String)>,
+) -> Result<(Stream, BufReader<Stream>)> {
     let descriptor: Value =
         serde_json::from_slice(&std::fs::read(profile.join("mcp/connection.json"))?)
             .map_err(|_| Error::invalid("Invalid MCP descriptor"))?;
@@ -1247,6 +1384,9 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
     if let Some(run) = agent_run {
         connect["agentRun"] = json!(run);
     }
+    if let Some((name, version)) = client {
+        connect["client"] = json!({"name":name,"version":version});
+    }
     write_json(&mut stream, &connect)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let response: Value = serde_json::from_slice(
@@ -1261,6 +1401,8 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
 pub struct Bridge {
     profile: PathBuf,
     agent_run: Option<String>,
+    /// The client's name and version, said again on a reconnect.
+    client: Option<(String, String)>,
     channel: Option<(Stream, BufReader<Stream>)>,
     next: u64,
 }
@@ -1268,8 +1410,9 @@ impl Bridge {
     pub fn open(profile: &Path, agent_run: Option<String>) -> Result<Self> {
         Ok(Self {
             profile: profile.to_path_buf(),
-            channel: Some(bridge_channel(profile, agent_run.as_deref())?),
+            channel: Some(bridge_channel(profile, agent_run.as_deref(), None)?),
             agent_run,
+            client: None,
             next: 1,
         })
     }
@@ -1292,6 +1435,8 @@ impl Bridge {
         if let Some(name) = name {
             request["name"] = json!(name);
             request["arguments"] = args;
+        } else if args.as_object().is_some_and(|o| !o.is_empty()) {
+            request["params"] = args;
         }
         if on.is_some() {
             request["progress"] = json!(true);
@@ -1299,7 +1444,7 @@ impl Bridge {
         // Reconnect only on a later explicit request. An uncertain mutation is
         // never replayed; a fresh channel creates a fresh server-side session.
         if self.channel.is_none() {
-            self.channel = Some(bridge_channel(&self.profile, self.agent_run.as_deref())?);
+            self.channel = Some(bridge_channel(&self.profile, self.agent_run.as_deref(), self.client.as_ref())?);
         }
         let outcome = (|| {
             let (stream, reader) = self.channel.as_mut().expect("connected channel");
@@ -1342,6 +1487,12 @@ impl Bridge {
     }
 }
 impl ToolConnection for Bridge {
+    fn bind_client(&mut self, name: &str, version: &str) {
+        self.client = Some((name.to_owned(), version.to_owned()));
+        if self.channel.is_some() {
+            let _ = self.request("client", None, json!({"name":name,"version":version}));
+        }
+    }
     fn list(&mut self) -> Result<Value> {
         self.request("tools/list", None, json!({}))
     }
@@ -1447,6 +1598,7 @@ mod teardown_tests {
         let mut bridge = Bridge {
             profile: PathBuf::new(),
             agent_run: None,
+            client: None,
             channel: Some((stream, reader)),
             next: 1,
         };
@@ -1485,6 +1637,7 @@ mod teardown_tests {
         let mut bridge = Bridge {
             profile: PathBuf::new(),
             agent_run: None,
+            client: None,
             channel: Some((stream, reader)),
             next: 1,
         };

@@ -16,7 +16,7 @@ use pm_agents::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -88,6 +88,18 @@ pub(crate) struct Tasks {
     dirty: bool,
     /// What children and continuations launch with (the panel's).
     environment: Option<launch::Environment>,
+    /// Where a launch reads the project's memory (the panel's).
+    kernel: Option<pm_kernel::KernelHandle>,
+    /// Marks of the notes each panel run's later processes (continuations
+    /// after its tasks) were sent, until the run's checks take them
+    /// (`take_exposure`) for the session it keeps.
+    exposed: BTreeMap<String, BTreeSet<String>>,
+    /// The media reader each launch is given (`agent_reader`): the runs'
+    /// attachments and the project's originals (the panel's).
+    media: Option<(
+        crate::agent_reader::Runs,
+        Option<std::sync::Arc<crate::agent_reader::Original>>,
+    )>,
     /// Handed-over deliveries whose outbox acknowledgement failed: (root,
     /// run, delivery, leases), retried until saved.
     acks: Vec<(String, String, String, Vec<Watch>)>,
@@ -282,6 +294,24 @@ fn task_event(root: &str, task: Value) -> Event {
     }
 }
 /// Main's continuation prompt, after a turn whose tasks or watches finished.
+/// What the person said as a root ran, which only its process heard
+/// (`ProviderRuns::live_directions`), said again to the new process its
+/// continuation starts. Aero's journal holds it already, unless the journal
+/// begins anew (`agent_host::prepare_aero_relaunch`).
+pub(crate) fn told_again(next: &mut Request, live: Vec<(String, Vec<String>)>) {
+    if next.provider != Provider::Aero {
+        tell(next, live);
+    }
+}
+pub(crate) fn tell(next: &mut Request, live: Vec<(String, Vec<String>)>) {
+    if live.is_empty() {
+        return;
+    }
+    let words = live.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>();
+    next.prompt = format!("{}\n\nNEW DIRECTION\n{}", next.prompt, words.join("\n\n"));
+    next.images
+        .extend(live.into_iter().flat_map(|(_, images)| images));
+}
 fn continuation(prompt: &str, previous: &str, tasks: &[Value], watched: &[Value]) -> String {
     let share = 80_000 / (tasks.len() + watched.len()).max(1);
     let original = truncate(prompt, 80_000);
@@ -370,20 +400,32 @@ impl Tasks {
         );
         self.launched.insert(request.run.clone(), request.clone());
     }
+    /// The request a run's continuations start from (`directed`).
+    pub fn request_of(&self, run: &str) -> Option<Request> {
+        self.launched.get(run).cloned()
+    }
     /// A new direction supersedes a held answer and becomes the base for
     /// subsequent child-result continuations as well as provider restarts.
     pub fn directed(&mut self, request: &Request) {
-        self.launched.insert(request.run.clone(), request.clone());
+        self.restore(request);
         if let Some(root) = self.roots.get_mut(&request.run) {
             root.ended = None;
             root.draining = false;
             root.waiting_note = None;
-            if let Some(mut saved) = root.scope.request(&request.run).cloned() {
-                saved["prompt"] = json!(request.prompt);
-                saved["images"] = json!(request.images);
-                saved["attachments"] = json!(request.files);
-                root.scope.set_request(&request.run, saved);
-            }
+        }
+    }
+    /// Directions the person was told to send again leave the base for the
+    /// run's continuations: it is what it was before them (`request_of`).
+    /// A held answer stays held.
+    pub fn restore(&mut self, request: &Request) {
+        self.launched.insert(request.run.clone(), request.clone());
+        if let Some(root) = self.roots.get_mut(&request.run)
+            && let Some(mut saved) = root.scope.request(&request.run).cloned()
+        {
+            saved["prompt"] = json!(request.prompt);
+            saved["images"] = json!(request.images);
+            saved["attachments"] = json!(request.files);
+            root.scope.set_request(&request.run, saved);
         }
     }
     /// The monitor keeps 512 runs; finished, unwatched ones go first (their
@@ -498,12 +540,89 @@ impl Tasks {
     fn emit(runs: &mut pm_panel_agentpanel::runtime::ProviderRuns, root: &str, task: Value) {
         runs.inject(root, task_event(root, task));
     }
-    fn launch(&self, request: Request) -> Result<Handle, String> {
-        let environment = self
+    fn launch(&mut self, root: &str, request: Request) -> Result<Handle, String> {
+        self.launch_telling(root, request, Vec::new())
+    }
+    /// `live`: what the person said to a root as it ran, for an Aero
+    /// process whose journal begins anew.
+    fn launch_telling(
+        &mut self,
+        root: &str,
+        request: Request,
+        live: Vec<(String, Vec<String>)>,
+    ) -> Result<Handle, String> {
+        let (mut request, context) = self.remembering(root, request, live)?;
+        let environment = self.launch_environment(&mut request, root)?;
+        launch::launch_prepared(&environment, request, None, context)
+    }
+    /// The environment a root's continuation or a subagent of `root`
+    /// launches with: the panel's, with the media reader its own launches
+    /// get. A subagent also reads the attachments it inherited from its root.
+    fn launch_environment(
+        &self,
+        request: &mut Request,
+        root: &str,
+    ) -> Result<launch::Environment, String> {
+        let mut environment = self
             .environment
-            .as_ref()
+            .clone()
             .ok_or("Agent provider or native action service is unavailable")?;
-        launch::launch(environment, request)
+        if let Some((runs, original)) = &self.media {
+            let parent = self
+                .launched
+                .get(root)
+                .filter(|_| request.run != root)
+                .map(|r| r.workspace.as_path());
+            runs.configure(&mut environment, request, original.clone(), parent);
+        }
+        Ok(environment)
+    }
+    /// Every process starts from what the project remembers now; the request
+    /// kept for later turns never holds it. What a panel run's process is
+    /// sent counts as its session's (`exposed`).
+    fn remembering(
+        &mut self,
+        root: &str,
+        mut request: Request,
+        live: Vec<(String, Vec<String>)>,
+    ) -> Result<(Request, launch::LaunchContext), String> {
+        let mut context = launch::LaunchContext::default();
+        if let Some(kernel) = &self.kernel
+            && let Some(state) = self.roots.get(root)
+        {
+            if request.provider == Provider::Aero
+                && let Some(environment) = &self.environment
+            {
+                context.before_aero_open = Some(crate::agent_host::prepare_aero_relaunch(
+                    environment,
+                    kernel,
+                    &state.project,
+                    live,
+                ));
+                return Ok((request, context));
+            }
+            let ((memory, marks), epoch) =
+                crate::agent_context::memory_snapshot(kernel, &state.project);
+            request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+            if request.run == root {
+                self.exposed
+                    .entry(request.run.clone())
+                    .or_default()
+                    .extend(marks);
+            }
+            context.fallback_memory = Some(crate::agent_context::fallback_memory(
+                kernel,
+                &state.project,
+                memory,
+                epoch,
+            ));
+        }
+        Ok((request, context))
+    }
+    /// The notes a panel run's later processes were sent since this was last
+    /// asked.
+    pub fn take_exposure(&mut self, run: &str) -> BTreeSet<String> {
+        self.exposed.remove(run).unwrap_or_default()
     }
     fn launch_child(
         &mut self,
@@ -511,19 +630,16 @@ impl Tasks {
         request: Value,
         role: Option<String>,
     ) -> Result<(), String> {
-        let environment = self
+        let profile = self
             .environment
-            .clone()
+            .as_ref()
+            .map(|e| e.profile.clone())
             .ok_or("Agent provider or native action service is unavailable")?;
         let base = &self.launched[root];
         let run = request["id"].as_str().unwrap_or_default().to_owned();
         let thread = request["threadId"].as_str().unwrap_or_default();
         let project = self.roots[root].project.clone();
-        let workspace = workspace(
-            &environment.profile,
-            &project,
-            &format!("subagent-{thread}"),
-        )
+        let workspace = workspace(&profile, &project, &format!("subagent-{thread}"))
         .map_err(|e| format!("The subagent's workspace could not be created: {e}"))?;
         let child = Request {
             run: run.clone(),
@@ -554,7 +670,7 @@ impl Tasks {
             // Tasks inherit their parent's project.
             project: base.project.clone(),
         };
-        let handle = launch::launch(&environment, child.clone())?;
+        let handle = self.launch(root, child.clone())?;
         self.children.push(Child {
             thread: thread.into(),
             run,
@@ -771,7 +887,13 @@ impl Tasks {
                 let Some(mut next) = base else { return };
                 next.prompt =
                     continuation(prompt.unwrap_or(&next.prompt), previous, &tasks, &watched);
-                let launched = self.launch(next);
+                let live = if is_root {
+                    runs.live_directions(run)
+                } else {
+                    Vec::new()
+                };
+                told_again(&mut next, live.clone());
+                let launched = self.launch_telling(root, next, live);
                 let state = self.roots.get_mut(root).expect("barrier scope");
                 state.waiting_note = None;
                 match launched {
@@ -850,11 +972,18 @@ impl Tasks {
         }
     }
     /// One delivery-worker step: child events, finished turns, barriers.
-    pub fn poll(state: &mut AgentState, link: &AgentLink, now: u64) -> bool {
+    pub fn poll(
+        state: &mut AgentState,
+        link: &AgentLink,
+        kernel: &pm_kernel::KernelHandle,
+        now: u64,
+    ) -> bool {
         let AgentState {
             tasks, runs, panel, ..
         } = state;
         tasks.environment = link.environment();
+        tasks.kernel.get_or_insert_with(|| kernel.clone());
+        tasks.media = Some((state.media.clone(), link.original.shared().clone()));
         let Some(profile) = tasks.environment.as_ref().map(|e| e.profile.clone()) else {
             return false;
         };
@@ -864,6 +993,21 @@ impl Tasks {
         };
         let mut changed = false;
         for (run, result) in runs.take_settled() {
+            // An Aero turn may have read or kept any note the project holds
+            // as it ends: its journal holds them from now on. Unsaved, the
+            // record stays open and the thread's next turn starts anew.
+            if let Some(request) = tasks
+                .launched
+                .get(&run)
+                .filter(|request| request.provider == pm_agents::Provider::Aero)
+            {
+                let ((_, marks), epoch) =
+                    crate::agent_context::memory_snapshot(kernel, panel.project());
+                tasks.exposed.remove(&run);
+                if crate::agent_host::aero_memory_known(&profile, request, epoch) {
+                    let _ = crate::agent_host::aero_memory_ended(&profile, request, &marks);
+                }
+            }
             let result = match &result {
                 RunResult::Success { access, .. } => {
                     RunResult::success(result_text(&result), *access)
@@ -1098,7 +1242,8 @@ impl Tasks {
         // task_send interrupted this turn for its next one.
         if let Some(next) = child.next.take() {
             child.request = next.clone();
-            match self.launch(next) {
+            let root = child.root.clone();
+            match self.launch(&root, next) {
                 Ok(handle) => self.children[index].handle = Some(handle),
                 Err(error) => {
                     self.finish_child(runs, disk, index, &RunResult::failure(error, false));
@@ -1237,12 +1382,6 @@ impl Tasks {
 }
 
 const GONE: &str = "This agent run is no longer active.";
-fn child_thread(task: &Value) -> String {
-    task["childThreadId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
-}
 fn timeout(args: &Value) -> Duration {
     Duration::from_millis(args["timeoutMs"].as_u64().unwrap_or(90_000).min(90_000))
 }
@@ -1260,6 +1399,7 @@ fn reject_unknown(args: &Value, allowed: &[&str]) -> Result<(), String> {
 pub(crate) fn call(
     shared: &SharedAgent,
     link: &Arc<AgentLink>,
+    kernel: &pm_kernel::KernelHandle,
     tool: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -1271,6 +1411,8 @@ pub(crate) fn call(
     let mut guard = shared.shared();
     let state = &mut *guard;
     state.tasks.environment = Some(environment);
+    state.tasks.kernel.get_or_insert_with(|| kernel.clone());
+    state.tasks.media = Some((state.media.clone(), link.original.shared().clone()));
     let AgentState {
         tasks, runs, panel, ..
     } = state;
@@ -1824,7 +1966,7 @@ impl Tasks {
                 // Waiting for its own tasks: the new turn starts now.
                 child.ended = None;
                 child.request = next.clone();
-                let handle = self.launch(next.clone())?;
+                let handle = self.launch(root, next.clone())?;
                 self.children[index].handle = Some(handle);
             }
         } else {
@@ -1931,11 +2073,8 @@ impl Tasks {
                     )
                     .map(|_| ())
                 });
-                if let Err(error) = &result {
-                    let _ = panel.observe_subthread(&child_thread(&task),run,pm_panel_agentpanel::model::Update::Trace(json!({"kind":"answer","text":format!("Your direction could not be delivered: {error}. Please send it again.")})),now_ms());
-                }
-                // Let the composer settle or restore its optimistic row.
-                // The transcript notice is already visible for a refusal.
+                // Let the composer settle or restore its optimistic row: a
+                // refused one reads as not delivered, never as the task's reply.
                 Some(result)
             }
             EffectKind::Stop => {
@@ -2020,4 +2159,77 @@ fn report_run(
         input_tokens: counts.input_tokens,
         output_tokens: counts.output_tokens,
     }));
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    /// A subagent of a run that reads media gets a reader too, and reads the
+    /// recordings its root was given by the ids its root was shown, while a
+    /// file outside both runs' attachments stays unread.
+    #[test]
+    fn a_subagent_reads_the_recordings_its_root_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = dir.path().join("ffmpeg");
+        std::fs::create_dir_all(ffmpeg.join("bin")).unwrap();
+        for tool in ["ffmpeg", "ffprobe"] {
+            std::fs::write(ffmpeg.join("bin").join(tool), "").unwrap();
+        }
+        let root_workspace = dir.path().join("root");
+        let child_workspace = dir.path().join("subagent");
+        for workspace in [&root_workspace, &child_workspace] {
+            std::fs::create_dir_all(workspace.join("attachments")).unwrap();
+        }
+        let recording = root_workspace.join("attachments").join("take.mov");
+        let elsewhere = dir.path().join("elsewhere.wav");
+        std::fs::write(&recording, b"not a movie").unwrap();
+        std::fs::write(&elsewhere, b"not a sound").unwrap();
+        let request = |run: &str, workspace: &Path, files: Value| -> Request {
+            serde_json::from_value(json!({
+                "run":run,"prompt":"Find the first drum hit","provider":"aero",
+                "model":"pm/openai/gpt-6.3-astra","access":"editor","approval":"auto",
+                "computer_consent":false,"workspace":workspace,"images":[],"files":files,
+                "project":"example"
+            }))
+            .unwrap()
+        };
+        let mut environment = launch::Environment::default();
+        environment.vars.insert(
+            "PM_FFMPEG_DIR".into(),
+            ffmpeg.to_string_lossy().into_owned(),
+        );
+        let runs = crate::agent_reader::Runs::default();
+        let mut root = request(
+            "root-run",
+            &root_workspace,
+            json!([{"type":"video/quicktime","path":recording}]),
+        );
+        let mut root_environment = environment.clone();
+        runs.configure(&mut root_environment, &mut root, None, None);
+        let id = root.files[0]["mediaId"].clone();
+        assert!(id.is_string());
+        let mut tasks = Tasks {
+            environment: Some(environment),
+            media: Some((runs, None)),
+            ..Default::default()
+        };
+        tasks.launched.insert("root-run".into(), root.clone());
+
+        let mut child = request(
+            "subagent-run",
+            &child_workspace,
+            json!([root.files[0], {"type":"audio/wav","path":elsewhere}]),
+        );
+        let reader = tasks
+            .launch_environment(&mut child, "root-run")
+            .unwrap()
+            .media
+            .expect("a subagent of an Astra run reads media");
+        assert_eq!(child.files[0]["mediaId"], id, "the id its root was shown");
+        let error = |source: &Value| reader.read(json!({"source":source})).err().unwrap();
+        let inherited = error(&id);
+        assert!(inherited.starts_with("Could not decode"), "{inherited}");
+        assert_eq!(error(&child.files[1]["mediaId"]), "Attachment unavailable.");
+    }
 }

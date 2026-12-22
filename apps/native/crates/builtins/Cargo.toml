@@ -35,7 +35,6 @@ pm-telemetry = { path = "../telemetry" }
 pm-services = { path = "../services" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
 pm-transcribe = { path = "../transcribe" }
-futures-lite = "2"
 pm-promedia = { path = "../promedia" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -46,6 +45,9 @@ pm-audio = { path = "../../../../engine/crates/pm-audio" }
 pm-media = { path = "../../../../engine/crates/pm-media" }
 roxmltree = "0.21"
 sha2 = "0.10"
+
+[dev-dependencies]
+pm-store-host = { path = "../store-host" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 

@@ -181,12 +181,8 @@ enum Op {
 /// Sets `heard` (a fresh decode of the recording) against `meant` (what the
 /// edit should say there, in order). `window`: the recording is a stretch of
 /// the edit, so it may start and end anywhere in the meant words (their
-/// unheard head and tail are free); otherwise it is all of them.
-pub fn diff(meant: &[Meant], heard: &[Word], window: bool) -> Diff {
-    diff_with(meant, heard, window, false)
-}
-/// [`diff`] for a letter decoder's words (`loose`: a spelling one letter in
-/// four off is the same word).
+/// unheard head and tail are free); otherwise it is all of them. `loose`: a
+/// spelling one letter in four off is the same word.
 pub fn diff_with(meant: &[Meant], heard: &[Word], window: bool, loose: bool) -> Diff {
     let e = tokens_of_meant(meant);
     let h = tokens_of_heard(heard);
@@ -401,7 +397,7 @@ mod tests {
     }
     #[test]
     fn the_same_words_agree_however_they_are_written() {
-        let d = diff(&meant("150,000 views, 1 million views.", 0.), &heard("one hundred fifty thousand views one million views", 0.), false);
+        let d = diff_with(&meant("150,000 views, 1 million views.", 0.), &heard("one hundred fifty thousand views one million views", 0.), false, false);
         assert!(d.mismatches.is_empty(), "{:?}", d.mismatches);
         assert!(d.matched.iter().all(Option::is_some));
         // A letter decoder's near spelling, and "a hundred and fifty".
@@ -412,7 +408,7 @@ mod tests {
     fn a_clipped_number_is_found_by_its_letters_not_its_times() {
         // The five-tips cut: "150,000" lost its head; the read's times
         // put it a second away, which changes nothing.
-        let d = diff(&meant("editing. 150,000 views, 1 million views,", 5.), &heard("editing eighty thousand views one million views", 0.), false);
+        let d = diff_with(&meant("editing. 150,000 views, 1 million views,", 5.), &heard("editing eighty thousand views one million views", 0.), false, false);
         assert_eq!(d.mismatches.len(), 1, "{:?}", d.mismatches);
         let m = &d.mismatches[0];
         assert_eq!(m.kind, Kind::Clipped);
@@ -422,37 +418,37 @@ mod tests {
     }
     #[test]
     fn missing_doubled_and_garbled_words() {
-        let d = diff(&meant("I know what you might think", 0.), &heard("I know you might think", 0.), false);
+        let d = diff_with(&meant("I know what you might think", 0.), &heard("I know you might think", 0.), false, false);
         assert_eq!(d.mismatches.len(), 1);
         assert_eq!((d.mismatches[0].kind, d.mismatches[0].said.as_str()), (Kind::Missing, "what"));
         // The hole sits between "know" and "you".
         assert!(d.mismatches[0].start >= 0.55 && d.mismatches[0].end <= 0.61, "{:?}", d.mismatches[0]);
-        let d = diff(&meant("and then we left", 0.), &heard("and and then we left", 0.), false);
+        let d = diff_with(&meant("and then we left", 0.), &heard("and and then we left", 0.), false, false);
         assert_eq!(d.mismatches.len(), 1);
         assert_eq!(d.mismatches[0].kind, Kind::Doubled);
-        let d = diff(&meant("bro's been doing this", 0.), &heard("bro's bean coding this", 0.), false);
+        let d = diff_with(&meant("bro's been doing this", 0.), &heard("bro's bean coding this", 0.), false, false);
         assert_eq!(d.mismatches.len(), 1, "{:?}", d.mismatches);
         assert_eq!(d.mismatches[0].kind, Kind::Garbled);
         // A hesitation the edit kept unwritten costs nothing.
-        let d = diff(&meant("so we went", 0.), &heard("so um we went", 0.), false);
+        let d = diff_with(&meant("so we went", 0.), &heard("so um we went", 0.), false, false);
         assert!(d.mismatches.is_empty(), "{:?}", d.mismatches);
         // An informal spelling is the words it stands for.
-        let d = diff(&meant("we are going to win", 0.), &heard("we are gonna win", 0.), false);
+        let d = diff_with(&meant("we are going to win", 0.), &heard("we are gonna win", 0.), false, false);
         assert!(d.mismatches.is_empty(), "{:?}", d.mismatches);
     }
     #[test]
     fn a_window_finds_its_place_among_the_meant_words() {
         let all = meant("one two three four five six seven eight nine ten", 0.);
-        let d = diff(&all, &heard("four five six", 0.9), true);
+        let d = diff_with(&all, &heard("four five six", 0.9), true, false);
         assert!(d.mismatches.is_empty(), "{:?}", d.mismatches);
         assert_eq!(d.covered, (3, 6));
         // A word lost inside the window, and one cut at its edge.
-        let d = diff(&all, &heard("thr four six seven", 0.6), true);
+        let d = diff_with(&all, &heard("thr four six seven", 0.6), true, false);
         let kinds: Vec<(Kind, bool, &str)> = d.mismatches.iter().map(|m| (m.kind, m.edge, m.said.as_str())).collect();
         assert!(kinds.contains(&(Kind::Missing, false, "five")), "{kinds:?}");
         // Repeats: the read's place breaks the tie.
         let rep = meant("views one views two views", 0.);
-        let d = diff(&rep, &heard("views two", 0.9), true);
+        let d = diff_with(&rep, &heard("views two", 0.9), true, false);
         assert_eq!(d.covered, (2, 4));
     }
 }

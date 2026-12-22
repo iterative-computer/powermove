@@ -190,7 +190,6 @@ export class EffectsController {
     if (!row) return;
     const multi = p.selectedCount > 1;
     const items: MenuItem[] = [
-      { id: "save-preset", label: "Save Animation Preset…" },
       { id: "copy", label: "Copy" },
       { id: "duplicate", label: "Duplicate Effect" },
       {
@@ -226,11 +225,7 @@ export class EffectsController {
       items.find((i) => i.id === choice)?.disabled
     )
       return;
-    if (choice === "save-preset")
-      this.platform.command("saveAnimationPreset", [
-        { layer: p.layer, effects: [id] },
-      ]);
-    else if (choice === "up" || choice === "down")
+    if (choice === "up" || choice === "down")
       await this.drive({
         type: "reorder",
         id,

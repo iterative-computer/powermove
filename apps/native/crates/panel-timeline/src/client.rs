@@ -71,7 +71,7 @@ impl KeyMove {
         let mut tracks = Vec::new();
         let mut limits = (f64::NEG_INFINITY, f64::INFINITY);
         for (i, layer) in index.layers.iter().enumerate() {
-            for (j, channel) in layer.channels.iter().enumerate() {
+            for (j, channel) in layer.channels().iter().enumerate() {
                 let mut affected = false;
                 for key in channel
                     .keys
@@ -111,7 +111,7 @@ impl KeyMove {
             let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
             for &(i, j) in &self.tracks {
                 let layer = &index.layers[i];
-                let keys = &layer.channels[j].keys;
+                let keys = &layer.channels()[j].keys;
                 let changes = preview.layers.entry(layer.id.clone()).or_default();
                 let mut destination = HashSet::new();
                 for key in keys.iter().filter(|key| ids.contains(key.id.as_str())) {
@@ -149,7 +149,7 @@ pub struct TimelineClient {
     active_revision: Option<u64>,
     switch_gesture: Option<u64>,
     preview: Option<LayerPreview>,
-    adopted: Option<pm_model::Value>,
+    adopted: Option<Arc<pm_model::Value>>,
     /// The snapping setting as this client last applied or wrote it
     /// (`SNAP_UNSEEN` before the first sync). A model that differs from it
     /// was toggled here; a setting that differs was changed elsewhere.
@@ -285,25 +285,6 @@ impl TimelineClient {
             self.call_document(call, document).await?;
         }
         Ok(plan.effects)
-    }
-    /// Explicit idempotency supplied by an agent's per-writer sequence.
-    pub async fn transact_idempotent(
-        &mut self,
-        commands: Vec<pm_kernel::Command>,
-        txid: u64,
-    ) -> Result<Ack, ClientError> {
-        let request = self.model.transact(self.caller, commands, txid);
-        let ack = self
-            .kernel
-            .call(&self.project, request)
-            .await
-            .ok_or(ClientError::Closed)?
-            .map_err(|e| ClientError::Kernel(e.to_string()))?;
-        self.sync()?;
-        if let Reply::Throw(e) = &ack.reply {
-            return Err(ClientError::Rejected(e.to_string()));
-        }
-        Ok(ack)
     }
     pub async fn begin_drag(&mut self, kind: DragKind) -> Result<(), ClientError> {
         if self.active.is_some() || self.preview.is_some() {
@@ -785,7 +766,11 @@ impl TimelineClient {
             .published(&self.project)
             .ok_or(ClientError::Closed)?;
         let view = p.ui_state.timeline.clone();
-        if self.adopted.as_ref() == Some(&view) {
+        if self
+            .adopted
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(a, &view) || a == &view)
+        {
             return Ok(false);
         }
         self.adopted = Some(view);

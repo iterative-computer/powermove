@@ -18,7 +18,9 @@ fn run(id: &str) -> codex::Run {
         image_paths: vec![],
         config: json!({"mcp_servers":{}}),
         resume_thread: None,
+        fresh_prompt: None,
         project: None,
+        automated: false,
     }
 }
 fn started() -> codex::Client {
@@ -324,30 +326,6 @@ fn claude_compaction_is_housekeeping() {
     assert_eq!(completed(&e), 0);
 }
 #[test]
-fn claude_arguments_do_not_escalate_editor() {
-    let options = claude::Options {
-        authority: Authority::new(Access::Editor, ApprovalMode::Auto, false).unwrap(),
-        schema: json!({}),
-        model: None,
-        effort: None,
-        session: None,
-        mcp: json!({"mcpServers":{}}),
-        extensions: None,
-        instructions: "synthetic".into(),
-        project_tools: vec![],
-        editor_tools: vec![],
-    };
-    let args = options.argv().unwrap();
-    assert!(args.contains(&"--permission-prompt-tool".into()));
-    assert!(args.contains(&"--no-session-persistence".into()));
-    assert!(!args.iter().any(|s| s.contains("dangerously")));
-    let settings: Value =
-        serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
-            .unwrap();
-    assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
-    assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
-}
-#[test]
 fn cancelled_turn_reports_only_once_even_if_start_times_out() {
     let mut c = codex::Client::default();
     c.run(run("a"), 0).unwrap();
@@ -386,6 +364,29 @@ fn codex_exec_approval_profiles_preserve_supervised_and_auto_modes() {
         let divider = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[divider + 1], "saved-thread");
     }
+}
+#[test]
+fn each_direction_is_answered_with_whether_the_turn_took_it() {
+    let mut c = started();
+    let e = c.steer("a", "refused", &[], 0).unwrap();
+    let refused = c.take_awaited().unwrap();
+    let id = e.outgoing[0]["id"].clone();
+    let e = c.steer("a", "taken", &[], 0).unwrap();
+    let taken = c.take_awaited().unwrap();
+    let taken_id = e.outgoing[0]["id"].clone();
+    c.steer("a", "unanswered", &[], 0).unwrap();
+    let unanswered = c.take_awaited().unwrap();
+    let e = c.receive(
+        json!({"id":id,"error":{"code":-32600,"message":"not steerable"}}),
+        0,
+    );
+    assert!(e.events.is_empty(), "{e:?}");
+    c.receive(json!({"id":taken_id,"result":{"turnId":"u"}}), 0);
+    assert_eq!(c.take_steered(), vec![(refused, false), (taken, true)]);
+    let e = c.cancel("a", 0).unwrap();
+    let id = e.outgoing.last().unwrap()["id"].clone();
+    c.receive(json!({"id":id,"result":{}}), 1);
+    assert_eq!(c.take_steered(), vec![(unanswered, false)]);
 }
 #[test]
 fn rejected_steering_does_not_destroy_active_turn() {

@@ -742,7 +742,7 @@ impl Executor {
             let performance = performance_cores();
             #[cfg(not(target_os = "macos"))]
             let performance = None;
-            let count = worker_count(available);
+            let count = worker_count(available).min(2);
             if crate::profile::enabled() {
                 crate::profile::worker_event(format!(
                     "pm-audio-prepare-pool workers={count} available={available} performance_cores={performance:?}"

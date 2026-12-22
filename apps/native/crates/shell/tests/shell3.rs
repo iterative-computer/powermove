@@ -310,28 +310,6 @@ fn sf_symbols_rasterize_tinted_for_every_kind_and_header_glyph() {
         // Cached: the same request returns the same image.
         let again = symbol::rasterize("plus", 13., symbol::Weight::Medium, red, 2.).unwrap();
         assert!(Arc::ptr_eq(&image, &again));
-        for kind in [
-            "text",
-            "shape",
-            "video",
-            "image",
-            "sequence",
-            "audio",
-            "adjustment",
-            "null",
-            "camera",
-            "group",
-            "precomp",
-            "solid",
-            "light",
-            "unknown",
-        ] {
-            let name = symbol::kind_symbol(kind);
-            assert!(
-                symbol::rasterize(name, 11., symbol::Weight::Regular, 0xffffff, 2.).is_some(),
-                "{kind} → {name} is not an SF Symbol"
-            );
-        }
         for name in [
             "xmark",
             "chevron.up.chevron.down",

@@ -384,8 +384,15 @@ export function DisclosureGroup(
     leading?: ComponentChildren;
   },
 ) {
-  const { children, open, onChange, accessory, leading, alwaysShowChevron, ...rest } =
-    props;
+  const {
+    children,
+    open,
+    onChange,
+    accessory,
+    leading,
+    alwaysShowChevron,
+    ...rest
+  } = props;
   const id = useId();
   // A section heading is a label, a step under its panel's title, on a row
   // of its own.
@@ -657,8 +664,7 @@ export function EmptyState(
     },
   );
 }
-// Names used by the existing v4 ports. The compiler/legacy ui.ts export switch is
-// outside this lane: consumers currently import this components entry explicitly.
+// The shorter names the panels use.
 export {
   InspectorRow as Row,
   NumberField as NumField,

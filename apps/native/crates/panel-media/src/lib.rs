@@ -7,14 +7,12 @@ mod catalog;
 mod edit;
 mod input;
 mod model;
-mod preview;
 pub mod readiness;
 
 pub use catalog::*;
 pub use edit::*;
 pub use input::*;
 pub use model::*;
-pub use preview::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -29,11 +27,6 @@ pub enum Error {
 
 pub(crate) fn text<'a>(v: &'a pm_model::Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(pm_model::Value::as_str)
-}
-pub(crate) fn number(v: &pm_model::Value, key: &str) -> Option<f64> {
-    v.get(key)
-        .and_then(pm_model::Value::as_f64)
-        .filter(|v| v.is_finite())
 }
 pub(crate) fn object<'a>(v: &'a pm_model::Value, key: &str) -> Vec<(&'a str, &'a pm_model::Value)> {
     v.get(key)

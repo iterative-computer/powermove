@@ -13,11 +13,6 @@ pub struct Fitted {
     pub duration: f64,
     pub offset: f64,
 }
-impl Fitted {
-    pub fn shortened(self, intent: f64) -> bool {
-        self.duration < intent - 1e-6
-    }
-}
 
 /// `offset` is relative to the unchanged cut. A centred intent stays centred
 /// while both sides have handles; a zero handle shifts it wholly to one side.
@@ -156,7 +151,7 @@ mod tests {
         let rolled_b = node(r#"{"type":"video","dur":0.8,"d":{"asset":"b","speed":1,"trim":0.5}}"#);
         let fitted = fit(&root, &rolled_a, &rolled_b, 0.5, -0.25).unwrap();
         assert!((fitted.duration - 0.2).abs() < 1e-6);
-        assert!(fitted.shortened(0.5));
+        assert!(fitted.duration < 0.5 - 1e-6);
         let shifted = fit(&root, &rolled_a, &rolled_b, 0.5, -0.25001).unwrap();
         assert!(
             (shifted.duration - fitted.duration).abs() < 0.001,

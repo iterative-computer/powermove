@@ -1,6 +1,6 @@
 //! Durable request intent; process handles and computer grants never survive restart.
 use super::*;
-use pm_agents::launch::Request;
+use pm_agents::{context::Told, launch::Request};
 
 fn summary(record: &Value) -> String {
     let archived = record["conversation"]
@@ -48,6 +48,38 @@ fn summary(record: &Value) -> String {
         )
     }
 }
+/// What a saved request keeps of the directions its run was given, in
+/// bytes: the newest that fit. A recovery says how many it left out
+/// (`directionsDropped`).
+const KEPT_DIRECTIONS: usize = 1024 * 1024;
+/// A direction as a saved request keeps it (`Told::kept`), with the message
+/// that sent it, by which it is taken back (`host_refused_direction`).
+fn saved_direction(message: Option<&str>, told: &Told) -> Value {
+    let mut saved = serde_json::to_value(told.kept()).unwrap_or_default();
+    if let (Some(fields), Some(message)) = (saved.as_object_mut(), message) {
+        fields.insert("message".into(), json!(message));
+    }
+    saved
+}
+/// Drop a saved request's oldest directions until they fit
+/// `KEPT_DIRECTIONS`, counting them; the newest always stays. True when it
+/// dropped any.
+fn keep_newest(saved: &mut Value) -> bool {
+    let Some(directions) = saved["directions"].as_array_mut() else {
+        return false;
+    };
+    let mut size: usize = directions.iter().map(|d| d.to_string().len()).sum();
+    let mut dropped = 0;
+    while size > KEPT_DIRECTIONS && directions.len() > 1 {
+        size -= directions.remove(0).to_string().len();
+        dropped += 1;
+    }
+    if dropped > 0 {
+        saved["directionsDropped"] =
+            json!(saved["directionsDropped"].as_u64().unwrap_or(0) + dropped);
+    }
+    dropped > 0
+}
 pub(super) fn notice(record: &Value) -> Value {
     let saved = &record["nativeRunRequest"];
     let original = match (
@@ -85,6 +117,9 @@ impl Panel {
         if s.resume_request.is_none() {
             let mut original = request.clone();
             original.computer_consent = false;
+            for file in &mut original.files {
+                pm_agents::context::kept_file(file);
+            }
             let mut resolved = settings.clone();
             resolved.provider = request.provider;
             resolved.access = request.access;
@@ -94,6 +129,95 @@ impl Panel {
             s.admitted_request = Some(json!({"request":original,"settings":resolved}));
         }
         Ok(())
+    }
+    /// A direction the run was given, live or by restarting its turn, as it
+    /// was sent: the request saved for its recovery asks it again
+    /// (`directions`), since nothing else the thread keeps carries it. It is
+    /// kept in its parts (`Told::kept`) with the message that sent it. It
+    /// costs no other direction its place until the run has answered
+    /// (`host_settled_directions`).
+    pub fn host_accepted_direction(
+        &mut self,
+        thread: &str,
+        run: &str,
+        message: Option<&str>,
+        told: &Told,
+        now: u64,
+    ) {
+        let Some(s) = self.sessions.get_mut(thread) else {
+            return;
+        };
+        let direction = saved_direction(message, told);
+        let mut kept = false;
+        for saved in [&mut s.admitted_request, &mut s.resume_request]
+            .into_iter()
+            .flatten()
+            .filter(|saved| saved["request"]["run"] == run)
+        {
+            match saved["directions"].as_array_mut() {
+                Some(directions) => directions.push(direction.clone()),
+                None => saved["directions"] = json!([direction.clone()]),
+            }
+            kept = true;
+        }
+        if kept {
+            self.defer_save(now);
+        }
+    }
+    /// The run answered every direction it was given so far: the saved
+    /// request keeps only the newest that fit (`keep_newest`). Never sooner,
+    /// so one it refuses can't push out one it took.
+    pub fn host_settled_directions(&mut self, thread: &str, run: &str, now: u64) {
+        let Some(s) = self.sessions.get_mut(thread) else {
+            return;
+        };
+        let mut dropped = false;
+        for saved in [&mut s.admitted_request, &mut s.resume_request]
+            .into_iter()
+            .flatten()
+            .filter(|saved| saved["request"]["run"] == run)
+        {
+            dropped |= keep_newest(saved);
+        }
+        if dropped {
+            self.defer_save(now);
+        }
+    }
+    /// A direction the person was told to send again, after the run refused
+    /// it and the restart that would carry it failed: a recovery doesn't ask
+    /// it. It is found by the message that sent it, never by its words, which
+    /// another direction may repeat; one with no message, by what was kept.
+    pub fn host_refused_direction(
+        &mut self,
+        thread: &str,
+        run: &str,
+        message: Option<&str>,
+        told: &Told,
+        now: u64,
+    ) {
+        let Some(s) = self.sessions.get_mut(thread) else {
+            return;
+        };
+        let direction = saved_direction(message, told);
+        let mut kept = false;
+        for saved in [&mut s.admitted_request, &mut s.resume_request]
+            .into_iter()
+            .flatten()
+            .filter(|saved| saved["request"]["run"] == run)
+        {
+            if let Some(directions) = saved["directions"].as_array_mut()
+                && let Some(at) = directions.iter().rposition(|saved| match message {
+                    Some(message) => saved["message"] == message,
+                    None => *saved == direction,
+                })
+            {
+                directions.remove(at);
+                kept = true;
+            }
+        }
+        if kept {
+            self.defer_save(now);
+        }
     }
     pub fn recovery_provider(&self, thread: &str) -> Result<Provider> {
         let s = self.session(thread)?;
@@ -263,6 +387,68 @@ mod tests {
         p.save(&mut store, 1).unwrap();
         let restored = Panel::load(&mut store, "p", "blank", 2).unwrap();
         (store, restored)
+    }
+    /// Subagent 3, round six: a saved request kept every direction its run
+    /// was given whole. It keeps a long file as where its text is, the
+    /// newest directions that fit with how many it left out, and none the
+    /// person was told to send again.
+    #[test]
+    fn a_saved_request_keeps_the_newest_directions_and_no_refused_one() {
+        let mut store = Memory::default();
+        let mut p = Panel::load(&mut store, "p", "t", 0).unwrap();
+        p.draft_mut("t")
+            .unwrap()
+            .insert_text("original task", 1, false);
+        p.submit("t", "old", "original-request", 1).unwrap();
+        let settings = p.session("t").unwrap().settings.clone();
+        let notes = "a".repeat(pm_agents::context::KEPT_FILE_TEXT + 1);
+        let req = Request {
+            run: "old".into(),
+            prompt: "original task".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: settings.access,
+            approval: ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: "/synthetic".into(),
+            images: vec![],
+            files: vec![json!({"name":"notes.txt","content":notes,"path":"/synthetic/notes.txt"})],
+            role: None,
+            project: Some("p".into()),
+        };
+        p.host_admitted_request("t", "old", &req, &settings)
+            .unwrap();
+        let file = &p.sessions["t"].admitted_request.as_ref().unwrap()["request"]["files"][0];
+        assert_eq!(file["content"], Value::Null);
+        assert_eq!(file["path"], "/synthetic/notes.txt");
+        let words = |i: usize| Told::words(format!("{i}{}", "b".repeat(200 * 1024)), vec![]);
+        for i in 0..6 {
+            p.host_accepted_direction("t", "old", Some(&format!("m{i}")), &words(i), 2);
+        }
+        // Round eight (Sol): the oldest go only once the run has answered.
+        let pending = p.sessions["t"].admitted_request.as_ref().unwrap()["directions"].clone();
+        assert_eq!(pending.as_array().unwrap().len(), 6);
+        p.host_settled_directions("t", "old", 2);
+        let told = |p: &Panel| {
+            let saved = p.sessions["t"].admitted_request.clone().unwrap();
+            let firsts = saved["directions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| &d["words"].as_str().unwrap()[..1])
+                .collect::<String>();
+            (firsts, saved["directionsDropped"].clone())
+        };
+        assert_eq!(told(&p), ("12345".into(), json!(1)));
+        p.host_refused_direction("t", "old", Some("m4"), &words(4), 3);
+        assert_eq!(told(&p), ("1235".into(), json!(1)));
+        // Subagent 3, round eight: the same words sent again. The one whose
+        // message the person is told to send again goes, not the newest.
+        p.host_accepted_direction("t", "old", Some("again"), &words(2), 3);
+        p.host_refused_direction("t", "old", Some("m2"), &words(2), 3);
+        assert_eq!(told(&p), ("1352".into(), json!(1)));
+        p.save(&mut store, 4).unwrap();
     }
     #[test]
     fn saved_work_summary_keeps_same_run_steering_checkpoints_and_excludes_failures() {

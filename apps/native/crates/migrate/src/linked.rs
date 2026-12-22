@@ -267,7 +267,6 @@ pub fn link_many_with_disk(
             .to_string(),
         records: BTreeMap::new(),
         disk_records: BTreeMap::new(),
-        disk_sources: BTreeMap::new(),
         closure: Vec::new(),
         blocked_owners: BTreeSet::new(),
         mapping_conflicts: BTreeSet::new(),

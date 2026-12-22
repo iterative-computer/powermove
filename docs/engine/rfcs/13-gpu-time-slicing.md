@@ -1,5 +1,7 @@
 # RFC 13: GPU time slicing and deadline signals
 
+> Historical design. The native engine runs in process. The message protocol described here was retired.
+
 Status: draft, version 0. Module: `pm_protocol::slicing`. Gates Phase 2;
 freezes when Phase 2 starts. Owner: Engine and platform (priority and
 slicing, section 27). Producers: the interactive engine (signals), host
@@ -17,8 +19,8 @@ keeps one in flight, submits only into the gap after the interactive
 engine's frame (frame alignment), runs at utility QoS during playback (user
 exports use default QoS while idle), and yields when the
 interactive engine reports a deadline miss. Blender jobs pause during
-playback. Spike S8 measured the policy (`docs/engine/spikes/S8.md`); plan
-section 26 amendment 12 adopted it.
+playback. Plan section 26
+amendment 12 adopted the policy.
 
 ## Types
 

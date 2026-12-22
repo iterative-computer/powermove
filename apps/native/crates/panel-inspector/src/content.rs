@@ -3,7 +3,7 @@
 use crate::view::{number, object, text};
 use crate::{Binding, Inspector, InspectorError, PropertyId};
 use pm_kernel::commands::properties::{KeyMode, SetProperty};
-use pm_kernel::{Caller, ContentCommand, PropertyCommand, Request, TimingCommand};
+use pm_kernel::{Caller, ContentCommand, PropertyCommand, Request};
 use pm_model::{Map, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +12,14 @@ pub struct FontAxis {
     pub default: f64,
     pub min: Option<f64>,
     pub max: Option<f64>,
+}
+impl FontAxis {
+    fn valid_range(&self) -> bool {
+        self.default.is_finite()
+            && self.min.is_none_or(f64::is_finite)
+            && self.max.is_none_or(f64::is_finite)
+            && !matches!((self.min, self.max), (Some(min), Some(max)) if min > max)
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontFace {
@@ -24,10 +32,6 @@ pub struct FontFacts {
     pub faces: Vec<FontFace>,
     pub readable: bool,
 }
-/// Platform font enumeration/inspection is outside this model.
-pub trait FontProvider {
-    fn inspect(&self, family: &str, refresh: bool) -> Result<FontFacts, InspectorError>;
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxisState {
     pub axis: FontAxis,
@@ -36,34 +40,8 @@ pub struct AxisState {
 }
 pub use pm_kernel::commands::timing::RetimeMode as RemapMode;
 
-pub fn nearest_face(faces: &[FontFace], weight: f64, italic: bool) -> Option<&FontFace> {
-    let same_slope = faces.iter().any(|f| f.italic == italic);
-    faces
-        .iter()
-        .filter(|f| !same_slope || f.italic == italic)
-        .min_by(|a, b| {
-            (a.weight - weight)
-                .abs()
-                .total_cmp(&(b.weight - weight).abs())
-        })
-}
 pub fn valid_axis_tag(tag: &str) -> bool {
     tag.len() == 4 && tag.bytes().all(|b| (0x20..=0x7e).contains(&b))
-}
-pub fn smoothing_detent(value: f64) -> Result<f64, InspectorError> {
-    if !value.is_finite() {
-        return Err(InspectorError::InvalidInput);
-    }
-    Ok(if (value - 60.0).abs() <= 2.0 {
-        60.0
-    } else {
-        value.clamp(0.0, 100.0)
-    })
-}
-/// Cycle-safe tag behavior, including the shipped maximum nesting depth.
-pub fn precomp_carries_audio(comp: &str, comps: &Value) -> bool {
-    let comps = pm_model::Node::from_value(comps.clone(), 0);
-    precomp_node_carries_audio(comp, Some(&comps))
 }
 
 pub(crate) fn precomp_node_carries_audio(comp: &str, comps: Option<&pm_model::Node>) -> bool {
@@ -100,24 +78,83 @@ pub(crate) fn precomp_node_carries_audio(comp: &str, comps: Option<&pm_model::No
 
     comps.is_some_and(|comps| visit(comp, comps, 0, &mut Vec::new()))
 }
+pub(crate) fn axis_channel(value: Value) -> Value {
+    object([
+        ("v", value),
+        ("kf", Value::Array(vec![])),
+        ("expr", Value::Null),
+    ])
+}
+
 impl Inspector {
-    pub fn set_content_patch(
+    /// Resolve the preset per layer. An explicit axis wins over the face
+    /// weight, but a saved axis from another family must not take over a
+    /// static font or hide an existing animation on the face weight.
+    pub fn bind_text_weights(
         &mut self,
-        caller: Caller,
-        layer: &str,
-        patch: &Map,
-        time: f64,
-    ) -> Result<Request, InspectorError> {
-        let bindings = patch
-            .keys()
-            .map(|k| Binding::Content {
-                layer: layer.into(),
-                field: k.to_string_lossy(),
-            })
-            .collect::<Vec<_>>();
-        let values = patch.values().cloned().collect::<Vec<_>>();
-        self.set_many(caller, &bindings, &values, time)
+        mut inspect: impl FnMut(&str) -> Option<FontAxis>,
+    ) -> Result<(), InspectorError> {
+        self.weight_axes.clear();
+        for layer in &self.selected {
+            let source = self.layer_node(layer)?;
+            let Some(d) = source.get("d") else { continue };
+            if crate::view::node_text(source, "type") != "text" {
+                continue;
+            }
+            if d.get("fontAxis.wght").is_none()
+                && let Some(weight) = d.get("weight")
+                && (!crate::view::node_array(weight.get("kf")).is_empty()
+                    || pm_eval::node::truthy(weight.get("expr")))
+            {
+                continue;
+            }
+            if let Some(axis) = inspect(crate::view::node_text(d, "font")) {
+                if axis.tag != "wght" || !axis.valid_range() {
+                    return Err(InspectorError::InvalidInput);
+                }
+                self.weight_axes.insert(layer.clone(), axis);
+            }
+        }
+        Ok(())
     }
+
+    pub fn weight_axis(&self, layer: &str) -> Option<&FontAxis> {
+        self.weight_axes.get(layer)
+    }
+    pub(crate) fn needs_weight_axis(&self, layer: &str) -> Result<bool, InspectorError> {
+        Ok(self.weight_axis(layer).is_some()
+            && self
+                .layer_node(layer)?
+                .get("d")
+                .and_then(|d| d.get("fontAxis.wght"))
+                .is_none())
+    }
+
+    pub fn weight_path(&self, layer: &str) -> &'static str {
+        if self.weight_axis(layer).is_some() {
+            "c.fontAxis.wght"
+        } else {
+            "c.weight"
+        }
+    }
+
+    pub(crate) fn initial_weight(
+        &mut self,
+        layer: &str,
+        axis: &FontAxis,
+        time: f64,
+    ) -> Result<Value, InspectorError> {
+        let value = match self.evaluate(&PropertyId::new(layer, "c.weight"), time) {
+            Ok(value) => value.as_f64().filter(|w| *w != 0.0),
+            Err(InspectorError::MissingProperty(_)) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Value::Number(value.unwrap_or(axis.default).clamp(
+            axis.min.unwrap_or(f64::NEG_INFINITY),
+            axis.max.unwrap_or(f64::INFINITY),
+        )))
+    }
+
     pub fn independent_corners(
         &mut self,
         caller: Caller,
@@ -176,12 +213,7 @@ impl Inspector {
         facts: &FontFacts,
         time: f64,
     ) -> Result<Vec<AxisState>, InspectorError> {
-        if facts.axes.iter().any(|a| {
-            !a.default.is_finite()
-                || a.min.is_some_and(|v| !v.is_finite())
-                || a.max.is_some_and(|v| !v.is_finite())
-                || matches!((a.min,a.max),(Some(min),Some(max))if min>max)
-        }) {
+        if facts.axes.iter().any(|a| !a.valid_range()) {
             return Err(InspectorError::InvalidInput);
         }
         let source = self.layer(layer)?;
@@ -217,30 +249,13 @@ impl Inspector {
         }
         let mut out = Vec::new();
         for (axis, saved) in axes {
-            let id = PropertyId::new(layer, format!("c.fontAxis.{}", axis.tag));
-            let value = if self.property(&id)?.is_some() {
-                self.evaluate(&id, time)?
+            let field = format!("fontAxis.{}", axis.tag);
+            let value = if source.get("d").and_then(|d| d.get(&field)).is_some() {
+                self.evaluate(&PropertyId::new(layer, format!("c.{field}")), time)?
+            } else if axis.tag == "wght" {
+                self.initial_weight(layer, &axis, time)?
             } else {
-                let initial = if axis.tag == "wght" {
-                    self.binding_state(
-                        &Binding::Content {
-                            layer: layer.into(),
-                            field: "weight".into(),
-                        },
-                        time,
-                    )?
-                    .value
-                    .as_f64()
-                    .filter(|w| *w != 0.0)
-                    .unwrap_or(axis.default)
-                    .clamp(
-                        axis.min.unwrap_or(f64::NEG_INFINITY),
-                        axis.max.unwrap_or(f64::INFINITY),
-                    )
-                } else {
-                    axis.default
-                };
-                Value::Number(initial)
+                Value::Number(axis.default)
             };
             out.push(AxisState { axis, value, saved });
         }
@@ -278,14 +293,7 @@ impl Inspector {
                 .is_none()
             {
                 let mut patch = Map::new();
-                patch.insert(
-                    field.as_str(),
-                    object([
-                        ("v", axis.default.into()),
-                        ("kf", Value::Array(vec![])),
-                        ("expr", Value::Null),
-                    ]),
-                );
+                patch.insert(field.as_str(), axis_channel(axis.default.into()));
                 commands.push(
                     ContentCommand::Set {
                         layer_id: id.into(),
@@ -306,65 +314,21 @@ impl Inspector {
         }
         self.transaction(caller, commands)
     }
-    /// Import happens asynchronously in the host. Accept only a registered
-    /// asset of the requested kind; cancellation calls no model mutation.
-    pub fn imported_source(
-        &mut self,
-        caller: Caller,
-        layer: &str,
-        kind: &str,
-        asset: &str,
-        time: f64,
-    ) -> Result<Request, InspectorError> {
-        if !["image", "video"].contains(&kind) || text(&self.layer(layer)?, "type") != kind {
-            return Err(InspectorError::InvalidInput);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::precomp_node_carries_audio;
+
+    #[test]
+    fn recursive_audio_detection_handles_video_missing_and_cycles() {
+        let comps = pm_model::Node::from_value(
+            pm_model::json::parse(r#"{"a":{"layers":[{"type":"precomp","d":{"comp":"b"}}]},"b":{"layers":[{"type":"video","d":{"asset":"V","embeddedAudio":true}}]},"cycle":{"layers":[{"type":"precomp","d":{"comp":"cycle"}}]},"silent":{"layers":[{"type":"video","d":{"asset":"V","embeddedAudio":false}}]}}"#).unwrap(),
+            0,
+        );
+        assert!(precomp_node_carries_audio("a", Some(&comps)));
+        for id in ["missing", "cycle", "silent", ""] {
+            assert!(!precomp_node_carries_audio(id, Some(&comps)));
         }
-        let root = self
-            .published
-            .snapshot
-            .root()
-            .ok_or(InspectorError::InvalidInput)?;
-        let actual = root
-            .get("assets")
-            .and_then(|a| a.get(asset))
-            .map(|a| a.to_value())
-            .ok_or(InspectorError::InvalidInput)?;
-        if text(&actual, "kind") != kind {
-            return Err(InspectorError::InvalidInput);
-        }
-        self.set(
-            caller,
-            Binding::Content {
-                layer: layer.into(),
-                field: "asset".into(),
-            },
-            asset.into(),
-            time,
-        )
-    }
-    /// The Time buttons (`retiming.ts`): one kernel step, as the menu and
-    /// the agent run it.
-    pub fn remap(
-        &mut self,
-        caller: Caller,
-        layer: &str,
-        mode: RemapMode,
-        time: f64,
-    ) -> Result<Request, InspectorError> {
-        let source = self.layer(layer)?;
-        if !["video", "precomp"].contains(&text(&source, "type")) || !time.is_finite() {
-            return Err(InspectorError::InvalidInput);
-        }
-        self.transaction(
-            caller,
-            vec![
-                TimingCommand::Retime {
-                    layer_ids: vec![layer.into()],
-                    mode,
-                    time,
-                }
-                .into(),
-            ],
-        )
     }
 }

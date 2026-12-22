@@ -83,7 +83,7 @@ impl Op {
     }
 }
 /// GPUI/macOS implements this; Linux's recorder is an exact inspectable double.
-/// DESIGN-TODO(opus): supply native marker/keyframe.hold paths and Rendering
+/// DESIGN-TODO(opus): supply native keyframe.hold paths and Rendering
 /// stripe pitch/period. Named requests below do not invent art or cadence.
 /// The host clips all operations to the supplied viewport before rasterisation.
 pub trait Painter {
@@ -476,12 +476,6 @@ impl PaintRow {
         }
     }
 }
-#[derive(Clone, Debug)]
-pub struct Marker {
-    pub id: String,
-    pub seconds: f64,
-    pub name: String,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarState {
     Missing,
@@ -601,9 +595,8 @@ pub struct Scene {
     pub duration: f64,
     pub fps: f64,
     pub work_area: (f64, f64),
-    pub markers: Vec<Marker>,
     /// The beat grid (`chrome.timeline.beatGrid`): beats and downbeats in
-    /// seconds, drawn through the tracks behind the markers.
+    /// seconds, drawn through the tracks behind the clips.
     pub beats: Vec<f64>,
     pub downbeats: Vec<f64>,
     /// A filmstrip clip's name sits in a band under its frames (a pro
@@ -640,7 +633,7 @@ fn vector_row(layer: &crate::Layer, channel: &crate::Channel) -> Option<VectorRo
     if channel.vector_path() {
         use pm_model::schema::{Codec, PathGeometry};
         let mut keys: Vec<_> = channel.keys.iter()
-            .map(|key| (key, PathGeometry::decode(key.value.clone()).ok()))
+            .map(|key| (key, PathGeometry::decode(key.value.to_value()).ok()))
             .collect();
         keys.sort_by(|(a, _), (b, _)| a.time.total_cmp(&b.time));
         let pairs = keys.windows(2).filter_map(|pair| {
@@ -964,7 +957,7 @@ impl Scene {
                     RowId::Layer(id) => {
                         let layer = layer.expect("a layer row has an indexed layer");
                         let summary = layer.summary(|layer| {
-                            keys(layer, layer.channels.iter().collect())
+                            keys(layer, layer.channels().iter().collect())
                                 .into_iter()
                                 .map(|key| Key { selected: false, ..key })
                                 .collect()
@@ -1037,7 +1030,7 @@ impl Scene {
                     RowId::Property { layer_id, channel } => model
                         .index
                         .channel(layer_id, channel)
-                        .and_then(|channel| channel.vertex_label.clone())
+                        .and_then(|channel| channel.vertex_label().map(str::to_owned))
                         .unwrap_or_else(|| p.accessibility_label(&row.id)),
                     _ => p.accessibility_label(&row.id),
                 };
@@ -1184,17 +1177,6 @@ impl Scene {
                 .filter_map(|layer| Some((layer.id.clone(), layer.label_color.clone()?))).collect()));
         scene.label_mode = model.chrome.label_color_mode;
         scene.work_area = (model.index.work[0], model.index.work[1]);
-        scene.markers = model
-            .index
-            .markers
-            .iter()
-            .enumerate()
-            .map(|(i, m)| Marker {
-                id: m.id.clone().unwrap_or_else(|| format!("marker-{i}")),
-                seconds: m.time,
-                name: m.name.to_string_lossy(),
-            })
-            .collect();
         let seconds = |ms: &Vec<u64>| ms.iter().map(|m| *m as f64 / 1000.).collect::<Vec<_>>();
         scene.beats = seconds(&model.chrome.beats);
         scene.downbeats = seconds(&model.chrome.downbeats);
@@ -1494,7 +1476,6 @@ impl Scene {
             duration,
             fps,
             work_area: (0., duration),
-            markers: vec![],
             beats: vec![],
             downbeats: vec![],
             names_below: false,
@@ -1718,21 +1699,6 @@ impl Scene {
     pub fn prepare_reaching(&self, v: Viewport, t: &Tokens, reach: f64) -> Result<Frame, Error> {
         self.prepare_in(v, t, reach, Seen::of(v), None, None)
     }
-    /// [`Self::prepare_reaching`] with the tracks and the ruler `reach_x`
-    /// points past each side of the view too: the frame is prepared for a
-    /// view that much wider each side, starting `reach_x` earlier (its
-    /// `viewport`), so the view's own tracks start `reach_x` into it. Clip
-    /// names, marks and grips and the ruler's first label stand where the view
-    /// itself shows them (a name stays in sight at the view's left edge).
-    pub fn prepare_wide(
-        &self,
-        v: Viewport,
-        t: &Tokens,
-        reach: f64,
-        reach_x: f64,
-    ) -> Result<Frame, Error> {
-        self.prepare_with_reach(v, t, reach, reach_x, None, None)
-    }
     pub fn prepare_native(
         &self,
         v: Viewport,
@@ -1787,7 +1753,6 @@ impl Scene {
             || self.work_area.0 < 0.
             || self.work_area.0 > self.work_area.1
             || self.work_area.1 > self.duration
-            || self.markers.iter().any(|m| !m.seconds.is_finite())
             || self
                 .bars
                 .iter()
@@ -2624,28 +2589,6 @@ impl Scene {
                 ops.push(o);
             }
         }
-        // Marker pins sit on the ruler's foot; a guide drops through the tracks.
-        for marker in &self.markers {
-            let x = v.x(marker.seconds);
-            if x >= v.layer_column && x <= v.width {
-                let mut o = Op::new(
-                    format!("marker-guide:{}", marker.id),
-                    "rect",
-                    Rect::new(x, h, m.border as f64, v.height - h),
-                    c.secondary,
-                );
-                o.opacity = 0.35;
-                ops.push(o);
-                let mut o = Op::new(
-                    format!("marker:{}", marker.id),
-                    "marker",
-                    Rect::new(x - 4.5, h - 11., 9., 10.),
-                    c.secondary,
-                );
-                o.detail = json!({"name":marker.name,"seconds":marker.seconds});
-                ops.push(o);
-            }
-        }
         for (i, b) in self.bars.iter().enumerate() {
             if b.state == BarState::Stale {
                 continue;
@@ -2747,7 +2690,7 @@ fn valid_clip(c: &Clip) -> bool {
             })
 }
 /// The tracks a reader sees, in a frame's x: the whole view's, or for a
-/// frame prepared wider ([`Scene::prepare_wide`]) the part the view shows.
+/// frame prepared wider ([`Scene::prepare_native`]) the part the view shows.
 #[derive(Clone, Copy)]
 struct Seen {
     left: f64,
@@ -3701,11 +3644,6 @@ impl Frame {
     pub fn hit_layer_key_across(&self, x: f64, y: f64, reach: f64, row: f64) -> Option<(String, String)> {
         self.hit_key_across(x, y, reach, row).and_then(on_layer)
     }
-    /// The key under a point as `(layer, key)`: key ids may repeat across
-    /// layers, so the row it sits on names its layer.
-    pub fn hit_layer_key(&self, x: f64, y: f64, slop: f64) -> Option<(String, String)> {
-        self.hit_key(x, y, slop).and_then(on_layer)
-    }
     /// One accessible element per painted clip, in paint order: its name and
     /// times, whether it is selected, and its visible body within the tracks.
     pub fn clip_nodes(&self) -> Vec<ClipNode> {
@@ -3770,12 +3708,6 @@ impl Frame {
         })
     }
 
-    pub fn hit_transition(&self, x: f64, y: f64) -> Option<(String, Edge)> {
-        let op = self.transition_at(x, y)?;
-        let layer = op.detail["layer"].as_str()?.to_owned();
-        let edge = if op.detail["edge"] == "in" { Edge::In } else { Edge::Out };
-        Some((layer, edge))
-    }
     pub fn hit_clip<'a>(&'a self, x: f64, y: f64) -> Option<(&'a str, Option<Edge>)> {
         if y < self.rows_top
             || y >= self.viewport.height
@@ -4377,7 +4309,7 @@ pub fn snap_guide(v: Viewport, ruler: f64, target: Option<f64>) -> Vec<Op> {
     line.clip = Some(clip);
     let mut pin = Op::new(
         "snap-guide-pin",
-        "marker",
+        "snap-pin",
         Rect::new(x - 4., ruler, 8., 7.),
         0xe7c84b,
     );

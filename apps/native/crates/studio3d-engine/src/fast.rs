@@ -26,20 +26,35 @@ struct Mesh {
     count: u32,
     last_used: u64,
 }
+#[derive(Default)]
+struct FrameSlot {
+    camera_buf: Option<(wgpu::Buffer, u64)>,
+    materials_buf: Option<(wgpu::Buffer, u64)>,
+    instances_buf: Option<(wgpu::Buffer, u64)>,
+    lights_buf: Option<(wgpu::Buffer, u64)>,
+    bind_group: Option<wgpu::BindGroup>,
+}
+const FRAME_RING: usize = 3;
 pub struct Raster {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    color: wgpu::RenderPipeline,
-    perspective_color_depth: wgpu::RenderPipeline,
-    orthographic_color_depth: wgpu::RenderPipeline,
-    perspective_depth: wgpu::RenderPipeline,
-    orthographic_depth: wgpu::RenderPipeline,
-    background: wgpu::RenderPipeline,
-    flip: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    color: std::sync::OnceLock<wgpu::RenderPipeline>,
+    perspective_color_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
+    orthographic_color_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
+    perspective_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
+    orthographic_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
+    background: std::sync::OnceLock<wgpu::RenderPipeline>,
+    flip: std::sync::OnceLock<wgpu::RenderPipeline>,
     meshes: Vec<Mesh>,
     mesh_frame: u64,
     maps: Option<TextureMaps>,
     texture: Option<wgpu::Texture>,
+    texture_view: Option<wgpu::TextureView>,
+    ring: [FrameSlot; FRAME_RING],
+    ring_index: usize,
     sampler: wgpu::Sampler,
     depth_target: Option<wgpu::Texture>,
     flip_target: Option<wgpu::Texture>,
@@ -52,6 +67,31 @@ fn buffer(device: &wgpu::Device, bytes: &[u8], usage: wgpu::BufferUsages) -> wgp
         contents: if bytes.is_empty() { &[0; 16] } else { bytes },
         usage,
     })
+}
+fn write_or_exact(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    slot: &mut Option<(wgpu::Buffer, u64)>,
+    bytes: &[u8],
+    usage: wgpu::BufferUsages,
+) -> bool {
+    let data = if bytes.is_empty() { &[0u8; 16][..] } else { bytes };
+    let needed = data.len() as u64;
+    if let Some((buf, cap)) = slot.as_ref()
+        && *cap == needed
+    {
+        queue.write_buffer(buf, 0, data);
+        return false;
+    }
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Studio Fast data"),
+        size: needed,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buf, 0, data);
+    *slot = Some((buf, needed));
+    true
 }
 impl Raster {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
@@ -92,129 +132,15 @@ impl Raster {
                 count: None,
             },
         ];
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Studio Fast"),
             entries: &entries,
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Studio Fast"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2,4=>Float32x4,5=>Uint32];
-        let make = |depth_only, depth_write, depth_compare| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Studio Fast"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attributes,
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(if depth_only { "depth" } else { "fs" }),
-                    compilation_options: Default::default(),
-                    targets: if depth_only {
-                        &[]
-                    } else {
-                        &[Some(wgpu::ColorTargetState {
-                            format: wgpu::TextureFormat::Rgba8Unorm,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })]
-                    },
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(depth_compare),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let background = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Studio Fast background"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("sky_vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("sky_fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Equal),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let flip_shader=device.create_shader_module(wgpu::ShaderModuleDescriptor { label:Some("Studio Fast row orientation"),source:wgpu::ShaderSource::Wgsl(r#"
-@group(0) @binding(0) var source:texture_2d<f32>;
-@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
- let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));return vec4f(p[i],0.,1.);
-}
-@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
- let size=textureDimensions(source);return textureLoad(source,vec2i(i32(p.x),i32(size.y)-1-i32(p.y)),0);
-}"#.into()) });
-        let flip = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Studio Fast row orientation"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &flip_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &flip_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let color = make(false, false, wgpu::CompareFunction::Equal);
-        let perspective_color_depth = make(false, true, wgpu::CompareFunction::GreaterEqual);
-        let orthographic_color_depth = make(false, true, wgpu::CompareFunction::LessEqual);
-        let perspective_depth = make(true, true, wgpu::CompareFunction::GreaterEqual);
-        let orthographic_depth = make(true, true, wgpu::CompareFunction::LessEqual);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Studio Fast maps"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -224,23 +150,181 @@ impl Raster {
         Self {
             device,
             queue,
-            color,
-            perspective_color_depth,
-            orthographic_color_depth,
-            perspective_depth,
-            orthographic_depth,
-            background,
-            flip,
+            shader,
+            bind_group_layout,
+            pipeline_layout,
+            color: std::sync::OnceLock::new(),
+            perspective_color_depth: std::sync::OnceLock::new(),
+            orthographic_color_depth: std::sync::OnceLock::new(),
+            perspective_depth: std::sync::OnceLock::new(),
+            orthographic_depth: std::sync::OnceLock::new(),
+            background: std::sync::OnceLock::new(),
+            flip: std::sync::OnceLock::new(),
             meshes: vec![],
             mesh_frame: 0,
             maps: None,
             texture: None,
+            texture_view: None,
+            ring: Default::default(),
+            ring_index: 0,
             sampler,
             depth_target: None,
             flip_target: None,
             #[cfg(test)]
             test_depth: None,
         }
+    }
+    fn make_mesh_pipeline(
+        &self,
+        depth_only: bool,
+        depth_write: bool,
+        depth_compare: wgpu::CompareFunction,
+    ) -> wgpu::RenderPipeline {
+        let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2,4=>Float32x4,5=>Uint32];
+        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Studio Fast"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attributes,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some(if depth_only { "depth" } else { "fs" }),
+                compilation_options: Default::default(),
+                targets: if depth_only {
+                    &[]
+                } else {
+                    &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })]
+                },
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(depth_write),
+                depth_compare: Some(depth_compare),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+    fn color_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.color
+            .get_or_init(|| self.make_mesh_pipeline(false, false, wgpu::CompareFunction::Equal))
+    }
+    fn perspective_color_depth_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.perspective_color_depth.get_or_init(|| {
+            self.make_mesh_pipeline(false, true, wgpu::CompareFunction::GreaterEqual)
+        })
+    }
+    fn orthographic_color_depth_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.orthographic_color_depth.get_or_init(|| {
+            self.make_mesh_pipeline(false, true, wgpu::CompareFunction::LessEqual)
+        })
+    }
+    fn perspective_depth_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.perspective_depth.get_or_init(|| {
+            self.make_mesh_pipeline(true, true, wgpu::CompareFunction::GreaterEqual)
+        })
+    }
+    fn orthographic_depth_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.orthographic_depth.get_or_init(|| {
+            self.make_mesh_pipeline(true, true, wgpu::CompareFunction::LessEqual)
+        })
+    }
+    fn background_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.background.get_or_init(|| {
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Studio Fast background"),
+                layout: Some(&self.pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("sky_vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("sky_fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Equal),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+    fn flip_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.flip.get_or_init(|| {
+            let flip_shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Studio Fast row orientation"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r#"
+@group(0) @binding(0) var source:texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+ let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));return vec4f(p[i],0.,1.);
+}
+@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
+ let size=textureDimensions(source);return textureLoad(source,vec2i(i32(p.x),i32(size.y)-1-i32(p.y)),0);
+}"#
+                    .into(),
+                ),
+            });
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Studio Fast row orientation"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &flip_shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &flip_shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
     }
     fn mesh(&mut self, i: &MeshInstance, materials: usize) -> Result<(usize, u32), String> {
         let single_material = i.mesh.triangle_materials.is_empty();
@@ -320,10 +404,7 @@ impl Raster {
         });
         Ok((index, material_base))
     }
-    fn maps(&mut self, input: &SceneInput) {
-        if self.texture.is_some() && self.maps == input.maps {
-            return;
-        }
+    fn maps(&mut self, input: &SceneInput) -> bool {
         let (width, height, layers) = input
             .maps
             .as_ref()
@@ -331,8 +412,12 @@ impl Raster {
         let reuse = self.texture.as_ref().is_some_and(|t| {
             t.width() == width && t.height() == height && t.depth_or_array_layers() >= layers
         });
+        if reuse && self.maps.is_none() && input.maps.is_none() {
+            return false;
+        }
+        let mut rebuilt_texture = false;
         if !reuse {
-            self.texture = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Studio Fast maps"),
                 size: wgpu::Extent3d {
                     width,
@@ -346,9 +431,19 @@ impl Raster {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+            });
+            self.texture_view = Some(tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
             }));
+            self.texture = Some(tex);
+            for slot in &mut self.ring {
+                slot.bind_group = None;
+            }
+            rebuilt_texture = true;
         }
         let texture = self.texture.as_ref().unwrap();
+        let mut any_uploaded = false;
         for layer in 0..layers {
             if reuse
                 && self
@@ -356,7 +451,21 @@ impl Raster {
                     .as_ref()
                     .zip(input.maps.as_ref())
                     .is_some_and(|(old, new)| {
-                        (layer as usize) < old.layers.len() && old.same_layer(new, layer as usize)
+                        let idx = layer as usize;
+                        if idx >= old.layers.len() {
+                            return false;
+                        }
+                        let (a, b) = (&old.layers[idx], &new.layers[idx]);
+                        if Arc::ptr_eq(a, b) {
+                            true
+                        } else if a.len() >= 65536 {
+                            // Unchanged imported and live-captured maps already
+                            // share identical Arcs; avoid 4 MB memcmp on every
+                            // animated live screen frame.
+                            false
+                        } else {
+                            a == b
+                        }
                     })
             {
                 continue;
@@ -367,7 +476,7 @@ impl Raster {
                 .map_or(&[255; 4][..], |m| m.layers[layer as usize].as_slice());
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: 0,
@@ -388,8 +497,12 @@ impl Raster {
                     depth_or_array_layers: 1,
                 },
             );
+            any_uploaded = true;
         }
-        self.maps = input.maps.clone();
+        if any_uploaded || rebuilt_texture || self.maps.is_none() != input.maps.is_none() {
+            self.maps = input.maps.clone();
+        }
+        rebuilt_texture
     }
     pub fn render_oriented(
         &mut self,
@@ -467,7 +580,7 @@ impl Raster {
                 layers.push(aux.id.clone());
             }
         }
-        self.maps(input);
+        let mut rebind = self.maps(input);
         // Orientation is a final pixel-row transport, never a camera reflection:
         // reflecting projected Y changes the rasterizer's top-left edge rule.
         let camera = camera(input, request, false);
@@ -475,67 +588,74 @@ impl Raster {
         if lights.is_empty() {
             lights.push(bytemuck::Zeroable::zeroed());
         }
-        let camera = buffer(
-            &self.device,
-            bytemuck::cast_slice(&camera),
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let materials = buffer(
-            &self.device,
-            bytemuck::cast_slice(&materials),
-            wgpu::BufferUsages::STORAGE,
-        );
         if instances.is_empty() {
             instances.push([[0.; 4]; 8]);
         }
-        let instances = buffer(
+        let slot_idx = self.ring_index;
+        self.ring_index = (self.ring_index + 1) % FRAME_RING;
+        let slot = &mut self.ring[slot_idx];
+        rebind |= write_or_exact(
             &self.device,
+            &self.queue,
+            &mut slot.camera_buf,
+            bytemuck::cast_slice(&camera),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        rebind |= write_or_exact(
+            &self.device,
+            &self.queue,
+            &mut slot.materials_buf,
+            bytemuck::cast_slice(&materials),
+            wgpu::BufferUsages::STORAGE,
+        );
+        rebind |= write_or_exact(
+            &self.device,
+            &self.queue,
+            &mut slot.instances_buf,
             bytemuck::cast_slice(&instances),
             wgpu::BufferUsages::STORAGE,
         );
-        let lights = buffer(
+        rebind |= write_or_exact(
             &self.device,
+            &self.queue,
+            &mut slot.lights_buf,
             bytemuck::cast_slice(&lights),
             wgpu::BufferUsages::STORAGE,
         );
-        let maps = self
-            .texture
-            .as_ref()
-            .unwrap()
-            .create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            });
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Studio Fast"),
-            layout: &self.color.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: materials.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: instances.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: lights.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&maps),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        if rebind || slot.bind_group.is_none() {
+            let maps = self.texture_view.as_ref().unwrap();
+            slot.bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Studio Fast"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: slot.camera_buf.as_ref().unwrap().0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: slot.materials_buf.as_ref().unwrap().0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: slot.instances_buf.as_ref().unwrap().0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: slot.lights_buf.as_ref().unwrap().0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(maps),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            }));
+        }
+        let group = slot.bind_group.clone().unwrap();
         let fits = |texture: &wgpu::Texture| {
             texture.width() == request.width && texture.height() == request.height
         };
@@ -546,16 +666,18 @@ impl Raster {
                 .unwrap_or_else(|| self.target(request, wgpu::TextureFormat::Rgba8Unorm))
         });
         let depth = depth_texture.create_view(&Default::default());
-        let (depth_pipeline, color_depth_pipeline, depth_clear) = if input.view.orthographic_span.is_some() {
-            (&self.orthographic_depth, &self.orthographic_color_depth, 1.)
-        } else {
-            (&self.perspective_depth, &self.perspective_color_depth, 0.)
-        };
+        let is_ortho = input.view.orthographic_span.is_some();
+        let depth_clear = if is_ortho { 1. } else { 0. };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Only separate compositing layers need a shared visibility pass.
         // A single output can resolve its own color and depth together.
         let shared_depth = layers.len() > 1;
         if shared_depth {
+            let depth_pipeline = if is_ortho {
+                self.orthographic_depth_pipeline()
+            } else {
+                self.perspective_depth_pipeline()
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Studio Fast shared depth"),
                 color_attachments: &[],
@@ -611,11 +733,18 @@ impl Raster {
                     ..Default::default()
                 });
                 if auxiliary.iter().any(|a| a.id == layer && a.include_void) {
-                    pass.set_pipeline(&self.background);
+                    pass.set_pipeline(self.background_pipeline());
                     pass.set_bind_group(0, &group, &[]);
                     pass.draw(0..3, 0..1);
                 }
-                pass.set_pipeline(if shared_depth { &self.color } else { color_depth_pipeline });
+                let mesh_pipeline = if shared_depth {
+                    self.color_pipeline()
+                } else if is_ortho {
+                    self.orthographic_color_depth_pipeline()
+                } else {
+                    self.perspective_color_depth_pipeline()
+                };
+                pass.set_pipeline(mesh_pipeline);
                 pass.set_bind_group(0, &group, &[]);
                 for (id, mesh, instance) in &draws {
                     if id == &layer {
@@ -627,9 +756,10 @@ impl Raster {
             }
             if scratch.is_some() {
                 let output = texture.create_view(&Default::default());
+                let flip = self.flip_pipeline();
                 let flip_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Studio Fast row orientation"),
-                    layout: &self.flip.get_bind_group_layout(0),
+                    layout: &flip.get_bind_group_layout(0),
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(&view),
@@ -648,7 +778,7 @@ impl Raster {
                     })],
                     ..Default::default()
                 });
-                pass.set_pipeline(&self.flip);
+                pass.set_pipeline(flip);
                 pass.set_bind_group(0, &flip_group, &[]);
                 pass.draw(0..3, 0..1);
             }

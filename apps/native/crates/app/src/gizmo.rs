@@ -10,7 +10,7 @@ use pm_kernel::{
 };
 use pm_model::Value;
 use pm_panel_studio3d::viewport::Scene;
-use pm_panel_viewerchrome::{ZOOM_MAX, ZOOM_MIN};
+use pm_panel_viewerchrome::{Navigation, Point as NavPoint, wheel_zoom_factor};
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -107,8 +107,11 @@ impl ZoomInput {
         if !dy.is_finite() || dy == 0. || event.touch_phase == TouchPhase::Cancelled {
             return None;
         }
+        let Ok(factor) = wheel_zoom_factor(-dy) else {
+            return None;
+        };
         Some(Navigate::Zoom {
-            factor: (dy * 0.006).exp().clamp(0.5, 2.),
+            factor,
             at: event.position,
         })
     }
@@ -192,28 +195,31 @@ pub fn navigated(
     center: Point<Pixels>,
     limit: f64,
 ) -> (f64, [f64; 2]) {
-    match change {
-        Navigate::Pan(by) => (
-            zoom,
-            [
-                pan[0] + f32::from(by.x) as f64,
-                pan[1] + f32::from(by.y) as f64,
-            ],
+    let nav = Navigation {
+        fit: false,
+        zoom,
+        pan: NavPoint {
+            x: pan[0],
+            y: pan[1],
+        },
+    };
+    let next = match change {
+        Navigate::Pan(by) => nav.pan_offset(NavPoint {
+            x: f32::from(by.x) as f64,
+            y: f32::from(by.y) as f64,
+        }),
+        Navigate::Zoom { factor, at } => nav.zoom_at_offset(
+            NavPoint {
+                x: f32::from(at.x) as f64 - f32::from(center.x) as f64,
+                y: f32::from(at.y) as f64 - f32::from(center.y) as f64,
+            },
+            factor,
+            limit,
         ),
-        Navigate::Zoom { factor, at } => {
-            let next = (zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX.min(limit).max(ZOOM_MIN));
-            let kept = 1. - next / zoom;
-            let offset = |at: Pixels, center: Pixels, pan: f64| {
-                pan + (f32::from(at) as f64 - f32::from(center) as f64 - pan) * kept
-            };
-            (
-                next,
-                [
-                    offset(at.x, center.x, pan[0]),
-                    offset(at.y, center.y, pan[1]),
-                ],
-            )
-        }
+    };
+    match next {
+        Ok(next) => (next.zoom, [next.pan.x, next.pan.y]),
+        Err(_) => (zoom, pan),
     }
 }
 /// The composition's placement inside the viewer, in window points.
@@ -554,13 +560,66 @@ impl FrameGeometry {
     }
 }
 
+/// Single-flight background read gate: at most one task runs at a time,
+/// newer triggers coalesce into one follow-up, and a monotonic ticket fences
+/// stale completions.
+pub(super) struct SingleFlight<Req = ()> {
+    ticket: u64,
+    in_flight: bool,
+    pending: Option<Req>,
+}
+impl<Req> Default for SingleFlight<Req> {
+    fn default() -> Self {
+        Self {
+            ticket: 0,
+            in_flight: false,
+            pending: None,
+        }
+    }
+}
+impl<Req> SingleFlight<Req> {
+    pub(super) fn bump(&mut self) -> u64 {
+        self.ticket += 1;
+        self.pending = None;
+        self.ticket
+    }
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+    pub(super) fn start(&mut self, req: Req) -> Option<u64> {
+        if self.in_flight {
+            self.pending = Some(req);
+            None
+        } else {
+            self.in_flight = true;
+            self.pending = None;
+            Some(self.ticket)
+        }
+    }
+    pub(super) fn end(&mut self) {
+        self.in_flight = false;
+    }
+    pub(super) fn take_pending(&mut self) -> Option<Req> {
+        self.pending.take()
+    }
+    pub(super) fn is_current(&self, ticket: u64) -> bool {
+        self.ticket == ticket
+    }
+    #[cfg(test)]
+    pub(super) fn ticket(&self) -> u64 {
+        self.ticket
+    }
+    #[cfg(test)]
+    pub(super) fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+}
+
 pub struct GizmoSurface {
     zoom_input: ZoomInput,
     effect_controls: Vec<effect_handles::Control>,
     effect_index: Option<Arc<effect_handles::EffectIndex>>,
-    effect_read: u64,
-    effect_out: bool,
-    effect_again: bool,
+    effect_read: SingleFlight,
     effect_drag: Option<effect_handles::Drag>,
     effect_stop: Option<(usize, usize)>,
     effect_picker: Option<(usize, usize)>,
@@ -569,8 +628,7 @@ pub struct GizmoSurface {
     /// (viewer.ts hoverTargetId): its id and composition corners.
     hover_box: Option<(String, [[f64; 2]; 4])>,
     /// A hover pick is out; the latest pointer waits here meanwhile.
-    hover_out: bool,
-    hover_next: Option<HoverAsk>,
+    hover_read: SingleFlight<HoverAsk>,
     /// The layer whose timeline row the pointer is over: outlined as a
     /// viewer hover is, following the time while it skims.
     timeline_row: Option<String>,
@@ -601,11 +659,9 @@ pub struct GizmoSurface {
     /// outline belongs to while a move or a turn drags.
     steps: u64,
     drawn_step: Option<u64>,
-    latest: u64,
     /// Single-flight guard for background `reread` tasks so rapid ticks/clicks
     /// never pile up concurrent reads on the GCD thread pool.
-    reread_out: bool,
-    reread_again: bool,
+    reread: SingleFlight,
     #[cfg(test)]
     completed_read: u64,
     /// Press waiting on a pick; the drag starts on its answer if still held.
@@ -639,12 +695,8 @@ pub struct GizmoSurface {
     text: Option<text::TextSession>,
     /// The Pen tool's view of the selected layer's paths.
     pen: Option<pen::PenPose>,
-    pen_reading: u64,
-    pen_read_out: bool,
-    pen_read_again: bool,
-    text_reading: u64,
-    text_read_out: bool,
-    text_read_again: bool,
+    pen_read: SingleFlight,
+    text_read: SingleFlight,
     /// The layer and open path new clicks extend.
     pen_active: Option<pen::Drawing>,
     /// A pen read that includes the Pen's own last press has landed.
@@ -1308,16 +1360,13 @@ impl GizmoSurface {
             zoom_input: ZoomInput::default(),
             effect_controls: vec![],
             effect_index: None,
-            effect_read: 0,
-            effect_out: false,
-            effect_again: false,
+            effect_read: SingleFlight::default(),
             effect_drag: None,
             effect_stop: None,
             effect_picker: None,
             effect_colour: None,
             hover_box: None,
-            hover_out: false,
-            hover_next: None,
+            hover_read: SingleFlight::default(),
             timeline_row: None,
             hover_deep: false,
             hover_alt: false,
@@ -1339,9 +1388,7 @@ impl GizmoSurface {
             depicts: None,
             steps: 0,
             drawn_step: None,
-            latest: 0,
-            reread_out: false,
-            reread_again: false,
+            reread: SingleFlight::default(),
             #[cfg(test)]
             completed_read: 0,
             picking: None,
@@ -1365,12 +1412,8 @@ impl GizmoSurface {
             text_sketch: None,
             text: None,
             pen: None,
-            pen_reading: 0,
-            pen_read_out: false,
-            pen_read_again: false,
-            text_reading: 0,
-            text_read_out: false,
-            text_read_again: false,
+            pen_read: SingleFlight::default(),
+            text_read: SingleFlight::default(),
             pen_active: None,
             pen_ready: false,
             pen_editing: false,
@@ -1483,21 +1526,15 @@ impl GizmoSurface {
     /// frame and gizmos stay down. Single-flight: at most one read runs on the
     /// background pool at a time; newer triggers coalesce into one follow-up.
     fn reread(&mut self, cx: &mut Context<Self>) {
+        self.reread.bump();
         if self.host.playing(cx) {
-            self.latest += 1;
-            self.reread_again = false;
             self.poses = Default::default();
             self.host.overlay(vec![], None, cx);
             return;
         }
-        self.latest += 1;
-        if self.reread_out {
-            self.reread_again = true;
+        let Some(ticket) = self.reread.start(()) else {
             return;
-        }
-        self.reread_out = true;
-        self.reread_again = false;
-        let ticket = self.latest;
+        };
         // Use the same publication for the scene, poses, and part selection.
         let published = self.kernel.published(&self.project);
         let assets = published
@@ -1647,8 +1684,8 @@ impl GizmoSurface {
         cx.spawn(async move |this, cx| {
             let read = read.await;
             let _ = this.update(cx, |s, cx| {
-                s.reread_out = false;
-                if s.latest == ticket && !s.draws_live_outline() {
+                s.reread.end();
+                if s.reread.is_current(ticket) && !s.draws_live_outline() {
                     let (
                         poses,
                         scene,
@@ -1753,8 +1790,7 @@ impl GizmoSurface {
                         s.completed_read = ticket;
                     }
                 }
-                if s.reread_again {
-                    s.reread_again = false;
+                if s.reread.take_pending().is_some() {
                     s.reread(cx);
                 }
             });
@@ -2068,7 +2104,7 @@ impl GizmoSurface {
         cx.notify();
     }
     fn unhover(&mut self, cx: &mut Context<Self>) {
-        self.hover_next = None;
+        self.hover_read.clear_pending();
         if self.hover_box.take().is_some() {
             self.draw(cx);
         }
@@ -2096,11 +2132,9 @@ impl GizmoSurface {
     /// outlined unless it is already selected. One query at a time; the
     /// latest ask goes next.
     fn hover_pick(&mut self, ask: HoverAsk, cx: &mut Context<Self>) {
-        if self.hover_out {
-            self.hover_next = Some(ask);
+        if self.hover_read.start(ask.clone()).is_none() {
             return;
         }
-        self.hover_out = true;
         self.picks += 1;
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
         cx.spawn(async move |this, cx| {
@@ -2121,12 +2155,12 @@ impl GizmoSurface {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.picks -= 1;
-                s.hover_out = false;
+                s.hover_read.end();
                 if s.hover_box != found {
                     s.hover_box = found;
                     s.draw(cx);
                 }
-                if let Some(next) = s.hover_next.take() {
+                if let Some(next) = s.hover_read.take_pending() {
                     s.hover_pick(next, cx);
                 }
             });
@@ -3432,7 +3466,10 @@ impl GizmoSurface {
     /// The latest pose read finished; an empty selection is a completed read too.
     #[cfg(test)]
     pub fn refresh_complete(&self) -> bool {
-        !self.refreshing && !self.effect_out && !self.pen_read_out && self.completed_read == self.latest
+        !self.refreshing
+            && !self.effect_read.in_flight()
+            && !self.pen_read.in_flight()
+            && self.completed_read == self.reread.ticket()
     }
     #[cfg(test)]
     pub fn idle(&self) -> bool {
@@ -4964,12 +5001,12 @@ mod layer_drag_profile {
             }
             surface.update(cx, |g, cx| {
                 g.poses = Arc::new(poses);
-                g.reread_out = true;
+                g.reread.in_flight = true;
                 g.refresh(cx);
             });
             cx.run_until_parked();
             surface.read_with(cx, |g, _| {
-                assert!(g.reread_out);
+                assert!(g.reread.in_flight());
                 assert!(g.poses.is_empty());
                 assert_eq!(viewer.lines.get(), 0);
             });
@@ -5040,7 +5077,7 @@ mod layer_drag_profile {
             cx.run_until_parked();
             gizmos.read_with(cx, |gizmos, _| {
                 assert!(gizmos.draws_live_outline());
-                assert_eq!(gizmos.latest, 0, "a live outline needs no pose job");
+                assert_eq!(gizmos.reread.ticket(), 0, "a live outline needs no pose job");
             });
             let gizmo = start.elapsed();
 

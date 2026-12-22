@@ -222,7 +222,7 @@ Try these flows in the desktop Store:
    API key and palette size; either field can be left blank. Run “Check Colour Match
    connection” from the command palette to see an HTTP status or an offline
    error toast. The sample does not modify the project.
-3. Install `mara/ease-lab`, open its Ease lab panel, choose a curve, and press
+3. Install `mara/ease-lab`, open its Ease Lab panel, choose a curve, and press
    Apply. The panel remembers the preset. Alt+Shift+E runs the same command.
    Install `mara/wipe-set` to try its three layer transitions.
 4. To make a fork under `jude`, sign in with a fresh `@example.com` account and

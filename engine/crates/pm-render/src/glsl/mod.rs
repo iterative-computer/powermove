@@ -188,7 +188,16 @@ pub fn write(
     stage: naga::ShaderStage,
     entries: &[Entry],
 ) -> Result<(String, String), pm_glsl::Failure> {
-    let slots = slots(entries)
+    write_with_trust(module, stage, entries, false)
+}
+
+pub fn write_with_trust(
+    module: &naga::Module,
+    stage: naga::ShaderStage,
+    entries: &[Entry],
+    trusted: bool,
+) -> Result<(String, String), pm_glsl::Failure> {
+    let slots: Vec<pm_glsl::compiler::Slot> = slots(entries)
         .into_iter()
         .map(|s| pm_glsl::compiler::Slot {
             group: s.group,
@@ -198,9 +207,25 @@ pub fn write(
             sampler: s.sampler,
         })
         .collect();
-    let (source, entry) =
-        pm_glsl::compiler::msl(module, stage, slots, pm_glsl::cache::DEFAULT_DEADLINE)?;
+    let (source, entry) = if trusted {
+        pm_glsl::compiler::msl_trusted_in_process(module, stage, &slots)?
+    } else {
+        pm_glsl::compiler::msl(module, stage, slots, pm_glsl::cache::DEFAULT_DEADLINE)?
+    };
     Ok((angle_calls(&source), entry))
+}
+
+pub fn compiler_slots(entries: &[Entry]) -> Vec<pm_glsl::compiler::Slot> {
+    slots(entries)
+        .into_iter()
+        .map(|s| pm_glsl::compiler::Slot {
+            group: s.group,
+            binding: s.binding,
+            buffer: s.buffer,
+            texture: s.texture,
+            sampler: s.sampler,
+        })
+        .collect()
 }
 
 /// The fragment MSL of a program drawing into an RGBA16F target: each float
@@ -287,14 +312,13 @@ pub fn msl_stage(
     })
 }
 
-/// The module for one stage of a legacy program: ANGLE's calls through
-/// passthrough MSL where the device takes it, else wgpu's translation.
-pub fn stage_module(
+pub fn stage_module_with_trust(
     device: &wgpu::Device,
     label: &str,
     module: naga::Module,
     stage: naga::ShaderStage,
     entries: &[Entry],
+    trusted: bool,
 ) -> Result<Stage, pm_glsl::Failure> {
     if !pm_gpu::msl::supported(device) {
         return Ok(Stage {
@@ -306,7 +330,7 @@ pub fn stage_module(
             msl: None,
         });
     }
-    let (source, entry_point) = write(&module, stage, entries)?;
+    let (source, entry_point) = write_with_trust(&module, stage, entries, trusted)?;
     msl_stage(device, label, source, &entry_point)
         .map_err(|e| pm_glsl::Failure::new(pm_glsl::FailureStage::NagaValidate, e))
 }

@@ -19,7 +19,9 @@ pub struct Target {
 pub struct Reading {
     pub text: String,
     pub controls: Vec<Control>,
+    #[cfg(test)]
     pub revision: u64,
+    #[cfg(test)]
     pub generation: u64,
 }
 const TEXT_LIMIT: usize = 12_000;
@@ -169,19 +171,6 @@ impl SurfaceView {
             self.publication.generation,
         )
     }
-    /// Structured `STALE` error payload with current revision and actionable hint.
-    pub fn stale_error_payload(&self, expected_revision: Option<u64>) -> Value {
-        let (current_revision, generation) = self.agent_revision();
-        let panel_id = &self.publication.panel;
-        json!({
-            "code": "STALE",
-            "panelId": panel_id,
-            "expectedRevision": expected_revision,
-            "currentRevision": current_revision,
-            "generation": generation,
-            "hint": format!("Call pm.panels.state({{ panelId: {panel_id:?} }}) to refresh control refs and bounding boxes."),
-        })
-    }
     fn stale_error_message(&self, expected_revision: Option<u64>) -> String {
         let (current_revision, generation) = self.agent_revision();
         let panel_id = &self.publication.panel;
@@ -321,11 +310,14 @@ impl SurfaceView {
             }
             stack.extend(view.children.iter().rev());
         }
+        #[cfg(test)]
         let (revision, generation) = self.agent_revision();
         Reading {
             text: clip(&text, TEXT_LIMIT),
             controls,
+            #[cfg(test)]
             revision,
+            #[cfg(test)]
             generation,
         }
     }
@@ -860,7 +852,7 @@ mod v4_agent_tests {
         let (view, vcx) = cx.add_window_view(|window, cx| {
             SurfaceView::new(runtime.clone(), pub_, tokens, Natives::default(), window, cx)
         });
-        let (reading, stale_payload, act_err) = vcx.update(|window, cx| {
+        let (reading, act_err) = vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.targets.borrow_mut().insert(
                     1,
@@ -871,7 +863,6 @@ mod v4_agent_tests {
                     Bounds::new(point(px(12.), px(72.)), size(px(120.), px(20.))),
                 );
                 let reading = v.agent_read();
-                let stale_payload = v.stale_error_payload(Some(999));
                 let act_err = v
                     .agent_act(999, &json!({ "action": "click" }), window, cx)
                     .unwrap_err();
@@ -882,7 +873,7 @@ mod v4_agent_tests {
                         .unwrap_err();
                     assert!(refused.contains("only when the person clicks"), "{refused}");
                 }
-                (reading, stale_payload, act_err)
+                (reading, act_err)
             })
         });
 
@@ -899,12 +890,6 @@ mod v4_agent_tests {
         assert_eq!(reading.controls[4].fact["kind"], "Draggable");
         assert_eq!(reading.controls[4].fact["dragItem"], "clip-1");
 
-        assert_eq!(stale_payload["code"], "STALE");
-        assert_eq!(stale_payload["currentRevision"], 1);
-        assert!(stale_payload["hint"]
-            .as_str()
-            .unwrap()
-            .contains("pm.panels.state"));
         assert!(act_err.contains("STALE"));
         assert!(act_err.contains("currentRevision=1"));
         assert!(act_err.contains("pm.panels.state"));

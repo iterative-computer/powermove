@@ -289,24 +289,6 @@ fn the_overview_is_short_and_names_the_catalog() {
     );
 }
 
-/// The Agent Scripts switch is gone: no setting, no Settings row, no
-/// Experimental section.
-#[test]
-fn no_switch_code_remains() {
-    assert!(!pm_kernel::library::NATIVE_KEYS.contains(&"agentScripts"));
-    let catalogue = include_str!("../../../../js/v4/panels/settings/catalogue.ts");
-    assert!(!catalogue.contains("agentScripts"));
-    assert!(!catalogue.contains("experimental"));
-    for source in [
-        include_str!("../session/script.rs"),
-        include_str!("../aero_tools.rs"),
-        include_str!("../session.rs"),
-    ] {
-        assert!(!source.contains("scripts_enabled"));
-        assert!(!source.contains("Agent Scripts"));
-    }
-}
-
 /// Every `pm` call an editing skill names is one the API declares: a skill
 /// that sends an agent to a missing function costs a failed script. A call
 /// still marked not built is named only in a skill that says so.

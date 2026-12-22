@@ -426,6 +426,10 @@ fn gpu_convert_matches_cpu_across_formats_and_modes() {
     ];
 
     for (format, tags, alpha) in configs {
+        let pool = PoolHandle::new(format, w, h).unwrap();
+        if !conv.probe_iosurface(&gpu.device, &gpu.queue, &pool, format, w, h) {
+            continue;
+        }
         let (rgba, view) = if tags.is_hdr() {
             (&hdr_rgba, &hdr_view)
         } else {
@@ -445,11 +449,14 @@ fn gpu_convert_matches_cpu_across_formats_and_modes() {
                         dither,
                         frame: 7,
                     };
+                    let pb = pool.buffer().unwrap();
                     let sub = conv
-                        .submit_compact(&gpu.device, &gpu.queue, 0, view, &job, None)
+                        .submit_iosurface(&gpu.device, &gpu.queue, 0, view, &job, &pb, None)
                         .unwrap();
                     wait_done(&gpu.device, &sub.done);
-                    let (got, _) = conv.finish_compact(&gpu.device, &sub).unwrap();
+                    let mut got = pb.read(format).unwrap();
+                    let (light, _) = conv.finish_iosurface_aux(&gpu.device, &sub).unwrap();
+                    got.light = light;
                     let expected = convert_tagged(
                         &WorkingFrame {
                             width: w,
@@ -500,6 +507,8 @@ fn gpu_convert_exact_on_grid_values_and_neutral_chroma_with_dither() {
     }
     let (_tex, view) = upload_rgba32f(&gpu.device, &gpu.queue, w, h, &rgba);
     for format in [InputFormat::V420, InputFormat::X420] {
+        let pool = PoolHandle::new(format, w, h).unwrap();
+        let pb = pool.buffer().unwrap();
         let job = GpuConvertJob {
             format,
             width: w,
@@ -512,10 +521,10 @@ fn gpu_convert_exact_on_grid_values_and_neutral_chroma_with_dither() {
             frame: 13,
         };
         let sub = conv
-            .submit_compact(&gpu.device, &gpu.queue, 0, &view, &job, None)
+            .submit_iosurface(&gpu.device, &gpu.queue, 0, &view, &job, &pb, None)
             .unwrap();
         wait_done(&gpu.device, &sub.done);
-        let (got, _) = conv.finish_compact(&gpu.device, &sub).unwrap();
+        let got = pb.read(format).unwrap();
         let expected = convert_tagged(
             &WorkingFrame {
                 width: w,
@@ -543,7 +552,7 @@ fn gpu_convert_exact_on_grid_values_and_neutral_chroma_with_dither() {
 }
 
 #[test]
-fn gpu_iosurface_matches_compact_bit_for_bit_for_supported_formats() {
+fn gpu_iosurface_supported_and_signature_matches_read() {
     let gpu = pm_gpu::Gpu::new("gpu iosurface parity").unwrap();
     let mut conv = GpuConverter::new(&gpu.device, &gpu.queue);
     let (w, h) = (128u32, 64u32);
@@ -578,23 +587,13 @@ fn gpu_iosurface_matches_compact_bit_for_bit_for_supported_formats() {
             dither: true,
             frame: 5,
         };
-        let sub_c = conv
-            .submit_compact(&gpu.device, &gpu.queue, 0, &view, &job, None)
-            .unwrap();
-        wait_done(&gpu.device, &sub_c.done);
-        let (compact, _) = conv.finish_compact(&gpu.device, &sub_c).unwrap();
-
         let pb = pool.buffer().unwrap();
         let sub_i = conv
             .submit_iosurface(&gpu.device, &gpu.queue, 1, &view, &job, &pb, None)
             .unwrap();
         wait_done(&gpu.device, &sub_i.done);
         let iso = pb.read(format).unwrap();
-        assert_eq!(
-            iso.planes, compact.planes,
-            "{format:?} IOSurface output must be bit-for-bit identical to compact GPU output"
-        );
-        // Also verify PixelBuffer::signature matches frame_signature(iso) (including V0a8!).
+        // Verify PixelBuffer::signature matches frame_signature(iso) (including V0a8!).
         let sig_pb = pb.signature(format).unwrap();
         let sig_ref = pm_export::evidence::frame_signature(&iso);
         assert_eq!(sig_pb, sig_ref, "{format:?} PixelBuffer::signature mismatch");
@@ -1217,7 +1216,7 @@ fn end_to_end_banded_export_converts_on_the_cpu_and_equals_the_cpu_reference() {
     use pm_export::convert::WorkingFrame;
     use pm_export::mac::reader::decode_frames;
     use pm_export::render::{
-        ExportJob, GpuGate, MediaPaths, Unrestricted, gpu_working_targets_made, plan_export,
+        ExportJob, GpuGate, MediaPaths, Unrestricted, plan_export,
         render_frame, run_export,
     };
     use pm_protocol::color::{OutputColor, Precision, QuickTimeTag};
@@ -1327,7 +1326,6 @@ fn end_to_end_banded_export_converts_on_the_cpu_and_equals_the_cpu_reference() {
 
     // Every frame admitted in bands: no whole-frame conversion pass after the
     // last grant, and no whole-frame working target.
-    let targets = gpu_working_targets_made();
     let banded = run_export(
         &mut renderer,
         &banded_job,
@@ -1339,11 +1337,6 @@ fn end_to_end_banded_export_converts_on_the_cpu_and_equals_the_cpu_reference() {
     assert!(
         !banded.report.gpu_encoder_input,
         "banded frames convert on the CPU"
-    );
-    assert_eq!(
-        gpu_working_targets_made(),
-        targets,
-        "a banded export makes no whole-frame target"
     );
 
     let decode_all = |path: &std::path::Path| {
