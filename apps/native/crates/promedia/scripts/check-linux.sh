@@ -4,18 +4,10 @@ set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 mkdir -p "$repo/work"
 validation_root=$(mktemp -d "$repo/work/pm-promedia.XXXXXXXX")
-mkdir -p "$validation_root/apps/native/crates" "$validation_root/engine/crates"
+mkdir -p "$validation_root/apps/native/crates"
 cp -R "$repo/apps/native/crates/promedia" "$validation_root/apps/native/crates/"
-cp -R "$repo/engine/crates/pm-color" "$repo/engine/crates/pm-protocol" "$validation_root/engine/crates/"
-# Reuse the exact engine time sources without importing the platform workspace.
-mkdir -p "$validation_root/engine/crates/pm-time"
-cp -R "$repo/engine/crates/pm-time/src" "$validation_root/engine/crates/pm-time/"
-cat > "$validation_root/engine/crates/pm-time/Cargo.toml" <<'TIME'
-[package]
-name = "pm-time"
-version = "0.1.0"
-edition = "2024"
-TIME
+# Use the real engine workspace for inherited manifests and shader includes.
+ln -s "$repo/engine" "$validation_root/engine"
 cp "$repo/apps/native/Cargo.lock" "$validation_root/apps/native/Cargo.lock"
 cat > "$validation_root/apps/native/Cargo.toml" <<'MANIFEST'
 [workspace]

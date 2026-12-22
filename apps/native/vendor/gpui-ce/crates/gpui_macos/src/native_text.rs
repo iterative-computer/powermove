@@ -703,6 +703,14 @@ impl TextDelegate {
             if !repeat { self.ivars().emit(TextEvent::Key("backspace")); }
             return true;
         }
+        // Up in an empty composer brings back the last message sent.
+        if self.ivars().kind == TextKind::Composer
+            && self.ivars().editor.value().is_empty()
+            && command == objc2::sel!(moveUp:)
+        {
+            self.ivars().emit(TextEvent::Key("up"));
+            return true;
+        }
         // Escape in a composer belongs to its host (close a menu, then the
         // popover around it); AppKit's own cancelOperation: does nothing here.
         if command == objc2::sel!(cancelOperation:) && self.ivars().kind == TextKind::Composer {

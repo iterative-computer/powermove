@@ -273,15 +273,6 @@ impl Color {
         };
         Some(c)
     }
-    /// Samples the renderer's RGBA buffer, never the desktop or display transform.
-    pub fn sample(rgba: &[u8], width: usize, height: usize, x: usize, y: usize) -> Option<Self> {
-        if x >= width || y >= height {
-            return None;
-        }
-        let i = y.checked_mul(width)?.checked_add(x)?.checked_mul(4)?;
-        let p = rgba.get(i..i + 4)?;
-        Some(Self([p[0], p[1], p[2], p[3]].map(|v| v as f32 / 255.)))
-    }
 }
 fn linearize(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -352,11 +343,5 @@ mod tests {
         assert!((q.0[0] - 1.).abs() < 0.0001);
         assert!(q.0[1] < 0.0001);
         assert!(Color::parse_draft("#ff0000 / NaN%", "Hex", 1.).is_none());
-    }
-    #[test]
-    fn sample_known_composition_pixel_and_alpha() {
-        let p = [255, 0, 0, 255, 10, 132, 255, 128];
-        assert_eq!(Color::sample(&p, 2, 1, 1, 0).unwrap().hex(), "#0A84FF80");
-        assert!(Color::sample(&p, 2, 1, 2, 0).is_none());
     }
 }

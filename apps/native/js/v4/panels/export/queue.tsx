@@ -1,5 +1,6 @@
 import { useState } from "preact/hooks";
 import * as UI from "../../src/components";
+import { clockDate, clockTime, daysAgo } from "../../src/clock";
 import type { ExportModel, QueueJob } from "./model";
 const { token: t } = UI;
 const row = {
@@ -42,20 +43,18 @@ export function jobFormat(job: QueueJob) {
 }
 export function jobTime(seconds?: number, now = new Date()) {
   if (!seconds) return "";
-  const date = new Date(seconds * 1000);
-  const day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const yesterday = new Date(day);
-  yesterday.setDate(day.getDate() - 1);
+  const at = seconds * 1000;
+  const days = daysAgo(at, now.getTime());
   const prefix =
-    date >= day
+    days <= 0
       ? "Today"
-      : date >= yesterday
+      : days === 1
         ? "Yesterday"
-        : date.toLocaleDateString(undefined, {
+        : clockDate(at, {
             month: "short",
             day: "numeric",
           });
-  return `${prefix} ${date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false })}`;
+  return `${prefix} ${clockTime(at, { hour: "2-digit", minute: "2-digit", hour12: false })}`;
 }
 const icons = {
   moveUp: ["chevron.up", "Move up"],

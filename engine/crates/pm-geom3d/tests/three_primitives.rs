@@ -47,7 +47,7 @@ fn primitives_equal_three_js() {
             .geometry();
         let what = format!("{name} {p}");
         assert_eq!(
-            g.vertex_count() as u64,
+            (g.positions.len() / 3) as u64,
             case["vertices"].as_u64().unwrap(),
             "{what}"
         );

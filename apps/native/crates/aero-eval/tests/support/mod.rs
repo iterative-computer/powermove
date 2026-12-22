@@ -298,3 +298,24 @@ pub fn fake_recording(
         review: None,
     }
 }
+
+pub fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+pub fn deadlines() -> pm_aero_eval::runner::mcp::Deadlines {
+    pm_aero_eval::runner::mcp::Deadlines {
+        init: std::time::Duration::from_secs(10),
+        call: std::time::Duration::from_secs(10),
+        collect: std::time::Duration::from_secs(30),
+        grace: std::time::Duration::from_secs(2),
+    }
+}

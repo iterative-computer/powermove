@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 /** Timeline presentation only: these shortcuts never mutate animation data. */
 export const propertyShortcuts = [
   ['p', 'revealPos', 'Position'], ['s', 'revealScale', 'Scale'],

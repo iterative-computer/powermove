@@ -95,6 +95,26 @@ impl RemoteDomPanel {
             _ => Error::InvalidRequest,
         })
     }
+    /// [`Self::receive`] for an owner that hands the messages on itself, as the
+    /// JSON its realm takes.
+    pub fn received(&mut self, value: Value) -> Result<Vec<Value>> {
+        struct Messages(Vec<Value>);
+        impl TrySink<PageMessage> for Messages {
+            fn try_send(
+                &mut self,
+                message: PageMessage,
+            ) -> std::result::Result<(), pm_remote_dom::Error> {
+                self.0.push(
+                    serde_json::to_value(message)
+                        .map_err(|_| pm_remote_dom::Error::Invalid("page message"))?,
+                );
+                Ok(())
+            }
+        }
+        let mut messages = Messages(vec![]);
+        self.receive(value, &mut messages)?;
+        Ok(messages.0)
+    }
     pub fn inspection(&self) -> pm_remote_dom::Inspection {
         self.router.inspect()
     }

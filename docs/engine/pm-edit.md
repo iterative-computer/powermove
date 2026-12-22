@@ -207,7 +207,7 @@ never counts as a mismatch (rule 4):
 
 All measured on 2026-10-14 and 2026-10-15 at this branch (the vectors, seeds, corpus, pipeline, pm-wasm, and the last e2e rerun after the self-space and bake-time fixes).
 
-- **Generated vectors** (`tests/vectors/generate-edit-vectors.ts` under bun, the
+- **Recorded vectors** (`tests/vectors/edit-vectors.json.gz`: under bun, the
   TypeScript edits on seeded random documents; `tests/edit_parity.rs` replays them
   with pm-wasm's production expression adapter). Text is measured on both sides
   through the same synthetic canvas (widths and Blink-style ink derived from the
@@ -224,8 +224,8 @@ All measured on 2026-10-14 and 2026-10-15 at this branch (the vectors, seeds, co
   attributes 130, split text 60 and measured 80), 1,023,016 numbers, 1,009,746
   bit-identical, max relative error 3.6e-10; 7,000 key times in difference 1;
   no value needs any allowance; 316 error messages identical; 0 mismatches.
-- **Other seeds** (`PM_EDIT_SEED`, `PM_EDIT_SCALE=2`, written outside the
-  repository and replayed with `PM_EDIT_VECTORS`): seeds 3, 12345, 7, 99, 4242,
+- **Other seeds** (twice the size, written outside the
+  repository): seeds 3, 12345, 7, 99, 4242,
   1, 31337, 2026, 555, 42, 8080, 65537, 9001, 77, and 13, 4,725 to 5,026 cases
   each (73,359 in all), 0 mismatches in each, values held to section 25's
   tolerance (max relative error 9.97e-10). Key times in difference 1 at most

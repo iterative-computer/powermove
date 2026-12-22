@@ -371,6 +371,8 @@ pub fn has_running_host(profile: &Path) -> Result<bool> {
 pub trait ToolConnection {
     /// The grant token of the provider run whose tool server this is, if any.
     fn bind_agent_run(&mut self, _token: &str) {}
+    /// The client's own name and version (`initialize`'s `clientInfo`).
+    fn bind_client(&mut self, _name: &str, _version: &str) {}
     fn list(&mut self) -> Result<Value>;
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value>;
     /// [`Self::invoke`], with the call's progress lines (`pm.progress`)
@@ -390,6 +392,9 @@ pub trait ToolConnection {
 impl ToolConnection for McpSession {
     fn bind_agent_run(&mut self, run: &str) {
         self.set_agent_run(run);
+    }
+    fn bind_client(&mut self, name: &str, version: &str) {
+        self.set_client(name, version);
     }
     fn list(&mut self) -> Result<Value> {
         Ok(self.tools())
@@ -445,6 +450,10 @@ impl<T: ToolConnection> Rpc<T> {
                     return error(id, -32600, "Already initialized");
                 }
                 self.initialized = true;
+                let client = &m["params"]["clientInfo"];
+                if let Some(name) = client["name"].as_str() {
+                    self.session.bind_client(name, client["version"].as_str().unwrap_or_default());
+                }
                 let versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
                 let version = m["params"]["protocolVersion"]
                     .as_str()
@@ -779,6 +788,11 @@ fn connection_with_handoff<T: ToolConnection>(
                 {
                     active.bind_agent_run(run);
                 }
+                if let Some(name) = m["client"]["name"].as_str()
+                    && let Some(active) = session.as_mut()
+                {
+                    active.bind_client(name, m["client"]["version"].as_str().unwrap_or_default());
+                }
                 reader.get_ref().set_read_timeout(None)?;
                 write_json(&mut stream, &json!({"id":id,"result":{"connected":true}}))?;
                 continue;
@@ -806,6 +820,13 @@ fn connection_with_handoff<T: ToolConnection>(
                 break;
             }
             let reply = match m["method"].as_str() {
+                // The client's own name and version, once it says them.
+                Some("client") => {
+                    if let (Some(name), Some(active)) = (m["params"]["name"].as_str(), session.as_mut()) {
+                        active.bind_client(name, m["params"]["version"].as_str().unwrap_or_default());
+                    }
+                    json!({"id":id,"result":{}})
+                }
                 Some("tools/list") => {
                     let active = session
                         .as_mut()
@@ -1327,7 +1348,11 @@ pub fn proxy_stdio(profile: &Path, agent_run: Option<String>) -> Result<()> {
         Bridge::open(profile, agent_run)?,
     )
 }
-fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, BufReader<Stream>)> {
+fn bridge_channel(
+    profile: &Path,
+    agent_run: Option<&str>,
+    client: Option<&(String, String)>,
+) -> Result<(Stream, BufReader<Stream>)> {
     let descriptor: Value =
         serde_json::from_slice(&std::fs::read(profile.join("mcp/connection.json"))?)
             .map_err(|_| Error::invalid("Invalid MCP descriptor"))?;
@@ -1359,6 +1384,9 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
     if let Some(run) = agent_run {
         connect["agentRun"] = json!(run);
     }
+    if let Some((name, version)) = client {
+        connect["client"] = json!({"name":name,"version":version});
+    }
     write_json(&mut stream, &connect)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let response: Value = serde_json::from_slice(
@@ -1373,6 +1401,8 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
 pub struct Bridge {
     profile: PathBuf,
     agent_run: Option<String>,
+    /// The client's name and version, said again on a reconnect.
+    client: Option<(String, String)>,
     channel: Option<(Stream, BufReader<Stream>)>,
     next: u64,
 }
@@ -1380,8 +1410,9 @@ impl Bridge {
     pub fn open(profile: &Path, agent_run: Option<String>) -> Result<Self> {
         Ok(Self {
             profile: profile.to_path_buf(),
-            channel: Some(bridge_channel(profile, agent_run.as_deref())?),
+            channel: Some(bridge_channel(profile, agent_run.as_deref(), None)?),
             agent_run,
+            client: None,
             next: 1,
         })
     }
@@ -1404,6 +1435,8 @@ impl Bridge {
         if let Some(name) = name {
             request["name"] = json!(name);
             request["arguments"] = args;
+        } else if args.as_object().is_some_and(|o| !o.is_empty()) {
+            request["params"] = args;
         }
         if on.is_some() {
             request["progress"] = json!(true);
@@ -1411,7 +1444,7 @@ impl Bridge {
         // Reconnect only on a later explicit request. An uncertain mutation is
         // never replayed; a fresh channel creates a fresh server-side session.
         if self.channel.is_none() {
-            self.channel = Some(bridge_channel(&self.profile, self.agent_run.as_deref())?);
+            self.channel = Some(bridge_channel(&self.profile, self.agent_run.as_deref(), self.client.as_ref())?);
         }
         let outcome = (|| {
             let (stream, reader) = self.channel.as_mut().expect("connected channel");
@@ -1454,6 +1487,12 @@ impl Bridge {
     }
 }
 impl ToolConnection for Bridge {
+    fn bind_client(&mut self, name: &str, version: &str) {
+        self.client = Some((name.to_owned(), version.to_owned()));
+        if self.channel.is_some() {
+            let _ = self.request("client", None, json!({"name":name,"version":version}));
+        }
+    }
     fn list(&mut self) -> Result<Value> {
         self.request("tools/list", None, json!({}))
     }
@@ -1559,6 +1598,7 @@ mod teardown_tests {
         let mut bridge = Bridge {
             profile: PathBuf::new(),
             agent_run: None,
+            client: None,
             channel: Some((stream, reader)),
             next: 1,
         };
@@ -1597,6 +1637,7 @@ mod teardown_tests {
         let mut bridge = Bridge {
             profile: PathBuf::new(),
             agent_run: None,
+            client: None,
             channel: Some((stream, reader)),
             next: 1,
         };

@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 import { temporalKeys } from './temporal-bridge';
 import { layerPropertyChannels } from './project-index';
 /* Ported from js/core/selection.js — behavior-preserving. */

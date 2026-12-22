@@ -11,9 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Error;
-use crate::convert::{Chroma, ConvertParams, EncoderInput, FrameLight, Plane, PlaneData, WorkingFrame, convert_tagged};
-use crate::dither;
+use crate::convert::{
+    Chroma, ConvertParams, EncoderInput, FrameLight, PlaneData, WorkingFrame, convert_tagged,
+};
 use crate::settings::{AlphaOutput, ChromaLocation, ColorTags, InputFormat, WorkingEncoding};
+use pm_color::dither;
 
 /// Number of concurrent in-flight slots supported by [`GpuConverter`].
 pub const SLOTS: usize = 2;
@@ -83,37 +85,26 @@ fn align_copy_bpr(bytes: u32) -> u32 {
     bytes.div_ceil(align) * align
 }
 
-/// Plane layout on the GPU for one VideoToolbox encoder-input format:
-/// `(width, height, texture_format, bytes_per_texel, samples_per_row, wide_u16)`.
+/// Plane layout on the GPU for one VideoToolbox encoder-input format.
 #[derive(Clone, Copy, Debug)]
 struct GpuPlaneDesc {
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
-    bytes_per_texel: u32,
-    row_samples: usize,
-    wide: bool,
 }
 
 fn gpu_planes(format: InputFormat, width: u32, height: u32) -> Option<Vec<GpuPlaneDesc>> {
-    let w = width as usize;
     Some(match format {
         InputFormat::V420 => vec![
             GpuPlaneDesc {
                 width,
                 height,
                 format: wgpu::TextureFormat::R8Uint,
-                bytes_per_texel: 1,
-                row_samples: w,
-                wide: false,
             },
             GpuPlaneDesc {
                 width: width / 2,
                 height: height / 2,
                 format: wgpu::TextureFormat::Rg8Uint,
-                bytes_per_texel: 2,
-                row_samples: w,
-                wide: false,
             },
         ],
         InputFormat::X420 => vec![
@@ -121,17 +112,11 @@ fn gpu_planes(format: InputFormat, width: u32, height: u32) -> Option<Vec<GpuPla
                 width,
                 height,
                 format: wgpu::TextureFormat::R16Uint,
-                bytes_per_texel: 2,
-                row_samples: w,
-                wide: true,
             },
             GpuPlaneDesc {
                 width: width / 2,
                 height: height / 2,
                 format: wgpu::TextureFormat::Rg16Uint,
-                bytes_per_texel: 4,
-                row_samples: w,
-                wide: true,
             },
         ],
         InputFormat::V0a8 => vec![
@@ -139,42 +124,27 @@ fn gpu_planes(format: InputFormat, width: u32, height: u32) -> Option<Vec<GpuPla
                 width,
                 height,
                 format: wgpu::TextureFormat::R8Uint,
-                bytes_per_texel: 1,
-                row_samples: w,
-                wide: false,
             },
             GpuPlaneDesc {
                 width: width / 2,
                 height: height / 2,
                 format: wgpu::TextureFormat::Rg8Uint,
-                bytes_per_texel: 2,
-                row_samples: w,
-                wide: false,
             },
             GpuPlaneDesc {
                 width,
                 height,
                 format: wgpu::TextureFormat::R8Uint,
-                bytes_per_texel: 1,
-                row_samples: w,
-                wide: false,
             },
         ],
         InputFormat::V216 => vec![GpuPlaneDesc {
             width: width / 2,
             height,
             format: wgpu::TextureFormat::Rgba16Uint,
-            bytes_per_texel: 8,
-            row_samples: w * 2,
-            wide: true,
         }],
         InputFormat::Y416 => vec![GpuPlaneDesc {
             width,
             height,
             format: wgpu::TextureFormat::Rgba16Uint,
-            bytes_per_texel: 8,
-            row_samples: w * 4,
-            wide: true,
         }],
         _ => return None,
     })
@@ -303,14 +273,6 @@ impl GpuConvertJob {
     }
 }
 
-struct CompactPlaneSlot {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    staging: wgpu::Buffer,
-    padded_bpr: u32,
-    desc: GpuPlaneDesc,
-}
-
 struct LightSlot {
     uniform: wgpu::Buffer,
     partials: Option<wgpu::Buffer>,
@@ -329,8 +291,6 @@ struct SlotBuffers {
     /// The shader's `inexact` mark and its readback (`decided_exactly`).
     inexact: wgpu::Buffer,
     inexact_staging: wgpu::Buffer,
-    compact_key: Option<(InputFormat, u32, u32)>,
-    compact_planes: Vec<CompactPlaneSlot>,
     light: LightSlot,
     preview: PreviewSlot,
 }
@@ -642,8 +602,6 @@ impl GpuConverter {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }),
-            compact_key: None,
-            compact_planes: Vec::new(),
             light: LightSlot {
                 uniform: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("pm-export light uniforms"),
@@ -683,61 +641,6 @@ impl GpuConverter {
             preview_pipeline,
             slots: [make_slot(), make_slot()],
         }
-    }
-
-    fn ensure_compact_slot(
-        &mut self,
-        device: &wgpu::Device,
-        slot: usize,
-        format: InputFormat,
-        width: u32,
-        height: u32,
-    ) -> Result<(), Error> {
-        let key = (format, width, height);
-        if self.slots[slot].compact_key == Some(key) {
-            return Ok(());
-        }
-        let descs = gpu_planes(format, width, height)
-            .ok_or_else(|| Error::InvalidSpec(format!("unsupported GPU format {format:?}")))?;
-        let mut planes = Vec::with_capacity(descs.len());
-        for (i, desc) in descs.into_iter().enumerate() {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("pm-export compact plane"),
-                size: wgpu::Extent3d {
-                    width: desc.width,
-                    height: desc.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: desc.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let padded_bpr = align_copy_bpr(desc.width * desc.bytes_per_texel);
-            let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(match i {
-                    0 => "pm-export staging plane 0",
-                    1 => "pm-export staging plane 1",
-                    _ => "pm-export staging plane 2",
-                }),
-                size: u64::from(padded_bpr) * u64::from(desc.height),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            planes.push(CompactPlaneSlot {
-                texture,
-                view,
-                staging,
-                padded_bpr,
-                desc,
-            });
-        }
-        self.slots[slot].compact_planes = planes;
-        self.slots[slot].compact_key = Some(key);
-        Ok(())
     }
 
     fn record_convert_passes(
@@ -1042,68 +945,6 @@ impl GpuConverter {
         }
     }
 
-    /// Wave 1a: submits GPU conversion into compact plane textures + staging
-    /// copy (works for every sink including `MemorySink` and fallback).
-    pub fn submit_compact(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        slot: usize,
-        src_view: &wgpu::TextureView,
-        job: &GpuConvertJob,
-        preview_max_edge: Option<u32>,
-    ) -> Result<SubmittedGpuConvert, Error> {
-        self.ensure_compact_slot(device, slot, job.format, job.width, job.height)?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("pm-export compact convert"),
-        });
-        {
-            let views: Vec<&wgpu::TextureView> = self.slots[slot]
-                .compact_planes
-                .iter()
-                .map(|p| &p.view)
-                .collect();
-            self.record_convert_passes(device, queue, &mut encoder, slot, src_view, job, &views)?;
-            for p in &self.slots[slot].compact_planes {
-                encoder.copy_texture_to_buffer(
-                    p.texture.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &p.staging,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(p.padded_bpr),
-                            rows_per_image: Some(p.desc.height),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width: p.desc.width,
-                        height: p.desc.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-        }
-        let hdr_light_groups = self.record_hdr_light(device, queue, &mut encoder, slot, src_view, job);
-        let preview = preview_max_edge.map(|edge| {
-            self.record_preview(device, queue, &mut encoder, slot, src_view, job.width, job.height, edge)
-        });
-        queue.submit([encoder.finish()]);
-        let done = Arc::new(AtomicBool::new(false));
-        let signal = done.clone();
-        queue.on_submitted_work_done(move || {
-            signal.store(true, Ordering::Release);
-        });
-        Ok(SubmittedGpuConvert {
-            slot,
-            format: job.format,
-            width: job.width,
-            height: job.height,
-            hdr_light_groups,
-            preview,
-            done,
-        })
-    }
-
     /// Wave 1b: submits GPU conversion directly into the `IOSurface` planes of
     /// `pixel_buffer` (zero CPU readback of frame pixels, zero CPU memcpy).
     pub fn submit_iosurface(
@@ -1211,65 +1052,6 @@ impl GpuConverter {
             .to_vec();
         buffer.unmap();
         Ok(bytes)
-    }
-
-    /// Reads the compact staging planes from a completed `submit_compact`.
-    pub fn finish_compact(
-        &self,
-        device: &wgpu::Device,
-        sub: &SubmittedGpuConvert,
-    ) -> Result<(EncoderInput, Option<Vec<f32>>), Error> {
-        let mut planes = Vec::with_capacity(self.slots[sub.slot].compact_planes.len());
-        for p in &self.slots[sub.slot].compact_planes {
-            let total_bytes = u64::from(p.padded_bpr) * u64::from(p.desc.height);
-            let raw = Self::read_mapped_buffer(device, &p.staging, total_bytes)?;
-            let row_bytes = p.desc.width as usize * p.desc.bytes_per_texel as usize;
-            let bpr = p.padded_bpr as usize;
-            let rows = p.desc.height as usize;
-            let data = if p.desc.wide {
-                let mut out = vec![0u16; p.desc.row_samples * rows];
-                for y in 0..rows {
-                    let src = &raw[y * bpr..y * bpr + row_bytes];
-                    let dst = &mut out[y * p.desc.row_samples..(y + 1) * p.desc.row_samples];
-                    #[cfg(target_endian = "little")]
-                    // SAFETY: dst has row_bytes bytes of initialized u16 storage.
-                    unsafe {
-                        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), row_bytes)
-                            .copy_from_slice(src);
-                    }
-                    #[cfg(not(target_endian = "little"))]
-                    for (d, c) in dst.iter_mut().zip(src.chunks_exact(2)) {
-                        *d = u16::from_le_bytes([c[0], c[1]]);
-                    }
-                }
-                PlaneData::U16(out)
-            } else {
-                let mut out = vec![0u8; p.desc.row_samples * rows];
-                for y in 0..rows {
-                    let src = &raw[y * bpr..y * bpr + row_bytes];
-                    let dst = &mut out[y * p.desc.row_samples..(y + 1) * p.desc.row_samples];
-                    dst.copy_from_slice(src);
-                }
-                PlaneData::U8(out)
-            };
-            planes.push(Plane {
-                data,
-                row_samples: p.desc.row_samples,
-                rows,
-            });
-        }
-        let light = self.finish_light(device, sub)?;
-        let preview = self.finish_preview(device, sub)?;
-        Ok((
-            EncoderInput {
-                format: sub.format,
-                width: sub.width,
-                height: sub.height,
-                planes,
-                light,
-            },
-            preview,
-        ))
     }
 
     /// Whether every SDR fit decision of a completed submission was made

@@ -141,7 +141,6 @@ fn main() {
                 &tokens,
                 &Layout::new(),
                 None,
-                false,
             );
             let accessibility = panel.accessibility.nodes.iter().map(|(id, node)| json!({
                 "id": id.0, "role": format!("{:?}",node.role()), "label":node.label(), "value":node.value(),
@@ -149,8 +148,10 @@ fn main() {
                 "disabled":node.is_disabled(), "increment":node.supports_action(accesskit::Action::Increment),
                 "decrement":node.supports_action(accesskit::Action::Decrement), "step":node.numeric_value_step(),
             })).collect::<Vec<_>>();
+            let nodes = surface.nodes().iter().map(|(id, n)| (id, n.as_ref()))
+                .collect::<std::collections::BTreeMap<_, _>>();
             Ok(
-                json!({"accepted":true, "revision":surface.revision(), "nodes":surface.nodes(), "diagnostics":panel.diagnostics,
+                json!({"accepted":true, "revision":surface.revision(), "nodes":nodes, "diagnostics":panel.diagnostics,
                 "wireDiagnostics":wire, "accessibility":accessibility, "focusOrder":pm_surface::kit::focus_order(&surface), "edits":std::mem::take(&mut sink.0)}),
             )
         })();

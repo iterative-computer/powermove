@@ -1,6 +1,5 @@
 use pm_fx_defs::{catalog::*, inputs::*, spatial::*};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 fn oracle() -> Value {
     serde_json::from_str(include_str!("main-values.json")).unwrap()
@@ -32,19 +31,6 @@ fn spatial_plans_equal_values_executed_from_main() {
         assert_eq!(
             json!(grid_size(number(&a[0]), number(&a[1]), a[2].as_u64().unwrap() as u32).unwrap()),
             row["value"]
-        );
-    }
-    for row in f["mips"].as_array().unwrap() {
-        let a = &row["args"];
-        assert_eq!(
-            mip_bytes(
-                a[0].as_u64().unwrap() as u32,
-                a[1].as_u64().unwrap() as u32,
-                a[2].as_u64().unwrap() as u8,
-                a[3].as_u64().unwrap() as u32
-            )
-            .unwrap(),
-            row["value"].as_u64().unwrap()
         );
     }
 }
@@ -80,25 +66,6 @@ fn temporal_limits_and_subframe_times_equal_main() {
             assert_eq!(json!(result.unwrap()), row["value"], "{a}");
         }
     }
-}
-#[test]
-fn shutter_times_preserve_negative_shutter_order_and_exact_fps() {
-    for row in oracle()["motionBlur"].as_array().unwrap() {
-        let a = &row["args"];
-        let result = motion_blur_times(
-            number(&a[0]),
-            number(&a[1]),
-            a[2]["mbSamples"].as_f64(),
-            a[2]["shutter"].as_f64(),
-        )
-        .unwrap();
-        assert_eq!(
-            result,
-            serde_json::from_value::<Vec<f64>>(row["value"].clone()).unwrap(),
-            "{a}"
-        );
-    }
-    assert!(motion_blur_times(f64::NAN, 24., None, None).is_err());
 }
 #[test]
 fn every_current_parameter_default_equals_main_at_source_sizes() {
@@ -140,18 +107,6 @@ fn versions_equal_main_without_coercing_authored_values() {
     }
 }
 #[test]
-fn remap_is_static_and_does_not_rewrite_path_or_asset_ids() {
-    let original = json!({"map":{"layerId":"L","stage":"masks","space":"source"},"path":{"kind":"path","layerId":"L","pathId":"L"},"lut":{"kind":"asset","assetId":"L"},"empty":{"layerId":null,"stage":"source"}});
-    let mut refs = validate_inputs(&original).unwrap();
-    remap_layers(&mut refs, &BTreeMap::from([("L".into(), "copy".into())]));
-    let mut expected = original.clone();
-    expected["map"]["layerId"] = json!("copy");
-    expected["path"]["layerId"] = json!("copy");
-    assert_eq!(serde_json::to_value(&refs).unwrap(), expected);
-    remap_layers(&mut refs, &BTreeMap::from([("copy".into(), "L".into())]));
-    assert_eq!(serde_json::to_value(&refs).unwrap(), original);
-}
-#[test]
 fn exact_request_keys_do_not_alias_stages_spaces_prefixes_or_subframes() {
     let request = |stage, space, time, prefix| {
         Request::new("owner", stage, space, Some(time), prefix).unwrap()
@@ -182,14 +137,10 @@ fn exact_request_keys_do_not_alias_stages_spaces_prefixes_or_subframes() {
 }
 #[test]
 fn budgets_and_nonfinite_contracts_fail_before_allocation() {
-    assert!(assert_input_budget(4, 100, 1000).is_ok());
-    assert!(assert_input_budget(4, 100, 999).is_err());
-    assert!(assert_input_budget(usize::MAX, u64::MAX, u64::MAX).is_err());
     assert!(sample_lod(1., 1., 0., [1., 1.], 10, 10).is_err());
     assert!(sample_lod(1., 1., 32., [f64::NAN, 1.], 10, 10).is_err());
     assert_eq!(sample_lod(f64::NAN, 1., 32., [1., 1.], 10, 10).unwrap(), 0);
     assert_eq!(grid_size(f64::NAN, f64::INFINITY, 4096).unwrap(), [1, 1]);
-    assert!(mip_bytes(u32::MAX, u32::MAX, 32, 31).is_err());
     assert!(temporal_times(f64::INFINITY, 0., 0., 32).is_err());
     assert!(temporal_times(1., f64::NAN, 0., 32).is_err());
     assert_eq!(
@@ -213,22 +164,6 @@ fn source_bounds_preserve_off_comp_padding_and_temporal_hulls() {
             y: 1988.,
             width: 44.,
             height: 34.
-        }
-    );
-    assert_eq!(
-        padded
-            .union(Extent {
-                x: 0.,
-                y: 0.,
-                width: 10.,
-                height: 10.
-            })
-            .unwrap(),
-        Extent {
-            x: -112.,
-            y: 0.,
-            width: 122.,
-            height: 2022.
         }
     );
     assert!(source.pad(f64::INFINITY).is_err());

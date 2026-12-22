@@ -317,7 +317,7 @@ fn edit(doc: &mut Document, rng: &mut Rng) -> String {
         7 => {
             let v = doc.to_value().unwrap();
             let revision = doc.revision() + 1;
-            doc.resync(Some(v), revision);
+            doc.resync_node(Some(pm_model::Node::from_value(v, revision)), revision);
             "resync".into()
         }
         _ => {

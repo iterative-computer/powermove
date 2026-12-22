@@ -12,7 +12,7 @@ import panels from "../app/panels.json";
 
 const ROOT = resolve(import.meta.dir, "..");
 const SKIP =
-  /(?:\.test\.tsx?$|(?:^|\/)(?:test|tests|__snapshots__|conformance|native|wire|snapshots)\/|^bench\.tsx$|^nodefree|^native-test\.ts$|^tsconfig\.json$|\.rs$|\.sh$|^bunfig\.toml$|^package\.json$)/;
+  /(?:\.test\.tsx?$|(?:^|\/)(?:test|tests|__snapshots__|snapshots)\/|^bench\.tsx$|^nodefree|^tsconfig\.json$)/;
 /** Runtime source module to the specifier a fork imports it by. */
 const MODULES: Record<string, string> = {
   "src/index.ts": "powermove/runtime",
@@ -20,6 +20,7 @@ const MODULES: Record<string, string> = {
   "src/host-api.ts": "powermove/host-api",
   "src/components/index.ts": "powermove/components",
   "src/memo.ts": "powermove/memo",
+  "src/clock.ts": "powermove/clock",
   "src/renderer.ts": "powermove/renderer",
   "src/jsx-runtime.ts": "powermove/jsx-runtime",
   "src/builtin.ts": "powermove/builtin",

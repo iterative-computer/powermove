@@ -9,7 +9,8 @@
 //! effects, matte, composite); its active transition is the caller's
 //! (`LayerFacts::transition`), which holds the stacks it reads.
 
-use pm_protocol::color::{BlendMode, Precision};
+use super::reference::reference_blend;
+use pm_protocol::color::Precision;
 use pm_reference::compare::Class;
 use pm_reference::composite::{self, Blend};
 use pm_reference::effects::Open;
@@ -130,27 +131,13 @@ fn apply_chain(
     Ok(())
 }
 
-fn blend(mode: BlendMode) -> Blend {
-    match mode {
-        BlendMode::Normal => Blend::Normal,
-        BlendMode::Add => Blend::LinearDodge,
-        BlendMode::Screen => Blend::Screen,
-        BlendMode::Multiply => Blend::Multiply,
-        BlendMode::Overlay => Blend::Overlay,
-        BlendMode::SoftLight => Blend::SoftLightPhotoshop,
-        BlendMode::Difference => Blend::Difference,
-        BlendMode::Lighten => Blend::Lighten,
-        BlendMode::Darken => Blend::Darken,
-    }
-}
-
 /// The blend to use when placing this draw over an existing frame. Group
 /// children are already blended in `render_draw`'s returned source image.
 pub fn blend_mode(draw: &Draw) -> Blend {
     match &draw.content {
         Content::Composite(node) => match node.as_ref() {
-            Node::Layer(layer) => blend(layer.blend),
-            Node::Adjustment(adjustment) => blend(adjustment.blend),
+            Node::Layer(layer) => reference_blend(layer.blend),
+            Node::Adjustment(adjustment) => reference_blend(adjustment.blend),
         },
         _ => Blend::Normal,
     }

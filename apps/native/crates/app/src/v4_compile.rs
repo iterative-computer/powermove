@@ -22,9 +22,6 @@ pub struct TokenTable {
     values: HashMap<String, Value>,
 }
 impl TokenTable {
-    pub fn new(tokens: Tokens) -> Self {
-        Self::with_controls(tokens, ControlStyleRegistry::default())
-    }
     pub fn with_controls(tokens: Tokens, controls: ControlStyleRegistry) -> Self {
         fn flatten(prefix: String, value: Value, out: &mut HashMap<String, Value>) {
             if let Value::Object(map) = value {
@@ -76,9 +73,72 @@ impl TokenTable {
 pub fn well(t: &pm_design::Tokens) -> gpui::Rgba {
     pm_shell::kit::ink(t.colors.text, t.translucency.hover)
 }
-thread_local! {
-    /// The panel being compiled shows its words as written (the Agent's).
-    static KEEP_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Typed per-panel surface metadata shared by `v4_compile` and `v4_view`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelSpec {
+    pub control_surface: &'static str,
+    pub block_control_overrides: bool,
+    pub keep_words: bool,
+    pub timeline_outline: bool,
+    pub agent_surface: bool,
+    pub export_surface: bool,
+    pub status_bar: bool,
+    pub pinned_header: bool,
+}
+
+impl PanelSpec {
+    pub fn of(panel: &str) -> Self {
+        let base = Self {
+            control_surface: "panel",
+            block_control_overrides: false,
+            keep_words: false,
+            timeline_outline: false,
+            agent_surface: false,
+            export_surface: false,
+            status_bar: false,
+            pinned_header: false,
+        };
+        match panel {
+            "inspector" | "layer-effects" => Self {
+                control_surface: "inspector",
+                ..base
+            },
+            "timeline" => Self {
+                control_surface: "timeline",
+                timeline_outline: true,
+                pinned_header: true,
+                ..base
+            },
+            "viewer" => Self {
+                control_surface: "viewer",
+                pinned_header: true,
+                ..base
+            },
+            "agent" => Self {
+                keep_words: true,
+                agent_surface: true,
+                ..base
+            },
+            "export" => Self {
+                export_surface: true,
+                ..base
+            },
+            "status-bar" => Self {
+                status_bar: true,
+                ..base
+            },
+            p if p.eq_ignore_ascii_case("settings") => Self {
+                control_surface: "settings",
+                block_control_overrides: true,
+                ..base
+            },
+            _ => base,
+        }
+    }
+
+    pub fn blocks_control_overrides(self, panel: &str) -> bool {
+        self.block_control_overrides || pm_design::is_protected_ui_target(panel).is_some()
+    }
 }
 pub fn parse_hex(text: &str) -> Option<u32> {
     let hex = text.strip_prefix('#')?;
@@ -474,6 +534,7 @@ pub struct NumberFacts {
     pub precision: Option<u32>,
 }
 pub struct Prepared {
+    pub panel: PanelSpec,
     pub nodes: HashMap<Id, NodeView>,
     pub semantics: HashMap<String, Id>,
     pub header: Option<Id>,
@@ -524,18 +585,13 @@ impl NumberFacts {
     }
 }
 impl Prepared {
-    pub fn new(surface: Arc<Surface>, table: &TokenTable) -> Self {
-        Self::new_for_panel(surface, "", table)
-    }
     pub fn new_for_panel(surface: Arc<Surface>, panel_name: &str, table: &TokenTable) -> Self {
-        // A conversation keeps its own words; every other panel shows the mod's.
-        KEEP_WORDS.set(panel_name == "agent");
+        let spec = PanelSpec::of(panel_name);
         let panel = Panel::prepare(
             surface.clone(),
             &table.tokens,
             &Default::default(),
             None,
-            false,
         );
         let mut axes: HashMap<Id, Ax> = panel
             .accessibility
@@ -562,12 +618,16 @@ impl Prepared {
         let mut native_subtrees = HashSet::new();
         let mut presences = Vec::new();
         let mut has_keydown = false;
-        let meta = if panel_name == "timeline" { crate::builtins::timeline_style_metadata(&surface) } else { &Value::Null };
+        let meta = if spec.timeline_outline {
+            crate::builtins::timeline_style_metadata(&surface)
+        } else {
+            &Value::Null
+        };
         let clip_styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
         let timecode_style = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
         for node in surface.nodes().values() {
-            let mut view = compile(&surface, panel_name, node, &panel, table, axes.remove(&node.id));
-            if panel_name == "timeline" {
+            let mut view = compile(&surface, panel_name, spec, node, &panel, table, axes.remove(&node.id));
+            if spec.timeline_outline {
                 if let Some(meta) = node.props.get("metadata") {
                     if let Some(id) = meta["timelineLayer"].as_str() {
                         let style = clip_styles.get(id);
@@ -631,12 +691,13 @@ impl Prepared {
             anchors.extend([time, transport]);
         }
         let header = header(&surface);
-        let quotes = if panel_name == "agent" {
+        let quotes = if spec.agent_surface {
             crate::v4_quote::Sources::of(&surface, &nodes)
         } else {
             Default::default()
         };
         Self {
+            panel: spec,
             quotes,
             presences,
             native_subtrees,
@@ -733,26 +794,14 @@ fn popup_title(node: &Node) -> Option<SharedString> {
         .map(|s| s.to_owned().into())
 }
 
-fn v4_control_surface(panel_name: &str) -> &str {
-    match panel_name {
-        "inspector" | "layer-effects" => "inspector",
-        "timeline" => "timeline",
-        "viewer" => "viewer",
-        "settings" => "settings",
-        _ => "panel",
-    }
-}
-
 fn resolve_v4_control_style(
     panel_name: &str,
+    spec: PanelSpec,
     node: &Node,
     component: Option<Component>,
     table: &TokenTable,
 ) -> Option<ResolvedControlStyle> {
-    if table.controls.is_empty()
-        || panel_name.eq_ignore_ascii_case("settings")
-        || pm_design::is_protected_ui_target(panel_name).is_some()
-    {
+    if table.controls.is_empty() || spec.blocks_control_overrides(panel_name) {
         return None;
     }
     let node_id = node.props.get("id").and_then(Value::as_str);
@@ -761,7 +810,7 @@ fn resolve_v4_control_style(
     {
         return None;
     }
-    let panel_surface = v4_control_surface(panel_name);
+    let panel_surface = spec.control_surface;
     let resolve = |class: &str, surface: &str, fallback_id: &str| -> Option<ResolvedControlStyle> {
         let id = node_id.unwrap_or(fallback_id);
         let r = table.controls.resolve(&table.tokens, class, surface, id);
@@ -832,6 +881,7 @@ fn resolve_v4_control_style(
 fn compile(
     surface: &Surface,
     panel_name: &str,
+    spec: PanelSpec,
     node: &Node,
     panel: &Panel,
     table: &TokenTable,
@@ -1217,7 +1267,7 @@ fn compile(
     let header_id = node.props.get("id").and_then(Value::as_str);
     let mut disabled = node.props.get("disabled") == Some(&Value::Bool(true));
     let bare = inline_rename || (component == Some(Component::TextField) && in_colour);
-    let control_style = resolve_v4_control_style(panel_name, node, component, table);
+    let control_style = resolve_v4_control_style(panel_name, spec, node, component, table);
     if let Some(ref cs) = control_style {
         hidden |= cs.hidden;
         disabled |= cs.disabled;
@@ -1287,6 +1337,24 @@ fn compile(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| SharedString::from(s.to_owned()));
+    // Words written around values (`Marked {count} clips`) arrive as one
+    // text node per piece: a text whose pieces are all plain words is one
+    // run, drawn as React draws it, never a line per piece.
+    let run: Option<String> = (node.r#type == "text" && !node.children.is_empty())
+        .then(|| {
+            node.children
+                .iter()
+                .map(|child| {
+                    surface
+                        .node(*child)
+                        .filter(|c| c.r#type == "text" && c.props.is_empty() && c.children.is_empty())
+                        .map(|c| c.text.as_str())
+                })
+                .collect::<Option<Vec<&str>>>()
+        })
+        .flatten()
+        .map(|pieces| format!("{}{}", node.text, pieces.concat()));
+    let words = run.as_deref().unwrap_or(&node.text);
     let symbol_leads = node.r#type == "text"
         && symbol.is_some()
         && (!node.text.is_empty() || !node.children.is_empty());
@@ -1491,7 +1559,11 @@ fn compile(
             .and_then(|w| Some((w.first()?.as_u64()? as usize, w.get(1)?.as_u64()? as usize))),
         id: node.id,
         parent: node.parent,
-        children: node.children.clone(),
+        children: if run.is_some() {
+            Vec::new()
+        } else {
+            node.children.clone()
+        },
         component,
         style: compiled.sheet,
         hidden,
@@ -1511,12 +1583,12 @@ fn compile(
             .and_then(|edge| table.color(&serde_json::json!({ "token": edge }))),
         scroll_x: compiled.scroll_x,
         semantic: header_id.map(|s| SharedString::from(s.to_owned())),
-        text: if !node.text.is_empty() {
+        text: if !words.is_empty() {
             // The mod's words (`pm.chrome.strings`); a conversation keeps its own.
-            Some(if KEEP_WORDS.get() {
-                node.text.clone().into()
+            Some(if spec.keep_words {
+                words.to_owned().into()
             } else {
-                pm_shell::strings::apply(&node.text).into_owned().into()
+                pm_shell::strings::apply(words).into_owned().into()
             })
         } else if component == Some(Component::PopUpButton) {
             popup_title(node)
@@ -2012,9 +2084,14 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "minWidth" => e = with(e, len, |e, v| e.min_w(Length::from(v))),
             "maxHeight" => e = with(e, len, |e, v| e.max_h(Length::from(v))),
             "maxWidth" => e = with(e, len, |e, v| e.max_w(Length::from(v))),
+            "aspectRatio" => {
+                e.style().aspect_ratio = n.filter(|n| n.is_finite() && *n > 0.);
+            }
             "flexGrow" => {
-                if n.is_some_and(|n| n > 0.) {
-                    e = e.flex_1();
+                if let Some(n) = n.filter(|n| *n > 0.) {
+                    // Spare room in proportion to the factor (a Changes
+                    // card's lane: each strip as long as its seconds).
+                    e = e.flex_1().flex_grow(n);
                 } else if n == Some(0.) {
                     // Takes no spare room (over a kit recipe's `flex_1`).
                     e = e.flex_grow(0.);
@@ -2225,7 +2302,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn tokens_resolve_through_one_flat_table() {
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let table = TokenTable::new(tokens.clone());
+        let table = TokenTable::with_controls(tokens.clone(), ControlStyleRegistry::default());
         assert_eq!(
             table.number(&json!({"token":"metrics.row"})),
             Some(tokens.metrics.row)
@@ -2238,7 +2315,10 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn grid_lengths_and_track_counts_compile() {
-        let table = TokenTable::new(Tokens::new(pm_design::Scheme::Light, Default::default()));
+        let table = TokenTable::with_controls(
+            Tokens::new(pm_design::Scheme::Light, Default::default()),
+            ControlStyleRegistry::default(),
+        );
         assert_eq!(tracks("repeat(3, 1fr)"), Some(3));
         assert_eq!(tracks("80px 1fr"), Some(2));
         let style = json!({"display":"grid","gridTemplateColumns":"repeat(4, 1fr)","position":"absolute","left":3,"opacity":0.5,"lineHeight":1.25,"fontVariantNumeric":"tabular-nums","textOverflow":"ellipsis","borderWidth":1,"overflowY":"auto"});

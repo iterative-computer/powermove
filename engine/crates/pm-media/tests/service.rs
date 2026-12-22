@@ -7,9 +7,7 @@ mod common;
 use common::*;
 use pm_media::decode::Backend;
 use pm_media::decode::arbiter::{HardwareArbiter, HwCodec, LocalArbiter};
-use pm_media::decode::service::{
-    DecodeService, Direction, MediaLease, MediaSource, ReadAhead, ServiceConfig, read_ahead_order,
-};
+use pm_media::decode::service::{DecodeService, MediaLease, MediaSource, ServiceConfig};
 use pm_media::vt::DecodePurpose;
 use std::sync::Arc;
 
@@ -58,13 +56,15 @@ fn rule_7_selection_through_the_service() {
     let src = MediaSource::open(&fixtures_dir().join("vp9-opus.webm")).unwrap();
     let svc = DecodeService::new(ServiceConfig::default());
     let mut s = svc.session(&src, 1, DecodePurpose::Display).unwrap();
+    let time_of = |n: usize| pm_media::time::ticks_of(src.pts[n], src.index.timebase);
     assert!(
-        s.frame_at(-src.time_of(1)).unwrap().is_none(),
+        src.select(-time_of(1)).is_none(),
         "before the first frame"
     );
     // At each frame's own time, rule 7 selects that frame (1 ms WebM timebase).
     for n in [0, 1, 17, 59] {
-        let f = s.frame_at(src.time_of(n)).unwrap().unwrap();
+        let selected = src.select(time_of(n)).unwrap();
+        let f = s.frame(selected).unwrap();
         assert_eq!(f.pts, src.index.samples[src.index.frames[n].sample].cts);
     }
 }
@@ -206,67 +206,6 @@ fn frame_cache_obeys_its_lease() {
 }
 
 #[test]
-fn read_ahead_follows_direction_speed_and_gop() {
-    let src = MediaSource::open(&fixtures_dir().join("h264-aac.mp4")).unwrap();
-    let fwd = read_ahead_order(
-        &src,
-        10,
-        ReadAhead {
-            direction: Direction::Forward,
-            speed: 1.0,
-            frames: 5,
-        },
-    );
-    assert_eq!(fwd, vec![11, 12, 13, 14, 15]);
-    let fast = read_ahead_order(
-        &src,
-        10,
-        ReadAhead {
-            direction: Direction::Forward,
-            speed: 2.0,
-            frames: 4,
-        },
-    );
-    assert_eq!(fast, vec![12, 14, 16, 18]);
-    // Reverse across a GOP boundary: the newer GOP first, each GOP forward.
-    let syncs: Vec<usize> = (0..src.index.frames.len())
-        .filter(|&n| src.index.samples[src.index.frames[n].sample].key)
-        .collect();
-    assert!(syncs.len() >= 2);
-    let b = syncs[1];
-    let rev = read_ahead_order(
-        &src,
-        b + 2,
-        ReadAhead {
-            direction: Direction::Reverse,
-            speed: 1.0,
-            frames: 5,
-        },
-    );
-    assert_eq!(rev, vec![b, b + 1, b - 3, b - 2, b - 1]);
-    // Read-ahead decodes into the cache: the frames are then hits.
-    let svc = DecodeService::new(ServiceConfig::default());
-    let mut s = svc.session(&src, 1, DecodePurpose::Display).unwrap();
-    s.frame(10).unwrap();
-    let decoded = s
-        .read_ahead(
-            10,
-            ReadAhead {
-                direction: Direction::Forward,
-                speed: 1.0,
-                frames: 5,
-            },
-        )
-        .unwrap();
-    assert!(decoded <= 5);
-    let hits = svc.usage().cache.hits;
-    for n in 11..=15 {
-        s.frame(n).unwrap();
-    }
-    assert_eq!(svc.usage().cache.hits, hits + 5);
-}
-
-#[test]
 fn hardware_limits_fall_back_or_use_the_software_decoder() {
     let none: Arc<dyn HardwareArbiter> = Arc::new(LocalArbiter::new(0, &[]));
     let svc = DecodeService::with_arbiter(ServiceConfig::default(), none.clone());
@@ -345,11 +284,6 @@ fn lease_report_counts_every_frame_once() {
         "{u:?}"
     );
     assert_eq!(u.decoders, u.pool.bytes - u.cache.pool_bytes);
-    let c = u.lease_categories().unwrap();
-    assert_eq!(
-        c.total().unwrap().get(),
-        (u.frame_cache + u.decoders) as u64
-    );
     // Shrink to zero while a renderer holds a pool frame: the cache empties,
     // idle sessions close with their windows, free slots go, and only the
     // held frame remains, in the decoder category.

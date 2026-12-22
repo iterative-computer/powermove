@@ -5,7 +5,6 @@
 //! order (`compositionOrderedLayers`), every active object's depth set
 //! (`compositionDepthIds`), and whether it is the bottom of its set (it
 //! draws the scene background) as `core/scene3d/service.ts` computes them.
-//! Regenerate with `bun engine/crates/pm-render/tools/layering/generate.ts`.
 //!
 //! Lights and cameras are left out of the order comparison: they draw
 //! nothing and never end a depth set, and the engine sorts them at depth 0

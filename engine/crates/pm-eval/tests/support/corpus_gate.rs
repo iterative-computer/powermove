@@ -1102,11 +1102,29 @@ fn level2_documents_are_routed_to_the_semantic_gate() {
         );
         Document::new(Some(parse(&json).unwrap()), 1)
     };
-    assert_eq!(
-        pm_eval::text_level2::level2_text_layers(&doc(r#","compat":2"#)),
-        ["L1"]
-    );
-    assert!(pm_eval::text_level2::level2_text_layers(&doc("")).is_empty());
+    let level2_text_layers = |doc: &Document| -> Vec<String> {
+        let root = doc.root();
+        let mut lists = vec![pm_eval::node::member(root, "layers")];
+        if let Some(comps) = pm_eval::node::member(root, "comps") {
+            lists.extend(
+                pm_eval::node::entries(comps)
+                    .into_iter()
+                    .map(|(_, comp)| pm_eval::node::member(comp.node(), "layers")),
+            );
+        }
+        lists
+            .into_iter()
+            .filter_map(pm_eval::node::array)
+            .flatten()
+            .filter(|l| {
+                pm_eval::node::is_str(pm_eval::node::member(Some(l), "type"), "text")
+                    && pm_eval::text_level2::is_level2(l)
+            })
+            .map(|l| pm_eval::node::to_js_string(pm_eval::node::member(Some(l), "id")).to_string_lossy())
+            .collect()
+    };
+    assert_eq!(level2_text_layers(&doc(r#","compat":2"#)), ["L1"]);
+    assert!(level2_text_layers(&doc("")).is_empty());
 }
 
 fn corpus_evaluation_matches_legacy() {
@@ -1162,7 +1180,30 @@ fn corpus_evaluation_matches_legacy() {
         let doc = Document::new(Some(parse(&loaded).unwrap()), 1);
         // Level 2 text has no legacy answer: today's engine evaluates it at
         // level 1. It goes to the semantic gate, never to this comparison.
-        let layers = pm_eval::text_level2::level2_text_layers(&doc);
+        let layers: Vec<String> = {
+            let root = doc.root();
+            let mut lists = vec![pm_eval::node::member(root, "layers")];
+            if let Some(comps) = pm_eval::node::member(root, "comps") {
+                lists.extend(
+                    pm_eval::node::entries(comps)
+                        .into_iter()
+                        .map(|(_, comp)| pm_eval::node::member(comp.node(), "layers")),
+                );
+            }
+            lists
+                .into_iter()
+                .filter_map(pm_eval::node::array)
+                .flatten()
+                .filter(|l| {
+                    pm_eval::node::is_str(pm_eval::node::member(Some(l), "type"), "text")
+                        && pm_eval::text_level2::is_level2(l)
+                })
+                .map(|l| {
+                    pm_eval::node::to_js_string(pm_eval::node::member(Some(l), "id"))
+                        .to_string_lossy()
+                })
+                .collect()
+        };
         if !layers.is_empty() {
             level2.insert(name.clone(), (layers, semantic_gate.contains(&name)));
             continue;

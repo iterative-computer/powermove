@@ -17,12 +17,12 @@ import { clientIp, consume } from '../abuse';
 import { pricingOf } from '../aero/pricing';
 import { definitiveRefusal } from '../aero/meter';
 import { V2Error } from '../v2-error';
+import { REQUEST_ID } from '../body';
 import { STREAMINFO_BYTES, framesEnd, streamInfo } from '../transcribe/flac';
 import { type Hold, reserve, settle, billedSeconds } from '../transcribe/meter';
 import { LANGUAGE, scribeEndpoint, sendToScribe, transcriptOf } from '../transcribe/scribe';
 import { emitter } from '../telemetry';
 
-const REQUEST_ID = /^[A-Za-z0-9._:-]{8,128}$/;
 /** The largest upload: under the Workers request body limit (100 MB). About an hour and a half of 16 kHz mono FLAC
     speech; the app sends longer audio in parts. */
 export const MAX_UPLOAD_BYTES = 95 * 1024 * 1024;

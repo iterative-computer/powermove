@@ -540,22 +540,6 @@ pub enum Failure {
     Audio(String),
     Model(String),
 }
-/// The whole job: `audio` holds the span from `span.start`, `seconds` its
-/// expected length (for progress). Cancel is checked between windows; the
-/// recognizer's own abort flag stops a window in progress.
-#[allow(clippy::too_many_arguments)]
-pub fn transcribe(
-    recognizer: &mut dyn Recognizer,
-    audio: &mut dyn Audio,
-    span: Span,
-    seconds: Option<f64>,
-    timing: Timing,
-    lag: Option<[f64; 3]>,
-    cancel: &std::sync::atomic::AtomicBool,
-    progress: &mut dyn FnMut(f64),
-) -> Result<Heard, Failure> {
-    transcribe_aligned(recognizer, audio, span, seconds, timing, lag, None, cancel, progress)
-}
 /// Re-times a transcript's words on its sound: it hears the audio as it is
 /// decoded and fits the joined words at the end ([`crate::align::Aligner`]
 /// in the app, a stand-in in tests).
@@ -782,8 +766,10 @@ impl Resampler {
             out.push((sum / weight.max(1e-9)) as f32);
             self.position += self.ratio;
         }
-        // Keep what the next outputs still read.
-        let keep_from = (self.position.floor() as usize).saturating_sub(TAPS);
+        // Keep what the next outputs still read. Past 48 source samples an
+        // output (a steep conform), the next one can lie beyond this block:
+        // everything goes, and the position keeps its place in what comes.
+        let keep_from = (self.position.floor() as usize).saturating_sub(TAPS).min(self.history.len());
         if keep_from > 0 {
             self.history.drain(..keep_from);
             self.position -= keep_from as f64;
@@ -1028,12 +1014,13 @@ mod tests {
         let span = padded_span(Some(3.), Some(52.));
         assert_eq!(span.start, 2.);
         let mut seen = vec![];
-        let heard = transcribe(
+        let heard = transcribe_aligned(
             &mut Echo(0),
             &mut Blocks(blocks),
             span,
             Some(51.),
             Timing::Word,
+            None,
             None,
             &std::sync::atomic::AtomicBool::new(false),
             &mut |p| seen.push(p),
@@ -1049,12 +1036,13 @@ mod tests {
         assert_eq!(seen.last(), Some(&1.));
         assert!(seen.windows(2).all(|p| p[0] <= p[1]));
         assert_eq!(heard.language.as_deref(), Some("en"));
-        let cancelled = transcribe(
+        let cancelled = transcribe_aligned(
             &mut Echo(0),
             &mut Blocks(vec![vec![0.; 16_000]]),
             span,
             None,
             Timing::Word,
+            None,
             None,
             &std::sync::atomic::AtomicBool::new(true),
             &mut |_| {},
@@ -1084,5 +1072,51 @@ mod tests {
         r.push(&[high], &mut out);
         let peak = out[1_000..15_000].iter().fold(0f32, |a, v| a.max(v.abs()));
         assert!(peak < 0.1, "{peak}");
+    }
+    /// `signal` resampled a watch's block (16,384 samples) at a time, and
+    /// all at once.
+    fn streamed(rate: u32, signal: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut r = Resampler::new(rate);
+        let mut blocks = vec![];
+        for block in signal.chunks(1 << 14) {
+            r.push(&[block.to_vec()], &mut blocks);
+        }
+        r.finish(&mut blocks);
+        let mut r = Resampler::new(rate);
+        let mut whole = vec![];
+        r.push(&[signal.to_vec()], &mut whole);
+        r.finish(&mut whole);
+        (blocks, whole)
+    }
+    fn tones(rate: u32, seconds: f64) -> Vec<f32> {
+        (0..(seconds * rate as f64) as usize)
+            .map(|i| {
+                let t = i as f64 / rate as f64;
+                (0.5 * (2. * std::f64::consts::PI * 100. * t).sin() + 0.2 * (2. * std::f64::consts::PI * 1_250. * t).sin()) as f32
+            })
+            .collect()
+    }
+    #[test]
+    fn a_conform_past_48x_streams_in_blocks() {
+        // 48 kHz sound of 3 fps media conformed to 120 fps is read 40 times
+        // as fast: 1.92 MHz, 120 source samples to each output sample.
+        let (blocks, whole) = streamed(1_920_000, &tones(1_920_000, 0.5));
+        assert!((blocks.len() as i64 - 8_000).abs() <= 2, "{}", blocks.len());
+        assert_eq!(blocks, whole);
+        let peak = blocks[500..7_500].iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!((peak - 0.7).abs() < 0.03, "{peak}");
+    }
+    #[test]
+    fn ordinary_rates_stream_as_they_read_whole() {
+        for rate in [16_000, 32_000, 48_000, 96_000, 192_000] {
+            let (blocks, whole) = streamed(rate, &tones(rate, 2.));
+            assert_eq!(blocks, whole, "{rate}");
+        }
+        for rate in [8_000, 22_050, 44_100] {
+            let (blocks, whole) = streamed(rate, &tones(rate, 2.));
+            assert_eq!(blocks.len(), whole.len(), "{rate}");
+            let apart = blocks.iter().zip(&whole).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            assert!(apart < 1e-6, "{rate}: {apart}");
+        }
     }
 }

@@ -30,13 +30,6 @@ impl<R: FontResolver> FallbackCached<R> {
             map: HashMap::new(),
         }
     }
-
-    /// Forgets cached substitutes (Blink's cache lives for the process; a
-    /// host resets it when it starts a fresh measuring session, such as a
-    /// corpus run or a document reopen).
-    pub fn reset(&mut self) {
-        self.map.clear();
-    }
 }
 
 /// `typeface->unicharToGlyph(ch) != 0`.

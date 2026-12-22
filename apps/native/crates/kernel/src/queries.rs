@@ -44,6 +44,7 @@ use pm_eval::{
     parenting::ParentSpace,
     space3d::{Mat4, multiply, translation},
 };
+use pm_eval::query3d::ModelAsset;
 use pm_model::consistency::ConsistencyHash;
 use pm_model::json::{self, to_canonical_string};
 use pm_model::{Document, Map, Node, Op, Value};
@@ -388,20 +389,6 @@ impl QueryContext {
             .unwrap_or_default()
     }
 
-    /// Several channels of one layer at composition time `t` (seconds).
-    pub fn values(
-        &mut self,
-        comp_id: Option<&str>,
-        layer_id: &str,
-        channels: &[&str],
-        t: f64,
-    ) -> Vec<Result<Value, QueryError>> {
-        channels
-            .iter()
-            .map(|c| self.evaluate(comp_id, layer_id, c, t))
-            .collect()
-    }
-
     fn resolve(
         &mut self,
         comp_id: Option<&str>,
@@ -739,25 +726,16 @@ impl QueryContext {
         };
         let root = self.root().cloned();
         for id in &ids {
-            let corners = root.as_ref().and_then(|root| model_box(root, id));
-            let (kind, text) = match corners {
-                Some((a, b)) => (
-                    pm_wasm::geometry::ModelKind::Obj,
-                    format!(
-                        "v {} {} {}\nv {} {} {}\nf 1 2 1\n",
-                        a[0], a[1], a[2], b[0], b[1], b[2]
-                    ),
-                ),
-                None => (pm_wasm::geometry::ModelKind::Missing, String::new()),
-            };
-            self.engine
-                .set_model(id, kind, text.as_bytes())
-                .map_err(QueryError::Error)?;
+            let asset = root
+                .as_ref()
+                .and_then(|root| model_box(root, id))
+                .map_or(ModelAsset::Missing, |(a, b)| ModelAsset::boxed(a, b));
+            self.engine.stand_in_model(id, Some(asset));
         }
         let answer = self.bounds(comp_id, layer_id, t);
         // Other questions need the model itself.
         for id in &ids {
-            self.engine.forget_model(id);
+            self.engine.stand_in_model(id, None);
         }
         answer
     }

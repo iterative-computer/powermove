@@ -11,21 +11,32 @@ mod spotlight;
 mod tab_scroll;
 #[path = "toolbar_source.rs"]
 mod toolbar_source;
+#[cfg(any(debug_assertions, feature = "test-support"))]
+#[path = "native_probes.rs"]
+mod probes;
+#[cfg(any(debug_assertions, feature = "test-support"))]
 #[doc(hidden)]
-pub use toolbar_source::probe_toolbar_source;
+pub use probes::{
+    ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
+    glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
+};
 use coedit_presence::CoeditPresence;
 pub use flowchart::FlowchartRow;
 use tab_scroll::{TabLayout, TabScroll};
 
 use crate::{
     keyboard::{Class, Effect, Key, POINTER, Resolver},
-    menu,
+    menu::{self, TOOLS},
     menu_input::{self, Press, Response},
     native_control::{SEGMENT_MENU_INDICATOR, SegmentedControl},
     transient::{
         Choice, ComposerPicker, Picker, PickerRow, composer_picker_frame, composer_picker_interior,
         model_picker_frame, submenu_frame, threads_picker_frame,
     },
+};
+use crate::appkit::{
+    filled_box, flat_ground, flat_layer, font_weight, gpui_view, native_color, native_color_alpha,
+    ns_window, retrack_pointer,
 };
 use foreign_types::ForeignType;
 use objc2::{
@@ -38,11 +49,10 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSArray, NSDate, NSEdgeInsets, NSNumber, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CAGradientLayer, CAMediaTimingFunction, CATransaction, kCAMediaTimingFunctionEaseOut};
 use pm_design::{
-    Accessibility, ControlMaterial, ControlShape, ControlStyleRegistry, Material,
+    Accessibility, ControlMaterial, ControlStyleRegistry, Material,
     ResolvedControlStyle, Scheme, Surface, Tokens, UiComponentKind, UiComponentSpec,
     UiMountMode, is_protected_command,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -529,6 +539,26 @@ fn active_state() -> MenuState {
         .and_then(|n| MENU_STATES.with(|m| m.borrow().get(&n).cloned()))
         .unwrap_or_default()
 }
+/// Settings › General › Interface › Reduce Interface Motion: this Mac's
+/// choice, off until turned on. Views read it through [`settings`], as they
+/// do the system's Reduce Motion.
+const REDUCE_INTERFACE_MOTION: &str = "PowermoveReduceInterfaceMotion";
+fn interface_motion_choice() -> &'static std::sync::atomic::AtomicBool {
+    static CHOICE: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    CHOICE.get_or_init(|| viewer_preference(REDUCE_INTERFACE_MOTION, false).into())
+}
+pub fn reduce_interface_motion() -> bool {
+    interface_motion_choice().load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Saves the choice. Open windows follow once their tokens are rebuilt.
+pub fn set_reduce_interface_motion(on: bool) {
+    interface_motion_choice().store(on, std::sync::atomic::Ordering::Relaxed);
+    set_viewer_preference(REDUCE_INTERFACE_MOTION, on);
+}
+/// Whether the interface holds still: the person's choice or the system's.
+pub fn motion_reduced() -> bool {
+    settings().reduce_motion
+}
 pub fn settings() -> Accessibility {
     let w = NSWorkspace::sharedWorkspace();
     // Review captures may force settings for this process (comma-separated
@@ -545,20 +575,14 @@ pub fn settings() -> Accessibility {
             || w.accessibilityDisplayShouldReduceTransparency(),
         increase_contrast: on("increase-contrast")
             || w.accessibilityDisplayShouldIncreaseContrast(),
-        reduce_motion: on("reduce-motion") || w.accessibilityDisplayShouldReduceMotion(),
+        reduce_motion: on("reduce-motion")
+            || reduce_interface_motion()
+            || w.accessibilityDisplayShouldReduceMotion(),
     }
 }
 /// The highest zoom whose layer stays inside Metal's largest drawable.
 pub fn zoom_limit(dimensions: [f64; 2], backing: f64) -> f64 {
     8192. / dimensions[0].max(dimensions[1]) / backing
-}
-pub fn native_color(rgb: u32) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(
-        ((rgb >> 16) & 255) as f64 / 255.,
-        ((rgb >> 8) & 255) as f64 / 255.,
-        (rgb & 255) as f64 / 255.,
-        1.,
-    )
 }
 pub fn appearance(w: &NSWindow, t: &Tokens) {
     if std::env::var_os("PM_NATIVE_APPEARANCE").is_none() {
@@ -591,17 +615,7 @@ pub fn app_appearance(t: &Tokens) {
 /// the solid `window` colour under Reduce Transparency or in macOS Full Screen
 /// (so AppKit's sliding fullscreen menu/toolbar overlay never composites
 /// transparently over the panel headers underneath).
-fn apply_ground(window: &NSWindow, backdrop: &NSView, t: &Tokens, fullscreen: bool) {
-    apply_ground_with_controls(
-        window,
-        backdrop,
-        t,
-        fullscreen,
-        &ControlStyleRegistry::default(),
-    );
-}
-
-fn apply_ground_with_controls(
+fn apply_ground(
     window: &NSWindow,
     backdrop: &NSView,
     t: &Tokens,
@@ -609,24 +623,19 @@ fn apply_ground_with_controls(
     controls: &ControlStyleRegistry,
 ) {
     let resolved = controls.resolve(t, "card", "panel", "glass.backdrop");
-    if resolved.has_override
-        && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
-    {
+    if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
         backdrop.setHidden(true);
         window.setOpaque(true);
-        let colour = if resolved.material == ControlMaterial::Transparent {
-            native_color(t.colors.window)
-        } else {
-            native_color(resolved.fill.unwrap_or(t.colors.window))
-        };
-        window.setBackgroundColor(Some(&colour));
+        let colour = resolved.flat_fill(None).unwrap_or(t.colors.window);
+        window.setBackgroundColor(Some(&native_color(colour)));
         return;
     }
-    let translucent = if resolved.has_override && resolved.material.is_glass() {
-        !t.accessibility.reduce_transparency && !fullscreen
-    } else {
-        t.translucent() && !fullscreen
-    };
+    let translucent = !fullscreen
+        && if resolved.material.is_glass() {
+            !t.accessibility.reduce_transparency
+        } else {
+            t.translucent()
+        };
     backdrop.setHidden(!translucent);
     window.setOpaque(!translucent);
     let colour = if translucent {
@@ -699,17 +708,14 @@ fn style_fullscreen_toolbar(window: &NSWindow, tabs: &NSView, t: &Tokens, fullsc
         paint_ancestors(tabs, false);
     }
 }
-fn ground(window: &NSWindow, backdrop: &NSView, t: &Tokens) {
-    ground_with_controls(window, backdrop, t, &ControlStyleRegistry::default());
-}
-fn ground_with_controls(
+fn ground(
     window: &NSWindow,
     backdrop: &NSView,
     t: &Tokens,
     controls: &ControlStyleRegistry,
 ) {
     let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
-    apply_ground_with_controls(window, backdrop, t, fullscreen, controls);
+    apply_ground(window, backdrop, t, fullscreen, controls);
 }
 /// Behind-window blur under everything in the content view; GPUI tints it
 /// with `Tokens::ground`.
@@ -743,44 +749,25 @@ fn surface_glass_meta(surface: Surface) -> (&'static str, &'static str, &'static
     }
 }
 
-pub fn material(
-    mtm: MainThreadMarker,
-    frame: NSRect,
-    t: &Tokens,
-    surface: Surface,
-) -> Retained<NSView> {
-    material_with_controls(mtm, frame, t, surface, &ControlStyleRegistry::default(), "")
-}
-
-pub fn material_with_controls(
+fn material(
     mtm: MainThreadMarker,
     frame: NSRect,
     t: &Tokens,
     surface: Surface,
     controls: &ControlStyleRegistry,
-    id: &str,
 ) -> Retained<NSView> {
-    let (class, surface_name, fallback_id) = surface_glass_meta(surface);
-    let effective_id = if id.is_empty() { fallback_id } else { id };
-    let resolved = controls.resolve(t, class, surface_name, effective_id);
-    let glass_avail = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
-    let kind = if t.accessibility.reduce_transparency {
+    let (class, surface_name, id) = surface_glass_meta(surface);
+    let resolved = controls.resolve(t, class, surface_name, id);
+    let kind = if t.accessibility.reduce_transparency || resolved.hidden {
         Material::Solid
-    } else if resolved.hidden {
+    } else if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
         Material::Solid
-    } else if resolved.has_override && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
-    {
-        Material::Solid
-    } else if resolved.has_override && resolved.material.is_glass() {
-        if glass_avail {
-            Material::Glass
-        } else {
-            Material::VisualEffect
-        }
+    } else if resolved.material.is_glass() {
+        Material::Glass
     } else if resolved.wants_flat_native_replacement() {
         Material::Solid
     } else {
-        t.material(surface, glass_avail)
+        t.material(surface)
     };
     match kind {
         Material::Solid => {
@@ -792,69 +779,35 @@ pub fn material_with_controls(
                 v.setHidden(true);
                 return Retained::into_super(v);
             }
-            let fill_rgb = if resolved.has_override {
-                resolved.fill.unwrap_or(t.colors.floating)
+            let fill = resolved.fill.unwrap_or(t.colors.floating);
+            let clear = resolved.material == ControlMaterial::Transparent;
+            let alpha = if clear { 0. } else { f64::from(resolved.opacity) };
+            v.setFillColor(&native_color_alpha(fill, alpha));
+            let border = resolved.border_color.unwrap_or(t.colors.separator);
+            v.setBorderColor(&native_color(border));
+            v.setBorderWidth(f64::from(if resolved.has_override {
+                resolved.border_width
             } else {
-                t.colors.floating
-            };
-            let fill_color = if resolved.has_override
-                && resolved.material == ControlMaterial::Transparent
-            {
-                NSColor::clearColor()
-            } else if resolved.has_override {
-                native_color(fill_rgb).colorWithAlphaComponent(f64::from(resolved.opacity))
-            } else {
-                native_color(fill_rgb)
-            };
-            v.setFillColor(&fill_color);
-            let border_rgb = if resolved.has_override {
-                resolved.border_color.unwrap_or(t.colors.separator)
-            } else {
-                t.colors.separator
-            };
-            let border_width = if resolved.has_override {
-                f64::from(resolved.border_width)
-            } else {
-                f64::from(t.metrics.border)
-            };
-            let radius = if resolved.has_override {
-                f64::from(resolved.radius)
-            } else {
-                f64::from(t.metrics.panel_radius)
-            };
-            v.setBorderColor(&native_color(border_rgb));
-            v.setBorderWidth(border_width);
-            v.setCornerRadius(radius);
+                t.metrics.border
+            }));
+            v.setCornerRadius(f64::from(resolved.radius_or(t.metrics.panel_radius)));
             Retained::into_super(v)
         }
         Material::Glass => {
             let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
-            let radius = if resolved.has_override {
-                f64::from(resolved.radius)
-            } else {
-                f64::from(t.metrics.panel_radius)
-            };
-            v.setCornerRadius(radius);
-            if resolved.has_override {
-                if let Some(tint_rgb) = resolved.glass_tint {
-                    let alpha = f64::from(resolved.glass_opacity.unwrap_or(0.35));
-                    v.setTintColor(Some(&native_color(tint_rgb).colorWithAlphaComponent(alpha)));
-                }
-                if resolved.material == ControlMaterial::TintedGlass {
-                    v.setStyle(NSGlassEffectViewStyle::Regular);
-                } else if resolved.material == ControlMaterial::LiquidGlass {
-                    v.setStyle(NSGlassEffectViewStyle::Clear);
-                }
+            v.setCornerRadius(f64::from(resolved.radius_or(t.metrics.panel_radius)));
+            if let Some(tint) = resolved.glass_tint {
+                let alpha = f64::from(resolved.glass_opacity.unwrap_or(0.35));
+                v.setTintColor(Some(&native_color_alpha(tint, alpha)));
+            }
+            if resolved.material == ControlMaterial::TintedGlass {
+                v.setStyle(NSGlassEffectViewStyle::Regular);
+            } else if resolved.material == ControlMaterial::LiquidGlass {
+                v.setStyle(NSGlassEffectViewStyle::Clear);
             }
             let body =
                 NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, frame.size));
             v.setContentView(Some(&body));
-            Retained::into_super(v)
-        }
-        Material::VisualEffect => {
-            let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
-            v.setMaterial(NSVisualEffectMaterial::Popover);
-            v.setState(NSVisualEffectState::Active);
             Retained::into_super(v)
         }
     }
@@ -865,19 +818,75 @@ pub fn material_with_controls(
 /// panics in its layer update, so windows use this instead.
 pub fn window_backdrop(w: &gpui::Window, t: &Tokens) {
     let mtm = MainThreadMarker::new().unwrap();
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).unwrap().as_raw()
-    else {
+    let Some(gpui) = gpui_view(w) else {
         return;
     };
-    let gpui: Retained<NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
     let (Some(window), Some(content)) =
         (gpui.window(), gpui.window().and_then(|w| w.contentView()))
     else {
         return;
     };
     let view = backdrop(mtm, &content);
-    ground(&window, &view, t);
+    ground(&window, &view, t, &ControlStyleRegistry::default());
+}
+/// A window of the Settings family drawn by GPUI (the Panel Library), framed
+/// as Settings is: an empty unified toolbar gives the title bar Settings'
+/// height, so the traffic lights sit on the page title's line; and, on a
+/// translucent window, the system's sidebar material (with Settings' dark
+/// veil) stands under the leading `sidebar` points, over the backdrop, for
+/// GPUI's sidebar to leave unpainted.
+pub fn settings_family_chrome(w: &gpui::Window, t: &Tokens, sidebar: f32) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(gpui) = gpui_view(w) else {
+        return;
+    };
+    let (Some(window), Some(content)) =
+        (gpui.window(), gpui.window().and_then(|w| w.contentView()))
+    else {
+        return;
+    };
+    let toolbar =
+        NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("PMSettingsFamily"));
+    toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
+    toolbar.setAllowsUserCustomization(false);
+    window.setToolbar(Some(&toolbar));
+    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    if !t.translucent() {
+        return;
+    }
+    let backdrop = backdrop(mtm, &content);
+    ground(&window, &backdrop, t, &ControlStyleRegistry::default());
+    let frame = NSRect::new(
+        NSPoint::new(0., 0.),
+        NSSize::new(f64::from(sidebar), content.bounds().size.height),
+    );
+    let pinned =
+        NSAutoresizingMaskOptions::ViewHeightSizable | NSAutoresizingMaskOptions::ViewMaxXMargin;
+    let dark = t.scheme == Scheme::Dark;
+    let material = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+    material.setMaterial(NSVisualEffectMaterial::Sidebar);
+    material.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    material.setState(if dark {
+        NSVisualEffectState::Active
+    } else {
+        NSVisualEffectState::FollowsWindowActiveState
+    });
+    material.setAutoresizingMask(pinned);
+    content.addSubview_positioned_relativeTo(&material, NSWindowOrderingMode::Above, Some(&backdrop));
+    if dark {
+        let veil = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        veil.setWantsLayer(true);
+        if let Some(layer) = veil.layer() {
+            layer.setBackgroundColor(Some(
+                &native_color_alpha(t.colors.black, f64::from(t.settings.dark_veil)).CGColor(),
+            ));
+        }
+        veil.setAutoresizingMask(pinned);
+        content.addSubview_positioned_relativeTo(&veil, NSWindowOrderingMode::Above, Some(&material));
+    }
 }
 /// A sidebar's ground, `width` wide and `height` tall at the content view's
 /// leading edge: the chrome's one tone (`Tokens::ground`), the window tint
@@ -901,21 +910,14 @@ fn sidebar_material(
     );
     view.setWantsLayer(true);
     let resolved = controls.resolve(t, "card", "sidebar", "glass.sidebar");
-    let (ground, alpha) = if resolved.has_override
-        && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
-    {
-        let rgb = resolved.fill.unwrap_or(t.colors.window);
-        let alpha = if resolved.material == ControlMaterial::Transparent {
-            0.0
-        } else {
-            resolved.opacity
-        };
-        (rgb, alpha)
-    } else if resolved.has_override && resolved.glass_tint.is_some() {
+    let (ground, alpha) = if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
+        let clear = resolved.material == ControlMaterial::Transparent;
         (
-            resolved.glass_tint.unwrap_or(t.colors.window),
-            resolved.glass_opacity.unwrap_or(t.ground().1),
+            resolved.fill.unwrap_or(t.colors.window),
+            if clear { 0. } else { resolved.opacity },
         )
+    } else if let Some(tint) = resolved.glass_tint {
+        (tint, resolved.glass_opacity.unwrap_or(t.ground().1))
     } else {
         t.ground()
     };
@@ -945,15 +947,7 @@ fn sidebar_rect(width: f32, height: f64) -> [f64; 4] {
 /// this while its window is being drawn and resizing calls back into it.
 pub fn resize_from_top(w: &gpui::Window, height: f32, tallest: f32, cx: &mut gpui::App) {
     // A window with no AppKit view (a headless test's) has no frame to set.
-    let Ok(handle) = HasWindowHandle::window_handle(w) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let view: Retained<NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-    let Some(window) = view.window() else {
+    let Some(window) = ns_window(w) else {
         return;
     };
     cx.spawn(async move |_| {
@@ -978,25 +972,14 @@ pub fn resize_from_top(w: &gpui::Window, height: f32, tallest: f32, cx: &mut gpu
     .detach();
 }
 /// Frames a borderless GPUI window as a popover: `Surface::Popover` material
-/// (glass on macOS 26, a visual-effect popover before, solid `floating`
-/// under Reduce Transparency) under the transparent GPUI view, rounded to
-/// `popover_radius`, with the system shadow. The GPUI content stays clear.
+/// (glass, or solid `floating` under Reduce Transparency) under the
+/// transparent GPUI view, rounded to `popover_radius`, with the system shadow.
+/// The GPUI content stays clear.
 pub fn popover_frame(w: &gpui::Window, t: &Tokens) {
-    popover_frame_with_controls(w, t, &ControlStyleRegistry::default());
-}
-
-pub fn popover_frame_with_controls(
-    w: &gpui::Window,
-    t: &Tokens,
-    controls: &ControlStyleRegistry,
-) {
     let mtm = MainThreadMarker::new().unwrap();
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).unwrap().as_raw()
-    else {
+    let Some(gpui) = gpui_view(w) else {
         return;
     };
-    let gpui: Retained<NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
     let Some(window) = gpui.window() else {
         return;
     };
@@ -1004,22 +987,16 @@ pub fn popover_frame_with_controls(
         return;
     };
     appearance(&window, t);
-    let resolved = controls.resolve(t, "popover", "popover", "glass.popover");
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setHasShadow(!(resolved.has_override && resolved.shadow == Some(false)));
-    let radius = if resolved.has_override {
-        f64::from(resolved.radius)
-    } else {
-        t.metrics.popover_radius as f64
-    };
-    let mat = material_with_controls(
+    window.setHasShadow(true);
+    let radius = t.metrics.popover_radius as f64;
+    let mat = material(
         mtm,
         content.bounds(),
         t,
         Surface::Popover,
-        controls,
-        "glass.popover",
+        &ControlStyleRegistry::default(),
     );
     mat.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -1039,18 +1016,11 @@ pub fn popover_frame_with_controls(
     // Opens as the palette and field menus do: `motion.menu_fade`, eased,
     // no spring, so it is there at once and never delays typing (a 320 ms
     // linear fade with a scale spring settling at ~470 ms read as sluggish).
-    animate_as(&window, true, true, t, &mut None);
+    fade(&window, true, t);
 }
 pub fn contents(v: &NSView) -> Retained<NSView> {
-    unsafe {
-        if objc2::runtime::AnyClass::get(c"NSGlassEffectView")
-            .is_some_and(|c| msg_send![v,isKindOfClass:c])
-        {
-            msg_send![v, contentView]
-        } else {
-            Retained::retain(v as *const _ as *mut NSView).unwrap()
-        }
-    }
+    v.downcast_ref::<NSGlassEffectView>()
+        .map_or_else(|| objc2::Message::retain(v), |glass| glass.contentView().unwrap())
 }
 /// Menu, location and view for a deferred context-menu pop-up.
 type PendingMenu = (Retained<NSMenu>, NSPoint, Retained<NSView>, Option<String>);
@@ -1588,7 +1558,7 @@ impl Target {
                     sender,
                     pending_menu: RefCell::new(None),
                     join: RefCell::new(None),
-                    tool_segments: RefCell::new(DEFAULT_TOOL_SEGMENTS.to_vec()),
+                    tool_segments: RefCell::new((0..STOCK_TOOLS).collect()),
                     toolbar_declaration: RefCell::default(),
                     toolbar_disabled: RefCell::default(),
                 })),
@@ -2006,35 +1976,9 @@ fn workspace_menu(state: &MenuState) -> Vec<Retained<NSMenuItem>> {
     items.push(named_item(mtm, "Reset Workspace", "layout:reset"));
     items
 }
-/// The tools the Tools item can show: stock shows the first
-/// [`STOCK_TOOLS`]; an extension picks others with `toolbar.modify("tools",
-/// { segments })`. A segment's tag is its index here.
-const TOOLS: [(&str, &str, &str); 8] = [
-    ("toolSelect", "cursorarrow", "Select (V)"),
-    ("toolAnchor", "scope", "Anchor (Y)"),
-    ("toolShape", "square.on.circle", "Shape (Q)"),
-    ("toolPen", "pencil.tip", "Pen (G)"),
-    ("toolText", "textformat", "Text (⌘T)"),
-    ("toolHand", "hand.raised", "Hand (H)"),
-    ("toolZoom", "magnifyingglass", "Zoom (Z)"),
-    ("toolRotate", "rotate.right", "Rotate (W)"),
-];
-const DEFAULT_TOOL_SEGMENTS: [usize; 5] = [0, 1, 2, 3, 4];
+/// How many of [`TOOLS`] the toolbar shows; an extension picks others with
+/// `toolbar.modify("tools", …)`.
 const STOCK_TOOLS: usize = 5;
-
-fn tool_index_from_name(name: &str) -> Option<usize> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "select" | "toolselect" => Some(0),
-        "anchor" | "toolanchor" => Some(1),
-        "shape" | "toolshape" => Some(2),
-        "pen" | "toolpen" => Some(3),
-        "text" | "tooltext" => Some(4),
-        "hand" | "toolhand" => Some(5),
-        "zoom" | "toolzoom" => Some(6),
-        "rotate" | "toolrotate" => Some(7),
-        _ => None,
-    }
-}
 
 /// The segment showing `TOOLS[tool]`, if the Tools item shows it.
 fn tool_segment(control: &NSSegmentedControl, tool: isize) -> Option<isize> {
@@ -2274,21 +2218,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::ActiveAlways);
         }
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _: &NSEvent) {
@@ -2342,35 +2272,20 @@ impl TabView {
     }
     fn hover(&self, hovered: bool) {
         self.ivars().hovered.set(hovered);
-        self.reveal(hovered, true);
+        self.reveal(hovered);
         self.restyle();
     }
-    /// The close button slides in from the trailing end while the title's
-    /// end fades out under it, so the title itself never moves. Reduce
-    /// Motion (and a tab just built) places both at once.
-    fn reveal(&self, shown: bool, glide: bool) {
+    /// Keep the close target fixed as the pointer enters and leaves.
+    fn reveal(&self, shown: bool) {
         let TabIvars {
             close, fade, label, ..
         } = self.ivars();
         let Some(close) = close else {
             return;
         };
-        let glide =
-            glide && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-        let seconds = if glide { 0.16 } else { 0. };
         let rest = self.bounds().size.width - TAB_CLOSE_PAD - TAB_CLOSE;
-        let to = NSPoint::new(
-            if shown { rest } else { rest + TAB_CLOSE_SLIDE },
-            close.frame().origin.y,
-        );
-        NSAnimationContext::beginGrouping();
-        NSAnimationContext::currentContext().setDuration(seconds);
-        unsafe {
-            let animator: Retained<NSButton> = msg_send![&**close, animator];
-            animator.setFrameOrigin(to);
-            animator.setAlphaValue(if shown { 1. } else { 0. });
-        }
-        NSAnimationContext::endGrouping();
+        close.setFrameOrigin(NSPoint::new(rest, close.frame().origin.y));
+        close.setAlphaValue(if shown { 1. } else { 0. });
         if let Some(fade) = fade {
             let frame = label.frame();
             let at = |x: f64| ((x - frame.origin.x) / frame.size.width.max(1.)).clamp(0., 1.);
@@ -2381,7 +2296,7 @@ impl TabView {
             };
             let stops = [0., from, to, 1.].map(NSNumber::new_f64);
             CATransaction::begin();
-            CATransaction::setAnimationDuration(seconds);
+            CATransaction::setDisableActions(true);
             fade.setLocations(Some(&NSArray::from_retained_slice(&stops)));
             CATransaction::commit();
         }
@@ -2677,7 +2592,7 @@ fn track_tab(button: &TabButton, down: &NSEvent) {
     let mut torn = false;
     // Over another window's strip: let go there, the tab joins that window.
     let mut joining: Option<Retained<NSWindow>> = None;
-    let glide = !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+    let glide = !motion_reduced();
     // The others in their order with a gap where the dragged tab would land.
     let settle = |target: usize, dragged: Option<f64>| {
         NSAnimationContext::beginGrouping();
@@ -3431,10 +3346,9 @@ const TAB_PAD: f64 = pm_design::tab::PAD as f64;
 const TAB_DOT: f64 = 6.;
 const TAB_DOT_GAP: f64 = 6.;
 /// The close button: its side, how far it stands from the tab's trailing
-/// end, how far it slides in, and how much of the title fades out before it.
+/// end, and how much of the title fades out before it.
 const TAB_CLOSE: f64 = pm_design::tab::CLOSE as f64;
 const TAB_CLOSE_PAD: f64 = pm_design::tab::CLOSE_PAD as f64;
-const TAB_CLOSE_SLIDE: f64 = pm_design::tab::CLOSE_SLIDE as f64;
 const TAB_FADE: f64 = pm_design::tab::FADE as f64;
 /// Where the strip starts before the toolbar has laid it out (after the
 /// window buttons), the tools' width before they exist, and the clear space
@@ -3734,77 +3648,12 @@ fn show_shape_at(control: &SegmentedControl, segment: isize, variant: &str) {
 /// Checks the Shape variant in the Shape segment's menu. The segment keeps
 /// the generic shapes symbol whatever the shape (the check names it), so its
 /// symbol and highlight never change when a shape is chosen.
+#[cfg(any(debug_assertions, feature = "test-support"))]
 fn show_shape(control: &SegmentedControl, variant: &str) {
     let Some(segment) = tool_segment(control, SHAPE_SEGMENT) else {
         return;
     };
     show_shape_at(control, segment, variant);
-}
-
-/// The Tools item's geometry as AppKit lays it out in a unified toolbar
-/// (`tests/toolbar_tools.rs` pins it to the stable look).
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq)]
-pub struct ToolsGeometry {
-    /// The item's own view is the tool segments (not a container): AppKit
-    /// then sizes them, and the selection, to the toolbar's glass pill.
-    pub segments_are_item_view: bool,
-    pub segment_widths: Vec<f64>,
-    pub menu_segments: Vec<bool>,
-    pub control_size: (f64, f64),
-    pub border_shape_capsule: bool,
-    /// The Shape segment's symbol is the same image after choosing each shape.
-    pub shape_symbol_fixed: bool,
-}
-
-/// Builds the Tools item as a window builds it, in a unified toolbar on an
-/// off-screen window (main thread only), and reads its geometry.
-#[doc(hidden)]
-pub fn tools_geometry(mtm: MainThreadMarker) -> ToolsGeometry {
-    let tokens = crate::scale().clone();
-    let target = Target::new(mtm, vec![], None);
-    let delegate = ToolbarDelegate::new(mtm, target, tokens);
-    let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("pm.tools.probe"));
-    toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(-20000., -20000.), NSSize::new(1440., 900.)),
-            NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView,
-            NSBackingStoreType::Buffered,
-            true,
-        )
-    };
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
-    window.setToolbar(Some(&toolbar));
-    window.orderBack(None);
-    if let Some(view) = window.contentView() {
-        view.layoutSubtreeIfNeeded();
-    }
-    let (control, _) = delegate.ivars().tool_groups.borrow().clone().expect("Tools item");
-    let item = toolbar.items().to_vec().into_iter()
-        .find(|i| i.itemIdentifier().to_string() == "tools").expect("Tools item");
-    let segments_are_item_view = item.view().is_some_and(|v| std::ptr::eq(&*v, &**control as &NSView));
-    let count = control.segmentCount();
-    let before = control.imageForSegment(SHAPE_SEGMENT);
-    let shape_symbol_fixed = SHAPES.iter().all(|(variant, ..)| {
-        show_shape(&control, variant);
-        let now = control.imageForSegment(SHAPE_SEGMENT);
-        matches!((&before, &now), (Some(a), Some(b)) if std::ptr::eq(&**a, &**b))
-    });
-    let border_shape_capsule = control.borderShape() == NSControlBorderShape::Capsule;
-    let frame = control.frame();
-    let geometry = ToolsGeometry {
-        segments_are_item_view,
-        segment_widths: (0..count).map(|i| control.widthForSegment(i)).collect(),
-        menu_segments: (0..count).map(|i| control.showsMenuIndicatorForSegment(i)).collect(),
-        control_size: (frame.size.width, frame.size.height),
-        border_shape_capsule,
-        shape_symbol_fixed,
-    };
-    window.close();
-    geometry
 }
 
 struct FlatToolbarButtonState {
@@ -3917,21 +3766,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::ActiveAlways);
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -4061,22 +3896,6 @@ define_class!(
         }
     }
 );
-
-fn appkit_font_weight(weight: f32) -> NSFontWeight {
-    unsafe {
-        if weight >= 700.0 {
-            NSFontWeightBold
-        } else if weight >= 600.0 {
-            NSFontWeightSemibold
-        } else if weight >= 500.0 {
-            NSFontWeightMedium
-        } else if weight <= 300.0 {
-            NSFontWeightLight
-        } else {
-            NSFontWeightRegular
-        }
-    }
-}
 
 impl PMFlatToolbarButton {
     fn new(
@@ -4226,13 +4045,10 @@ impl PMFlatToolbarButton {
     fn resolved_font(&self) -> Retained<NSFont> {
         let style = self.ivars().style.borrow();
         let tokens = self.ivars().tokens.borrow();
-        let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
-        match style.font_weight {
-            Some(w) => unsafe {
-                NSFont::systemFontOfSize_weight(font_size, appkit_font_weight(w))
-            },
-            None => NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium }),
-        }
+        NSFont::systemFontOfSize_weight(
+            f64::from(style.font_size.unwrap_or(tokens.typography.body)),
+            style.font_weight.map_or(unsafe { NSFontWeightMedium }, font_weight),
+        )
     }
 
     fn shows_icon(&self) -> bool {
@@ -4367,17 +4183,19 @@ impl PMFlatToolbarButton {
         let enabled = self.isEnabled() && !style.disabled;
         let is_accent = self.ivars().is_accent.get();
 
+        let (accent, text) = if is_accent {
+            (Some(tokens.colors.accent), tokens.colors.selected_text)
+        } else {
+            (None, tokens.colors.text)
+        };
         let fill_rgb = if !enabled {
             style.disabled_fill.or(style.fill)
         } else if selected {
             style
                 .selected_fill
                 .or(style.active_fill)
-                .or(Some(if is_accent {
-                    tokens.colors.accent
-                } else {
-                    tokens.colors.selected_fill
-                }))
+                .or(accent)
+                .or(Some(tokens.colors.selected_fill))
         } else if pressed {
             style
                 .active_fill
@@ -4386,33 +4204,16 @@ impl PMFlatToolbarButton {
                 .or(style.fill)
         } else if hovered {
             style.hover_fill.or(style.fill).or(Some(tokens.colors.hover))
-        } else if style.material == ControlMaterial::Transparent {
-            None
         } else {
-            style.fill.or(if is_accent {
-                Some(tokens.colors.accent)
-            } else {
-                None
-            })
+            style.flat_fill(accent)
         };
 
         let text_rgb = if !enabled {
             style.muted_text_color.unwrap_or(tokens.colors.muted)
         } else if selected || pressed {
-            style
-                .active_text_color
-                .or(style.text_color)
-                .unwrap_or(if is_accent {
-                    tokens.colors.selected_text
-                } else {
-                    tokens.colors.text
-                })
+            style.selected_text().unwrap_or(text)
         } else {
-            style.text_color.unwrap_or(if is_accent {
-                tokens.colors.selected_text
-            } else {
-                tokens.colors.text
-            })
+            style.text_color.unwrap_or(text)
         };
 
         let ink = native_color(text_rgb);
@@ -4422,45 +4223,9 @@ impl PMFlatToolbarButton {
         if let Some(iv) = self.ivars().chevron.borrow().as_ref() {
             iv.setContentTintColor(Some(&ink));
         }
-        let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
-        let font = match style.font_weight {
-            Some(w) => unsafe {
-                NSFont::systemFontOfSize_weight(font_size, appkit_font_weight(w))
-            },
-            None => NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium }),
-        };
-        self.ivars().label_field.setFont(Some(&font));
-        drop(style);
-        drop(tokens);
+        self.ivars().label_field.setFont(Some(&self.resolved_font()));
         self.layout_subviews();
-        let style = self.ivars().style.borrow();
-
-        self.setWantsLayer(true);
-        if let Some(layer) = self.layer() {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            layer.setCornerRadius(f64::from(style.radius));
-            layer.setMasksToBounds(style.shadow != Some(true));
-            layer.setBackgroundColor(fill_rgb.map(|rgb| native_color(rgb).CGColor()).as_deref());
-            if style.border_width > 0.0
-                && let Some(border_rgb) = style.border_color
-            {
-                layer.setBorderWidth(f64::from(style.border_width));
-                layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
-            } else {
-                layer.setBorderWidth(0.0);
-                layer.setBorderColor(None);
-            }
-            if style.shadow == Some(true) {
-                layer.setShadowOpacity(0.22);
-                layer.setShadowRadius(4.0);
-                layer.setShadowOffset(NSSize::new(0.0, -1.0));
-            } else {
-                layer.setShadowOpacity(0.0);
-                layer.setShadowRadius(0.0);
-            }
-            CATransaction::commit();
-        }
+        flat_layer(self, &style, style.radius, fill_rgb, true);
         self.setAlphaValue(if enabled {
             f64::from(style.opacity)
         } else {
@@ -4504,21 +4269,35 @@ define_class!(
     }
 );
 
-fn tool_ax_suffix(command: &str) -> &str {
-    match command {
-        "toolSelect" => "select",
-        "toolAnchor" => "anchor",
-        "toolShape" => "shape",
-        "toolPen" => "pen",
-        "toolText" => "text",
-        "toolHand" => "hand",
-        "toolZoom" => "zoom",
-        "toolRotate" => "rotate",
-        "toolEditPoints" => "editPoints",
-        "toolBend" => "bend",
-        "toolCut" => "cut",
-        _ => command,
-    }
+fn tool_ax_suffix(command: &str) -> String {
+    let name = command.strip_prefix("tool").unwrap_or(command);
+    name[..1].to_lowercase() + &name[1..]
+}
+
+/// One tool of the flat tools row, as wide as a segment of the native one.
+fn flat_tool_button(
+    mtm: MainThreadMarker,
+    (command, glyph, label): (&str, &str, &str),
+    index: usize,
+    tokens: &Tokens,
+    style: &ResolvedControlStyle,
+    target: &Target,
+) -> Retained<PMFlatToolbarButton> {
+    let btn = PMFlatToolbarButton::new(mtm, tokens, style);
+    let img = toolbar_symbol(glyph, label, tokens);
+    img.setTemplate(true);
+    btn.setImage(Some(&img));
+    btn.setTag(index as isize);
+    unsafe { btn.setTarget(Some(target)) };
+    let label = NSString::from_str(label);
+    btn.setToolTip(Some(&label));
+    btn.setAccessibilityLabel(Some(&label));
+    btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+        "shell.toolbar.tools.{}",
+        tool_ax_suffix(command)
+    ))));
+    btn.set_fixed_width(TOOL_SEGMENT);
+    btn
 }
 
 impl PMFlatToolsView {
@@ -4536,23 +4315,10 @@ impl PMFlatToolsView {
         vector_stack.setHidden(true);
 
         let mut vec_btns = Vec::with_capacity(VECTOR_TOOLS.len());
-        for (index, (command, glyph, label)) in VECTOR_TOOLS.iter().enumerate() {
-            let btn = PMFlatToolbarButton::new(mtm, tokens, style);
-            let img = toolbar_symbol(glyph, label, tokens);
-            img.setTemplate(true);
-            btn.setImage(Some(&img));
-            btn.setTag(index as isize);
-            unsafe {
-                btn.setTarget(Some(&target));
-                btn.setAction(Some(sel!(flatVectorTool:)));
-            }
-            btn.setToolTip(Some(&NSString::from_str(label)));
-            btn.setAccessibilityLabel(Some(&NSString::from_str(label)));
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
-                "shell.toolbar.tools.{}",
-                tool_ax_suffix(command)
-            ))));
-            btn.set_fixed_width(TOOL_SEGMENT);
+        for (index, &(command, glyph, label)) in VECTOR_TOOLS.iter().enumerate() {
+            let btn =
+                flat_tool_button(mtm, (command, glyph, label), index, tokens, style, &target);
+            unsafe { btn.setAction(Some(sel!(flatVectorTool:))) };
             vector_stack.addArrangedSubview(&btn);
             vec_btns.push((index, btn));
         }
@@ -4567,7 +4333,6 @@ impl PMFlatToolsView {
         done_button.setToolTip(Some(&NSString::from_str("Done")));
         done_button.setAccessibilityLabel(Some(&NSString::from_str("Done")));
         done_button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.tools.done")));
-        done_button.update_metrics();
         vector_stack.addArrangedSubview(&done_button);
 
         let view: Retained<Self> = unsafe {
@@ -4613,28 +4378,15 @@ impl PMFlatToolsView {
         }
         let mut next = Vec::with_capacity(tool_segments.len());
         for &tool_idx in tool_segments {
-            let Some((command, symbol_name, label)) = TOOLS.get(tool_idx) else {
+            let Some(&tool) = TOOLS.get(tool_idx) else {
                 continue;
             };
-            let btn = PMFlatToolbarButton::new(mtm, &tokens, &style);
-            let img = toolbar_symbol(symbol_name, label, &tokens);
-            img.setTemplate(true);
-            btn.setImage(Some(&img));
-            btn.setTag(tool_idx as isize);
-            unsafe {
-                btn.setTarget(Some(&state.target));
-                btn.setAction(Some(sel!(flatTool:)));
-            }
-            btn.setToolTip(Some(&NSString::from_str(label)));
-            btn.setAccessibilityLabel(Some(&NSString::from_str(label)));
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
-                "shell.toolbar.tools.{}",
-                tool_ax_suffix(command)
-            ))));
+            let btn = flat_tool_button(mtm, tool, tool_idx, &tokens, &style, &state.target);
+            unsafe { btn.setAction(Some(sel!(flatTool:))) };
             let has_variants = VARIANT_SEGMENTS.contains(&(tool_idx as isize));
-            btn.set_fixed_width(
-                TOOL_SEGMENT + if has_variants { SEGMENT_MENU_INDICATOR } else { 0.0 },
-            );
+            if has_variants {
+                btn.set_fixed_width(TOOL_SEGMENT + SEGMENT_MENU_INDICATOR);
+            }
             if tool_idx as isize == SELECT_SEGMENT {
                 btn.set_variant_menu(state.select_menu.borrow().as_deref());
             } else if tool_idx as isize == SHAPE_SEGMENT {
@@ -4746,65 +4498,6 @@ impl PMFlatToolsView {
         }
     }
 
-    fn visible_button_count(&self) -> usize {
-        if self.ivars().vector_mode.get() {
-            self.ivars().vector_buttons.borrow().len() + 1
-        } else {
-            self.ivars().normal_buttons.borrow().len()
-        }
-    }
-
-    fn visible_buttons_have_tooltips_and_ax(&self) -> bool {
-        let check = |btn: &PMFlatToolbarButton| -> bool {
-            btn.toolTip().is_some_and(|t| !t.to_string().is_empty())
-                && NSAccessibility::accessibilityLabel(&**btn)
-                    .is_some_and(|l| !l.to_string().is_empty())
-                && NSAccessibility::accessibilityIdentifier(&**btn)
-                    .is_some_and(|id| !id.to_string().is_empty())
-        };
-        if self.ivars().vector_mode.get() {
-            self.ivars()
-                .vector_buttons
-                .borrow()
-                .iter()
-                .all(|(_, b)| check(b))
-                && check(&self.ivars().done_button)
-        } else {
-            !self.ivars().normal_buttons.borrow().is_empty()
-                && self
-                    .ivars()
-                    .normal_buttons
-                    .borrow()
-                    .iter()
-                    .all(|(_, b)| check(b))
-        }
-    }
-}
-
-fn component_class_for_kind(kind: UiComponentKind) -> &'static str {
-    match kind {
-        UiComponentKind::Button => "button",
-        UiComponentKind::IconButton => "iconButton",
-        UiComponentKind::Segmented => "segmented",
-        UiComponentKind::Toggle => "toggle",
-        UiComponentKind::Switch => "switch",
-        UiComponentKind::Checkbox => "checkbox",
-        UiComponentKind::Slider => "slider",
-        UiComponentKind::Input => "input",
-        UiComponentKind::Select => "select",
-        UiComponentKind::MenuButton => "menuButton",
-        UiComponentKind::TabBar => "tabBar",
-        UiComponentKind::Label => "label",
-        UiComponentKind::Badge => "badge",
-        UiComponentKind::Icon => "icon",
-        UiComponentKind::Row
-        | UiComponentKind::Column
-        | UiComponentKind::Stack
-        | UiComponentKind::Group
-        | UiComponentKind::Card
-        | UiComponentKind::Section => "card",
-        UiComponentKind::Divider | UiComponentKind::Spacer | UiComponentKind::Progress => "",
-    }
 }
 
 fn resolve_component_style(
@@ -4814,50 +4507,14 @@ fn resolve_component_style(
     surface: &str,
     spec: &UiComponentSpec,
 ) -> ResolvedControlStyle {
-    let class = component_class_for_kind(kind);
-    let mut r = controls.resolve(tokens, class, surface, &spec.id);
+    let mut r = controls.resolve(tokens, crate::kit::component_class(kind).1, surface, &spec.id);
     if let Some(s) = &spec.style {
+        // This bar draws a component's own border as given, not thickened
+        // for Increase Contrast.
+        let border_width = s.border_width.unwrap_or(r.border_width);
+        r.overlay(s, tokens);
+        r.border_width = border_width;
         r.has_override = true;
-        if let Some(m) = s.material {
-            r.material = m.resolve_with_accessibility(tokens.accessibility.reduce_transparency);
-        }
-        if let Some(sh) = s.shape {
-            r.shape = sh;
-        }
-        if let Some(rad) = s.radius {
-            r.radius = rad;
-        } else if s.shape.is_some() {
-            let eff_h = s.height.or(r.height).unwrap_or(tokens.metrics.control);
-            r.radius = match r.shape {
-                ControlShape::Square => 0.0,
-                ControlShape::Capsule | ControlShape::Pill => eff_h * 0.5,
-                ControlShape::Rounded | ControlShape::Auto => tokens.metrics.control_radius,
-            };
-        }
-        if s.fill.is_some() { r.fill = s.fill; }
-        if s.hover_fill.is_some() { r.hover_fill = s.hover_fill; }
-        if s.active_fill.is_some() { r.active_fill = s.active_fill; }
-        if s.selected_fill.is_some() { r.selected_fill = s.selected_fill; }
-        if s.disabled_fill.is_some() { r.disabled_fill = s.disabled_fill; }
-        if s.text_color.is_some() { r.text_color = s.text_color; }
-        if s.active_text_color.is_some() { r.active_text_color = s.active_text_color; }
-        if s.muted_text_color.is_some() { r.muted_text_color = s.muted_text_color; }
-        if s.border_color.is_some() { r.border_color = s.border_color; }
-        if let Some(bw) = s.border_width { r.border_width = bw; }
-        if s.accent.is_some() { r.accent = s.accent; }
-        if s.glass_tint.is_some() { r.glass_tint = s.glass_tint; }
-        if s.glass_opacity.is_some() { r.glass_opacity = s.glass_opacity; }
-        if let Some(op) = s.opacity { r.opacity = op; }
-        if s.shadow.is_some() { r.shadow = s.shadow; }
-        if s.height.is_some() { r.height = s.height; }
-        if s.padding_x.is_some() { r.padding_x = s.padding_x; }
-        if s.padding_y.is_some() { r.padding_y = s.padding_y; }
-        if s.gap.is_some() { r.gap = s.gap; }
-        if s.font_size.is_some() { r.font_size = s.font_size; }
-        if s.font_weight.is_some() { r.font_weight = s.font_weight; }
-        if s.variant.is_some() { r.variant = s.variant.clone(); }
-        if let Some(h) = s.hidden { r.hidden = h; }
-        if let Some(d) = s.disabled { r.disabled = d; }
     }
     if !r.has_override {
         r.fill = Some(tokens.colors.field);
@@ -4866,25 +4523,22 @@ fn resolve_component_style(
         r.border_color = Some(tokens.colors.hairline);
         r.border_width = tokens.metrics.border.max(1.0);
     }
+    if spec.style.as_ref().is_some_and(|s| s.fill.is_some()) {
+        return r;
+    }
     match spec.variant.as_deref() {
-        Some("accent") | Some("primary") => {
-            if r.fill.is_none() || spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
-                r.fill = Some(r.accent.unwrap_or(tokens.colors.accent));
-                r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
-            }
+        Some("accent" | "primary") => {
+            r.fill = r.accent.or(Some(tokens.colors.accent));
+            r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
         }
         Some("destructive") => {
-            if spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
-                r.fill = Some(tokens.colors.danger);
-                r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
-            }
+            r.fill = Some(tokens.colors.danger);
+            r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
         }
-        Some("quiet") | Some("subtle") => {
-            if spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
-                r.material = ControlMaterial::Transparent;
-                r.fill = None;
-                r.border_width = 0.0;
-            }
+        Some("quiet" | "subtle") => {
+            r.material = ControlMaterial::Transparent;
+            r.fill = None;
+            r.border_width = 0.0;
         }
         _ => {}
     }
@@ -4978,6 +4632,22 @@ fn build_native_component_view(
         .as_deref()
         .or(spec.label.as_deref())
         .unwrap_or(&a11y_label);
+    let flat_button = |title: Option<&str>, icon: Option<&str>, name: &str, id: &str, tip: &str| {
+        let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
+        let title = title.unwrap_or("");
+        btn.setTitle(&NSString::from_str(title));
+        let image = icon.and_then(|icon| extension_toolbar_image(icon, name, tokens));
+        btn.setImagePosition(match (&image, title.is_empty()) {
+            (Some(_), true) => NSCellImagePosition::ImageOnly,
+            (Some(_), false) => NSCellImagePosition::ImageLeading,
+            (None, _) => NSCellImagePosition::NoImage,
+        });
+        btn.setImage(image.as_deref());
+        btn.setToolTip(Some(&NSString::from_str(tip)));
+        btn.setAccessibilityLabel(Some(&NSString::from_str(name)));
+        btn.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
+        btn
+    };
 
     match spec.kind {
         UiComponentKind::Row
@@ -5015,24 +4685,7 @@ fn build_native_component_view(
                 stack.addArrangedSubview(&child_view);
             }
             if resolved.fill.is_some() || resolved.border_width > 0.0 {
-                stack.setWantsLayer(true);
-                if let Some(layer) = stack.layer() {
-                    CATransaction::begin();
-                    CATransaction::setDisableActions(true);
-                    layer.setCornerRadius(f64::from(resolved.radius));
-                    if resolved.material != ControlMaterial::Transparent
-                        && let Some(rgb) = resolved.fill
-                    {
-                        layer.setBackgroundColor(Some(&native_color(rgb).CGColor()));
-                    }
-                    if resolved.border_width > 0.0
-                        && let Some(b) = resolved.border_color
-                    {
-                        layer.setBorderWidth(f64::from(resolved.border_width));
-                        layer.setBorderColor(Some(&native_color(b).CGColor()));
-                    }
-                    CATransaction::commit();
-                }
+                flat_ground(&stack, &resolved, resolved.radius, resolved.flat_fill(None));
             }
             stack.setHidden(resolved.hidden);
             stack.setAlphaValue(f64::from(resolved.opacity));
@@ -5042,25 +4695,8 @@ fn build_native_component_view(
             Retained::into_super(stack)
         }
         UiComponentKind::Button | UiComponentKind::IconButton | UiComponentKind::Toggle => {
-            let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
-            let title = if spec.kind == UiComponentKind::IconButton {
-                ""
-            } else {
-                spec.label.as_deref().unwrap_or("")
-            };
-            btn.setTitle(&NSString::from_str(title));
-            if let Some(icon) = spec.icon.as_deref()
-                && let Some(img) = extension_toolbar_image(icon, &a11y_label, tokens)
-            {
-                btn.setImage(Some(&img));
-                btn.setImagePosition(if title.is_empty() {
-                    NSCellImagePosition::ImageOnly
-                } else {
-                    NSCellImagePosition::ImageLeading
-                });
-            } else if !title.is_empty() {
-                btn.setImagePosition(NSCellImagePosition::NoImage);
-            }
+            let title = spec.label.as_deref().filter(|_| spec.kind != UiComponentKind::IconButton);
+            let btn = flat_button(title, spec.icon.as_deref(), &a11y_label, &spec.id, tip);
             if spec.kind == UiComponentKind::Toggle {
                 btn.set_toggles_on_click(true);
                 btn.set_selected(spec.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false));
@@ -5068,41 +4704,23 @@ fn build_native_component_view(
                 // A switch bound to state (a panel's docked or not) shows it.
                 btn.set_selected(on);
             }
-            btn.setToolTip(Some(&NSString::from_str(tip)));
-            btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
             wire_component_command_with(&btn, target, spec.command.as_deref(), &spec.id, spec.command_args.as_ref());
-            btn.update_metrics();
-            btn.paint_layer();
             Retained::into_super(Retained::into_super(Retained::into_super(btn)))
         }
         UiComponentKind::Segmented | UiComponentKind::TabBar => {
             let stack = toolbar_stack(mtm, f64::from(resolved.gap.unwrap_or(2.0)));
             let selected_val = spec.value.as_ref().and_then(|v| v.as_str());
             for opt in &spec.options {
-                let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
-                btn.setTitle(&NSString::from_str(&opt.label));
-                if let Some(icon) = opt.icon.as_deref()
-                    && let Some(img) = extension_toolbar_image(icon, &opt.label, tokens)
-                {
-                    btn.setImage(Some(&img));
-                    btn.setImagePosition(NSCellImagePosition::ImageLeading);
-                } else {
-                    btn.setImagePosition(NSCellImagePosition::NoImage);
-                }
-                let is_sel = opt.active.unwrap_or(false) || selected_val == Some(opt.id.as_str());
-                btn.set_selected(is_sel);
-                let opt_tip = opt.tooltip.as_deref().unwrap_or(&opt.label);
-                btn.setToolTip(Some(&NSString::from_str(opt_tip)));
-                btn.setAccessibilityLabel(Some(&NSString::from_str(&opt.label)));
-                btn.setAccessibilityIdentifier(Some(&NSString::from_str(&opt.id)));
+                let (name, tip) = (&opt.label, opt.tooltip.as_deref().unwrap_or(&opt.label));
+                let btn = flat_button(Some(name), opt.icon.as_deref(), name, &opt.id, tip);
+                btn.set_selected(
+                    opt.active.unwrap_or(false) || selected_val == Some(opt.id.as_str()),
+                );
                 let cmd = opt.command.as_deref().or(spec.command.as_deref());
                 // A tab or segment runs its command with the spec's
                 // arguments, else its own id (a page bar's page).
                 let args = spec.command_args.clone().unwrap_or_else(|| serde_json::json!(opt.id));
                 wire_component_command_with(&btn, target, cmd, &opt.id, Some(&args));
-                btn.update_metrics();
-                btn.paint_layer();
                 stack.addArrangedSubview(&btn);
             }
             stack.setHidden(resolved.hidden);
@@ -5112,21 +4730,8 @@ fn build_native_component_view(
             Retained::into_super(stack)
         }
         UiComponentKind::MenuButton => {
-            let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
-            let title = spec.label.as_deref().unwrap_or("");
-            btn.setTitle(&NSString::from_str(title));
-            if let Some(icon) = spec.icon.as_deref()
-                && let Some(img) = extension_toolbar_image(icon, &a11y_label, tokens)
-            {
-                btn.setImage(Some(&img));
-                btn.setImagePosition(if title.is_empty() {
-                    NSCellImagePosition::ImageOnly
-                } else {
-                    NSCellImagePosition::ImageLeading
-                });
-            } else {
-                btn.setImagePosition(NSCellImagePosition::NoImage);
-            }
+            let (title, icon) = (spec.label.as_deref(), spec.icon.as_deref());
+            let btn = flat_button(title, icon, &a11y_label, &spec.id, tip);
             let menu = NSMenu::new(mtm);
             menu.setAutoenablesItems(false);
             for opt in &spec.options {
@@ -5152,12 +4757,7 @@ fn build_native_component_view(
                 menu.addItem(&row);
             }
             btn.set_click_menu(Some(&menu), true);
-            btn.setToolTip(Some(&NSString::from_str(tip)));
-            btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
             wire_component_command_with(&btn, target, spec.command.as_deref(), &spec.id, spec.command_args.as_ref());
-            btn.update_metrics();
-            btn.paint_layer();
             Retained::into_super(Retained::into_super(Retained::into_super(btn)))
         }
         UiComponentKind::Select => {
@@ -5242,9 +4842,7 @@ fn build_native_component_view(
                     .unwrap_or(0.5)
                     .clamp(0.0, 1.0),
             );
-            if let Some(rgb) = resolved.accent.or(resolved.selected_fill)
-                && slider.respondsToSelector(sel!(setTrackFillColor:))
-            {
+            if let Some(rgb) = resolved.accent.or(resolved.selected_fill) {
                 slider.setTrackFillColor(Some(&native_color(rgb)));
             }
             slider.setToolTip(Some(&NSString::from_str(tip)));
@@ -5273,16 +4871,7 @@ fn build_native_component_view(
                 field.setBackgroundColor(Some(&native_color(
                     resolved.fill.unwrap_or(tokens.colors.field),
                 )));
-                field.setWantsLayer(true);
-                if let Some(layer) = field.layer() {
-                    layer.setCornerRadius(f64::from(resolved.radius));
-                    if resolved.border_width > 0.0
-                        && let Some(b) = resolved.border_color
-                    {
-                        layer.setBorderWidth(f64::from(resolved.border_width));
-                        layer.setBorderColor(Some(&native_color(b).CGColor()));
-                    }
-                }
+                flat_ground(&field, &resolved, resolved.radius, None);
             } else {
                 field.setBezeled(true);
             }
@@ -5305,7 +4894,7 @@ fn build_native_component_view(
                 tokens.typography.body
             }));
             let font = match resolved.font_weight {
-                Some(w) => unsafe { NSFont::systemFontOfSize_weight(size, appkit_font_weight(w)) },
+                Some(w) => NSFont::systemFontOfSize_weight(size, font_weight(w)),
                 None => NSFont::systemFontOfSize(size),
             };
             label.setFont(Some(&font));
@@ -5321,19 +4910,8 @@ fn build_native_component_view(
                     NSView::alloc(mtm),
                     NSRect::new(NSPoint::ZERO, NSSize::new(sz.width + 12.0, (sz.height + 6.0).max(20.0))),
                 );
-                wrap.setWantsLayer(true);
-                if let Some(layer) = wrap.layer() {
-                    layer.setCornerRadius(f64::from(resolved.radius));
-                    layer.setBackgroundColor(Some(&native_color(
-                        resolved.fill.unwrap_or(tokens.colors.fill),
-                    ).CGColor()));
-                    if resolved.border_width > 0.0
-                        && let Some(b) = resolved.border_color
-                    {
-                        layer.setBorderWidth(f64::from(resolved.border_width));
-                        layer.setBorderColor(Some(&native_color(b).CGColor()));
-                    }
-                }
+                let fill = resolved.fill.or(Some(tokens.colors.fill));
+                flat_ground(&wrap, &resolved, resolved.radius, fill);
                 label.setFrameOrigin(NSPoint::new(6.0, 3.0));
                 wrap.addSubview(&label);
                 wrap.setHidden(resolved.hidden);
@@ -5361,13 +4939,7 @@ fn build_native_component_view(
             Retained::into_super(Retained::into_super(iv))
         }
         UiComponentKind::Divider => {
-            let line = NSBox::initWithFrame(
-                NSBox::alloc(mtm),
-                NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 18.0)),
-            );
-            line.setBoxType(NSBoxType::Custom);
-            line.setBorderWidth(0.0);
-            line.setFillColor(&native_color(
+            let line = filled_box(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 18.0)), &native_color(
                 resolved.border_color.unwrap_or(tokens.colors.separator),
             ));
             line.setHidden(resolved.hidden);
@@ -5404,204 +4976,6 @@ fn build_native_component_view(
             Retained::into_super(bar)
         }
     }
-}
-
-/// Probe snapshot produced by [`probe_toolbar_with_controls`] for verifying
-/// flat/square replacement, capsule reset, custom component mounts, and Settings
-/// protection on the real unified `NSToolbar`.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq)]
-pub struct ToolbarControlProbe {
-    pub tools_is_flat_replacement: bool,
-    pub tools_item_bordered: bool,
-    pub tools_border_shape_capsule: bool,
-    pub tools_corner_radius: f64,
-    pub tools_button_count: usize,
-    pub tools_has_tooltips_and_ax: bool,
-    pub add_is_flat_replacement: bool,
-    pub add_menu_item_count: usize,
-    pub add_is_menu_only: bool,
-    pub add_item_bordered: bool,
-    pub export_item_bordered: bool,
-    pub settings_item_bordered: bool,
-    pub settings_item_hidden: bool,
-    pub settings_present: bool,
-}
-
-fn count_component_buttons(view: &NSView) -> (usize, bool) {
-    if view.isHidden() {
-        return (0, true);
-    }
-    if let Some(btn) = view.downcast_ref::<PMFlatToolbarButton>() {
-        let ok = btn.toolTip().is_some_and(|t| !t.to_string().is_empty())
-            && NSAccessibility::accessibilityLabel(&**btn)
-                .is_some_and(|l| !l.to_string().is_empty())
-            && NSAccessibility::accessibilityIdentifier(&**btn)
-                .is_some_and(|id| !id.to_string().is_empty());
-        return (1, ok);
-    }
-    if let Some(btn) = view.downcast_ref::<NSButton>() {
-        let ok = NSAccessibility::accessibilityLabel(btn)
-            .is_some_and(|l| !l.to_string().is_empty());
-        return (1, ok);
-    }
-    let mut count = 0;
-    let mut all_ok = true;
-    for child in view.subviews().to_vec() {
-        let (c, ok) = count_component_buttons(&child);
-        count += c;
-        all_ok &= ok;
-    }
-    (count, all_ok)
-}
-
-fn inspect_toolbar_probe(toolbar: &NSToolbar, delegate: &ToolbarDelegate) -> ToolbarControlProbe {
-    let items = toolbar.items().to_vec();
-    let find = |id: &str| items.iter().find(|i| i.itemIdentifier().to_string() == id).cloned();
-
-    let tools_item = find("tools").expect("Tools item");
-    let tools_view = tools_item.view();
-    let flat_tools = tools_view
-        .as_ref()
-        .and_then(|v| v.downcast_ref::<PMFlatToolsView>());
-    let seg_tools = tools_view
-        .as_ref()
-        .and_then(|v| v.downcast_ref::<SegmentedControl>());
-
-    let tools_is_flat_replacement = flat_tools.is_some();
-    let tools_item_bordered = tools_item.isBordered();
-    let tools_border_shape_capsule = seg_tools.is_some_and(|c| {
-        !c.respondsToSelector(sel!(borderShape)) || c.borderShape() == NSControlBorderShape::Capsule
-    });
-    let tools_corner_radius = if let Some(flat) = flat_tools {
-        flat.ivars()
-            .normal_buttons
-            .borrow()
-            .first()
-            .and_then(|(_, b)| b.layer())
-            .map(|l| l.cornerRadius())
-            .or_else(|| flat.layer().map(|l| l.cornerRadius()))
-            .unwrap_or(0.0)
-    } else if let Some(view) = tools_view.as_ref() {
-        view.layer().map(|l| l.cornerRadius()).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let (tools_button_count, tools_has_tooltips_and_ax) = if let Some(flat) = flat_tools {
-        (
-            flat.visible_button_count(),
-            flat.visible_buttons_have_tooltips_and_ax(),
-        )
-    } else if let Some(seg) = seg_tools {
-        let count = seg.segmentCount().max(0) as usize;
-        let ok = count > 0
-            && NSAccessibility::accessibilityLabel(&**seg)
-                .is_some_and(|l| !l.to_string().is_empty())
-            && (0..count).all(|i| {
-                seg.toolTipForSegment(i as isize)
-                    .is_some_and(|t| !t.to_string().is_empty())
-            });
-        (count, ok)
-    } else if let Some(view) = tools_view.as_ref() {
-        let (count, ok) = count_component_buttons(view);
-        (count, count > 0 && ok)
-    } else {
-        (0, false)
-    };
-
-    let add_item = find("add").expect("Add item");
-    let add_view = add_item.view();
-    let add_flat_btn = flat_button_in(add_view.as_deref());
-    let add_is_flat_replacement = add_flat_btn.is_some();
-    let add_menu_item_count = if let Some(btn) = add_flat_btn {
-        let click_menu = btn.ivars().click_menu.borrow();
-        let canonical = delegate.ivars().add_menu.borrow();
-        match (click_menu.as_ref(), canonical.as_ref()) {
-            (Some(cm), Some(am)) if std::ptr::eq(&**cm, &**am) => {
-                am.numberOfItems().max(0) as usize
-            }
-            _ => 0,
-        }
-    } else if let Some(menu_item) = add_item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>() {
-        menu_item.menu().numberOfItems().max(0) as usize
-    } else {
-        0
-    };
-    let export_item = find("export").expect("Export item");
-    let settings_item = find("settings");
-
-    ToolbarControlProbe {
-        tools_is_flat_replacement,
-        tools_item_bordered,
-        tools_border_shape_capsule,
-        tools_corner_radius,
-        tools_button_count,
-        tools_has_tooltips_and_ax,
-        add_is_flat_replacement,
-        add_menu_item_count,
-        add_is_menu_only: add_item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().is_some()
-            && add_item.action().is_none(),
-        add_item_bordered: add_item.isBordered(),
-        export_item_bordered: export_item.isBordered(),
-        settings_item_bordered: settings_item.as_ref().is_some_and(|i| i.isBordered()),
-        settings_item_hidden: settings_item.as_ref().is_none_or(|i| i.isHidden()),
-        settings_present: settings_item.is_some(),
-    }
-}
-
-/// Builds a unified toolbar on an offscreen window, applies `registry`, and
-/// inspects the resulting native toolbar items (`tests/toolbar_tools.rs`).
-#[doc(hidden)]
-pub fn probe_toolbar_with_controls(
-    mtm: MainThreadMarker,
-    registry: &ControlStyleRegistry,
-) -> ToolbarControlProbe {
-    let tokens = crate::scale().clone();
-    let target = Target::new(
-        mtm,
-        TOOLBAR.iter().map(|s| (s.to_string(), vec![])).collect(),
-        None,
-    );
-    let delegate = ToolbarDelegate::new(mtm, target.clone(), tokens.clone());
-    let toolbar = NSToolbar::initWithIdentifier(
-        NSToolbar::alloc(mtm),
-        &NSString::from_str("pm.tools.controls.probe"),
-    );
-    toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(-20000., -20000.), NSSize::new(1440., 900.)),
-            NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView,
-            NSBackingStoreType::Buffered,
-            true,
-        )
-    };
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
-    window.setToolbar(Some(&toolbar));
-    window.orderBack(None);
-    apply_toolbar_controls_on_delegate(
-        mtm,
-        &toolbar,
-        &delegate,
-        &target,
-        &tokens,
-        registry,
-        false,
-        "toolSelect",
-        &std::collections::BTreeSet::new(),
-        &(TOOLS[0].1, TOOLS[0].2.to_owned()),
-        "rect",
-        None,
-        None,
-    );
-    if let Some(view) = window.contentView() {
-        view.layoutSubtreeIfNeeded();
-    }
-    let probe = inspect_toolbar_probe(&toolbar, &delegate);
-    window.close();
-    probe
 }
 
 fn resolve_tab_style(tokens: &Tokens, registry: &ControlStyleRegistry) -> ResolvedControlStyle {
@@ -5704,7 +5078,6 @@ fn sync_flat_button_from_toolbar_item(
     name: &str,
     item: &NSToolbarItem,
     base: Option<&ToolbarAppearance>,
-    tokens: &Tokens,
     target: &Target,
     export_activity: Option<ExportActivity>,
     shown_task_status: Option<&TaskStatus>,
@@ -5712,75 +5085,37 @@ fn sync_flat_button_from_toolbar_item(
 ) {
     let image = item.image().or_else(|| base.and_then(|b| b.image.clone()));
     btn.setImage(image.as_deref());
-    match name {
-        "add" => {
-            btn.setTitle(&NSString::from_str(""));
-            btn.setImagePosition(NSCellImagePosition::ImageOnly);
-            let fallback = if canonical_menu.is_none() {
-                item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
-                    .map(|m| m.menu())
-            } else {
-                None
-            };
-            btn.set_click_menu(canonical_menu.or(fallback.as_deref()), true);
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.add")));
+    let title = match name {
+        "export" => export_activity.map_or_else(|| item.title().to_string(), |a| a.title()),
+        "tasks" => shown_task_status.map_or_else(|| item.title().to_string(), |t| t.pill()),
+        _ => String::new(),
+    };
+    btn.setTitle(&NSString::from_str(&title));
+    btn.setImagePosition(if title.is_empty() {
+        NSCellImagePosition::ImageOnly
+    } else {
+        NSCellImagePosition::ImageLeading
+    });
+    if matches!(name, "add" | "tasks") {
+        let own = item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().map(|m| m.menu());
+        btn.set_click_menu(canonical_menu.or(own.as_deref()), name == "add");
+    } else {
+        btn.setTag(TOOLBAR.iter().position(|n| *n == name).unwrap() as isize);
+        unsafe {
+            btn.setTarget(Some(target));
+            btn.setAction(Some(sel!(act:)));
         }
-        "export" => {
-            let title = export_activity
-                .map(|a| a.title())
-                .unwrap_or_else(|| item.title().to_string());
-            btn.setTitle(&NSString::from_str(&title));
-            btn.setImagePosition(if title.is_empty() {
-                NSCellImagePosition::ImageOnly
-            } else {
-                NSCellImagePosition::ImageLeading
-            });
-            btn.set_is_accent(true);
-            btn.setTag(TOOLBAR.iter().position(|n| *n == "export").unwrap() as isize);
-            unsafe {
-                btn.setTarget(Some(target));
-                btn.setAction(Some(sel!(act:)));
-            }
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.export")));
-        }
-        "panelLibrary" => {
-            btn.setTitle(&NSString::from_str(""));
-            btn.setImagePosition(NSCellImagePosition::ImageOnly);
-            btn.setTag(TOOLBAR.iter().position(|n| *n == "panelLibrary").unwrap() as isize);
-            unsafe {
-                btn.setTarget(Some(target));
-                btn.setAction(Some(sel!(act:)));
-            }
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.panelLibrary")));
-        }
-        "tasks" => {
-            let title = shown_task_status
-                .map(|t| t.pill())
-                .unwrap_or_else(|| item.title().to_string());
-            btn.setTitle(&NSString::from_str(&title));
-            btn.setImagePosition(if title.is_empty() {
-                NSCellImagePosition::ImageOnly
-            } else {
-                NSCellImagePosition::ImageLeading
-            });
-            let fallback = if canonical_menu.is_none() {
-                item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
-                    .map(|m| m.menu())
-            } else {
-                None
-            };
-            btn.set_click_menu(canonical_menu.or(fallback.as_deref()), false);
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.tasks")));
-        }
-        _ => {}
     }
+    if name == "export" {
+        btn.set_is_accent(true);
+    }
+    btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("shell.toolbar.{name}"))));
     let tip = item
         .toolTip()
         .or_else(|| base.and_then(|b| b.tooltip.clone()))
         .unwrap_or_else(|| item.label());
     btn.setToolTip(Some(&tip));
     btn.setAccessibilityLabel(Some(&item.label()));
-    let _ = tokens;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6053,7 +5388,6 @@ fn apply_toolbar_controls_on_delegate(
                     &name,
                     &item,
                     base.as_ref(),
-                    tokens,
                     target,
                     export_activity,
                     shown_task_status,
@@ -6597,7 +5931,7 @@ impl Host {
         self.control_styles = registry.clone();
 
         // 1. App-owned Liquid Glass surfaces: backdrop, sidebar, palette, field menu.
-        apply_ground_with_controls(
+        apply_ground(
             &self.window,
             &self.backdrop,
             &self.tokens,
@@ -6778,14 +6112,11 @@ impl Host {
                     "export",
                     &item,
                     base.as_ref(),
-                    &self.tokens,
                     &self._target,
                     Some(activity),
                     None,
                     None,
                 );
-                btn.update_metrics();
-                btn.paint_layer();
             }
         } else {
             self.apply_toolbar_appearance(&item);
@@ -7079,13 +6410,10 @@ impl Host {
                         continue;
                     }
                     // One glass capsule behind the cluster, as the toolbar's
-                    // own groups have (macOS 26 and later; earlier, the
-                    // control's own bezel).
+                    // own groups have.
                     let size = control.fittingSize();
                     // A flat bar (its own glass hidden) takes the control bare.
-                    if !self.toolbar_wants_glass_hidden()
-                        && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
-                    {
+                    if !self.toolbar_wants_glass_hidden() {
                         let glass = NSGlassEffectView::initWithFrame(
                             NSGlassEffectView::alloc(mtm),
                             NSRect::new(NSPoint::ZERO, size),
@@ -7159,8 +6487,6 @@ impl Host {
                         }
                         btn.set_click_menu(Some(&menu), false);
                     }
-                    btn.update_metrics();
-                    btn.paint_layer();
                     stack.addArrangedSubview(&btn);
                     continue;
                 }
@@ -7337,7 +6663,7 @@ impl Host {
         // Keep an explicit script tool subset when a source fork republishes
         // its declaration or another extension refreshes the toolbar.
         if let Some(segments) = &override_.tool_segments {
-            let segments = segments.iter().filter_map(|name| tool_index_from_name(name))
+            let segments = segments.iter().filter_map(|name| menu::tool_index(name))
                 .map(|i| TOOLS[i].0.to_owned()).collect::<Vec<_>>();
             if let Some(entry) = mods.iter_mut().find(|m| m.target == "tools") {
                 entry.segments = Some(segments);
@@ -7436,10 +6762,10 @@ impl Host {
         {
             let mapped: Vec<usize> = wanted
                 .iter()
-                .filter_map(|name| tool_index_from_name(name))
+                .filter_map(|name| menu::tool_index(name))
                 .collect();
             let mapped = if mapped.is_empty() {
-                DEFAULT_TOOL_SEGMENTS.to_vec()
+                (0..STOCK_TOOLS).collect()
             } else {
                 mapped
             };
@@ -7532,7 +6858,6 @@ impl Host {
             .setCenteredItemIdentifiers(&objc2_foundation::NSSet::from_retained_slice(
                 &centered_ids,
             ));
-
     }
 
     /// The gear as a plain (glassless) button that opens Settings.
@@ -7668,14 +6993,11 @@ impl Host {
                 &target,
                 item,
                 Some(base),
-                &self.tokens,
                 &self._target,
                 self.export_activity,
                 task,
                 canonical_menu.as_deref(),
             );
-            flat_btn.update_metrics();
-            flat_btn.paint_layer();
         }
         if target == "title"
             && let Ok(button) = state.home.ivars().label.clone().downcast::<NSButton>()
@@ -7757,7 +7079,7 @@ impl Host {
                 .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{target}"))
                 .hidden
         };
-        item.setHidden(hidden || style_hidden || toolbar_hidden(&mods, &target));
+        hide_toolbar_item(&item, hidden || style_hidden || toolbar_hidden(&mods, &target));
     }
 
     fn order_extension_toolbar(&self) {
@@ -7823,6 +7145,14 @@ impl Host {
     }
 }
 
+/// Hides a toolbar item and its view: a hidden item's view stays in the
+/// accessibility tree otherwise (Home and the Store listed the editor's tools).
+fn hide_toolbar_item(item: &NSToolbarItem, hidden: bool) {
+    item.setHidden(hidden);
+    if let Some(view) = item.view() {
+        view.setHidden(hidden);
+    }
+}
 fn reconcile_toolbar_order(toolbar: &NSToolbar, order: Vec<String>) {
     let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
     let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
@@ -9020,7 +8350,6 @@ impl Host {
                     }
                     if let Some(btn) = delegate.ivars().flat_items.borrow().get("tasks").cloned() {
                         btn.setImage(Some(&img));
-                        btn.paint_layer();
                     }
                 });
             let timer = unsafe {
@@ -9371,12 +8700,7 @@ impl Host {
         t: Tokens,
     ) -> (Rc<RefCell<Self>>, async_channel::Receiver<Command>) {
         let mtm = MainThreadMarker::new().unwrap();
-        let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).unwrap().as_raw()
-        else {
-            panic!("macOS required")
-        };
-        let gpui: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let gpui = gpui_view(w).expect("a macOS window");
         let window = gpui.window().unwrap();
         let content = window.contentView().unwrap();
         appearance(&window, &t);
@@ -9449,7 +8773,7 @@ impl Host {
         }
         content.addSubview_positioned_relativeTo(&viewer, NSWindowOrderingMode::Below, Some(&gpui));
         let backdrop = backdrop(mtm, &content);
-        ground(&window, &backdrop, &t);
+        ground(&window, &backdrop, &t, &ControlStyleRegistry::default());
         let choices = base_choices();
         let palette = Popup::new(&window, &t, Surface::Palette, choices.clone(), tx.clone());
         palette.borrow_mut().shortcuts = shortcut_glyphs();
@@ -10201,7 +9525,7 @@ impl Host {
                     if let Some(host) = weak_host.upgrade()
                         && let Ok(h) = host.try_borrow()
                     {
-                        apply_ground_with_controls(
+                        apply_ground(
                             &h.window,
                             &h.backdrop,
                             &h.tokens,
@@ -10369,246 +9693,7 @@ impl Host {
             .get(index as usize)
             .is_some_and(|v| self.window.makeFirstResponder(Some(v)))
     }
-    /// Smoke-only proof for chrome.toolbar home / projectTitle / settings on
-    /// the real window host (`PM_TITLE_CHROME_CAPTURE=<dir>` also writes PNGs
-    /// of the title bar per stage). Ends back on the default settings.
-    pub fn smoke_title_chrome(&mut self) {
-        use crate::control_plane::ToolbarOverride;
-        let Some(dir) = std::env::var_os("PM_TITLE_CHROME_CAPTURE").map(std::path::PathBuf::from)
-        else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(&dir);
-        self.window.setSubtitle(objc2_foundation::ns_string!("Edited"));
-        *self.tabs_shown.borrow_mut() = Default::default();
-        self.sync_tabs();
-        let capture = |host: &Self, stage: &str| {
-            let Some(root) = host.window.contentView().and_then(|v| unsafe { v.superview() }) else {
-                return;
-            };
-            root.layoutSubtreeIfNeeded();
-            let b = root.bounds();
-            // The title bar strip only.
-            let strip = NSRect::new(
-                NSPoint::new(0., if root.isFlipped() { 0. } else { b.size.height - 60. }),
-                NSSize::new(b.size.width, 60.),
-            );
-            let Some(bitmap) = root.bitmapImageRepForCachingDisplayInRect(strip) else {
-                return;
-            };
-            root.cacheDisplayInRect_toBitmapImageRep(strip, &bitmap);
-            if let Some(png) = unsafe {
-                bitmap.representationUsingType_properties(
-                    NSBitmapImageFileType::PNG,
-                    &objc2_foundation::NSDictionary::new(),
-                )
-            } {
-                let _ = std::fs::write(dir.join(format!("title-{stage}.png")), unsafe {
-                    png.as_bytes_unchecked()
-                });
-            }
-        };
-        let home_button = |host: &Self| {
-            host._delegate
-                .ivars()
-                .home
-                .ivars()
-                .label
-                .clone()
-                .downcast::<NSButton>()
-                .expect("Home is a button")
-        };
-        let settings = |host: &Self| {
-            host._delegate
-                .make_cached(objc2_foundation::ns_string!("settings"))
-                .expect("Settings item")
-        };
-        let base = ToolbarOverride::default();
-        self.apply_toolbar_override(&base);
-        capture(self, "default");
-        assert!(settings(self).isBordered(), "the gear starts in its glass");
 
-        let mut custom = base.clone();
-        custom
-            .apply_patch(&serde_json::json!({
-                "home": {"icon": "star", "tooltip": "Library", "command": "timeline.toggleSnapping"},
-                "projectTitle": {"showSubtitle": false, "showChevron": false},
-                "settings": {"glass": false}
-            }))
-            .unwrap();
-        self.apply_toolbar_override(&custom);
-        let home = home_button(self);
-        assert_eq!(home.toolTip().map(|t| t.to_string()).as_deref(), Some("Library"));
-        assert_eq!(
-            home.identifier().map(|i| i.to_string()).as_deref(),
-            Some("timeline.toggleSnapping"),
-            "Home runs the agent's command"
-        );
-        assert_eq!(home.action(), Some(sel!(extToolbarAct:)));
-        let gear = settings(self);
-        assert!(!gear.isBordered(), "the gear's glass is off");
-        assert!(!gear.isHidden(), "the gear itself stays");
-        assert!(gear.view().is_some(), "the glassless gear is a plain button at the bar's icon size");
-        capture(self, "custom");
-
-        custom.apply_patch(&serde_json::json!({"home": {"visible": false}})).unwrap();
-        self.apply_toolbar_override(&custom);
-        assert!(
-            !self._delegate.ivars().home.isDescendantOf(&self.tabs),
-            "a hidden Home leaves the strip"
-        );
-        capture(self, "no-home");
-
-        custom.apply_patch(&serde_json::json!({"visible": false})).unwrap();
-        self.apply_toolbar_override(&custom);
-        {
-            let accessory = self.settings_accessory.borrow();
-            let controller = accessory.as_ref().expect("the gear moves into the title bar");
-            let view = controller.view();
-            assert!(
-                view.subviews().iter().any(|v| {
-                    let id: Retained<NSString> = unsafe { msg_send![&*v, accessibilityIdentifier] };
-                    id.to_string() == "shell.titlebar.settings"
-                }),
-                "the title-bar gear is a Settings button"
-            );
-        }
-        capture(self, "toolbar-hidden");
-
-        self.apply_toolbar_override(&base);
-        assert!(self.settings_accessory.borrow().is_none(), "the title-bar gear leaves with the toolbar back");
-        assert!(settings(self).isBordered(), "the gear's glass returns");
-        assert!(settings(self).view().is_none(), "the stock gear item again");
-        let home = home_button(self);
-        assert_eq!(home.action(), Some(sel!(act:)));
-        assert!(self._delegate.ivars().home.isDescendantOf(&self.tabs));
-        capture(self, "reset");
-        println!("PASS title chrome: home, project title, settings gear glass and title-bar fallback");
-
-        // Mod Off resets the control registry before the stock toolbar
-        // declaration returns. The omitted items are still cached, so both
-        // the menu item and the agent button must recover their glass.
-        let original = self._target.ivars().toolbar_declaration.borrow().clone();
-        let stock_styles = self.control_styles.clone();
-        let mut flat = stock_styles.clone();
-        flat.apply_preset("after-effects").unwrap();
-        self.apply_control_styles(&flat);
-        let add = |host: &Self| host._toolbar.items().iter()
-            .find(|i| i.itemIdentifier().to_string() == "add").expect("Add item");
-        assert!(!add(self).isBordered(), "preset flattens Add");
-        assert!(!agent_launcher_button(&self._toolbar).unwrap().isBordered(),
-            "preset flattens Agent");
-        self.set_toolbar_declaration(Some(vec![
-            serde_json::json!({"id":"title","kind":"builtin:title"}),
-            serde_json::json!({"id":"tools","kind":"builtin:tools"}),
-            serde_json::json!({"id":"export","kind":"builtin:export"}),
-        ]));
-        assert!(self._toolbar.items().iter().all(|i| i.itemIdentifier().to_string() != "add"));
-        assert!(agent_launcher_item(&self._toolbar).is_none());
-        self.apply_control_styles(&stock_styles);
-        self.set_toolbar_declaration(original);
-        let restored = add(self);
-        assert!(restored.isBordered() && restored.action().is_none()
-            && restored.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().is_some(),
-            "restored Add must be the stock glass menu, not the cached flat button");
-        assert!(agent_launcher_button(&self._toolbar).unwrap().isBordered(),
-            "restored Agent must wear stock glass");
-        capture(self, "source-reset");
-        println!("PASS toolbar source reset: omitted Add and Agent regain native glass");
-    }
-    pub fn smoke_validate(&self) {
-        assert!(!self.window.isVisible(), "Smoke window became visible");
-        assert!(!self.palette.borrow().window.isVisible());
-        assert!(!self.fields.borrow().window.isVisible());
-        self.sync_tabs();
-        let ids: Vec<_> = self
-            ._toolbar
-            .items()
-            .to_vec()
-            .iter()
-            .map(|i| i.itemIdentifier().to_string())
-            .collect();
-        for id in TOOLBAR {
-            if id == "home" {
-                // Home is the project strip's first cell, not a toolbar item.
-                let home = &self._delegate.ivars().home;
-                assert!(
-                    home.isDescendantOf(&self.tabs),
-                    "Home is missing from the project strip"
-                );
-                assert!(!home.isHidden(), "Home is hidden");
-                let button: &NSView = &home.ivars().label;
-                let is_button: bool =
-                    unsafe { msg_send![button, isKindOfClass: NSButton::class()] };
-                assert!(is_button, "Home is not a button");
-                assert!(!button.isHidden(), "Home button is hidden");
-                let tag: isize = unsafe { msg_send![button, tag] };
-                assert_eq!(
-                    tag,
-                    TOOLBAR.iter().position(|name| *name == id).unwrap() as isize
-                );
-                continue;
-            }
-            assert!(
-                ids.iter().any(|item| item == id),
-                "Missing toolbar item: {id}"
-            );
-        }
-        let tool_item = self._toolbar.items().to_vec().into_iter()
-            .find(|item| item.itemIdentifier().to_string() == "tools").expect("Tools");
-        let (normal, vector) = self.tool_groups().expect("both tool groups");
-        let shows = |view: &NSView| tool_item.view().is_some_and(|v| std::ptr::eq(&*v, view));
-        assert!(shows(&normal), "the tool segments are the Tools item's own view");
-        for (command, index) in [("toolPen", 1), ("toolCut", 3), ("toolEditPoints", 0)] {
-            self.select_tool(command);
-            assert!(shows(&vector));
-            assert_eq!(vector_segments(&vector).unwrap().selectedSegment(), index);
-        }
-        self.select_tool("toolSelect");
-        assert!(shows(&normal));
-        // The Select segment holds the timeline's tools as Shape holds its
-        // variants: the same chevron and width, its symbol and check follow.
-        assert_eq!(
-            normal.widthForSegment(SELECT_SEGMENT),
-            normal.widthForSegment(SHAPE_SEGMENT)
-        );
-        assert!(normal.showsMenuIndicatorForSegment(SELECT_SEGMENT));
-        for (tool, title) in [
-            ("split", "Select: Blade (C)"),
-            ("roll", "Select: Roll"),
-            ("selection", "Select (V)"),
-        ] {
-            self.select_timeline_tool(tool);
-            let image = normal
-                .imageForSegment(SELECT_SEGMENT)
-                .expect("Select symbol");
-            assert_eq!(
-                image
-                    .accessibilityDescription()
-                    .map(|d| d.to_string())
-                    .as_deref(),
-                Some(title)
-            );
-            let checked: Vec<String> = normal
-                .menuForSegment(SELECT_SEGMENT)
-                .expect("timeline tools menu")
-                .itemArray()
-                .to_vec()
-                .into_iter()
-                .filter(|i| i.state() == NSControlStateValueOn)
-                .filter_map(|i| i.representedObject()?.downcast::<NSString>().ok())
-                .map(|c| c.to_string())
-                .collect();
-            assert_eq!(checked, [format!("timeline.tool:{tool}")], "{tool}");
-        }
-        assert_eq!(
-            self.layer.pixel_format(),
-            metal::MTLPixelFormat::RGBA16Float
-        );
-        eprintln!(
-            "PASS hidden AppKit initialization: toolbar, pooled search windows, edited state, viewer layer"
-        );
-    }
     /// Window title, toolbar title and subtitle (`document_subtitle`), the
     /// close-button edited dot and the proxy icon.
     /// The window shows no project (Home alone): titled Home, and never a
@@ -10639,14 +9724,6 @@ impl Host {
             }
             route(number, "syncTabs".into());
         }
-    }
-    /// Whether this window's tab is the one its group shows (or it has no
-    /// group).
-    pub fn tab_shown(&self) -> bool {
-        self.window.tabGroup().is_none_or(|g| {
-            g.selectedWindow()
-                .is_some_and(|w| w.windowNumber() == self.window.windowNumber())
-        })
     }
     pub fn set_document_metadata(
         &self,
@@ -11048,7 +10125,7 @@ impl Host {
             if tab.selected {
                 active = Some((tab.window, view.frame()));
             }
-            view.reveal(false, false);
+            view.reveal(false);
             view.restyle();
             x += width + TAB_GAP;
         }
@@ -11116,7 +10193,7 @@ impl Host {
             if selected {
                 active = Some((-1 - (number * 32 + index as isize), page.frame()));
             }
-            view.reveal(false, false);
+            view.reveal(false);
             view.restyle();
             x += width + TAB_GAP;
         }
@@ -11425,21 +10502,7 @@ impl Host {
             );
             let title_style = resolve_tab_style(t, &self.control_styles);
             if title_style.wants_flat_native_replacement() {
-                cell.setWantsLayer(true);
-                if let Some(layer) = cell.layer() {
-                    layer.setCornerRadius(f64::from(title_style.radius));
-                    if title_style.material != ControlMaterial::Transparent
-                        && let Some(rgb) = title_style.fill
-                    {
-                        layer.setBackgroundColor(Some(&native_color(rgb).CGColor()));
-                    }
-                    if title_style.border_width > 0.0
-                        && let Some(b) = title_style.border_color
-                    {
-                        layer.setBorderWidth(f64::from(title_style.border_width));
-                        layer.setBorderColor(Some(&native_color(b).CGColor()));
-                    }
-                }
+                flat_ground(&cell, &title_style, title_style.radius, title_style.flat_fill(None));
                 if let Some(rgb) = title_style.text_color {
                     name_label.setTextColor(Some(&native_color(rgb)));
                 }
@@ -11559,14 +10622,6 @@ impl Host {
             }
         }
     }
-    /// Which page shows (`None`: the project or Home).
-    pub fn shown_page(&self) -> Option<String> {
-        let pages = self.pages.borrow();
-        pages
-            .1
-            .and_then(|i| pages.0.get(i))
-            .map(|(id, _)| id.clone())
-    }
     /// Home over the window: the Home item reads selected, and the
     /// document's own controls (tools, sidebars, Export, the title) step
     /// aside, as v1's titlebar hides Export and the panel library on Home.
@@ -11606,11 +10661,10 @@ impl Host {
                     .control_styles
                     .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{name}"))
                     .hidden;
-                item.setHidden(
-                    aside
-                        || style_hidden
-                        || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name),
-                );
+                let hidden = aside
+                    || style_hidden
+                    || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name);
+                hide_toolbar_item(&item, hidden);
             }
         }
         self.sync_panel_library();
@@ -12007,7 +11061,7 @@ impl Host {
             update(&t, &self.look);
         }
         appearance(&self.window, &t);
-        ground_with_controls(&self.window, &self.backdrop, &t, &self.control_styles);
+        ground(&self.window, &self.backdrop, &t, &self.control_styles);
         if let Some(layer) = self.viewer.layer() {
             layer.setBackgroundColor(Some(&native_color(t.viewer_surround()).CGColor()));
         }
@@ -12153,6 +11207,10 @@ impl Host {
             }
             self.replayed(token);
         }
+    }
+    /// The shortcut that dispatched a command, while it awaits resolution.
+    pub(crate) fn shortcut_chord(&self, token: u64) -> Option<String> {
+        self.events.get(&token).map(|event| chord(event))
     }
     pub fn resolve(&mut self, token: u64, handled: bool) {
         let effects = self.resolver.resolve(token, handled);
@@ -12790,22 +11848,6 @@ impl Host {
             flat.sync_enabled(disabled);
         }
     }
-    /// Checks the Shape variant in its segment menu and shows its symbol.
-    pub fn select_shape(&self, variant: &str) {
-        *self.shape_variant.borrow_mut() = variant.to_owned();
-        if let Some(menu) = self._delegate.ivars().shape_menu.borrow().as_ref() {
-            update_shape_menu(menu, variant);
-        }
-        if let Some((control, _)) = self.tool_groups() {
-            let mapped = self._target.ivars().tool_segments.borrow();
-            if let Some(seg) = mapped.iter().position(|&m| m == SHAPE_SEGMENT as usize) {
-                show_shape_at(&control, seg as isize, variant);
-            }
-        }
-        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
-            flat.sync_shape_variant(variant);
-        }
-    }
     /// The Tools item's tool segments and vector group.
     fn tool_groups(&self) -> Option<(Retained<SegmentedControl>, Retained<NSStackView>)> {
         self._delegate.ivars().tool_groups.borrow().clone()
@@ -12925,7 +11967,6 @@ impl Host {
         let active = |tools: &[(&str, &str, &str)]| {
             tools.iter().position(|(c, _, _)| *c == command).map(|i| i as isize)
         };
-        let mapped = self._target.ivars().tool_segments.borrow().clone();
         if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
             flat.sync_selection(command);
         }
@@ -13754,22 +12795,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseMoved
-                        | NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveAlways);
         }
         // Nothing lights as the menu opens under a resting pointer: only a
         // move does.
@@ -13949,16 +12975,10 @@ fn definition_sheet(t: &Tokens, json: &str) -> Retained<DefinitionTarget> {
         NSSize::new(inner, error_h),
     ));
     content.addSubview(&error);
-    let line = NSBox::initWithFrame(
-        NSBox::alloc(mtm),
-        NSRect::new(
+    let line = filled_box(mtm, NSRect::new(
             NSPoint::new(0., footer_h),
             NSSize::new(width, m.border as f64),
-        ),
-    );
-    line.setBoxType(NSBoxType::Custom);
-    line.setBorderWidth(0.);
-    line.setFillColor(&native_color(c.separator));
+        ), &native_color(c.separator));
     content.addSubview(&line);
     let target: Retained<DefinitionTarget> = unsafe {
         msg_send![
@@ -14097,16 +13117,10 @@ pub fn workspace_sheet(t: &Tokens, placeholder: &str) -> Sheet {
     field.setAccessibilityLabel(Some(&NSString::from_str("Workspace Name")));
     content.addSubview(&field);
     // Footer: a separator, then Cancel and Save trailing.
-    let line = NSBox::initWithFrame(
-        NSBox::alloc(mtm),
-        NSRect::new(
+    let line = filled_box(mtm, NSRect::new(
             NSPoint::new(0., footer_h),
             NSSize::new(width, m.border as f64),
-        ),
-    );
-    line.setBoxType(NSBoxType::Custom);
-    line.setBorderWidth(0.);
-    line.setFillColor(&native_color(c.separator));
+        ), &native_color(c.separator));
     content.addSubview(&line);
     let target: Retained<SheetTarget> = unsafe { msg_send![SheetTarget::alloc(mtm), init] };
     let button = |title: &str, action: objc2::runtime::Sel, key: &str| {
@@ -14285,25 +13299,6 @@ fn popup_content_view(
     surface: Surface,
     opacity: f32,
     pad: f64,
-) -> (Retained<NSView>, Retained<NSView>, Retained<NSView>) {
-    popup_content_view_with_controls(
-        mtm,
-        size,
-        t,
-        surface,
-        opacity,
-        pad,
-        &ControlStyleRegistry::default(),
-    )
-}
-
-fn popup_content_view_with_controls(
-    mtm: MainThreadMarker,
-    size: NSSize,
-    t: &Tokens,
-    surface: Surface,
-    opacity: f32,
-    pad: f64,
     controls: &ControlStyleRegistry,
 ) -> (Retained<NSView>, Retained<NSView>, Retained<NSView>) {
     let (class, surface_name, glass_id) = surface_glass_meta(surface);
@@ -14326,7 +13321,7 @@ fn popup_content_view_with_controls(
     let layer = host.layer().unwrap();
     layer.setMasksToBounds(false);
     layer.setShadowColor(Some(&NSColor::blackColor().CGColor()));
-    layer.setShadowOpacity(if pad == 0. || (resolved.has_override && resolved.shadow == Some(false)) {
+    layer.setShadowOpacity(if pad == 0. || resolved.shadow == Some(false) {
         0.
     } else if t.scheme == Scheme::Dark {
         0.42
@@ -14338,64 +13333,30 @@ fn popup_content_view_with_controls(
 
     let frame = NSRect::new(NSPoint::ZERO, size);
     let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    let radius = if resolved.has_override {
-        f64::from(resolved.radius)
-    } else {
-        f64::from(popup_shape(t, surface).radius)
-    };
+    let radius = f64::from(resolved.radius_or(popup_shape(t, surface).radius));
     popup_shadow_path(&host, size, radius);
     rounded_popup_layer(&container, radius).setBackgroundColor(None);
     container.setAutoresizingMask(sizing);
     host.addSubview(&container);
 
-    let material = popup_material_with_controls(mtm, frame, t, surface, controls, glass_id);
+    let material = popup_material(mtm, frame, t, surface, controls);
     material.setAutoresizingMask(sizing);
     container.addSubview(&material);
     (root, host, contents(&material))
 }
 
-/// The surface of a palette or menu, in the menu's own corner: glass where
-/// the system has it, with the floating colour laid under the rows
-/// (`translucency.glass_menu`). Glass alone takes its value from what is
-/// behind it, and a tint does not hold it: over a dark viewer in the light
-/// appearance the rows would be dark ink on dark glass.
 fn popup_material(
     mtm: MainThreadMarker,
     frame: NSRect,
     t: &Tokens,
     surface: Surface,
-) -> Retained<NSView> {
-    popup_material_with_controls(
-        mtm,
-        frame,
-        t,
-        surface,
-        &ControlStyleRegistry::default(),
-        "",
-    )
-}
-
-fn popup_material_with_controls(
-    mtm: MainThreadMarker,
-    frame: NSRect,
-    t: &Tokens,
-    surface: Surface,
     controls: &ControlStyleRegistry,
-    id: &str,
 ) -> Retained<NSView> {
-    let (class, surface_name, fallback_id) = surface_glass_meta(surface);
-    let effective_id = if id.is_empty() { fallback_id } else { id };
-    let resolved = controls.resolve(t, class, surface_name, effective_id);
-    let view = material_with_controls(mtm, frame, t, surface, controls, effective_id);
-    let radius = if resolved.has_override {
-        f64::from(resolved.radius)
-    } else {
-        popup_shape(t, surface).radius as f64
-    };
-    if let Some(effect) = view.downcast_ref::<NSVisualEffectView>() {
-        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        rounded_popup_layer(effect, radius);
-    } else if let Some(solid) = view.downcast_ref::<NSBox>() {
+    let (class, surface_name, id) = surface_glass_meta(surface);
+    let resolved = controls.resolve(t, class, surface_name, id);
+    let view = material(mtm, frame, t, surface, controls);
+    let radius = f64::from(resolved.radius_or(popup_shape(t, surface).radius));
+    if let Some(solid) = view.downcast_ref::<NSBox>() {
         if !resolved.has_override && surface == Surface::Palette {
             solid.setCornerRadius(0.);
             solid.setBorderWidth(0.);
@@ -14408,15 +13369,9 @@ fn popup_material_with_controls(
         under.setBoxType(NSBoxType::Custom);
         under.setBorderWidth(0.);
         under.setCornerRadius(0.);
-        let under_rgb = resolved
-            .glass_tint
-            .filter(|_| resolved.has_override)
-            .unwrap_or(t.colors.floating);
-        let under_alpha = resolved
-            .glass_opacity
-            .filter(|_| resolved.has_override)
-            .unwrap_or(t.translucency.glass_menu);
-        under.setFillColor(&native_color(under_rgb).colorWithAlphaComponent(f64::from(under_alpha)));
+        let tint = resolved.glass_tint.unwrap_or(t.colors.floating);
+        let alpha = resolved.glass_opacity.unwrap_or(t.translucency.glass_menu);
+        under.setFillColor(&native_color_alpha(tint, f64::from(alpha)));
         under.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -14703,7 +13658,6 @@ pub struct Popup {
     list: Retained<PopupList>,
     body: Retained<NSView>,
     shadow_host: Retained<NSView>,
-    spring: Option<(std::time::Instant, pm_design::motion::Analytic)>,
     rows: Vec<PopupRow>,
     /// Row decorations that are rebuilt instead of pooled.
     parts: Vec<Retained<NSView>>,
@@ -14784,7 +13738,7 @@ impl Popup {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         appearance(&window, t);
         let (root, shadow_host, body) =
-            popup_content_view(mtm, frame.size, t, surface, 0., POPUP_SHADOW_PAD);
+            popup_content_view(mtm, frame.size, t, surface, 0., POPUP_SHADOW_PAD, &ControlStyleRegistry::default());
         window.setContentView(Some(&root));
         let (search, scroll, list) = popup_controls(
             mtm,
@@ -14799,10 +13753,7 @@ impl Popup {
         );
         let chrome = (surface == Surface::Palette)
             .then(|| spotlight::Chrome::new(mtm, &body, t, window.backingScaleFactor().recip()));
-        let glider = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
-        glider.setBoxType(NSBoxType::Custom);
-        glider.setFillColor(&popup_highlight(t));
-        glider.setBorderWidth(0.);
+        let glider = filled_box(mtm, NSRect::ZERO, &popup_highlight(t));
         let shape = popup_shape(t, surface);
         glider.setCornerRadius(if surface == Surface::Palette {
             f64::from(spotlight::ROW_RADIUS)
@@ -14822,7 +13773,6 @@ impl Popup {
             list,
             body,
             shadow_host,
-            spring: None,
             rows: vec![],
             parts: vec![],
             layout_cache: PopupLayoutCache::default(),
@@ -14984,7 +13934,7 @@ impl Popup {
         appearance(&self.window, t);
         let opacity = if self.model.open { 1. } else { 0. };
         let pad = self.shadow_pad();
-        let (root, shadow_host, body) = popup_content_view_with_controls(
+        let (root, shadow_host, body) = popup_content_view(
             self.window.mtm(),
             self.window.frame().size,
             t,
@@ -15018,12 +13968,11 @@ impl Popup {
         let glider_fill = resolved
             .selected_fill
             .or(resolved.hover_fill)
-            .filter(|_| resolved.has_override)
             .map(native_color)
             .unwrap_or_else(|| popup_highlight(t));
         self.glider.setFillColor(&glider_fill);
         let shape = popup_shape(t, surface);
-        self.glider.setCornerRadius(if resolved.has_override && resolved.wants_flat_native_replacement() {
+        self.glider.setCornerRadius(if resolved.wants_flat_native_replacement() {
             f64::from(resolved.radius)
         } else if surface == Surface::Palette {
             f64::from(spotlight::ROW_RADIUS)
@@ -15295,19 +14244,11 @@ mod popup_corner_tests {
             root.layoutSubtreeIfNeeded();
             assert_eq!(material.frame(), container.bounds());
             assert_eq!(popup.body.frame(), material.bounds());
-            if let Some(effect) = material.downcast_ref::<NSVisualEffectView>() {
-                assert_eq!(
-                    effect.blendingMode(),
-                    NSVisualEffectBlendingMode::BehindWindow,
-                );
-                assert_rounded(&effect.layer().unwrap(), radius);
-            } else {
-                let glass = material.downcast_ref::<NSGlassEffectView>().unwrap();
-                assert_eq!(glass.cornerRadius(), radius);
-                let fill = popup.body.subviews().firstObject().unwrap();
-                assert_eq!(fill.frame(), popup.body.bounds());
-                assert_eq!(fill.downcast_ref::<NSBox>().unwrap().cornerRadius(), 0.);
-            }
+            let glass = material.downcast_ref::<NSGlassEffectView>().unwrap();
+            assert_eq!(glass.cornerRadius(), radius);
+            let fill = popup.body.subviews().firstObject().unwrap();
+            assert_eq!(fill.frame(), popup.body.bounds());
+            assert_eq!(fill.downcast_ref::<NSBox>().unwrap().cornerRadius(), 0.);
             if surface == Surface::Palette {
                 assert_rounded(&popup.body.layer().unwrap(), radius);
             }
@@ -15389,401 +14330,6 @@ mod popup_corner_tests {
         assert!(!add.model.open);
         assert!(!add.flyout.as_ref().unwrap().borrow().window.isVisible());
     }
-}
-
-/// Runs the native palette regression on the AppKit main thread.
-#[doc(hidden)]
-pub fn check_palette_typing() {
-    let mtm = MainThreadMarker::new().unwrap();
-    let _app = NSApplication::sharedApplication(mtm);
-    let parent = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::ZERO, NSSize::new(800., 600.)),
-            NSWindowStyleMask::Borderless,
-            NSBackingStoreType::Buffered,
-            true,
-        )
-    };
-    unsafe { parent.setReleasedWhenClosed(false) };
-    let t = Tokens::new(Scheme::Dark, Accessibility::default());
-    let mut choices = Vec::new();
-    for (kind, names) in [
-        ("Layer", [("Delta", 20), ("Desk", 80), ("Door", 200)]),
-        ("Effect", [("Delta", 10), ("Desk", 20), ("Door", 70)]),
-        ("Command", [("Delete", 10), ("Detach", 20), ("Dock", 120)]),
-    ] {
-        for (name, count) in names {
-            for i in 0..count {
-                let prefix = if kind == "Effect" { "Effect · " } else { "" };
-                let command = if name == "Delete" {
-                    menu::palette_command("delete", &[serde_json::json!(i)])
-                } else {
-                    format!("{kind}:{name}:{i}")
-                };
-                let choice = Choice::new(format!("{prefix}{name} {i}"), command).within(kind);
-                choices.push(if kind == "Command" {
-                    choice
-                } else {
-                    choice.on_search()
-                });
-            }
-        }
-    }
-    assert_eq!(choices.len(), 550);
-    let (sender, receiver) = async_channel::unbounded();
-    let palette = Popup::new(
-        &parent,
-        &t,
-        Surface::Palette,
-        choices.clone(),
-        sender.clone(),
-    );
-    let mut popup = palette.borrow_mut();
-    popup.shortcuts.insert(
-        menu::palette_command("delete", &[serde_json::json!(0)]),
-        "⌘D".into(),
-    );
-    popup.refresh();
-    assert_eq!(
-        popup_card_size(popup.window.frame().size, POPUP_SHADOW_PAD).width,
-        540.
-    );
-    assert!(!popup.search.isBezeled());
-    assert!(!popup.search.drawsBackground());
-    // Concentric with the palette's corner (31652371b).
-    assert_eq!(popup.glider.cornerRadius(), f64::from(spotlight::ROW_RADIUS));
-    assert_eq!(spotlight::ROW_RADIUS, spotlight::RADIUS - spotlight::ROW_INSET);
-    assert_eq!(popup.scroll.frame().origin.y, spotlight::FOOTER);
-    assert!(popup.chrome.as_ref().unwrap().clear.isHidden());
-
-    let first_button = popup.rows[0].button.clone();
-    let mask = popup.scroll.layer().unwrap().mask().unwrap();
-    let shape = popup_shape(&t, Surface::Palette);
-    let selected = |button: &NSButton| {
-        button
-            .accessibilityValue()
-            .and_then(|value| value.downcast::<NSString>().ok())
-            .is_some_and(|value| value.to_string() == "Selected")
-    };
-    let edits = [
-        ("d", 60, "60 shown · 490 more"),
-        ("de", 60, "60 shown · 100 more"),
-        ("del", 40, "40 results"),
-        ("", 150, "150 results"),
-    ];
-    for (query, count, footer) in edits {
-        popup.search.setStringValue(&NSString::from_str(query));
-        let start = std::time::Instant::now();
-        popup.searched();
-        let elapsed = start.elapsed().as_secs_f64() * 1000.;
-        println!("{query:?}: {elapsed:.3} ms, {} rows", popup.rows.len());
-
-        assert_eq!(popup.rows.len(), count, "{query:?}");
-        assert_eq!(
-            popup.scroll.layer().unwrap().mask().as_deref(),
-            Some(&*mask)
-        );
-        assert_eq!(popup.lit_row_place, (!query.is_empty()).then_some(0));
-        assert_eq!(popup.rows[0].button, first_button, "row control is reused");
-        assert!(popup.layout_cache.shortcut_widths.is_empty());
-        let chrome = popup.chrome.as_ref().unwrap();
-        assert_eq!(chrome.count.stringValue().to_string(), footer);
-        assert_eq!(chrome.clear.isHidden(), query.is_empty());
-        assert_eq!(
-            popup.rows[0]
-                .button
-                .accessibilityHelp()
-                .unwrap()
-                .to_string(),
-            "⌘D"
-        );
-        let controls = popup.list.subviews().to_vec();
-        let labels: Vec<_> = controls
-            .iter()
-            .filter_map(|view| view.downcast_ref::<NSTextField>())
-            .filter(|label| !label.isHidden())
-            .collect();
-        assert!(labels.iter().all(|label| {
-            let text = label.stringValue().to_string();
-            text != "⌘D" && !text.ends_with("more · type to narrow")
-        }));
-        assert_eq!(
-            controls
-                .iter()
-                .filter_map(|view| view.downcast_ref::<NSButton>())
-                .filter(|button| !button.isHidden())
-                .count(),
-            count
-        );
-        let (rows, _) = popup.model.rows_and_unlisted();
-        let mut previous_end = 0.;
-        for (place, row) in popup.rows.iter().enumerate() {
-            assert_eq!(row.kind, rows[place]);
-            let PickerRow::Choice(index) = row.kind else {
-                panic!("unexpected provider")
-            };
-            let choice = &popup.model.choices[index];
-            assert_eq!(row.button.tag(), place as isize);
-            assert_eq!(row.button.frame(), row.rect);
-            assert_eq!(row.rect.size.height, f64::from(shape.row));
-            assert!(row.rect.origin.y >= previous_end);
-            previous_end = row.rect.origin.y + row.rect.size.height;
-            assert!(!row.button.isHidden());
-            assert_eq!(
-                NSAccessibility::accessibilityIdentifier(&*row.button)
-                    .unwrap()
-                    .to_string(),
-                format!("shell.palette.{}", choice.command)
-            );
-            assert_eq!(
-                NSAccessibility::accessibilityLabel(&*row.button)
-                    .unwrap()
-                    .to_string(),
-                choice.label
-            );
-            assert_eq!(selected(&row.button), place == 0 && !query.is_empty());
-            let title = labels.iter().find(|label| {
-                label.stringValue().to_string() == choice.label
-                    && label.frame().origin.y >= row.rect.origin.y
-                    && label.frame().origin.y + label.frame().size.height <= previous_end
-            });
-            assert!(
-                title.is_some(),
-                "title missing inside the row for {}",
-                choice.label
-            );
-        }
-        if query == "de" {
-            popup.model.navigate("down");
-            popup.light(true);
-            assert!(!selected(&popup.rows[0].button));
-            assert!(selected(&popup.rows[1].button));
-        }
-    }
-    // Measure edits with the row pools warm, including clearing the query
-    // back to the unpaged list. Track each query so a slower path cannot hide
-    // behind the other edits.
-    let mut samples: [Vec<f64>; 4] = Default::default();
-    for _ in 0..30 {
-        for (sample, (query, _, _)) in samples.iter_mut().zip(edits) {
-            objc2::rc::autoreleasepool(|_| {
-                popup.search.setStringValue(&NSString::from_str(query));
-                let start = std::time::Instant::now();
-                popup.searched();
-                sample.push(start.elapsed().as_secs_f64() * 1000.);
-            });
-        }
-    }
-    for (sample, (query, _, _)) in samples.iter_mut().zip(edits) {
-        sample.sort_by(f64::total_cmp);
-        let median = sample[sample.len() / 2];
-        let p95 = sample[(sample.len() * 95).div_ceil(100) - 1];
-        let max = sample[sample.len() - 1];
-        println!("{query:?}: median {median:.3} ms, p95 {p95:.3} ms, max {max:.3} ms");
-        if !cfg!(debug_assertions) {
-            assert!(p95 < 2., "{query:?} p95 took {p95:.3} ms");
-        }
-    }
-
-    popup.tokens = Tokens::new(Scheme::Light, Accessibility::default());
-    popup.restyle();
-    assert!(
-        unsafe { first_button.superview() }.is_none(),
-        "restyling discards the previous controls"
-    );
-    assert_eq!(popup.rows.len(), 150);
-    popup.search.setStringValue(&NSString::from_str("de"));
-    popup.searched();
-    let title = popup
-        .list
-        .subviews()
-        .to_vec()
-        .into_iter()
-        .filter_map(|view| view.downcast::<NSTextField>().ok())
-        .find(|label| !label.isHidden() && label.stringValue().to_string() == "Delete 0")
-        .unwrap();
-    let attr = title.attributedStringValue();
-    let font_at = |at| unsafe {
-        attr.attribute_atIndex_effectiveRange(NSFontAttributeName, at, std::ptr::null_mut())
-            .unwrap()
-            .downcast::<NSFont>()
-            .unwrap()
-    };
-    let color_at = |at| unsafe {
-        attr.attribute_atIndex_effectiveRange(
-            NSForegroundColorAttributeName,
-            at,
-            std::ptr::null_mut(),
-        )
-        .unwrap()
-        .downcast::<NSColor>()
-        .unwrap()
-    };
-    assert_eq!(
-        font_at(0),
-        NSFont::systemFontOfSize_weight(f64::from(t.typography.body), unsafe {
-            NSFontWeightSemibold
-        },)
-    );
-    assert_eq!(
-        font_at(2),
-        NSFont::systemFontOfSize(f64::from(t.typography.body))
-    );
-    assert_eq!(
-        color_at(0),
-        native_color(popup.tokens.colors.selected_danger)
-    );
-    assert!(color_at(2).alphaComponent() < color_at(0).alphaComponent());
-
-    popup.model.open = true;
-    let original_frame = popup.window.frame();
-    popup.set_cmd_held(true);
-    assert_eq!(popup.layout_cache.badges.len(), 9);
-    for (place, badge) in popup.layout_cache.badges.iter().enumerate() {
-        assert!(!badge.label.isHidden());
-        assert_eq!(
-            badge.label.stringValue().to_string(),
-            (place + 1).to_string()
-        );
-        assert_eq!(
-            badge.label.frame().origin.y,
-            popup.rows[place].rect.origin.y + 7.
-        );
-        assert_eq!(badge.label.frame().size, NSSize::new(20., 20.));
-    }
-    assert_eq!(
-        popup.layout_cache.badges[0].label.textColor().unwrap(),
-        native_color(popup.tokens.colors.accent)
-    );
-    popup.key("down", false);
-    assert_eq!(
-        popup.layout_cache.badges[1].label.textColor().unwrap(),
-        native_color(popup.tokens.colors.accent)
-    );
-    popup.set_cmd_held(false);
-    assert!(
-        popup
-            .layout_cache
-            .badges
-            .iter()
-            .all(|badge| badge.label.isHidden())
-    );
-    assert_eq!(popup.window.frame(), original_frame);
-    let clear = popup.chrome.as_ref().unwrap().clear.clone();
-    drop(popup);
-    unsafe { clear.performClick(None) };
-    let mut popup = palette.borrow_mut();
-    assert!(popup.model.query.is_empty());
-    assert!(clear.isHidden());
-
-    let digit_event = |place: usize, flags, window| {
-        let digit = NSString::from_str(&(place + 1).to_string());
-        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, NSPoint::ZERO, flags, 0., window, None, &digit, &digit, false,
-            [18, 19, 20, 21, 23, 22, 26, 28, 25][place],
-        ).unwrap()
-    };
-    let cmd = NSEventModifierFlags::Command;
-    let flags = cmd | NSEventModifierFlags::Option;
-    assert!(!spotlight::command_held(flags));
-    let modified = digit_event(0, flags, popup.window.windowNumber());
-    assert!(!popup.handle_quick_pick(&modified));
-    // Save the user's defaults before exercising the real dispatch path.
-    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
-    let recents_key = NSString::from_str("PowermovePaletteRecents");
-    let saved = defaults.objectForKey(&recents_key);
-    for place in 0..9 {
-        popup.model.open = true;
-        popup.search.setStringValue(&NSString::from_str("de"));
-        popup.searched();
-        popup.set_cmd_held(true);
-        let PickerRow::Choice(index) = popup.rows[place].kind else {
-            panic!("expected choice")
-        };
-        let expected = popup.model.choices[index].command.clone();
-        let event = digit_event(place, cmd, popup.window.windowNumber());
-        assert!(popup.handle_quick_pick(&event));
-        let command = receiver.try_recv().unwrap();
-        let (name, args) = menu::split_palette_command(&expected);
-        assert_eq!((command.name.as_str(), command.args), (name, args));
-        assert_eq!(popup.model.recents.first(), Some(&expected));
-        assert!(!popup.model.open);
-        assert!(!popup.cmd_held);
-        assert!(
-            popup
-                .layout_cache
-                .badges
-                .iter()
-                .all(|badge| badge.label.isHidden())
-        );
-    }
-    if let Some(saved) = saved {
-        unsafe { defaults.setObject_forKey(Some(&saved), &recents_key) };
-    } else {
-        defaults.removeObjectForKey(&recents_key);
-    }
-
-    popup.model.open = true;
-    popup
-        .search
-        .setStringValue(&NSString::from_str("no matching command"));
-    popup.searched();
-    popup.set_cmd_held(true);
-    assert_eq!(
-        popup
-            .chrome
-            .as_ref()
-            .unwrap()
-            .count
-            .stringValue()
-            .to_string(),
-        "0 results"
-    );
-    assert!(
-        popup
-            .layout_cache
-            .badges
-            .iter()
-            .all(|badge| badge.label.isHidden())
-    );
-    let event = digit_event(0, cmd, popup.window.windowNumber());
-    assert!(popup.handle_quick_pick(&event));
-    assert!(receiver.is_empty());
-    assert!(popup.model.open);
-
-    let fields = Popup::new(&parent, &t, Surface::Menu, choices, sender);
-    let mut fields = fields.borrow_mut();
-    fields.model.page = Some(2);
-    fields.search.setStringValue(&NSString::from_str("de"));
-    fields.searched();
-    assert!(fields.search.downcast_ref::<NSSearchField>().is_some());
-    assert!(fields.chrome.is_none());
-    assert_eq!(fields.rows.len(), 2);
-    assert_eq!(fields.rows[0].rect.origin.x, f64::from(t.space.sm));
-    // Hover snaps immediately to the hovered row without sliding or lagging.
-    let first = fields.rows[0].rect;
-    let second = fields.rows[1].rect;
-    fields.point(Some(NSPoint::new(first.origin.x + 10., first.origin.y + 4.)));
-    assert_eq!(fields.glider.frame(), first);
-    assert_eq!(fields.glider.alphaValue(), 1.);
-    fields.point(Some(NSPoint::new(second.origin.x + 10., second.origin.y + 4.)));
-    assert_eq!(fields.glider.frame(), second);
-    assert_eq!(fields.glider.alphaValue(), 1.);
-    fields.point(None);
-    // Search query `"de"` still keeps row 0 keyed when the pointer leaves.
-    assert_eq!(fields.glider.frame(), first);
-    assert_eq!(fields.glider.alphaValue(), 1.);
-    fields.model.keyed = None;
-    fields.light(false);
-    assert_eq!(fields.glider.alphaValue(), 0.);
-    // Revealing a row never scrolls the list horizontally off its left inset.
-    fields.reveal_checked();
-    assert_eq!(fields.scroll.contentView().bounds().origin.x, 0.);
-    assert!(fields.list.subviews().to_vec().iter().any(|view| {
-        view.downcast_ref::<NSTextField>()
-            .is_some_and(|label| label.stringValue().to_string() == "158 more · type to narrow")
-    }));
 }
 
 /// The field menu's AppKit view layout; does not need a window to paint.
@@ -16020,16 +14566,10 @@ impl PopupLayout<'_> {
                     let thickness = self.list.window().map_or(1., |window| {
                         window.backingScaleFactor().recip()
                     });
-                    let line = NSBox::initWithFrame(
-                        NSBox::alloc(mtm),
-                        NSRect::new(
+                    let line = filled_box(mtm, NSRect::new(
                             NSPoint::new(edge, y + padding),
                             NSSize::new((width - 2. * edge).max(0.), thickness),
-                        ),
-                    );
-                    line.setBoxType(NSBoxType::Custom);
-                    line.setBorderWidth(0.);
-                    line.setFillColor(&native_color(t.colors.separator));
+                        ), &native_color(t.colors.separator));
                     line.setAccessibilityElement(false);
                     self.list.addSubview(&line);
                     self.parts.push(Retained::into_super(line));
@@ -16176,17 +14716,11 @@ impl PopupLayout<'_> {
                 trailing -= w + t.space.md as f64;
             }
             if !is_palette && disclosure.is_none() && c.modified {
-                let dot = NSBox::initWithFrame(
-                    NSBox::alloc(mtm),
-                    NSRect::new(
+                let dot = filled_box(mtm, NSRect::new(
                         NSPoint::new(trailing - 6., y + ((row_h - 6.) / 2.).floor()),
                         NSSize::new(6., 6.),
-                    ),
-                );
-                dot.setBoxType(NSBoxType::Custom);
-                dot.setBorderWidth(0.);
+                    ), &native_color(t.colors.accent));
                 dot.setCornerRadius(3.);
-                dot.setFillColor(&native_color(t.colors.accent));
                 dot.setAccessibilityElement(false);
                 self.list.addSubview(&dot);
                 self.parts.push(Retained::into_super(dot));
@@ -16332,18 +14866,13 @@ impl PopupLayout<'_> {
                 if disclosure.is_none()
                     && let Some(rgb) = c.swatch
                 {
-                    let swatch = NSBox::initWithFrame(
-                        NSBox::alloc(mtm),
-                        NSRect::new(
+                    let swatch = filled_box(mtm, NSRect::new(
                             NSPoint::new(title_lead, y + ((row_h - 8.) / 2.).floor()),
                             NSSize::new(8., 8.),
-                        ),
-                    );
-                    swatch.setBoxType(NSBoxType::Custom);
+                        ), &native_color(rgb));
                     swatch.setBorderWidth(1.);
                     swatch.setBorderColor(&native_color(t.colors.separator));
                     swatch.setCornerRadius(4.);
-                    swatch.setFillColor(&native_color(rgb));
                     swatch.setAccessibilityElement(false);
                     self.list.addSubview(&swatch);
                     self.parts.push(Retained::into_super(swatch));
@@ -16456,18 +14985,10 @@ impl PopupLayout<'_> {
                     .list
                     .window()
                     .map_or(1., |window| window.backingScaleFactor().recip());
-                let line = NSBox::initWithFrame(
-                    NSBox::alloc(mtm),
-                    NSRect::new(
+                let line = filled_box(mtm, NSRect::new(
                         NSPoint::new(edge, y + padding),
                         NSSize::new((width - 2. * edge).max(0.), thickness),
-                    ),
-                );
-                line.setBoxType(NSBoxType::Custom);
-                line.setBorderWidth(0.);
-                line.setFillColor(
-                    &native_color(t.colors.separator).colorWithAlphaComponent(0.55),
-                );
+                    ), &native_color(t.colors.separator).colorWithAlphaComponent(0.55));
                 line.setAccessibilityElement(false);
                 self.list.addSubview(&line);
                 self.parts.push(Retained::into_super(line));
@@ -16585,16 +15106,10 @@ impl PopupLayout<'_> {
                 .list
                 .window()
                 .map_or(1., |window| window.backingScaleFactor().recip());
-            let line = NSBox::initWithFrame(
-                NSBox::alloc(mtm),
-                NSRect::new(
+            let line = filled_box(mtm, NSRect::new(
                     NSPoint::new(0., height - above),
                     NSSize::new(width, thickness),
-                ),
-            );
-            line.setBoxType(NSBoxType::Custom);
-            line.setBorderWidth(0.);
-            line.setFillColor(&native_color(t.colors.separator).colorWithAlphaComponent(0.55));
+                ), &native_color(t.colors.separator).colorWithAlphaComponent(0.55));
             line.setAccessibilityElement(false);
             body.addSubview(&line);
             self.parts.push(Retained::into_super(line));
@@ -16696,143 +15211,8 @@ fn popup_checked_offset(
     Some((height - frame.origin.y - frame.size.height + row_y + row_height as f64 / 2.) as f32)
 }
 
-/// Renders the same AppKit menu views against an opaque fallback material
-/// for review. The caller composites the bitmap over the panel capture at
-/// the returned screen-point frame. No Cocoa window or input is involved.
-#[doc(hidden)]
-pub fn capture_agent_picker(
-    t: &Tokens,
-    input: &serde_json::Value,
-    owner: crate::layout::Rect,
-    anchor: crate::layout::Rect,
-    query: &str,
-) -> Option<(Vec<u8>, crate::layout::Rect, Vec<String>)> {
-    use crate::layout::Rect;
-    let mtm = MainThreadMarker::new()?;
-    let kind = ComposerPicker::named(input["picker"].as_str());
-    let searchable = kind.is_none() || input["search"] == true;
-    let surface = Surface::Menu;
-    let available = if kind.is_some() { composer_picker_interior(owner) } else { owner };
-    let width = kind.map_or(t.metrics.field_menu_width, ComposerPicker::width).min(available.w);
-    let shape = popup_shape(t, surface);
-    let root = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
-    root.setBoxType(NSBoxType::Custom);
-    root.setCornerRadius(shape.radius as f64);
-    root.setBorderWidth(1.);
-    root.setBorderColor(&native_color(t.colors.separator));
-    root.setFillColor(&native_color(t.colors.floating));
-    root.setContentViewMargins(NSSize::ZERO);
-    let appearance = NSAppearance::appearanceNamed(unsafe {
-        if t.scheme == Scheme::Dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua }
-    })?;
-    root.setAppearance(Some(&appearance));
-    let body = root.contentView()?;
-    let (search, scroll, list) = popup_controls(
-        mtm,
-        &body,
-        t,
-        input["placeholder"].as_str().unwrap_or_default(),
-        surface,
-    );
-    if surface != Surface::Palette {
-        configure_threads_search_field(&search, t, kind == Some(ComposerPicker::Threads));
-    }
-    search.setHidden(!searchable);
-    search.setStringValue(&NSString::from_str(query));
-    let mut model = Picker {
-        choices: input["options"].as_array()?.iter().enumerate().map(|(i, o)| {
-            let mut c = Choice::new(o["label"].as_str().unwrap_or_default(), i.to_string())
-                .within(o["category"].as_str().unwrap_or_default())
-                .detail(o["detail"].as_str().unwrap_or_default());
-            c.checked = o["checked"].as_bool();
-            c.is_default = o["default"] == true;
-            c.informational = o["informational"] == true;
-            if o["icon"].as_str() == Some("plus") {
-                c.menu_icon = Some("plus");
-            }
-            if o["separatorAfter"] == true {
-                c.separator_after = true;
-            }
-            if o["deleteValue"].is_string() {
-                c.delete_command = Some(format!("delete:{i}"));
-            }
-            c
-        }).collect(),
-        ..Default::default()
-    };
-    let providers = kind == Some(ComposerPicker::Model) && input["providerSections"].is_object();
-    if providers {
-        for (choice, option) in model.choices.iter_mut().zip(input["options"].as_array()?) {
-            choice.provider = option["provider"].as_str().map(str::to_owned);
-        }
-        model.open_providers(serde_json::from_value(input["providerSections"].clone()).ok()?);
-        if let Some(id) = input["collapseProvider"].as_str() {
-            let index = model.choices.iter().position(|c| c.provider.as_deref() == Some(id))?;
-            model.toggle_provider(index, Some(false))?;
-        }
-    }
-    let (chosen, unlisted) = model.search_and_list(query.to_owned());
-    let mut cache = PopupLayoutCache::default();
-    let mut parts = vec![];
-    let mut rows = vec![];
-    let height = PopupLayout {
-        width: width as f64,
-        max_height: if providers {
-            model_picker_frame(owner, anchor, (width, t.metrics.field_menu_height)).h
-        } else {
-            t.metrics.field_menu_height.min(available.h)
-        },
-        composer: kind,
-        searchable,
-        tokens: t,
-        surface,
-        model: &model,
-        search: &search,
-        scroll: &scroll,
-        list: &list,
-        parts: &mut parts,
-        rows: &mut rows,
-        cache: &mut cache,
-        target: None,
-        shortcuts: &HashMap::new(),
-    }
-    .rebuild(&chosen, unlisted);
-    if input["verifyProviderStyle"] == true {
-        verify_provider_layout(t, &model, &rows, &parts);
-    }
-    root.setFrameSize(NSSize::new(width as f64, height));
-    root.layoutSubtreeIfNeeded();
-    reveal_popup_check(&model, &rows, &list, &scroll);
-    let clipped = model.choices.iter().filter(|row| !row.detail.is_empty()).filter(|row| {
-        parts.iter().filter_map(|p| p.downcast_ref::<NSTextField>())
-            .find(|f| f.stringValue().to_string() == row.detail)
-            .is_some_and(|f| {
-                let frame = f.frame();
-                let (_, required) = popup_description(&row.detail, t.text(pm_design::Text::Caption).size, t.colors.secondary, frame.size.width, mtm);
-                required > frame.size.height + 0.5
-            })
-    }).map(|row| row.detail.clone()).collect();
-    let rect = root.bounds();
-    let bitmap = root.bitmapImageRepForCachingDisplayInRect(rect)?;
-    appearance.performAsCurrentDrawingAppearance(&block2::StackBlock::new(|| {
-        root.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
-    }));
-    let png = unsafe {
-        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())
-    }?;
-    let h = height as f32;
-    let frame = if providers {
-        model_picker_frame(owner, anchor, (width, h))
-    } else if kind.is_some() {
-        composer_picker_frame(owner, anchor, (width, h), popup_checked_offset(&model, &rows, &scroll, height, shape.row))
-    } else {
-        // .18's unmeasured composer buttons used the palette's fallback.
-        Rect { x: owner.x + (owner.w - width) / 2., y: owner.y + owner.h - h - t.metrics.toolbar, w: width, h }
-    };
-    Some((unsafe { png.as_bytes_unchecked() }.to_vec(), frame, clipped))
-}
-
 /// Optional assertions for the window-free capture fixtures.
+#[cfg(any(debug_assertions, feature = "test-support"))]
 fn verify_provider_layout(t: &Tokens, model: &Picker, rows: &[PopupRow], parts: &[Retained<NSView>]) {
     let mut headers = Vec::new();
     let mut correct_label_colors = true;
@@ -17389,7 +15769,7 @@ impl Popup {
         // Only while the app is active, never over other apps (P-CHILD).
         gpui_macos::child_window::show(&self.window, true);
         self.focus_search();
-        animate_as(&self.window, true, true, &self.tokens, &mut self.spring);
+        fade(&self.window, true, &self.tokens);
         // Development builds: what an open costs (`PM_NATIVE_PALETTE_TRACE`).
         if cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_PALETTE_TRACE").is_some() {
             eprintln!(
@@ -17431,7 +15811,7 @@ impl Popup {
         }
         self.dismiss = None;
         gpui_macos::child_window::forget(&self.window);
-        let duration = animate_as(&self.window, false, true, &self.tokens, &mut self.spring);
+        let duration = fade(&self.window, false, &self.tokens);
         unsafe {
             let _: () = msg_send![&*self.window,performSelector:sel!(orderOut:),withObject:std::ptr::null::<AnyObject>(),afterDelay:duration];
         }
@@ -17549,40 +15929,17 @@ impl Popup {
 pub fn opens_in_place(command: &str) -> bool {
     command == "palette"
 }
-fn animate(
-    w: &NSWindow,
-    enter: bool,
-    t: &Tokens,
-    state: &mut Option<(std::time::Instant, pm_design::motion::Analytic)>,
-) -> f64 {
-    animate_as(w, enter, false, t, state)
-}
-/// `menu`: the command palette and pop-up menus. They fade in and out over
+/// The command palette and pop-up menus fade in and out over
 /// `motion.menu_fade`, eased, with no spring: there at once, as Spotlight
 /// and the system's menus, and never in the way of typing.
-fn animate_as(
-    w: &NSWindow,
-    enter: bool,
-    menu: bool,
-    t: &Tokens,
-    state: &mut Option<(std::time::Instant, pm_design::motion::Analytic)>,
-) -> f64 {
-    let duration = if menu {
-        t.motion.menu_fade
-    } else if t.accessibility.reduce_motion {
-        t.motion.reduced
-    } else if enter {
-        t.motion.enter
-    } else {
-        t.motion.exit
-    } * review_slow();
+fn fade(w: &NSWindow, enter: bool, t: &Tokens) -> f64 {
+    let duration = t.motion.menu_fade * review_slow();
     if let Some(v) = w.contentView() {
         v.setWantsLayer(true);
         if let Some(layer) = v.layer() {
             unsafe {
-                let p = layer.presentationLayer();
-                let from = p
-                    .as_ref()
+                let from = layer
+                    .presentationLayer()
                     .map_or(if enter { 0. } else { 1. }, |p| p.opacity() as f64);
                 let a: *mut AnyObject = msg_send![objc2::class!(CABasicAnimation),animationWithKeyPath:&*NSString::from_str("opacity")];
                 let f: *mut AnyObject = msg_send![objc2::class!(NSNumber),numberWithDouble:from];
@@ -17591,66 +15948,12 @@ fn animate_as(
                 let _: () = msg_send![a,setFromValue:f];
                 let _: () = msg_send![a,setToValue:to];
                 let _: () = msg_send![a,setDuration:duration];
-                if menu {
-                    let curve = NSString::from_str(if enter { "easeOut" } else { "easeIn" });
-                    let timing: *mut AnyObject =
-                        msg_send![objc2::class!(CAMediaTimingFunction),functionWithName:&*curve];
-                    let _: () = msg_send![a,setTimingFunction:timing];
-                    // No spring: a scale left from an earlier open goes too.
-                    let _: () = msg_send![&*layer,removeAnimationForKey:&*NSString::from_str("pm.shell.scale")];
-                }
+                let curve = NSString::from_str(if enter { "easeOut" } else { "easeIn" });
+                let timing: *mut AnyObject =
+                    msg_send![objc2::class!(CAMediaTimingFunction),functionWithName:&*curve];
+                let _: () = msg_send![a,setTimingFunction:timing];
                 layer.setOpacity(if enter { 1. } else { 0. });
                 let _: () = msg_send![&*layer,addAnimation:a,forKey:&*NSString::from_str("pm.shell.opacity")];
-                if enter && !menu && !t.accessibility.reduce_motion {
-                    let allocated: *mut AnyObject =
-                        msg_send![objc2::class!(CASpringAnimation), alloc];
-                    let spring: *mut AnyObject = msg_send![allocated,initWithPerceptualDuration:t.motion.enter,bounce:t.motion.bounce];
-                    let spring = Retained::<AnyObject>::from_raw(spring).unwrap();
-                    let key = NSString::from_str("transform.scale");
-                    let _: () = msg_send![&*spring,setKeyPath:&*key];
-                    let current: *mut AnyObject = p.as_ref().map_or(
-                        std::ptr::null_mut(),
-                        |p| msg_send![&**p,valueForKeyPath:&*key],
-                    );
-                    let from = if current.is_null() {
-                        let n: *mut AnyObject = msg_send![objc2::class!(NSNumber),numberWithDouble:t.motion.start_scale];
-                        n
-                    } else {
-                        current
-                    };
-                    let from_value: f64 = msg_send![from, doubleValue];
-                    let velocity = state.as_ref().map_or(0., |(start, spring)| {
-                        spring.sample(start.elapsed().as_secs_f64()).1
-                    });
-                    let delta = 1. - from_value;
-                    let normalized = if delta.abs() > f64::EPSILON {
-                        velocity / delta
-                    } else {
-                        0.
-                    };
-                    let _: () = msg_send![&*spring,setInitialVelocity:normalized];
-                    let mass: f64 = msg_send![&*spring, mass];
-                    let stiffness: f64 = msg_send![&*spring, stiffness];
-                    let damping: f64 = msg_send![&*spring, damping];
-                    *state = Some((
-                        std::time::Instant::now(),
-                        pm_design::motion::Analytic {
-                            from: from_value,
-                            velocity,
-                            target: 1.,
-                            mass,
-                            stiffness,
-                            damping,
-                        },
-                    ));
-                    let _: () = msg_send![&*spring,setFromValue:from];
-                    let to: *mut AnyObject = msg_send![objc2::class!(NSNumber),numberWithDouble:1.];
-                    let _: () = msg_send![&*spring,setToValue:to];
-                    let settling: f64 = msg_send![&*spring, settlingDuration];
-                    let _: () = msg_send![&*spring,setDuration:settling];
-                    let _: () = msg_send![&*spring,setSpeed:(1. / review_slow()) as f32];
-                    let _: () = msg_send![&*layer,addAnimation:&*spring,forKey:&*NSString::from_str("pm.shell.scale")];
-                }
             }
         }
     }

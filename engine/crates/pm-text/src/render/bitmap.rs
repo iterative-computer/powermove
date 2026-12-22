@@ -77,13 +77,6 @@ impl Bitmaps {
         Self::default()
     }
 
-    pub fn clear(&mut self) {
-        self.map.clear();
-        self.colr.clear();
-        #[cfg(all(target_os = "macos", feature = "canvas2d"))]
-        self.canvas.clear();
-    }
-
     /// The color bitmap of `glyph` for a run at `requested` device px,
     /// drawn at `size` device px, or `None` when the glyph has no bitmap at
     /// any strike. `size` is the size CoreText draws the glyph at: for
@@ -191,23 +184,6 @@ fn premultiply(mut img: Rgba8) -> Rgba8 {
         }
     }
     img
-}
-
-/// Apple Color Emoji's downward shift in whole device pixels for a run at
-/// `requested` px drawn at `size` px. From 20 px up it is `size / 8`
-/// rounded, halves down; below, Canvas2D shifts the (enlarged) glyph
-/// further, by the amounts measured at every size from 6 to 19 px
-/// (`fit-emoji`, two emoji, every pixel equal after the shift).
-/// Whether a face has color bitmap strikes (`sbix`, `CBDT`): glyphs Skia
-/// draws as color images. Monochrome `EBDT` strikes (Courier New) draw as
-/// masks.
-pub fn has_color_bitmaps(face: FaceRef<'_>) -> bool {
-    face.font().is_some_and(|f| {
-        matches!(
-            f.bitmap_strikes().format(),
-            Some(BitmapFormat::Sbix | BitmapFormat::Cbdt)
-        )
-    })
 }
 
 /// Whether a face is Apple Color Emoji (the `sbix` font Canvas2D shifts

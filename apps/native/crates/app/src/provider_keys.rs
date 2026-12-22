@@ -158,8 +158,6 @@ fn follow_loopback(url: &str) {
     }
 }
 
-// ---- The API key sheet ----
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     OpenAi,

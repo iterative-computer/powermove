@@ -8,7 +8,6 @@
 //   bun engine/crates/pm-expr/parity/run.ts [--fuzz N] [--seed S] [--math N]
 //       [--corpus DIR] [--no-corpus] [--keep] [--write-fixture]
 //
-// --write-fixture regenerates tests/fixtures/parity-{cases,expected}.jsonl from
 // public cases only (never corpus data). Private corpus cases are read from
 // ~/Library/Application Support/Powermove Engine Corpus/<newest> by default.
 

@@ -35,6 +35,36 @@ describe("Preact native host", () => {
       commits[1].ops.some((o) => o.op === "setProps" && o.patch.id === null),
     ).toBe(true);
   });
+  test("values inside words render as React does: 0 shows, null, false, true and undefined don't", async () => {
+    const { root, commits } = recorder();
+    let update!: (v: number) => void;
+    function Marked() {
+      const [count, set] = useState(0);
+      update = set;
+      return <text>Marked {count} clips</text>;
+    }
+    await root.render(<Marked />);
+    expect(root.host.root.textContent).toBe("Marked 0 clips");
+    expect(
+      commits[0].ops.some((o) => o.op === "setText" && o.text === "0"),
+    ).toBe(true);
+    update(1);
+    await root.flush();
+    expect(root.host.root.textContent).toBe("Marked 1 clips");
+    update(0);
+    await root.flush();
+    expect(root.host.root.textContent).toBe("Marked 0 clips");
+    await root.render(
+      <text>
+        a{null}
+        {false}
+        {undefined}
+        {true}b{0}
+        {0n}
+      </text>,
+    );
+    expect(root.host.root.textContent).toBe("ab00");
+  });
   test("keyed reorder retains native IDs and hooks", async () => {
     const { root, commits } = recorder();
     let update!: (v: number) => void;

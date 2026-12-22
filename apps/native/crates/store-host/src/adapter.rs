@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 pub struct StoreSession {
     pub data_store: DataStoreIdentity,
     pub release: String,
+    /// Who published the release it was admitted as.
+    pub publisher: String,
     pub revision: u64,
     pub grants: BTreeSet<Permission>,
 }
@@ -26,7 +28,7 @@ impl StoreSession {
         }
         state.data_store.webkit_uuid()?;
         let mut grants = BTreeSet::new();
-        for permission in &release.manifest.permissions {
+        for permission in &release.effective().permissions {
             if *permission == Permission::FullAccess {
                 return Err(Error::Invalid("full access requires trusted realm"));
             }
@@ -44,12 +46,16 @@ impl StoreSession {
         Ok(Self {
             data_store: state.data_store,
             release: release.release_id.clone(),
+            publisher: release.publisher.clone(),
             revision: state.revision,
             grants,
         })
     }
-    /// Re-check live installation, publisher decisions and release revision on
-    /// every call. Cached grants are presentation metadata, never authority.
+    /// Re-check the live installation and its decisions on every call. The
+    /// session holds while the install is the one it was admitted as (its data
+    /// store, release and publisher): any other state write leaves it standing,
+    /// and the grants are read again each time. Cached grants are presentation
+    /// metadata, never authority.
     pub fn authorize(
         &self,
         kernel: &impl StoreKernel,
@@ -59,9 +65,11 @@ impl StoreSession {
         let state = kernel
             .load(&self.data_store.extension)?
             .ok_or(Error::NotInstalled)?;
-        if state.revision != self.revision
-            || state.data_store != self.data_store
-            || state.active.as_ref().map(|r| &r.release_id) != Some(&self.release)
+        let active = state.active.as_ref();
+        if state.data_store != self.data_store
+            || state.data_status != DataStoreStatus::Active
+            || active.map(|r| &r.release_id) != Some(&self.release)
+            || active.map(|r| &r.publisher) != Some(&self.publisher)
         {
             return Err(Error::Stale);
         }

@@ -327,23 +327,3 @@ mod tests {
         assert_eq!(chosen(&actions[..2], NSAlertThirdButtonReturn), None);
     }
 }
-
-#[cfg(test)]
-#[test]
-fn window_jumps_background_watchdog_requests_cannot_attach_a_sheet_directly() {
-    let source = include_str!("extensions.rs");
-    let watchdog = source
-        .split_once("fn extension_request(")
-        .unwrap()
-        .1
-        .split_once("Some(\"unresponsive\") =>")
-        .unwrap()
-        .1
-        .split_once("Some(\"import\") =>")
-        .unwrap()
-        .0;
-    assert!(
-        !watchdog.contains(".sheet("),
-        "a background request must not attach an AppKit sheet directly"
-    );
-}

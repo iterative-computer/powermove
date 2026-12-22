@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { memo } from "../../src/memo";
 import { Fragment, type ComponentChildren } from "preact";
 import * as UI from "../../src/components";
@@ -15,8 +15,8 @@ import type {
   TimelineFrame,
   TrackRow,
 } from "./model";
-import { announcementText, type Announcement } from "./model";
-import { nativeEvent, type TimelineSession } from "./session";
+import { announcementText } from "./model";
+import { nativeEvent } from "./session";
 
 /** Sends an intent; the session's promise settles once the host applied it
  * (a caller may return nothing). */
@@ -156,14 +156,6 @@ function Disclosure({
       send={send}
       intent={{ type: "disclosure", id: row.id, open: !row.expanded }}
     />
-  );
-}
-/** Refused edits need visible feedback; confirmations do not. */
-function refusal(value: Announcement): boolean {
-  return (
-    value.kind === "keyCollision" ||
-    value.kind === "outsideComposition" ||
-    value.kind === "locked"
   );
 }
 /** One stable pill; the reserved close slot never changes the label width. */
@@ -1790,9 +1782,6 @@ const TimelineRow = memo(
     JSON.stringify(before.row) === JSON.stringify(after.row),
 );
 
-/** Provisional kit-only surface. Missing timeline recipes are explicit, neutral
- * placeholders, never substitute CSS/canvas implementations or new product UI.
- */
 /** Fork this function to describe the native strips. Evaluated on model changes. */
 export function clipStylesForModel(_frame: TimelineFrame): Record<string, ClipStyle> { return {}; }
 export function timecodeStyleForModel(_frame: TimelineFrame): TimecodeStyle { return {}; }
@@ -2002,7 +1991,7 @@ export function TimelinePanel({
                 )}
               </div>
             </div>
-            {f.announcement && refusal(f.announcement.value) && (
+            {f.announcement && (
               // A refused edit stays visible: a quiet capsule over the tracks,
               // also announced (role="status").
               <text
@@ -2039,26 +2028,9 @@ export function TimelinePanel({
               label={`${f.selection.count} ${f.selection.kind === "layers" ? "layers" : "keyframes"} selected`}
             />
           )}
-          {f.announcement && !refusal(f.announcement.value) && (
-            // Confirmations (marker added/removed) are spoken only.
-            <text
-              id="timeline:announcement"
-              role="status"
-              label={announcementText(f.announcement.value)}
-              metadata={{ sequence: f.announcement.sequence }}
-            />
-          )}
         </>
       )}
     </div>
   );
 }
 
-/** Session activation is explicit and awaited by the worker before mounting.
- * An unready session has no invented loading copy or fabricated empty project.
- */
-export function ConnectedTimeline({ session }: { session: TimelineSession }) {
-  const [frame, setFrame] = useState(session.frame);
-  useEffect(() => session.subscribe(setFrame), [session]);
-  return frame ? <TimelinePanel frame={frame} send={session.send} /> : null;
-}

@@ -2,11 +2,11 @@ import { Hono, type Context } from 'hono';
 import type { Env } from '../env';
 import { refusal, spendable } from '../billing/ledger';
 import { clientIp, consume } from '../abuse';
-import { AERO_BODY_BYTES, readJsonLimited } from '../body';
+import { AERO_BODY_BYTES, readJsonLimited, REQUEST_ID } from '../body';
 import { MODELS, modelById } from '../aero/catalogue';
 import type { CallStart } from '../aero/call';
 import { endpointFor } from '../aero/providers';
-import { pricingOf } from '../aero/pricing';
+import { priced, pricingOf } from '../aero/pricing';
 import { ChatRequest, UnsupportedRequest, invalidRequest, prepare } from '../aero/translate';
 import { V2Error } from '../v2-error';
 
@@ -24,24 +24,36 @@ async function cacheKey(c: Context<Env>, userId: string, request: ChatRequest): 
   return `pm-${(await sha256(`${userId}\n${opening}`)).slice(0, 40)}`;
 }
 
-const REQUEST_ID = /^[A-Za-z0-9._:-]{8,128}$/;
-
 export const aero = new Hono<Env>()
   // Aero (and only Aero) needs the pricing secret: without a usable one every Aero route answers 503 `misconfigured`.
   .use('*', async (c, next) => { pricingOf(c.env); await next(); })
   .get('/models', (c) => {
     if (!c.var.session) throw new V2Error(401, 'unauthorized');
+    const pricing = pricingOf(c.env);
     return c.json({
-      data: MODELS.map(model => ({ id: model.id, name: model.name, efforts: model.efforts, defaultEffort: model.defaultEffort, context: model.context, ...(model.default && { default: true }) })),
+      fxHistory: true,
+      data: MODELS.filter(model => priced(pricing, model)).map(model => ({ id: model.id, name: model.name, efforts: model.efforts, defaultEffort: model.defaultEffort, context: model.context, ...(model.default && { default: true }) })),
     });
   })
-  .post('/chat/completions', async (c) => {
+  .use('/chat/completions', async (c, next) => {
     const session = c.var.session;
     if (!session) throw new V2Error(401, 'unauthorized');
-    const userId = session.userId;
-    // Who, how often and whether the plan can pay come first; only then is the body read (capped) and parsed.
-    const edge = await c.env.RL_AERO?.limit({ key: clientIp(c) });
+    const key = c.req.method === 'GET' ? `resume:${clientIp(c)}` : clientIp(c);
+    const edge = await c.env.RL_AERO?.limit({ key });
     if (edge && !edge.success) throw new V2Error(429, 'rate_limited', 60);
+    await next();
+  })
+  .get('/chat/completions', async (c) => {
+    const requestId = c.req.header('X-Powermove-Request-Id');
+    const frame = c.req.header('X-Powermove-Frame');
+    if (!requestId || !REQUEST_ID.test(requestId) || !frame || !/^\d{1,8}$/.test(frame)) throw new V2Error(400, 'invalid_request');
+    const calls = c.env.AERO_CALLS;
+    if (!calls) throw new V2Error(503, 'inference_unavailable');
+    const key = `request:${c.var.session!.userId}:${requestId}`;
+    return calls.get(calls.idFromName(key)).fetch('https://aero-call/resume', { headers: { 'X-Powermove-Frame': frame }, signal: c.req.raw.signal });
+  })
+  .post('/chat/completions', async (c) => {
+    const userId = c.var.session!.userId;
     const rate = await consume(c.var.data.db, 'aero_user', userId);
     if (!rate.ok) throw new V2Error(429, 'rate_limited', rate.retryAfterSeconds);
     const { remainingNano, subscriptionId, period, refusal: empty } = await spendable(c.var.data.db, userId, pricingOf(c.env).creditNanoUsd);
@@ -50,11 +62,13 @@ export const aero = new Hono<Env>()
     const parsed = ChatRequest.safeParse(await readJsonLimited(c, AERO_BODY_BYTES));
     if (!parsed.success) throw invalidRequest(parsed.error);
     const request = parsed.data;
+    const recover = c.req.header('X-Powermove-Stream') === 'resume-v1';
+    if (!recover && request.messages.length > 2_000) throw new V2Error(400, 'invalid_request', undefined, 'schema');
     const model = modelById(request.model);
-    if (!model) throw new V2Error(400, 'unknown_model');
+    if (!model || !priced(pricingOf(c.env), model)) throw new V2Error(400, 'unknown_model');
     const thread = await cacheKey(c, userId, request);
     // Validated here so a bad request is a 400 before any call starts (the call's object prepares it again).
-    try { prepare(request, model, thread); } catch (error) {
+    try { prepare(request, model, thread, !recover); } catch (error) {
       if (error instanceof UnsupportedRequest) throw invalidRequest(error);
       throw error;
     }
@@ -70,13 +84,15 @@ export const aero = new Hono<Env>()
     const calls = c.env.AERO_CALLS;
     if (!calls) throw new V2Error(503, 'inference_unavailable');
     endpointFor(c.env, model.provider);
-    const start: CallStart = { request, userId, requestId, key, cacheKey: thread };
-    const response = await calls.get(calls.idFromName(key)).fetch('https://aero-call/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(start), signal: c.req.raw.signal });
-    if (!response.ok) return new Response(response.body, { status: response.status, headers: { 'content-type': 'application/json' } });
+    const start: CallStart = { request, userId, requestId, key, cacheKey: thread, recover };
+    const response = await calls.get(calls.idFromName(key)).fetch('https://aero-call/start', {
+      method: 'POST', headers: { 'content-type': 'application/json', ...(start.recover && { 'X-Powermove-Stream': 'resume-v1' }) },
+      body: JSON.stringify(start), signal: c.req.raw.signal,
+    });
+    if (!response.ok) return response;
     c.header('Content-Type', 'text/event-stream; charset=utf-8');
-    c.header('Cache-Control', 'no-cache, no-transform');
+    c.header('Cache-Control', 'private, no-store, no-transform');
     c.header('X-Accel-Buffering', 'no');
     c.header('X-Powermove-Request-Id', requestId);
     return c.body(response.body as ReadableStream);
   });
-

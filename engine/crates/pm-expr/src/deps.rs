@@ -25,10 +25,6 @@ impl ContextReads {
         ContextReads(0)
     }
 
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
     pub const fn contains(self, other: ContextReads) -> bool {
         self.0 & other.0 == other.0
     }
@@ -109,31 +105,4 @@ pub struct Dependencies {
     /// A host hook (`sample`, `motionPath`) read other layers' channels:
     /// any document change can change the result.
     pub document: bool,
-}
-
-impl Dependencies {
-    /// Whether the result can change with time alone (`t`, `time`, `T`,
-    /// `frame`, or `wiggle`). `fps` and the keyframed value are separate.
-    pub fn depends_on_time(&self) -> bool {
-        self.context
-            .intersects(ContextReads::LOCAL_TIME | ContextReads::TIME | ContextReads::FRAME)
-    }
-
-    /// Whether a change at `root.path` (the node there was replaced or
-    /// modified, so anything below it may differ) can change what this
-    /// evaluation saw: true when a recorded field lies at or below that path,
-    /// or, for the keyframed value, when the whole value changed and the
-    /// expression read `value`. A change to an array's length is a change at
-    /// the array's own path.
-    pub fn affected_by(&self, root: Root, path: &[Step]) -> bool {
-        if root == Root::Value && self.context.contains(ContextReads::VALUE) && path.is_empty() {
-            return true;
-        }
-        if self.document && root != Root::Value {
-            return true;
-        }
-        self.fields
-            .iter()
-            .any(|f| f.root == root && f.path.starts_with(path))
-    }
 }

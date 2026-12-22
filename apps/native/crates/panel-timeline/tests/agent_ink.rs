@@ -35,7 +35,7 @@ fn event(kind: Kind) -> Event {
     }
 }
 #[test]
-fn groups_sample_real_strip_label_and_key_then_resolve_together() {
+fn pending_preview_releases_strip_label_and_key_on_commit() {
     let t = Tokens::new(Scheme::Dark, Default::default());
     let scene = scene(&t);
     let frame = scene.prepare(fixture::viewport(&t), &t).unwrap();
@@ -57,11 +57,8 @@ fn groups_sample_real_strip_label_and_key_then_resolve_together() {
     assert_eq!(frame.ops, normal.ops);
     assert!(!ink.moving(1000));
     ink.commit(1, 1000);
-    let groups = ink.groups(&frame, &scene, &t, 1350);
-    assert_eq!(groups.len(), 1);
-    assert!((groups[0].resolve - 0.5).abs() < 0.01);
-    assert!(ink.groups(&frame, &scene, &t, 1700).is_empty());
-    assert!(!ink.moving(1700));
+    assert!(ink.groups(&frame, &scene, &t, 1000).is_empty());
+    assert!(!ink.moving(1000));
 }
 #[test]
 fn generations_never_move_or_shrink_and_coarse_stays_unreadable() {
@@ -77,25 +74,20 @@ fn generations_never_move_or_shrink_and_coarse_stays_unreadable() {
     }
 }
 #[test]
-fn reduced_motion_crossfades_only_and_stops_at_rest() {
-    let t = Tokens::new(
-        Scheme::Light,
-        Accessibility {
-            reduce_motion: true,
-            ..Default::default()
-        },
-    );
-    let scene = scene(&t);
-    let f = scene.prepare(fixture::viewport(&t), &t).unwrap();
-    let mut ink = AgentInk::default();
-    let mut e = event(Kind::Create);
-    e.committed = true;
-    ink.receive(e, 0);
-    let g = ink.groups(&f, &scene, &t, 80);
-    assert!(g.iter().all(|g| g.reduced));
-    assert!((g[0].resolve - 0.5).abs() < 0.01);
-    assert!(!ink.moving_with_motion(160, true));
-    assert!(ink.groups(&f, &scene, &t, 160).is_empty());
+fn committed_edits_are_visible_on_the_first_frame_in_both_motion_modes() {
+    for reduce_motion in [false, true] {
+        let t = Tokens::new(Scheme::Light, Accessibility { reduce_motion, ..Default::default() });
+        let scene = scene(&t);
+        let frame = scene.prepare(fixture::viewport(&t), &t).unwrap();
+        let mut ink = AgentInk::default();
+        for kind in [Kind::Create, Kind::Key] {
+            let mut e = event(kind);
+            e.committed = true;
+            ink.receive(e, 0);
+            assert!(ink.groups(&frame, &scene, &t, 0).is_empty());
+            assert!(!ink.moving(0));
+        }
+    }
 }
 #[test]
 fn native_group_planning_p95_stays_under_four_tenths_of_a_millisecond() {

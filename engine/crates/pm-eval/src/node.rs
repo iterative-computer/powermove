@@ -41,17 +41,6 @@ pub fn js_value_opt(node: Option<&Node>) -> JsValue {
     node.map_or(JsValue::Undefined, js_value)
 }
 
-/// `typeof node`.
-pub fn type_of(node: Option<&Node>) -> &'static str {
-    match node.map(Node::kind) {
-        None => "undefined",
-        Some(NodeKind::Null | NodeKind::Array(_) | NodeKind::Object(_)) => "object",
-        Some(NodeKind::Bool(_)) => "boolean",
-        Some(NodeKind::Number(_)) => "number",
-        Some(NodeKind::String(_)) => "string",
-    }
-}
-
 /// `!!node`.
 pub fn truthy(node: Option<&Node>) -> bool {
     match node.map(Node::kind) {
@@ -110,11 +99,6 @@ pub fn member<'a>(node: Option<&'a Node>, key: &str) -> Option<&'a Node> {
         NodeKind::Object(map) => map.get_bytes(key.as_bytes()),
         _ => None,
     }
-}
-
-/// `node?.[key]` for a literal key: [`member`], spelled for optional chains.
-pub fn opt<'a>(node: Option<&'a Node>, key: &str) -> Option<&'a Node> {
-    member(node, key)
 }
 
 /// `node[key]` for a literal key, throwing on `null` and `undefined`.

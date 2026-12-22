@@ -6,13 +6,13 @@ use serde_json::{Value, json};
 pub const KINDS: &[&str] = &[
     "goal",
     "constraint",
+    "fact",
     "decision",
     "rejected",
     "feedback",
     "open",
 ];
-pub const DISABLED: &str =
-    "Project memory is turned off for this project. The user can turn it on in Settings > Memory.";
+pub const DISABLED: &str = "Project memory is turned off for this project. The user can turn it on in Settings › Project › Use Project Memory.";
 fn standing(entry: &Value) -> bool {
     entry["kind"] == "goal" || entry["kind"] == "constraint"
 }

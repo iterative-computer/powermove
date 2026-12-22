@@ -1,8 +1,5 @@
 {
   "baseline": "07ed5fa17ee640659cb075f9cad1af2095011d60",
-  "source": "apps/desktop/src/main/agent-thread-monitor.ts",
-  "sourceSha256": "a3388120e33d4c51a95b6ad3edb78e83603136bfbe6cbdf80955bfff7e7f20ef",
-  "captureSha256": "ee8223dee1346fb32abbf11bd3c86ab64cf3b7f287e9c23702cfd2ba73629065",
   "operations": [
     {
       "at": 100,

@@ -12,7 +12,6 @@ use std::sync::Arc;
 use kurbo::{Affine, BezPath, Diagonal2, Join, Rect, Shape};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::TableProvider;
 use skrifa::{GlyphId, MetadataProvider};
 
 use crate::font::FaceInfo;
@@ -157,20 +156,6 @@ impl Outlines {
         Self::default()
     }
 
-    /// Drops every cached outline (fonts changed).
-    pub fn clear(&mut self) {
-        self.map.clear();
-        self.locations.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
     fn location(
         &mut self,
         face: FaceRef<'_>,
@@ -290,13 +275,6 @@ fn build(
         path: Arc::new(path),
         bounds,
     })
-}
-
-/// Units per em of a face (1000 when the `head` table is unreadable).
-pub fn units_per_em(face: FaceRef<'_>) -> f64 {
-    face.font()
-        .and_then(|f| f.head().ok().map(|h| f64::from(h.units_per_em())))
-        .unwrap_or(1000.0)
 }
 
 #[cfg(test)]

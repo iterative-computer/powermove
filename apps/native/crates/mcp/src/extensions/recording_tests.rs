@@ -1,6 +1,6 @@
 //! History observes agent publication, Undo and fork start; it never writes
 //! in an extension folder.
-use super::*;
+use super::{tests::extension, *};
 use pm_ext_history::Author;
 
 struct Host {
@@ -30,16 +30,6 @@ impl ExtensionHost for Host {
         Some(pm_ext_history::History::new(&self.root))
     }
 }
-fn extension(dir: &Path, id: &str, body: &str) {
-    fs::create_dir_all(dir.join(id)).unwrap();
-    fs::write(
-        dir.join(id).join("manifest.json"),
-        json!({"id":id,"name":id,"version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string(),
-    )
-    .unwrap();
-    fs::write(dir.join(id).join("index.tsx"), body).unwrap();
-}
-
 #[test]
 fn an_agent_publication_and_its_undo_are_recorded_as_who_made_them() {
     let dir = tempfile::tempdir().unwrap();

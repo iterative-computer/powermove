@@ -1,5 +1,3 @@
-//! Reused from pm-geom3d on integration 78294c4c9; retained locally so
-//! Studio can use its 512 MiB import budget without changing engine-owned code.
 //! `prepareModelImport`: a user-selected OBJ with its MTL and image files
 //! becomes one portable GLB. No sibling file is read implicitly and no URL
 //! from the model source is fetched.
@@ -12,60 +10,18 @@
 //! and each material group emits only its own vertices.
 
 use super::super::texture;
-use super::js;
-use super::loader::{self, Kind, Phong, TextureParams};
+use pm_geom3d::js;
 use pm_geom3d::model_import::glb::GlbWriter;
 use pm_geom3d::model_import::{Error, Result};
+use pm_geom3d::obj::loader::{self, Kind, Phong, TextureParams};
+use pm_geom3d::obj::{
+    Bundle, ImportFile, Prepared, Selection, bump_normal_map, export_normals, items, select,
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-/// A selected file: its name, MIME type (`File.type`, may be empty), and bytes.
-#[derive(Clone, Debug)]
-pub struct ImportFile {
-    pub name: String,
-    pub mime: String,
-    pub bytes: Vec<u8>,
-}
-
-/// What the import stores.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Prepared {
-    /// The model file as chosen (glTF, GLB, or a lone OBJ for a mesh layer).
-    Unchanged(usize),
-    /// The packed bundle, named after the OBJ with a `.glb` extension.
-    Glb { name: String, bytes: Vec<u8> },
-}
-
-const MAX_FILES: usize = 128;
-const MAX_TOTAL: usize = 512 * 1024 * 1024;
-
-fn err<T>(m: impl Into<String>) -> Result<T> {
-    Err(Error(m.into()))
-}
-
-fn ends_with_ci(name: &str, exts: &[&str]) -> bool {
-    let lower = name.to_ascii_lowercase();
-    exts.iter().any(|e| lower.ends_with(e))
-}
-
-/// `leaf(path)`: the lowercased last path segment, percent-decoded.
-fn leaf(path: &str) -> Result<String> {
-    let decoded = js::decode_uri_component(path).ok_or_else(|| Error("URI malformed".into()))?;
-    let decoded = decoded.replace('\\', "/");
-    Ok(decoded.rsplit('/').next().unwrap_or("").to_lowercase())
-}
-
-/// Blob.text(): UTF-8 with replacement, a leading BOM removed.
-fn text(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string()
-}
-
-fn is_image(f: &ImportFile) -> bool {
-    matches!(f.mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
-        || ends_with_ci(&f.name, &[".png", ".jpg", ".jpeg", ".webp"])
-}
+const MAX_MIB: usize = 512;
 
 /// A decoded texture image (RGBA8, EXIF orientation applied as an `<img>`
 /// applies it).
@@ -98,41 +54,7 @@ fn png(img: &image::RgbaImage) -> Vec<u8> {
 /// `bumpNormals(texture, strength)`: scalar bump to a tangent-space normal
 /// map, central differences with wrap-around, on the image as drawn.
 pub fn bump_normals(img: &image::RgbaImage, strength: f64) -> image::RgbaImage {
-    let src = texture::capped(img.clone());
-    let (w, h) = src.dimensions();
-    let (wi, hi) = (i64::from(w), i64::from(h));
-    let sample = |x: i64, y: i64| -> f64 {
-        let p = src.get_pixel(
-            (((x + wi) % wi) as u32).min(w - 1),
-            (((y + hi) % hi) as u32).min(h - 1),
-        );
-        (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 765.0
-    };
-    let mut out = image::RgbaImage::new(w, h);
-    for y in 0..hi {
-        for x in 0..wi {
-            let v = [
-                (sample(x - 1, y) - sample(x + 1, y)) * strength,
-                (sample(x, y - 1) - sample(x, y + 1)) * strength,
-                1.0,
-            ];
-            // Vector3.normalize(): divideScalar(length || 1) as a reciprocal multiply.
-            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            let s = 1.0 / if len == 0.0 || len.is_nan() { 1.0 } else { len };
-            let n = v.map(|c| c * s);
-            out.put_pixel(
-                x as u32,
-                y as u32,
-                image::Rgba([
-                    js::u8_clamp((n[0] * 0.5 + 0.5) * 255.0),
-                    js::u8_clamp((n[1] * 0.5 + 0.5) * 255.0),
-                    js::u8_clamp((n[2] * 0.5 + 0.5) * 255.0),
-                    255,
-                ]),
-            );
-        }
-    }
-    out
+    bump_normal_map(&texture::capped(img.clone()), strength)
 }
 
 /// GLTFExporter's view of a three.js texture.
@@ -312,100 +234,18 @@ impl Exporter<'_> {
     }
 }
 
-/// Float32BufferAttribute: f64 values stored as f32, `N` per item.
-fn items<const N: usize>(flat: &[f64]) -> Vec<[f32; N]> {
-    flat.chunks_exact(N)
-        .map(|c| std::array::from_fn(|i| c[i] as f32))
-        .collect()
-}
-
-/// GLTFExporter's normal check: when any normal is more than 0.0005 from
-/// unit length, every normal is normalized ((1, 0, 0) for zero).
-fn export_normals(normals: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
-    let len = |v: &[f32; 3]| {
-        let [x, y, z] = v.map(f64::from);
-        (x * x + y * y + z * z).sqrt()
-    };
-    if normals.iter().all(|v| (len(v) - 1.0).abs() <= 0.0005) {
-        return normals;
-    }
-    normals
-        .iter()
-        .map(|v| {
-            let d = v.map(f64::from);
-            if d == [0.0; 3] {
-                [1.0, 0.0, 0.0]
-            } else {
-                let l = len(v);
-                let s = 1.0 / if l == 0.0 || l.is_nan() { 1.0 } else { l };
-                d.map(|c| (c * s) as f32)
-            }
-        })
-        .collect()
-}
-
 /// `prepareModelImport(files)`.
 pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
-    if files.is_empty() || files.len() > MAX_FILES {
-        return err("Choose a model and its material/texture files");
-    }
-    if files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_TOTAL {
-        return err("Model files must be smaller than 512 MB in total");
-    }
-    let models: Vec<usize> = (0..files.len())
-        .filter(|&i| ends_with_ci(&files[i].name, &[".obj", ".glb", ".gltf"]))
-        .collect();
-    if models.len() != 1 {
-        return err("Choose one model at a time with its material and texture files");
-    }
-    let model = models[0];
-    if !ends_with_ci(&files[model].name, &[".obj"]) || files.len() == 1 {
-        return Ok(Prepared::Unchanged(model));
-    }
-    let source = text(&files[model].bytes);
-    // Validate geometry before allocating it.
-    super::parse_obj(&source).map_err(Error)?;
-    let mtls: Vec<&ImportFile> = files
-        .iter()
-        .filter(|f| ends_with_ci(&f.name, &[".mtl"]))
-        .collect();
-    if mtls.is_empty() {
-        return err("Include the OBJ material (.mtl) file with its textures");
-    }
-    let mut by_name: HashMap<String, usize> = HashMap::new();
-    for (i, f) in files.iter().enumerate() {
-        let key = leaf(&f.name)?;
-        if by_name.insert(key, i).is_some() {
-            return err(format!("Duplicate file name: {}", f.name));
-        }
-    }
-    let mtl_text = mtls
-        .iter()
-        .map(|f| text(&f.bytes))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let infos = loader::parse_mtl(&mtl_text);
-    // MaterialCreator.preload(): every material, every texture it names.
-    let mut phongs: Vec<Phong> = vec![];
-    let mut texture_files: HashMap<String, usize> = HashMap::new();
-    for (name, props) in &infos {
-        let p = loader::phong(name, Some(props));
-        for (_, t) in &p.maps {
-            let f = resolve(&t.url, files, &by_name)?;
-            texture_files.insert(t.url.clone(), f);
-        }
-        phongs.push(p);
-    }
-    let mut decoded = HashMap::new();
-    for &f in texture_files.values() {
-        if let std::collections::hash_map::Entry::Vacant(e) = decoded.entry(f) {
-            e.insert(
-                decode(&files[f].bytes)
-                    .ok_or_else(|| Error("A selected texture could not be decoded".into()))?,
-            );
-        }
-    }
-    let objects = loader::parse_obj(&source);
+    let Bundle {
+        model,
+        objects,
+        phongs,
+        texture_files,
+        decoded,
+    } = match select(files, MAX_MIB, decode)? {
+        Selection::Unchanged(index) => return Ok(Prepared::Unchanged(index)),
+        Selection::Bundle(bundle) => bundle,
+    };
     let create = |name: &str| -> Phong {
         phongs
             .iter()
@@ -589,8 +429,8 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
         );
     }
     let bytes = ex.w.finish(doc);
-    if bytes.len() > MAX_TOTAL {
-        return err("Converted OBJ exceeds 512 MB");
+    if bytes.len() > MAX_MIB * 1024 * 1024 {
+        return Err(Error("Converted OBJ exceeds 512 MB".into()));
     }
     let name = files[model].name.clone();
     let stem = &name[..name.len() - 4];
@@ -600,29 +440,11 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
     })
 }
 
-/// The URL modifier: texture references resolve only to selected images.
-fn resolve(url: &str, files: &[ImportFile], by_name: &HashMap<String, usize>) -> Result<usize> {
-    let lower = url.to_ascii_lowercase();
-    let scheme = lower
-        .find(':')
-        .is_some_and(|i| i > 0 && lower[..i].bytes().all(|b| b.is_ascii_lowercase()));
-    if url.starts_with("blob:") {
-        // A blob URL is passed through and fails to load.
-        return err("A selected texture could not be decoded");
-    }
-    if scheme || url.starts_with("//") {
-        return err("Model texture references must be selected local files");
-    }
-    match by_name.get(&leaf(url)?) {
-        Some(&i) if is_image(&files[i]) => Ok(i),
-        _ => err(format!("Select the missing texture file: {url}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_geom3d::model_import as gltf;
+    use pm_geom3d::gltf::{self, Wrap};
+    use pm_geom3d::model_import::json_of;
 
     fn file(name: &str, bytes: &[u8]) -> ImportFile {
         ImportFile {
@@ -714,22 +536,19 @@ mod tests {
             panic!("packed")
         };
         assert_eq!(name, "card.glb");
-        let json = gltf::json_of(&bytes).unwrap();
+        let json = json_of(&bytes).unwrap();
         assert!(json["images"][0].get("extras").is_none());
-        let (model, scene, facts) = gltf::import(&bytes).unwrap();
-        assert_eq!((facts.vertices, facts.triangles), (6, 2));
-        assert_eq!(scene.objects[0].name, "AuxScene");
-        let card = scene.objects.iter().find(|o| o.name == "Card").unwrap();
-        let m = gltf::material_facts(&model, card).unwrap();
-        assert_eq!(
-            (m.class, m.side, m.roughness),
-            ("MeshStandardMaterial", 2, Some(1.0))
-        );
-        assert_eq!(m.maps, vec![("map", 0)]);
+        let model = gltf::load(&bytes).unwrap();
+        assert_eq!((model.vertices, model.triangles), (6, 2));
+        assert!(model.objects.iter().any(|o| o.name == "Card"));
         let mat = &model.materials[0];
-        let t = mat.base_color_texture.as_ref().unwrap();
-        assert_eq!(t.transform.unwrap().offset, [0.25, 0.0]);
-        assert_eq!(model.textures[0].sampler.wrap_s, REPEAT);
+        assert_eq!(
+            (mat.kind, mat.double_sided, mat.roughness),
+            (gltf::MaterialType::Standard, true, 1.0)
+        );
+        let t = mat.map.as_ref().unwrap();
+        assert_eq!((t.texture, t.transform[6], t.transform[7]), (0, 0.25, 0.0));
+        assert_eq!(model.textures[0].sampler.wrap_s, Wrap::Repeat);
         // The image is stored flipped: blue (OBJ's bottom row) first.
         let img = image::load_from_memory(&model.images[0].bytes)
             .unwrap()
@@ -755,10 +574,10 @@ mod tests {
         let Prepared::Glb { bytes, .. } = out else {
             panic!("packed")
         };
-        let (model, _, _) = gltf::import(&bytes).unwrap();
+        let model = gltf::load(&bytes).unwrap();
         let mat = &model.materials[0];
-        assert!(mat.normal_texture.is_some() && mat.base_color_texture.is_none());
-        assert_eq!(model.textures[0].sampler.wrap_s, CLAMP);
+        assert!(mat.normal_map.is_some() && mat.map.is_none());
+        assert_eq!(model.textures[0].sampler.wrap_s, Wrap::Clamp);
         let img = image::load_from_memory(&model.images[0].bytes)
             .unwrap()
             .to_rgba8();
@@ -781,7 +600,7 @@ mod tests {
         let Prepared::Glb { bytes, .. } = out else {
             panic!("packed")
         };
-        let json = gltf::json_of(&bytes).unwrap();
+        let json = json_of(&bytes).unwrap();
         assert!(json["materials"][0].get("extras").is_none());
         assert!(json["images"][0].get("extras").is_none());
         let model = gltf::load(&bytes).unwrap();

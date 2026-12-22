@@ -77,14 +77,6 @@ impl FrameFit {
             Self::Centre => "Centre in Frame",
         }
     }
-    /// The word agents and settings use: `fit`, `fill`, `centre`.
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Fit => "fit",
-            Self::Fill => "fill",
-            Self::Centre => "centre",
-        }
-    }
     pub fn from_word(word: &str) -> Option<Self> {
         match word {
             "fit" | "frame" => Some(Self::Fit),

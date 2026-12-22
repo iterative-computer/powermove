@@ -3,6 +3,8 @@
 //! the old app's semantics (`editing.ts`, `anim.ts`, `temporal-ease.ts`,
 //! the timeline's dialogs).
 
+mod common;
+
 use pm_kernel::commands::keyframes::{
     CopiedKey, EaseSide, EaseSpec, HandleValue, Interpolation, KeyframeSpec, ReplaceKeyframes,
     TemporalEase,
@@ -24,7 +26,8 @@ const PROJECT: &str = r##"{
      "p": {"opacity": {"v": 100, "kf": [], "expr": null},
            "position.x": {"v": 0, "kf": [], "expr": null}}},
     {"id": "anim", "type": "shape", "name": "Animated", "from": 0, "dur": 4,
-     "p": {"opacity": {"v": 100, "kf": [
+     "p": {"scale.x": {"v": 100, "kf": [], "expr": null},
+           "opacity": {"v": 100, "kf": [
         {"t": 0, "v": 0, "i": "k1", "inInterp": "linear", "outInterp": "linear",
          "inEase": {"speed": 0, "influence": 33.333333333333336}, "outEase": {"speed": 0, "influence": 33.333333333333336},
          "autoBezier": false, "continuous": false},
@@ -322,7 +325,7 @@ fn the_old_refusals_apply() {
     assert_eq!(e.to_string(), "Layer “Locked” is locked");
     let e = refused(&mut s, set("s1", "nonsense", 1.0, 0.0), Origin::Interface);
     assert_eq!(e.to_string(), "Property “nonsense” was not found on “Box”");
-    // Hand-edit markers: preserved by default for everyone, always for
+    // Static hand edits: preserved by default for everyone, always for
     // extensions; humans and agents may explicitly overwrite.
     assert!(matches!(
         refused(
@@ -848,6 +851,191 @@ fn replace_keyframes_rebuilds_the_track() {
     assert_eq!(num(&layer(&s, "anim"), &["p", "opacity", "v"]), 90.0);
 }
 
+fn replace_keys(layer: &str, channel: &str, keys: Vec<KeyframeSpec>, replace: bool) -> Command {
+    kc(KeyframeCommand::Replace(Box::new(ReplaceKeyframes {
+        layer_id: layer.into(),
+        channel: channel.into(),
+        keyframes: keys,
+        replace,
+        expression: None,
+        preserve_hand_edits: true,
+        time: 0.,
+    })))
+}
+
+fn sample(keys: &[Value], time: f64) -> f64 {
+    let node = pm_model::Node::from_value(Value::Array(keys.to_vec()), 0);
+    pm_eval::keyframes::evaluate(
+        Some(&node),
+        time,
+        false,
+        &mut pm_eval::easing::SpringTables::new(),
+    )
+    .unwrap()
+    .as_number()
+    .unwrap()
+}
+
+#[test]
+fn custom_ease_survives_save_and_drives_the_segment() {
+    let mut s = store();
+    let mut start = KeyframeSpec::new(0., 180.);
+    start.ease = Some(EaseSpec::Curve([0.0734, 0.9938, 0.9279, 0.9828]));
+    let input = vec![start, KeyframeSpec::new(1.2, 154.5)];
+    s.execute(replace_keys("anim", "scale.x", input, true), Origin::Mcp)
+        .unwrap();
+    let check = |s: &DocumentStore| {
+        let k = keys(s, "anim", "scale.x");
+        let value = sample(&k, 0.16);
+        // The cubic reaches 49.94% at 0.16 s. A linear ramp gives 176.6.
+        assert!((value - 167.2646).abs() < 0.001, "scale at 0.16 s: {value}");
+        assert_eq!(at(&k[0], &["outInterp"]).as_str(), Some("bezier"));
+        assert_eq!(at(&k[1], &["inInterp"]).as_str(), Some("bezier"));
+        assert!((num(&k[0], &["outEase", "influence"]) - 7.34).abs() < 1e-6);
+        assert!((num(&k[1], &["inEase", "influence"]) - 7.21).abs() < 1e-6);
+    };
+    check(&s);
+    let dir = common::TempDir::new("custom-ease");
+    let path = dir.path("curve.pmv");
+    common::save_as(&mut s, &path).unwrap();
+    check(&common::open_store(&path));
+}
+
+#[test]
+fn custom_ease_uses_facing_handles_after_sorting_with_or_without_ids() {
+    for native in [false, true] {
+        let mut s = store();
+        let mut input: Vec<_> = [0., 10., 50., 20., 80., 0.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut key = KeyframeSpec::new(i as f64 * 0.5, v);
+                if native {
+                    key.id = Some(format!("custom-{i}"));
+                }
+                key
+            })
+            .collect();
+        input[0].ease = Some(EaseSpec::linear());
+        input[1].ease = Some(EaseSpec::Curve([0.2, 0.9, 0.75, 1.1]));
+        input[2].ease = Some(EaseSpec::Curve([0.4, 0.1, 0.9, 0.5]));
+        input[3].ease = Some(EaseSpec::Preset("easeInOut".into()));
+        input[4].hold = true;
+        input[4].ease = Some(EaseSpec::Curve([0.2, 0.7, 0.8, 0.9]));
+        input.reverse();
+        run(&mut s, replace_keys("anim", "opacity", input, true));
+        let k = keys(&s, "anim", "opacity");
+        assert_eq!(at(&k[1], &["inInterp"]).as_str(), Some("linear"));
+        assert_eq!(sample(&k, 0.25), 5.);
+        assert_eq!(num(&k[2], &["inEase", "influence"]), 25.);
+        assert_eq!(num(&k[2], &["outEase", "influence"]), 40.);
+        assert!((num(&k[2], &["inEase", "speed"]) + 32.).abs() < 1e-6);
+        assert!((num(&k[2], &["outEase", "speed"]) + 15.).abs() < 1e-6);
+        assert!((num(&k[3], &["inEase", "influence"]) - 10.).abs() < 1e-6);
+        assert_eq!(num(&k[3], &["outEase", "influence"]), 42.);
+        assert_eq!(at(&k[4], &["outInterp"]).as_str(), Some("hold"));
+        assert_eq!(sample(&k, 2.25), 80.);
+    }
+}
+
+#[test]
+fn agents_can_replace_merge_and_clear_keys_on_hand_edited_channels() {
+    for origin in [Origin::Agent, Origin::Mcp] {
+        let mut s = store();
+        assert!(matches!(
+            refused(
+                &mut s,
+                replace_keys("locked", "opacity", vec![], true),
+                origin
+            ),
+            CommandError::Locked { .. }
+        ));
+        let mut first = SetProperty::new("marked", "opacity", 5., 0.);
+        first.mode = KeyMode::Keyframe;
+        s.execute(PropertyCommand::Set(first).into(), origin)
+            .unwrap();
+        let edit = |time, value, replace| {
+            replace_keys(
+                "marked",
+                "opacity",
+                vec![KeyframeSpec::new(time, value)],
+                replace,
+            )
+        };
+        s.execute(edit(0., 10., true), origin).unwrap();
+        s.execute(edit(1., 90., false), origin).unwrap();
+        s.execute(set("marked", "opacity", 60., 1.), origin)
+            .unwrap();
+        let track = keys(&s, "marked", "opacity");
+        assert_eq!(track.len(), 2);
+        assert_eq!(num(&track[0], &["v"]), 10.);
+        assert_eq!(num(&track[1], &["v"]), 60.);
+        s.execute(replace_keys("marked", "opacity", vec![], true), origin)
+            .unwrap();
+        assert!(keys(&s, "marked", "opacity").is_empty());
+        assert!(matches!(
+            refused(&mut s, set("marked", "opacity", 1., 0.), origin),
+            CommandError::PreservedHandEdit { .. }
+        ));
+    }
+}
+
+#[test]
+fn custom_ease_merges_into_existing_keys_and_respects_hand_edits() {
+    let mut s = store();
+    let mut key = KeyframeSpec::new(0., 0.);
+    key.ease = Some(EaseSpec::Curve([0.2, 0.8, 0.75, 1.]));
+    let protected = replace_keys("marked", "opacity", vec![key.clone()], false);
+    assert!(matches!(
+        refused(&mut s, protected, Origin::Extension),
+        CommandError::PreservedHandEdit { .. }
+    ));
+    let merge = replace_keys("anim", "opacity", vec![key.clone()], false);
+    s.execute(merge, Origin::Mcp).unwrap();
+    let k = keys(&s, "anim", "opacity");
+    assert_eq!(at(&k[1], &["i"]).as_str(), Some("k2"));
+    assert_eq!(num(&k[1], &["inEase", "influence"]), 25.);
+    assert_eq!(at(&k[1], &["outInterp"]).as_str(), Some("linear"));
+
+    // A single keyed property update uses the same segment as a merge.
+    let mut other = store();
+    let mut edit = SetProperty::new("anim", "opacity", 0., 0.);
+    edit.ease = key.ease;
+    other
+        .execute(PropertyCommand::Set(edit.clone()).into(), Origin::Mcp)
+        .unwrap();
+    assert_eq!(keys(&other, "anim", "opacity"), k);
+    edit.time = 1.;
+    let error = refused(&mut other, PropertyCommand::Set(edit).into(), Origin::Mcp);
+    assert!(error.to_string().contains("following keyframe"));
+}
+
+#[test]
+fn custom_ease_respects_explicit_native_handles_and_snapped_replacements() {
+    let mut s = store();
+    let mut first = KeyframeSpec::new(0., 0.);
+    first.ease = Some(EaseSpec::Curve([0.1, 0.6, 0.8, 0.9]));
+    let mut end = KeyframeSpec::new(1., 100.);
+    end.temporal = Some(keys(&s, "anim", "opacity")[1].clone());
+    run(
+        &mut s,
+        replace_keys("anim", "opacity", vec![first.clone(), end], true),
+    );
+    let k = keys(&s, "anim", "opacity");
+    assert_eq!(num(&k[0], &["outEase", "influence"]), 10.);
+    assert_eq!(at(&k[1], &["inInterp"]).as_str(), Some("linear"));
+
+    let mut overwrite = KeyframeSpec::new(0.001, 10.);
+    overwrite.ease = Some(EaseSpec::linear());
+    let input = vec![first, overwrite, KeyframeSpec::new(1., 100.)];
+    run(&mut s, replace_keys("anim", "opacity", input, true));
+    let k = keys(&s, "anim", "opacity");
+    assert_eq!(k.len(), 2);
+    assert_eq!(at(&k[0], &["outInterp"]).as_str(), Some("linear"));
+    assert_eq!(at(&k[1], &["inInterp"]).as_str(), Some("linear"));
+    assert_eq!(sample(&k, 0.5), 55.);
+}
+
 #[test]
 fn native_replace_keeps_ids_and_refuses_duplicates() {
     let mut s = store();
@@ -1061,7 +1249,6 @@ fn unselected_playhead_key_and_layer_scoped_selection_stay_local() {
     assert_eq!(num(&k[1], &["v"]), 100.0);
 }
 
-#[test]
 /// The keyframe menu checks the ease the chosen keys have: every preset the
 /// menu offers reads back by name after Set Easing writes it (v1's
 /// `Ease.nameOf` of the handles), and a held key has none.

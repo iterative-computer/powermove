@@ -79,9 +79,12 @@ declare namespace pm {
   /** Help on a topic: "overview", "roadmap", a namespace ("effects", "timeline"…), or "effect:<id>". The same text as run_script types. */
   function help(topic?: string): string;
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids): each comes back as an image, and the result's `shown` names its label and the file it was written to, to open when images don't reach you. A script that fails still shows them. */
-  /** Never fails the script: past 16 images (or a frame not from pm.look/pm.media) the rest are left out, with a `warning` (logged too). */
+  /** Never fails the script: past 16 images (or a frame not from pm.look/pm.media) the rest are left out, with a `warning` (logged too). Where frames come four to a contact sheet (Claude, Aero), pm.watch's sheets count toward the 16. */
   function show(...frames: readonly FrameHandle[]): ShowResult;
-  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
+  /** Watch a span as a person does: its frames in time order, handed back with the script's result (each after a line with its time), and its sound. A model that hears gets the sound itself (16 kHz mono WAV after the frames, at most 120 s a watch); one that doesn't, or is handed only part of the span's sound, gets what was said (`transcript`: the clips' words where the mix plays them, read only for what they play, never waited on past 20 s) and where it holds speech, music and silence (`sound`). `heard` and `why` say what reached you. Use it to judge timing, motion, delivery and sound together; pm.look for a still you mean to compare. */
+  /** `of`: a clip (composition time: its own picture and sound as it plays there), a media file (source time), or "composition" (what the person sees and hears). Without `fps` it takes the fastest rate whose frames fit (a 9 s clip at 3 fps is 27 frames; a minute at 0.75 fps). At most 48 frames a watch (32 on 8 sheets where frames come four to a contact sheet, as on Claude and Aero, each cell stamped with its time) and 96 frames (48 on 12 sheets, which share pm.show's 16 images) and 240 s of sound a script; at most 10 minutes a watch, and 12 minutes of sound a conversation (then what was said). A file by path needs Project access. Stops with the script (Stop, its time). Never fails on sound or transcription: what it couldn't hear is said in `why` and `left`. */
+  function watch(of: MediaSource | "composition", options?: WatchOptions): Promise<Watch>;
+  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks. Transcription that fails (no speech model, the cloud refusing) skips them too, said in the verdict and `unchecked`; other failures are thrown rather than swallowed. */
   function review(options?: ReviewOptions): Promise<Review>;
   /** A video or audio clip (the same as pm.layers.isClip): `(await pm.layers.list()).filter(pm.isClip)`, or `pm.layers.list({ clips: true })`. */
   function isClip<L extends Layer>(layer: L): layer is L & ClipLayer;
@@ -91,7 +94,7 @@ declare namespace pm {
   function change<T>(label: string, fn: () => Promise<T> | T): Promise<T>;
   /** Run a named change block with a reason as an atomic sub-transaction; errors roll back only changes inside the block. */
   function change<T>(label: string, why: string, fn: () => Promise<T> | T): Promise<T>;
-  /** Live editor context: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. */
+  /** The editor as it is now: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. `asked`: where the person was as they sent their last message ({ playhead, selection, panel: the panel they last worked in }), null for a session no message started. */
   function context(): Promise<JsonObject>;
 
   /** Scratchpad for this project and agent run, kept across scripts, sessions and connections (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. A set never fails the script: what cannot be kept comes back as `{ ok: false, warning }` (logged too) and the edits stay. */
@@ -138,13 +141,13 @@ declare namespace pm {
   }
 
   namespace project {
-    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
+    /** The open composition, its size, rate, duration, playhead, selection and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
-    /** The project's memory notes: goal, rules, decisions (read). */
+    /** The project's memory, shared by every agent (Aero, Claude Code, Codex) and the person (Settings ▸ Project ▸ Notes): goal, rules, facts, decisions (read). Each run already gets it as PROJECT MEMORY; read this for older notes. */
     function memory(): Promise<ProjectMemory>;
-    /** Add, update or remove a memory entry: a lasting rule (constraint), a decision and why, a rejected idea, feedback, open work or the goal. */
+    /** Keep, update or remove a memory note, one plain sentence, for later turns of any agent: the goal, a lasting rule or preference (constraint), what footage shows or says and where its beats are, names and brand values (fact), a decision and why, a rejected idea, feedback, or open work. `{ operation: "update" | "remove", id }` fixes or drops a stale note. */
     function remember(entry: Omit<ToolArgs["project_memory"], "operation" | "limit"> & { operation?: "add" | "update" | "remove" }): Promise<JsonObject>;
     /** Settings ▸ Project in one place. get: the project's id and name and the open composition's settings. set: rename the project (name) and change the composition (size, rate, duration, background, work area, colour depth, audio gain/limit, shutter) — document edits, each set one Undo step; an unknown field is an error listing the valid ones. To show the person the Project Settings page, add { builtin: "projectSettings" } to pm.chrome.projectMenu or run the "projectSettings" command. */
     namespace settings {
@@ -316,7 +319,7 @@ declare namespace pm {
 
   // #topic properties
   namespace properties {
-    /** Set a property now (static) or as a keyframe at `time`. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Pass `preserveHandEdits: false` only after an explicit human steer asking to overwrite a hand-edited value. */
+    /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Keyframes on unlocked layers can be edited directly, including manually adjusted camera tracks. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
     /** Drive a property with an expression (null removes it). */
     function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
@@ -324,7 +327,7 @@ declare namespace pm {
 
   // #topic keyframes
   namespace keyframes {
-    /** Animate a property with keyframes at composition times: they replace (or with replace:false, merge into) its animation. Pass `preserveHandEdits: false` only after an explicit human steer. */
+    /** Animate a property with keyframes at composition times: they replace (or with replace:false, merge into) its animation. Edit existing tracks directly, including hand-edited keys. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, keys: readonly KeyframeInput[], options?: KeySetOpts): Promise<void>;
     /** Remove only provably redundant keyframes. */
     function simplify(layers?: readonly LayerId[]): Promise<SimplifyResult>;
@@ -566,16 +569,6 @@ declare namespace pm {
     function sheet(of: MediaSource | "composition", options?: SheetOpts): Promise<FrameHandle>;
     /** Decoded source frames of a clip or asset at up to 8 times. */
     function source(of: MediaSource, times: readonly Seconds[], options?: { quality?: "small" | "medium" | "large" }): Promise<FrameHandle[]>;
-  }
-
-  // #topic markers
-  namespace markers {
-    function list(): Promise<Marker[]>;
-    /** Not yet built: named sections (a marker with an end). */
-    const section: NotYetBuilt<"pm.markers.section: named sections, pm.markers.add(time, name, { end }) (w190 phase 3)">;
-    function add(time: Seconds, name?: string): Promise<void>;
-    /** Remove by position in pm.markers.list(). */
-    function remove(index: number): Promise<void>;
   }
 
   // #topic scene3d
@@ -861,6 +854,39 @@ declare namespace pm {
 /** One page of an oversized value: `value` is the value with the list named by `part` cut to its `items` (first and last position, of `of`); a dialogue read's page names its first and last word index (`words`). */
 interface StateSet { ok: boolean; /** kept whole beside the state (over 8 KB) */ byReference?: true; bytes?: number; /** why it was not kept (also logged); the script goes on */ warning?: string }
 interface ShowResult { shown: number; /** frames left out (past 16, or not a frame) */ dropped?: number; warning?: string }
+interface WatchOptions {
+  /** where it starts and ends (seconds: composition time for the composition and a clip, source time for media); default the whole of it */
+  start?: Seconds; end?: Seconds;
+  /** frames a second, at most 8 (default: the fastest that fits the cap) */
+  fps?: number;
+  /** a frame's width in pixels, 160–1536 (default 768 on the long side) */
+  width?: number;
+  /** listen too (default true); false hands back frames only */
+  sound?: boolean;
+}
+/** What a watch handed back: frames and sound reach you with the script's result; this is what the script reads. Times are `span.timeBase` seconds. */
+interface Watch {
+  /** the line it is known by: "IMG_6476.MOV 0:00–0:09 · 27 frames · with sound" */
+  watched: string;
+  of: { kind: "composition" | "clip" | "media"; id: string; name: string };
+  span: { start: Seconds; end: Seconds; timeBase: "composition" | "source" };
+  /** frames handed back and their times; fps and a frame's (a sheet cell's) size, null without frames */
+  frames: number; times: Seconds[]; fps: number | null; size: { width: number; height: number } | null;
+  /** one image a frame, or four frames to a contact sheet */
+  layout: "frames" | "sheets";
+  /** what reached you of its sound: the sound itself, what was said, or nothing; `why` says why */
+  heard: "sound" | "transcript" | "nothing"; why: string;
+  /** what was said in the span (also beside the sound when it was already transcribed) */
+  transcript: { start: Seconds; end: Seconds; text: string; speaker?: number }[];
+  /** why the transcript is empty or partial (still being read, no speech heard, transcription failed) */
+  transcriptNote?: string;
+  /** where it holds speech, music and silence ([start, end]) and how loud it is; null when it wasn't listened to */
+  sound: { speech: [Seconds, Seconds][]; music: [Seconds, Seconds][]; silence: [Seconds, Seconds][]; loudness: { integratedLufs: number | null; peakDb: number | null }; notes?: string[] } | null;
+  /** the sound handed back, when `heard` is "sound" */
+  audio?: { seconds: Seconds; rate: number; format: "wav" };
+  /** what was left out and why (a cap, a file with no picture) */
+  left?: string[];
+}
 interface ResultPage<T = Json> { page: number; pages: number; part?: string; items?: [number, number]; of?: number; words?: [number, number]; value: T }
 /** A frame to look at: pm.show(frame) hands it back with the script's result. */
 type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };
@@ -915,6 +941,8 @@ interface Review {
   verdict: string;
   /** What blocks: the joins ranked blocking (joinRanks.blocking: a join with a blocking finding at it is one) plus blocking findings at no join. A review of some joins (`joins`) counts only those. */
   blocking: number;
+  /** What this review couldn't check, and why (transcription failed: cuts inside words and the joins went unchecked). */
+  unchecked?: string[];
   /** With `joins`: how many joins were reviewed, and findings away from them (not counted in the totals; listed in `outside`). */
   scope?: { joins: number; heard: number; outside: number; outsideBlocking?: number; note?: string };
   outside?: { kind: string; rank: string; time: Seconds | null; message: string }[];
@@ -954,10 +982,11 @@ interface ProjectState {
   composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
   /** Set when the open composition changed since this session's last read (the person opened another tab, or a command did): which one it was and which it is now, in words. null otherwise. The script's result says it too. */
   compositionChanged: string | null;
+  /** The person's playhead as they sent their message; a script's transport.seek moves it for this session only. */
   playhead: Seconds;
+  /** The layers they had selected as they sent it. */
   selection: LayerId[];
   layerCount: number;
-  markers: Marker[];
 }
 interface ProjectCheck {
   ok: boolean;
@@ -1036,7 +1065,7 @@ interface TransitionInfo { id: TransitionId; label: string; description: string;
 interface PresetInfo { kind: "caption" | "ease"; id: string; description: string }
 interface HouseStyles { project: CaptionPreset | CaptionStyle | null; user: CaptionPreset | CaptionStyle | null; uses: "project" | "user" | null }
 interface HouseStyleSaved { kind: "caption"; scope: "user" | "project"; style: CaptionPreset | CaptionStyle | null }
-/** A keyframe at a composition time (pm converts it to the layer's own time). */
+/** A keyframe at a composition time (pm converts it to the layer's own time). A four-number ease shapes the segment from this key to the next. */
 interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?: Ease; hold?: boolean }
 /** A time remap key: at composition `time` the clip shows its media at `source` seconds; `ease` shapes the speed into the next key. */
 interface RemapKey { time: Seconds; source: Seconds; ease?: Ease }
@@ -1509,7 +1538,6 @@ interface WordsOptions { start?: Seconds; end?: Seconds; dialogue?: boolean }
 /** A cut made by hand: `at` is where the later piece begins; `clip` picks that piece when several begin there. */
 interface HandCut { at: Seconds; kind: CutKind; reason: string; words?: string; check?: "unsure" | "creative"; clip?: LayerId }
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
-interface Marker { time: Seconds; name: string }
 /** A finished export: `path` is the file written (in the project's export folder, named by `name`; `replace: true` overwrites an earlier file of that name). There is no option to write elsewhere: copy the file from `path`. */
 interface ExportResult { status: "done" | "running" | "failed" | string; /** the exported file, absolute; null until done */ path: string | null; projectId?: string; width?: number; height?: number; fps?: number; /** what the person would be told about the export */ notes?: string[]; /** burned-in captions read back from the written file (on-device text recognition at up to 6 cues): ok false means captions the project shows are missing from the file or cut off; each finding is blocking */ captions?: { ok: boolean; checked: number; seen: number; findings: { kind: "caption-missing" | "caption-cut-off"; rank: "blocking"; message: string; time: Seconds; expected: string; read: string }[] }; jobId?: string; /** what the file is: its codec ("H.264", "HEVC 10-bit", "ProRes …"), size (bytes, megabytes), length (seconds) and mean data rate (megabits a second) */ codec?: string; bytes?: number; megabytes?: number; seconds?: Seconds; bitrateMbps?: number; [key: string]: Json | undefined }
 type ToolbarStyle = "unified" | "unifiedCompact" | "expanded" | "preference" | "automatic";
@@ -1844,7 +1872,7 @@ interface KeyBinding { command: string; args: Json[]; keys: string[]; preset: st
 interface Presented { presented: PresentLog; result: JsonObject }
 
 // #topic commands-raw
-/** Co-edit protection option accepted by edit commands: defaults to true (protects user hand-edited / user-owned values). Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */
+/** Co-edit protection option accepted by edit commands: defaults to true for static hand edits and live co-edit conflicts. Prior hand edits do not block keyframes. Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */
 interface HandEditOption { preserveHandEdits?: boolean }
 /** The typed edit commands pm.edit applies (each pm function above is one of these). Times are composition seconds. */
 type Command = HandEditOption & (
@@ -1868,8 +1896,6 @@ type Command = HandEditOption & (
   | { type: "remove_effect"; target: LayerId; effect: EffectInstanceId }
   | { type: "set_effect"; target: LayerId; effect: EffectInstanceId; patch: { enabled?: boolean; open?: boolean; index?: number } }
   | { [T in TransitionId]: { type: "set_transition"; layer: LayerId; edge: "in" | "out"; pairedWith?: LayerId; offset?: Seconds; transition: { type: T; dur?: Seconds; p?: TransitionParams[T] } | null } }[TransitionId]
-  | { type: "add_marker"; id?: string; time?: Seconds; name?: string }
-  | { type: "remove_marker"; index: number }
   | { type: "add_composition"; id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
   | { type: "duplicate_composition"; target: CompositionId; id?: string }
   | { type: "rename_composition"; target: CompositionId; name: string }

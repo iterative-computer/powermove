@@ -58,11 +58,6 @@ pub enum ImportError {
 
 pub type Result<T, E = ImportError> = std::result::Result<T, E>;
 
-/// Features a device needs for decode import.
-pub fn required_features() -> wgpu::Features {
-    wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
-}
-
 fn plane_formats(f: PlaneFormat) -> (MTLPixelFormat, wgpu::TextureFormat) {
     match f {
         PlaneFormat::R8 => (MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm),
@@ -738,20 +733,6 @@ impl DecodeImporter {
     pub fn release_free(&self) {
         self.free.lock().unwrap().clear();
         self.flush_cache();
-    }
-
-    /// Bytes of the normalization textures kept for reuse. For tests and
-    /// diagnostics.
-    pub fn free_bytes(&self) -> u64 {
-        self.free
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|t| {
-                let bpp = t.format().block_copy_size(None).unwrap_or(0) as u64;
-                t.width() as u64 * t.height() as u64 * bpp
-            })
-            .sum()
     }
 }
 

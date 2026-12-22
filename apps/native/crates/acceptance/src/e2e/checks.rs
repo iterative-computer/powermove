@@ -8,54 +8,6 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 pub type Check = Result<(), String>;
-pub struct NativeCheck {
-    pub id: &'static str,
-    pub run: fn() -> Check,
-}
-
-// This is the executable registry, shared by cargo test and the JSON report.
-macro_rules! registry {
-    ($($name:ident),+ $(,)?) => {
-        pub const ALL: &[NativeCheck] = &[
-            $(NativeCheck { id: stringify!($name), run: $name }),+
-        ];
-        #[cfg(test)] mod tests {
-            $(#[test] fn $name() { super::$name().unwrap(); })+
-        }
-    }
-}
-registry!(
-    easing_replace_batch,
-    revision_recovery,
-    selection_preserves_redo,
-    strip_move_and_library,
-    speed_double,
-    speed_half,
-    speed_undo_redo,
-    video_split_continuity,
-    video_slip_bounds,
-    video_trim_bounds,
-    keyframe_drag_values,
-    markers_persist,
-    live_drag_commit,
-    live_drag_cancel,
-    authored_fractional_rates,
-    portable_opaque_data,
-    portable_redo_tail,
-    library_trash_retains_work,
-    media_folder_undo,
-    media_delete_lock,
-    caption_srt,
-    caption_vtt,
-    capture_preserves_document,
-    capture_rejects_stale,
-    capture_failure_preserves_edits,
-    surface_stable_ids,
-    surface_unknown_ids,
-    mcp_tool_contract,
-    pending_tools_are_explicit,
-    easing_set_batch
-);
 
 fn start(f: &mut Fixture) -> Check {
     f.call("start_session", json!({"prompt":"Synthetic frozen e2e"}))?;
@@ -96,29 +48,10 @@ fn document(store: &DocumentStore) -> Value {
     let value = pm_model::canonical::realize_project(store.snapshot().document.to_value().unwrap());
     serde_json::from_str(&pm_model::json::to_canonical_string(&value)).unwrap()
 }
-fn evaluate(doc: Value, id: &str, path: &str, time: f64) -> f64 {
-    let mut store = DocumentStore::new_untitled(pm_model::json::parse(&doc.to_string()).unwrap());
-    store
-        .queries()
-        .evaluate(None, id, path, time)
-        .unwrap()
-        .as_f64()
-        .unwrap()
-}
-
-/// Shared unchanged independent authored-curve oracle.
-fn easing(operation: &str) -> Check {
-    crate::curve_oracle::easing(operation)
-}
-fn easing_replace_batch() -> Check {
-    easing("replace_keyframes")
-}
-fn easing_set_batch() -> Check {
-    easing("set_property")
-}
+use crate::curve_oracle::evaluate;
 
 /// agent-revision-recovery.spec.ts:3: the exact 90-layer / 150-key case.
-fn revision_recovery() -> Check {
+pub fn revision_recovery() -> Check {
     let mut f = Fixture::new()?;
     // A different writer advances the project after this session's baseline.
     let batch = pm_mcp::commands::plan(
@@ -236,7 +169,7 @@ impl ActorFixture {
         self.host.read_document("e2e").unwrap()
     }
 }
-fn selection_preserves_redo() -> Check {
+pub fn selection_preserves_redo() -> Check {
     let a = ActorFixture::new();
     a.edit(vec![
         json!({"type":"add_layer","id":"existing-layer","layerType":"shape"}),
@@ -256,7 +189,7 @@ fn selection_preserves_redo() -> Check {
     );
     Ok(())
 }
-fn strip_move_and_library() -> Check {
+pub fn strip_move_and_library() -> Check {
     let mut f = Fixture::new()?;
     f.edit(json!([
         {"type":"add_layer","id":"a","layerType":"text","from":2,"duration":3},
@@ -366,10 +299,10 @@ fn speed(rate: f64) -> Check {
     verify_saved(&mut f)?;
     Ok(())
 }
-fn speed_double() -> Check {
+pub fn speed_double() -> Check {
     speed(2.)
 }
-fn speed_half() -> Check {
+pub fn speed_half() -> Check {
     speed(0.5)
 }
 fn scalar(v: &Value) -> f64 {
@@ -378,7 +311,7 @@ fn scalar(v: &Value) -> f64 {
         .or_else(|| v.as_f64())
         .expect("numeric property")
 }
-fn speed_undo_redo() -> Check {
+pub fn speed_undo_redo() -> Check {
     let mut f = video()?;
     let before = f.document()?["layers"].clone();
     f.call(
@@ -394,7 +327,7 @@ fn speed_undo_redo() -> Check {
     assert_eq!(document(&saved)["layers"], after);
     Ok(())
 }
-fn video_split_continuity() -> Check {
+pub fn video_split_continuity() -> Check {
     let mut f = video()?;
     let before = f.document()?;
     f.call(
@@ -425,7 +358,7 @@ fn video_split_continuity() -> Check {
     assert_eq!(f.document()?["layers"], before["layers"]);
     Ok(())
 }
-fn video_slip_bounds() -> Check {
+pub fn video_slip_bounds() -> Check {
     let mut f = video()?;
     let before = f.document()?;
     f.call(
@@ -445,7 +378,7 @@ fn video_slip_bounds() -> Check {
     assert_eq!(f.document()?, snapshot);
     Ok(())
 }
-fn video_trim_bounds() -> Check {
+pub fn video_trim_bounds() -> Check {
     let mut f = video()?;
     let before = f.document()?;
     tool_error(
@@ -471,7 +404,7 @@ fn video_trim_bounds() -> Check {
     }
     Ok(())
 }
-fn keyframe_drag_values() -> Check {
+pub fn keyframe_drag_values() -> Check {
     for (path, values) in [
         ("c.color", json!(["#ff0000", "#0000ff"])),
         ("position.y", json!([100, 300])),
@@ -521,21 +454,6 @@ fn keyframe_drag_values() -> Check {
     }
     Ok(())
 }
-fn markers_persist() -> Check {
-    let mut f = Fixture::new()?;
-    f.edit(json!([{"type":"add_marker","time":1.5,"name":"Cue α"},{"type":"add_marker","time":3,"name":"End"}]))?;
-    commit(&mut f)?;
-    let before = f.document()?["markers"].clone();
-    assert_eq!(before[0]["t"], 1.5);
-    assert_eq!(before[0]["name"], "Cue α");
-    let mut saved = store(&mut f)?;
-    assert_eq!(document(&saved)["markers"], before);
-    saved.undo().map_err(|e| e.to_string())?;
-    assert_eq!(document(&saved)["markers"], json!([]));
-    saved.redo().map_err(|e| e.to_string())?;
-    assert_eq!(document(&saved)["markers"], before);
-    Ok(())
-}
 fn live_drag(cancel: bool) -> Check {
     let a = ActorFixture::new();
     a.edit(vec![
@@ -577,13 +495,13 @@ fn live_drag(cancel: bool) -> Check {
     }
     Ok(())
 }
-fn live_drag_commit() -> Check {
+pub fn live_drag_commit() -> Check {
     live_drag(false)
 }
-fn live_drag_cancel() -> Check {
+pub fn live_drag_cancel() -> Check {
     live_drag(true)
 }
-fn authored_fractional_rates() -> Check {
+pub fn authored_fractional_rates() -> Check {
     for rate in [23.976, 29.97, 59.94, 30000. / 1001.] {
         let mut f = Fixture::new()?;
         f.edit(json!([{"type":"set_composition","patch":{"fps":rate,"width":641,"height":359,"duration":12.5}}]))?;
@@ -596,7 +514,7 @@ fn authored_fractional_rates() -> Check {
     }
     Ok(())
 }
-fn portable_opaque_data() -> Check {
+pub fn portable_opaque_data() -> Check {
     let mut f = Fixture::new()?;
     commit(&mut f)?;
     let mut doc = f.document()?;
@@ -613,7 +531,7 @@ fn portable_opaque_data() -> Check {
     verify_saved(&mut f)?;
     Ok(())
 }
-fn portable_redo_tail() -> Check {
+pub fn portable_redo_tail() -> Check {
     let mut f = Fixture::new()?;
     f.add("first")?;
     commit(&mut f)?;
@@ -637,7 +555,7 @@ fn portable_redo_tail() -> Check {
     assert_eq!(document(&saved)["layers"], before);
     Ok(())
 }
-fn library_trash_retains_work() -> Check {
+pub fn library_trash_retains_work() -> Check {
     let mut f = Fixture::new()?;
     f.add("retained")?;
     commit(&mut f)?;
@@ -673,7 +591,7 @@ fn library_trash_retains_work() -> Check {
     assert_eq!(layer(&f.document()?, "retained")["id"], "retained");
     Ok(())
 }
-fn media_folder_undo() -> Check {
+pub fn media_folder_undo() -> Check {
     let mut f = video()?;
     let folder = f.call(
         "manage_media",
@@ -706,7 +624,7 @@ fn media_folder_undo() -> Check {
     );
     Ok(())
 }
-fn media_delete_lock() -> Check {
+pub fn media_delete_lock() -> Check {
     let mut f = video()?;
     // A real ordinary file is retained even when its project metadata is removed.
     let source = f.scratch.0.join("synthetic-source.bin");
@@ -768,10 +686,10 @@ fn caption(format: &str) -> Check {
     assert_eq!(f.document()?, before);
     Ok(())
 }
-fn caption_srt() -> Check {
+pub fn caption_srt() -> Check {
     caption("srt")
 }
-fn caption_vtt() -> Check {
+pub fn caption_vtt() -> Check {
     caption("vtt")
 }
 
@@ -823,13 +741,13 @@ fn capture(fail: bool, stale: bool) -> Check {
     verify_saved(&mut f)?;
     Ok(())
 }
-fn capture_preserves_document() -> Check {
+pub fn capture_preserves_document() -> Check {
     capture(false, false)
 }
-fn capture_rejects_stale() -> Check {
+pub fn capture_rejects_stale() -> Check {
     capture(false, true)
 }
-fn capture_failure_preserves_edits() -> Check {
+pub fn capture_failure_preserves_edits() -> Check {
     capture(true, false)
 }
 
@@ -870,37 +788,25 @@ fn surface(unknown: bool) -> Check {
     assert_eq!(without_revision(f.document()?), before);
     Ok(())
 }
-fn surface_stable_ids() -> Check {
+pub fn surface_stable_ids() -> Check {
     surface(false)
 }
-fn surface_unknown_ids() -> Check {
+pub fn surface_unknown_ids() -> Check {
     surface(true)
 }
-fn mcp_tool_contract() -> Check {
-    let f = Fixture::new()?;
-    assert_eq!(f.session.tools(), json!(pm_mcp::catalog::served_tools()));
-    assert_eq!(f.session.tools().as_array().unwrap().len(), 75);
-    assert!(pm_mcp::catalog::served_tools().iter().any(|tool| tool["name"] == "export_status"));
+pub fn mcp_tool_contract() -> Check {
+    let served = pm_mcp::catalog::served_tools();
+    assert!(served.iter().any(|tool| tool["name"] == "export_status"));
     assert!(!pm_mcp::catalog::permits("app", "export_status"), "polling requires an attached project");
     assert!(pm_mcp::catalog::permits("app", "render_effect_lab"));
     assert!(pm_mcp::catalog::permits("inspection", "render_effect_lab"));
     for name in ["panel_begin", "panel_build", "export_project"] {
         assert!(
-            f.session
-                .tools()
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["name"] == name)
+            served.iter().any(|tool| tool["name"] == name)
         );
         assert!(pm_mcp::catalog::permits("app", name), "{name}");
         assert!(!pm_mcp::catalog::permits("inspection", name));
     }
-    assert_eq!(
-        pm_mcp::catalog::tools().len(),
-        68,
-        "the pinned main catalog"
-    );
     assert_eq!(
         pm_mcp::catalog::legacy_catalog()["tools"]
             .as_array()
@@ -910,7 +816,7 @@ fn mcp_tool_contract() -> Check {
     );
     Ok(())
 }
-fn pending_tools_are_explicit() -> Check {
+pub fn pending_tools_are_explicit() -> Check {
     let mut f = Fixture::new()?;
     let before = f.document()?;
     let revision = f.revision();

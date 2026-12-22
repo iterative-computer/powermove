@@ -1846,8 +1846,12 @@ fn return_edits_the_selected_text_and_undo_reverts_it(cx: &mut TestAppContext) {
         &project_of("text").replace(r#""d":{"w":100,"h":100}"#, r#""d":{"text":"Hi"}"#),
     );
     let surface = s.surface.clone();
-    surface.update_in(&mut s.vcx, |g, window, cx| {
-        assert!(g.edit_selected_text(window, cx))
+    s.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(
+            surface.clone(),
+            window,
+            cx
+        ))
     });
     let recorder = s.recorder.clone();
     settle(cx, move |_| recorder.input.borrow().is_some());
@@ -3926,7 +3930,7 @@ fn fly_needs_a_3d_composition(cx: &mut TestAppContext) {
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
 }
 
-// ── Blender's default 3D navigation ─────────────────────────────────────
+// Blender's default 3D navigation
 fn in_3d(s: &mut Stage, cx: &mut TestAppContext) {
     s.surface
         .update(&mut s.vcx, |g, cx| g.studio_setting("look", "free", cx));
@@ -4545,12 +4549,12 @@ fn gradient_stop_double_click_opens_anchored_picker_and_edits_rgba(cx: &mut Test
     let anchor = s.point_of(at);
     assert!(f32::from(b.origin.y - anchor.y).abs() < 170.);
     let picker = s.surface.read_with(&s.vcx, |g,_|g.effect_colour_entity()).expect("shared picker");
-    picker.update(&mut s.vcx, |p,cx| p.edit_rgba([1.,0.,0.5,1.],cx));
+    picker.update(&mut s.vcx, |p,cx| p.set(crate::colour_model::Color([1.,0.,0.5,1.]),cx));
     let g=s.surface.clone(); settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));
     assert_eq!(stop_values(&s)[1].color,[1.,0.,0.5,1.]);
     // A playhead publication cannot retarget the ongoing colour gesture.
     s.recorder.time.set(Some(1.));
-    picker.update(&mut s.vcx, |p,cx|p.edit_rgba([1.,0.,0.5,0.25],cx));
+    picker.update(&mut s.vcx, |p,cx|p.set(crate::colour_model::Color([1.,0.,0.5,0.25]),cx));
     let g=s.surface.clone(); settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));
     assert_eq!(stop_values(&s)[1].color,[1.,0.,0.5,0.25]);
     s.recorder.time.set(None);
@@ -4568,7 +4572,7 @@ fn gradient_stop_double_click_opens_anchored_picker_and_edits_rgba(cx: &mut Test
     assert_eq!(stop_values(&s)[1].color,[0.5,0.,0.5,1.]);
     click(&mut s,cx,at,Modifiers::none(),2);
     let picker=s.surface.read_with(&s.vcx,|g,_|g.effect_colour_entity()).unwrap();
-    picker.update(&mut s.vcx,|p,cx|{p.edit_rgba([0.,1.,0.,1.],cx);p.finish(false,cx);});
+    picker.update(&mut s.vcx,|p,cx|{p.set(crate::colour_model::Color([0.,1.,0.,1.]),cx);p.finish(false,cx);});
     let g=s.surface.clone();settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));s.refresh(cx);
     assert_eq!(stop_values(&s)[1].color,[0.5,0.,0.5,1.]);
 }

@@ -51,7 +51,7 @@ impl Controller {
                     move |cx| {
                         let _ = this.update(cx, |v, cx| {
                             if let Some(store) = v.store.clone() {
-                                store.update(cx, |store, cx| store.show_made_library(cx));
+                                store.update(cx, |store, cx| store.set_page(crate::store_window::Page::MadeByYou, cx));
                             }
                             v.note(
                                 "Extension created. Find it in Store Library under Made by You."
@@ -208,10 +208,6 @@ impl Controller {
                 let plan = command.trim_start_matches("cloudCheckout.").to_owned();
                 crate::cloud::subscribe(plan, cx)
             }
-            "providerSetUp" => {
-                let window = self.account_window(cx);
-                crate::providers::open(window, cx)
-            }
             "providerDisconnect" => crate::providers::disconnect(cx),
             "providerKey.openai" | "providerKey.anthropic" => {
                 let kind = if name == "providerKey.openai" {
@@ -258,9 +254,25 @@ impl Controller {
                 let id = command["extensionArchive.".len()..].to_owned();
                 self.archive_extension(id, cx)
             }
+            command if command.starts_with("extensionHistory.") => {
+                let id = command["extensionHistory.".len()..].to_owned();
+                self.load_extension_history(id, cx)
+            }
+            command if command.starts_with("extensionAllow.") => {
+                let id = command["extensionAllow.".len()..].to_owned();
+                self.allow_extension(id, cx)
+            }
+            command if command.starts_with("extensionRestore.") => {
+                if let Some((version, id)) = command["extensionRestore.".len()..].split_once('.') {
+                    self.restore_extension(id.to_owned(), version.to_owned(), cx)
+                }
+            }
             // Settings › General › Timeline › Hover to Scrub.
             "skimmingOn" => self.set_skimming(true, cx),
             "skimmingOff" => self.set_skimming(false, cx),
+            // Settings › General › Interface › Reduce Interface Motion.
+            "reduceMotionOn" => crate::interface_motion::set(true, cx),
+            "reduceMotionOff" => crate::interface_motion::set(false, cx),
             "cloudRememberOn" => crate::cloud::set_remember(true, cx),
             "cloudRememberOff" => crate::cloud::set_remember(false, cx),
             "cloudDeleteAccount" => {
@@ -289,6 +301,187 @@ impl Controller {
         })
         .detach();
     }
+    /// Extension `id`'s name as people see it, for the alerts that name it:
+    /// as the app knows it, else as its folder's manifest says, never the
+    /// bare id while either has one.
+    fn extension_name(&self, id: &str) -> String {
+        let known = self
+            .kernel
+            .state()
+            .extensions
+            .get(id)
+            .and_then(pm_builtins::extension_name);
+        known
+            .or_else(|| {
+                let folder = crate::extension_history::folder(&self.profile, id)?;
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).ok()?).ok()?;
+                manifest["name"]
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| id.to_owned())
+    }
+    /// Settings › Extensions › History: reads the extension's versions, and
+    /// the access its files wait on the person's OK for, off the main
+    /// thread, then Settings shows them.
+    pub(crate) fn load_extension_history(&mut self, id: String, cx: &mut Context<Self>) {
+        let (profile, kernel) = (self.profile.clone(), self.kernel.clone());
+        // Taken before the read: a change during it reads History again.
+        let seen = pm_ext_history::changes();
+        cx.spawn(async move |this, cx| {
+            let read = id.clone();
+            let (versions, waiting) = cx
+                .background_spawn(async move {
+                    (
+                        crate::extension_history::versions(&profile, &read),
+                        crate::extension_history::waiting(&profile, &kernel, &read),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.builtins.extension_history = Some((id.clone(), versions, waiting));
+                v.update_builtins(cx);
+                v.watch_extension_history(id, seen, cx);
+            });
+        })
+        .detach();
+    }
+    /// While Settings is open on extension `id`'s History, it is read again
+    /// whenever any history changes (an update, a restore, a publish, an
+    /// edit recorded): the list never stays where it was first read.
+    fn watch_extension_history(&mut self, id: String, seen: u64, cx: &mut Context<Self>) {
+        const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+        self.builtins.history_watch += 1;
+        let watch = self.builtins.history_watch;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let go_on = this.update(cx, |v, cx| {
+                    let current = v.builtins.history_watch == watch
+                        && v.builtins.extension_history.as_ref().is_some_and(|(shown, ..)| *shown == id)
+                        && v.builtins.windows.contains_key("settings");
+                    if !current {
+                        return false;
+                    }
+                    if pm_ext_history::changes() != seen {
+                        v.load_extension_history(id.clone(), cx);
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(go_on, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+    /// Settings › Extensions › History › Restore…: asks first (default
+    /// Cancel), then the version comes back as the newest one; the files as
+    /// they are stay in History.
+    fn restore_extension(&mut self, id: String, version: String, cx: &mut Context<Self>) {
+        use crate::alert::{Alert, Button};
+        let window = self.account_window(cx);
+        let name = self.extension_name(&id);
+        // Access this version asks for that the person hasn't allowed:
+        // restoring it asks again, as an update would.
+        let asks =
+            crate::extension_history::restore_asks(&self.profile, &self.kernel, &id, &version);
+        let mut detail = String::from("It becomes the newest version.");
+        if !asks.is_empty() {
+            let sentences: Vec<String> =
+                asks.iter().map(|p| pm_services::surfaces::store::access_sentence(p)).collect();
+            detail.push_str(&format!(
+                " It will be able to {}.",
+                pm_services::surfaces::store::access_list(&sentences)
+            ));
+        }
+        detail.push_str(" Its files as they are now stay in History, so you can go back to them.");
+        let rx = Alert::new(
+            format!("Restore this version of {name}?"),
+            detail,
+            vec![
+                Button::new("Cancel", false).default().cancel(),
+                Button::new(if asks.is_empty() { "Restore" } else { "Allow and Restore" }, true),
+            ],
+        )
+        .sheet(&window);
+        let profile = self.profile.clone();
+        let kernel = self.kernel.clone();
+        cx.spawn(async move |this, cx| {
+            if rx.recv().await != Ok(Some(true)) {
+                return;
+            }
+            let (restoring, at) = (id.clone(), profile.clone());
+            let done = cx
+                .background_spawn(async move {
+                    crate::extension_history::restore(&at, &kernel, &restoring, &version, &asks)
+                })
+                .await;
+            if let Err(error) = done {
+                cx.update(|_| {
+                    let rx = Alert::new(
+                        format!("{name} couldn’t be restored."),
+                        error,
+                        vec![Button::new("OK", ()).default()],
+                    )
+                    .sheet(&window);
+                    drop(rx);
+                });
+            }
+            let _ = this.update(cx, |v, cx| v.load_extension_history(id, cx));
+        })
+        .detach();
+    }
+    /// Settings › Extensions › Allow…: what its files wait on is asked as
+    /// the Store asks it, then allowed for its publisher, and it starts.
+    fn allow_extension(&mut self, id: String, cx: &mut Context<Self>) {
+        use crate::alert::{Alert, Button};
+        let asks = crate::extension_history::waiting(&self.profile, &self.kernel, &id);
+        if asks.is_empty() {
+            self.load_extension_history(id, cx);
+            return;
+        }
+        let window = self.account_window(cx);
+        let name = self.extension_name(&id);
+        let (title, body) = crate::store_window::waiting_words(&name, &asks);
+        let rx = Alert::new(
+            title,
+            body,
+            vec![Button::new("Cancel", false).cancel(), Button::new("Allow", true).default()],
+        )
+        .sheet(&window);
+        let (profile, kernel) = (self.profile.clone(), self.kernel.clone());
+        cx.spawn(async move |this, cx| {
+            if rx.recv().await != Ok(Some(true)) {
+                return;
+            }
+            let allowing = id.clone();
+            let done = cx
+                .background_spawn(async move {
+                    pm_compat_runner::store_install::allow_waiting(&kernel, &profile, &allowing, &asks)
+                })
+                .await;
+            match done {
+                Ok(()) => pm_compat_runner::host::reload_all(&id),
+                Err(error) => {
+                    let _ = cx.update(|_| {
+                        let rx = Alert::new(
+                            format!("{name} couldn’t be allowed."),
+                            pm_compat_runner::store_install::said(error, "Nothing changed. Try again."),
+                            vec![Button::new("OK", ()).default()],
+                        )
+                        .sheet(&window);
+                        drop(rx);
+                    });
+                }
+            }
+            let _ = this.update(cx, |v, cx| v.load_extension_history(id, cx));
+        })
+        .detach();
+    }
     /// Settings › Extensions › Delete…: asks first (default Cancel), then the
     /// folder moves to the archive and the extension unloads everywhere.
     fn archive_extension(&mut self, id: String, cx: &mut Context<Self>) {
@@ -306,15 +499,7 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         use crate::alert::{Alert, Button};
-        let name = self
-            .kernel
-            .state()
-            .extensions
-            .get(&id)
-            .and_then(|e| e.source.get("hostRecord"))
-            .and_then(|r| r.get("name"))
-            .and_then(pm_model::Value::as_str)
-            .map_or_else(|| id.clone(), str::to_owned);
+        let name = self.extension_name(&id);
         let rx = confirm.then(|| {
             Alert::new(
                 format!("Delete {name}?"),
@@ -338,12 +523,22 @@ impl Controller {
             }
             let done = cx
                 .background_spawn(async move {
+                    // A Store install deleted here is uninstalled as the
+                    // Store window does it: the Store hears of it too.
+                    let repo = pm_compat_runner::store_host::marker(&profile.join("extensions").join(&id))
+                        .and_then(|marker| marker["repoId"].as_str().map(str::to_owned));
                     let result = pm_compat_runner::store_install::archive(&kernel, &profile, &id);
                     if result.is_ok() {
                         mark_archived(&kernel, &id);
                         pm_compat_runner::host::rescan_all();
+                        if let Some(repo) = &repo {
+                            pm_telemetry::store_removed(&id);
+                            let _ = crate::cloud::remember_install(&profile, repo, None);
+                        }
                     }
-                    result.map_err(|e| e.to_string())
+                    result.map_err(|e| {
+                        pm_compat_runner::store_install::said(e, "Its files couldn’t be moved to the archive. Try again.")
+                    })
                 })
                 .await;
             if let Err(error) = done {
@@ -368,7 +563,7 @@ impl Controller {
         self.builtins
             .windows
             .get("settings")
-            .and_then(|h| h.update(cx, |_, w, _| crate::platform::ns_window(w)).ok())
+            .and_then(|h| h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)).ok())
             .flatten()
             .unwrap_or_else(|| self.host.borrow().window.clone())
     }

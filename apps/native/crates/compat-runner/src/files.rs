@@ -196,7 +196,22 @@ pub fn stage(bytes: &[u8], name: &str) -> Result<u64> {
     Ok(token)
 }
 
-/// A held file's bytes, refusing more than `max`.
+/// Gives a file written for `token` the name `name` in its own folder; a
+/// picked file is the person's and keeps its name. Disk work: call off the
+/// main thread.
+pub fn rename_staged(token: u64, name: &str) -> Result<PathBuf> {
+    let mut files = FILES.lock().unwrap();
+    let held = files
+        .get_mut(&token)
+        .filter(|held| held.owned)
+        .ok_or(Error::Host("The file is no longer available".into()))?;
+    let renamed = held.path.with_file_name(file_name(name));
+    std::fs::rename(&held.path, &renamed).map_err(|e| Error::Host(e.to_string()))?;
+    held.path = renamed.clone();
+    Ok(renamed)
+}
+
+/// A held file's bytes, refusing more than `max`./// A held file's bytes, refusing more than `max`.
 pub(crate) fn read(token: u64, max: usize) -> Result<Vec<u8>> {
     let path = path(token).ok_or(Error::Host("The file is no longer available".into()))?;
     let size = std::fs::metadata(&path)
@@ -221,6 +236,15 @@ mod tests {
         assert!(super::read(token, 0).is_err());
         super::release(token);
         assert!(!path.exists() && super::path(token).is_none());
+        // A written file can be named again in its folder; a picked one can't.
+        let token = super::stage(b"x", "clip").unwrap();
+        let renamed = super::rename_staged(token, "clip.mp4").unwrap();
+        assert_eq!(super::path(token).unwrap(), renamed);
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"x");
+        let picked = super::hold_picked(renamed.clone());
+        assert!(super::rename_staged(picked, "other.mp4").is_err());
+        super::release(token);
+        assert!(!renamed.exists());
     }
     #[test]
     fn downloads_are_named_for_what_their_bytes_are() {

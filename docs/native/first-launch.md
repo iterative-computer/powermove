@@ -6,11 +6,9 @@ runs that flow behind the Welcome window (`shell/src/welcome_view.rs`). The sour
 profile and user projects are read-only inputs.
 
 The beta3 preparation adds
-verified main flat-file/source-link migration and isolated checkpoint recovery.
-`recovery::restore_checkpoint` copies a verified checkpoint into a new private
-directory only; it never replaces the original profile or reverses native work.
-Earlier reverse-migration/Restore descriptions are historical requirements
-superseded by the owner's no-reverse/no-archive-Restore-UI decision.
+verified main flat-file/source-link migration. Earlier reverse-migration/Restore
+descriptions are historical requirements superseded by the owner's
+no-reverse/no-archive-Restore-UI decision.
 
 ## Paths
 

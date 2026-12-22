@@ -726,28 +726,6 @@ fn every_admission_is_released_when_a_render_fails() {
     assert_eq!(ledger.admitted.load(Ordering::Relaxed), 1);
     assert_eq!(ledger.finished.load(Ordering::Relaxed), 1);
     assert_eq!(ledger.abandoned.load(Ordering::Relaxed), 0);
-    // The still path routes the text layer before the gate is asked.
-    let ledger = Ledger::default();
-    let mut routing = StillRouting::new();
-    let still = render_still(
-        &mut renderer,
-        &load(&text_doc),
-        "Ptest-root",
-        Ticks::ZERO,
-        1280,
-        &media,
-        &mut routing,
-        &ledger,
-        1,
-        &AtomicBool::new(false),
-    );
-    match still {
-        Err(JobError::Unsupported(list)) => {
-            assert!(list.iter().any(|u| u.contains("text")), "{list:?}")
-        }
-        other => panic!("expected routing, got {:?}", other.err()),
-    }
-    assert_eq!(ledger.admitted.load(Ordering::Relaxed), 0);
     // A supported frame after the failures: admitted and finished.
     let (doc, media) = generated(dur);
     let ledger = Ledger::default();
@@ -1068,18 +1046,21 @@ fn measuring_gates_get_gpu_time_from_timestamps() {
     let mut median = |layers: usize, width: u32| {
         let doc = load(&heavy_precomp(layers));
         let gate = Spans(Mutex::new(vec![]));
-        let mut routing = StillRouting::new();
+        let size = Size::new(width, (width * 9 / 16).max(2));
+        let request = RenderRequest {
+            output_kind: pm_render::OutputKind::Final,
+            ..RenderRequest::sized(size, Precision::Float16)
+        };
         for _ in 0..5 {
-            render_still(
+            render_frame(
                 &mut renderer,
                 &doc,
                 "Ptest-root",
                 Ticks::ZERO,
-                width,
+                &request,
                 &MediaPaths::default(),
-                &mut routing,
                 &gate,
-                1,
+                pass_key(1, size),
                 &AtomicBool::new(false),
             )
             .unwrap();
@@ -1184,18 +1165,21 @@ fn measure_heavy_precomp_band_cost() {
                     bands,
                     gpu,
                 };
-                let mut routing = StillRouting::new();
+                let size = Size::new(width, (width * 9 / 16).max(2));
+                let request = RenderRequest {
+                    output_kind: pm_render::OutputKind::Final,
+                    ..RenderRequest::sized(size, Precision::Float16)
+                };
                 for _ in 0..4 {
-                    render_still(
+                    render_frame(
                         &mut renderer,
                         &doc,
                         "Ptest-root",
                         Ticks::ZERO,
-                        width,
+                        &request,
                         &MediaPaths::default(),
-                        &mut routing,
                         &gate,
-                        1,
+                        pass_key(1, size),
                         &AtomicBool::new(false),
                     )
                     .unwrap();
@@ -1347,7 +1331,6 @@ fn a_panicking_mixer_is_an_audio_error_and_releases_frame_reuse() {
         Ok(Ok(_)) => panic!("the mixer never panicked"),
         Err(_) => panic!("the mixer's panic escaped the export"),
     }
-    assert_eq!(renderer.frame_reuse_bytes(), 0, "frame reuse kept");
 }
 
 /// Admits whole frames, but holds the admission of frame `at` for `hold`

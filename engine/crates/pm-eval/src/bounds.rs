@@ -72,6 +72,17 @@ pub const HOST_ONLY: &str = "HostOnly";
 /// need ([`crate::query3d`]). Without geometry, every 3D question throws a
 /// [`HOST_ONLY`] error, so an unanswered question is never silently wrong.
 pub trait LayerHost {
+    /// Local object bounds for group placement when the host has measurements
+    /// without a loaded scene. Otherwise use the scene's posed geometry.
+    fn group_object_bounds(
+        &self,
+        _source: &Node,
+        _assets: Option<&Node>,
+        _local_time: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        None
+    }
+
     /// The 3D geometry service, or `None` when this host has none.
     fn geometry(&mut self) -> Option<&mut dyn crate::query3d::Geometry3d> {
         None
@@ -902,16 +913,24 @@ impl<'d> Scope<'_, 'd> {
             let mut points: Vec<[f64; 3]> = Vec::new();
             for (child, units) in children {
                 let mut inv = inv;
-                if let Some(units) = units {
+                if let Some(units) = &units {
                     inv = crate::space3d::multiply(&inv, &units.from);
-                    if crate::parenting::in_scene_units(child) {
-                        points.extend(
-                            self.scene_extent3d(child, time, host)?
-                                .iter()
-                                .map(|p| transform_aim(&inv, p)),
-                        );
-                        continue;
-                    }
+                }
+                // Studio boxes are already in group space. Projecting them
+                // through the camera first would lose depth in mixed groups.
+                if Role3d::of(child) == Some(Role3d::Object)
+                    && let Some(b) = self.group_object_box(child, time, &inv, host)?
+                {
+                    points.extend([b.min, b.max]);
+                    continue;
+                }
+                if units.is_some() && crate::parenting::in_scene_units(child) {
+                    points.extend(
+                        self.scene_extent3d(child, time, host)?
+                            .iter()
+                            .map(|p| transform_aim(&inv, p)),
+                    );
+                    continue;
                 }
                 let bounds = self.bounds_with_measure(child, time, measure, host)?;
                 let world = self.world3d(child, time, false)?;

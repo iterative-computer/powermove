@@ -398,6 +398,11 @@ impl Loop {
                 if !output.is_empty() {
                     end["output"] = json!(output);
                 }
+                if let Some(effects) =
+                    crate::trace::effects(&call.name, input.unwrap_or(&Value::Null), &json!(texts))
+                {
+                    end["effects"] = effects;
+                }
                 self.trace(end)?;
                 messages.push(json!({"role":"tool","tool_call_id":call.id,
                     "content":tool_result(ok, texts, error.as_deref())}));

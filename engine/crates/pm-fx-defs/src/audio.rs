@@ -293,8 +293,3 @@ pub fn definitions() -> Vec<Definition> {
 pub fn definition_of(id: &str) -> Option<Definition> {
     definitions().into_iter().find(|d| d.id == id)
 }
-
-/// Whether a definition belongs to the audio chain.
-pub fn is_audio(d: &Definition) -> bool {
-    d.metadata.get("audio").and_then(Value::as_bool) == Some(true)
-}

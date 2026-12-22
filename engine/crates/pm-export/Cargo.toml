@@ -23,7 +23,6 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 serde_json.workspace = true
 thiserror.workspace = true
-libm.workspace = true
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -53,8 +52,6 @@ objc2-av-foundation = { version = "0.3.2", features = ["objc2-core-media", "objc
 [dev-dependencies]
 # Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
 pm-glsl = { path = "../pm-glsl", features = ["test-admission"] }
-pm-reference = { path = "../pm-reference" }
-sha2.workspace = true
 serde_json.workspace = true
 pm-export = { path = ".", default-features = false, features = ["test-sinks"] }
 

@@ -2,32 +2,32 @@
   "source": "public pinned npm tarball headers; no executable launched",
   "layouts": [
     {
-      "package": "@openai/codex@0.169.0-darwin-arm64",
-      "integrity": "sha512-5WsWFBbVP78D+6FvNo1MMVxLPZdmcoQlqVJFrF4qx/TmvneLnMQKtLyXkUo54XOTDfoYKpNouTJ/F7gTVA8FnQ==",
+      "package": "@openai/codex@0.178.0-darwin-arm64",
+      "integrity": "sha512-q28a5045JXJ76XC+YkT/YdBg3Ua9VkycXxhK2YEO41FeTWoFA/Vypsd2xpfp6//+k8oQp9c+Enhkb0IesB0yQg==",
       "entries": [
         {
           "name": "package/vendor/aarch64-apple-darwin/bin/codex",
           "kind": "0",
           "mode": "0o755",
-          "size": 280704736
+          "size": 294045600
         },
         {
           "name": "package/vendor/aarch64-apple-darwin/bin/codex-code-mode-host",
           "kind": "0",
           "mode": "0o755",
-          "size": 70426256
+          "size": 59679360
         },
         {
           "name": "package/vendor/aarch64-apple-darwin/codex-resources/voice/bin/codex-voice-host",
           "kind": "0",
           "mode": "0o755",
-          "size": 9717888
+          "size": 10383232
         },
         {
           "name": "package/vendor/aarch64-apple-darwin/codex-path/rg",
           "kind": "0",
           "mode": "0o755",
-          "size": 4030432
+          "size": 3849760
         },
         {
           "name": "package/vendor/aarch64-apple-darwin/codex-resources/voice/lib/libffi.8.dylib",
@@ -266,32 +266,32 @@
       ]
     },
     {
-      "package": "@openai/codex@0.169.0-darwin-x64",
-      "integrity": "sha512-K1FKSsSLl9v3z5TeagBQXyQRDBIGB5Jncy5dxsRxwT3aaTqN3AI8VrCfoxBxKMOOU9O2QX1vg7WkBwNVth/s9A==",
+      "package": "@openai/codex@0.178.0-darwin-x64",
+      "integrity": "sha512-mJ/DMpC5UqlqcO44b0x50dNb674Ml4UZA44b5CmqqCm+PFcHUdQLkwprXF/moj+6H0MFapPKN4DX6eF3kE65sA==",
       "entries": [
         {
           "name": "package/vendor/x86_64-apple-darwin/bin/codex",
           "kind": "0",
           "mode": "0o755",
-          "size": 301125104
+          "size": 314390496
         },
         {
           "name": "package/vendor/x86_64-apple-darwin/bin/codex-code-mode-host",
           "kind": "0",
           "mode": "0o755",
-          "size": 74491440
+          "size": 62409872
         },
         {
           "name": "package/vendor/x86_64-apple-darwin/codex-resources/voice/bin/codex-voice-host",
           "kind": "0",
           "mode": "0o755",
-          "size": 10433440
+          "size": 10933312
         },
         {
           "name": "package/vendor/x86_64-apple-darwin/codex-path/rg",
           "kind": "0",
           "mode": "0o755",
-          "size": 4437184
+          "size": 4273072
         },
         {
           "name": "package/vendor/x86_64-apple-darwin/codex-resources/voice/lib/libffi.8.dylib",

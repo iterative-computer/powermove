@@ -5,9 +5,10 @@
 //! removed/evicted notes are archived, rather than discarded (N4).
 use crate::{JsString, Map, Value};
 
-pub const KINDS: [&str; 6] = [
+pub const KINDS: [&str; 7] = [
     "goal",
     "constraint",
+    "fact",
     "decision",
     "rejected",
     "feedback",
@@ -37,14 +38,6 @@ pub struct Context {
     pub now: f64,
     pub id: JsString,
     pub author: &'static str,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct Index {
-    pub total: usize,
-    pub goal: Option<Value>,
-    pub constraints: Vec<Value>,
-    pub open: Vec<Value>,
-    pub recent: Vec<Value>,
 }
 pub fn enabled(project: &Value) -> bool {
     project.get("memoryEnabled") != Some(&Value::Bool(false))
@@ -90,31 +83,6 @@ pub fn list(project: &Value, filter: Option<&str>, limit: usize) -> Vec<Value> {
     all.truncate(limit.clamp(1, MAX_ENTRIES));
     all
 }
-pub fn index(project: &Value, recent: usize) -> Index {
-    let all: Vec<_> = entries(project).into_iter().filter(valid).collect();
-    let mut history: Vec<_> = all
-        .iter()
-        .filter(|e| !standing(e) && kind(e) != Some("open"))
-        .cloned()
-        .collect();
-    history.sort_by(|a, b| timestamp(b).total_cmp(&timestamp(a)));
-    history.truncate(recent);
-    Index {
-        total: all.len(),
-        goal: all.iter().find(|e| kind(e) == Some("goal")).cloned(),
-        constraints: all
-            .iter()
-            .filter(|e| kind(e) == Some("constraint"))
-            .cloned()
-            .collect(),
-        open: all
-            .iter()
-            .filter(|e| kind(e) == Some("open") && e.get("resolved") != Some(&Value::Bool(true)))
-            .cloned()
-            .collect(),
-        recent: history,
-    }
-}
 fn clip(text: &JsString) -> JsString {
     // JS trim and slice count UTF-16 units; preserve lone surrogates.
     let mut units: Vec<_> = text.utf16_units().collect();
@@ -151,7 +119,9 @@ pub fn apply(
     operation: &Operation,
     context: &Context,
 ) -> Result<(Value, Option<Value>), &'static str> {
-    if !enabled(project) {
+    if !enabled(project)
+        && !(context.author == "user" && matches!(operation, Operation::Remove { .. }))
+    {
         return Err("project memory is disabled");
     }
     if !context.now.is_finite() || !["user", "agent"].contains(&context.author) {

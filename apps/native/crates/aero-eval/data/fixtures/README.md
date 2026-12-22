@@ -28,7 +28,7 @@ Projects are PMV4 containers with their media embedded, packed the way
 | `chart-mono.pmv` | the chart with the broken Mono effect applied | fix: wrong output |
 | `promo.pmv` | the dusk scene as Background plate, a SUMMER DROP title | effects, restyles, Shot Notes fix, multi-step tools |
 | `glow-title.pmv` | promo with the broken Soft Glow on the title | fix: compile error |
-| `markers.pmv` | promo with markers Intro (0 s), Drop (2.5 s), Outro (5 s) | marker-list panel |
+| `layer-starts.pmv` | Intro (0 s), Drop (2.5 s), Outro (5 s) text layers | layer start times panel |
 | `cards.pmv` | Shot A (orange card, 0–3 s), Shot B (teal card, 3–6 s) | transitions |
 
 Broken extensions (written by the script, installed into the run's clean profile):

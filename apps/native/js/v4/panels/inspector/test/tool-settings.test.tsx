@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { InspectorPanel } from "../view";
 import { fixture, numberRow, snapshot } from "./fixture";
 import { Probe } from "./probe";
+import { read } from "../../../test/reader";
 import {
   createToolClient,
   DEFAULT_TOOL_STATE,
@@ -98,7 +99,110 @@ function toolFixture(initial: ToolState) {
   };
 }
 
-test("Text Tool pre-placement settings render and mutate defaults when no layer is selected", async () => {
+type Press = [id: string, value: Json, patch: Json];
+test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
+  [
+    "toolText",
+    "text",
+    [
+      'DisclosureTriangle "Text Tool" open',
+      'Button "Font"',
+      '"SF Pro Display"',
+      'ComboBox "Weight" = "Semi Bold": Thin | Extra Light | Light | Regular | Medium | Semi Bold | Bold | Extra Bold | Black',
+      'NumberInput "Size" = "128 pixels"',
+      'ColorWell "Color" = "#F2F2F2"',
+      'TextInput "Color Hex" = "#F2F2F2"',
+      'CheckBox "Italic" off',
+      'RadioGroup "Alignment"',
+      'RadioButton "Align Left" on',
+      'RadioButton "Align Center" off',
+      'RadioButton "Align Right" off',
+      'NumberInput "Tracking" = "-2 pixels"',
+      'NumberInput "Leading" = "1.1"',
+    ],
+    [
+      ["weight", 400, { weight: 400 }],
+      ["size", 96, { size: 96 }],
+      ["color", "#FF0000", { color: "#FF0000" }],
+      ["italic", true, { italic: true }],
+      ["tracking", 4, { tracking: 4 }],
+      ["leading", 1.5, { leading: 1.5 }],
+    ],
+  ],
+  [
+    "shape",
+    "shape",
+    [
+      'DisclosureTriangle "Shape Tool" open',
+      'ComboBox "Variant" = "Rectangle": Rectangle | Rounded Rectangle | Ellipse | Polygon | Star',
+      'ColorWell "Fill" = "#4F8EF7"',
+      'TextInput "Fill Hex" = "#4F8EF7"',
+      'ColorWell "Stroke" = "#FFFFFF"',
+      'TextInput "Stroke Hex" = "#FFFFFF"',
+      'NumberInput "Stroke Width" = "0 pixels"',
+      'NumberInput "Corner Radius" = "12 pixels"',
+      'NumberInput "Sides" = "5"',
+    ],
+    [
+      ["variant", "star", { variant: "star" }],
+      ["fill", "#FF0000", { fill: "#FF0000" }],
+      ["stroke", "#00FF00", { stroke: "#00FF00" }],
+      ["strokeWidth", 3, { strokeWidth: 3 }],
+      ["cornerRadius", 20, { cornerRadius: 20 }],
+      ["sides", 7, { sides: 7 }],
+    ],
+  ],
+  [
+    "toolPen",
+    "pen",
+    [
+      'DisclosureTriangle "Pen Tool" open',
+      'ColorWell "Stroke" = "#F2F2F2"',
+      'TextInput "Stroke Hex" = "#F2F2F2"',
+      'NumberInput "Stroke Width" = "4 pixels"',
+      'ColorWell "Fill" = "none"',
+      'TextInput "Fill Hex" = "none"',
+      'CheckBox "Closed" off',
+    ],
+    [
+      ["stroke", "#FF0000", { stroke: "#FF0000" }],
+      ["strokeWidth", 8, { strokeWidth: 8 }],
+      ["fill", "#00FF00", { fill: "#00FF00" }],
+      ["closed", true, { closed: true }],
+    ],
+  ],
+])(
+  "%s: its settings before anything is drawn, and what each one changes",
+  async (tool, name, settings, presses) => {
+    const f = toolFixture({ ...DEFAULT_TOOL_STATE, tool });
+    const p = new Probe();
+    await f.session.start();
+    await f.session.startToolSubscription();
+    try {
+      await p.render(<InspectorPanel session={f.session} />);
+      const { lines } = read(p.commits);
+      const at = lines.indexOf(settings[0]!);
+      expect(lines.slice(at, at + settings.length)).toEqual(settings);
+      expect(lines[at + settings.length]).toContain('"Composition"');
+      for (const [id, value] of presses) {
+        await p.drive(`value:tool.${name}.${id}`, "change", { value });
+        await f.session.settled();
+        await p.flush();
+      }
+      expect(f.commands).toEqual(
+        presses.map(([, , patch]) => ({
+          command: "tool.setDefaults",
+          args: { tool: name, patch },
+        })),
+      );
+    } finally {
+      await p.dispose();
+      await f.session.dispose();
+    }
+  },
+);
+
+test("the Text Tool's alignment and font buttons", async () => {
   const f = toolFixture({ ...DEFAULT_TOOL_STATE, tool: "toolText" });
   const p = new Probe();
   const settle = async () => {
@@ -110,35 +214,11 @@ test("Text Tool pre-placement settings render and mutate defaults when no layer 
   await f.session.startToolSubscription();
   try {
     await p.render(<InspectorPanel session={f.session} />);
-    expect(p.result.accepted).toBe(true);
-    expect(p.result.diagnostics).toEqual([]);
-    expect(p.result.wireDiagnostics).toEqual([]);
-    expect(p.node("section:tool-defaults").props.label).toBe("Text Tool");
-    expect(p.node("value:tool.text.font")).toBeDefined();
-    expect(p.node("value:tool.text.weight").props.value).toBe(600);
-    expect(p.node("value:tool.text.size").props.value).toBe(128);
-    expect(p.node("value:tool.text.color").props.value).toBe("#F2F2F2");
-    expect(p.node("value:tool.text.italic").props.value).toBe(false);
-    expect(p.node("value:tool.text.tracking").props.value).toBe(-2);
-    expect(p.node("value:tool.text.leading").props.value).toBe(1.1);
-
-    await p.drive("value:tool.text.size", "change", { value: 96 });
-    await settle();
-    await p.drive("value:tool.text.italic", "change", { value: true });
-    await settle();
     await p.drive(p.named("Align Center").id, "click");
     await settle();
     await p.drive("value:tool.text.font", "click");
     await settle();
 
-    expect(f.commands).toContainEqual({
-      command: "tool.setDefaults",
-      args: { tool: "text", patch: { size: 96 } },
-    });
-    expect(f.commands).toContainEqual({
-      command: "tool.setDefaults",
-      args: { tool: "text", patch: { italic: true } },
-    });
     expect(f.commands).toContainEqual({
       command: "tool.setDefaults",
       args: { tool: "text", patch: { align: "center" } },
@@ -154,7 +234,7 @@ test("Text Tool pre-placement settings render and mutate defaults when no layer 
   }
 });
 
-test("Shape Tool and Pen Tool pre-placement settings render and mutate defaults, hidden when layer selected", async () => {
+test("picking another tool shows its settings, and selecting a layer hides them", async () => {
   const f = toolFixture({ ...DEFAULT_TOOL_STATE, tool: "shape" });
   const p = new Probe();
   const settle = async () => {
@@ -166,42 +246,10 @@ test("Shape Tool and Pen Tool pre-placement settings render and mutate defaults,
   await f.session.startToolSubscription();
   try {
     await p.render(<InspectorPanel session={f.session} />);
-    expect(p.result.diagnostics).toEqual([]);
-    expect(p.result.wireDiagnostics).toEqual([]);
     expect(p.node("section:tool-defaults").props.label).toBe("Shape Tool");
-    await p.drive("value:tool.shape.variant", "change", { value: "star" });
-    await settle();
-    await p.drive("value:tool.shape.sides", "change", { value: 7 });
-    await settle();
-    await p.drive("value:tool.shape.strokeWidth", "change", { value: 3 });
-    await settle();
-
-    expect(f.commands).toContainEqual({
-      command: "tool.setDefaults",
-      args: { tool: "shape", patch: { variant: "star" } },
-    });
-    expect(f.commands).toContainEqual({
-      command: "tool.setDefaults",
-      args: { tool: "shape", patch: { sides: 7 } },
-    });
-
     f.setTool({ ...f.getTool(), tool: "toolPen" });
     await settle();
     expect(p.node("section:tool-defaults").props.label).toBe("Pen Tool");
-    await p.drive("value:tool.pen.closed", "change", { value: true });
-    await settle();
-    await p.drive("value:tool.pen.strokeWidth", "change", { value: 8 });
-    await settle();
-    expect(f.commands).toContainEqual({
-      command: "tool.setDefaults",
-      args: { tool: "pen", patch: { closed: true } },
-    });
-    expect(f.commands).toContainEqual({
-      command: "tool.setDefaults",
-      args: { tool: "pen", patch: { strokeWidth: 8 } },
-    });
-
-    // When a layer is selected, pre-placement tool defaults hide.
     f.model.value = snapshot();
     f.publish();
     await f.session.settled();

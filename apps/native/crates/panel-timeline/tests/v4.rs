@@ -583,7 +583,7 @@ fn numeric_key_time_uses_composition_time_beyond_strip_and_refuses_collision() {
     // main timeline.ts snaps the layer-local time, retaining a subframe strip origin.
     assert_eq!(k.time, ((8.0_f64 + 0.125) * 30.).round() / 30.);
     assert!(l.from + k.time > l.from + l.duration);
-    assert_eq!(k.value.as_f64(), Some(42.));
+    assert_eq!(k.value.to_value().as_f64(), Some(42.));
     assert_eq!(
         k.stored
             .to_value()
@@ -606,7 +606,7 @@ fn numeric_key_time_uses_composition_time_beyond_strip_and_refuses_collision() {
     );
     assert_eq!(c.model.index.revision, revision);
     assert_eq!(
-        c.model.index.key("original").unwrap().2.value.as_f64(),
+        c.model.index.key("original").unwrap().2.value.to_value().as_f64(),
         Some(42.)
     );
 }
@@ -740,7 +740,7 @@ fn native_graph_drag_and_easing_keep_ids_and_opaque_metadata_through_undo() {
     .unwrap();
     dispatch(&mut c, json!({"type":"endDrag"})).unwrap();
     assert_eq!(
-        c.model.index.key("original").unwrap().2.value.as_f64(),
+        c.model.index.key("original").unwrap().2.value.to_value().as_f64(),
         Some(13.)
     );
     dispatch(
@@ -765,7 +765,7 @@ fn native_graph_drag_and_easing_keep_ids_and_opaque_metadata_through_undo() {
         block_on(c.call(pm_kernel::HistoryCall::Undo.into())).unwrap();
     }
     assert_eq!(
-        c.model.index.key("original").unwrap().2.value.as_f64(),
+        c.model.index.key("original").unwrap().2.value.to_value().as_f64(),
         Some(10.)
     );
     assert_eq!(c.model.index.key("original").unwrap().2.time, 0.125);
@@ -1129,12 +1129,13 @@ fn property_value_typing_updates_selected_keys_with_one_undo() {
             .unwrap()
             .keys
             .iter()
-            .all(|k| k.value.as_f64() == Some(42.))
+            .all(|k| k.value.to_value().as_f64() == Some(42.))
     );
     block_on(c.call(pm_kernel::HistoryCall::Undo.into())).unwrap();
     assert_eq!(
         c.model.index.channel("a:[]", "opacity").unwrap().keys[1]
             .value
+            .to_value()
             .as_f64(),
         Some(90.)
     );
@@ -1168,7 +1169,6 @@ fn delete_groups_expanded_property_click_exits_empty_key_mode() {
     assert!(c.model.index.layer("a:[]").is_none());
 }
 
-#[test]
 /// Tracks mode with a clip's properties revealed: the outline (the header
 /// column) and the painted rows count the same rows in the same order, so a
 /// deep scroll still shows each row's name beside its keys.
@@ -1391,6 +1391,7 @@ fn three_d_switch_updates_the_native_row_without_revealing_properties() {
             .channel("a:[]", "perspective")
             .unwrap()
             .value
+            .to_value()
             .as_f64(),
         Some(50.)
     );

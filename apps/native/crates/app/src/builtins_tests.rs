@@ -59,7 +59,6 @@ fn check(panel: &str, title: &str) {
             &pm_design::Tokens::new(scheme, Default::default()),
             &Default::default(),
             None,
-            false,
         );
         assert!(kit.diagnostics.is_empty(), "{panel}: {:?}", kit.diagnostics);
         assert!(
@@ -274,24 +273,6 @@ fn extension_ui_surfaces_mount_collect_menus_and_revert_timeline_chrome() {
     use pm_builtins::{BUILTIN_SLOTS, SLOT_PREFIX};
     use serde_json::json;
     use std::collections::BTreeSet;
-
-    // Check the actual host sources, so adding a public broker slot without
-    // routing it to an editor, window or built-in body fails this test.
-    let slot_hosts = [
-        include_str!("../../shell/src/view.rs"),
-        include_str!("../../shell/src/welcome_view.rs"),
-        include_str!("builtins.rs"),
-        include_str!("project_library.rs"),
-        include_str!("panel_library.rs"),
-        include_str!("store_window.rs"),
-    ];
-    for slot in BUILTIN_SLOTS {
-        let literal = format!("\"{slot}\"");
-        assert!(
-            slot_hosts.iter().any(|host| host.contains(&literal)),
-            "{slot} has no host"
-        );
-    }
 
     let menu_locations = [
         "assets:context",

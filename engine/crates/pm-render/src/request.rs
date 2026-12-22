@@ -237,11 +237,6 @@ impl RenderRequest {
         }
     }
 
-    /// The region's origin in output pixels.
-    pub fn origin(&self) -> (u32, u32) {
-        self.region.map_or((0, 0), |r| (r.x, r.y))
-    }
-
     pub fn validate(&self) -> Result<(), RenderError> {
         let s = self.output_size;
         if s.is_empty() || s.width > MAX_OUTPUT_DIMENSION || s.height > MAX_OUTPUT_DIMENSION {

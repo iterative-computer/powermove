@@ -61,14 +61,6 @@ pub fn interactive(node: &Node) -> bool {
 }
 /// Diagnostic policy for v4 panels; does not change the v1–3 wire contract or
 /// silently reject/normalize authored data. Run after accepted atomic commits.
-pub fn validate_panel(surface: &Surface, tokens: &Tokens, layout: &Layout) -> Vec<Diagnostic> {
-    validate_panel_with_table(
-        surface,
-        tokens,
-        &DesignTokenTable::from_design(tokens),
-        layout,
-    )
-}
 pub fn validate_panel_with_table(
     surface: &Surface,
     tokens: &Tokens,
@@ -205,6 +197,10 @@ fn valid_style(key: &str, value: &Value, table: &Value) -> bool {
     }
     // A grid column count sets the structure of the row, not a track size.
     if key == "gridTemplateColumns" && value.as_u64().is_some_and(|n| (1..=64).contains(&n)) {
+        return true;
+    }
+    // A picture's own shape: width over height.
+    if key == "aspectRatio" && value.as_f64().is_some_and(|n| n > 0.) {
         return true;
     }
     // A zero least size is structural, not a visual value: the item may

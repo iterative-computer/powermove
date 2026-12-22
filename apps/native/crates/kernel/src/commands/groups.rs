@@ -8,11 +8,53 @@
 
 use std::collections::HashSet;
 
+use pm_eval::bounds::LayerHost;
 use pm_eval::parenting::ParentSpace;
-use pm_model::{Map, Value};
+use pm_eval::query3d::ModelBoxes;
+use pm_model::{Map, Node, Value};
 
 use super::{Cx, layers, values};
 use crate::error::CommandError;
+
+/// Measure Studio objects directly from the scratch document. Mixed groups
+/// and legacy scenes also need the evaluator's projected geometry queries.
+pub(super) struct GroupHost(pub(super) ModelBoxes);
+
+impl LayerHost for GroupHost {
+    fn geometry(&mut self) -> Option<&mut dyn pm_eval::query3d::Geometry3d> {
+        Some(&mut self.0)
+    }
+
+    fn group_object_bounds(
+        &self,
+        source: &Node,
+        assets: Option<&Node>,
+        local_time: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        use pm_scene3d::geometry::{AssetGeometry, RetainedAssets, local_bounds};
+
+        let bounds = if let Some(id) = source.get("assetId").and_then(crate::model::str_of) {
+            let record = assets?.get(id)?;
+            let fields = pm_scene3d::node_fields(record, &["kind", "native3dBounds"]);
+            let record = pm_scene3d::from_model(&Value::Object(fields)).ok()?;
+            RetainedAssets.bounds(id, &record, local_time).ok()?
+        } else {
+            // Procedural nature sources have no mesh in the document.
+            if source.get("nature").is_some() {
+                return Some(([0.; 3], [0.; 3]));
+            }
+            let source = pm_scene3d::from_model(&source.to_value()).ok()?;
+            local_bounds(
+                &source,
+                &RetainedAssets,
+                &serde_json::Value::Null,
+                local_time,
+            )
+            .ok()?
+        };
+        Some((bounds.min, bounds.max))
+    }
+}
 
 /// Group commands. A locked target refuses the whole command.
 #[derive(Clone, Debug, PartialEq)]
@@ -274,7 +316,7 @@ pub(super) fn group(
         && let Some(index) = index_of(&now, group_id)
     {
         let mut measure = cx.measure(false)?;
-        let mut host = cx.model_boxes();
+        let mut host = cx.group_host();
         cx.kernel(comp.as_deref(), |edit| {
             pm_edit::groups::group_placement(edit, index, time, &mut *measure, &mut host)
                 .map(|_| ())

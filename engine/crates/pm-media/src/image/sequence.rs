@@ -78,23 +78,11 @@ impl ImageSequence {
         })
     }
 
-    /// Compat level 1 plays the available files consecutively, skipping
-    /// missing numbers. This differs from `file_for`'s numbered hold mode.
-    pub fn available_file(&self, index: usize) -> Option<&Path> {
-        self.frames.get(index).map(|f| f.1.as_path())
-    }
-
     pub fn first(&self) -> i64 {
         self.frames[0].0
     }
     pub fn last(&self) -> i64 {
         self.frames[self.frames.len() - 1].0
-    }
-    /// The file showing for frame number `n`: the frame itself, or the last
-    /// frame before a gap (gaps hold the previous image).
-    pub fn file_for(&self, n: i64) -> Option<&Path> {
-        let i = self.frames.partition_point(|f| f.0 <= n).checked_sub(1)?;
-        Some(&self.frames[i].1)
     }
 }
 
@@ -282,12 +270,6 @@ impl Manifest {
         Some(out)
     }
 
-    /// Numbers in the range with no file now, as inclusive ranges.
-    pub fn missing(&self) -> Vec<(i64, i64)> {
-        self.missing_until(&std::sync::atomic::AtomicBool::new(false))
-            .unwrap_or_else(|| vec![(self.first, self.last)])
-    }
-
     /// How the sequence is named in the Project panel:
     /// `shot.[0001-0048].png`.
     pub fn name(&self) -> String {
@@ -446,8 +428,6 @@ mod tests {
         );
         assert_eq!(s.gaps, vec![(4, 5), (8, 9)]);
         assert_eq!(s.padding, 4);
-        assert_eq!(s.file_for(5).unwrap().file_name().unwrap(), "shot.0003.png");
-        assert_eq!(s.file_for(0), None);
     }
 
     #[test]
@@ -470,7 +450,10 @@ mod tests {
         assert_eq!((m.padding, m.first, m.last, m.frames()), (3, 9, 12, 4));
         assert_eq!(m.file(11), dir.path().join("Shot_v2.011.EXR"));
         assert_eq!(m.name(), "Shot_v2.[009-012].EXR");
-        assert_eq!(m.missing(), vec![(11, 11)]);
+        assert_eq!(
+            m.missing_until(&std::sync::atomic::AtomicBool::new(false)),
+            Some(vec![(11, 11)])
+        );
         let file = dir.path().join("sequence.json");
         std::fs::write(&file, m.to_bytes()).unwrap();
         assert_eq!(Manifest::read(&file).unwrap(), Some(m));
@@ -512,7 +495,10 @@ mod tests {
             pm_time::Rate::FPS_24,
         )
         .unwrap();
-        assert_eq!(m.missing(), vec![(2, 999_999)]);
+        assert_eq!(
+            m.missing_until(&std::sync::atomic::AtomicBool::new(false)),
+            Some(vec![(2, 999_999)])
+        );
         assert!(m.present());
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         let cancelled = std::sync::atomic::AtomicBool::new(true);

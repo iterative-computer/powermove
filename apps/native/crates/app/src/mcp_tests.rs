@@ -89,6 +89,119 @@ fn layers(f: &Fixture) -> usize {
         .unwrap()
         .len()
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires bun run local:billing and the local Aerolite account"]
+fn local_aero_multi_turn_smoke() {
+    use pm_agents::{aero, inference, launch};
+    #[derive(Debug)]
+    struct Local(inference::Session);
+    impl inference::PowermoveAccount for Local {
+        fn session(&self) -> Option<inference::Session> {
+            Some(self.0.clone())
+        }
+    }
+    let origin = std::env::var("PM_CLOUD_ORIGIN").unwrap();
+    assert!(inference::local_origin(&origin));
+    let session = inference::Session {
+        origin,
+        token: std::env::var("PM_CLOUD_SESSION").unwrap(),
+    };
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let mut env = launch::Environment::current(f.host.profile.clone(), vec![], vec![]);
+    env.powermove = Some(Arc::new(Local(session)));
+    let tools = f.tools.automation.clone();
+    env.aero = Some(aero::Launcher(Arc::new(move |request, path, _| {
+        pm_mcp::session::aero_tools::Tools::open(
+            tools.clone(),
+            "test",
+            None,
+            path,
+            request.access,
+            None,
+        )
+        .map(|t| Box::new(t) as Box<dyn aero::Session>)
+        .map_err(|e| e.to_string())
+    })));
+    assert!(matches!(
+        inference::standing(&env),
+        inference::Standing::Ready { .. }
+    ));
+    let workspace = f._root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    for turn in 1..=10 {
+        let run = format!("smoke-{turn}");
+        let multi = turn == 4 || turn == 8;
+        let prompt = if multi {
+            "[aero-smoke] [multi] Check the duration, then add one title."
+        } else {
+            "[aero-smoke] Add one title."
+        };
+        let handle = launch::launch(
+            &env,
+            launch::Request {
+                run: run.clone(),
+                prompt: prompt.into(),
+                provider: pm_agents::Provider::Aero,
+                model: Some("pm/anthropic/claude-opus-5-5".into()),
+                effort: Some("high".into()),
+                access: pm_agents::Access::Project,
+                approval: pm_agents::ApprovalMode::Auto,
+                computer_consent: false,
+                workspace: workspace.clone(),
+                images: vec![],
+                role: None,
+                files: vec![],
+                project: Some("test".into()),
+            },
+        )
+        .unwrap();
+        let mut calls = 0;
+        let mut steered = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "turn {turn} stalled");
+            match handle.try_event() {
+                Ok(pm_agents::Event::Completed { result, .. }) => {
+                    assert!(
+                        matches!(result, pm_agents::RunResult::Success { .. }),
+                        "{result:?}"
+                    );
+                    break;
+                }
+                Ok(pm_agents::Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                    assert_ne!(value["isError"], true, "tool {calls} on turn {turn} failed");
+                    calls += 1;
+                    if multi && calls == 2 {
+                        let receipt = handle
+                            .send_checked(pm_agents::transport::Action::Steer {
+                                run: run.clone(),
+                                prompt: "Keep the title one second long.".into(),
+                                images: vec![],
+                            })
+                            .unwrap();
+                        steered = receipt
+                            .recv_timeout(std::time::Duration::from_secs(3))
+                            .unwrap();
+                    }
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(_) => panic!("turn {turn} closed"),
+            }
+        }
+        assert_eq!(calls, if multi { 8 } else { 1 });
+        assert_eq!(steered, multi);
+        assert_eq!(layers(&f), turn);
+        println!("Turn {turn}: {calls} tools, steer={steered}, {turn} titles");
+    }
+}
 /// What the agent panel saved is what `thread_read` returns.
 #[test]
 fn thread_tools_page_the_durable_archive() {
@@ -100,11 +213,18 @@ fn thread_tools_page_the_durable_archive() {
         "updatedAt":5,"provider":"claude","access":"project","lastRunStatus":"completed",
         "lastRunId":"r1","conversation":[{"role":"user","text":long},
         {"role":"assistant","text":"Done."}]}]});
-    use pm_agents::persistence::Store;
-    let mut store = pm_panel_agentpanel::store::KernelStore::bind(fixture.host.kernel.clone())
+    fixture
+        .host
+        .kernel
+        .profile(pm_kernel::profile::ProfileCall::AgentSet {
+            application: false,
+            key: "agentThreads.test".into(),
+            expected: Some(None),
+            value: archive,
+        })
+        .wait()
+        .unwrap()
         .unwrap();
-    assert!(store.get("agentThreads.test").unwrap().is_none());
-    store.set("agentThreads.test", &archive).unwrap();
     let mut c = fixture.connection();
     c.dispatch("start_session", &json!({"prompt":"read"}))
         .unwrap();
@@ -1037,8 +1157,15 @@ fn a_connection_acts_as_the_run_that_launched_it() {
         "{}",
         refused.message
     );
-    let grant =
-        pm_agents::launch::grants::issue("run-9", pm_agents::Access::Project, None).unwrap();
+    let grant = pm_agents::launch::grants::issue_for_workspace(
+        "run-9",
+        pm_agents::Access::Project,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let mut c = f.connection();
     pm_mcp::transport::ToolConnection::bind_agent_run(&mut c, grant.token());
     start(&mut c);
@@ -4040,4 +4167,365 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
     ] {
         assert!(seen.iter().any(|op| op == expected), "missing routed op: {expected}");
     }
+}
+
+/// Table test exercising every shared control-plane operation across all three
+/// host routes (extension `ext.*`, live MCP `panel_bridge`, headless MCP
+/// `SessionControlPlane`) and recording both shared invariants and intentional
+/// host-visible differences.
+#[gpui::test]
+async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
+    use gpui::px;
+    use pm_mcp::control_plane::{SessionControlPlane, dispatch_local_control};
+    use pm_shell::view::Editor;
+
+    cx.executor().allow_parking();
+
+    fn make_editor(cx: &mut gpui::TestAppContext) -> gpui::Entity<Editor> {
+        let (editor, vcx) = cx.add_window_view(|_, cx| {
+            Editor::new(crate::v4_view_tests::tokens(), None, cx)
+        });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        vcx.simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
+        editor
+    }
+
+    let ext_editor = make_editor(cx);
+    let live_editor = make_editor(cx);
+    let mut headless = SessionControlPlane::default();
+
+    let call_ext = |cx: &mut gpui::TestAppContext, op: &str, args: Value| -> std::result::Result<Value, String> {
+        cx.update(|cx| crate::builtins::dispatch_ext_editor_control_plane(&ext_editor, op, &args, cx))
+    };
+    let call_live = |cx: &mut gpui::TestAppContext, op: &str, args: Value| -> std::result::Result<Value, String> {
+        cx.update(|cx| {
+            crate::panel_bridge::dispatch_live_editor_control_plane(&live_editor, op, &args, cx)
+                .map_err(|e| e.to_string())
+        })
+    };
+    let call_headless = |cp: &mut SessionControlPlane, op: &str, args: Value| -> std::result::Result<Value, String> {
+        dispatch_local_control(cp, op, &args).map_err(|e| e.to_string())
+    };
+
+    // --- 1. layout.get & layout.set ---
+    let ext_l = call_ext(cx, "ext.layout.get", json!({})).unwrap();
+    let live_l = call_live(cx, "layout.get", json!({})).unwrap();
+    let head_l = call_headless(&mut headless, "layout.get", json!({})).unwrap();
+    assert!(ext_l.get("docks").is_some());
+    assert!(ext_l.get("fullWidthBottom").is_none(), "ext returns raw layout_spec");
+    assert!(live_l.get("fullWidthBottom").is_some(), "live returns enriched layout");
+    assert!(head_l.get("fullWidthBottom").is_some(), "headless returns enriched layout");
+    assert_eq!(live_l["docks"], head_l["docks"]);
+
+    let ext_ls = call_ext(cx, "ext.layout.set", json!({ "spec": { "fullWidthBottom": true } })).unwrap();
+    let live_ls = call_live(cx, "layout.set", json!({ "spec": { "fullWidthBottom": true } })).unwrap();
+    let head_ls = call_headless(&mut headless, "layout.set", json!({ "spec": { "fullWidthBottom": true } })).unwrap();
+    assert_eq!(ext_ls["full_width_bottom"], true);
+    assert_eq!(live_ls["fullWidthBottom"], true);
+    assert_eq!(head_ls["fullWidthBottom"], true);
+
+    // --- 2. layout.movePanel, layout.tabWith, layout.setSizes ---
+    assert!(call_ext(cx, "ext.layout.movePanel", json!({ "panelId": "assets", "dockId": "right" })).is_ok());
+    assert!(call_live(cx, "layout.movePanel", json!({ "panelId": "assets", "target": "right" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.movePanel", json!({ "panelId": "assets", "target": "right" })).is_ok());
+    // Protected settings guard across all three
+    assert!(call_ext(cx, "ext.layout.movePanel", json!({ "panelId": "settings", "dockId": "right" })).is_err());
+    assert!(call_live(cx, "layout.movePanel", json!({ "panelId": "settings", "target": "right" })).is_err());
+    assert!(call_headless(&mut headless, "layout.movePanel", json!({ "panelId": "settings", "target": "right" })).is_err());
+
+    assert!(call_ext(cx, "ext.layout.tabWith", json!({ "panelId": "assets", "targetId": "inspector" })).is_ok());
+    assert!(call_live(cx, "layout.tabWith", json!({ "panelId": "assets", "targetId": "inspector" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.tabWith", json!({ "panelId": "assets", "targetId": "inspector" })).is_ok());
+
+    assert!(call_ext(cx, "ext.layout.setSizes", json!({ "dockId": "right", "dockSize": 340 })).is_ok());
+    assert!(call_live(cx, "layout.setSizes", json!({ "right": 340 })).is_ok());
+    assert!(call_headless(&mut headless, "layout.setSizes", json!({ "right": 340 })).is_ok());
+
+    // --- 3. layout.collapse, layout.maximize, layout.close, layout.open ---
+    assert!(call_ext(cx, "ext.layout.collapse", json!({ "panelId": "timeline", "collapsed": true })).is_ok());
+    assert!(call_live(cx, "layout.collapse", json!({ "panelId": "timeline", "collapsed": true })).is_ok());
+    assert!(call_headless(&mut headless, "layout.collapse", json!({ "panelId": "timeline", "collapsed": true })).is_ok());
+    assert!(call_ext(cx, "ext.layout.collapse", json!({ "panelId": "timeline", "collapsed": false })).is_ok());
+    assert!(call_live(cx, "layout.collapse", json!({ "panelId": "timeline", "collapsed": false })).is_ok());
+    assert!(call_headless(&mut headless, "layout.collapse", json!({ "panelId": "timeline", "collapsed": false })).is_ok());
+    // Dock collapse works on live and headless
+    assert!(call_live(cx, "layout.collapse", json!({ "id": "right", "collapsed": true })).is_ok());
+    assert!(call_live(cx, "layout.collapse", json!({ "id": "right", "collapsed": false })).is_ok());
+    assert!(call_headless(&mut headless, "layout.collapse", json!({ "id": "right", "collapsed": true })).is_ok());
+    assert!(call_headless(&mut headless, "layout.collapse", json!({ "id": "right", "collapsed": false })).is_ok());
+
+    let ext_max = call_ext(cx, "ext.layout.maximize", json!({ "panelId": "timeline" })).unwrap();
+    let live_max = call_live(cx, "layout.maximize", json!({ "panelId": "timeline" })).unwrap();
+    let head_max = call_headless(&mut headless, "layout.maximize", json!({ "panelId": "timeline" })).unwrap();
+    assert_eq!(ext_max["maximized_panel"], "timeline");
+    assert_eq!(live_max["maximizedPanel"], "timeline");
+    assert_eq!(head_max["maximizedPanel"], "timeline");
+    assert!(call_ext(cx, "ext.layout.maximize", json!({})).is_ok());
+    assert!(call_live(cx, "layout.maximize", json!({})).is_ok());
+    assert!(call_headless(&mut headless, "layout.maximize", json!({})).is_ok());
+
+    assert!(call_ext(cx, "ext.layout.close", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_live(cx, "layout.close", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.close", json!({ "panelId": "assets" })).is_ok());
+    // Idempotency difference on closing already-closed panel: ext errors, live/headless succeed
+    assert!(call_ext(cx, "ext.layout.close", json!({ "panelId": "assets" })).is_err());
+    assert!(call_live(cx, "layout.close", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.close", json!({ "panelId": "assets" })).is_ok());
+
+    assert!(call_ext(cx, "ext.layout.open", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_live(cx, "layout.open", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.open", json!({ "panelId": "assets" })).is_ok());
+
+    // --- 4. layout.popout (host default rect & shape differences) & layout.dockFloating ---
+    let ext_pop = call_ext(cx, "ext.layout.popout", json!({ "panelId": "assets" })).unwrap();
+    let live_pop = call_live(cx, "layout.popout", json!({ "panelId": "assets" })).unwrap();
+    let head_pop = call_headless(&mut headless, "layout.popout", json!({ "panelId": "assets" })).unwrap();
+    assert!(ext_pop.get("id").is_none());
+    assert_eq!((&ext_pop["x"], &ext_pop["y"], &ext_pop["width"], &ext_pop["height"]), (&json!(120.0), &json!(120.0), &json!(320.0), &json!(420.0)));
+    assert_eq!(live_pop["id"], "assets");
+    assert_eq!((&live_pop["x"], &live_pop["y"], &live_pop["width"], &live_pop["height"]), (&json!(120.0), &json!(120.0), &json!(340.0), &json!(480.0)));
+    assert_eq!(head_pop["id"], "assets");
+    assert_eq!((&head_pop["x"], &head_pop["y"], &head_pop["width"], &head_pop["height"]), (&json!(100.0), &json!(100.0), &json!(360.0), &json!(520.0)));
+
+    // dockFloating requires dockId on ext, defaults to "right" on live & headless
+    assert!(call_ext(cx, "ext.layout.dockFloating", json!({ "panelId": "assets" })).is_err());
+    assert!(call_ext(cx, "ext.layout.dockFloating", json!({ "panelId": "assets", "dockId": "left" })).is_ok());
+    assert!(call_live(cx, "layout.dockFloating", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.dockFloating", json!({ "panelId": "assets" })).is_ok());
+
+    // --- 5. workspace.* ---
+    let ext_wl = call_ext(cx, "ext.workspace.list", json!({})).unwrap();
+    let live_wl = call_live(cx, "workspace.list", json!({})).unwrap();
+    let head_wl = call_headless(&mut headless, "workspace.list", json!({})).unwrap();
+    assert!(ext_wl.get("activeWorkspaceId").is_some() && ext_wl["workspaces"].is_array());
+    assert!(live_wl.is_array());
+    assert!(head_wl.is_array());
+
+    let ext_wg = call_ext(cx, "ext.workspace.get", json!({})).unwrap();
+    let live_wg = call_live(cx, "workspace.get", json!({})).unwrap();
+    let head_wg = call_headless(&mut headless, "workspace.get", json!({})).unwrap();
+    assert!(ext_wg.is_object());
+    assert_eq!(live_wg["active"], true);
+    assert!(live_wg["layout"]["fullWidthBottom"].is_boolean());
+    assert_eq!(head_wg["active"], true);
+    assert!(head_wg["layout"]["fullWidthBottom"].is_boolean());
+
+    let ext_wc = call_ext(cx, "ext.workspace.create", json!({ "name": "Table WS" })).unwrap();
+    let live_wc = call_live(cx, "workspace.create", json!({ "name": "Table WS" })).unwrap();
+    let head_wc = call_headless(&mut headless, "workspace.create", json!({ "name": "Table WS" })).unwrap();
+    let ext_ws_id = ext_wc["id"].as_str().expect("ext create returns full record").to_owned();
+    let live_ws_id = live_wc.as_str().expect("live create returns id string").to_owned();
+    let head_ws_id = head_wc.as_str().expect("headless create returns id string").to_owned();
+
+    assert!(call_ext(cx, "ext.workspace.activate", json!({ "id": ext_ws_id })).is_ok());
+    assert!(call_live(cx, "workspace.activate", json!({ "id": live_ws_id })).is_ok());
+    assert!(call_headless(&mut headless, "workspace.activate", json!({ "id": head_ws_id })).is_ok());
+
+    assert!(call_ext(cx, "ext.workspace.rename", json!({ "id": ext_ws_id, "name": "Table WS 2" })).is_ok());
+    assert!(call_live(cx, "workspace.rename", json!({ "id": live_ws_id, "newName": "Table WS 2" })).is_ok());
+    assert!(call_headless(&mut headless, "workspace.rename", json!({ "id": head_ws_id, "newName": "Table WS 2" })).is_ok());
+
+    let ext_dup = call_ext(cx, "ext.workspace.duplicate", json!({ "id": ext_ws_id, "name": "Dup" })).unwrap();
+    let live_dup = call_live(cx, "workspace.duplicate", json!({ "id": live_ws_id, "name": "Dup" })).unwrap();
+    let head_dup = call_headless(&mut headless, "workspace.duplicate", json!({ "id": head_ws_id, "name": "Dup" })).unwrap();
+    let ext_dup_id = ext_dup["id"].as_str().unwrap().to_owned();
+    let live_dup_id = live_dup.as_str().unwrap().to_owned();
+    let head_dup_id = head_dup.as_str().unwrap().to_owned();
+
+    let ext_exp = call_ext(cx, "ext.workspace.export", json!({ "id": ext_dup_id })).unwrap();
+    let live_exp = call_live(cx, "workspace.export", json!({ "id": live_dup_id })).unwrap();
+    let head_exp = call_headless(&mut headless, "workspace.export", json!({ "id": head_dup_id })).unwrap();
+    assert!(ext_exp.is_object(), "ext export returns JSON object");
+    assert!(live_exp.is_string(), "live export returns JSON string");
+    assert!(head_exp.is_string(), "headless export returns JSON string");
+
+    let ext_imp = call_ext(cx, "ext.workspace.import", json!({ "json": ext_exp })).unwrap();
+    let live_imp = call_live(cx, "workspace.import", json!({ "json": live_exp })).unwrap();
+    let head_imp = call_headless(&mut headless, "workspace.import", json!({ "json": head_exp })).unwrap();
+    assert!(ext_imp["id"].is_string());
+    assert!(live_imp.is_string());
+    assert!(head_imp.is_string());
+
+    let ext_del = call_ext(cx, "ext.workspace.delete", json!({ "id": ext_dup_id })).unwrap();
+    let live_del = call_live(cx, "workspace.delete", json!({ "id": live_dup_id })).unwrap();
+    let head_del = call_headless(&mut headless, "workspace.delete", json!({ "id": head_dup_id })).unwrap();
+    assert_eq!(ext_del, json!({ "deleted": ext_dup_id }));
+    assert_eq!(live_del, json!({ "deleted": true, "id": live_dup_id }));
+    assert_eq!(head_del, json!({ "deleted": true, "id": head_dup_id }));
+
+    let ext_ap = call_ext(cx, "ext.workspace.applyPreset", json!({ "presetId": "after-effects" })).unwrap();
+    let live_ap = call_live(cx, "workspace.applyPreset", json!({ "id": "after-effects" })).unwrap();
+    let head_ap = call_headless(&mut headless, "workspace.applyPreset", json!({ "id": "after-effects" })).unwrap();
+    assert_eq!(ext_ap["preset"], "after-effects");
+    assert!(ext_ap.get("workspaceId").is_some() && ext_ap.get("theme").is_none());
+    assert_eq!(live_ap["preset"], "after-effects");
+    assert!(live_ap.get("activeWorkspaceId").is_some() && live_ap.get("workspaceId").is_some() && live_ap.get("theme").is_some());
+    assert_eq!(head_ap["preset"], "after-effects");
+    assert!(head_ap.get("activeWorkspaceId").is_some() && head_ap.get("workspaceId").is_none() && head_ap.get("theme").is_some());
+
+    assert!(call_ext(cx, "ext.workspace.reset", json!({ "id": "design" })).is_ok());
+    assert!(call_live(cx, "workspace.reset", json!({ "id": "design" })).is_ok());
+    assert!(call_headless(&mut headless, "workspace.reset", json!({ "id": "design" })).is_ok());
+
+    // --- 6. theme.* ---
+    let ext_tg = call_ext(cx, "ext.theme.get", json!({})).unwrap();
+    let live_tg = call_live(cx, "theme.get", json!({})).unwrap();
+    let head_tg = call_headless(&mut headless, "theme.get", json!({})).unwrap();
+    assert!(ext_tg.get("tokens").is_some() && ext_tg.get("resolvedDark").is_none());
+    assert!(live_tg.get("tokens").is_some() && live_tg.get("resolvedDark").is_some());
+    assert!(head_tg.get("resolvedDark").is_some() && head_tg.get("schemaCount").is_some() && head_tg.get("tokens").is_none());
+
+    let ext_tm = call_ext(cx, "ext.theme.setMode", json!({ "mode": "light" })).unwrap();
+    let live_tm = call_live(cx, "theme.setMode", json!({ "mode": "light" })).unwrap();
+    let head_tm = call_headless(&mut headless, "theme.setMode", json!({ "mode": "light" })).unwrap();
+    assert_eq!(ext_tm["mode"], "light");
+    assert_eq!(live_tm["mode"], "light");
+    assert_eq!(head_tm["mode"], "light");
+
+    let ext_tp = call_ext(cx, "ext.theme.patch", json!({ "tokens": { "colors.accent": "#2288ee" } })).unwrap();
+    let live_tp = call_live(cx, "theme.patch", json!({ "tokens": { "colors.accent": "#2288ee" } })).unwrap();
+    let head_tp = call_headless(&mut headless, "theme.patch", json!({ "tokens": { "colors.accent": "#2288ee" } })).unwrap();
+    assert!(ext_tp.get("override").is_some() && ext_tp.get("tokens").is_some());
+    assert_eq!(live_tp["dark"]["colors.accent"], "#2288EE");
+    assert_eq!(head_tp["dark"]["colors.accent"], "#2288EE");
+
+    let ext_css = call_ext(cx, "ext.theme.applyCss", json!({ "css": "/* t */" })).unwrap();
+    let live_css = call_live(cx, "theme.applyCss", json!({ "css": "/* t */" })).unwrap();
+    let head_css = call_headless(&mut headless, "theme.applyCss", json!({ "css": "/* t */" })).unwrap();
+    assert_eq!(ext_css, json!({ "customCss": "/* t */" }));
+    assert_eq!(live_css["customCss"], "/* t */");
+    assert_eq!(head_css["customCss"], "/* t */");
+
+    assert!(call_ext(cx, "ext.theme.reset", json!({})).is_ok());
+    assert!(call_live(cx, "theme.reset", json!({})).is_ok());
+    assert!(call_headless(&mut headless, "theme.reset", json!({})).is_ok());
+
+    assert!(call_ext(cx, "ext.theme.schema", json!({})).unwrap().is_array());
+    assert!(call_live(cx, "theme.schema", json!({})).unwrap().is_array());
+
+    // --- 7. chrome.* ---
+    let ext_tb = call_ext(cx, "ext.chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
+    let live_tb = call_live(cx, "chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
+    let head_tb = call_headless(&mut headless, "chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
+    assert_eq!(ext_tb["hidden"], json!(["share"]));
+    assert_eq!(live_tb["hidden"], json!(["share"]));
+    assert_eq!(head_tb["hidden"], json!(["share"]));
+    // Protected settings cannot be hidden in toolbar on ext & live
+    assert!(call_ext(cx, "ext.chrome.toolbar.set", json!({ "hidden": ["settings"] })).is_err());
+    assert!(call_live(cx, "chrome.toolbar.set", json!({ "hidden": ["settings"] })).is_err());
+
+    let ext_tbg = call_ext(cx, "ext.chrome.toolbar.get", json!({})).unwrap();
+    let live_tbg = call_live(cx, "chrome.toolbar.get", json!({})).unwrap();
+    let head_tbg = call_headless(&mut headless, "chrome.toolbar.get", json!({})).unwrap();
+    // Extension toolbar.set replaces the override; live & headless merge into the existing override.
+    assert_eq!(ext_tbg["hidden"], json!(["share"]));
+    assert!(ext_tbg["order"].is_null());
+    assert_eq!(live_tbg, head_tbg);
+    assert!(live_tbg["order"].is_array());
+
+    assert!(call_ext(cx, "ext.chrome.panelHeaders", json!({ "panelId": "timeline", "title": "Tracks" })).is_ok());
+    let live_ph = call_live(cx, "chrome.panelHeaders.set", json!({ "panelId": "timeline", "title": "Tracks" })).unwrap();
+    let head_ph = call_headless(&mut headless, "chrome.panelHeaders.set", json!({ "panelId": "timeline", "title": "Tracks" })).unwrap();
+    assert_eq!(live_ph["timeline"]["title"], "Tracks");
+    assert_eq!(head_ph["timeline"]["title"], "Tracks");
+    assert!(call_ext(cx, "ext.chrome.panelHeaders", json!({ "clear": true, "panelId": "timeline" })).is_ok());
+    assert!(call_live(cx, "chrome.panelHeaders.clear", json!({ "panelId": "timeline" })).is_ok());
+    assert!(call_headless(&mut headless, "chrome.panelHeaders.clear", json!({ "panelId": "timeline" })).is_ok());
+
+    let ext_sb = call_ext(cx, "ext.chrome.statusBar", json!({ "visible": false })).unwrap();
+    let live_sb = call_live(cx, "chrome.statusBar.set", json!({ "visible": false })).unwrap();
+    let head_sb = call_headless(&mut headless, "chrome.statusBar.set", json!({ "visible": false })).unwrap();
+    assert_eq!(ext_sb["visible"], false);
+    assert_eq!(live_sb["visible"], false);
+    assert_eq!(head_sb["visible"], false);
+
+    let live_str = call_live(cx, "chrome.strings.set", json!({ "strings": { "Timeline": "Sequence" } })).unwrap();
+    let head_str = call_headless(&mut headless, "chrome.strings.set", json!({ "strings": { "Timeline": "Sequence" } })).unwrap();
+    assert_eq!(live_str, head_str);
+    assert_eq!(call_live(cx, "chrome.strings.clear", json!({})).unwrap(), json!({}));
+    assert_eq!(call_headless(&mut headless, "chrome.strings.clear", json!({})).unwrap(), json!({}));
+
+    let live_tl = call_live(cx, "chrome.timeline.set", json!({ "rowHeight": 34 })).unwrap();
+    let head_tl = call_headless(&mut headless, "chrome.timeline.set", json!({ "rowHeight": 34 })).unwrap();
+    assert_eq!(live_tl["rowHeight"], 34.0);
+    assert_eq!(head_tl["rowHeight"], 34.0);
+
+    // --- 8. keymap.* ---
+    let ext_kg = call_ext(cx, "ext.keymap.get", json!({})).unwrap();
+    let live_kg = call_live(cx, "keymap.get", json!({})).unwrap();
+    let head_kg = call_headless(&mut headless, "keymap.get", json!({})).unwrap();
+    assert!(ext_kg.get("conflicts").is_none());
+    assert!(live_kg.get("conflicts").is_some());
+    assert!(head_kg.get("conflicts").is_some());
+
+    let ext_kp = call_ext(cx, "ext.keymap.presets", json!({})).unwrap();
+    let live_kp = call_live(cx, "keymap.presets", json!({})).unwrap();
+    let head_kp = call_headless(&mut headless, "keymap.presets", json!({})).unwrap();
+    assert!(ext_kp["presets"].is_array() && ext_kp["presets"][0].get("label").is_some());
+    assert!(live_kp.is_array() && live_kp[0].get("label").is_some() && live_kp[0].get("name").is_some());
+    assert!(head_kp.is_array() && head_kp[0].get("name").is_some() && head_kp[0].get("label").is_none());
+
+    assert!(call_ext(cx, "ext.keymap.setPreset", json!({ "presetId": "after-effects" })).is_ok());
+    assert!(call_live(cx, "keymap.setPreset", json!({ "id": "after-effects" })).is_ok());
+    assert!(call_headless(&mut headless, "keymap.setPreset", json!({ "id": "after-effects" })).is_ok());
+
+    assert!(call_ext(cx, "ext.keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+    assert!(call_live(cx, "keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+    assert!(call_headless(&mut headless, "keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+
+    assert!(call_ext(cx, "ext.keymap.unbind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+    assert!(call_live(cx, "keymap.unbind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+    assert!(call_headless(&mut headless, "keymap.unbind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+
+    assert!(call_ext(cx, "ext.keymap.conflicts", json!({})).unwrap()["conflicts"].is_array());
+    assert!(call_live(cx, "keymap.conflicts", json!({})).unwrap().is_array());
+    assert!(call_headless(&mut headless, "keymap.conflicts", json!({})).unwrap().is_array());
+
+    // --- 9. controls.* ---
+    let ext_ci = call_ext(cx, "ext.controls.inventory", json!({})).unwrap();
+    let live_ci = call_live(cx, "controls.inventory", json!({})).unwrap();
+    let head_ci = call_headless(&mut headless, "controls.inventory", json!({})).unwrap();
+    assert_eq!(ext_ci, live_ci);
+    assert_eq!(live_ci, head_ci);
+
+    let style = json!({ "target": "toolbar.tools", "style": { "material": "flat", "radius": 4 } });
+    assert_eq!(
+        call_ext(cx, "ext.controls.set", style.clone()).unwrap(),
+        call_live(cx, "controls.set", style.clone()).unwrap()
+    );
+    assert_eq!(
+        call_live(cx, "controls.set", style.clone()).unwrap(),
+        call_headless(&mut headless, "controls.set", style).unwrap()
+    );
+    assert_eq!(
+        call_ext(cx, "ext.controls.get", json!({ "target": "toolbar.tools" })).unwrap(),
+        call_headless(&mut headless, "controls.get", json!({ "target": "toolbar.tools" })).unwrap()
+    );
+    assert!(call_ext(cx, "ext.controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
+    assert!(call_live(cx, "controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
+    assert!(call_headless(&mut headless, "controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
+    assert!(call_ext(cx, "ext.controls.preset", json!({ "name": "flat-square" })).is_ok());
+    assert!(call_live(cx, "controls.preset", json!({ "name": "flat-square" })).is_ok());
+    assert!(call_headless(&mut headless, "controls.preset", json!({ "name": "flat-square" })).is_ok());
+    let mount_args = json!({
+        "target": "chrome.topBar",
+        "spec": { "id": "test-btn", "kind": "button", "label": "Hi" },
+        "mode": "replace"
+    });
+    assert!(call_ext(cx, "ext.controls.mount", mount_args.clone()).is_ok());
+    assert!(call_live(cx, "controls.mount", mount_args.clone()).is_ok());
+    assert!(call_headless(&mut headless, "controls.mount", mount_args).is_ok());
+    assert!(call_ext(cx, "ext.controls.unmount", json!({ "target": "chrome.topBar" })).is_ok());
+    assert!(call_live(cx, "controls.unmount", json!({ "target": "chrome.topBar" })).is_ok());
+    assert!(call_headless(&mut headless, "controls.unmount", json!({ "target": "chrome.topBar" })).is_ok());
+    assert!(call_ext(cx, "ext.controls.reset", json!({})).is_ok());
+    assert!(call_live(cx, "controls.reset", json!({})).is_ok());
+    assert!(call_headless(&mut headless, "controls.reset", json!({})).is_ok());
+
+    // --- 10. tools.* (headless tool state + live canonicalization check) ---
+    let head_ts = call_headless(&mut headless, "tools.set", json!({ "tool": "pen" })).unwrap();
+    assert_eq!(head_ts["tool"], "pen");
+    assert_eq!(crate::session::canonical_tool_name("toolPen"), "pen");
+    assert_eq!(crate::session::canonical_tool_name("toolRazor"), "razor");
 }

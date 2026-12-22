@@ -162,11 +162,11 @@ mod tests {
         doc.insert("scenes".into(), json!([{ "nodes": [0] }]));
         let glb = w.finish(doc);
         assert_eq!(glb.len() % 4, 0);
-        let (model, _, facts) = crate::model_import::import(&glb).unwrap();
+        let model = crate::gltf::load(&glb).unwrap();
         assert_eq!(
-            model.meshes[0].primitives[0].indices.as_deref(),
+            model.geometries[0].index.as_deref().map(Vec::as_slice),
             Some(&[0, 1, 2][..])
         );
-        assert_eq!((facts.vertices, facts.triangles), (3, 1));
+        assert_eq!((model.vertices, model.triangles), (3, 1));
     }
 }

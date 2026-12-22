@@ -5,15 +5,18 @@ mod agent_context;
 pub mod agent_completion;
 mod agent_host;
 mod agent_media;
+mod agent_reader;
 mod presets;
 mod panel_header;
 pub use panel_header::HeaderPlans;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
 mod chrome;
+mod confined;
+pub use confined::{StoreAdmission, V4_COMMAND, V4_TOOL};
 mod cut_review;
 pub use agent_host::AgentCarry;
-pub use models::APPLICATION_AGENT_STORE;
+pub use models::{APPLICATION_AGENT_STORE, extension_name};
 pub use pm_panel_inspector::EffectClipboard;
 pub use properties::STARTING_EXPRESSION;
 pub use settings::{MASTERING_PEAKS, RESOLUTIONS, set_notification_status};
@@ -225,6 +228,13 @@ pub struct Publication {
     pub generation: u64,
     pub surface: Arc<Surface>,
 }
+/// Typed native panel effects that cross from `pm-builtins` to the app
+/// without round-tripping through JSON.
+#[derive(Clone, Debug)]
+pub enum PlatformAction {
+    Viewer(pm_panel_viewerchrome::HostAction),
+    Project(pm_panel_media::HostRequest),
+}
 #[derive(Clone, Debug)]
 pub struct PlatformRequest {
     /// Holds files through the handoff from the panel realm to the app.
@@ -234,6 +244,7 @@ pub struct PlatformRequest {
     pub generation: u64,
     pub operation: String,
     pub input: Value,
+    pub typed: Option<PlatformAction>,
 }
 mod surface_transfer;
 
@@ -363,12 +374,26 @@ pub struct Builtins {
     forks: Mutex<BTreeMap<String, (String, Value)>>,
     /// The speech store's revision Settings last published (`publish_speech_changes`).
     speech_published: std::sync::atomic::AtomicU64,
+    /// What each Store extension in this window may call (`confine_store`).
+    store_admission: Mutex<Option<StoreAdmissions>>,
 }
+type StoreAdmissions = Arc<dyn Fn(&str) -> Option<StoreAdmission> + Send + Sync>;
+/// How an extension's web `fetch()` reaches the network: `true` for a Store
+/// extension, which reaches public HTTPS hosts only (`set_fetch`).
+pub type WebFetch = Arc<
+    dyn Fn(FetchRequest, bool, Cancellation) -> Result<Box<dyn pm_runtime_v8::HostRequest>>
+        + Send
+        + Sync,
+>;
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
 struct Broker {
     /// Third-party v4 surface extensions mounted in this window.
     extensions: Mutex<std::collections::BTreeSet<String>>,
+    /// Those of them from the Store, running confined.
+    confined: Mutex<std::collections::BTreeSet<String>>,
+    /// Extensions' web `fetch()`; none refuses it.
+    web_fetch: Mutex<Option<WebFetch>>,
     project: String,
     application: bool,
     kernel: KernelHandle,
@@ -424,7 +449,6 @@ struct Broker {
     /// The app's effect clipboard, given to each panel's inspector model.
     effect_clipboard: Mutex<EffectClipboard>,
     presets: Mutex<presets::Library>,
-    preset_sheet: Mutex<Option<Value>>,
     /// Set while the window closes: its realms' ends are not removals.
     closing: std::sync::atomic::AtomicBool,
     /// Built-in panels parked while closed (`Builtins::park`).
@@ -852,19 +876,40 @@ impl Builtins {
             save(&mut state)?;
             effect
         };
+        // A direction the running turn can't take now (it is settling)
+        // waits to be the thread's next turn, and no run carries it yet. Where
+        // it went is read under the lock that sent it: the worker may make it
+        // the next turn as soon as that lock is free.
+        let delivered = agent_host::dispatch_effect(
+            &agent,
+            &link,
+            &self.broker.kernel,
+            self.broker.application,
+            &effect,
+        )?;
+        if steer.is_some()
+            && let agent_host::Delivery::Refused(error) = &delivered
+        {
+            return Err(format!(
+                "Your direction could not be delivered: {error}. Please send it again."
+            ));
+        }
+        let queued = steer.is_some() && delivered == agent_host::Delivery::Queued;
         let delivery = match (&effect.kind, steer.is_some()) {
             (pm_panel_agentpanel::model::EffectKind::Answer { .. }, _) => "answered",
+            (_, true) if queued => "queued",
             (_, true) => "live",
             _ => "started",
         };
-        run_effect(&effect)?;
         link.touch();
         let result = describe(
             &thread,
-            if tool == "thread_send" {
-                json!({"delivery":delivery})
-            } else {
-                json!({})
+            match tool {
+                "thread_send" if queued => json!({"delivery":delivery,"runId":null}),
+                // The run that took it, whatever runs by now.
+                "thread_send" if steer.is_some() => json!({"delivery":delivery,"runId":steer}),
+                "thread_send" => json!({"delivery":delivery}),
+                _ => json!({}),
             },
         )?;
         if let Some(key) = request_key {
@@ -1277,7 +1322,7 @@ impl Builtins {
                 .ok_or("This agent run is no longer active.")?;
             (agent, backend.native.agent_link.clone())
         };
-        let result = agent_tasks::call(&agent, &link, tool, args);
+        let result = agent_tasks::call(&agent, &link, &self.broker.kernel, tool, args);
         agent_host::ensure_worker(&agent, &link, &self.broker.kernel, self.broker.application);
         link.touch();
         link.publish_now();
@@ -1485,6 +1530,32 @@ impl Builtins {
         )
     }
 
+    /// The agent runs running now, across this project's threads: a run
+    /// leaving it has ended, whatever other run goes on or starts after it.
+    /// `None` while the Agent panel's state is busy; never waits.
+    pub fn agent_running_runs(&self) -> Option<std::collections::BTreeSet<String>> {
+        let entries = self.broker.entries.try_lock().ok()?;
+        let Some(entry) = entries.get("agent").cloned() else {
+            return Some(Default::default());
+        };
+        drop(entries);
+        let backend = entry.try_lock().ok()?.backend.clone();
+        let backend = backend.try_lock().ok()?;
+        let Some(agent) = backend.native.agent.clone() else {
+            return Some(Default::default());
+        };
+        drop(backend);
+        let state = agent.try_lock().ok()?;
+        let panel = &state.panel;
+        Some(
+            panel
+                .summaries()
+                .into_iter()
+                .filter_map(|thread| Some(panel.session(&thread.id).ok()?.run.as_ref()?.id.clone()))
+                .collect(),
+        )
+    }
+
     /// Live facts across every thread, independent of panel visibility.
     pub fn agent_launcher_tasks(&self) -> LauncherFacts {
         self.agent_status();
@@ -1525,17 +1596,6 @@ impl Builtins {
     /// Adding the effect `definition` to `layer` at `time` as the Effects
     /// panel `panel` adds one (its definitions, extensions' included): the
     /// commands of one Undo step.
-    pub fn show_preset_sheet(&self, hint: Value) {
-        *self.broker.preset_sheet.shared() = Some(hint);
-    }
-    pub fn preset_sheet(&self, hint: Value) -> Result<Ticket<Evaluation>> {
-        self.show_preset_sheet(hint);
-        match self.realm_of("fxbrowser") {
-            Ok(realm) => realm.eval("__pmBuiltin.publish()"),
-            Err(Error::Closed) => self.mount_builtin("fxbrowser"),
-            Err(e) => Err(e),
-        }
-    }
     pub fn effect_commands(
         &self,
         panel: &str,
@@ -1639,6 +1699,16 @@ impl Builtins {
         let backend = self.backend(PROJECT_PANEL).ok()?;
         let backend = backend.shared();
         backend.native.project.panel.drag.clone()
+    }
+    /// The files the Project panel last had dragged, for a target that hears
+    /// of the drop once that panel has let the drag go (the Agent composer).
+    pub fn project_dropped(&self) -> Vec<String> {
+        let Ok(backend) = self.backend(PROJECT_PANEL) else {
+            return vec![];
+        };
+        let backend = backend.shared();
+        let drag = backend.native.project.panel.last_drag.clone();
+        drag.map(|drag| drag.assets).unwrap_or_default()
     }
     pub fn project_id(&self) -> &str {
         &self.broker.project
@@ -1848,6 +1918,8 @@ impl Builtins {
         agent.set_wake(wake.clone());
         let broker = Arc::new(Broker {
             extensions: Default::default(),
+            confined: Default::default(),
+            web_fetch: Default::default(),
             project: project.into(),
             application,
             kernel,
@@ -1895,7 +1967,6 @@ impl Builtins {
             theme_request: Default::default(),
             effect_clipboard: Default::default(),
             presets: Default::default(),
-            preset_sheet: Default::default(),
             painters: Default::default(),
             chrome: Default::default(),
             closing: Default::default(),
@@ -1941,6 +2012,7 @@ impl Builtins {
             forks: Mutex::default(),
             // A Settings mounted from here on reads the store as it is.
             speech_published: crate::speech::revision().into(),
+            store_admission: Mutex::default(),
         })
     }
     /// Ticket is awaited off the UI handler. First publication is delivered only
@@ -2125,6 +2197,13 @@ impl Builtins {
         if builtin_panel(panel).is_none_or(|p| self.broker.application && !p.application) {
             return Err(Error::Invalid("unregistered built-in"));
         }
+        // A built-in's routes reach what only the app may: a Store extension
+        // takes one's place only trusted, with full access.
+        if graph["confined"] == true {
+            return Err(Error::Invalid(
+                "A Store extension replaces a built-in panel only with full access",
+            ));
+        }
         let _replacement = self.panel_replacements.shared();
         self.retire(panel);
         self.forks
@@ -2176,11 +2255,11 @@ impl Builtins {
     pub fn set_agent_media_preview(&self, preview: std::sync::Arc<agent_media::Preview>) {
         self.broker.agent.files.shared().preview = Some(preview);
     }
-    pub fn set_agent_capture(&self, capture: std::sync::Arc<agent_context::FrameCapture>) {
-        self.broker.agent.set_capture(capture);
+    pub fn set_agent_original(&self, original: std::sync::Arc<agent_reader::Original>) {
+        *self.broker.agent.original.shared() = Some(original);
     }
-    pub fn set_agent_focus(&self, focus: Value) {
-        self.broker.agent.set_focus(focus);
+    pub fn set_agent_panel(&self, panel: &str) {
+        self.broker.agent.set_panel(panel);
     }
     /// Host-owned final verification and result recovery on workers.
     pub fn set_agent_completion(&self, service: std::sync::Arc<agent_completion::Service>) {
@@ -2190,9 +2269,37 @@ impl Builtins {
     pub fn set_agent_notices(&self, sink: std::sync::Arc<NoticeSink>) {
         self.broker.agent.set_notices(sink);
     }
+    /// Where a Store extension's grants come from: `admission(id)` answers what
+    /// it may call, `None` when it may not run. A module graph marked
+    /// `confined` (a Store extension's) mounts only with one.
+    pub fn confine_store(
+        &self,
+        admission: impl Fn(&str) -> Option<StoreAdmission> + Send + Sync + 'static,
+    ) {
+        *self.store_admission.shared() = Some(Arc::new(admission));
+    }
+    /// How extensions' web `fetch()` reaches the network. A local extension
+    /// keeps full freedom; a Store one's calls pass its grants first
+    /// (`network`) and are asked for public HTTPS only. Built-in panels
+    /// never fetch.
+    pub fn set_fetch(
+        &self,
+        fetch: impl Fn(FetchRequest, bool, Cancellation) -> Result<Box<dyn pm_runtime_v8::HostRequest>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.broker.web_fetch.shared() = Some(Arc::new(fetch));
+    }
+    /// Whether `panel` is a Store extension running confined.
+    pub fn is_confined(&self, panel: &str) -> bool {
+        self.broker.confined.shared().contains(panel)
+    }
     /// A third-party v4 extension: its own isolate, the same host and native
     /// surface path as a built-in, and a module graph from the native compiler.
     /// `hot` is what the previous version left in `api.hot.data` (`hot()`).
+    /// A Store extension's isolate is in its confined helper: its calls pass
+    /// its grants before they reach the broker.
     pub fn mount_extension(
         &self,
         id: &str,
@@ -2203,10 +2310,37 @@ impl Builtins {
         if builtin_panel(id).is_some() || extensions.contains_key(id) || self.broker.application {
             return Err(Error::Invalid("extension panel id is taken"));
         }
+        let confinement = if graph["confined"] == true {
+            let admission = self
+                .store_admission
+                .shared()
+                .as_ref()
+                .and_then(|admission| admission(id))
+                .ok_or(Error::Invalid("Store extension is not admitted"))?;
+            let guard = confined::Guard::new(id, admission);
+            let confinement: Confinement =
+                Arc::new(move |operation, input| guard.check(operation, input));
+            Some(confinement)
+        } else {
+            None
+        };
         self.broker.extensions.shared().insert(id.into());
-        let realm = self
-            .pool
-            .shared_builtin_panel_realm(id, self.broker.wake.clone())?;
+        if confinement.is_some() {
+            self.broker.confined.shared().insert(id.into());
+        }
+        let realm = match confinement {
+            Some(confinement) => {
+                self.pool
+                    .confined_realm(id, &store_helper_executable(), confinement)
+            }
+            None => self
+                .pool
+                .shared_builtin_panel_realm(id, self.broker.wake.clone()),
+        }
+        .inspect_err(|_| {
+            self.broker.extensions.shared().remove(id);
+            self.broker.confined.shared().remove(id);
+        })?;
         let _bundle = realm.eval(BUNDLE)?;
         let ticket = realm.eval(format!(
             "__pmBuiltin.mountExtension({},{},undefined,{})",
@@ -2229,6 +2363,7 @@ impl Builtins {
             realm.close();
         }
         self.broker.extensions.shared().remove(id);
+        self.broker.confined.shared().remove(id);
         // Its surface and router go too; a late call from it is a stale generation.
         self.broker.forget_effects(id);
         self.broker.remove_entry(id);
@@ -2495,9 +2630,6 @@ impl Builtins {
         self.realm_of(panel).ok().map(|realm| realm.queue_stats())
     }
     fn needs_publication(&self, panel: &str) -> bool {
-        if panel == "fxbrowser" && self.broker.preset_sheet.shared().is_some() {
-            return true;
-        }
         let Some(entry) = self.broker.entry(panel) else {
             return true;
         };
@@ -3576,7 +3708,8 @@ impl Broker {
     /// Hands a panel's native platform requests to the host and wakes it.
     fn forward_platform(&self, backend: &mut Backend, panel: &str, generation: u64) {
         let requests = std::mem::take(&mut backend.native.platform);
-        if requests.is_empty() {
+        let typed = std::mem::take(&mut backend.native.typed_platform);
+        if requests.is_empty() && typed.is_empty() {
             return;
         }
         let mut queue = self.platform.shared();
@@ -3592,28 +3725,38 @@ impl Broker {
             } else {
                 0
             };
-            let received = if operation == "project.effect"
-                && let Some(lookup) = *self.drop_lookup.shared()
-                && let Some(files) = input
-                    .pointer("/effect/Import/files")
-                    .and_then(Value::as_array)
-            {
-                let paths: Vec<_> = files
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(Into::into)
-                    .collect();
-                lookup(&paths)
-            } else {
-                None
-            };
             queue.push(PlatformRequest {
-                received,
+                received: None,
                 id,
                 panel: panel.into(),
                 generation,
                 operation,
                 input,
+                typed: None,
+            });
+        }
+        for action in typed {
+            let (operation, received) = match &action {
+                PlatformAction::Viewer(_) => ("viewer.action", None),
+                PlatformAction::Project(request) => {
+                    let received = match (&request.effect, *self.drop_lookup.shared()) {
+                        (pm_panel_media::Effect::Import { files, .. }, Some(lookup)) => {
+                            let paths: Vec<_> = files.iter().map(Into::into).collect();
+                            lookup(&paths)
+                        }
+                        _ => None,
+                    };
+                    ("project.effect", received)
+                }
+            };
+            queue.push(PlatformRequest {
+                received,
+                id: 0,
+                panel: panel.into(),
+                generation,
+                operation: operation.into(),
+                input: Value::Null,
+                typed: Some(action),
             });
         }
         drop(queue);
@@ -4378,6 +4521,7 @@ impl EngineProxy for Broker {
                     generation: generation.number,
                     operation: operation.into(),
                     input: platform_input,
+                    typed: None,
                 });
                 (self.wake)();
                 Ok(json!(id))
@@ -4391,69 +4535,22 @@ impl EngineProxy for Broker {
                 entry.backend.shared().local_fields();
                 Ok(json!({"search":"effects.search", "scope":"effects.scope"}))
             }
-            "presets.takeSheet" => Ok(self.preset_sheet.shared().take().unwrap_or(Value::Null)),
             "presets.list" => Ok(json!(self.presets.shared().list())),
             "presets.action" => self.presets.shared().action(input).map_err(Error::Host),
-            "presets.choices" => {
-                let mut b = entry.backend.shared();
-                b.sync().map_err(Error::Host)?;
-                let m = b.ensure_model().map_err(|_| Error::Invalid("No open project"))?;
-                let layer = input["layer"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| m.primary().map(str::to_owned))
-                    .ok_or(Error::Invalid("Select a layer"))?;
-                m.preset_choices(&layer)
-                    .map(|v| data::wire(&v))
-                    .map_err(|e| Error::Host(e.to_string()))
-            }
-            "presets.save" => {
-                let mut b = entry.backend.shared();
-                b.sync().map_err(Error::Host)?;
-                let time = b.native.facts["time"].as_f64().unwrap_or(0.);
-                let m = b.ensure_model().map_err(|_| Error::Invalid("No open project"))?;
-                let layer = input["layer"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| m.primary().map(str::to_owned))
-                    .ok_or(Error::Invalid("Select a layer"))?;
-                let strings = |key: &str| {
-                    input[key]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect::<Vec<_>>()
-                };
-                let saved = m
-                    .capture_preset_parameters(
-                        &layer,
-                        input["name"].as_str().unwrap_or(""),
-                        &strings("effects"),
-                        &strings("properties"),
-                        input
-                            .get("parameters")
-                            .map(|_| strings("parameters"))
-                            .as_deref(),
-                        input["animated"] == true,
-                        time,
-                    )
-                    .map_err(|e| Error::Host(e.to_string()))?;
-                let saved = data::wire(&saved);
-                self.presets.shared().save(&saved).map_err(Error::Host)?;
-                Ok(saved)
-            }
             "effects.registry" => {
                 let mut registry = entry.backend.shared().registry();
                 let presets = self.presets.shared().list();
                 entry.backend.shared().presets = presets.clone();
-                for p in presets {
+                for p in &presets {
                     registry["items"].as_array_mut().unwrap().push(json!({"id":format!("preset:{}",p["id"].as_str().unwrap()),"label":p["name"],"group":"My Presets","kind":"preset","installed":true}));
                 }
-                registry["groups"]
-                    .as_array_mut()
-                    .unwrap()
-                    .insert(0, json!("My Presets"));
+                // Presets saved by earlier versions; none can be made now.
+                if !presets.is_empty() {
+                    registry["groups"]
+                        .as_array_mut()
+                        .unwrap()
+                        .insert(0, json!("My Presets"));
+                }
                 Ok(registry)
             }
             "effects.target" => entry.backend.shared().target().map_err(Error::Host),
@@ -4490,6 +4587,7 @@ impl EngineProxy for Broker {
                     generation: generation.number,
                     operation: operation.into(),
                     input: input.clone(),
+                    typed: None,
                 });
                 (self.wake)();
                 Ok(Value::Null)
@@ -4716,15 +4814,24 @@ impl Broker {
     }
 }
 impl HostProxy for Broker {
+    /// An extension's web `fetch()`. A Store extension's reached here past its
+    /// grants (`network`, op `fetch`).
     fn fetch(
         &self,
-        _: &Generation,
-        _: FetchRequest,
-        _: Cancellation,
+        generation: &Generation,
+        request: FetchRequest,
+        cancel: Cancellation,
     ) -> Result<Box<dyn pm_runtime_v8::HostRequest>> {
-        Err(Error::Host(
-            "built-in network access requires service permission".into(),
-        ))
+        let panel = self.panel(generation)?;
+        let fetch = self.web_fetch.shared().clone();
+        match fetch {
+            Some(fetch) if builtin_panel(panel).is_none() => {
+                fetch(request, self.confined.shared().contains(panel), cancel)
+            }
+            _ => Err(Error::Host(
+                "built-in network access requires service permission".into(),
+            )),
+        }
     }
     fn console(&self, _: &Generation, level: &str, message: &str) {
         self.report(format!("{level}: {message}"));

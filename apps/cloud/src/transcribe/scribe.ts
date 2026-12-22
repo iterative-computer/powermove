@@ -1,10 +1,10 @@
 /* ElevenLabs Scribe v3 (`POST /v1/speech-to-text`) with the Worker's own key. The upload streams through: the
    multipart request is the fields, then the client's FLAC as it arrives, then the closing boundary, so the Worker
    never holds a whole file in memory. */
+import { isLoopback } from '../loopback';
 import { V2Error } from '../v2-error';
 
 export const SCRIBE_MODEL = 'scribe_v3';
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 /** Where the calls go and the key they carry; 503 `transcription_unavailable` without a key. A development base URL
     (the simulator) must be a loopback host, so the key never leaves for anywhere else. */
@@ -13,7 +13,7 @@ export function scribeEndpoint(env: CloudflareBindings): { url: string; key: str
   if (!key) throw new V2Error(503, 'transcription_unavailable');
   const raw = env.ELEVENLABS_BASE_URL;
   if (raw) {
-    if (!LOCAL_HOSTS.has(new URL(raw).hostname)) throw new V2Error(503, 'transcription_unavailable');
+    if (!isLoopback(new URL(raw))) throw new V2Error(503, 'transcription_unavailable');
     return { url: `${raw.replace(/\/$/, '')}/v1/speech-to-text`, key };
   }
   return { url: 'https://api.elevenlabs.io/v1/speech-to-text', key };

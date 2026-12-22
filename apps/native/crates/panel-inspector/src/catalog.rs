@@ -30,11 +30,91 @@ pub struct LayerParam {
     pub default: Option<crate::Value>,
     pub default_from: Option<(bool, f64)>,
 }
+/// Inspector row metadata for a layer/content field (`None` for fields that
+/// are exposed structurally without a generic property row, e.g. `content.asset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldRow {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub unit: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldDescriptor {
     pub binding: Binding,
     pub kind: FieldType,
     pub animatable: bool,
+    pub row: Option<FieldRow>,
+}
+
+fn content_row(kind: &str, field: &str) -> Option<FieldRow> {
+    let (id, label, unit) = match field {
+        "text" => ("content.text", "Text", ""),
+        "font" => ("content.font", "Font", ""),
+        "weight" => ("content.weight", "Weight", ""),
+        "align" => ("content.align", "Align", ""),
+        "size" => ("content.size", "Size", "px"),
+        "tracking" => ("content.tracking", "Tracking", "px"),
+        "leading" => ("content.leading", "Leading", ""),
+        "color" => (
+            "content.color",
+            if kind == "text" || kind == "audio" {
+                "Color"
+            } else {
+                "Fill"
+            },
+            "",
+        ),
+        "w" => ("content.w", "Width", "px"),
+        "h" => ("content.h", "Height", "px"),
+        "shape" => ("content.shape", "Shape", ""),
+        "radius" => ("content.radius", "Corner Radius", "px"),
+        "radiusTL" => ("content.radiusTL", "Top Left", "px"),
+        "radiusTR" => ("content.radiusTR", "Top Right", "px"),
+        "radiusBL" => ("content.radiusBL", "Bottom Left", "px"),
+        "radiusBR" => ("content.radiusBR", "Bottom Right", "px"),
+        "smoothing" => ("content.smoothing", "Corner Smoothing", "%"),
+        "independentCorners" => ("content.independentCorners", "Independent Corners", ""),
+        "stroke" => ("content.stroke", "Stroke", "px"),
+        "strokeColor" => ("content.strokeColor", "Stroke Color", ""),
+        "points" => ("content.points", "Points", ""),
+        "fit" => ("content.fit", "Fit in Box", ""),
+        "trim" => ("content.trim", "Trim Start", "s"),
+        "speed" => ("content.speed", "Speed", ""),
+        "timeRemap" => ("content.timeRemap", "Time Remap", ""),
+        "sourceTime" => ("content.sourceTime", "Source Time", "s"),
+        "gain" => ("content.gain", "Gain", ""),
+        "fadeIn" => ("content.fadeIn", "Fade In", "s"),
+        "fadeOut" => ("content.fadeOut", "Fade Out", "s"),
+        "audioMuted" => ("content.audioMuted", "Mute Audio", ""),
+        "audioGain" => ("content.audioGain", "Gain", ""),
+        _ => return None,
+    };
+    Some(FieldRow { id, label, unit })
+}
+
+fn layer_row(field: &str) -> Option<FieldRow> {
+    let (id, label) = match field {
+        "parent" => ("layer.parent", "Parent"),
+        "matteSource" => ("layer.matteSource", "Track Matte"),
+        "threeD" => ("layer.threeD", "3D"),
+        "continuousRaster" => ("layer.continuousRaster", "Rasterize"),
+        "solo" => ("layer.solo", "Solo"),
+        "visible" => ("layer.visible", "Visible"),
+        "color" => ("layer.color", "Label Color"),
+        _ => return None,
+    };
+    Some(FieldRow { id, label, unit: "" })
+}
+
+fn layer_property_row(field: &str) -> Option<FieldRow> {
+    let (id, label) = match field {
+        "blend" => ("layer.blend", "Blend Mode"),
+        "mblur" => ("layer.mblur", "Motion Blur"),
+        "matteMode" => ("layer.matteMode", "Matte Mode"),
+        _ => return None,
+    };
+    Some(FieldRow { id, label, unit: "" })
 }
 impl Inspector {
     pub fn fields(&self) -> Result<Vec<FieldDescriptor>, InspectorError> {
@@ -54,12 +134,14 @@ impl Inspector {
                         ..Default::default()
                     }),
                     animatable: false,
+                    row: None,
                 });
             }
             out.push(FieldDescriptor {
                 binding: Binding::Composition("backgroundFill".into()),
                 kind: FieldType::Fill,
                 animatable: false,
+                row: None,
             });
             let params = self.composition_field("params");
             if let Some(params) = params.as_object() {
@@ -88,6 +170,7 @@ impl Inspector {
                         binding: Binding::SceneParameter(name.to_string_lossy()),
                         kind,
                         animatable: false,
+                        row: None,
                     });
                 }
             }
@@ -102,15 +185,16 @@ impl Inspector {
         let layer = self.layer_node(id)?;
         let kind = node_text(layer, "type");
         let d = layer.get("d");
-        let mut content = |field: &str, kind: FieldType| {
+        let mut content = |field: &str, field_kind: FieldType| {
             let animatable = pm_eval::address::can_animate_content(layer, field.as_bytes());
             out.push(FieldDescriptor {
                 binding: Binding::Content {
                     layer: id.into(),
                     field: field.into(),
                 },
-                kind,
+                kind: field_kind,
                 animatable,
+                row: content_row(kind, field),
             });
         };
         let number = |step, min, max| {
@@ -218,6 +302,7 @@ impl Inspector {
                         binding: Binding::Property(PropertyId::new(id, format!("x.{}", param.key))),
                         kind: param.kind.clone(),
                         animatable: true,
+                        row: None,
                     });
                 }
             }
@@ -256,6 +341,7 @@ impl Inspector {
                     binding: Binding::Property(PropertyId::new(id, format!("g.{pid}.{param}"))),
                     kind,
                     animatable: true,
+                    row: None,
                 });
             }
         }
@@ -268,6 +354,7 @@ impl Inspector {
                         binding: Binding::Property(PropertyId::new(id, key.to_string_lossy())),
                         kind: FieldType::Opaque,
                         animatable: true,
+                        row: None,
                     });
                 }
             }
@@ -280,6 +367,7 @@ impl Inspector {
                     binding: Binding::Property(PropertyId::new(id, format!("l.{field}"))),
                     kind,
                     animatable: true,
+                    row: layer_property_row(field),
                 });
             }
             for (field, kind) in [
@@ -295,6 +383,7 @@ impl Inspector {
                     },
                     kind,
                     animatable: false,
+                    row: layer_row(field),
                 });
             }
         }
@@ -306,6 +395,7 @@ impl Inspector {
                 },
                 kind: FieldType::Boolean,
                 animatable: false,
+                row: layer_row("continuousRaster"),
             });
         }
         for (field, kind) in [
@@ -320,6 +410,7 @@ impl Inspector {
                 },
                 kind,
                 animatable: false,
+                row: layer_row(field),
             });
         }
         Ok(out)

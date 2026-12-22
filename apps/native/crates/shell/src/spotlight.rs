@@ -1,5 +1,6 @@
 //! Command palette chrome and reusable result decorations.
-use super::{native_color, popup_label, rounded_popup_layer, symbol};
+use crate::appkit::{filled_box, native_color};
+use super::{popup_label, rounded_popup_layer, symbol};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::*;
 use objc2_foundation::{
@@ -22,10 +23,7 @@ fn frame(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 }
 
 fn box_view(mtm: MainThreadMarker, color: &NSColor) -> Retained<NSBox> {
-    let view = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
-    view.setBoxType(NSBoxType::Custom);
-    view.setBorderWidth(0.);
-    view.setFillColor(color);
+    let view = filled_box(mtm, NSRect::ZERO, color);
     view.setAccessibilityElement(false);
     view
 }

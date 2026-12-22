@@ -3,6 +3,7 @@ use pm_mcp::{
     Automation, McpSession,
     services::{ExportChild, VideoDelivered, VideoExportRequest},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -170,4 +171,115 @@ pub fn repo_root() -> PathBuf {
         .and_then(|p| p.parent())
         .expect("mcp-bench lives at apps/native/crates/mcp-bench")
         .to_path_buf()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScenarioResult {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub passed: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScenarioReport {
+    pub passed: usize,
+    pub total: usize,
+    pub pass_rate_pct: f64,
+    pub scenarios: Vec<ScenarioResult>,
+}
+
+impl ScenarioReport {
+    pub fn from_scenarios(scenarios: Vec<ScenarioResult>) -> Self {
+        let total = scenarios.len();
+        let passed = scenarios.iter().filter(|s| s.passed).count();
+        let pass_rate_pct = if total == 0 {
+            0.0
+        } else {
+            (passed as f64 / total as f64) * 100.0
+        };
+        Self {
+            passed,
+            total,
+            pass_rate_pct,
+            scenarios,
+        }
+    }
+}
+
+pub fn scenario(id: &str, name: &str, category: &str, result: Result<(), String>) -> ScenarioResult {
+    match result {
+        Ok(()) => ScenarioResult {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: category.to_owned(),
+            passed: true,
+            detail: None,
+        },
+        Err(err) => ScenarioResult {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: category.to_owned(),
+            passed: false,
+            detail: Some(err),
+        },
+    }
+}
+
+pub fn check_ts(decls: &str, body: &str) -> Result<(), String> {
+    let wrapped = format!("async function __main() {{\n{body}\n}}");
+    let diags = pm_runtime_v8::type_check(decls, &wrapped)?;
+    if !diags.is_empty() {
+        let msgs: Vec<String> = diags.iter().map(|d| d.message.clone()).collect();
+        return Err(format!("TS diagnostics ({}): {}", diags.len(), msgs.join("; ")));
+    }
+    Ok(())
+}
+
+pub fn is_pm_call_declared(dts: &str, parts: &[&str]) -> Option<bool> {
+    if parts.is_empty() {
+        return None;
+    }
+    for ns in &parts[..parts.len() - 1] {
+        if !dts.contains(&format!("namespace {ns} {{")) && !dts.contains(&format!("const {ns}: {{")) {
+            return None;
+        }
+    }
+    let name = parts[parts.len() - 1];
+    if dts.contains(&format!("const {name}: NotYetBuilt")) {
+        return Some(false);
+    }
+    [
+        format!("function {name}("),
+        format!("function {name}<"),
+        format!("    {name}("),
+        format!("    {name}<"),
+        format!("    readonly {name}: "),
+        format!("    {name}: "),
+        format!("namespace {name} {{"),
+        format!("const {name}: {{"),
+        format!("const {name}: "),
+    ]
+    .iter()
+    .any(|form| dts.contains(form.as_str()))
+    .then_some(true)
+}
+
+pub fn pm_call_paths(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (at, _) in raw.match_indices("pm.") {
+        if at > 0 && raw.as_bytes()[at - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let path: String = raw[at + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
+            .collect();
+        let trimmed = path.trim_end_matches('.');
+        if !trimmed.is_empty() && trimmed != "*" {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }

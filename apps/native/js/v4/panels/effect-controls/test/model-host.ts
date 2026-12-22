@@ -6,7 +6,11 @@ import {
   type Json,
 } from "../../../src";
 import { EffectsController } from "../controller";
-import { platform, buildNative } from "./helpers";
+import { nativeExample } from "../../../eval/native-wire";
+import { platform } from "./helpers";
+
+// Built while this file loads: a cold build is not interaction time.
+const host = nativeExample("pm-panel-inspector", "effect_controls_host");
 export class ModelHost {
   readonly child;
   private reader;
@@ -16,8 +20,7 @@ export class ModelHost {
   readonly client: HostClient;
   readonly controller: EffectsController;
   constructor() {
-    const path = `${buildNative()}/debug/effect-controls-model-wire`;
-    this.child = Bun.spawn([path], {
+    this.child = Bun.spawn([host], {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "inherit",

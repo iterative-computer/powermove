@@ -6,10 +6,9 @@ rules: [README.md](README.md). Look: [language.md §11](../language.md#11-timeli
 
 Behaviour source (wins on behaviour and keys):
 `v1.2.0:apps/desktop/src/extensions/timeline/` (`timeline.ts`, `index.ts`,
-`comp-tabs.ts`, `markers.ts`, `property-reveal.ts`, `property-values.ts`,
+`comp-tabs.ts`, `property-reveal.ts`, `property-values.ts`,
 `keyframe-navigation.ts`, `directional-snap.ts`, `track-view.ts`,
-`graph-*.ts`). Workflows W051–W062, W079–W083 in
-[w1-workflows.md](../../w1-workflows.md).
+`graph-*.ts`).
 
 ## 1. Model contract (proposed names)
 
@@ -25,7 +24,6 @@ Behaviour source (wins on behaviour and keys):
 | `selection` | `layers: Set`, `keys: Set<(layer, path, key)>`, `clips: Set` | ids, not row flags |
 | `playhead` | frame (composition time base) | |
 | `work_area` | `(in, out)` frames, ≥ 1 frame | |
-| `markers` | `{id, frame, name}` | |
 | `render_bar` | segments of `BarState` `Missing` · `Rendering` · `Rendered` · `Kept` · `Stale` | see promedia review |
 | `viewport` | `scroll_time`, `pps` (points per second, clamp 4…4000), `scroll_y`, `layer_column_width` | persisted per project |
 | `columns` | `show_layer_numbers`, `show_switches` (workspace `chrome.timeline`, as main) | Columns menu |
@@ -71,8 +69,8 @@ Select (V), Blade (C) and Roll are in **Timeline → Tools** and on the toolbar'
 the Shape segment's: its symbol is the active tool's (arrow, blade, trim) and the menu checks it. Choosing one there
 also picks the Select tool; V returns the timeline to Select, Escape too. (The Shape segment keeps its generic shapes
 symbol; its menu checks the current shape.) While Blade is active, a 1 pt accent line over the bar under the pointer, with its timecode, shows where a click cuts: snapped as
-the cut is, to the playhead, a marker, a key or a bar's edge within reach, else to the pointer's frame.
-In both modes, clips, their edges and markers snap by default to 0:00 and the end, the playhead, other clips' edges, markers and the work area. Toggle it with the magnet in the head, **View → Timeline Snapping** or its key; hold Shift to invert it for the moment. A drag catching a target shows the snap guide and gives one alignment haptic; it never repeats while the drag stays caught. Keys keep After Effects' Shift-to-snap.
+the cut is, to the playhead, a key or a bar's edge within reach, else to the pointer's frame.
+In both modes, clips and their edges snap by default to 0:00 and the end, the playhead, other clips' edges and the work area. Toggle it with the magnet in the head, **View → Timeline Snapping** or its key; hold Shift to invert it for the moment. A drag catching a target shows the snap guide and gives one alignment haptic; it never repeats while the drag stays caught. Keys keep After Effects' Shift-to-snap.
 
 ### Layer column (`m.layer_column` default, `c.panel_secondary`)
 
@@ -146,12 +144,8 @@ No index, no badge (language §15: track names stay).
   handles 6 pt wide × ruler height, `c.accent`, `m.inner_radius` on the outer
   corners. When the work area equals the whole composition, draw no bed and
   no handles (show handles on ruler hover at the composition ends in `c.muted`).
-- **Markers**: 9 pt tall pin (custom `marker` shape: rounded-top rectangle
-  with a point), `c.secondary`, at the marker frame; a hairline guide
-  `c.separator` drops through the track area. Named markers show the name in
-  `t.minimum` `c.muted` to the right when there is room.
 - **Playhead head**: 11 pt wide, `m.ruler − 4` tall, `c.accent`, radius 3 top
-  / 6 bottom (shape `ph-head` in the v3 mockup), centred on the playhead x.
+  / 6 bottom, centred on the playhead x.
 - **Render bar**: 3 pt strip at the very top of the ruler (under the header
   edge), states per reviews/na-cloud-promedia.md:
   `Missing`/`Stale` nothing; `Rendering` `c.muted` with moving 45° stripes
@@ -202,7 +196,7 @@ No index, no badge (language §15: track names stay).
 | **Empty (composition, no layers)** | Layer column and ruler render; track area centred text `t.reading` `c.secondary`: `Drag media here or import from your computer.` with a borderless button `Import…` below. Drop target = whole track area. |
 | **Loading (project restoring)** | Rows render from the model immediately; clips whose media is restoring show their label fill with a `t.minimum` `c.muted` `Loading…` instead of the name. No spinner. |
 | **Selected** | §2 (row fill, clip ring, key accent). |
-| **Hover** | Row `c.hover`; clip edge (within 5 pt of an edge, scaled: `m.drag_threshold + 2`) shows a 2 pt `c.text` bar inside the edge + `resizeLeftRight` cursor; clip body → `openHand` cursor; key → pointing hand; ruler → `resizeLeftRight`; work-area handle → `resizeLeftRight`, bed → `openHand`; marker → tooltip `{name} · {timecode}` + detail `Right-click to remove`. |
+| **Hover** | Row `c.hover`; clip edge (within 5 pt of an edge, scaled: `m.drag_threshold + 2`) shows a 2 pt `c.text` bar inside the edge + `resizeLeftRight` cursor; clip body → `openHand` cursor; key → pointing hand; ruler → `resizeLeftRight`; work-area handle → `resizeLeftRight`, bed → `openHand`. |
 | **Focus** | The timeline has one focus stop (the track area) plus the header controls and the layer-column splitter. Focused row = ring inset 1 pt inside the row (both columns). Focused key (after keyboard key navigation) = 2 pt `c.focus` ring around the diamond. |
 | **Disabled** | Locked layers: clips and keys don't respond (cursor "not allowed"); property values show `c.muted` and are not editable. Composition tabs: none. |
 | **Error** | Offline media clip (above). A failed edit (collision, invalid time) shakes nothing; the drag snaps back with `mo.exit` and VoiceOver announces the reason (copy below). |
@@ -217,7 +211,7 @@ No index, no badge (language §15: track names stay).
 | Gesture | Result | Feedback |
 |---|---|---|
 | Click / drag in ruler | Move playhead (frame-snapped) | playhead follows pointer at sub-frame paint, readout shows the snapped frame (B177) |
-| Shift during ruler drag | directional latch on clip edges, keys, markers (B052/B119) | snap guide while latched |
+| Shift during ruler drag | directional latch on clip edges and keys (B052/B119) | snap guide while latched |
 | Click empty track area | deselect clips/keys; **playhead stays** (B117) | — |
 | Drag empty track area | marquee select keys (and clips in Tracks mode); Shift/⌘ adds | marquee rectangle; autoscroll at edges |
 | Middle-drag / two-finger horizontal scroll | pan time | — |
@@ -239,8 +233,7 @@ No index, no badge (language §15: track names stay).
 | Drag Parent glyph to a row | set parent | pick whip |
 | Click Parent glyph | parent pop-up menu: `None`, separator, every eligible layer (checkmark on current) | NSMenu |
 | Drag work-area handle / bed | resize / move work area (≥ 1 frame) | handles |
-| Right-click ruler | menu: `Add Marker Here` (disabled if one exists at that frame), separator, `Set Work Area Start`, `Set Work Area End`, `Reset Work Area`, separator, `Switch to Track Timeline` / `Switch to Layer Timeline` | NSMenu |
-| Right-click marker | menu: `Remove Marker` | |
+| Right-click ruler | menu: `Set Work Area Start`, `Set Work Area End`, `Reset Work Area`, separator, `Switch to Track Timeline` / `Switch to Layer Timeline` | NSMenu |
 | Right-click property row | `Add Keyframe Here`, `Paste Keyframes Here`, `Clear All Keyframes` (disabled without keys); on Position, separator, `Separate Dimensions` ✓ | |
 | Right-click ruler gutter | Columns menu | |
 | Click 3D, Raster or Audio switch | toggle; undo `3D Layer`, `Continuously Rasterize`, `Toggle Audio` | glyph state |
@@ -302,7 +295,7 @@ Return seeks, Esc restores.
 | Render bar | static text | model summary string (`Rendered 0:00 to 0:12, rendering 0:12 to 0:14`) |
 | Value readout | text field (adjustable) | `Opacity, 100 percent`; increment/decrement = step |
 
-Announcements: `Added marker at {timecode}`, `Removed marker`,
+Announcements:
 `Keyframe time is taken by another keyframe`, `That time is outside the composition`,
 `Layer is locked`.
 
@@ -326,7 +319,7 @@ Tooltips and menu items are listed in §2/§4. Additional:
 
 | Where | String |
 |---|---|
-| Undo names | `Move Layers`, `Trim Layer`, `Split Layer`, `Move Keyframes`, `Add Keyframe`, `Clear Keyframes`, `Rename Layer`, `Toggle Visibility`, `Toggle Lock`, `Toggle Solo`, `3D Layer`, `Continuously Rasterize`, `Toggle Audio`, `Separate Dimensions`, `Join Dimensions`, `Set Parent`, `Add Marker`, `Remove Marker`, `Set Work Area`, `Reset Work Area`, `Stagger Layers`, `Link Scale Axes` |
+| Undo names | `Move Layers`, `Trim Layer`, `Split Layer`, `Move Keyframes`, `Add Keyframe`, `Clear Keyframes`, `Rename Layer`, `Toggle Visibility`, `Toggle Lock`, `Toggle Solo`, `3D Layer`, `Continuously Rasterize`, `Toggle Audio`, `Separate Dimensions`, `Join Dimensions`, `Set Parent`, `Set Work Area`, `Reset Work Area`, `Stagger Layers`, `Link Scale Axes` |
 | Empty composition | `Drag media here or import from your computer.` · button `Import…` |
 | Graph empty | `Select an animated property to see its curve.` |
 | Tab close tooltip | `Close {composition} (⌘W)` |

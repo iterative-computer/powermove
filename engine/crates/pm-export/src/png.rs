@@ -92,13 +92,6 @@ impl PngSink {
     }
 }
 
-/// Encodes one frame as PNG bytes.
-pub fn encode(input: &EncoderInput, alpha: bool, tags: ColorTags) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    write_png(&mut out, input, alpha, tags)?;
-    Ok(out)
-}
-
 enum PngData<'a> {
     U8(&'a [u8]),
     U16(&'a [u16]),

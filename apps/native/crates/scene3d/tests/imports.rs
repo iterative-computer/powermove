@@ -193,17 +193,12 @@ fn splat(position: [f32; 3], scale: [f32; 3]) -> Vec<u8> {
     b
 }
 #[test]
-fn splat_decodes_covariance_color_and_stable_order() {
+fn splat_decodes_covariance_and_color() {
     let mut b = splat([0., 0., -1.], [1., 2., 3.]);
     b.extend(splat([0., 0., -5.], [1., 1., 1.]));
     let d = splats::parse_splat(&b).unwrap();
     assert_eq!(d.splats[0].covariance, [1., 0., 0., 4., 0., 9.]);
     assert_eq!(d.splats[0].rgba, [255, 128, 0, 200]);
-    let mut m = [0.; 16];
-    for i in [0, 5, 10, 15] {
-        m[i] = 1.;
-    }
-    assert_eq!(d.order(m).unwrap(), vec![1, 0]);
 }
 #[test]
 fn splat_rejects_truncation_nonfinite_and_negative_scale() {

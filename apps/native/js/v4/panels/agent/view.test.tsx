@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import type { Json } from "../../src/protocol";
 import type { ComponentChild } from "preact";
 import { createRoot, type Commit } from "../../src";
+import { replay } from "../../eval/native-wire";
 import {
   AgentPanel,
   AgentView,
@@ -9,7 +10,7 @@ import {
   elapsed,
   type Menu,
   type MenuOption,
-  returnHint,
+  sendAs,
 } from "./view";
 import { FAILED_SCRIPT, fixture, state, states, withRows } from "./fixtures";
 import type { Action, AgentModel, Publication, Row } from "./contract";
@@ -22,26 +23,13 @@ function mount() {
   });
   return { root, commits };
 }
-function replay(commits: Commit[]) {
-  const result = Bun.spawnSync([process.env.PM_UI_KIT_WIRE!], {
-    stdin: new TextEncoder().encode(
-      commits.map((c) => JSON.stringify(c)).join("\n") + "\n",
-    ),
-  });
-  expect(result.exitCode).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-}
 function assertWire(commits: Commit[]) {
   const replies = replay(commits);
   for (const row of replies) {
     expect(row.accepted).toBe(true);
     expect(row.diagnostics).toEqual([]);
     expect(row.wireDiagnostics).toEqual([]);
-    expect(row.accessibilityNodes).toBe(Object.keys(row.nodes).length);
+    expect(row.accessibility).toHaveLength(Object.keys(row.nodes).length);
   }
   return replies.at(-1);
 }
@@ -113,26 +101,69 @@ test("the empty thread starts at the top of the conversation above the pinned co
   root.dispose();
 });
 
-test("the user message keeps a fill and radius without a border while working and after finishing", async () => {
+test("a direction going in reads Steering once, however both say so", async () => {
   const { root } = mount();
   const p = states.selected();
-  p.snapshot.rows.items = p.snapshot.rows.items.slice(0, 1);
+  const first = p.snapshot.rows.items[0]!;
+  p.snapshot.rows.items = [
+    { ...first, value: { ...(first.value as object), steering: true, delivery: "steering" } },
+  ];
   p.snapshot.rows.count = 1;
   p.snapshot.rows.range = [0, 1];
+  p.snapshot.runId = "run";
+  p.snapshot.elapsedMs = 1_000;
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  // It joins the work as a direction, waiting to be read, said once.
+  const said = JSON.stringify(root.inspect().nodes);
+  expect(said.split("Not read yet").length - 1).toBe(2);
+  expect(has(root, "You said: Make the headline (Steering)")).toBe(true);
+  root.dispose();
+});
+test("sent prompts stay in right-aligned chat bubbles before, during and after a run", async () => {
+  const { root } = mount();
+  const p = states.selected();
+  const first = p.snapshot.rows.items[0]!;
+  p.snapshot.rows.items = [first, { ...first, id: "history:again", commandId: "history:again", value: { ...(first.value as object), text: "Then the subtitle" } }];
+  p.snapshot.rows.count = 2;
+  p.snapshot.rows.range = [0, 2];
   for (const runId of [null, "run", null]) {
     p.snapshot.runId = runId;
     p.snapshot.elapsedMs = runId ? 11_000 : null;
+    p.sequence++;
     await root.render(<AgentView publication={p} send={() => {}} />);
-    const message = byLabel(root, "You said: Make the headline");
-    const content = node(root, (n) => n.id === message.children[0]);
-    const bubble = node(root, (n) => n.id === content.children[0]);
-    expect(bubble.props.style).toMatchObject({
-      background: { token: "colors.field" },
-      borderRadius: { token: "metrics.panel_radius" },
-    });
-    expect(bubble.props.style).not.toHaveProperty("borderWidth");
-    expect(bubble.props.style).not.toHaveProperty("borderColor");
+    const outer = (label: string) => byLabel(root, label).props.style as Record<string, unknown>;
+    const byId_ = (id: number) => node(root, (n) => n.id === id);
+    for (const label of ["You said: Make the headline", "You said: Then the subtitle"]) {
+      const message = byLabel(root, label);
+      // Its Copy stands left of it, over the message only.
+      const [copy, content] = message.children.map(byId_);
+      expect(byId_(copy.children[0]!).props.metadata).toMatchObject({ hoverOnly: true });
+      const bubble = byId_(content.children[0]!);
+      expect(outer(label)).toMatchObject({ justifyContent: "end" });
+      expect(bubble.props.style).toMatchObject({
+        background: { token: "colors.field" },
+        borderRadius: { token: "metrics.panel_radius" },
+      });
+      expect(content.props.style).not.toHaveProperty("background");
+    }
   }
+  root.dispose();
+});
+
+test("a mid-turn prompt keeps its exact text and opens its own attachment", async () => {
+  const { root } = mount();
+  const text = "# Display\nUse **this** motion";
+  const file = { id: "screen", name: "Screen.png", type: "image/png", thumbnail: "screen-thumb" };
+  const p = withRows([{
+    id: "history:direction", commandId: "direction", chosen: {}, open: false,
+    value: { role: "user", text, steering: true, attachments: [file] },
+  }]);
+  p.snapshot.runId = "run";
+  const actions: Action[] = [];
+  await root.render(<AgentView publication={p} send={(a) => actions.push(a)} />);
+  expect(node(root, (n) => n.props.metadata?.quoteText === text)).toBeDefined();
+  await root.drive(byLabel(root, "Open Screen.png").id, "click");
+  expect(actions).toEqual([{ type: "openAttachment", id: file.id }]);
   root.dispose();
 });
 
@@ -168,7 +199,7 @@ test("focus order follows the thread bar, conversation and the composer's one ro
   );
   root.dispose();
 });
-test("the model's name gives way in the docked composer's one row; effort keeps its width", async () => {
+test("the model's name never gives way in the docked composer's one row; effort, then Approvals, do (PMV-11)", async () => {
   const { root } = mount();
   const p = states.selected();
   p.native.presentation = "docked";
@@ -179,11 +210,11 @@ test("the model's name gives way in the docked composer's one row; effort keeps 
   const label = (picker: ReturnType<typeof byId>) =>
     nodes.find((n) => picker.children.includes(n.id) && n.type === "text");
   const model = byId(root, "agent-model");
-  expect(model.props.style).toMatchObject({ flexShrink: 1, minWidth: { token: "metrics.hit" } });
-  expect(label(model)?.props.style).toMatchObject({ flexShrink: 1, textOverflow: "ellipsis" });
+  expect(model.props.style).toMatchObject({ flexShrink: 0 });
   const effort = byId(root, "agent-effort");
-  expect(effort.props.style).toMatchObject({ flexShrink: 0 });
-  expect(label(effort)?.props.style).toMatchObject({ flexShrink: 0 });
+  expect(effort.props.style).toMatchObject({ flexShrink: 1 });
+  expect(label(effort)?.props.style).toMatchObject({ flexShrink: 1, textOverflow: "ellipsis" });
+  expect(byId(root, "agent-access").props.style).toMatchObject({ flexShrink: 8 });
   expect(label(effort)?.props.metadata).toBeUndefined();
   // Every control sits in the composer's one row, on its one surface: "+",
   // the model chooser (model and effort), and Approvals.
@@ -195,6 +226,21 @@ test("the model's name gives way in the docked composer's one row; effort keeps 
   expect(byId(root, "agent-composer").children).toContain(options.id);
   expect(byId(root, "agent-threads")).toBeDefined();
   expect(byId(root, "agent-new")).toBeDefined();
+  root.dispose();
+});
+
+test("docked, the thread's name stays out of the dock's tab row; the popover keeps it in its header", async () => {
+  const { root } = mount();
+  for (const presentation of ["docked", "popover"] as const) {
+    const p = fixture();
+    p.native.presentation = presentation;
+    await root.render(<AgentView publication={p} menu={async () => null} send={() => {}} />);
+    const header = byId(root, "agent-header");
+    expect(header.props["data-pm-slot"]).toBe(presentation === "popover" ? "header" : undefined);
+    expect(byId(root, "agent-panel").children[0]).toBe(header.id);
+    expect(byId(root, "agent-threads")).toBeDefined();
+    expect(byId(root, "agent-new")).toBeDefined();
+  }
   root.dispose();
 });
 
@@ -333,12 +379,15 @@ test("the thread picker lists threads with their state, switches, and offers New
   ).toContain("Ask which title to add");
   await root.drive(picker.id, "click");
   await Promise.resolve();
+  // The working thread leads (PMV-11); it's the composer's own searchable
+  // picker, and each thread's row deletes from its hover trashcan.
+  expect(asked[0]).toMatchObject({ picker: "threads", search: true });
   expect(asked[0]!.options.map((o) => o.label)).toEqual([
     "New Thread",
-    "Ask which title to add",
     "Make the headline · Working…",
-    "Delete Thread…",
+    "Ask which title to add",
   ]);
+  expect(asked[0]!.options.map((o) => o.deleteValue)).toEqual([undefined, "delete:older", "delete:thread"]);
   pick = "delete:thread";
   await root.drive(picker.id, "click");
   await Promise.resolve();
@@ -718,7 +767,7 @@ test("model menu groups discovered choices by provider and switches directly to 
   expect(requests).toHaveLength(2);
   root.dispose();
 });
-test("suggestions read as buttons: a raised fill with a hairline edge, the label in body text", async () => {
+test("suggestions are quiet rows: the panel's ground, washed under the pointer, the label in body text", async () => {
   const { root } = mount();
   await root.render(
     <AgentView
@@ -736,17 +785,18 @@ test("suggestions read as buttons: a raised fill with a hairline edge, the label
     const b = byLabel(root, label);
     const style = b.props.style as Record<string, unknown>;
     expect(b.props.role).toBe("button");
-    expect(tokens(style.background)).toContain("colors.raised");
-    expect(tokens(style.borderColor)).toContain("colors.hairline");
-    expect(tokens(style.minHeight)).toContain("metrics.control");
+    expect(style.background).toBeUndefined();
+    expect(style.borderWidth).toBeUndefined();
+    expect(tokens(style.minHeight)).toContain("metrics.hit");
+    expect(tokens(style.borderRadius)).toContain("metrics.inner_radius");
+    expect((b.props.metadata as any).hoverStyle).toEqual({ background: { token: "colors.hover" } });
     const parts = root
       .inspect()
       .nodes.filter((n: any) => b.children?.includes(n.id) ?? false);
     const styles = tokens(parts.map((n: any) => n.props.style));
-    // Body-text label, secondary chevron: not the quiet faint pair.
+    // Body-text label; the chevron, which only says it fills the composer, muted.
     expect(styles).toContain("colors.text");
-    expect(styles).toContain("colors.secondary");
-    expect(styles).not.toContain("colors.muted");
+    expect(styles).toContain("colors.muted");
   }
   root.dispose();
 });
@@ -812,17 +862,19 @@ test("a finished turn folds its work behind “Worked for”, and its tool group
   expect(
     has(root, "Agent: The project is blank: 10 seconds, 1920 × 1080."),
   ).toBe(true);
-  expect(has(root, "Inspected the project, <1s")).toBe(false);
+  expect(has(root, "Inspected the project")).toBe(false);
   // "Worked for" says what the work did, and opens it in place.
   const fold = byLabel(root, "Worked for 20s, Inspected the project");
   expect((fold.props.metadata as any).hoverGroup).toBe(true);
   await root.drive(fold.id, "click");
-  expect(has(root, "Inspected the project, <1s")).toBe(true);
+  // One clock: the turn's, on "Worked for"; a step keeps no time of its own.
+  expect(has(root, "Inspected the project")).toBe(true);
+  expect(has(root, "Inspected the project, <1s")).toBe(false);
   const said = () =>
     root.inspect().nodes.filter((n) => n.text === "Inspected the project").length;
   // The fold's summary and the group's.
   expect(said()).toBe(2);
-  await root.drive(byLabel(root, "Inspected the project, <1s").id, "click");
+  await root.drive(byLabel(root, "Inspected the project").id, "click");
   // Open, the group lists each call by what it did, never the tool's id.
   expect(said()).toBe(3);
   expect(has(root, "get_project_state")).toBe(false);
@@ -840,7 +892,7 @@ test("a finished turn folds its work behind “Worked for”, and its tool group
   assertWire(commits);
   root.dispose();
 });
-test("a running turn shows its timer under the request and keeps its live work open", async () => {
+test("a running turn counts in its own row under the message, and says what it is doing at the end of its work", async () => {
   const { root, commits } = mount();
   const rows: Row[] = [
     turn()[0]!,
@@ -862,11 +914,14 @@ test("a running turn shows its timer under the request and keeps its live work o
   p.snapshot.runId = "run";
   p.snapshot.elapsedMs = 5_400;
   await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(has(root, "Working for 5s")).toBe(true);
-  expect(has(root, "Inspecting the project")).toBe(true);
-  // The call in flight keeps its harness's own words, with a spinner.
-  expect(root.inspect().nodes.some((n) => n.text === "Get project state")).toBe(true);
-  expect(has(root, "Get project state is running")).toBe(true);
+  expect(byId(root, "agent-live").props.label).toBe("Get project state");
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-status-pill")).toBe(false);
+  expect(root.inspect().nodes.some((n) => String(n.props.label).startsWith("Working for 5s"))).toBe(true);
+  // A running turn's steps stand flat: no group header repeats the step (PMV-11).
+  expect(has(root, "Inspecting the project")).toBe(false);
+  // The call in flight keeps its harness's own words, said once: on the live line.
+  expect(root.inspect().nodes.filter((n) => n.text === "Get project state")).toHaveLength(1);
+  expect(has(root, "Get project state is running")).toBe(false);
   assertWire(commits);
   root.dispose();
 });
@@ -926,7 +981,8 @@ test("a failed sign-in offers Sign In Again, which starts the provider's sign-in
     "Sign-in needs attention.",
   );
   await root.drive(byId(root, "error-history:e-sign-in").id, "click");
-  expect(actions).toEqual([{ type: "connect" }]);
+  // Sign In Again asks the provider even while it still reports the old sign-in.
+  expect(actions).toEqual([{ type: "connect", again: true }]);
   assertWire(commits);
   root.dispose();
 });
@@ -1324,12 +1380,23 @@ test("composer sends direction with a draft during a run", async () => {
   await root.render(<AgentView publication={p} send={(a) => actions.push(a)} />);
   expect(byId(root, "agent-composer-text").props.disabled).not.toBe(true);
   expect(byId(root, "agent-send").props.disabled).toBe(false);
-  // Stop steps back beside Send: a dim disc, and Send is the lit one.
-  const disc = (id: string) => root.inspect().nodes.find((n) => byId(root, id).children.includes(n.id))!;
-  expect(disc("agent-stop").props.style).toMatchObject({ background: { token: "colors.composer_send_idle" } });
-  expect(disc("agent-send").props.style).toMatchObject({ background: { token: "colors.text" } });
+  // One slot (PMV-11): with words written mid-turn, Send is what Return
+  // does now and Stop steps out (⌘. still stops).
+  expect(has(root, "Stop current run")).toBe(false);
+  expect(byId(root, "agent-send").props.label).toBe("Up next");
+  const face = () => node(root, (n) => n.id === byId(root, "agent-send").children[0]).props.metadata;
+  expect(face()).toEqual({ symbol: "text.append" });
   await root.drive(byId(root, "agent-send").id, "click");
-  expect(actions).toEqual([{ type: "submit" }]);
+  expect(actions).toEqual([{ type: "submit", queue: true }]);
+  p.native.steering = "live";
+  await root.render(<AgentView publication={{ ...p }} send={(a) => actions.push(a)} />);
+  expect(byId(root, "agent-send").props.label).toBe("Steer");
+  expect(face()).toEqual({ symbol: "arrow.turn.down.right" });
+  await root.drive(byId(root, "agent-send").id, "click");
+  expect(actions.at(-1)).toEqual({ type: "submit" });
+  // ⌘-click is ⌘Return: after the turn.
+  await root.drive(byId(root, "agent-send").id, "click", { metaKey: true });
+  expect(actions.at(-1)).toEqual({ type: "submit", queue: true });
 });
 
 test("each attachment kind has its tile, and file drops route to native attachment input", async () => {
@@ -1369,6 +1436,11 @@ test("each attachment kind has its tile, and file drops route to native attachme
     type: "attachInput",
     paths: ["/synthetic/frame.png"],
   });
+  // An item dragged from the Project panel: the host knows which.
+  await root.drive(byId(root, "agent-composer").id, "drop", {
+    drag: { types: ["app.powermove.media"], data: {}, effect: "copy" },
+  });
+  expect(actions.at(-1)).toEqual({ type: "attachInput", paths: [], media: true });
   p.snapshot.attachments.push({
     id: "6",
     name: "six.txt",
@@ -1427,22 +1499,36 @@ test("region chips and floating sent thumbnails open from their images", async (
   const texts = (n: (typeof nodes)[number]): string[] =>
     [n.text, ...n.children.flatMap((id) => texts(byNodeId(id)))].filter(Boolean);
   const chip = byLabel(root, "Open Viewer · 0:03.43");
-  expect(style(chip).borderRadius).toEqual({ token: "metrics.inner_radius" });
-  expect(texts(chip)).toEqual(["Viewer", "0:03.43"]);
-  expect(texts(byLabel(root, "Open Powermove"))).toEqual(["Powermove", "Region"]);
+  // A region is its picture; its name is the tooltip.
+  expect(chip.props.title).toBe("Viewer · 0:03.43");
+  expect(texts(chip)).toEqual([]);
 
   for (const id of ["viewer", "sent", "reply"]) {
     const image = node(root, (n) => n.props.resource === id + "-thumb");
     await root.drive(image.id, "click");
     expect(actions.at(-1)).toEqual({ type: "openAttachment", id });
   }
-  const only = byNodeId(byLabel(root, "You said: Attached 1 file").children[0]!);
+  const only = byNodeId(byLabel(root, "You said: Attached 1 file").children.at(-1)!);
   expect(only.children).toHaveLength(1);
+  expect(style(only).background).toBeUndefined();
   expect(style(byNodeId(only.children[0]!)).background).toBeUndefined();
-  const withText = byNodeId(byLabel(root, "You said: Use this").children[0]!);
+  const withText = byNodeId(byLabel(root, "You said: Use this").children.at(-1)!);
   expect(withText.children).toHaveLength(2);
-  expect(style(byNodeId(withText.children[0]!)).background).toBeUndefined();
-  expect(style(byNodeId(withText.children[1]!)).background).toEqual({ token: "colors.field" });
+  expect(style(withText)).toMatchObject({ alignItems: "end", gap: { token: "metrics.gap" } });
+  expect(style(withText).background).toBeUndefined();
+  const files = byNodeId(withText.children[0]!);
+  expect(style(files).background).toBeUndefined();
+  expect(style(files)).toMatchObject({ justifyContent: "end", flexWrap: "wrap" });
+  const bubble = byNodeId(withText.children[1]!);
+  expect(style(bubble)).toMatchObject({
+    background: { token: "colors.field" },
+    paddingLeft: { token: "space.lg" },
+    paddingRight: { token: "space.lg" },
+    paddingTop: { token: "space.md" },
+    paddingBottom: { token: "space.md" },
+  });
+  expect(texts(bubble)).toEqual(["Use this"]);
+  expect(style(byNodeId(bubble.children[0]!)).justifyContent).toBe("center");
   root.dispose();
 });
 
@@ -1486,44 +1572,41 @@ test("full or disabled composers reject drops and clear their accepting highligh
   root.dispose();
 });
 
-test("borderless attachment tiles expose remove on hover and keep the armed wash", async () => {
-  const { root } = mount();
+test("an attachment is a picture of itself, in its own shape, with its remove in view", async () => {
+  const { root, commits } = mount();
   const p = fixture();
+  const file = (id: string, name: string, more: object = {}) =>
+    ({ id, name, type: "", payloadAvailable: true, thumbnail: `${id}-thumb`, ...more });
   p.snapshot.attachments = [
-    {
-      id: "image",
-      name: "Image.png",
-      type: "image/png",
-      payloadAvailable: true,
-      thumbnail: "synthetic-thumb",
-    },
+    file("still", "Still.png", { width: 480, height: 270 }),
+    file("clip", "Clip.mov", { width: 270, height: 480, duration: "0:14" }),
+    file("sound", "Bed.wav", { width: 381, height: 96, duration: "1:02" }),
+    file("page", "Brief.pdf", { width: 371, height: 480 }),
+    file("notes", "Notes.txt", { thumbnail: null }),
   ];
-  await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(has(root, "Remove Image.png")).toBe(false);
-  const group = byLabel(root, "Image.png, attachment");
-  const tile = byLabel(root, "Open Image.png");
-  expect((tile.props.style as any).width).toEqual({
-    token: "metrics.agent_attachment",
-  });
-  expect((tile.props.style as any).borderWidth).toBeUndefined();
-  await root.drive(group.id, "pointerenter");
-  expect(has(root, "Remove Image.png")).toBe(true);
-  await root.drive(group.id, "pointerleave");
-  expect(has(root, "Remove Image.png")).toBe(false);
-  await root.drive(tile.id, "focus");
-  expect(has(root, "Remove Image.png")).toBe(true);
-  await root.drive(tile.id, "blur");
-  await new Promise((resolve) => setTimeout(resolve, 1));
-  expect(has(root, "Remove Image.png")).toBe(false);
-  p.snapshot.draft.armed = "image";
-  await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(
-    (byLabel(root, "Open Image.png").props.style as any).background,
-  ).toEqual({ token: "colors.selected_fill" });
-  expect(has(root, "Remove Image.png")).toBe(true);
-  expect(
-    (byLabel(root, "Image.png, attachment").props.metadata as any).armed,
-  ).toBe(true);
+  const render = () => root.render(<AgentView publication={{ ...p }} send={() => {}} />);
+  await render();
+  const tile = (name: string) => byLabel(root, `Open ${name}`);
+  const pictures = (name: string) => {
+    const nodes = root.inspect().nodes;
+    const walk = (n: any): string[] => [
+      ...(n.type === "img" ? [n.props.resource] : []),
+      ...n.children.flatMap((id: number) => walk(nodes.find((c) => c.id === id))),
+    ];
+    return walk(tile(name));
+  };
+  expect((tile("Still.png").props.style as any).aspectRatio).toBeCloseTo(16 / 9);
+  // A narrow one keeps room for its length.
+  expect((tile("Clip.mov").props.style as any).aspectRatio).toBe(0.8);
+  expect(["Still.png", "Clip.mov", "Bed.wav", "Brief.pdf", "Notes.txt"].map(pictures))
+    .toEqual([["still-thumb"], ["clip-thumb"], ["sound-thumb"], ["page-thumb"], []]);
+  // A clip and a sound say how long they run.
+  expect([textOf(root, tile("Clip.mov")), textOf(root, tile("Bed.wav"))]).toEqual(["0:14", "Bed.wav1:02"]);
+  expect(has(root, "Remove Clip.mov")).toBe(true);
+  p.snapshot.draft.armed = "still";
+  await render();
+  expect((byLabel(root, "Still.png, attachment").props.metadata as any).armed).toBe(true);
+  assertWire(commits);
   root.dispose();
 });
 
@@ -1569,8 +1652,10 @@ test("composer pop-up triggers stay pressed and open while their menu is up", as
   expect(turns()).toEqual([false, false, false]);
   p.snapshot.runId = "busy";
   await root.render(<AgentView publication={p} menu={menu} send={() => {}} />);
-  for (const id of ["agent-model", "agent-effort", "agent-access"])
+  for (const id of ["agent-model", "agent-effort"])
     expect(byId(root, id).props.disabled).toBe(true);
+  // Approvals can't change mid-turn: it steps out of the row (PMV-11).
+  expect(byId(root, "agent-access")).toBeUndefined();
   // During a run "+" still adds files; Approvals wait for the run to end.
   expect(byId(root, "agent-add").props.disabled).toBe(false);
   await root.drive(byId(root, "agent-add").id, "click");
@@ -1977,7 +2062,8 @@ test("a real provider timeout keeps the failure card and its details", async () 
         .nodes.some(
           (n) =>
             n.props.role === "alert" &&
-            String(n.props.label).startsWith("The request timed out"),
+            // It names who failed (PMV-11).
+            String(n.props.label).startsWith("ChatGPT took too long to answer"),
         ),
     ).toBe(true);
     expect(has(root, "Try Again")).toBe(true);
@@ -2008,6 +2094,8 @@ test(`${method} paints the user bubble and Stop in the first frame`, async () =>
   const { root, commits } = mount();
   const p = fixture();
   p.snapshot.draft.text = "Older draft";
+  const file = { id: "display", name: "Display.png", type: "image/png", thumbnail: "display-thumb", payloadAvailable: true };
+  p.snapshot.attachments = [file];
   p.snapshot.draft.sent = 0;
   p.snapshot.sendable = true;
   const actions: Action[] = [];
@@ -2026,6 +2114,7 @@ test(`${method} paints the user bubble and Stop in the first frame`, async () =>
   else await root.drive(byId(root, "agent-send").id, "click", detail);
   const nodes = Object.values(replay(commits)[firstFrame].nodes) as any[];
   expect(nodes.filter((n) => n.props.label === "You said: First message")).toHaveLength(1);
+  expect(nodes.filter((n) => n.props.resource === file.thumbnail)).toHaveLength(1);
   expect(nodes.some((n) => n.props.id === "agent-stop")).toBe(true);
   expect(nodes.some((n) => n.props.id === "agent-send")).toBe(false);
   expect(nodes.some((n) => n.text === "Make your next move")).toBe(false);
@@ -2043,15 +2132,20 @@ test(`${method} paints the user bubble and Stop in the first frame`, async () =>
   p.snapshot.draft.sent = 1;
   p.snapshot.sendable = false;
   p.snapshot.runId = "run";
+  p.snapshot.attachments = [];
   p.snapshot.rows = { count: 1, range: [0, 1], items: [{
     id: "history:message-0", commandId: "history:message-0", chosen: {}, open: false,
-    value: { role: "user", text: "First message" },
+    value: { role: "user", text: "First message", attachments: [file] },
   }] };
   finish();
   await pending;
   await render();
   expect(byLabel(root, "You said: First message").id).toBe(bubble);
-  expect(has(root, "Working for 0s")).toBe(true);
+  await root.drive(byLabel(root, "Open Display.png").id, "click");
+  expect(actions.at(-1)).toEqual({ type: "openAttachment", id: file.id });
+  // The turn's pill waits out its first 400 ms; no row stands in for it.
+  expect(has(root, "Working for 0s")).toBe(false);
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-status-pill")).toBe(false);
   await root.dispose();
 });
 }
@@ -2074,12 +2168,12 @@ test("a host refusal keeps the first bubble, restores the draft and offers Retry
   await root.flush();
   expect(has(root, "You said: Keep these words (Couldn’t send)")).toBe(true);
   expect(byId(root, "agent-composer-text").props.value).toBe("Keep these words");
-  await root.drive(byLabel(root, "Retry").id, "click");
+  await root.drive(byLabel(root, "Send Again").id, "click");
   expect(actions).toHaveLength(2);
   await root.dispose();
 });
 
-test("a slow start keeps one timer row and can be stopped before host acceptance", async () => {
+test("a slow start keeps one live line and can be stopped before host acceptance", async () => {
   const { root } = mount();
   const p = fixture();
   p.snapshot.draft.text = "Start slowly";
@@ -2093,13 +2187,13 @@ test("a slow start keeps one timer row and can be stopped before host acceptance
   }} />);
   await render();
   await root.drive(byId(root, "agent-send").id, "click");
-  expect(has(root, "Starting…")).toBe(false);
-  expect(has(root, "Working for 0s")).toBe(false);
+  const line = () => root.inspect().nodes.find((n) => n.props.id === "agent-live");
+  expect(line()).toBeUndefined();
   await root.drive(byId(root, "agent-stop").id, "click");
   expect(actions).toHaveLength(1);
-  await new Promise((resolve) => setTimeout(resolve, 330));
+  await new Promise((resolve) => setTimeout(resolve, 430));
   await root.flush();
-  expect(has(root, "Starting…")).toBe(true);
+  expect(line()?.props.label).toBe("Stopping…");
   p.snapshot.draft.text = "";
   p.snapshot.sendable = false;
   p.snapshot.runId = "run";
@@ -2113,10 +2207,13 @@ test("a slow start keeps one timer row and can be stopped before host acceptance
   await render();
   expect(actions.at(-1)).toEqual({ type: "stop" });
   const timer = byLabel(root, "Starting…").id;
+  expect(line()?.id).toBe(timer);
   p.snapshot.starting = false;
-  p.snapshot.elapsedMs = 0;
+  p.snapshot.elapsedMs = 1_000;
+  p.snapshot.rows.items.push({ id: "live:t", commandId: "t", chosen: {}, open: false, value: { kind: "text", text: "On it" } });
+  p.snapshot.rows.count = p.snapshot.rows.range[1] = 2;
   await render();
-  expect(byLabel(root, "Working for 0s").id).toBe(timer);
+  expect(byLabel(root, "Writing").id).toBe(timer);
   await root.dispose();
 });
 
@@ -2144,7 +2241,7 @@ test("a new user message jumps to the end but streaming updates retain position"
   await root.dispose();
 });
 
-test("queued messages wait above the composer, each with Steer, Edit and Remove", async () => {
+test("Up next waits as the composer's top band, each with Steer, Edit and Remove", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const p = fixture();
@@ -2155,14 +2252,16 @@ test("queued messages wait above the composer, each with Steer, Edit and Remove"
     { id: "history:message-1", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Then export.", delivery: "queued" } },
   ] };
   p.snapshot.queue = [
-    { id: "message-0", text: "Keep the logo.", attachments: 0, editing: false },
-    { id: "message-1", text: "Then export.\nAt 1080p.", attachments: 2, editing: false },
+    { id: "message-0", text: "Keep the logo.", attachments: [], editing: false },
+    { id: "message-1", text: "Then export.\nAt 1080p.", attachments: [{ id: "a", name: "Logo.png", type: "image/png", thumbnail: "logo-thumb" }, { id: "b", name: "Bed.wav", type: "audio/wav" }], editing: false },
   ];
   await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
   // Not in the thread: in the queue, in order, by their first line.
   expect(has(root, "You said: Keep the logo.")).toBe(false);
-  expect(has(root, "Queued 1: Keep the logo.")).toBe(true);
-  expect(has(root, "Queued 2: Then export., 2 files")).toBe(true);
+  expect(has(root, "Up next 1: Keep the logo.")).toBe(true);
+  expect(has(root, "Up next 2: Then export., 2 files")).toBe(true);
+  // One unit with the composer: its band sits inside it (PMV-11).
+  expect(byId(root, "agent-composer").children).toContain(byId(root, "agent-queue").id);
   const press = (label: string, i = 0) =>
     root.drive(root.inspect().nodes.filter((n) => n.props.label === label)[i]!.id, "click");
   await press("Steer", 1);
@@ -2177,14 +2276,14 @@ test("queued messages wait above the composer, each with Steer, Edit and Remove"
   p.native.steering = "restart";
   await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
   expect(has(root, "Steer")).toBe(false);
-  expect(has(root, "Send now")).toBe(true);
+  expect(has(root, "Send Now")).toBe(true);
   // Editing: the row says so, Save and Cancel; Return saves (no new turn).
   p.snapshot.queue = [{ ...p.snapshot.queue[0]!, editing: true }, p.snapshot.queue[1]!];
   p.snapshot.draft = { ...p.snapshot.draft, text: "Keep the logo still." };
   actions.length = 0;
   await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
   expect(root.inspect().nodes.some((n) => n.text === "Editing in the composer…")).toBe(true);
-  expect(root.inspect().nodes.some((n) => n.text === "Return saves this queued message")).toBe(true);
+  expect(byId(root, "agent-send").props.label).toBe("Save queued message");
   expect(has(root, "Edit")).toBe(false);
   await press("Save");
   await press("Cancel");
@@ -2192,19 +2291,100 @@ test("queued messages wait above the composer, each with Steer, Edit and Remove"
   assertWire(commits);
   await root.dispose();
 });
-test("while a turn runs, a line over the composer says what Return will do", () => {
+test("a message and a finished reply can each be copied; a reply still being written can't", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const p = withRows([
+    { id: "history:u", commandId: "u", chosen: {}, open: false, value: { role: "user", text: "What is **this**?" } },
+    { id: "history:r", commandId: "r", chosen: {}, open: false, value: { role: "assistant", text: "A *blank* project." } },
+  ]);
+  const render = () => root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  await render();
+  await root.drive(byLabel(root, "Copy message").id, "click");
+  await root.drive(byLabel(root, "Copy reply").id, "click");
+  expect(actions).toEqual([
+    { type: "copy", text: "What is **this**?" },
+    { type: "copy", text: "A *blank* project." },
+  ]);
+  expect(byLabel(root, "Copy reply").props.title).toBe("Copied");
+  p.snapshot.runId = "run";
+  await render();
+  expect(has(root, "Copy reply")).toBe(false);
+  assertWire(commits);
+  await root.dispose();
+});
+test("a long message shows its first lines, and the rest on Show More", async () => {
+  const { root, commits } = mount();
+  const text = Array.from({ length: 40 }, (_, i) => `Shot ${i}`).join("\n");
+  const p = withRows([
+    { id: "history:u", commandId: "u", chosen: {}, open: false, value: { role: "user", text } },
+  ]);
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  const shows = (line: string) => root.inspect().nodes.some((n) => String(n.text ?? "").includes(line));
+  expect([shows("Shot 0"), shows("Shot 39")]).toEqual([true, false]);
+  await root.drive(byLabel(root, "Show whole message").id, "click");
+  expect(shows("Shot 39")).toBe(true);
+  await root.drive(byLabel(root, "Show less").id, "click");
+  expect(shows("Shot 39")).toBe(false);
+  assertWire(commits);
+  await root.dispose();
+});
+test("Up in an empty composer brings the last message back to edit", async () => {
+  const { root } = mount();
+  const actions: Action[] = [];
+  const p = states.selected();
+  const render = () => root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  const up = () => root.drive(byId(root, "agent-composer-text").id, "keydown", { key: "ArrowUp" });
+  await render();
+  await up();
+  expect(actions).toMatchObject([{ type: "draft", text: "Make the headline" }]);
+  p.snapshot.draft = { ...p.snapshot.draft, text: "Half a thought" };
+  await render();
+  await up();
+  expect(actions).toHaveLength(1);
+  await root.dispose();
+});
+test("a message sent here rises to the top of the conversation, with room for its answer", async () => {
+  const { root, commits } = mount();
+  const say = (id: string): Row => ({ id: `history:${id}`, commandId: id, chosen: {}, open: false, value: { role: "user", text: id } });
+  const p = withRows([say("one")]);
+  const render = () => root.render(<AgentView publication={{ ...p }} send={() => {}} />);
+  await render();
+  await root.drive(byId(root, "agent-conversation").id, "scroll", { value: { width: 400, height: 600 } });
+  const room = () => root.inspect().nodes.map((n) => (n.props.style as any)?.minHeight).filter((h) => typeof h === "number" && h > 100);
+  // What was there when the thread opened stays as it is.
+  expect(room()).toEqual([]);
+  p.snapshot.rows = withRows([say("one"), say("two")]).snapshot.rows;
+  p.snapshot.runId = "run";
+  await render();
+  expect(room()).toEqual([580]);
+  // The answer done, nothing jumps: the room stays until another thread opens.
+  p.snapshot.runId = null;
+  await render();
+  expect(room()).toEqual([580]);
+  p.snapshot.threadId = "another";
+  await render();
+  expect(room()).toEqual([]);
+  // The room is measured, so it is the one length here that is no token.
+  expect(replay(commits).flatMap((r) => r.diagnostics).every((d: any) => d.prop === "style.minHeight")).toBe(true);
+  await root.dispose();
+});
+test("the send slot says what Return will do", () => {
   const s = fixture().snapshot;
   const n = fixture().native;
-  expect(returnHint(s, n)).toBe(null);
+  const does = () => sendAs(s, n).does;
+  expect(does()).toBe("send");
   s.runId = "run";
   n.steering = "live";
-  expect(returnHint(s, n)).toBe("Return steers this turn");
+  expect(does()).toBe("steer");
   n.steering = "restart";
-  expect(returnHint(s, n)).toBe("Return queues it for after this turn");
+  expect(does()).toBe("queue");
   n.steering = "live";
-  s.queue = [{ id: "m", text: "Next", attachments: 0, editing: false }];
+  s.queue = [{ id: "m", text: "Next", attachments: [], editing: false }];
   // Behind a queue, Return keeps the order.
-  expect(returnHint(s, n)).toBe("Return queues it for after this turn");
+  expect(does()).toBe("queue");
+  s.queue[0]!.editing = true;
+  expect(does()).toBe("save");
 });
 const harnessCatalog = (models: [string, string][], efforts: string[] = []) => ({
   models,
@@ -2671,6 +2851,49 @@ test("a harness with no models offers one action and no card; one that couldn't 
     root.dispose();
   }
 });
+test("a harness waiting on the browser or restoring a saved sign-in never reads as signed out", async () => {
+  for (const [connection, rows, action, sent] of [
+    [
+      "waiting",
+      [["status", "Finish signing in to Claude in your browser."], ["action", "Open Sign-In Page"]],
+      "signInPage:",
+      { type: "openSignInPage" },
+    ],
+    [
+      "checking",
+      [["status", "Checking your Claude sign-in…"], ["action", "Connect a provider…"]],
+      "providers:",
+      { type: "openSettings" },
+    ],
+  ] as const) {
+    const { root } = mount();
+    const actions: Action[] = [];
+    const p = fixture();
+    p.snapshot.catalog = harnessCatalog([]);
+    p.snapshot.settings.provider = "claude";
+    p.snapshot.settings.model = "";
+    p.native.connection = connection;
+    p.native.signInPage = connection === "waiting";
+    const asked: Parameters<Menu>[0][] = [];
+    await root.render(
+      <AgentView
+        publication={p}
+        menu={async (r) => {
+          asked.push(r);
+          return action;
+        }}
+        send={(a) => actions.push(a)}
+      />,
+    );
+    await root.drive(byId(root, "agent-model").id, "click");
+    await Promise.resolve();
+    expect(chooserRows(asked[0]!).filter(([kind]) => kind !== "harness").map(([kind, label]) => [kind, label])).toEqual(
+      rows.map((r) => [...r]),
+    );
+    expect(actions).toEqual([sent]);
+    root.dispose();
+  }
+});
 test("two context variants of one model never read alike, in the picker or the pill", async () => {
   const { root } = mount();
   const p = fixture();
@@ -2855,7 +3078,7 @@ test("scrolling to the top or bottom of a windowed thread requests earlier or la
   assertWire(commits);
   root.dispose();
 });
-test("mid-turn, Queue beside “Return steers this turn” sends the words after the turn", async () => {
+test("mid-turn, ⌘Return sends the words after the turn, and ⌘. stops it", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const p = fixture();
@@ -2863,14 +3086,15 @@ test("mid-turn, Queue beside “Return steers this turn” sends the words after
   p.native.steering = "live";
   p.snapshot.draft = { ...p.snapshot.draft, text: "Then export." };
   await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
-  expect(root.inspect().nodes.some((n) => n.text === "Return steers this turn")).toBe(true);
-  await root.drive(byLabel(root, "Queue").id, "click");
-  expect(actions.at(-1)).toMatchObject({ type: "submit", text: "Then export.", queue: true });
+  expect(byId(root, "agent-send").props.title).toContain("⌘Return");
+  await root.drive(byId(root, "agent-composer-text").id, "keydown", { key: "Enter", metaKey: true, value: "Then export." });
+  expect(actions).toEqual([{ type: "submit", text: "Then export.", queue: true }]);
+  await root.drive(byId(root, "agent-composer-text").id, "keydown", { key: ".", metaKey: true });
+  expect(actions.at(-1)).toMatchObject({ type: "stop" });
   // A harness that can't take a word mid-turn: Return already queues.
   p.native.steering = "restart";
   await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
-  expect(has(root, "Queue")).toBe(false);
-  expect(root.inspect().nodes.some((n) => n.text === "Return queues it for after this turn")).toBe(true);
+  expect(byId(root, "agent-send").props.label).toBe("Up next");
   assertWire(commits);
   await root.dispose();
 });
@@ -2885,7 +3109,7 @@ test("a failed send followed by its error card: the card alone says it and offer
   ]);
   await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
   expect(root.inspect().nodes.some((n) => n.text === "Couldn’t send")).toBe(false);
-  expect(has(root, "Retry")).toBe(false);
+  expect(has(root, "Send Again")).toBe(false);
   await root.drive(byLabel(root, "Try Again").id, "click");
   expect(actions).toEqual([{ type: "retry", id: "history:message-1" }]);
   assertWire(commits);
@@ -2939,9 +3163,10 @@ test("a failed script opens to its error, the failing call and its argument shap
     };
     const texts = () => JSON.stringify(root.inspect().nodes.map((n) => [n.text, (n.props.metadata as any)?.quoteText]));
     await click((l) => l.startsWith("Worked for"));
-    await click((l) => l === "Edited the composition, Didn’t finish · <1s");
+    // A script that failed before changing anything never reads as an edit (PMV-11).
+    await click((l) => l === "Changed nothing, Didn’t finish");
     expect(texts()).not.toContain("Supply assetId or layerId.");
-    await click((l) => l === "Edited the composition");
+    await click((l) => l === "Couldn’t sample source frames");
     // Plain words: the error, the call (line, label, op) and its arguments, with no danger colour.
     expect(JSON.stringify(root.inspect().nodes)).not.toContain("colors.danger");
     expect(texts()).toContain("Supply assetId or layerId.");
@@ -3010,22 +3235,20 @@ test("Direction C quiet inline thread: hairline spine, absorbed retries, hidden 
   p.snapshot.runId = "run";
   try {
     await root.render(<AgentView publication={p} send={() => {}} />);
-    // Recovered retry stays out of the header failure count; intent promotes to title.
-    expect(has(root, "Raise captions, 2s")).toBe(true);
+    // A running turn's steps stand flat, with no header over them (PMV-11).
+    expect(has(root, "Raise captions, 2s")).toBe(false);
     const nodes = root.inspect().nodes;
     const serialized = JSON.stringify(nodes);
     expect(serialized).not.toContain("colors.danger");
     expect(serialized).not.toContain("const ls = await");
-    // Expanded tool list renders on Direction C's 1px hairline spine.
     const list = nodes.find((n) => n.props.label === "Tool activity details")!;
-    expect((list.props.style as any)?.borderLeftWidth).toEqual({ token: "metrics.border" });
-    expect((list.props.style as any)?.borderColor).toEqual({ token: "colors.hairline" });
+    expect((list.props.style as any)?.borderLeftWidth).toBeUndefined();
     // Recovered retry uses hollow circle.dashed shape and calm "Retried" copy.
     expect(nodes.some((n) => (n.props.metadata as any)?.symbol === "circle.dashed")).toBe(true);
     expect(nodes.some((n) => n.text === "Retried")).toBe(true);
     // Opening the succeeding script shows structured trace ops and Undo label, raw JSON behind Trace.
     const okBtn = nodes.find(
-      (n) => n.type === "button" && n.props.label === "Raise captions 2 steps",
+      (n) => n.type === "button" && n.props.label === "Raise captions 2 calls",
     )!;
     await root.drive(okBtn.id, "click");
     const afterOpen = root.inspect().nodes;
@@ -3165,4 +3388,212 @@ test("reply files stay flat until a folder is returned, with separate Finder act
   });
   assertWire(commits);
   root.dispose();
+});
+test("a run Powermove closed on offers Resume and Dismiss under the thread (PMV-7 design review B1)", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const p = withRows([
+    { id: "history:message-0", commandId: "", chosen: {}, open: false,
+      value: { role: "user", text: "Grade it warmer" } },
+  ]);
+  p.snapshot.interruptedRun = {
+    runId: "old",
+    appliedSummary: "Last saved completed edit operations: Warm grade; Trim the tail. Later or unfinished edits may also be present; inspect the current project before continuing.",
+    requestAvailable: true,
+    requiresComputerConsent: false,
+    unavailableReason: null,
+    canResume: true,
+    canDismiss: true,
+    directionsDropped: 2,
+  };
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  const notice = byId(root, "agent-interrupted");
+  expect(notice.props.label).toBe(
+    "This run stopped when Powermove closed. Saved before it stopped: Warm grade; Trim the tail. Its edits stay in the project. 2 earlier directions weren’t kept.",
+  );
+  await root.drive(byId(root, "agent-interrupted-resume").id, "click");
+  await root.drive(byId(root, "agent-interrupted-dismiss").id, "click");
+  expect(actions).toEqual([
+    { type: "resumeInterrupted", runId: "old" },
+    { type: "dismissInterrupted", runId: "old" },
+  ]);
+  assertWire(commits);
+  // A request that wasn't saved can only be dismissed, and says why.
+  p.snapshot.interruptedRun = {
+    ...p.snapshot.interruptedRun,
+    appliedSummary: "Applied changes are not fully known from the saved checkpoint.",
+    requestAvailable: false,
+    unavailableReason: "The original request is unavailable. Dismiss this notice and start a new task.",
+    canResume: false,
+    directionsDropped: 0,
+  };
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(byId(root, "agent-interrupted").props.label).toBe(
+    "This run stopped when Powermove closed. Its edits so far stay in the project. The original request is unavailable. Dismiss this notice and start a new task.",
+  );
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-interrupted-resume")).toBe(false);
+  // While a run goes (the resumed one), the notice steps aside.
+  p.snapshot.runId = "fresh";
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-interrupted")).toBe(false);
+  await root.dispose();
+});
+test("a direction the run refused can be sent again while the turn still runs (S1)", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const p = withRows([
+    { id: "history:message-0", commandId: "", chosen: {}, open: false,
+      value: { role: "user", text: "Trim the tail" } },
+    { id: "history:message-1", commandId: "", chosen: {}, open: false,
+      value: { role: "user", text: "Keep the guitar bed", steering: true, delivery: "failed" } },
+  ]);
+  p.snapshot.runId = "run";
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  expect(has(root, "You said: Keep the guitar bed (Couldn’t send)")).toBe(true);
+  await root.drive(byLabel(root, "Send Again").id, "click");
+  expect(actions.at(-1)).toMatchObject({ type: "submit", text: "Keep the guitar bed", queue: true });
+  assertWire(commits);
+  // Its words never replace a draft the person is writing.
+  p.snapshot.draft = { ...p.snapshot.draft, text: "Then export." };
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(has(root, "Send Again")).toBe(false);
+  await root.dispose();
+});
+test("a Remembered row says it opens Project Settings and holds its notes whole (S2, S3)", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const trace = { id: "t", durationMs: 6_000, steering: false };
+  const p = withRows([
+    { id: "history:u", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Remember the bed" } },
+    { id: "history:t/step-0:a", commandId: "", chosen: {}, open: false, trace,
+      value: { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done",
+        effects: { changed: false, memory: [{ operation: "add", id: "m1", text: "Keep the acoustic guitar bed under every cut" }] } } } as Row,
+    { id: "history:t/step-1:b", commandId: "", chosen: {}, open: false, trace,
+      value: { id: "b", kind: "text", text: "Kept it." } } as Row,
+  ]);
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  const kept = node(root, (n) => String(n.props.label ?? "").startsWith("Remembered:"));
+  expect(kept.props.label).toBe("Remembered: Keep the acoustic guitar bed under every cut. Opens Project Settings");
+  expect(kept.props.title).toBe("Keep the acoustic guitar bed under every cut\nShow in Project Settings");
+  const glyphs = kept.children.map(
+    (id: number) => (root.inspect().nodes.find((n) => n.id === id)?.props.metadata as any)?.symbol,
+  );
+  expect(glyphs).toContain("chevron.right");
+  // The work row leaves the note to it.
+  expect(has(root, "Worked for 6s")).toBe(true);
+  await root.drive(kept.id, "click");
+  // It names the notes it kept, for Settings to mark (S6).
+  expect(actions.at(-1)).toEqual({ type: "openSettings", section: "memory", keptNotes: ["m1"] });
+  assertWire(commits);
+  await root.dispose();
+});
+test("opening a fold holds the transcript where the reader is (PMV-11)", async () => {
+  const { root, commits } = mount();
+  const trace = { id: "t", durationMs: 9_000, steering: false };
+  const p = withRows([
+    { id: "history:u", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Go" } },
+    { id: "history:t/step-0:c", commandId: "c", chosen: {}, open: false, trace,
+      value: { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" } },
+    { id: "history:t/step-1:a", commandId: "a", chosen: {}, open: false, trace, value: { kind: "text", text: "Done." } },
+  ]);
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  const hold = () => (byId(root, "agent-conversation").props.metadata as any).scrollHold;
+  expect(hold()).toBeUndefined();
+  await root.drive(byLabel(root, "Worked for 9s, Ran 1 command").id, "click");
+  expect(hold()).toBe(1);
+  // Closing it never pulls the reader anywhere.
+  await root.drive(byLabel(root, "Worked for 9s, Ran 1 command").id, "click");
+  expect(hold()).toBe(1);
+  assertWire(commits);
+  root.dispose();
+});
+test("the thread list puts what's working first, each thread with its subthreads (PMV-11)", async () => {
+  const { root } = mount();
+  const p = fixture();
+  p.snapshot.threads = [
+    { id: "a", title: "Polish the ad", busy: false, updatedAt: 3 },
+    { id: "a1", parentId: "a", title: "Captions", busy: true, updatedAt: 3 },
+    { id: "b", title: "Rough cut", busy: false, updatedAt: 2 },
+    { id: "c", title: "Grade", busy: true, updatedAt: 1 },
+  ];
+  const requests: Parameters<Menu>[0][] = [];
+  await root.render(<AgentView publication={p} menu={(r) => { requests.push(r); return new Promise(() => {}); }} send={() => {}} />);
+  await root.drive(byId(root, "agent-threads").id, "click");
+  const rows = requests[0]!.options.filter((o) => String(o.value).startsWith("thread:"));
+  expect(rows.map((o) => [o.value, o.category])).toEqual([
+    ["thread:a", "Working"],
+    ["thread:a1", "Working"],
+    ["thread:c", "Working"],
+    ["thread:b", "Earlier"],
+  ]);
+  root.dispose();
+});
+
+test("the composer's row fits the panel's measured width without clipping a control (PMV-11)", async () => {
+  const { root } = mount();
+  await root.render(<AgentView publication={fixture()} send={() => {}} />);
+  const convo = () => byId(root, "agent-conversation");
+  expect(convo().props.metadata.scrollReportSize).toBe(true);
+  const textIn = (r: ReturnType<typeof mount>["root"], id: string) => {
+    const nodes = r.inspect().nodes as any[];
+    const by = new Map(nodes.map((n) => [n.id, n]));
+    const walk = (n: any): string => (n.text ?? "") + (n.children ?? []).map((c: any) => walk(by.get(c) ?? {})).join("");
+    return walk(byId(r, id));
+  };
+  const effortText = () => textIn(root, "agent-effort");
+  const approvals = () => root.inspect().nodes.some((n: any) => n.props.id === "agent-access");
+  // Until the host measures, and when wide: everything, in full.
+  expect(approvals()).toBe(true);
+  await root.drive(convo().id, "scroll", { value: { width: 420 } });
+  expect(approvals()).toBe(true);
+  // Narrow: Approvals steps out; the effort keeps its whole name.
+  await root.drive(convo().id, "scroll", { value: { width: 370 } });
+  expect(approvals()).toBe(false);
+  expect(effortText()).toBe("High");
+  expect(byId(root, "agent-effort").props.label).toBe("Reasoning effort, High");
+  root.dispose();
+  // Narrowest: the effort takes its short name; VoiceOver keeps the whole.
+  const p = fixture();
+  p.snapshot.settings.effort = "medium";
+  p.snapshot.catalog.efforts = ["low", "medium", "high"];
+  const narrow = mount().root;
+  await narrow.render(<AgentView publication={p} send={() => {}} />);
+  await narrow.drive(byId(narrow, "agent-conversation").id, "scroll", { value: { width: 300 } });
+  const effort = byId(narrow, "agent-effort");
+  expect(textIn(narrow, "agent-effort")).toBe("Med");
+  expect(effort.props.label).toBe("Reasoning effort, Medium");
+  expect(narrow.inspect().nodes.some((n: any) => n.props.id === "agent-access")).toBe(false);
+  narrow.dispose();
+  // The host's own fact (the dock's width, `atMinimumDockWidth`) gives the
+  // narrowest fit before the conversation has measured anything.
+  const docked = fixture();
+  docked.snapshot.settings.effort = "medium";
+  docked.snapshot.catalog.efforts = ["low", "medium", "high"];
+  docked.native.atMinimumDockWidth = true;
+  const minimum = mount().root;
+  await minimum.render(<AgentView publication={docked} send={() => {}} />);
+  expect(textIn(minimum, "agent-effort")).toBe("Med");
+  expect(minimum.inspect().nodes.some((n: any) => n.props.id === "agent-access")).toBe(false);
+  // Narrower still the effort gives way first, then the model's name ends
+  // in an ellipsis instead of being cut.
+  expect(byId(minimum, "agent-effort").props.style).toMatchObject({ flexShrink: 8, overflow: "hidden" });
+  expect(byId(minimum, "agent-model").props.style).toMatchObject({ flexShrink: 1, overflow: "hidden" });
+  // Near the dock's 200 pt floor the effort steps out; the model stays.
+  // The send slot keeps its size while a turn runs, so nothing gives way to it.
+  const working = fixture();
+  working.snapshot.settings.effort = "medium";
+  working.snapshot.catalog.efforts = ["low", "medium", "high"];
+  working.snapshot.runId = "run-1";
+  working.snapshot.draft.text = "Keep the music under the voice";
+  const steering = mount().root;
+  await steering.render(<AgentView publication={working} send={() => {}} />);
+  await steering.drive(byId(steering, "agent-conversation").id, "scroll", { value: { width: 310 } });
+  expect(textIn(steering, "agent-effort")).toBe("Med");
+  await steering.drive(byId(steering, "agent-conversation").id, "scroll", { value: { width: 360 } });
+  expect(textIn(steering, "agent-effort")).toBe("Medium");
+  steering.dispose();
+  await minimum.drive(byId(minimum, "agent-conversation").id, "scroll", { value: { width: 220 } });
+  expect(minimum.inspect().nodes.some((n: any) => n.props.id === "agent-effort")).toBe(false);
+  expect(byId(minimum, "agent-model").props.label).toBe("Model, GPT-6.1");
+  minimum.dispose();
 });

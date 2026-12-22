@@ -37,7 +37,7 @@ const HOT_HANDOFF: std::time::Duration = std::time::Duration::from_millis(500);
 const MENU_DEADLINE: std::time::Duration = std::time::Duration::from_millis(150);
 const OWNER: &str = "extension:";
 /// Commands v4 extensions register at run time: `extension.v4:<panel>:<id>`.
-const V4_COMMAND: &str = "extension.v4:";
+const V4_COMMAND: &str = pm_builtins::V4_COMMAND;
 const V4_OWNER: &str = "v4-extension:";
 /// `extension.v4theme:<extension>:<id>`: the person chooses a theme (the
 /// palette's Theme: …).
@@ -61,7 +61,7 @@ const V4_HEADER: &str = "extension.v4header:";
 /// Layer 1: menu bar items `extension.v4menubar:<panel>:<key>`.
 const V4_MENUBAR: &str = "extension.v4menubar:";
 /// Layer 2: interactive viewer tools `extension.v4tool:<panel>:<id>`.
-pub(crate) const V4_TOOL: &str = "extension.v4tool:";
+pub(crate) const V4_TOOL: &str = pm_builtins::V4_TOOL;
 fn chrome_string(item: &Value, field: &str) -> Option<String> {
     item[field].as_str().map(str::to_owned)
 }
@@ -1053,6 +1053,9 @@ impl Controller {
             crate::mcp_services::set_resources(doc_id, Some(self.extensions.resources.clone()));
         }
         self.extensions.overrides = Some(rasters);
+        if let Some(runtime) = &self.builtins.runtime {
+            runtime.confine_store(host.store_admission());
+        }
         self.extensions.host = Some(host);
         self.extensions.project = Some(project_name);
         self.wire_effect_desk();
@@ -1266,7 +1269,8 @@ impl Controller {
             Some("import") => match request["file"].as_str().and_then(|t| t.parse::<u64>().ok()) {
                 Some(file) => {
                     let definition = request["layerDefinition"].as_str().map(str::to_owned);
-                    self.import_for_extension(token, file, definition, cx)
+                    let kind = request["type"].as_str().unwrap_or_default().to_owned();
+                    self.import_for_extension(token, file, definition, kind, cx)
                 }
                 None => {
                     if let Some(host) = &self.extensions.host {

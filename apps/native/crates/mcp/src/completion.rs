@@ -429,7 +429,7 @@ impl Automation {
                     }
                     if ui_unverified {
                         errors.push(json!(format!(
-                            "The run changed the interface ({}) and finished without capturing the whole window afterwards. The first attached image is the current window: compare every requested surface, control and layout against the original request, fix anything missing or wrong, then capture_panel({{panelId:\"window\"}}) again to confirm.",
+                            "The run changed the interface ({}) and finished without capturing the whole window afterwards. Compare every requested surface, control and layout in the current window against the original request, fix anything missing or wrong, then capture_panel({{panelId:\"window\"}}) to confirm.",
                             ui_ops.join(", ")
                         )));
                     }

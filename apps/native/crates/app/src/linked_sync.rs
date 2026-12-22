@@ -254,17 +254,19 @@ mod worker_tests {
             crate::mcp_services::png(&[12, 34, 56, 255], 1, 1).unwrap(),
         )
         .unwrap();
+        let tree = Tree::scan(&root).unwrap();
+        let s = tree.dirs[&root];
         let desk = crate::parity_tests::Desk::new(
-            serde_json::json!({"id":"p","compId":"c","w":64,"h":64,"fps":30,"dur":1,"layers":[],"assets":{}}),
+            serde_json::json!({"id":"p","compId":"c","w":64,"h":64,"fps":30,"dur":1,"layers":[],"assets":{},"assetFolders":{"f_root":{"id":"f_root","name":"Finder","parent":null,"link":{"path":root.to_string_lossy(),"ino":s.ino,"dev":s.dev}}}}),
         );
         let runtime = Arc::new(
             pm_builtins::Builtins::new(desk.kernel(), &desk.session.project, || {}).unwrap(),
         );
         runtime
-            .link_folders(
+            .sync_linked(
                 desk.published().snapshot.doc_id,
-                &[root],
-                None,
+                "f_root",
+                &tree,
                 &AtomicBool::new(false),
             )
             .unwrap();

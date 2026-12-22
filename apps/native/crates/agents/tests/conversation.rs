@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 fn bounded_context_matches_unmodified_ts_thread_model() {
     let f: Value = serde_json::from_str(include_str!("../fixtures/thread-context.json")).unwrap();
     let m = f["messages"].as_array().unwrap();
-    assert_eq!(conversation::context(m, "thread-1"), f["context"]);
+    assert_eq!(
+        conversation::indexed_context(m.iter().enumerate(), m.len(), "thread-1"),
+        f["context"]
+    );
     assert_eq!(
         serde_json::to_value(m.iter().map(conversation::message_text).collect::<Vec<_>>()).unwrap(),
         f["messageText"]

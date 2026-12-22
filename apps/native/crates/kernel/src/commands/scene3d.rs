@@ -145,9 +145,13 @@ fn serde_target(s: &str) -> serde_json::Value {
     serde_json::Value::String(s.into())
 }
 fn guard(cx: &Cx<'_>, id: &str, path: &str) -> Result<(), CommandError> {
-    let (_, l) = cx.layer_mut_checked(id)?;
+    let (_, layer) = cx.layer_mut_checked(id)?;
+    guard_intent(cx, id, path, &layer)
+}
+
+fn guard_intent(cx: &Cx<'_>, id: &str, path: &str, layer: &Value) -> Result<(), CommandError> {
     if cx.origin().is_generated()
-        && (properties::locked_intent(&l, path) || properties::locked_intent(&l, "3d"))
+        && (properties::locked_intent(layer, path) || properties::locked_intent(layer, "3d"))
     {
         return Err(CommandError::PreservedHandEdit {
             layer_id: id.into(),
@@ -399,12 +403,16 @@ fn apply(
             }
             Action::Data { id, data } => set_data(cx, &id, pm_scene3d::to_model(&data))?,
             Action::Channel { id, path, value } => {
-                guard(cx, &id, &path)?;
                 if value.is_object() {
                     let (loc, mut layer) = cx.layer_mut_checked(&id)?;
                     let p = channels::materialize(&mut layer, &path)
                         .ok_or_else(|| invalid(format!("Unknown 3D channel: {path}")))?;
                     let mut value = pm_scene3d::to_model(&value);
+                    let keyed = !super::track::keys_of(&value).is_empty()
+                        || channels::get(&layer, &p).is_some_and(|old| !super::track::keys_of(old).is_empty());
+                    if !properties::agent_keyframe(cx, keyed) {
+                        guard_intent(cx, &id, &path, &layer)?;
+                    }
                     if let Some(expr) = value
                         .get("expr")
                         .and_then(Value::as_str)

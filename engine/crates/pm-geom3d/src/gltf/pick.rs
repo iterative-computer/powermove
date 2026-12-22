@@ -3,9 +3,8 @@
 //! `SkinnedMesh` and morphed vertices through `getVertexPosition`,
 //! `InstancedMesh` per instance, `Points` and `Line` with threshold 1
 //! divided by the object's mean local scale, `Ray.intersectTriangle` with
-//! the material side, closest hit first), as the S7 spike validated
-//! (docs/engine/spikes/S7.md). Skinned bounding volumes are those of the
-//! current pose (production keeps the first pose's sphere; S7 defect 5).
+//! the material side, closest hit first). Skinned bounding volumes are those of the
+//! current pose (production keeps the first pose's sphere).
 //!
 //! Triangle drawables keep a BVH built once over the rest pose; posed
 //! (skinned or morphed) drawables re-pose their vertices once per time and

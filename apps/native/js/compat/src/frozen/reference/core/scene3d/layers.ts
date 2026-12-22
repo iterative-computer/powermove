@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 import { objectSchema, lightSchema, cameraSchema, environmentSchema, parseScene, validateSceneChannel, type Scene3D } from './schema';
 
 export const LAYER3D_DEFINITIONS = {
@@ -54,17 +54,6 @@ export function layer3DProperties(layer: any): any[] {
   if(role==='camera'){collect(data.camera?.p,'camera','Camera');collect(data.environment?.p,'environment','Environment');}
   return out;
 }
-/** Validate before mutating live channels, including the camera's coupled clip planes. */
-export function validateLayer3DChannel(layer:any,path:string,property:any):void {
-  const alias=Object.keys(TRANSFORM_PATHS).find(key=>TRANSFORM_PATHS[key]===path);
-  if(alias){
-    const factor=alias.startsWith('s')?.01:1;
-    objectSchema.shape.p.unwrap().shape[alias]!.parse({...property,v:property.v*factor,kf:property.kf.map((key:any)=>({...key,v:key.v*factor}))});
-  }else validateSceneChannel(path,property);
-  if(layer3DRole(layer)==='camera' && (path==='camera.near' || path==='camera.far')){
-    const data=clone(layer.d.data);data.camera.p[path.slice(7)]=clone(property);parseLayer3DData('camera',data);
-  }
-}
 export function initializeLayer3D(layer:any, properties:any={}): void {
   const role=layer3DRole(layer);if(!role)return;
   layer.d.data=parseLayer3DData(role,layer.d.data);
@@ -78,10 +67,6 @@ export function initializeLayer3D(layer:any, properties:any={}): void {
     if(!Number.isFinite(prop.v) || !Array.isArray(prop.kf))throw new Error(`Invalid 3D transform ${path}`);
     layer.p[path]=prop;
   }
-}
-export function layer3DAssetIds(layer:any):string[] {
-  const node=layer?.d?.data?.object;
-  return node?[...new Set<string>([node.source?.assetId,...Object.values<string>(node.material?.maps || {})].filter(Boolean))]:[];
 }
 
 /** Assemble a transient world for rendering; there is no scene container in project data. */

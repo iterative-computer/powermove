@@ -54,14 +54,14 @@ type Member = (PropertyId, String, Option<crate::ParamDefinition>);
 /// green and blue, a curve's point count and points.
 fn grade_group(definition: &str, key: &str) -> Option<(&'static str, &'static str)> {
     match definition {
-        "colorWheels" => ["lift", "gamma", "gain", "offset"]
-            .into_iter()
-            .zip(["Lift", "Gamma", "Gain", "Offset"])
-            .find(|(wheel, _)| {
+        pm_fx_defs::grade::WHEELS => pm_fx_defs::grade::WHEEL_NAMES
+            .iter()
+            .find(|(wheel, _, _, _)| {
                 key.strip_prefix(wheel)
-                    .is_some_and(|c| ["Master", "Red", "Green", "Blue"].contains(&c))
-            }),
-        "colorCurves" => {
+                    .is_some_and(|c| pm_fx_defs::grade::CURVE_CHANNELS.contains(&c))
+            })
+            .map(|&(wheel, label, _, _)| (wheel, label)),
+        pm_fx_defs::grade::CURVES => {
             let point = key == "count"
                 || key
                     .strip_prefix(['x', 'y'])

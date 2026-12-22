@@ -84,7 +84,7 @@ fn header_moves_stack_with_order_active_and_size() {
         .into_iter()
         .map(str::to_owned)
         .collect::<std::collections::BTreeSet<_>>();
-    l.move_stack_to("layer-effects", DropTarget::Split { dock: 3, group: 1 })
+    l.move_to("layer-effects", DropTarget::Split { dock: 3, group: 1 }, true)
         .unwrap();
     assert!(l.docks[0].groups.is_empty());
     assert_eq!(l.docks[3].groups[1].tabs, ["assets", "layer-effects"]);
@@ -102,14 +102,11 @@ fn header_moves_stack_with_order_active_and_size() {
 fn stack_group_inserts_in_order_and_selects_its_active_member() {
     let mut l = Layout::preset("design");
     l.docks[0].groups[0].active = 1;
-    l.move_stack_to(
-        "assets",
-        DropTarget::Tab {
+    l.move_to("assets", DropTarget::Tab {
             dock: 3,
             group: 0,
             index: 0,
-        },
-    )
+        }, true)
     .unwrap();
     assert_eq!(
         l.docks[3].groups[0].tabs,
@@ -152,7 +149,7 @@ fn source_stack_has_no_preview_and_self_move_does_nothing() {
         DropTarget::Split { dock: 0, group: 0 },
         DropTarget::Split { dock: 0, group: 1 },
     ] {
-        l.move_stack_to("assets", target).unwrap();
+        l.move_to("assets", target, true).unwrap();
         assert_eq!(l, before);
     }
 }
@@ -176,7 +173,7 @@ fn invalid_stack_targets_are_atomic() {
             index: 0,
         },
     ] {
-        assert!(l.move_stack_to("assets", target).is_err());
+        assert!(l.move_to("assets", target, true).is_err());
         assert_eq!(l, before);
     }
 }
@@ -184,7 +181,7 @@ fn invalid_stack_targets_are_atomic() {
 fn same_dock_stack_move_keeps_original_destination_indices() {
     let mut l = Layout::preset("design");
     l.place_relative("assets", "inspector", "above").unwrap();
-    l.move_stack_to("assets", DropTarget::Split { dock: 3, group: 3 })
+    l.move_to("assets", DropTarget::Split { dock: 3, group: 3 }, true)
         .unwrap();
     assert_eq!(
         l.docks[3]
@@ -273,14 +270,11 @@ fn historical_viewer_stack_is_preserved_but_cannot_join_another_stack() {
     l.validate().unwrap();
     let before = l.clone();
     assert!(
-        l.move_stack_to(
-            "assets",
-            DropTarget::Tab {
+        l.move_to("assets", DropTarget::Tab {
                 dock: 3,
                 group: 0,
                 index: 0
-            }
-        )
+            }, true)
         .is_err()
     );
     assert_eq!(l, before);

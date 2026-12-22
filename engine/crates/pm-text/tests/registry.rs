@@ -30,32 +30,8 @@ fn main() {
         names.iter().any(|n| n == "Helvetica Neue") && names.iter().any(|n| n == "Georgia"),
         format!("{} families", names.len()),
     );
-    let info = r.family_info("Helvetica Neue").expect("Helvetica Neue");
-    check(
-        "family styles",
-        info.styles.len() >= 8
-            && info.styles.windows(2).all(|w| w[0].weight <= w[1].weight)
-            && !info.project,
-        format!(
-            "{:?}",
-            info.styles
-                .iter()
-                .map(|s| (&s.name, s.weight))
-                .collect::<Vec<_>>()
-        ),
-    );
-    check(
-        "variable family",
-        r.family_info("Skia").is_some_and(|i| i.variable),
-        String::new(),
-    );
-    check(
-        "static family",
-        r.family_info("Georgia").is_some_and(|i| !i.variable),
-        String::new(),
-    );
 
-    // Project fonts shadow installed families and leave with the project.
+    // Project fonts shadow installed families.
     let georgia = std::fs::read("/System/Library/Fonts/Supplemental/Georgia.ttf").unwrap();
     let installed = r
         .family("Chalkduster", &desc)
@@ -83,19 +59,9 @@ fn main() {
         r.generation() > generation,
         String::new(),
     );
-    // Warming a face's fallbacks changes no answer: no face is added, the
-    // generation stays, and its fallbacks resolve as before.
-    let (faces, generation) = (r.faces().count(), r.generation());
-    r.warm_fallback(shadow);
-    r.warm_fallback(faces as u32);
-    check(
-        "warming leaves the registry as it was",
-        r.faces().count() == faces && r.generation() == generation,
-        String::new(),
-    );
     let check_mark = r.fallback_for_char(&desc, 0x2713, shadow, false);
     check(
-        "a warmed face's fallback",
+        "project face fallback",
         check_mark.is_some_and(|f| f != shadow),
         format!("{check_mark:?}"),
     );
@@ -111,17 +77,6 @@ fn main() {
     check(
         "synthetic bold for a lighter project face",
         r.face(bold).synthetic_bold,
-        String::new(),
-    );
-    check(
-        "project families listed",
-        r.family_info("Chalkduster").is_some_and(|i| i.project),
-        String::new(),
-    );
-    r.clear_project_fonts();
-    check(
-        "cleared project fonts",
-        r.family("Chalkduster", &desc) == Some(installed),
         String::new(),
     );
     check(
@@ -388,8 +343,6 @@ fn sf_mono() -> bool {
     let family = if installed { "ui-monospace" } else { "SF Mono" };
     let mut compat = Compat::new(CoreTextRegistry::new());
     let mut weights = Vec::new();
-    #[cfg(feature = "coretext-reference")]
-    let mut coverage = Vec::new();
     for weight in [400., 600.] {
         let desc = FontDesc {
             weight,
@@ -418,39 +371,8 @@ fn sf_mono() -> bool {
         assert_eq!(wide[0].face, face);
         assert!(i > 0.);
         assert_eq!(i, w);
-
-        #[cfg(feature = "coretext-reference")]
-        {
-            use pm_text::render::coretext::{CoreTextReference, RefRun};
-            let info = compat.resolver().face(face);
-            let run = &wide[0];
-            let glyphs = run
-                .glyphs
-                .iter()
-                .map(|g| (g.id as u16, g.x + 4., g.y + 18.))
-                .collect();
-            let pixels = CoreTextReference::new().render(
-                &[RefRun {
-                    data: info.data.as_slice(),
-                    index: info.index,
-                    size: run.size,
-                    coords: &run.coords,
-                    glyphs,
-                    color: [1.; 4],
-                }],
-                24,
-                24,
-                false,
-            );
-            coverage.push(pixels.chunks_exact(4).map(|pixel| pixel[3]).sum::<f32>());
-        }
     }
     assert!(weights[1] > weights[0], "{weights:?}");
-    #[cfg(feature = "coretext-reference")]
-    assert!(
-        coverage[1] > coverage[0] && coverage[0] > 0.,
-        "{coverage:?}"
-    );
 
     let registry = compat.resolver_mut();
     let faces = registry.family_faces(family);

@@ -1,24 +1,18 @@
 //! v4 UI kit. Worker-built, token-resolved native descriptions, never a browser renderer.
 mod accessibility;
 mod additions;
-mod colour;
 mod numeric;
 #[cfg(test)]
 mod part2_tests;
 mod recipe;
 mod validation;
-mod visibility;
-mod wheel;
 mod toast;
 pub use toast::ActionToast;
 pub use accessibility::*;
 pub use additions::*;
-pub use colour::*;
 pub use numeric::*;
 pub use recipe::*;
 pub use validation::*;
-pub use visibility::*;
-pub use wheel::*;
 
 use crate::{Id, Surface};
 use std::{collections::BTreeMap, sync::Arc};
@@ -45,10 +39,9 @@ impl Panel {
         tokens: &pm_design::Tokens,
         layout: &Layout,
         focus: Option<Id>,
-        glass_available: bool,
     ) -> Self {
         let table = DesignTokenTable::from_design(tokens);
-        Self::prepare_with_token_table(surface, tokens, &table, layout, focus, glass_available)
+        Self::prepare_with_token_table(surface, tokens, &table, layout, focus)
     }
     /// Additive host seam for the newer design token catalog. Unresolved values
     /// remain neutral placeholders, reported in decorations and diagnostics.
@@ -58,7 +51,6 @@ impl Panel {
         table: &DesignTokenTable,
         layout: &Layout,
         focus: Option<Id>,
-        glass_available: bool,
     ) -> Self {
         let dark = pm_design::Tokens::new(pm_design::Scheme::Dark, tokens.accessibility);
         let image_tokens = if tokens.scheme == pm_design::Scheme::Dark {
@@ -73,7 +65,6 @@ impl Panel {
             table,
             layout,
             focus,
-            glass_available,
         )
     }
     /// Supply the active theme's dark palette so over-image controls preserve
@@ -85,7 +76,6 @@ impl Panel {
         table: &DesignTokenTable,
         layout: &Layout,
         focus: Option<Id>,
-        glass_available: bool,
     ) -> Self {
         // Controls nested in an InspectorRow sit in its `field`-high value well.
         let mut in_row = std::collections::BTreeSet::new();
@@ -111,7 +101,7 @@ impl Panel {
                     } else {
                         tokens
                     };
-                    let mut recipe = Recipe::new(kind, local, glass_available);
+                    let mut recipe = Recipe::new(kind, local);
                     additions::customize(&mut recipe, node, local, table);
                     if kind == Component::PopUpButton && in_row.contains(&node.id) {
                         recipe.visual_height = Some(tokens.metrics.field);
@@ -162,16 +152,5 @@ impl Panel {
             surface,
             components,
         }
-    }
-}
-/// AppKit/GPUI implements this enqueue-only boundary; no JS or layout callback is allowed.
-pub trait PanelHost {
-    fn enqueue(&mut self, panel: Arc<Panel>);
-}
-#[derive(Default)]
-pub struct InspectPanelHost(pub Option<Arc<Panel>>);
-impl PanelHost for InspectPanelHost {
-    fn enqueue(&mut self, panel: Arc<Panel>) {
-        self.0 = Some(panel);
     }
 }

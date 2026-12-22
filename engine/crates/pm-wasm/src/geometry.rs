@@ -22,32 +22,6 @@ use pm_geom3d::gltf::pick::{Picker, Posed};
 use pm_geom3d::query::{Camera, Lens, Scene, TriangleMesh};
 use pm_model::Value;
 
-/// How a model asset arrives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelKind {
-    /// No geometry (offline, not loaded, a `.blend` source).
-    Missing = 0,
-    /// OBJ text (`asset.sourceText`).
-    Obj = 1,
-    /// glTF or GLB bytes.
-    Gltf = 2,
-    /// Geometry today's runtime holds that the host cannot give the mirror
-    /// (the bytes are the reason, UTF-8).
-    Unloadable = 3,
-}
-
-impl ModelKind {
-    pub fn from_u8(k: u8) -> Option<ModelKind> {
-        Some(match k {
-            0 => ModelKind::Missing,
-            1 => ModelKind::Obj,
-            2 => ModelKind::Gltf,
-            3 => ModelKind::Unloadable,
-            _ => return None,
-        })
-    }
-}
-
 /// Bounds on what the mirror keeps.
 const MAX_SOURCE_MESHES: usize = 512;
 const MAX_POSES: usize = 16;
@@ -66,89 +40,16 @@ pub struct Models {
     /// removal and reinsertion after a source edit or asset relink.
     histories: HashMap<String, Vec<(String, u64)>>,
     asset_versions: HashMap<String, u64>,
-    next_asset_version: u64,
 }
 
 impl Models {
-    /// Adds or replaces model `id`. An OBJ model that does not parse is kept
-    /// as missing (today's importer keeps no mesh for it either); a glTF
-    /// model this engine does not load is kept as unloadable. Either way the
-    /// reason is returned.
-    pub fn set(&mut self, id: &str, kind: ModelKind, bytes: &[u8]) -> Result<(), String> {
-        let (asset, error) = match kind {
-            ModelKind::Missing => (ModelAsset::Missing, None),
-            ModelKind::Obj => match std::str::from_utf8(bytes)
-                .map_err(|e| e.to_string())
-                .and_then(pm_geom3d::obj::parse_obj)
-            {
-                Ok(mesh) => {
-                    let g = pm_geom3d::Geometry {
-                        indices: (0..mesh.vertex_count as u32).collect(),
-                        positions: mesh.positions,
-                        normals: mesh.normals,
-                        uvs: mesh.texcoords,
-                        indexed: false,
-                        groups: Vec::new(),
-                    };
-                    (
-                        ModelAsset::Mesh(
-                            Arc::new(TriangleMesh::new(&g)),
-                            mesh.source_vertex_count,
-                            Arc::new(g),
-                        ),
-                        None,
-                    )
-                }
-                Err(e) => (ModelAsset::Missing, Some(format!("OBJ model {id}: {e}"))),
-            },
-            ModelKind::Gltf => match pm_geom3d::gltf::load(bytes) {
-                Ok(model) => (
-                    ModelAsset::Gltf(Arc::new(Picker::new(Arc::new(model)))),
-                    None,
-                ),
-                // A file the engine's reader refuses is one today's
-                // importer refuses too (`gltf-acceptance.test.ts`): today
-                // the asset has no scene and draws the missing-model box.
-                Err(e) => {
-                    let why = format!("the engine cannot load the glTF model {id}: {}", e.0);
-                    (ModelAsset::Missing, Some(why))
-                }
-            },
-            ModelKind::Unloadable => {
-                let why = format!(
-                    "the engine cannot load the 3D model {id}: {}",
-                    String::from_utf8_lossy(bytes)
-                );
-                (ModelAsset::Unloadable(why.as_str().into()), Some(why))
-            }
+    /// Answers the next questions with `asset` as model `id`, or, with
+    /// `None`, asks the host for it again.
+    pub fn stand_in(&mut self, id: &str, asset: Option<ModelAsset>) {
+        match asset {
+            Some(asset) => self.assets.insert(id.to_owned(), asset),
+            None => self.assets.remove(id),
         };
-        self.forget(id);
-        self.assets.insert(id.to_owned(), asset);
-        error.map_or(Ok(()), Err)
-    }
-
-    pub fn forget(&mut self, id: &str) {
-        self.next_asset_version = self.next_asset_version.wrapping_add(1);
-        self.asset_versions
-            .insert(id.to_owned(), self.next_asset_version);
-        if let Some(ModelAsset::Gltf(old)) = self.assets.remove(id) {
-            let ptr = Arc::as_ptr(&old) as usize;
-            self.poses.retain(|((p, _, _), _)| *p != ptr);
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.assets.clear();
-        self.poses.clear();
-        self.histories.clear();
-        self.asset_versions.clear();
-    }
-
-    /// The ids of the models held.
-    pub fn ids(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = self.assets.keys().map(String::as_str).collect();
-        ids.sort_unstable();
-        ids
     }
 }
 

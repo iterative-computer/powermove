@@ -280,20 +280,10 @@ fn capture_builtin_panels() {
                     let folder = _preset_profile.path().join("presets");
                     std::fs::create_dir_all(&folder).unwrap();
                     std::fs::write(folder.join("move.json"),r#"{"schemaVersion":1,"id":"move","name":"Gentle Move","effects":[],"properties":[{"path":"opacity","channel":{"v":100,"kf":[]}}]}"#).unwrap();
-                    if std::env::var("PM_PRESET_CAPTURE").as_deref() == Ok("sheet") {
-                        let ticket = r
-                            .runtime
-                            .preset_sheet(serde_json::json!({"layer":"l0"}))
-                            .unwrap();
-                        while ticket.try_take().is_none() {
+                    for (_, t) in r.runtime.publish() {
+                        let t = t.unwrap();
+                        while t.try_take().is_none() {
                             std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                    } else {
-                        for (_, t) in r.runtime.publish() {
-                            let t = t.unwrap();
-                            while t.try_take().is_none() {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
                         }
                     }
                 }

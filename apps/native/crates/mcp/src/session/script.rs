@@ -31,6 +31,15 @@ pub const CARD: &str = "script.card";
 /// The pseudo-call `pm.progress` makes: a line on the call's progress
 /// channel while the script runs (dropped when nothing listens).
 pub const PROGRESS: &str = "script.progress";
+/// The pseudo-call `pm.watch` makes: frames and sound of a span, handed
+/// back with the script's result (see `crate::watch`).
+pub const WATCH: &str = "script.watch";
+/// How long a watch waits for a transcript a model that doesn't hear needs
+/// (the job keeps going after it).
+const TRANSCRIPT_WAIT: Duration = Duration::from_secs(20);
+/// The longest one ask for a transcript waits before the watch looks again
+/// whether its run is still going.
+const WORDS_TURN: Duration = Duration::from_secs(1);
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
@@ -227,6 +236,93 @@ fn kept() -> &'static std::sync::Mutex<ReadCache> {
     static KEPT: std::sync::OnceLock<std::sync::Mutex<ReadCache>> = std::sync::OnceLock::new();
     KEPT.get_or_init(|| std::sync::Mutex::new(ReadCache::new(KEPT_MAX_BYTES, KEPT_MAX_ENTRIES)))
 }
+/// A conversation's sound: what its watches handed its model (the host's
+/// own count, kept in the profile, never in the agent's workspace) and what
+/// watches have taken for results not handed over yet (never kept: sound
+/// that is never handed over is never counted).
+#[derive(Default)]
+struct Heard {
+    handed: f64,
+    taken: f64,
+    /// Why the count couldn't be kept (then it hears none).
+    unkept: Option<String>,
+}
+/// Each conversation's sound, by the conversation (its run's thread),
+/// shared by every connection.
+fn heard_counts() -> &'static Mutex<std::collections::HashMap<String, Heard>> {
+    static COUNTS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Heard>>> = std::sync::OnceLock::new();
+    COUNTS.get_or_init(Default::default)
+}
+/// `conversation`'s sound, read from its kept count the first time.
+fn heard_of<'a>(
+    counts: &'a mut std::collections::HashMap<String, Heard>,
+    (key, path): &(String, PathBuf),
+) -> &'a mut Heard {
+    counts.entry(key.clone()).or_insert_with(|| Heard { handed: read_heard(path), ..Default::default() })
+}
+/// What `conversation` may still hear (`Err`: its count couldn't be kept).
+fn heard_left(conversation: &(String, PathBuf)) -> std::result::Result<f64, String> {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    match &heard.unkept {
+        Some(why) => Err(why.clone()),
+        None => Ok((crate::watch::CONVERSATION_SOUND_SECONDS_MAX - heard.handed - heard.taken).max(0.)),
+    }
+}
+/// Takes up to `want` seconds of `conversation`'s sound, atomically across
+/// its connections: what a watch may hand back.
+fn take_heard(conversation: &(String, PathBuf), want: f64) -> f64 {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    if heard.unkept.is_some() {
+        return 0.;
+    }
+    let granted = want.min(crate::watch::CONVERSATION_SOUND_SECONDS_MAX - heard.handed - heard.taken).max(0.);
+    heard.taken += granted;
+    granted
+}
+/// Gives back sound taken and not handed over.
+fn untake_heard(conversation: &(String, PathBuf), seconds: f64) {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    heard.taken = (heard.taken - seconds).max(0.);
+}
+/// Counts sound taken as heard: the script's result handed it over.
+fn hand_heard(conversation: &(String, PathBuf), seconds: f64) {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    heard.taken = (heard.taken - seconds).max(0.);
+    heard.handed += seconds;
+    if let Err(e) = write_heard(&conversation.1, heard.handed) {
+        heard.unkept = Some(format!("the count of sound this conversation heard couldn't be kept ({e}), so it hears none now"));
+    }
+}
+/// A conversation's kept count: a small regular file, or none.
+fn read_heard(path: &std::path::Path) -> f64 {
+    use std::io::Read as _;
+    let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() <= 1024);
+    let mut text = String::new();
+    if !regular || std::fs::File::open(path).and_then(|f| f.take(1024).read_to_string(&mut text)).is_err() {
+        return 0.;
+    }
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|kept| kept["seconds"].as_f64())
+        .filter(|s| s.is_finite() && *s >= 0.)
+        .unwrap_or(0.)
+}
+/// Keeps a conversation's count: written whole beside it, then moved over
+/// it (a link there is replaced, never followed).
+fn write_heard(path: &std::path::Path, seconds: f64) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(json!({ "seconds": seconds }).to_string().as_bytes())?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn keep(key: &str, value: &Value) {
     // Speech still running is not an answer to keep.
     if ["transcribing", "running"].contains(&value["status"].as_str().unwrap_or("")) {
@@ -360,13 +456,188 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     tools.push(SKILLS.to_owned());
     tools.push(PROGRESS.to_owned());
     tools.push(CARD.to_owned());
+    tools.push(WATCH.to_owned());
     tools
+}
+
+/// Transcripts for a watch: a kept read when there is one (of its window,
+/// or of the whole file as pm.media.words reads it), else (when the watch
+/// waits) the app's speech service, waiting until `until`. Nothing
+/// starts and no page is read once the watch stops (`stop`); what it
+/// started is for its run (`run`), dropped before it starts if the run
+/// stops, not when the script's time runs out.
+struct WatchEars<'a> {
+    session: &'a McpSession,
+    speech: Option<Arc<dyn crate::services::Speech>>,
+    frozen: crate::services::FrozenProject,
+    until: Instant,
+    stop: crate::media_tools::Stop,
+    run: crate::media_tools::Stop,
+    /// The conversation whose sound the watch takes, else what a session
+    /// outside one may still hear, and what the watch took.
+    conversation: Option<(String, PathBuf)>,
+    left: f64,
+    taken: &'a std::cell::Cell<f64>,
+}
+impl WatchEars<'_> {
+    /// Whether `asset` is still the media the watch froze (its fingerprint,
+    /// else its file): what was said is read only of that media.
+    fn same_media(&self, asset: &str) -> std::result::Result<(), String> {
+        let frozen = crate::watch::media_identity(&self.frozen.project["assets"][asset]);
+        let now = self.session.asset_now(asset).map(|now| crate::watch::media_identity(&now));
+        if now.is_some_and(|now| now == frozen) {
+            return Ok(());
+        }
+        Err("its media was relinked or removed after the watch began, so its transcript would be of other footage".into())
+    }
+    fn args(asset: &str, window: [f64; 2], cursor: Option<u64>) -> Value {
+        let mut args = json!({"assetId": asset, "format": "words", "start": window[0], "end": window[1]});
+        if let Some(cursor) = cursor {
+            args["cursor"] = json!(cursor);
+        }
+        args
+    }
+    fn kept(&self, args: &Value) -> (Option<String>, Option<Value>) {
+        let key = self.session.read_key("transcribe_media", args);
+        let found = key.as_ref().and_then(|key| kept().lock().unwrap().get(key));
+        (key, found)
+    }
+    /// What a kept read of the whole file says in `window`, when each of its
+    /// pages is kept.
+    fn covering(&self, asset: &str, window: [f64; 2]) -> Option<Vec<crate::watch::Word>> {
+        let mut words = vec![];
+        let mut cursor = None;
+        for _ in 0..256 {
+            let mut args = json!({"assetId": asset, "format": "words"});
+            if let Some(cursor) = cursor {
+                args["cursor"] = json!(cursor);
+            }
+            let page = self.kept(&args).1?;
+            words.extend(crate::watch::page_words(&page).into_iter().filter(|w| w.end > window[0] && w.start < window[1]));
+            match page["nextCursor"].as_u64() {
+                Some(next) => cursor = Some(next),
+                None => return Some(words),
+            }
+        }
+        None
+    }
+}
+/// Why a transcript couldn't be read, in a line for the watch's summary.
+fn unheard(error: &Error) -> String {
+    if error.code == "transcription-model-missing" || error.message.starts_with(r#"{"status":"model-required""#) {
+        return "no speech model can transcribe it here yet (Settings › Transcription downloads one)".into();
+    }
+    format!("transcription failed: {}", error.message.trim().trim_end_matches('.'))
+}
+impl crate::watch::Ears for WatchEars<'_> {
+    fn take_sound(&mut self, seconds: f64) -> f64 {
+        let granted = match &self.conversation {
+            Some(conversation) => take_heard(conversation, seconds),
+            None => seconds.min(self.left - self.taken.get()).max(0.),
+        };
+        self.taken.set(self.taken.get() + granted);
+        granted
+    }
+    fn start(&mut self, reads: &[(String, [f64; 2])]) {
+        let Some(speech) = &self.speech else {
+            return;
+        };
+        for (asset, window) in reads {
+            if self.stop.now() {
+                return;
+            }
+            if self.same_media(asset).is_err() {
+                continue;
+            }
+            let args = Self::args(asset, *window, None);
+            if let (key, None) = self.kept(&args) {
+                if self.covering(asset, *window).is_some() {
+                    continue;
+                }
+                let mut asked = args;
+                asked["_waitMs"] = json!(0);
+                // One already read comes back at once: kept for words().
+                if let (Some(key), Ok(page)) = (key, speech.transcribe_for_run(&self.frozen, &asked, &self.run)) {
+                    keep(&key, &page);
+                }
+            }
+        }
+    }
+    fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<crate::watch::Word>, String> {
+        self.same_media(asset)?;
+        if self.kept(&Self::args(asset, window, None)).1.is_none() {
+            if let Some(words) = self.covering(asset, window) {
+                return Ok(words);
+            }
+        }
+        let mut words = vec![];
+        let mut cursor = None;
+        for _ in 0..256 {
+            if self.stop.now() {
+                return Err("the watch was stopped".into());
+            }
+            let args = Self::args(asset, window, cursor);
+            let page = match self.kept(&args) {
+                (_, Some(page)) => page,
+                (key, None) => {
+                    let Some(speech) = &self.speech else {
+                        return Err("transcription isn't available here".into());
+                    };
+                    if !wait {
+                        return Err("not transcribed yet (pm.media.transcribe reads it)".into());
+                    }
+                    // Waited for in short turns, so a run that ends meanwhile
+                    // ends the watch then rather than at the wait's end.
+                    let page = loop {
+                        let mut asked = args.clone();
+                        let left = self.until.saturating_duration_since(Instant::now());
+                        asked["_waitMs"] = json!(left.min(WORDS_TURN).as_millis() as u64);
+                        let page = speech
+                            .transcribe_for_run(&self.frozen, &asked, &self.run)
+                            .map_err(|e| unheard(&e))?;
+                        let making =
+                            matches!(page["status"].as_str(), Some("transcribing" | "running"));
+                        if !making || self.stop.now() || Instant::now() >= self.until {
+                            break page;
+                        }
+                    };
+                    if self.stop.now() {
+                        return Err("the watch was stopped".into());
+                    }
+                    if let Some(key) = &key {
+                        keep(key, &page);
+                    }
+                    page
+                }
+            };
+            if matches!(page["status"].as_str(), Some("transcribing" | "running")) {
+                return Err(format!(
+                    "its transcript is still being made ({:.0}% done; it keeps going, so a later watch or pm.media.transcribe has it)",
+                    page["progress"].as_f64().unwrap_or(0.) * 100.
+                ));
+            }
+            words.extend(crate::watch::page_words(&page));
+            match page["nextCursor"].as_u64() {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(words)
+    }
 }
 
 impl McpSession {
     /// The tool as a direct MCP call.
     pub(super) fn call_script(&mut self, args: &Value) -> Value {
         self.call_script_with(args, |session, name, args| session.script_call(name, args))
+    }
+
+    /// Media `asset` of the open project as it stands now.
+    fn asset_now(&self, asset: &str) -> Option<Value> {
+        let project = self.active.as_ref()?.project.clone()?;
+        let view = self.host.lock().ok()?.original_view(&project).ok()?;
+        let node = view.snapshot.root()?.get("assets")?.get(asset)?;
+        Some(crate::json_value(&node.to_value()))
     }
 
     /// The key of a read of an asset's own file that may be kept: the tool,
@@ -421,9 +692,12 @@ impl McpSession {
         let labels = args["labels"].as_array();
         // Past the cap the rest are left out with a warning: showing never
         // fails the script (w242: a 17th frame rolled back a whole edit).
+        // Where frames come four to a sheet (Claude), the script's watched
+        // sheets count toward the same images.
+        let watched = if self.viewer().layout == crate::watch::Layout::Sheets { self.script_watch_spent.images } else { 0 };
         let mut dropped = 0;
         for (k, id) in ids.iter().enumerate() {
-            if self.script_shown.len() >= SHOWN_MAX {
+            if self.script_shown.len() + watched >= SHOWN_MAX {
                 dropped += 1;
                 continue;
             }
@@ -440,9 +714,184 @@ impl McpSession {
         self.script_not_shown += dropped;
         if dropped > 0 {
             return Ok(json!({"shown": self.script_shown.len(), "dropped": dropped,
-                "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images, each from pm.look or pm.media.")}));
+                "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images{}, each from pm.look or pm.media.", if watched > 0 { format!(" (its watches handed back {watched})") } else { String::new() })}));
         }
         Ok(json!({"shown": self.script_shown.len()}))
+    }
+
+    /// `pm.watch(of, options)`: watches and listens to a span (see
+    /// `crate::watch`). Its frames and sound join the script's result; the
+    /// script gets the summary. Checked as every other call (Pause, the
+    /// run's grant, Stop and the script's time), and engine work runs
+    /// without the host lock, stopping between its steps when the script is.
+    pub(crate) fn script_watch(&mut self, args: &Value) -> Result<Value> {
+        if self.script_late() {
+            return Err(Error::conflict("The script's time ran out before pm.watch."));
+        }
+        self.check_agent_grant()?;
+        self.wait_for_pause()?;
+        // A file by path is outside the project: not for a Composition-only
+        // run or an inspecting connection ("No shell, files or web").
+        if args["path"].as_str().is_some_and(|p| !p.trim().is_empty())
+            && let Some(active) = self.active.as_ref().filter(|a| a.access == "editor")
+        {
+            return Err(Error::invalid(if active.internal {
+                "pm.watch: this run has Composition-only access, which reads no files: watch the project's media, a clip of it or the composition. Switch Approvals to Supervised, Auto, or Full access to watch a file by path."
+            } else {
+                "pm.watch: this connection watches the project's media, not files by path."
+            }));
+        }
+        let mut viewer = self.viewer();
+        let mut room = crate::watch::Room::script(viewer.layout).less(self.script_watch_spent);
+        // What Claude reads a script's images by: its sheets and pm.show's
+        // images together (pm.show counts the sheets too).
+        if viewer.layout == crate::watch::Layout::Sheets {
+            room.images = room
+                .images
+                .min(SHOWN_MAX.saturating_sub(self.script_shown.len() + self.script_watch_spent.images));
+        }
+        let (engine, speech, frozen) = {
+            let project = self
+                .active_project()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::invalid("pm.watch reads the open project: open one first."))?;
+            let active = self.active.as_ref();
+            let mut host = Automation::fenced(&self.host, active.and_then(|a| a.document))?;
+            if self.agent_token.is_some() {
+                host.composition = active.and_then(|a| a.default_comp.clone());
+            }
+            if let Some(comp) = args["compositionId"].as_str().filter(|c| !c.is_empty()) {
+                host.composition = Some(comp.to_owned());
+            }
+            let engine = host
+                .engine
+                .clone()
+                .ok_or_else(|| Error::unavailable("pm-engine-service renderer, media decoder and mixer (pm.watch)"))?;
+            (engine, host.speech.clone(), host.freeze(&project)?)
+        };
+        let stop = self.watch_stop();
+        // What was said is waited for a while (a model that doesn't hear, or
+        // won't hear the whole span), never past the script's time.
+        let wait = Instant::now() + TRANSCRIPT_WAIT;
+        let until = self.script_deadline.map_or(wait, |deadline| deadline.min(wait));
+        // The sound it hands back is taken from the conversation's count as
+        // it is packed, and counted as heard once the script's result hands
+        // it over; what it took and doesn't hand over is given back, also
+        // when it fails or unwinds.
+        let conversation = self.conversation();
+        let local = (crate::watch::CONVERSATION_SOUND_SECONDS_MAX - self.heard - self.heard_held).max(0.);
+        viewer.sound_left = match conversation.as_ref().map_or(Ok(local), heard_left) {
+            Ok(left) => left,
+            Err(why) => {
+                viewer.hears = Err(why);
+                0.
+            }
+        };
+        let taken = std::cell::Cell::new(0.);
+        let watched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ears = WatchEars {
+                session: &*self,
+                speech,
+                frozen: frozen.clone(),
+                until,
+                stop: stop.clone(),
+                run: self.run_stop(),
+                conversation: conversation.clone(),
+                left: local,
+                taken: &taken,
+            };
+            crate::watch::watch(engine.as_ref(), &frozen, args, &viewer, room, &mut ears, &stop)
+        }));
+        let give_back = |seconds: f64| {
+            if let Some(conversation) = &conversation {
+                untake_heard(conversation, seconds);
+            }
+        };
+        let watched = match watched {
+            // Cut off by its run ending (Stop, the grant taken back, the
+            // connection gone): nothing is handed to a run that ended. Cut
+            // off by the script's time, it hands back what it took.
+            Ok(Ok(watched)) if watched.summary["partial"] == true && self.run_stop().now() => {
+                give_back(taken.get());
+                return Err(Error::invalid("pm.watch stopped: the script was stopped or ran out of time."));
+            }
+            Ok(Ok(watched)) => watched,
+            Ok(Err(error)) => {
+                give_back(taken.get());
+                return Err(error);
+            }
+            Err(panic) => {
+                give_back(taken.get());
+                std::panic::resume_unwind(panic);
+            }
+        };
+        give_back(taken.get() - watched.spent.sound);
+        if watched.spent.sound > 0. {
+            self.heard_in = conversation;
+        }
+        self.heard_held += watched.spent.sound;
+        self.script_watch_spent = self.script_watch_spent.plus(watched.spent);
+        self.script_watched.extend(watched.content);
+        Ok(watched.summary)
+    }
+
+    /// Whether a watch's engine work should stop: the script stopped (Stop,
+    /// its time), the run ended, or the connection went.
+    fn watch_stop(&self) -> crate::media_tools::Stop {
+        let deadline = self.script_deadline;
+        let run = self.run_stop();
+        crate::media_tools::Stop::new(move || deadline.is_some_and(|deadline| Instant::now() >= deadline) || run.now())
+    }
+
+    /// Whether the script's run stopped: Stop, the run ended, or the
+    /// connection went (the script's time running out isn't that).
+    fn run_stop(&self) -> crate::media_tools::Stop {
+        let halt = self.script_halt.clone();
+        let lost = self.connection_lost.clone();
+        let grant = self
+            .agent_token
+            .clone()
+            .zip(self.host.lock().ok().and_then(|host| host.agent_grants.clone()));
+        crate::media_tools::Stop::new(move || {
+            halt.as_ref().is_some_and(|halt| halt.load(Ordering::Acquire))
+                || lost.load(Ordering::Acquire)
+                || grant.as_ref().is_some_and(|(token, grants)| grants(token).is_none())
+        })
+    }
+
+    /// Forgets what the script watched (a new script, or one rolled back):
+    /// the sound it held goes back to the conversation's count.
+    pub(crate) fn forget_watched(&mut self) {
+        self.script_watched.clear();
+        self.script_watch_spent = crate::watch::Room::NONE;
+        let held = std::mem::take(&mut self.heard_held);
+        if let Some(conversation) = &self.heard_in {
+            untake_heard(conversation, held);
+        }
+    }
+
+    /// Counts the sound the script's watches took as heard: its result
+    /// hands it to the model.
+    fn hand_watched(&mut self) {
+        let held = std::mem::take(&mut self.heard_held);
+        match &self.heard_in {
+            Some(conversation) => hand_heard(conversation, held),
+            None => self.heard += held,
+        }
+    }
+
+    /// The conversation a watch's sound counts toward: its live run's
+    /// thread (shared by the thread's runs and connections), keyed by the
+    /// thread's workspace, and the file in the profile that keeps its count.
+    /// What a watch takes goes back to the conversation it was taken from
+    /// (`heard_in`), even once the run's grant is gone.
+    fn conversation(&self) -> Option<(String, PathBuf)> {
+        let token = self.agent_token.as_deref()?;
+        let host = self.host.lock().ok()?;
+        let workspace = host.agent_workspace.as_ref().and_then(|f| f(token))?;
+        let key = workspace.to_string_lossy().into_owned();
+        let name = format!("{}.json", &pm_model::hash::sha256_hex(key.as_bytes())[..32]);
+        Some((key, host.profile.join("watch-heard").join(name)))
     }
 
     /// `pm.state`: small scratchpad persisted between scripts and sessions of
@@ -649,7 +1098,7 @@ impl McpSession {
                     .filter(Value::is_object)
                     .unwrap_or_else(|| json!({"preset":"after-effects","bindings":[]}));
                 Ok(json!({"keymap": stored,
-                    "presets": ["after-effects", "premiere-pro", "final-cut-pro", "davinci-resolve"]}))
+                    "presets": pm_design::presets::EDITORS}))
             }
             // The app's settings as data, without anything that reads as a
             // credential. Settings is the person's: the agent writes the
@@ -780,6 +1229,11 @@ impl McpSession {
         let text = pm_model::json::to_canonical_string(&crate::model(&result));
         let mut parts = vec![json!({"type":"text","text":text})];
         parts.extend(shown);
+        // What it watched (pm.watch): each watch's digest, frames and sound.
+        parts.append(&mut self.script_watched);
+        // Handed to the model: its sound is counted as heard.
+        self.hand_watched();
+        self.script_watch_spent = crate::watch::Room::NONE;
         parts
     }
 
@@ -791,15 +1245,21 @@ impl McpSession {
         args: &Value,
         call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
+        self.follow_the_person();
         self.script_shown.clear();
         self.script_not_shown = 0;
+        self.forget_watched();
         self.script_frames.lock().unwrap().clear();
         match self.run_script(args, call) {
             Ok(result) => {
                 let failed = result["ok"] == false;
                 json!({"content": self.with_shown(&result), "isError": failed})
             }
-            Err(error) => failure(error),
+            Err(error) => {
+                // Nothing it watched is handed over.
+                self.forget_watched();
+                failure(error)
+            }
         }
     }
 
@@ -850,6 +1310,9 @@ impl McpSession {
                 sink(json!({"message":args["message"].as_str().unwrap_or_default(),"done":args["done"],"total":args["total"]}));
             }
             return Ok(Ok(json!({})));
+        }
+        if name == WATCH {
+            return self.script_watch(args).map(Ok);
         }
         if name == CARD {
             let png = crate::join_card::render(args).map_err(|e| Error::invalid(format!("join card: {e}")))?;
@@ -1315,10 +1778,12 @@ impl McpSession {
         let mut single_flush = false;
         let label = format!("Agent · {}", script.label);
         if failed && !script.keep_partial && !flushed_before_settle {
-            if let Some(staging) = self.script_frames.lock().unwrap().staging.take() {
+            let staging = self.script_frames.lock().unwrap().staging.take();
+            if let Some(staging) = staging {
                 if !staging.commands.is_empty() {
                     rolled_back = true;
                     self.script_shown.clear();
+                    self.forget_watched();
                 }
                 if let Some(mark) = self.script_focus.take()
                     && let Some(session) = self.active.as_mut()
@@ -1400,6 +1865,7 @@ impl McpSession {
                         changed = false;
                         rolled_back = true;
                         self.script_shown.clear();
+                        self.forget_watched();
                     } else {
                         rollback_blocked = true;
                     }
@@ -1731,6 +2197,9 @@ fn trace_json(trace: &[pm_runtime_v8::ScriptCallRecord]) -> Vec<Value> {
             if let Some(error) = &c.error {
                 row["error"] = json!(error);
             }
+            if let Some(memory) = &c.memory {
+                row["memory"] = memory.clone();
+            }
             row
         })
         .collect()
@@ -1909,45 +2378,13 @@ mod tests {
         assert_eq!(tree["regions"]["timelineChrome"]["clipColorMode"], "type");
         assert_eq!(tree["regions"]["timelineChrome"]["change"]["fork"], "timeline");
         assert!(!tree["regions"]["docks"].as_array().unwrap().is_empty());
-        assert!(!session.restore_interface_history(false).unwrap());
         let r = result(&session.call("run_script", json!({"script":"return await pm.ui.tree({limit: 1});"})));
         assert_eq!(r["value"]["truncated"], true, "{r}");
         assert_eq!(r["value"]["regions"]["toolbar"]["items"].as_array().unwrap().len(), 1);
     }
 
     #[test]
-    fn interface_script_changes_grouped_undo_and_redo() {
-        let f = Fixture::new();
-        let mut session = f.session("project");
-        let before = session.capture_ui_snapshot();
-        let r = result(&session.call("run_script", json!({"script":r#"
-            await pm.layout.setSizes({left: 333});
-            await pm.chrome.statusBar.set({visible: false});
-            await pm.chrome.timeline.set({clipColorMode: "label", timecodeSize: 24});
-            return true;
-        "#})));
-        assert_eq!(r["ok"],true,"{r}");
-        let one = session.capture_ui_snapshot();
-        assert_ne!(one.editor.control_plane.layout, before.editor.control_plane.layout);
-        assert_eq!(one.editor.control_plane.chrome.status_bar.visible, Some(false));
-        assert_eq!(one.editor.control_plane.chrome.timeline.clip_color_mode.as_deref(), Some("label"));
-        let r = result(&session.call("run_script", json!({"script":"await pm.chrome.statusBar.set({visible:true}); return true;"})));
-        assert_eq!(r["ok"],true,"{r}");
-        let two = session.capture_ui_snapshot();
-        assert!(session.restore_interface_history(false).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),one);
-        assert!(session.restore_interface_history(false).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),before);
-        assert!(!session.restore_interface_history(false).unwrap());
-        assert!(session.restore_interface_history(true).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),one);
-        assert!(session.restore_interface_history(true).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),two);
-        assert!(!session.restore_interface_history(true).unwrap());
-    }
-
-    #[test]
-    fn interface_workspace_and_control_script_rolls_back_and_keeps_separate_history() {
+    fn interface_workspace_and_control_script_rolls_back() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let before = session.capture_ui_snapshot();
@@ -1960,19 +2397,12 @@ mod tests {
         assert_eq!(r["ok"],true,"{r}");
         let after = session.capture_ui_snapshot();
         assert_ne!(before.editor.control_plane.active_workspace_id,after.editor.control_plane.active_workspace_id);
-        assert!(session.restore_interface_history(false).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),before);
-        assert!(session.restore_interface_history(true).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),after);
         let r = result(&session.call("run_script",json!({"script":r#"
             await pm.chrome.statusBar.set({visible: true});
             throw new Error("Synthetic rollback");
         "#})));
         assert_eq!(r["ok"],false,"{r}");
         assert_eq!(session.capture_ui_snapshot(),after);
-        assert!(session.restore_interface_history(false).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),before);
-        assert!(!session.restore_interface_history(false).unwrap());
     }
 
     const THREE_SOLIDS: &str = "for (const name of ['a', 'b', 'c']) {\n  await pm.layers.add('solid', { name });\n}\nreturn (await pm.project.state()).layerCount;";

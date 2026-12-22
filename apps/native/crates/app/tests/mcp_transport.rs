@@ -594,8 +594,10 @@ fn a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window() 
     client.tool("start_session", json!({"prompt":"Synthetic wrap"}));
     client.tool(
         "apply_commands",
+        // A new title is anchored at its own text's middle; the extension's
+        // picture has its own anchor, so this layer has none.
         json!({"commands":[{"type":"add_layer","id":"title","layerType":"text","name":"Title",
-            "content":{"text":"."}}]}),
+            "content":{"text":"."},"properties":{"anchor.y":0}}]}),
     );
     let frames = client.rpc(
         "tools/call",

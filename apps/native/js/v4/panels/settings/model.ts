@@ -50,7 +50,7 @@ export const extensionFilterLabels: Record<ExtensionFilter, string> = {
   all: "All",
   enabled: "Enabled",
   off: "Off",
-  attention: "Needs attention",
+  attention: "Needs Attention",
 };
 function provides(extension: Extension, category: ExtensionCategory) {
   return extension.type === category ||
@@ -74,7 +74,12 @@ export interface Extension {
   attention?: "error" | "missing" | null;
   /** Why it couldn't start, as the host reported it. */
   attentionError?: string | null;
+  /** It waits on the person's OK for access its files ask for
+   * ("Waiting for your OK to use the clipboard"): Allow… asks. */
+  waiting?: string | null;
   source: "Built in" | "Installed" | "AI-created" | "Custom" | `From project ${string}`;
+  /** Installed from the Store: its row shows the Store's picture of it. */
+  store?: boolean;
   enabled: boolean;
   about: string;
   includes: string[];
@@ -88,6 +93,23 @@ export interface Extension {
   canArchive: boolean;
   /** The host's lease for the row's on/off switch. */
   binding?: string;
+  /** Its versions, newest first, once its page has asked for them. */
+  history?: readonly ExtensionVersion[];
+}
+/** One version in an extension's History. */
+export interface ExtensionVersion {
+  id: string;
+  /** What the version was ("Edited on this Mac", "Installed 1.2.0 from the Store"). */
+  summary: string;
+  author: string;
+  /** Milliseconds since 1970. */
+  at: number;
+  /** The release numbers that name it. */
+  releases: readonly string[];
+  /** The version the folder holds now. */
+  current: boolean;
+  /** The extension was deleted here: shown, never restored. */
+  deleted?: boolean;
 }
 export interface SpeechModel {
   id: string;
@@ -104,7 +126,7 @@ export interface SpeechModel {
 }
 export interface MemoryNote {
   id: string;
-  kind: "goal" | "constraint" | "open" | "decision" | "rejected" | "feedback";
+  kind: "goal" | "constraint" | "fact" | "open" | "decision" | "rejected" | "feedback";
   text: string;
   why?: string;
   author: string;
@@ -151,7 +173,14 @@ export interface Publication {
   multiWindow: boolean;
   /** This app updates itself: General shows Download Updates Automatically. */
   updates?: boolean;
-  memory?: { enabled: boolean; entries: readonly MemoryNote[] };
+  memory?: {
+    enabled: boolean;
+    entries: readonly MemoryNote[];
+    /** The host forgets a note: `{type:"row", id:"memory.forget", action:<note id>}`. */
+    forget?: boolean;
+    /** The notes the turn whose Remembered row opened Settings kept. */
+    keptNotes?: readonly string[];
+  };
   rows?: Row[];
   extensions: readonly Extension[];
   extensionsState: "ready" | "loading" | "error" | "unavailable";
@@ -172,6 +201,9 @@ export type Action =
   | { type: "extension.reload"; id: string }
   | { type: "extensions.retry" }
   | { type: "extension.finder"; id: string }
+  | { type: "extension.history"; id: string }
+  | { type: "extension.restore"; id: string; version: string }
+  | { type: "extension.allow"; id: string }
   | { type: "store.open" }
   | { type: "mod.toggle"; id: string; enabled: boolean }
   | {
@@ -199,7 +231,9 @@ export interface SettingsWindow {
   present(section: Section): void;
   closeAndRestoreFocus(): void;
   title(section: Section): void;
-  scrollTo(section: Section, options: { reduceMotion: boolean }): void;
+  /** A section, "memory": Project's memory notes, or "kept": the first of
+   * them a turn kept (`memory.keptNotes`). */
+  scrollTo(section: Section | "memory" | "kept", options: { reduceMotion: boolean }): void;
   focusSearch(): void;
   announce(message: string): void;
 }
@@ -252,6 +286,13 @@ export class SettingsModel {
   private alive = true;
   private filtered: readonly Extension[] = [];
   private extensionGroups = new Map<ExtensionCategory, Extension[]>();
+  /** A page asked for before the project that shows it was published (a
+   * cold open from the Agent's Remembered row): shown when it arrives,
+   * unless the person goes elsewhere first. */
+  private awaited?: { target: Section; at?: "memory" };
+  /** An extension whose page was asked for before the host listed it (the
+   * Store's Show History, as Settings opens): its page opens when it is. */
+  private awaitedExtension?: string;
   private readonly viewports = new Map<
     ExtensionCategory,
     { count: number; anchorId?: string }
@@ -424,7 +465,7 @@ export class SettingsModel {
     );
     this.changed();
   }
-  show(target?: Section) {
+  show(target?: Section, at?: "memory") {
     if (!this.alive) return;
     this.open = true;
     this.query = "";
@@ -433,13 +474,24 @@ export class SettingsModel {
       target && this.availableSections.includes(target)
         ? target
         : "general";
+    this.awaited =
+      target && target !== this.active ? { target, ...(at ? { at } : {}) } : undefined;
     this.window.present(this.active);
-    this.window.scrollTo(this.active, { reduceMotion: true });
+    this.window.scrollTo(at && this.active === "project" ? this.notesAnchor() : this.active, { reduceMotion: true });
     this.changed();
+  }
+  /** Where Project's notes open: at the first note the turn kept, while one
+   * is listed, else at the notes. */
+  private notesAnchor(): "memory" | "kept" {
+    const memory = this.publication.memory;
+    const kept = new Set(memory?.keptNotes ?? []);
+    return memory?.entries.some((note) => kept.has(note.id)) ? "kept" : "memory";
   }
   close() {
     if (!this.alive || !this.open) return;
     this.open = false;
+    this.awaited = undefined;
+    this.awaitedExtension = undefined;
     this.window.closeAndRestoreFocus();
     this.changed();
   }
@@ -452,6 +504,8 @@ export class SettingsModel {
       this.reindex();
     }
     if (!this.visibleSections.includes(section)) return;
+    this.awaited = undefined;
+    this.awaitedExtension = undefined;
     this.active = section;
     this.window.title(section);
     this.window.scrollTo(section, { reduceMotion: this.reduceMotion });
@@ -683,10 +737,26 @@ export class SettingsModel {
     this.detailId = undefined;
     this.changed();
   }
+  /** Settings comes forward on extension `id`'s page, whatever the list's
+   * filter hides. */
+  openExtension(id: string) {
+    this.show("extensions");
+    this.awaitedExtension = undefined;
+    if (!this.publication.extensions.some((e) => e.id === id)) {
+      this.awaitedExtension = id;
+      return;
+    }
+    this.extensionFilter = "all";
+    this.extensionType = "All Types";
+    this.reindex();
+    this.viewExtension(id);
+  }
   viewExtension(id: string) {
     if (!this.filtered.some((e) => e.id === id)) return;
     this.detailId = id;
     this.changed();
+    // Its History, read by the host for the page now open.
+    void this.perform({ type: "extension.history", id });
   }
   publish(publication: Publication) {
     if (!this.alive || publication.revision <= this.publication.revision)
@@ -698,11 +768,33 @@ export class SettingsModel {
       this.queued.clear();
       this.failures.clear();
     }
+    const keptBefore = (this.publication.memory?.keptNotes ?? []).join("\n");
     this.publication = publication;
     if (!this.availableSections.includes(this.active)) this.active = "general";
+    const awaited = this.awaited;
+    if (this.open && awaited && this.availableSections.includes(awaited.target)) {
+      this.awaited = undefined;
+      this.active = awaited.target;
+      this.window.scrollTo(
+        awaited.at && awaited.target === "project" ? this.notesAnchor() : awaited.target,
+        { reduceMotion: true },
+      );
+    } else if (
+      this.open &&
+      this.active === "project" &&
+      (publication.memory?.keptNotes ?? []).join("\n") !== keptBefore &&
+      this.notesAnchor() === "kept"
+    ) {
+      // Another turn's Remembered row, pressed with Settings open: its notes
+      // arrive after the window shows.
+      this.window.scrollTo("kept", { reduceMotion: true });
+    }
     if (!this.publication.extensions.some((e) => e.id === this.detailId))
       this.detailId = undefined;
     this.reindex();
+    const extension = this.awaitedExtension;
+    if (this.open && extension && publication.extensions.some((e) => e.id === extension))
+      this.openExtension(extension);
     this.window.title(this.active);
     this.changed();
     return true;
@@ -797,16 +889,28 @@ export class SettingsModel {
       );
       if (!row || row.fixed) return false;
     }
-    if (action.type === "row") {
-      const row = this.rows.find((r) => r.id === id);
-      if (!row || row.disabled || row.busy || row.action !== action.action)
+    if (action.type === "row" && action.id === "memory.forget") {
+      // Forget on a project note (`memory.forget`): a note the host lists
+      // and offers to let go, not a row of the catalogue.
+      const memory = this.publication.memory;
+      if (!memory?.forget || !memory.entries.some((note) => note.id === action.action))
         return false;
+    } else if (action.type === "row") {
+      const row = this.rows.find((r) => r.id === id);
+      // A row offers its action and, while a sign-in waits on the browser,
+      // a second one (Open Sign-In Page beside Cancel).
+      const offered =
+        row?.action === action.action || row?.secondaryAction === action.action;
+      if (!row || row.disabled || row.busy || !offered) return false;
     }
     if (action.type.startsWith("extension.")) {
       const extension = this.publication.extensions.find((e) => e.id === id);
       if (
         !extension ||
-        (action.type === "extension.archive" && !extension.canArchive)
+        (action.type === "extension.archive" && !extension.canArchive) ||
+        (action.type === "extension.allow" && !extension.waiting) ||
+        (action.type === "extension.restore" &&
+          !extension.history?.some((v) => v.id === action.version && !v.current && !v.deleted))
       )
         return false;
     }

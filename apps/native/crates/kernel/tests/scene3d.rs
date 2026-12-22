@@ -2,10 +2,11 @@ mod common;
 use pm_kernel::commands::{
     keyframes::{CopiedKey, KeyframeSpec, ReplaceKeyframes},
     layers::LayerPatch,
-    properties::SetProperty,
+    properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
-    Command, DocumentStore, KeyframeCommand, LayerCommand, Origin, PropertyCommand, Scene3dCommand,
+    Command, DocumentStore, GroupCommand, KeyframeCommand, LayerCommand, Origin, PropertyCommand,
+    Scene3dCommand,
 };
 use pm_scene3d::{from_model, to_model};
 use serde_json::{Value, json};
@@ -372,6 +373,55 @@ fn native_channels_preserve_temporal_metadata_on_full_assignment() {
     );
 }
 #[test]
+fn agents_edit_the_original_hand_keyed_camera_in_place() {
+    for origin in [Origin::Agent, Origin::Mcp] {
+        let mut s = store();
+        apply(&mut s, json!({"operation":"add_camera","id":"cam"}));
+        for (channel, value) in [("position.x", 100.), ("camera.fov", 50.)] {
+            let mut p = SetProperty::new("cam", channel, value, 7.43);
+            p.mode = KeyMode::Keyframe;
+            p.mark_intent = true;
+            s.execute(PropertyCommand::Set(p).into(), Origin::Interface)
+                .unwrap();
+        }
+        let before = project(&s);
+        let commands = [
+            PropertyCommand::Set(SetProperty::new("cam", "position.x", 140., 7.43)).into(),
+            KeyframeCommand::Replace(Box::new(ReplaceKeyframes {
+                layer_id: "cam".into(),
+                channel: "camera.fov".into(),
+                keyframes: vec![KeyframeSpec::new(7.43, 60.)],
+                replace: true,
+                expression: None,
+                preserve_hand_edits: true,
+                time: 7.43,
+            }))
+            .into(),
+        ];
+        assert!(s.transact("Camera", Origin::Extension, &commands).is_err());
+        s.transact("Camera", origin, &commands).unwrap();
+        let cam = layer(&s, "cam");
+        assert_eq!(cam["p"]["position.x"]["kf"].as_array().unwrap().len(), 1);
+        assert_eq!(cam["p"]["position.x"]["kf"][0]["v"], 140.);
+        assert_eq!(camera_fov_keys(&s)[0]["v"], 60.);
+        s.undo().unwrap();
+        assert_eq!(project(&s), before);
+        s.execute(
+            command(json!({"operation":"shot","shot":"orbit","duration":4})),
+            origin,
+        )
+        .unwrap();
+        assert_eq!(
+            layer(&s, "cam")["p"]["position.x"]["kf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
+        );
+    }
+}
+
+#[test]
 fn shots_are_normal_tracks_and_one_undo() {
     let mut s = store();
     apply(&mut s, json!({"operation":"add_camera","id":"cam"}));
@@ -639,6 +689,124 @@ fn place_on_uses_world_bounds() {
             < 1e-10
     );
 }
+
+fn group(s: &mut DocumentStore, ids: &[&str]) {
+    s.execute(
+        GroupCommand::Group {
+            layer_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            group_id: "group".into(),
+            name: None,
+            time: 0.,
+        }
+        .into(),
+        Origin::Interface,
+    )
+    .unwrap();
+}
+
+#[test]
+fn group_studio_objects_centers_their_extents_and_preserves_world_poses() {
+    let mut s = store();
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"a","object":{
+            "source":{"primitive":"box","parameters":{"width":2,"height":2,"depth":2}},
+            "p":{"x":2,"y":3,"z":4}
+        }}),
+    );
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"b","object":{
+            "source":{"primitive":"roundedBox","parameters":{"width":4,"height":6,"depth":8}},
+            "p":{"x":9,"y":9,"z":9}
+        }}),
+    );
+    let before = project(&s);
+    let worlds = |s: &DocumentStore| {
+        pm_kernel::commands::scene3d::resolve_scene(&s.snapshot(), None, 0.)
+            .unwrap()
+            .model_worlds
+    };
+    let original = worlds(&s);
+    group(&mut s, &["a", "b"]);
+    let g = layer(&s, "group");
+    assert_eq!(g["threeD"], true);
+    // The union runs from (1, 2, 3) to (11, 12, 13).
+    for (axis, center) in [("x", 6.), ("y", 7.), ("z", 8.)] {
+        for key in ["anchor", "position"] {
+            assert_eq!(g["p"][format!("{key}.{axis}")]["v"], center);
+        }
+    }
+    assert_eq!(worlds(&s), original);
+    s.undo().unwrap();
+    assert_eq!(project(&s), before);
+    s.redo().unwrap();
+    assert_eq!(worlds(&s), original);
+    s.execute(
+        GroupCommand::Ungroup {
+            group_ids: vec!["group".into()],
+            time: 0.,
+        }
+        .into(),
+        Origin::Interface,
+    )
+    .unwrap();
+    assert_eq!(worlds(&s), original);
+}
+
+#[test]
+fn group_imported_model_uses_retained_bounds_with_a_3d_null() {
+    let mut s = store();
+    apply(&mut s, json!({"operation":"add_object","id":"model"}));
+    let mut p = project(&s);
+    p["assets"]["mesh"] = json!({"kind":"model","native3dBounds":{
+        "version":1,"bounds":[-1,-1,-2,1,1,2]
+    }});
+    let layers = p["comps"]["C"]["layers"].as_array_mut().unwrap();
+    layers[0]["d"]["data"]["object"]["source"] = json!({"assetId":"mesh"});
+    layers.push(
+        json!({"id":"pivot","type":"null","threeD":true,"from":0,"dur":10,
+        "on":true,"p":{"position.z":{"v":10,"kf":[]}},"d":{}}),
+    );
+    let mut s = DocumentStore::new_untitled(to_model(&p));
+    group(&mut s, &["model", "pivot"]);
+    let g = layer(&s, "group");
+    assert_eq!(g["p"]["anchor.z"]["v"], 4.);
+    assert_eq!(g["p"]["position.z"]["v"], 4.);
+}
+
+#[test]
+fn enabling_3d_on_an_existing_model_group_centers_depth() {
+    let mut s = store();
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"box","object":{"source":{"primitive":"box"},"p":{"z":7}}}),
+    );
+    let mut p = project(&s);
+    let layers = p["comps"]["C"]["layers"].as_array_mut().unwrap();
+    layers[0]["group"] = json!("g");
+    layers.insert(
+        0,
+        json!({"id":"g","type":"group","threeD":false,"on":true,"from":0,"dur":10,"p":{},"d":{}}),
+    );
+    let mut s = DocumentStore::new_untitled(to_model(&p));
+    s.execute(
+        LayerCommand::Set {
+            layer_id: "g".into(),
+            patch: LayerPatch {
+                three_d: Some(true),
+                ..Default::default()
+            },
+        }
+        .into(),
+        Origin::Interface,
+    )
+    .unwrap();
+    let g = layer(&s, "g");
+    assert_eq!(g["p"]["anchor.z"]["v"], 7.);
+    assert_eq!(g["p"]["position.z"]["v"], 7.);
+}
+
 #[test]
 fn exploded_group_writes_normal_position_tracks() {
     let mut s = store();
@@ -648,15 +816,7 @@ fn exploded_group_writes_normal_position_tracks() {
             json!({"operation":"add_object","id":id,"object":{"source":{"primitive":"box"},"p":{"x":x}}}),
         );
     }
-    // A saved native model group. The general GroupCommand's geometry-host
-    // integration is outside this test's scene-command contract.
-    let mut p = project(&s);
-    let ls = p["comps"]["C"]["layers"].as_array_mut().unwrap();
-    for l in ls.iter_mut() {
-        l["group"] = json!("group");
-    }
-    ls.insert(0,json!({"id":"group","type":"group","name":"Group","threeD":true,"on":true,"from":0,"dur":10,"p":{},"d":{}}));
-    let mut s = DocumentStore::new_untitled(to_model(&p));
+    group(&mut s, &["left", "right"]);
     let before = project(&s);
     geometric(
         &mut s,

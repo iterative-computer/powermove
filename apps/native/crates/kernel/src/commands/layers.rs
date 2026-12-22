@@ -1176,7 +1176,7 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
                 {
                     let index = loc_now.index;
                     let mut measure = cx.measure(false)?;
-                    let mut host = cx.model_boxes();
+                    let mut host = cx.group_host();
                     let z_center = cx.kernel(comp.as_deref(), |edit| {
                         edit.read(|s| {
                             let Some(g) = s.layers().get(index) else {

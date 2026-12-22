@@ -5,7 +5,7 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
 };
-use objc2_app_kit::{NSMenu, NSMenuItem, NSView};
+use objc2_app_kit::{NSMenu, NSMenuItem};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use serde_json::Value;
 use std::cell::Cell;
@@ -73,20 +73,14 @@ pub fn menu_at(
     cx: &mut App,
     choose: impl FnOnce(Option<usize>, &mut App) + 'static,
 ) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     // A window with no AppKit view (a headless test's) shows no menu: it
     // closes unchosen.
-    let Some(RawWindowHandle::AppKit(handle)) = HasWindowHandle::window_handle(window)
-        .ok()
-        .map(|h| h.as_raw())
-    else {
+    let Some(view) = pm_shell::appkit::gpui_view(window) else {
         #[cfg(test)]
         SHOWN.with(|shown| *shown.borrow_mut() = options.to_vec());
         cx.defer(move |cx| choose(None, cx));
         return;
     };
-    let view: Retained<NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
     // An agent's panel action never leaves a menu on screen: its item is
     // chosen by label, or the menu closes and the agent gets its items.
     if let Some(ns_window) = view.window()
@@ -129,7 +123,13 @@ pub fn menu_at(
             } else {
                 view.bounds().size.height - top
             };
-            objc2_foundation::NSPoint::new(edge(control.left()), y)
+            let x = menu_left(
+                edge(control.left()),
+                edge(control.right()),
+                menu.size().width,
+                view.bounds().size.width,
+            );
+            objc2_foundation::NSPoint::new(x, y)
         }
     };
     // Development builds: an on-screen review's menu (opened with
@@ -156,6 +156,18 @@ pub fn menu_at(
         cx.update(|cx| choose(selected, cx));
     })
     .detach();
+}
+
+/// A pull-down's left edge: under its control's left edge, or, when that
+/// would run past the window's right edge, its right edge under the
+/// control's right edge (as the system's pull-downs at a window's edge),
+/// never past the window's left edge.
+pub(crate) fn menu_left(left: f64, right: f64, width: f64, window_width: f64) -> f64 {
+    if left + width <= window_width {
+        left
+    } else {
+        (right - width).min(window_width - width).max(0.)
+    }
 }
 
 /// Preorder identity keeps existing flat menu indices unchanged and gives every
@@ -334,6 +346,18 @@ pub fn announce(window: &objc2_app_kit::NSWindow, message: &str) {
 mod menu_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_pull_down_at_the_window_edge_stays_inside_the_window() {
+        // Room to the right: under the control's left edge.
+        assert_eq!(menu_left(100., 130., 160., 1366.), 100.);
+        // A card's "…" at the right edge (the Store's Installed page): its
+        // right edge under the control's, inside the window.
+        let x = menu_left(1296., 1324., 150., 1366.);
+        assert_eq!(x, 1324. - 150.);
+        assert!(x + 150. <= 1366.);
+        // Wider than the window: from its left edge.
+        assert_eq!(menu_left(10., 40., 2000., 1366.), 0.);
+    }
     #[test]
     fn nested_choices_keep_flat_receipts_and_do_not_alias_the_next_action() {
         let options = vec![

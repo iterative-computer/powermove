@@ -360,6 +360,8 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
     all
 }
 
+pub type BeforeOpen = Box<dyn FnOnce(&mut Request) -> Result<(), String> + Send>;
+
 pub struct Options {
     pub model: Model,
     pub wall: Duration,
@@ -369,6 +371,9 @@ pub struct Options {
     pub skip_topics: bool,
     pub skip_review: bool,
     pub report: Option<Report>,
+    pub retry_of: Option<String>,
+    pub before_open: Option<BeforeOpen>,
+    pub user_mcp: crate::user_mcp::Loaded,
     /// The newest images the session keeps besides the running turn's.
     pub image_window: pm_aero_core::ImageWindow,
 }
@@ -384,19 +389,74 @@ impl Options {
             skip_topics: false,
             skip_review: false,
             report: None,
+            retry_of: None,
+            before_open: None,
+            user_mcp: Default::default(),
             image_window: images::WINDOW,
         }
     }
 
     /// A turn on a real model, as a person runs it: long edits with many tool
     /// calls are normal, so the limits are generous. A silent stream still stops
-    /// after five minutes (the edge's idle limit), and Stop always works.
+    /// at the edge's idle limit, and Stop always works.
     pub fn live(model: Model) -> Self {
         Self {
             model,
+            image_window: Default::default(),
             wall: Duration::from_secs(60 * 60),
             steps: 400,
             ..Self::development()
+        }
+    }
+    pub(crate) fn for_server(model: Model, fx_history: bool) -> Self {
+        let mut options = Self::live(model);
+        if !fx_history {
+            options.image_window = images::WINDOW;
+        }
+        options
+    }
+}
+
+/// Whether a thread's Aero session folder holds a conversation: the core's
+/// events or checkpoint, or what the host keeps beside them
+/// (`journal::is_history`). A tool's drafts alone are none, as is a folder
+/// that isn't there; one that can't be read is an error.
+pub fn has_history(scope: &Path) -> Result<bool, String> {
+    let unread =
+        |error: std::io::Error| format!("Aero's session storage couldn't be read: {error}");
+    let entries = match std::fs::read_dir(scope) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(unread(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(unread)?;
+        let held = match &*entry.file_name().to_string_lossy() {
+            "events" => entry.metadata().map_err(unread)?.len() > 0,
+            "checkpoint" => true,
+            name => journal::is_history(name),
+        };
+        if held {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// Forgets the conversation in a thread's Aero session folder, under its
+/// writer lock, once its previous turn has let go of it: the next turn
+/// starts a new one. The tools' drafts and stage stay.
+pub fn forget_history(scope: &Path) -> Result<(), String> {
+    let settle = Instant::now() + Duration::from_secs(2);
+    loop {
+        match SessionFolder::forget(scope, journal::is_history) {
+            Err(StoreError::Fenced) if Instant::now() < settle => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(StoreError::Fenced) => {
+                return Err("This Aero session is still running elsewhere.".into());
+            }
+            Err(error) => return Err(format!("Aero's session storage failed: {error}")),
+            Ok(()) => return Ok(()),
         }
     }
 }
@@ -596,6 +656,7 @@ type WorkerAnswer = (
     Result<ToolResult, String>,
     Option<(Option<String>, String)>,
     Option<i64>,
+    Option<Value>,
 );
 
 enum Work {
@@ -846,16 +907,19 @@ fn wait_ready(runtime: &Runtime) {
 
 #[allow(clippy::too_many_arguments)]
 fn drive(
-    request: Request,
+    mut request: Request,
     id: &str,
     scope: &Path,
-    options: Options,
+    mut options: Options,
     actions: &Receiver<transport::Queued>,
     events: &SyncSender<Event>,
     open: impl FnOnce(&Path) -> Result<Box<dyn Session>, String>,
 ) -> Result<End, String> {
     use pm_aero_core::Event as Core;
     let err = |e: pm_aero_core::Error| e.to_string();
+    if let Some(prepare) = options.before_open.take() {
+        prepare(&mut request)?;
+    }
     let run = request.run;
     let deadline = Instant::now() + options.wall;
     let journal = journal::Journal::new(scope);
@@ -863,7 +927,7 @@ fn drive(
     let opened_folder = {
         let settle = Instant::now() + Duration::from_secs(2);
         loop {
-            match SessionFolder::open(scope) {
+            match SessionFolder::open_for_replay(scope) {
                 Err(StoreError::Fenced) if Instant::now() < settle => {
                     thread::sleep(Duration::from_millis(10))
                 }
@@ -888,7 +952,25 @@ fn drive(
     session.halt(halt.clone());
     let context = session.context()?;
     let instructions = instructions(options.skip_topics);
-    let registry = tools(request.access);
+    let mut registry = tools(request.access);
+    if options.model.media.is_some() && crate::media::supported(request.model.as_deref()) {
+        registry.push(Tool {
+            name: crate::media::NAME,
+            description: crate::media::AERO_DESCRIPTION,
+            input_schema_json: crate::media::AERO_SCHEMA,
+            idempotent: true,
+            writes: false,
+        });
+        // Internal envelope for the Responses items carried over libfx. The
+        // gateway replaces this declaration with the native client tool.
+        registry.push(Tool {
+            name: crate::media::VIDEO_TOOL,
+            description: "Client video request",
+            input_schema_json: r#"{"type":"object","additionalProperties":true}"#,
+            idempotent: true,
+            writes: false,
+        });
+    }
     let (tx, callbacks) = mpsc::channel();
     let model_name = options
         .model
@@ -989,7 +1071,11 @@ fn drive(
     let (attached_lines, attached) = images::attach(writer.folder(), &request.images);
     let image_scope = scope.to_path_buf();
     let image_writer = writer.clone();
-    let mut budget = images::Budget::new(attached.len());
+    let mut budget = if options.image_window == images::WINDOW {
+        images::Budget::new(attached.len())
+    } else {
+        images::Budget::provider()
+    };
     let worker_workspace = workspace.clone();
     let worker_scope = scope.to_path_buf();
     let worker_access = request.access;
@@ -1056,6 +1142,7 @@ fn drive(
                     && rx.recv().unwrap_or(false)
             };
             let mut exit_code = None;
+            let mut effects = None;
             let result = if halted.load(Ordering::Acquire) {
                 // Stop came after the call was dispatched: it never starts.
                 Err("The turn was stopped before this tool ran.".into())
@@ -1095,6 +1182,7 @@ fn drive(
                     halt: &halted,
                     paused: &paused_check,
                     model: &model,
+                    user_mcp: &options.user_mcp,
                     stream: &stream_tx,
                     approve: &mut approve_with_detail,
                     ask_user: &mut ask_user,
@@ -1115,6 +1203,10 @@ fn drive(
                         )
                     }
                 })
+            } else if name == crate::media::NAME {
+                model.read_media(tool.model_call_id(), input)
+            } else if name == crate::media::VIDEO_TOOL {
+                model.read_video(tool.model_call_id(), input)
             } else if name == "review" {
                 if skip_review {
                     Err("Independent review is disabled for this run.".into())
@@ -1126,6 +1218,12 @@ fn drive(
             } else {
                 let mut approve = |title: &str| approve_with_detail(title, "");
                 session.call(name, input, &mut approve).and_then(|result| {
+                    let args = serde_json::from_str(tool.input_json()).unwrap_or(Value::Null);
+                    let output = serde_json::from_str::<Value>(&result.text)
+                        .ok()
+                        .filter(Value::is_array)
+                        .unwrap_or_else(|| json!(result.text));
+                    effects = crate::trace::effects(name, &args, &output);
                     // The review takes a capture by its handle.
                     for (mime, bytes) in &result.images {
                         if captures.len() < 16 {
@@ -1145,7 +1243,10 @@ fn drive(
                     )
                 })
             };
-            if answer_tx.send((tool, result, routed, exit_code)).is_err() {
+            if answer_tx
+                .send((tool, result, routed, exit_code, effects))
+                .is_err()
+            {
                 break;
             }
         }
@@ -1157,8 +1258,24 @@ fn drive(
         run: run.clone(),
         id: id.into(),
     })?;
-    let prompt = journal.context_prompt(&context, &request.prompt)? + &attached_lines;
-    let id_prompt = format!("{run}-prompt");
+    // Each request a run is launched with is an input of its own. The host
+    // launches a run again with new words (a direction that restarted its
+    // turn, a continuation after its tasks, a task's next turn): only the
+    // same request launched again, a retry, runs the input it stored.
+    let id_prompt = format!(
+        "{run}-prompt-{}",
+        &format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(request.prompt.as_bytes())
+        )[..16]
+    );
+    let mut retry = journal.retry_for(&run, options.retry_of.as_deref(), &request.prompt)?;
+    journal.save_retry(&retry)?;
+    let retried = journal.input(&id_prompt);
+    let prompt = match &retried {
+        Some(stored) => stored.clone(),
+        None => journal.context_prompt(&context, &retry.text())? + &attached_lines,
+    };
     // This run's prompt carries the person's images; any other input is text.
     let own_prompt = id_prompt.clone();
     let prompt_turn = |runtime: &mut Runtime, text: &str, message: &str| {
@@ -1178,7 +1295,6 @@ fn drive(
         .map_err(err)
     };
     // The same run launched again (a retry after a crash) is the open turn.
-    let retried = journal.has_input(&id_prompt);
     journal.store_input(&id_prompt, &prompt)?;
     // Inputs waiting to run, oldest first: what the core recovered, then what
     // this host kept (returned steers), then this run's prompt. Each runs
@@ -1198,7 +1314,7 @@ fn drive(
             run: run.clone(),
             text: "Resuming the interrupted turn…".into(),
         })?;
-        if !retried {
+        if retried.is_none() {
             pending.push_back((id_prompt, prompt));
         }
         current = opened.open_turn.unwrap_or_default();
@@ -1228,10 +1344,12 @@ fn drive(
     let mut stop_hook: Option<HookLease> = None;
     let mut gate_exhausted = None;
     let mut outputs = BTreeMap::new();
+    // What each call did, read before its output is cut (`trace::effects`).
+    let mut effects: BTreeMap<String, Value> = BTreeMap::new();
     let mut exit_codes: BTreeMap<String, i64> = BTreeMap::new();
     let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_outputs: HashMap<String, Value> = HashMap::new();
-    let mut current_prompt = request.prompt;
+    let mut current_prompt = retry.text();
     let mut auto_continuations = 0u8;
     let mut total_auto_continuations = 0u8;
     let mut wrote_in_turn = false;
@@ -1437,7 +1555,7 @@ fn drive(
             }
             trace(ev)?;
         }
-        for (call, result, routed, exit_code) in answers.try_iter() {
+        for (call, result, routed, exit_code, done) in answers.try_iter() {
             in_flight -= 1;
             // The row reads as the Powermove tool the call ran.
             if let Some((label, name)) = routed {
@@ -1461,6 +1579,9 @@ fn drive(
                 tool_outputs.insert(id.clone(), parsed);
             }
             outputs.insert(id.clone(), crate::trace::truncate(&result.text, 1000));
+            if let Some(done) = done {
+                effects.insert(id.clone(), done);
+            }
             if let Some(code) = exit_code {
                 exit_codes.insert(id, code);
             }
@@ -1485,9 +1606,24 @@ fn drive(
                     .map(|(k, v)| (k.to_owned(), v.to_owned()))
                     .collect();
                 let body = fetch.body.to_vec();
+                let progress = events.clone();
+                let run = run.clone();
                 fetch_workers.retain(|worker: &thread::JoinHandle<()>| !worker.is_finished());
                 fetch_workers.push(thread::spawn(move || {
-                    model::deliver(&model, remote, id, &url, &headers, &body)
+                    model::deliver_with_progress(
+                        &model,
+                        remote,
+                        id,
+                        &url,
+                        &headers,
+                        &body,
+                        &|text| {
+                            let _ = progress.try_send(Event::Progress {
+                                run: run.clone(),
+                                text,
+                            });
+                        },
+                    )
                 }));
             }
         }
@@ -1563,6 +1699,9 @@ fn drive(
                     }
                     let mut end_ev = json!({"kind":"tool-end","itemId":id,"isError":failed,
                         "output":outputs.remove(&id)});
+                    if let Some(done) = effects.remove(&id) {
+                        end_ev["effects"] = done;
+                    }
                     if let Some(code) = exit_codes.remove(&id) {
                         end_ev["exitCode"] = json!(code);
                     }
@@ -1575,6 +1714,8 @@ fn drive(
                 }
                 Core::SteerJoined { message_id, .. } => {
                     if let Some(steered_prompt) = steers.remove(message_id) {
+                        retry.steers.push(steered_prompt.clone());
+                        journal.save_retry(&retry)?;
                         current_prompt = steered_prompt;
                         auto_continuations = 0;
                         unverified_ui_mod = false;
@@ -1639,6 +1780,9 @@ fn drive(
             && outcome
                 .as_ref()
                 .is_some_and(|(reason, _)| *reason == "completed");
+        if completed && current == own_prompt {
+            journal.completed(&context)?;
+        }
         // The next waiting input: a returned steer, a recovered follow-up,
         // or the person's prompt after a resumed turn.
         if completed && let Some((message, next)) = pending.pop_front() {
@@ -1687,6 +1831,7 @@ fn drive(
                                 auto_continuations,
                                 total_auto_continuations,
                                 brief,
+                                automated: false,
                                 reply: &text,
                                 wrote_in_turn,
                                 wrote_any_turn,
@@ -1752,6 +1897,9 @@ fn drive(
         }
         wait_ready(&runtime);
     }
+    if stopped == Some("cancelled") {
+        journal.save_retry(&journal::Retry::default())?;
+    }
     journal.save_pending(&pending)?;
     drop(tool_tx);
     drop(answers);
@@ -1788,6 +1936,134 @@ mod limits_tests {
         assert!(live.steps >= 400, "{}", live.steps);
         assert_eq!(live.continuations, dev.continuations);
         assert!(!live.skip_gate && !live.skip_review);
+    }
+
+    #[test]
+    fn live_fx_reopens_a_long_watch_turn_without_changing_its_image_prefix() {
+        use crate::edge::{Chunk, Net, NetRequest};
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct Watch(usize);
+        impl Session for Watch {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"revision": 1}))
+            }
+            fn call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                self.0 += 1;
+                Ok(ToolResult {
+                    text: "clip facts ".repeat(5900),
+                    images: (0..3)
+                        .map(|i| {
+                            (
+                                "image/png".into(),
+                                synthetic_png((self.0 * 3 + i) as u8, 2000),
+                            )
+                        })
+                        .collect(),
+                })
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        #[derive(Debug, Default)]
+        struct Cloud(std::sync::Mutex<Vec<usize>>, AtomicBool);
+        impl Net for Cloud {
+            fn stream(
+                &self,
+                request: &NetRequest<'_>,
+                _: &AtomicBool,
+                on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                let mut seen = self.0.lock().unwrap();
+                let i = seen.len();
+                let body = String::from_utf8_lossy(request.body);
+                seen.push(body.matches("data:image/png;base64,").count());
+                self.1.store(body.contains("2000 per side"), Ordering::SeqCst);
+                let (delta, reason) = if i < 24 {
+                    let args = json!({"op":"run","args":{"script":format!("await pm.watch('clip-{i}');"),"view":true}});
+                    (
+                        json!({"role":"assistant","tool_calls":[{"index":0,"id":format!("call_{i}"),"type":"function","function":{"name":"script","arguments":args.to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (json!({"role":"assistant","content":"Done."}), "stop")
+                };
+                let chunk = |delta: Value, reason: Value| json!({"id":"c","choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                on(Chunk::Status(200))?;
+                on(Chunk::Data(
+                    format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        chunk(delta, Value::Null),
+                        chunk(json!({}), json!(reason))
+                    )
+                    .as_bytes(),
+                ))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("aero-fx-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cloud = Arc::new(Cloud::default());
+        let name = "anthropic/claude-opus-5-5";
+        for run in ["watch", "continue"] {
+            if run == "continue" {
+                let session = dir.join("session");
+                std::fs::remove_file(session.join("checkpoint")).unwrap();
+                assert!(SessionFolder::load(&session).unwrap().journal_json.len() > 4 << 20);
+            }
+            let model = Model::live(Live {
+                provider: "aero".into(),
+                configured: crate::inference::configured(
+                    "https://cloud.test/v2/aero",
+                    name,
+                    "high",
+                ),
+                model: name.into(),
+                net: cloud.clone(),
+                current: Arc::new(|| true),
+                credentials: Arc::new(|_| Ok(("https://cloud.test".into(), vec![]))),
+            });
+            let mut request = aero_request(run, run, dir.clone());
+            if run == "continue" {
+                let mut wide = synthetic_png(0, 2000);
+                wide[16..20].copy_from_slice(&3001u32.to_be_bytes());
+                let attachment = dir.join("wide.png");
+                std::fs::write(&attachment, wide).unwrap();
+                request.images.push(attachment.to_string_lossy().into_owned());
+            }
+            request.model = Some(format!("pm/{name}"));
+            request.effort = Some("high".into());
+            let result = finish_run(start(
+                request,
+                "watch".into(),
+                dir.join("session"),
+                Options {
+                    skip_gate: true,
+                    ..Options::live(model)
+                },
+                |_| Ok(Box::new(Watch(0))),
+            ));
+            if let RunResult::Failure { error, .. } = result {
+                panic!("{error}");
+            }
+        }
+        let seen = cloud.0.lock().unwrap();
+        assert!(cloud.1.load(Ordering::SeqCst));
+        assert_eq!(
+            *seen,
+            (0..=24).map(|n| n * 3).chain([72]).collect::<Vec<_>>()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn synthetic_png(seed: u8, total_len: usize) -> Vec<u8> {
@@ -2470,6 +2746,140 @@ mod limits_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn media_tool_round_trips_through_the_live_aero_protocol() {
+        use crate::edge::{Chunk, Net, NetRequest};
+        if !pm_aero_core::available() {
+            return;
+        }
+        #[derive(Debug, Default)]
+        struct Mock(std::sync::Mutex<Vec<Value>>);
+        impl Net for Mock {
+            fn stream(
+                &self,
+                req: &NetRequest<'_>,
+                _: &AtomicBool,
+                on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                let mut calls = self.0.lock().unwrap();
+                calls.push(serde_json::from_slice(req.body).unwrap());
+                let (delta, reason) = if calls.len() == 1 {
+                    (
+                        json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_media","arguments":r#"{"source":"clip"}"#}}]}),
+                        "tool_calls",
+                    )
+                } else if calls.len() == 2 {
+                    let args = json!({"type":"video_read_call","id":"vr_1","call_id":"call_2","execution":"client","status":"completed","video_id":"movie","start_seconds":1,"end_seconds":2,"modalities":["frames","audio"],"frames":{"fps":1},"compression":0.05});
+                    (
+                        json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"pm_video","arguments":args.to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (json!({"role":"assistant","content":"Done."}), "stop")
+                };
+                let frame = |delta: Value, reason: Value| json!({"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                on(Chunk::Status(200))?;
+                on(Chunk::Data(
+                    format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        frame(delta, Value::Null),
+                        frame(json!({}), json!(reason))
+                    )
+                    .as_bytes(),
+                ))
+            }
+        }
+        let calls = Arc::new(Mock::default());
+        let model = Model::live(Live {
+            provider: "aero".into(),
+            configured: crate::inference::configured(
+                "https://cloud.test/v2/aero",
+                "openai/gpt-6.3-astra",
+                "max",
+            ),
+            model: "openai/gpt-6.3-astra".into(),
+            net: calls.clone(),
+            current: Arc::new(|| true),
+            credentials: Arc::new(|_| Ok(("https://cloud.test".into(), vec![]))),
+        })
+        .with_media(Some(crate::media::Reader::new(|range| {
+            if range.source == "movie" {
+                assert_eq!(range.start, 1.);
+                assert_eq!(range.frames, 1);
+                return Ok(crate::media::Segment {
+                    pcm: vec![6; 32000],
+                    info: json!({"frameTimesSeconds":[1]}),
+                    frames: vec![vec![1, 2, 3]],
+                });
+            }
+            Ok(crate::media::Segment {
+                pcm: vec![5; 32000],
+                info: json!({"audioSeconds":1}),
+                frames: vec![],
+            })
+        })));
+        model.media.as_ref().unwrap().register_video("movie");
+        let dir = std::env::temp_dir().join(format!("pm-astra-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut request = aero_request("run-audio", "Listen", dir.clone());
+        request.model = Some("pm/openai/gpt-6.3-astra".into());
+        request.effort = Some("max".into());
+        let result = finish_run(start(
+            request,
+            "media-test".into(),
+            dir.join("session"),
+            Options {
+                skip_gate: true,
+                ..Options::live(model)
+            },
+            |_| {
+                Ok(Box::new(Frames {
+                    produced: Default::default(),
+                }))
+            },
+        ));
+        if let RunResult::Failure { error, .. } = result {
+            panic!("{error}");
+        }
+        let calls = calls.0.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["video_ids"], json!(["movie"]));
+        let video = calls[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == "call_2")
+            .unwrap();
+        assert_eq!(
+            video["video"]["frames"][0],
+            json!({"timestamp_seconds":1,"jpeg":"AQID"})
+        );
+        assert_eq!(video["video"]["pcm16"].as_str().unwrap().len(), 42668);
+        assert!(!video["content"].to_string().contains("AQID"));
+        assert_eq!(calls[0]["reasoning_effort"], "max");
+        assert!(
+            calls[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "read_media")
+        );
+        let tool = calls[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        assert_eq!(
+            tool["pcm16"].as_str().map(str::len),
+            Some(42668),
+            "{}",
+            tool["content"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A render that answers like `look frames`: five frames and their times.
     struct Frames {
         produced: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
@@ -2509,6 +2919,132 @@ mod limits_tests {
         fn finish(&mut self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_new_send_with_the_same_words_and_another_attachment_is_not_try_again() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pm-same-{}", crate::runtime::unique()));
+        let scope = dir.join("session");
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(
+            scope.join("retry.json"),
+            json!({"run":"failed-run","prompt":"Grade this\n\nATTACHED FILES\n[\"first.mov\"]",
+                "steers":["Make it cooler"]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut request = aero_request(
+            "new-run",
+            "Grade this\n\nATTACHED FILES\n[\"second.mov\"]",
+            dir.clone(),
+        );
+        let image = dir.join("reference.png");
+        std::fs::write(&image, synthetic_png(2, 128)).unwrap();
+        request.images.push(image.to_string_lossy().into_owned());
+        let sent = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = sent.clone();
+        let options = Options {
+            model: Model::fake(move |body| {
+                *captured.lock().unwrap() = String::from_utf8_lossy(body).into_owned();
+                Reply::Text("Done.".into())
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let run = start(request, "sess-same".into(), scope, options, |_| {
+            Ok(Box::new(Frames {
+                produced: Default::default(),
+            }))
+        });
+        assert!(matches!(finish_run(run), RunResult::Success { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+        let body = sent.lock().unwrap();
+        assert!(body.contains("second.mov"));
+        assert!(!body.contains("Make it cooler"));
+    }
+
+    #[test]
+    fn a_rich_script_reports_both_the_watch_and_the_note() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct Watch;
+        impl Session for Watch {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn call(
+                &mut self,
+                tool: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                assert_eq!(tool, "script");
+                let reply = json!({"ok":true, "changed":false, "trace":[
+                    {"op":"script.watch","label":"Watched intro"},
+                    {"op":"project_memory.add","memory":{"operation":"add","id":"m1","text":"Blue"}}
+                ]});
+                Ok(ToolResult {
+                    text: json!([{"type":"text","text":reply.to_string()},
+                        {"type":"text","text":"Frame at 0 s"}])
+                    .to_string(),
+                    images: vec![("image/png".into(), synthetic_png(1, 256))],
+                })
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pm-rich-{}", crate::runtime::unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = AtomicUsize::new(0);
+        let options = Options {
+            model: Model::fake(move |body| {
+                if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Reply::Tool {
+                        name: "script".into(),
+                        args: json!({"op":"run","args":{"script":"await pm.watch('intro'); await pm.project.remember({kind:'fact',text:'Blue'})"}}),
+                    };
+                }
+                assert!(String::from_utf8_lossy(body).contains("img-"));
+                Reply::Text("Done.".into())
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let run = start(
+            aero_request("rich", "Watch the intro", dir.clone()),
+            "sess-rich".into(),
+            dir.join("session"),
+            options,
+            |_| Ok(Box::new(Watch)),
+        );
+        let mut effects = Value::Null;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline);
+            match run.try_event() {
+                Ok(Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                    effects = value["effects"].clone();
+                }
+                Ok(Event::Completed { result, .. }) => {
+                    assert!(matches!(result, RunResult::Success { .. }));
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("missing result"),
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(effects["trace"][0]["label"], "Watched intro");
+        assert_eq!(effects["memory"][0]["text"], "Blue");
     }
 
     /// The handles a request's tool results named, oldest first.

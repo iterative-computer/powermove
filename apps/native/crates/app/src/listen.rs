@@ -579,7 +579,7 @@ pub fn joins(
         // interviewer's line under the guest's mic was heard "clipped"): the
         // speech model hears that voice poorly, so its losing the word is no
         // clip unless the levels put the edge in it.
-        let (one, mut judges) = match one.strip_prefix("clipped:") {
+        let (one, judges) = match one.strip_prefix("clipped:") {
             Some(word) if judges["levels"] == "clean" => match quieter_voice(&played, words, a, b, word) {
                 Some(by) => {
                     v["quieterVoice"] = json!(format!("“{word}” is a voice {by:.0} dB under the main one, which the speech model hears poorly; the levels don't put the edge in it"));

@@ -651,7 +651,6 @@ fn timeline_owned(name: &str) -> bool {
             | "prevSelectedEvent"
             | "nextSelectedEvent"
             | "timeline.addKeyframe"
-            | "timeline.addMarker"
             | "timeline.toggleHold"
             | "timeline.toggleSnapping"
             | "timeline.toggleLink"
@@ -1076,7 +1075,6 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
         row("Copy", "copyLayers", json!([pressed]), true),
         row("Paste", "pasteLayers", json!([]), can_paste),
         serde_json::Value::Null,
-        plain("Save Animation Preset…", "saveAnimationPreset"),
         plain("Duplicate", "duplicate"),
         plain("Group Layers", "groupLayers"),
     ]);
@@ -2703,9 +2701,8 @@ pub(crate) fn disabled_indexed(
     let track_move = shows_tracks(published) && selected.iter().any(|l| !l.effectively_locked);
     set("timeline.moveTrackUp", track_move);
     set("timeline.moveTrackDown", track_move);
-    if shows_tracks(published) && !chosen {
-        set("split", layers.iter().any(|l| !l.effectively_locked));
-    }
+    // Without a selection the timeline finds unlocked clips at the playhead.
+    set("split", chosen || layers.iter().any(|l| !l.effectively_locked));
     set("timeline.toggleHold", keys);
     for name in ["prevSelectedEvent", "nextSelectedEvent"] {
         set(name, chosen);
@@ -2754,7 +2751,6 @@ const SELECTION: &[&str] = &[
     "alignLayers",
     "frameLayers",
     "distributeLayers",
-    "split",
     "trimIn",
     "trimOut",
     "moveLayerIn",
@@ -2773,6 +2769,7 @@ const SELECTION: &[&str] = &[
 ];
 /// Rows that need a document, on top of the selection-based ones.
 const DOCUMENT: &[&str] = &[
+    "split",
     "timeline.tool:selection",
     "timeline.tool:split",
     "timeline.tool:ripple",
@@ -2786,7 +2783,6 @@ const DOCUMENT: &[&str] = &[
     "fitView",
     "prevEdge",
     "nextEdge",
-    "timeline.addMarker",
     "timeline.toggleHold",
     "timeline.toggleSnapping",
     "timeline.toggleLink",

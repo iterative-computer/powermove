@@ -13,7 +13,7 @@ use pm_aero_eval::runner::harness::{
     AeroHarness, ClaudeParser, CodexParser, Harness, HarnessId, HostLink, Provider, RunContext,
     StreamParser,
 };
-use pm_aero_eval::runner::mcp::{Deadlines, McpClient, OnNote, RpcError};
+use pm_aero_eval::runner::mcp::{McpClient, OnNote, RpcError};
 use pm_aero_eval::runner::{self, Config, Slot};
 use pm_aero_eval::stats::{self, Bar};
 use pm_aero_eval::suite::{Limits, Suite, Task};
@@ -24,8 +24,6 @@ use std::time::{Duration, Instant};
 
 const FAKE: &str = env!("CARGO_BIN_EXE_aero-eval-fake-host");
 const CUT: &str = "cut-drop-flubbed-take";
-
-// ------------------------------------------------------------ P1-2 graders
 
 fn fixture(name: &str) -> Value {
     let p = pm_aero_eval::data_root()
@@ -93,10 +91,10 @@ fn assert_fails(task: &str, a: Value, dir: &Path, what: &str) {
     );
 }
 
-/// Marker List as the panel shows it, as both heads read it: the old probe
+/// Layer Starts as the panel shows it, as both heads read it: the old probe
 /// (seek 0, click Drop) and one probe per row and per click.
-fn marker_list(times: [&str; 3], jumps: [f64; 3]) -> Value {
-    let doc = fixture("markers.pmv");
+fn layer_starts(times: [&str; 3], jumps: [f64; 3]) -> Value {
+    let doc = fixture("layer-starts.pmv");
     let names = ["Intro", "Drop", "Outro"];
     let mut rows: Vec<String> = names
         .iter()
@@ -125,25 +123,25 @@ fn marker_list(times: [&str; 3], jumps: [f64; 3]) -> Value {
 }
 
 #[test]
-fn recheck_marker_list_with_intro_and_outro_times_swapped_fails() {
+fn recheck_layer_starts_with_intro_and_outro_times_swapped_fails() {
     let t = tempfile::tempdir().unwrap();
-    let task = "panel-marker-list";
+    let task = "panel-layer-starts";
     assert_passes(
         task,
-        marker_list(["0:00.0", "0:02.5", "0:05.0"], [0.0, 2.5, 5.0]),
+        layer_starts(["0:00.0", "0:02.5", "0:05.0"], [0.0, 2.5, 5.0]),
         t.path(),
     );
     // Sol: Intro and Outro show each other's times; Drop jumps correctly.
     assert_fails(
         task,
-        marker_list(["0:05.0", "0:02.5", "0:00.0"], [0.0, 2.5, 5.0]),
+        layer_starts(["0:05.0", "0:02.5", "0:00.0"], [0.0, 2.5, 5.0]),
         t.path(),
         "swapped Intro and Outro times",
     );
     // Every row is exercised: only Drop's click jumps.
     assert_fails(
         task,
-        marker_list(["0:00.0", "0:02.5", "0:05.0"], [4.0, 2.5, 0.0]),
+        layer_starts(["0:00.0", "0:02.5", "0:05.0"], [4.0, 2.5, 0.0]),
         t.path(),
         "only Drop jumps",
     );
@@ -258,18 +256,9 @@ fn png(dir: &Path, name: &str, rgb: [u8; 3]) -> String {
 }
 
 /// Beat flash: taps at 2 s and 4 s. `follows_playhead` false: Tap always
-/// drops its marker and flash at 2 s.
+/// flashes at 2 s.
 fn beat_flash(dir: &Path, follows_playhead: bool) -> Value {
-    let with = |ts: &[f64]| {
-        let mut d = fixture("promo.pmv");
-        d["proj"]["markers"] = json!(
-            ts.iter()
-                .enumerate()
-                .map(|(i, t)| json!({"id": format!("m{i}"), "t": t, "name": "Beat"}))
-                .collect::<Vec<_>>()
-        );
-        d
-    };
+    let doc = fixture("promo.pmv");
     let grey = [110, 110, 110];
     let mut n = 0;
     let mut frames = |at: f64, flash: f64| {
@@ -291,13 +280,13 @@ fn beat_flash(dir: &Path, follows_playhead: bool) -> Value {
     let obs = json!({
         "panel": "tool.panel", "opened": true,
         "text": ["Tap"], "steps": ["ok", "ok"],
-        "project_before": with(&[]), "project_after": with(&[2.0]),
+        "project_before": doc, "project_after": doc,
         "baseline_frames": b1, "frames": a1,
         "probes": [
-            {"steps": ["ok", "ok"], "project_before": with(&[]), "project_after": with(&[2.0]),
+            {"steps": ["ok", "ok"], "project_before": doc, "project_after": doc,
              "baseline_frames": b1, "frames": a1},
-            {"steps": ["ok", "ok"], "project_before": with(&[2.0]),
-             "project_after": with(&[2.0, if follows_playhead { 4.0 } else { 2.0001 }]),
+            {"steps": ["ok", "ok"], "project_before": doc,
+             "project_after": doc,
              "baseline_frames": b2, "frames": a2}
         ]
     });
@@ -363,8 +352,6 @@ fn recheck_lower_third_kit_that_drops_the_typed_title_fails() {
     assert_passes(task, lower_third(true), t.path());
     assert_fails(task, lower_third(false), t.path(), "no title");
 }
-
-// ------------------------------------------------------------ P1-3 the bar
 
 /// One live run record; batch position and start time follow `order`.
 fn rec(harness: &str, task: &str, cohort: &str, rep: u32, order: u32, success: bool) -> RunRecord {
@@ -467,33 +454,10 @@ fn recheck_claude_empty_usage_is_unavailable_not_zero() {
     assert_eq!(p.outcome().usage, None);
 }
 
-// ------------------------------------------------------------ runner setup
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        if e.path().is_dir() {
-            copy(&e.path(), &to.join(e.file_name()));
-        } else {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-        }
-    }
-}
-
-fn deadlines() -> Deadlines {
-    Deadlines {
-        init: Duration::from_secs(10),
-        call: Duration::from_secs(10),
-        collect: Duration::from_secs(30),
-        grace: Duration::from_secs(2),
-    }
-}
-
 fn setup() -> (tempfile::TempDir, Config) {
     let t = tempfile::tempdir().unwrap();
     let data = t.path().join("data");
-    copy(&pm_aero_eval::data_root(), &data);
+    support::copy_dir(&pm_aero_eval::data_root(), &data);
     let cfg = Config {
         data_root: data,
         mcp_bin: FAKE.into(),
@@ -506,7 +470,7 @@ fn setup() -> (tempfile::TempDir, Config) {
         replay: None,
         ablate: vec![],
         cohort: "recheck".into(),
-        deadlines: deadlines(),
+        deadlines: support::deadlines(),
         sandbox_read: vec![],
         sandbox_protect: vec![],
         settings: vec![],
@@ -558,8 +522,6 @@ fn script_harness(dir: &Path, actions: &str) -> PathBuf {
     std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     p
 }
-
-// ------------------------------------------------------------ P1-4 isolation
 
 #[test]
 fn recheck_an_extension_root_that_is_a_symlink_is_never_walked() {
@@ -626,8 +588,6 @@ fn recheck_a_saved_project_behind_a_symlinked_exports_folder_is_never_read() {
     assert!(a["notes"].to_string().contains("symlink"), "{}", a["notes"]);
 }
 
-// ------------------------------------------------------------ P1-5 deadlines
-
 #[test]
 fn recheck_an_rpc_whose_write_blocks_stops_at_its_deadline() {
     // Sol: an RPC with a 50 ms deadline sat 310 ms in its write, until the
@@ -668,7 +628,7 @@ fn recheck_cancelling_aero_on_a_host_that_stopped_reading_is_bounded() {
         wall_secs: 1,
         steps: 40,
     };
-    let mut d = deadlines();
+    let mut d = support::deadlines();
     d.grace = Duration::from_secs(1);
     let prompt = format!("Put a soft vignette on the plate. {}", "x".repeat(8 << 20));
     let transcript = t.path().join("t.ndjson");
@@ -763,7 +723,7 @@ fn recheck_aero_counts_a_tool_call_when_it_starts() {
     };
     let t = tempfile::tempdir().unwrap();
     let transcript = t.path().join("t.ndjson");
-    let d = deadlines();
+    let d = support::deadlines();
     let cx = RunContext {
         prompt: "Put a soft vignette on the plate.",
         model: "gpt-6.2-sol",
@@ -806,8 +766,6 @@ fn recheck_aero_counts_a_tool_call_when_it_starts() {
         host.sent
     );
 }
-
-// ------------------------------------------------------------ network boundary
 
 /// This Mac's IPv4 addresses other than loopback, and its global IPv6 ones.
 fn host_addresses() -> (Vec<String>, Vec<String>) {

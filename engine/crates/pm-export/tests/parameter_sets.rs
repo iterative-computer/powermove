@@ -10,7 +10,6 @@
 #![cfg(target_os = "macos")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use pm_export::convert::WorkingFrame;
 use pm_export::mp4box::{Movie, Vui};
@@ -88,13 +87,6 @@ fn stream(path: &Path) -> (Vui, Vec<u8>) {
     }
 }
 
-fn software_has(encoder: &str) -> bool {
-    Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(encoder))
-}
-
 fn check(name: &str, codec: Codec, container: Container, tags: ColorTags) {
     let dir = scratch(name);
     let (p, t, m) = tags.cicp();
@@ -106,51 +98,35 @@ fn check(name: &str, codec: Codec, container: Container, tags: ColorTags) {
         &[None, Some((0, 0))]
     };
     let hevc = matches!(codec, Codec::Hevc { .. });
-    let software = software_has(if hevc { "libx265" } else { "libx264" });
-    for encoder in ["VideoToolbox", "software"] {
-        if encoder == "software" && !software {
-            eprintln!("SKIP {name} software: ffmpeg lacks the encoder");
-            continue;
-        }
-        let path = dir.join(format!("{encoder}.{}", container.extension()));
-        let tags = if encoder == "software" {
-            plain(tags)
-        } else {
-            tags
-        };
-        let s = spec(path.clone(), codec, container, tags);
-        if encoder == "software" {
-            let sink = pm_export::software::SoftwareSink::new(&s).unwrap();
-            write(Pipeline::new(s, OutputSink::Software(Box::new(sink))).unwrap());
-        } else {
-            write(pm_export::export(s).unwrap());
-        }
-        let (vui, sets) = stream(&path);
-        eprintln!(
-            "MEASURE {name} {encoder}: SPS VUI colour {:?}, full range {:?}, chroma location {:?}; parameter sets {sets:?}",
-            vui.colour_description, vui.full_range, vui.chroma_location
-        );
-        assert_eq!(
-            vui.colour_description, want_colour,
-            "{name} {encoder}: the stream's colour description"
-        );
-        assert_eq!(
-            vui.full_range,
-            Some(false),
-            "{name} {encoder}: the stream's range flag"
-        );
-        assert!(
-            want_location.contains(&vui.chroma_location),
-            "{name} {encoder}: the stream's chroma location {:?}",
-            vui.chroma_location
-        );
-        if hevc {
-            for kind in [32, 33, 34] {
-                assert!(
-                    sets.contains(&kind),
-                    "{name} {encoder}: hvcC carries parameter set type {kind} ({sets:?})"
-                );
-            }
+    let encoder = "VideoToolbox";
+    let path = dir.join(format!("{encoder}.{}", container.extension()));
+    let s = spec(path.clone(), codec, container, tags);
+    write(pm_export::export(s).unwrap());
+    let (vui, sets) = stream(&path);
+    eprintln!(
+        "MEASURE {name} {encoder}: SPS VUI colour {:?}, full range {:?}, chroma location {:?}; parameter sets {sets:?}",
+        vui.colour_description, vui.full_range, vui.chroma_location
+    );
+    assert_eq!(
+        vui.colour_description, want_colour,
+        "{name} {encoder}: the stream's colour description"
+    );
+    assert_eq!(
+        vui.full_range,
+        Some(false),
+        "{name} {encoder}: the stream's range flag"
+    );
+    assert!(
+        want_location.contains(&vui.chroma_location),
+        "{name} {encoder}: the stream's chroma location {:?}",
+        vui.chroma_location
+    );
+    if hevc {
+        for kind in [32, 33, 34] {
+            assert!(
+                sets.contains(&kind),
+                "{name} {encoder}: hvcC carries parameter set type {kind} ({sets:?})"
+            );
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -217,23 +193,6 @@ fn hevc_states_pq() {
     );
 }
 
-/// The tags without Dolby Vision, which only the VideoToolbox sink writes.
-fn plain(tags: ColorTags) -> ColorTags {
-    match tags {
-        ColorTags::Rec2100Hlg {
-            white_nits,
-            peak_nits,
-            metadata,
-            ..
-        } => ColorTags::Rec2100Hlg {
-            white_nits,
-            peak_nits,
-            metadata,
-            dolby_vision: false,
-        },
-        tags => tags,
-    }
-}
 #[test]
 fn hevc_states_hlg() {
     check(

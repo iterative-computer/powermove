@@ -8,11 +8,13 @@
 //! reconstructed with Lanczos-3 at the tagged siting; the matrix comes from
 //! Kr/Kb, primaries convert in linear light through matrices derived from
 //! the published chromaticities, the sRGB curve is extended (superwhites
-//! kept), and PQ/HLG follow ST 2084, BT.2100 and the perceptual default.
+//! kept), and PQ/HLG follow ST 2084, BT.2100 and the reference conversion
+//! ([`reference_sdr`]).
 //!
 //! A 1:1 video layer is rendered at all three project depths and compared
 //! with it in display codes, as is today's viewer (its paused and playing
-//! captures). "Flat" pixels have constant chroma across the reconstruction
+//! captures). The viewer's captures of PQ and HLG clips are from before the
+//! reference conversion became their default, so they are no bar for it. "Flat" pixels have constant chroma across the reconstruction
 //! footprint, where no filter or siting choice changes the answer: there
 //! the engine must be within its precision bound. Everywhere, it must be at
 //! least as close as today on average. The filter itself is proven against
@@ -254,13 +256,59 @@ fn codes(frame: &DecodedFrame) -> Codes {
         .unwrap()
 }
 
+/// HDR light in linear Rec.709 to Rec.709 code values (0..1): the
+/// operating system's own conversion (AVFoundation asked for BT.709), as
+/// docs/engine/hdr.md states it, written here from the published equations.
+/// Every component is scaled alike by a curve on one norm, clipped to
+/// Rec.709 and encoded for a 2.4 gamma display.
+///
+/// - PQ: the norm is luminance, the curve BT.2390-11's EETF (section 5.4.1,
+///   no black lift) from 1,000 to 200 cd/m².
+/// - HLG: the norm is 0.645 luminance + 0.355 the largest component, the
+///   curve 1.0178 · n^0.8488, the display black offset 0.0558.
+fn reference_sdr(light: [f64; 3], hlg: bool) -> [f64; 3] {
+    use pm_reference::color::Transfer as T;
+    let luminance = 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
+    let largest = light[0].max(light[1]).max(light[2]);
+    let (n, black) = if hlg {
+        (0.645 * luminance + 0.355 * largest, 0.0558)
+    } else {
+        (luminance, 0.0)
+    };
+    if n <= 0.0 {
+        return [0.0; 3];
+    }
+    let shown = if hlg {
+        1.0178 * n.powf(0.8488)
+    } else {
+        let pq = |nits: f64| T::Pq.from_linear(nits / 10_000.0);
+        let peak = pq(1000.0);
+        let (e, white) = ((pq(n * 200.0) / peak).min(1.0), pq(200.0) / peak);
+        let knee = 1.5 * white - 0.5;
+        let e = if e < knee {
+            e
+        } else {
+            let t = (e - knee) / (1.0 - knee);
+            (2.0 * t.powi(3) - 3.0 * t.powi(2) + 1.0) * knee
+                + (t.powi(3) - 2.0 * t.powi(2) + t) * (1.0 - knee)
+                + (-2.0 * t.powi(3) + 3.0 * t.powi(2)) * white
+        };
+        T::Pq.to_linear(e * peak) * 10_000.0 / 200.0
+    };
+    light.map(|c| {
+        let c = (c * shown.min(1.0) / n).clamp(0.0, 1.0);
+        (c.powf(1.0 / 2.4) * (1.0 + black) - black).clamp(0.0, 1.0)
+    })
+}
+
+
 /// Premultiplied Standard working values in display codes (unclamped), and
 /// whether each pixel's chroma is constant across the reconstruction
 /// footprint.
 fn reference(r: &Reading, frame: &DecodedFrame) -> (Vec<[f64; 4]>, Vec<bool>) {
     use pm_reference::chroma::reconstruct_lanczos3;
     use pm_reference::color::{
-        Primaries as P, Transfer as T, apply, dequantize_chroma, dequantize_luma, hlg_ootf, invert,
+        Primaries as P, Transfer as T, apply, dequantize_chroma, dequantize_luma, invert,
         matrix_coefficients, mul, ycbcr_to_rgb,
     };
     let c = codes(frame);
@@ -353,19 +401,16 @@ fn reference(r: &Reading, frame: &DecodedFrame) -> (Vec<[f64; 4]>, Vec<bool>) {
                     apply(&to709, rgb.map(|v| T::Srgb.to_linear(v))).map(|l| T::Srgb.from_linear(l))
                 }
                 hdr => {
-                    // PQ/HLG are defined on 0..1. No fixture carries
-                    // mastering metadata: a 1000 cd/m² content peak.
+                    // PQ/HLG are defined on 0..1.
                     let s = rgb.map(|v| v.clamp(0.0, 1.0));
-                    let nits = if hdr == "pq" {
-                        s.map(|v| T::Pq.to_linear(v) * 10_000.0)
+                    if hdr == "pq" {
+                        // Display light, SDR white at 200 cd/m².
+                        let light = s.map(|v| T::Pq.to_linear(v) * 10_000.0 / 200.0);
+                        reference_sdr(apply(&to709, light), false)
                     } else {
-                        hlg_ootf(s.map(|v| T::Hlg.to_linear(v)), 1000.0).map(|v| v * 1000.0)
-                    };
-                    // The default tone mapping: the one step taken from
-                    // `pm_color::perceptual` (its own tests and w155's
-                    // independent model pin it).
-                    pm_color::perceptual::map(apply(&to709, nits.map(|n| n / 203.0)), 1000.0)
-                        .map(|l| T::Srgb.from_linear(l))
+                        // Scene light, the signal's peak at 1.
+                        reference_sdr(apply(&to709, s.map(|v| T::Hlg.to_linear(v))), true)
+                    }
                 }
             };
             let k = alpha * 255.0;
@@ -550,7 +595,8 @@ fn video_reading_is_at_least_as_close_to_the_f64_reference_as_today() {
                     bound(depth)
                 ));
             }
-            for (kind, t) in &today {
+            let hdr = matches!(case.reading.transfer.as_str(), "pq" | "hlg");
+            for (kind, t) in today.iter().filter(|_| !hdr) {
                 if engine.mean > t.mean + TIE || engine.flat_max > t.flat_max + TIE {
                     failures.push(format!(
                         "{} {depth}-bit: farther than today's {kind} reading: {engine:?} vs {t:?}",

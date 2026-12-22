@@ -10,7 +10,7 @@ use gpui::{
 };
 use pm_shell::ease;
 use pm_shell::grade::{self, Curve, Graph, Look};
-use pm_surface::{Id, events::EventDetail};
+use pm_surface::Id;
 use serde_json::json;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 

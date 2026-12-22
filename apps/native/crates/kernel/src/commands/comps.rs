@@ -848,7 +848,6 @@ pub(super) fn create(cx: &mut Cx<'_>, comp_id: &str, s: &NewComp) -> Result<(), 
     m.insert("backgroundFill", normalize_fill(&Value::Object(solid), &bg));
     m.insert("layers", Value::Array(Vec::new()));
     m.insert("comps", Value::Object(Map::new()));
-    m.insert("markers", Value::Array(Vec::new()));
     m.insert("work", Value::Array(vec![n(0.0), n(dur)]));
     m.insert("shutter", base.get("shutter").cloned().unwrap_or(n(0.5)));
     cx.set(vec!["comps".into(), comp_id.into()], Value::Object(m))

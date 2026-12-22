@@ -1,23 +1,25 @@
 //! Whole-clip proxies made directly from original image-sequence frames.
 //! The manifest is a machine-local capability, not generated project media.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
 use pm_media::frame::PlaneFormat;
 use pm_media::image::icc::IccClass;
+use pm_media::interpret::{Interpretation, interpret_still};
+use pm_media::probe::color::{SEQUENCE_FRAMES_TAG, SequenceFrames};
 use pm_protocol::color::{AlphaMode, Primaries, Transfer, may_unpremultiply};
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
 
 use crate::generate::{GeneratedProxy, GenerationControl, GenerationRequest, PauseReason};
-use crate::{ProxyError, ProxyRecipe, Result, disk_guard_for_job, estimated_output_bytes};
+use crate::{ProxyError, ProxyRecipe, Result, estimated_output_bytes};
 
 const MAX_MANIFEST_BYTES: u64 = 32 << 20;
 
@@ -168,25 +170,12 @@ fn verify_frame(frame: &SequenceFrame, control: &GenerationControl<'_>) -> Resul
 /// The BLAKE3 of the file at `path` (lowercase hex), read while no
 /// interactive work asks the encoder to wait.
 fn hash_frame(path: &Path, control: &GenerationControl<'_>) -> Result<String> {
-    let mut file = File::open(path)?;
-    let before = file.metadata()?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0_u8; 1 << 20];
-    loop {
-        wait_for_idle(control)?;
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let after = fs::metadata(path)?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(ProxyError::InvalidMedia(
-            "sequence frame changed while hashing".into(),
-        ));
-    }
-    Ok(hasher.finalize().to_hex().to_string())
+    crate::store::hash_file(
+        path,
+        &mut [0; 1 << 20],
+        "sequence frame changed while hashing",
+        || wait_for_idle(control),
+    )
 }
 
 fn verify_frames(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> Result<()> {
@@ -312,15 +301,14 @@ fn direct_color(
 }
 
 /// What a sequence's frames are: size, depth, alpha, the movie's colour,
-/// and the HDR signal every frame holds (PQ or HLG; `None` when any frame
-/// is not one), which the movie names so it draws as its frames do.
+/// and what the movie says it holds of them, so it draws as they do.
 struct FrameFacts {
     width: u32,
     height: u32,
     depth: u8,
     alpha: bool,
     color: SequenceColor,
-    hdr: Option<Transfer>,
+    frames: SequenceFrames,
 }
 
 fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> Result<FrameFacts> {
@@ -331,8 +319,8 @@ fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> 
     let mut color = None;
     let mut normalize = false;
     let mut extension = None;
-    let mut hdr = None;
-    for (index, frame) in manifest.frames.iter().enumerate() {
+    let mut light = None;
+    for frame in &manifest.frames {
         wait_for_idle(control)?;
         let still = pm_media::image::read(&frame.path, &pool)
             .map_err(|e| ProxyError::InvalidMedia(format!("sequence image: {e}")))?;
@@ -348,17 +336,17 @@ fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> 
         facts = Some(size);
         depth = depth.max(still.bit_depth);
         alpha |= still.color.alpha != AlphaMode::Opaque;
-        let signal = cicp_color(&still.color)?.map_or(still.color.transfer, |(_, t)| t);
-        let signal = (still.color.gamma.is_none()
-            && matches!(signal, Transfer::Pq | Transfer::Hlg))
-        .then_some(signal);
-        // Every frame an HDR signal (PQ wins a mix of PQ and HLG: the
-        // carrier is PQ, and both tone map from their 1,000 cd/m² peak).
-        hdr = match (index, hdr, signal) {
-            (0, _, s) => s,
-            (_, Some(Transfer::Hlg), Some(s)) => Some(s),
-            (_, h, Some(_)) => h,
-            (_, _, None) => None,
+        // What the renderer tone maps the frame from.
+        let tone = interpret_still(&still.color, still.float, &Interpretation::default())
+            .reading
+            .tone_map;
+        let frame_light = tone.map_or(SequenceFrames::Light, |t| SequenceFrames::Hdr {
+            signal: t.transfer,
+            peak_nits: t.peak_nits,
+        });
+        light = match light {
+            Some(previous) if previous != frame_light => Some(SequenceFrames::Varied),
+            _ => Some(frame_light),
         };
         let frame_color = direct_color(&still, &frame.path)?;
         if let Some(frame_color) = frame_color {
@@ -387,7 +375,10 @@ fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> 
         depth,
         alpha,
         color,
-        hdr: hdr.filter(|_| color == SequenceColor::Bt2020Pq),
+        frames: match color {
+            SequenceColor::Bt2020Pq => light.expect("manifest contains frames"),
+            _ => SequenceFrames::Codes,
+        },
     })
 }
 
@@ -516,13 +507,7 @@ fn source_to_bt2020(still: &pm_media::image::StillImage) -> Result<Mat3> {
 /// original frames remain the source for export.
 fn pq_code(linear: f64) -> f64 {
     let y = (linear.max(0.0) * pm_color::tonemap::SDR_WHITE / 10_000.0).min(1.0);
-    const M1: f64 = 2610.0 / 16384.0;
-    const M2: f64 = 2523.0 / 32.0;
-    const C1: f64 = 3424.0 / 4096.0;
-    const C2: f64 = 2413.0 / 128.0;
-    const C3: f64 = 2392.0 / 128.0;
-    let p = y.powf(M1);
-    ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2)
+    pm_color::tonemap::pq_normalized(y)
 }
 
 fn source_linear(transfer: Transfer, encoded: f64) -> f64 {
@@ -667,22 +652,13 @@ fn write_normalized_frame(
     Ok(())
 }
 
-fn disk_ok(
-    root: &Path,
-    disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
-    output_bytes: u64,
-) -> Result<bool> {
-    let (available, capacity) = disk_space(root)?;
-    Ok(disk_guard_for_job(available, capacity, output_bytes))
-}
-
 fn wait_for_disk(
     request: &GenerationRequest<'_>,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
     output_bytes: u64,
 ) -> Result<()> {
     let mut reported = false;
-    while !disk_ok(request.store.root(), disk_space, output_bytes)? {
+    while !crate::generate::disk_guard_pair(request.store.root(), disk_space, output_bytes)? {
         if request.control.cancel.load(Ordering::Relaxed) {
             return Err(ProxyError::Cancelled);
         }
@@ -698,29 +674,13 @@ fn wait_for_disk(
     Ok(())
 }
 
-struct ChildGuard {
-    child: Child,
-    finished: bool,
-}
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        // SIGCONT lets a stopped VideoToolbox process exit on macOS.
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGCONT) };
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn transcode(
     request: &GenerationRequest<'_>,
     manifest: &SequenceManifest,
     recipe: &ProxyRecipe,
     color: SequenceColor,
-    hdr: Option<Transfer>,
+    frames: SequenceFrames,
     destination: &Path,
     staged: &TempDir,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
@@ -764,8 +724,8 @@ fn transcode(
     let rate = format!("{}/{}", manifest.rate.num, manifest.rate.den);
     let (primaries, transfer, matrix) = color.tags();
     let scale = format!(
-        "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={matrix},setparams=field_mode=prog:range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}",
-        recipe.width, recipe.height,
+        "{},setparams=field_mode=prog:range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}",
+        crate::scale::filter(recipe, &crate::scale::Codes::Rgb { matrix }),
     );
     let mut command = Command::new(request.ffmpeg);
     command.args([
@@ -789,11 +749,11 @@ fn transcode(
         "-enc_time_base",
         "demux",
         "-pix_fmt",
+        crate::scale::encoder_format(recipe),
     ]);
     match recipe.codec() {
         "prores_4444" => {
             command.args([
-                "ayuv64le",
                 "-c:v",
                 "prores_videotoolbox",
                 "-allow_sw",
@@ -804,7 +764,6 @@ fn transcode(
         }
         "prores_proxy" => {
             command.args([
-                "p216le",
                 "-c:v",
                 "prores_videotoolbox",
                 "-allow_sw",
@@ -815,7 +774,6 @@ fn transcode(
         }
         "prores_lt" => {
             command.args([
-                "p216le",
                 "-c:v",
                 "prores_videotoolbox",
                 "-allow_sw",
@@ -826,7 +784,6 @@ fn transcode(
         }
         "prores_hq" => {
             command.args([
-                "p216le",
                 "-c:v",
                 "prores_videotoolbox",
                 "-allow_sw",
@@ -837,7 +794,6 @@ fn transcode(
         }
         "hevc_10" => {
             command.args([
-                "p010le",
                 "-c:v",
                 "hevc_videotoolbox",
                 "-allow_sw",
@@ -866,73 +822,19 @@ fn transcode(
         "-video_track_timescale",
     ]);
     command.arg(manifest.rate.num.to_string());
-    if let Some(signal) = hdr {
-        let name = if signal == Transfer::Hlg { "hlg" } else { "pq" };
-        command
-            .arg("-metadata")
-            .arg(format!("{}={name}", pm_media::probe::color::HDR_FRAMES_TAG));
-    }
+    command
+        .arg("-metadata")
+        .arg(format!("{SEQUENCE_FRAMES_TAG}={}", frames.tag()));
     command.args(["-movflags", "+use_metadata_tags+write_colr", "-f", "mov"]);
     command.arg(destination);
-    let log = NamedTempFile::new_in(request.store.root())?;
-    command
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log.reopen()?));
-    let mut child = ChildGuard {
-        child: command.spawn()?,
-        finished: false,
-    };
-    let mut stopped = false;
-    let mut last_reason = None;
-    loop {
-        if request.control.cancel.load(Ordering::Relaxed) {
-            return Err(ProxyError::Cancelled);
-        }
-        if let Some(status) = child.child.try_wait()? {
-            child.finished = true;
-            if status.success() {
-                return Ok(());
-            }
-            let tail = fs::read_to_string(log.path()).unwrap_or_default();
-            let tail = tail
-                .chars()
-                .rev()
-                .take(2048)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>();
-            return Err(ProxyError::Codec(format!("{status}: {tail}")));
-        }
-        let reason = if !disk_ok(
-            request.store.root(),
-            disk_space,
-            estimated_output_bytes(recipe, manifest.frames.len() as u64)
-                .saturating_sub(fs::metadata(destination).map_or(0, |m| m.len())),
-        )? {
-            Some(PauseReason::LowDisk)
-        } else if (request.control.pause)() {
-            Some(PauseReason::InteractiveWork)
-        } else {
-            None
-        };
-        if reason != last_reason {
-            (request.control.on_pause)(reason);
-            last_reason = reason;
-        }
-        if stopped != reason.is_some() {
-            let signal = if reason.is_some() {
-                libc::SIGSTOP
-            } else {
-                libc::SIGCONT
-            };
-            if unsafe { libc::kill(child.child.id() as i32, signal) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            stopped = reason.is_some();
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
+    crate::generate::run_encoder(
+        request,
+        command,
+        destination,
+        estimated_output_bytes(recipe, manifest.frames.len() as u64),
+        disk_space,
+        None,
+    )
 }
 
 fn probe(ffprobe: &Path, path: &Path) -> Result<Value> {
@@ -1046,7 +948,7 @@ pub(crate) fn generate_sequence(
         depth,
         alpha,
         color,
-        hdr,
+        frames,
     } = frame_facts(&manifest, &request.control)?;
     let recipe = ProxyRecipe {
         sequence: Some(crate::store::SEQUENCE_PIPELINE),
@@ -1077,7 +979,7 @@ pub(crate) fn generate_sequence(
         &manifest,
         &recipe,
         color,
-        hdr,
+        frames,
         destination.path(),
         &staged,
         disk_space,

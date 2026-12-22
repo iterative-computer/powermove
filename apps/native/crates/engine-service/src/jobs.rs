@@ -428,6 +428,9 @@ enum ParentMessage {
     },
     QueueQos { foreground: bool },
     Cancel,
+    /// A still-times job stops after the frame it is drawing and delivers
+    /// the frames drawn by then (a watch cut off keeps what it saw).
+    Finish,
     /// Whether the app's registry answers the questions of
     /// [`ChildMessage::Faces`] `id` with the same faces, or why not.
     Faces {
@@ -768,6 +771,11 @@ impl JobControl {
         // A child that no longer reads its stdin has stopped already.
         let _ = send(&mut *self.input.lock().unwrap(), &ParentMessage::Cancel);
     }
+    /// A still-times job ends early, with the frames it drew (`Finish`).
+    pub fn finish(&self) {
+        self.interactive.wake();
+        let _ = send(&mut *self.input.lock().unwrap(), &ParentMessage::Finish);
+    }
 }
 /// A job's latest status; waiters wake when it changes.
 struct Reported {
@@ -1020,6 +1028,9 @@ impl ExportHandle {
     pub fn cancel(&self) {
         self.control.cancel();
     }
+    pub fn finish(&self) {
+        self.control.finish();
+    }
     /// Cancels this job from another thread.
     pub fn control(&self) -> JobControl {
         self.control.clone()
@@ -1111,6 +1122,8 @@ pub fn run_child() -> Result<()> {
     };
     let mut request = *request;
     let cancel = Arc::new(AtomicBool::new(false));
+    let finish = Arc::new(AtomicBool::new(false));
+    let finishing = finish.clone();
     request.resources.validate()?;
     let (grant, permits) = std::sync::mpsc::channel();
     let queue_qos = Arc::new(AtomicU64::new(0));
@@ -1158,6 +1171,10 @@ pub fn run_child() -> Result<()> {
                     continue;
                 }
                 Ok(ParentMessage::Cancel) => break,
+                Ok(ParentMessage::Finish) => {
+                    finishing.store(true, Ordering::Release);
+                    continue;
+                }
                 Ok(ParentMessage::Start(_)) => "a second export request".to_owned(),
                 Err(e) => e.to_string(),
             };
@@ -1265,10 +1282,12 @@ pub fn run_child() -> Result<()> {
         });
     }
     let worker_cancel = cancel.clone();
+    let worker_finish = finish.clone();
     let done = Finished(finished.clone(), wake);
     let worker = std::thread::spawn(move || -> Result<(PathBuf, Vec<String>)> {
         let _done = done;
         let cancel = worker_cancel;
+        let finish = worker_finish;
         let mut gate = ChildGate::new(permits);
         gate.queue_qos = queue_qos;
         let fill = request.cache;
@@ -1277,10 +1296,7 @@ pub fn run_child() -> Result<()> {
             composition,
             settings,
             ..
-        } = request.spec
-        else {
-            anyhow::bail!("expected export spec");
-        };
+        } = request.spec;
         use pm_protocol::validate::Validate;
         settings.validate().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         ensure!(
@@ -1471,19 +1487,17 @@ pub fn run_child() -> Result<()> {
                 seed: 1,
             };
             let plan = pm_export::render::plan_export_for(&job, &renderer)?;
-            let mut spec = plan.spec.clone();
-            spec.frames = still_times.len() as u64;
-            let sink = FencedSink {
-                inner: pm_export::OutputSink::new(&spec).map_err(|e| anyhow::anyhow!("{e}"))?,
-                fonts: job_fonts.clone(),
-            };
-            let mut pipeline = pm_export::Pipeline::new(spec, sink)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
             let pass = pm_export::render::pass_key(2, job.settings.size);
             let total = still_times.len().max(1);
+            // Drawn first and written after, so a job told to finish early
+            // writes the frames it drew as a shorter sequence.
+            let mut drawn = Vec::with_capacity(still_times.len());
             for (idx, ticks) in still_times.into_iter().enumerate() {
                 if cancel.load(Ordering::Acquire) {
                     anyhow::bail!("cancelled");
+                }
+                if idx > 0 && finish.load(Ordering::Acquire) {
+                    break;
                 }
                 let time = pm_protocol::common::Ticks::new(ticks)?;
                 let read = pm_export::render::render_frame_reusing(
@@ -1498,6 +1512,24 @@ pub fn run_child() -> Result<()> {
                     &cancel,
                 )
                 .map_err(missing_frame)?;
+                drawn.push(read);
+                let _ = emit(status(
+                    &request.job,
+                    JobState::Running,
+                    (idx + 1) as f64 / total as f64,
+                    None,
+                    None,
+                ));
+            }
+            let mut spec = plan.spec.clone();
+            spec.frames = drawn.len() as u64;
+            let sink = FencedSink {
+                inner: pm_export::OutputSink::new(&spec).map_err(|e| anyhow::anyhow!("{e}"))?,
+                fonts: job_fonts.clone(),
+            };
+            let mut pipeline =
+                pm_export::Pipeline::new(spec, sink).map_err(|e| anyhow::anyhow!("{e}"))?;
+            for read in &drawn {
                 let working = pm_export::WorkingFrame {
                     width: read.width,
                     height: read.height,
@@ -1506,13 +1538,6 @@ pub fn run_child() -> Result<()> {
                 pipeline
                     .push_frame(&working)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                let _ = emit(status(
-                    &request.job,
-                    JobState::Running,
-                    (idx + 1) as f64 / total as f64,
-                    None,
-                    None,
-                ));
             }
             let delivered = pipeline
                 .finish_with_cancel(&cancel)

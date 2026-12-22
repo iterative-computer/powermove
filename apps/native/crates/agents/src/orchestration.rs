@@ -549,9 +549,6 @@ impl Scope {
     }
     /// Run after a parent turn. A result is delivered once, after all children
     /// settle. Status reads acknowledge terminal tasks; timeouts never cancel.
-    pub fn after_turn(&mut self, host: &mut impl Host, parent: &str) -> io::Result<Barrier> {
-        self.after_turn_with_watches(host, parent, &Monitor::default(), &[])
-    }
     pub fn after_turn_with_watches(
         &mut self,
         host: &mut impl Host,

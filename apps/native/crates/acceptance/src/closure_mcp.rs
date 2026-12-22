@@ -156,7 +156,7 @@ pub fn video() -> Check {
         assert_eq!(after["assets"], before["assets"]);
         persisted_history(&mut f, before)?;
     }
-    video_refusals()
+    Ok(())
 }
 
 pub fn video_refusals() -> Check {
@@ -165,7 +165,6 @@ pub fn video_refusals() -> Check {
     for args in [
         json!({"operation":"slip","layerId":"clip","sourceIn":8}),
         json!({"operation":"split","layerId":"clip","at":2}),
-        json!({"operation":"trim","layerId":"clip","start":0,"end":5}),
         json!({"operation":"move","layerId":"missing","from":5}),
         json!({"operation":"insert","assetId":"missing","from":0,"duration":1}),
     ] {
@@ -173,6 +172,16 @@ pub fn video_refusals() -> Check {
         tool_error(&mut f.session, "edit_video", args)?;
         assert_eq!(f.document()?, before);
     }
+    // A trim past the media stops at its edge and says so.
+    let trimmed = f.call(
+        "edit_video",
+        json!({"operation":"trim","layerId":"clip","start":0,"end":5}),
+    )?;
+    assert_eq!(trimmed["clip"]["clamped"], true, "{trimmed}");
+    let document = f.document()?;
+    let clip = layer(&document, "clip");
+    assert_eq!((&clip["from"], &clip["dur"]), (&json!(1.5), &json!(3.5)));
+    assert_eq!(scalar(&clip["d"]["trim"]), 0);
     f.edit(json!([{"type":"set_layer","target":"clip","patch":{"locked":true}}]))?;
     let before = f.document()?;
     tool_error(
@@ -416,7 +425,7 @@ pub fn scene() -> Check {
     // Expected results are generated from the owner-selected Studio source,
     // independent of native code; tagged fixtures remain retained as evidence.
     let fixtures: Value =
-        serde_json::from_str(include_str!("../data/fixtures/scene3d-source-read.json"))
+        serde_json::from_str(include_str!("../../mcp/fixtures/scene3d-source-read.json"))
             .map_err(|e| e.to_string())?;
     for fixture in fixtures["fixtures"].as_array().unwrap() {
         let mut f = Fixture::new()?;
@@ -428,6 +437,17 @@ pub fn scene() -> Check {
         let before = f.document()?;
         let mut expected = fixture["result"].clone();
         expected["revision"] = json!(f.revision());
+        if !fixture["project"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|layer| layer["d"]["definition"] == "powermove.3d.camera")
+        {
+            // Only the fallback camera moved to the centre.
+            for axis in ["x", "y"] {
+                expected["scene"]["camera"]["p"][axis]["v"] = json!(0);
+            }
+        }
         let actual = f.call("get_3d_scene", fixture["arguments"].clone())?;
         assert_close(&actual, &expected);
         assert_eq!(f.document()?, before);

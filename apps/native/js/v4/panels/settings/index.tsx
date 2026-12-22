@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import * as UI from "../../src/components";
+import { clockDate, clockTime, daysAgo, hostOffset, type Offset } from "../../src/clock";
 import type { Json, SurfaceEvent } from "../../src/protocol";
 import {
   type ExtensionType,
@@ -13,6 +14,7 @@ import {
   SettingsModel,
   type Extension,
   type ExtensionCategory,
+  type ExtensionVersion,
   type ExtensionFilter,
   type SpeechModel,
 } from "./model";
@@ -111,6 +113,7 @@ const EXPLAINED = new Set([
   "media.backgroundRender",
   "media.backgroundDelay",
   "timeline.skimming",
+  "interface.reduceMotion",
   "speech.onImport",
   "cloud-media",
   "media.proxyCreate",
@@ -217,6 +220,16 @@ function RowControl({
         }}
       />
     );
+    const secondary = row.secondaryAction ? (
+      <Button
+        key={row.secondaryActionLabel}
+        label={row.secondaryActionLabel!}
+        disabled={disabled || !model.services}
+        onClick={() => {
+          void model.perform({ type: "row", id: row.id, action: row.secondaryAction! });
+        }}
+      />
+    ) : null;
     // A download's bar beside its Cancel (Settings › Providers), as a
     // speech model's under Transcription.
     if (row.progress !== undefined)
@@ -225,6 +238,14 @@ function RowControl({
           <UI.ProgressRow label={row.label} value={row.progress ?? undefined} />
           {button}
         </>
+      );
+    // A sign-in waiting on the browser: its page beside Cancel.
+    if (secondary)
+      return (
+        <div metadata={{ settingsLayout: "line" }}>
+          {secondary}
+          {button}
+        </div>
       );
     // A size beside its button (Settings › Storage: 9.3 GB  Delete…).
     if (typeof row.value !== "string") return button;
@@ -348,6 +369,7 @@ function RowCopy({
   );
 }
 function Group({
+  id,
   title,
   symbol,
   muted,
@@ -355,6 +377,8 @@ function Group({
   note,
   children,
 }: {
+  /** Where Settings can be opened scrolled to (settings.section.…). */
+  id?: string;
   title: string;
   symbol?: string;
   muted?: boolean;
@@ -373,7 +397,7 @@ function Group({
     </text>
   );
   return (
-    <div role="group" label={title} metadata={{ settingsLayout: "group" }}>
+    <div id={id} role="group" label={title} metadata={{ settingsLayout: "group" }}>
       {untitled ? null : <div metadata={{ settingsLayout: "headingLine" }}>
         {symbol ? (
           <div metadata={{ settingsLayout: "line" }}>
@@ -631,7 +655,10 @@ function ExtensionRows({
             }}
           >
             {rows.slice(...range).map((item) => {
-              const subtitle = [item.author, item.source].filter(Boolean).join(" · ");
+              // A Store extension says what it does, else who made it.
+              const subtitle = item.store
+                ? item.about || item.author || ""
+                : [item.author, item.source].filter(Boolean).join(" · ");
               const badge = item.name.trim().slice(0, 1).toUpperCase() || "E";
               return (
                 <div
@@ -643,6 +670,7 @@ function ExtensionRows({
                     settingsLayout: "row",
                     extensionBadge: badge,
                     extensionCategory: category,
+                    ...(item.store ? { extensionArt: item.id } : {}),
                   }}
                 >
                   <UI.PushButton
@@ -652,11 +680,18 @@ function ExtensionRows({
                     metadata={{ settingsLayout: "nameButton" }}
                     onClick={() => model.viewExtension(item.id)}
                   />
-                  {item.attention ? (
+                  {item.attention || item.waiting ? (
                     // The status takes the subtitle's line: the row keeps one
-                    // height and its switch stays in the trailing column.
-                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
-                      {item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item)}
+                    // height and its switch stays in the trailing column. A
+                    // wait for the person's OK is no error: it reads as the
+                    // page's status does, quiet, with Allow… on the page.
+                    <text
+                      role="status"
+                      metadata={{ settingsLayout: item.waiting ? "secondary" : "error" }}
+                      style={{ whiteSpace: "nowrap" }}
+                    >
+                      {item.waiting ??
+                        (item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item))}
                     </text>
                   ) : subtitle ? (
                     <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
@@ -726,6 +761,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               extensionBadge: detailBadge,
               extensionCategory: detail.type,
               extensionHero: true,
+              ...(detail.store ? { extensionArt: detail.id } : {}),
             }}
           >
             <RowCopy title={detail.name} detail={detailMeta || undefined} />
@@ -747,16 +783,29 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           </div>
         </Group>
         <Group title="Details">
-          <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
-            <RowCopy title="About" detail={detail.about} />
-          </div>
-          {detail.attention && (
+          {detail.about && (
+            <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
+              <RowCopy title="About" detail={detail.about} />
+            </div>
+          )}
+          {(detail.attention || detail.waiting) && (
             <div role="group" label="Extension status" metadata={{ settingsLayout: "row" }}>
               <RowCopy
                 title="Extension status"
-                detail={detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail)}
+                detail={
+                  detail.waiting ??
+                  (detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail))
+                }
               />
-              {detail.enabled && detail.attention === "error" && (
+              {detail.waiting ? (
+                <Button
+                  label="Allow…"
+                  disabled={!model.services || model.pending.has(detail.id)}
+                  onClick={() => {
+                    void model.perform({ type: "extension.allow", id: detail.id });
+                  }}
+                />
+              ) : detail.enabled && detail.attention === "error" && (
                 <Button
                   label="Reload"
                   disabled={!model.services || model.pending.has(detail.id)}
@@ -804,6 +853,35 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             </div>
           </div>
         </Group>
+        {detail.history && detail.history.length > 0 && (
+          <Group title="History">
+            {detail.history.map((version) => (
+              <div
+                key={version.id}
+                role="group"
+                label={version.summary}
+                metadata={{ settingsLayout: "row" }}
+              >
+                <RowCopy title={version.summary} detail={versionMeta(version)} />
+                {!version.current && !version.deleted && (
+                  <div metadata={{ settingsLayout: "line" }}>
+                    <Button
+                      label="Restore…"
+                      disabled={!model.services || model.pending.has(detail.id)}
+                      onClick={() => {
+                        void model.perform({
+                          type: "extension.restore",
+                          id: detail.id,
+                          version: version.id,
+                        });
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            ))}
+          </Group>
+        )}
         {detail.variables.length > 0 && (
           <Group title="Setup">
             {detail.variables.map((row) => (
@@ -880,7 +958,8 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         </div>
       ) : null}
       {/* Search on its own full-width line, the type beside it; the status
-          filter under them. "Needs attention" appears only while something does. */}
+          filter under them, quiet: the list shows what is there. "Needs Attention"
+          appears only while something does. */}
       <div metadata={{ settingsLayout: "line" }}>
         <UI.TextField
           label="Search mods & extensions"
@@ -912,24 +991,27 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           />
         ) : null}
       </div>
-      <div metadata={{ settingsLayout: "line" }}>
-        <UI.SegmentedControl
-          label="Extension status"
-          value={model.extensionFilter}
-          options={extensionFilters
-            .filter(
-              (filter) =>
-                filter !== "attention" ||
-                counts.attention > 0 ||
-                model.extensionFilter === "attention",
-            )
-            .map((filter) => ({
-              id: filter,
-              label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
-            }))}
-          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
-        />
-      </div>
+      {/* Nothing installed: nothing to filter. */}
+      {counts.all > 0 || model.extensionFilter !== "all" ? (
+        <div metadata={{ settingsLayout: "line" }}>
+          <UI.SegmentedControl
+            label="Extension status"
+            value={model.extensionFilter}
+            options={extensionFilters
+              .filter(
+                (filter) =>
+                  filter !== "attention" ||
+                  counts.attention > 0 ||
+                  model.extensionFilter === "attention",
+              )
+              .map((filter) => ({
+                id: filter,
+                label: extensionFilterLabels[filter],
+              }))}
+            onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
+          />
+        </div>
+      ) : null}
       {/* Interface Mods collapsible disclosure group (matches extension categories) */}
       {showInterfaceModsList ? (() => {
         const modsOpen = model.interfaceModsGroupOpen();
@@ -1032,14 +1114,56 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
     </>
   );
 }
+/** In the order agents are given them (PROJECT MEMORY). */
 const memoryGroups = [
   ["goal", "Goal"],
   ["constraint", "Rules"],
   ["open", "Open Items"],
+  ["fact", "Facts"],
   ["decision", "Decisions"],
-  ["rejected", "Rejected Ideas"],
   ["feedback", "Feedback"],
+  ["rejected", "Rejected Ideas"],
 ] as const;
+/** A version's quiet line: who made it and when, the release it is, and
+ * whether the extension is that version now. */
+export function versionMeta(
+  version: Pick<ExtensionVersion, "author" | "at" | "releases" | "current">,
+  now = Date.now(),
+  offset: Offset = hostOffset,
+): string {
+  return [
+    version.author,
+    noteDate(version.at, now, offset),
+    ...version.releases.map((release) => `Version ${release}`),
+    version.current ? "Current" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+/** When a note was kept: today's by the time, so the one an agent just kept
+ * reads apart from the rest; earlier ones by the date. */
+export function noteDate(updatedAt: unknown, now = Date.now(), offset: Offset = hostOffset): string {
+  if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return "";
+  return daysAgo(updatedAt, now, offset) === 0
+    ? `Today, ${clockTime(updatedAt, { hour: "numeric", minute: "2-digit" }, offset)}`
+    : clockDate(updatedAt, { month: "short", day: "numeric", year: "numeric" }, offset);
+}
+/** A note's quiet line: who kept it and when, resolved, and whether the
+ * turn whose Remembered row opened Settings kept it. */
+export function noteMeta(
+  note: { author: string; resolved: boolean },
+  date: string,
+  keptThisTurn: boolean,
+): string {
+  return [
+    note.author === "user" ? "You" : "Agent",
+    date,
+    note.resolved ? "Resolved" : "",
+    keptThisTurn ? "Kept in this turn" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 function MemoryNotes({ model }: { model: SettingsModel }) {
   const memory = model.publication.memory;
   if (!memory) return null;
@@ -1061,40 +1185,37 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
         >
           <RowCopy
             title="No Notes Yet"
-            detail="When an agent records a goal, rule or decision for this project, it will show up here."
+            detail="When an agent keeps a goal, rule, fact or decision for this project, it will show up here."
           />
         </div>
       </Group>
     );
+  const kept = new Set(memory.keptNotes ?? []);
+  const groups = memoryGroups.map(([kind, title]) => ({
+    kind,
+    title,
+    notes: matches
+      .filter((note) => note.kind === kind)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)),
+  }));
+  // The note the window scrolls to (`scrollTo("kept")`): the first one kept.
+  const first = groups.flatMap((group) => group.notes).find((note) => kept.has(note.id));
   return (
     <>
-      {memoryGroups.map(([kind, title]) => {
-        const notes = matches
-          .filter((note) => note.kind === kind)
-          .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+      {groups.map(({ kind, title, notes }) => {
         if (!notes.length) return null;
         return (
           <Group key={kind} title={title} muted={!memory.enabled}>
             {notes.map((note, index) => {
-              const date =
-                typeof note.updatedAt === "number" &&
-                Number.isFinite(note.updatedAt)
-                  ? new Date(note.updatedAt).toLocaleDateString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      year: "numeric",
-                    })
-                  : "";
-              const meta = `${note.author === "user" ? "You" : "Agent"}${date ? ` · ${date}` : ""}${note.resolved ? " · Resolved" : ""}`;
-              return (
-                <div
-                  key={`${kind}.${index}`}
-                  role="group"
-                  label={note.text}
-                  metadata={{ settingsLayout: "note" }}
-                >
+              const date = noteDate(note.updatedAt);
+              const meta = noteMeta(note, date, kept.has(note.id));
+              const anchor = note === first ? { id: "settings.section.kept" } : {};
+              const copy = (
+                <>
                   <text>{note.text}</text>
-                  {note.why && <text>{note.why}</text>}
+                  {note.why && (
+                    <text metadata={{ settingsLayout: "secondary" }}>{note.why}</text>
+                  )}
                   <text
                     metadata={{
                       settingsLayout: "secondary",
@@ -1103,6 +1224,39 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
                   >
                     {meta}
                   </text>
+                </>
+              );
+              // A note can be forgotten here once the host takes it
+              // (`memory.forget`): a row, its words over its reason, with
+              // Forget at the trailing edge.
+              return memory.forget ? (
+                <div
+                  key={`${kind}.${index}`}
+                  {...anchor}
+                  role="group"
+                  label={note.text}
+                  metadata={{ settingsLayout: "row" }}
+                >
+                  {/* Its words wrap (three lines at most) and Forget keeps its width. */}
+                  <div metadata={{ settingsLayout: "copy", wrapTitle: 3 }}>{copy}</div>
+                  <Button
+                    label="Forget"
+                    accessibilityLabel={`Forget ${note.text}`}
+                    disabled={!model.services}
+                    onClick={() =>
+                      void model.perform({ type: "row", id: "memory.forget", action: note.id })
+                    }
+                  />
+                </div>
+              ) : (
+                <div
+                  key={`${kind}.${index}`}
+                  {...anchor}
+                  role="group"
+                  label={note.text}
+                  metadata={{ settingsLayout: "note" }}
+                >
+                  {copy}
                 </div>
               );
             })}
@@ -1329,30 +1483,30 @@ function Shortcuts({
   );
   return (
     <>
-      {/* The first group's header carries Search Commands; it keeps one key
-       * so the field stays put (and focused) while typing changes which menu
-       * comes first, and it stays when nothing matches so the search can be
-       * cleared. */}
-      {(menus.length || !own ? menus : [null]).map((menu, i) => (
+      {/* Search Commands on its own full-width line, as Mods & Extensions'
+       * search; it stays when nothing matches so the search can be cleared. */}
+      {bindings.commandSearch ? (
+        <div metadata={{ settingsLayout: "line" }}>
+          <UI.TextField
+            label="Search Commands"
+            binding={bindings.commandSearch}
+            value={filter}
+            metadata={{ placeholder: "Search Commands", search: true, settingsLayout: "filterField" }}
+            onInput={(event) => {
+              if (typeof event.value === "string") setFilter(event.value);
+            }}
+          />
+        </div>
+      ) : null}
+      {(menus.length || !own ? menus : [null]).map((menu) => (
         <div
-          key={i === 0 ? "first" : menu!}
+          key={menu ?? "none"}
           role="group"
-          label={menu ?? "Search Commands"}
+          label={menu ?? "No Matching Commands"}
           metadata={{ settingsLayout: "group" }}
         >
           <div metadata={{ settingsLayout: "headingLine" }}>
             <text role="heading">{menu ?? "No Matching Commands"}</text>
-            {i === 0 && bindings.commandSearch ? (
-              <UI.TextField
-                label="Search Commands"
-                binding={bindings.commandSearch}
-                value={filter}
-                metadata={{ placeholder: "Search Commands", search: true }}
-                onInput={(event) => {
-                  if (typeof event.value === "string") setFilter(event.value);
-                }}
-              />
-            ) : null}
           </div>
           {menu === null ? null : (
             <UI.FormGroup label={menu}>
@@ -1497,6 +1651,7 @@ function SectionContent({
       {groups.map((group) => (
         <Group
           key={group}
+          id={section === "project" && group === "Project Memory" ? "settings.section.memory" : undefined}
           title={group}
           note={
             !searching && section === "agents" && group === "MCP Server (External Agent Apps)"
@@ -1593,9 +1748,3 @@ export function SettingsPanel({ model, bindings, window }: SettingsPanelProps) {
     </div>
   );
 }
-/** Mount as a v4 extension in a separate NSWindow; never dock this root. */
-export const settingsExtension = Object.freeze({
-  id: "settings",
-  apiVersion: 4,
-  component: SettingsPanel,
-});

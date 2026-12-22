@@ -48,9 +48,9 @@ fn steady(r: &mut Renderer, v: &Value) -> (Vec<f32>, u64) {
         f
     };
     draw();
-    let scope = pm_perf::Scope::begin();
+    let before = pm_perf::snapshot();
     let f = draw();
-    let buffers = scope.finish().get(pm_perf::Counter::BufferAllocs);
+    let buffers = pm_perf::snapshot().since(&before).get(pm_perf::Counter::BufferAllocs);
     (r.read_rgba(&f).unwrap(), buffers)
 }
 

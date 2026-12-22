@@ -11,10 +11,3 @@ export const packForSale = (env: CloudflareBindings) => priceOf(env) ? { credits
 
 /** The pack's configured price id, if any. */
 export const packPrice = priceOf;
-
-/** Whether a Stripe price is the pack: only its exact configured price id. */
-export function isPackPrice(env: CloudflareBindings, price: { id: string } | string | null | undefined): boolean {
-  const id = typeof price === 'string' ? price : price?.id;
-  const configured = priceOf(env);
-  return configured !== null && id === configured;
-}

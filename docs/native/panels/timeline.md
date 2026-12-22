@@ -1,10 +1,8 @@
 # Timeline panel model
 
-Wave 4 head start. Package `pm-panel-timeline`, at
-`apps/native/crates/panel-timeline`. **Model and headless behavior only; no
-rendered panel or v4 surface registration.** No shipped code is replaced or
-removed. The reference is tag `v1.2.0`, commit
-`07ed5fa17ee640659cb075f9cad1af2095011d60`.
+Package `pm-panel-timeline`, at `apps/native/crates/panel-timeline`: the
+timeline's state and behaviour in plain Rust. File and line citations below are
+in `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`).
 
 ## Boundary and integration
 
@@ -82,7 +80,6 @@ than a success-shaped placeholder. Paths below are relative to
 | Strip crossing snap, release/reverse, incompatible edges, live playhead priority: `extensions/timeline/directional-snap.ts:36–133`; `timeline.ts:3529–3560` | `DirectionalSnap`, weighted ties, sorted target-neighborhood index | Done |
 | Track magnet defaults on; Shift inverts: `extensions/timeline/timeline.ts:703–709`; `track-view.ts:808–894` | Track-mode drag snapping preference and modifier inversion | Done; preference persistence Host |
 | Work handles, whole-range drag, frame minimum, duration extension and cancel: `extensions/timeline/timeline.ts:3138–3173` | Work drag kinds; from-start baseline; one kernel undo entry | Done |
-| Marker frame alignment, duplicate protection, remove by current identity: `extensions/timeline/markers.ts:6–31` | Marker query/add/remove/menu, frame snapping and revision-fenced transactions | Done for ID markers; ID-less legacy marker removal Not done |
 | Strip move, trim, grouped members, live preview, Escape: `extensions/timeline/timeline.ts:3496–3603` | Capture expanded IDs once; exact snapped/negative timing; kernel timed-source trim semantics; cancel selective rollback | Done |
 | Bracket timing, I/O and split/right-segment selection: `extensions/keymap-default/keymap.ts:64–65,137–144`; `extensions/timeline/index.ts:83–115` | Kernel timing/split commands; preserve key composition times, select generated tails | Done |
 | Quick layer offset: `extensions/timeline/timeline.ts:222–246,3064–3108` | Ordered roots, grouped descendants, first anchored, fractional subframe distribution | Done |
@@ -99,7 +96,7 @@ than a success-shaped placeholder. Paths below are relative to
 | Graph handle temporal edit and Option split: `extensions/timeline/timeline.ts:3968–4060`; `extensions/timeline/bezier-drag.ts:20–105` | Kernel handle requests (time/value, side, split), owning key by ID | Done for native numeric handles; complete legacy nonnumeric/unit-handle behavior Not done |
 | Value/velocity/scale sheets; easing presets, hold, copy/delete: `extensions/timeline/timeline.ts:4267–4370` | Key-context scope, native easing/hold/delete, typed numeric drafts; dialog/clipboard requests | Done at request boundary; sheets Host |
 | Lossless copied keys and paste retargeting: `extensions/timeline/timeline.ts:4350–4356,4411` | Clipboard tracks retain complete key objects and composition offsets; explicit-destination paste selects new IDs | Done for explicit destination; automatic cross-effect clipboard retargeting Not done |
-| Track add/paste/clear; ruler/background actions and contributions: `extensions/timeline/timeline.ts:4375–4437` | Semantic checked/enabled menu IDs; stable marker identity; work actions use **playhead**, as tag code does; clipboard payload required | Built-ins Done; async extension menu gather/ordering Host |
+| Track add/paste/clear; ruler/background actions and contributions: `extensions/timeline/timeline.ts:4375–4437` | Semantic checked/enabled menu IDs; work actions use **playhead**, as tag code does; clipboard payload required | Built-ins Done; async extension menu gather/ordering Host |
 | Parent pick/menu; reorder before/inside/after: `extensions/timeline/timeline.ts:3427–3431,3452–3492`; `extensions/timeline/layer-drop.ts:2–17` | Parent IDs, exact block-drop semantics, command-planned world-pose preservation, cycle/lock checks | Done; pickwhip hit testing/menu Host |
 | Visibility, lock, 3D and embedded audio: `extensions/timeline/timeline.ts:3397–3445`; shared layer menu | Kernel switch/content transactions; kernel lock policy retained | Done for unlocked targets; locked-video mute override Not done (kernel lacks typed override) |
 | Text animator timing bands: `extensions/timeline/text-stagger.ts:103–113`; `timeline.ts:3031–3047` | `TextStagger` pure move/stretch arithmetic and existing channel command requests | Done arithmetic; kernel `ta.*` writes currently unsupported, so application Not done |
@@ -127,9 +124,8 @@ packing uses a coordinate range index with suffix-max skylines instead of the
 tag's sibling-pair scan. This is functional/performance-structure evidence, not
 a macOS latency claim.
 
-`tests/tag-oracle.mjs` reads and executes the exact tagged TypeScript helpers
-using test-only Node type stripping; expected output never calls Rust. The
-committed synthetic fixture includes:
+`tests/fixtures/tag-oracle.json` was recorded by running the tagged TypeScript
+helpers; expected output never calls Rust. The synthetic fixture includes:
 
 - 40 track layouts **and 40 move previews**, including overlapping clips,
   preferred tracks, nested/collapsed groups, audio and captions.
@@ -153,66 +149,8 @@ layer** window/track-packing case. Fixture data is generated and synthetic.
 | Plan validated group/timing commands and minimal native ops for exact track/block commits | N3 exact placement; N4 retain all unrelated fields; kernel remains sole writer |
 | Fence preplanned ops by revision/document/origin and refuse relative gesture continuation after a foreign write | N3 no double-applied delta; N4 never discard acknowledged edits; N7 caller lock policy |
 | Return caption/unsupported-command errors and explicit host requests instead of fabricated success | N1 correctness; N4/N6 no silently missing behavior |
-| Keep the shipped timeline and compatibility closure untouched | N4/N6 retained extensions; prune rule: consumers still remain |
-| Isolated Linux manifest and lock remain inside this crate; shared workspace lock untouched | Lane ownership; same production Rust sources/dependencies, no macOS runtime claim |
 | No visual constants, styling, component hierarchy, new copy or hit geometry in the model | design ownership; approved `docs/native/design/language.md` and `pm-design` remain authoritative |
 
-## Verification and handoff
+## Tests
 
-Verified on Linux with Rust **1.96.1**:
-
-| Check | Result |
-|---|---|
-| Timeline tests | 114 passed, 0 failed, 0 ignored |
-| Existing pm-kernel tests | 273 passed, 0 failed, 1 ignored private-profile test; 24 targets |
-| Tag oracle | 40 layouts + 40 moves, 960 crossing + 600 proximity samples, 20 playhead cases |
-| Clippy, all timeline targets, `--no-deps -- -D warnings` | Clean |
-| Rustfmt check | Clean |
-
-For the existing kernel regression run, the new owned crate was temporarily
-moved to scratch outside the workspace glob and restored with an EXIT trap.
-This let the unchanged shared lock run `cd apps/native && cargo test --locked
--p pm-kernel`; no workspace/kernel source or lock was edited. The first run
-needed the existing `v1.3.0` tag fetched for the kernel's library oracle; the
-complete rerun above passed. No private-profile test or real user fixture ran.
-
-Use Rust **1.96.1**, matching `apps/native/rust-toolchain.toml`:
-
-```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove
-cargo +1.96.1 test --locked --manifest-path apps/native/crates/panel-timeline/isolated/Cargo.toml -p pm-panel-timeline
-cargo +1.96.1 clippy --locked --manifest-path apps/native/crates/panel-timeline/isolated/Cargo.toml -p pm-panel-timeline --all-targets --no-deps -- -D warnings
-cargo +1.96.1 fmt --manifest-path apps/native/crates/panel-timeline/isolated/Cargo.toml -- --check
-node apps/native/crates/panel-timeline/tests/tag-oracle.mjs
-```
-
-The shared workspace's existing `crates/*` glob automatically discovers the
-production package. Its owner must add the package to `apps/native/Cargo.lock`
-before `cd apps/native && cargo test --locked -p pm-panel-timeline` can pass.
-The standard command currently refuses the missing lock entry; this lane does
-not edit that unowned file. The isolated manifest tests the exact production
-sources and keeps dependency versions from the existing shared lock.
-
-Remaining cross-lane work: shared-lock integration; kernel captions and
-text-animator channel bodies; same-turn document guard; legacy ID-less marker
-removal; typed locked-video audio override; automatic clipboard retargeting;
-composition-tab service actions; global extension preference storage;
-application MCP/command/surface registration; async extension menu contributions;
-transport/clipboard/import/dialog/graph-view effect consumers. Remaining model
-behavior is explicitly marked Not done above; this is not a complete timeline
-cutover or full behavioral-parity claim.
-
-On macOS verify real input/field-focus/IME routing, physical modifiers and
-Escape/disposal, pointer capture and auto-scroll, native undo/menu integration,
-engine scrub/presentation/audio continuity, project/session switching, global
-preference migration, extension contributions and the retained v1–3 compatibility
-closure. Run matched-device 60/120 Hz latency/large-project tests; Linux model
-and oracle tests do not prove presentation, AppKit, GPUI, Metal or WebKit behavior.
-
-**DESIGN-TODO(opus):** the v4/GPUI adapter must use the approved timeline tokens
-and undergo design review. Geometry, hit targets, wheel-to-time conversion,
-graph pan/zoom mapping, drag activation thresholds, focus/field placement and
-error/notice presentation remain neutral semantic inputs/outputs here. No
-visual output was produced; all later visual output remains provisional until
-design review.
+`cargo test -p pm-panel-timeline` in `apps/native` covers the model.

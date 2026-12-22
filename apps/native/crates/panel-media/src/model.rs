@@ -101,20 +101,7 @@ pub struct ContextMenu {
     pub entries: Vec<MenuEntry>,
     pub effects: Vec<Effect>,
 }
-impl ContextMenu {
-    pub fn submit_effects(&self, host: &mut dyn MediaHost) {
-        for effect in &self.effects {
-            host.submit(HostRequest {
-                owner: self.owner.clone(),
-                effect: effect.clone(),
-            });
-        }
-    }
-}
 
-pub trait MediaHost {
-    fn submit(&mut self, request: HostRequest);
-}
 /// The host checks this owner before acting and before publishing completion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HostRequest {
@@ -181,18 +168,6 @@ pub struct Outcome {
     pub edit: Option<Edit>,
 }
 impl Outcome {
-    /// Enqueue effects with their captured project/document identity.
-    pub fn submit_effects(&self, host: &mut dyn MediaHost) {
-        let Some(owner) = &self.owner else {
-            return;
-        };
-        for effect in &self.effects {
-            host.submit(HostRequest {
-                owner: owner.clone(),
-                effect: effect.clone(),
-            });
-        }
-    }
     pub(crate) fn handled() -> Self {
         Self {
             handled: true,
@@ -243,6 +218,9 @@ pub struct MediaPanel {
     pub preview: Preview,
     pub renaming: Option<ItemId>,
     pub drag: Option<Drag>,
+    /// The last thing dragged, kept past its `DragEnd`: a target in another
+    /// panel hears of the drop after this one has let the drag go.
+    pub last_drag: Option<Drag>,
     pub drop_target: Option<Option<String>>,
     pub(crate) stamp: Option<Stamp>,
     pub(crate) grid_columns: usize,
@@ -361,6 +339,7 @@ impl MediaPanel {
             self.confirmation = None;
             self.renaming = None;
             self.drag = None;
+            self.last_drag = None;
             self.drop_target = None;
             self.drop_depth = 0;
         }

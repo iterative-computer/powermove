@@ -134,7 +134,7 @@ fn sources_equal_three_js() {
         };
         check(
             "vertices",
-            g.vertex_count() as u64 == case["vertices"].as_u64().unwrap(),
+            (g.positions.len() / 3) as u64 == case["vertices"].as_u64().unwrap(),
         );
         check("indexed", g.indexed == case["indexed"].as_bool().unwrap());
         check(

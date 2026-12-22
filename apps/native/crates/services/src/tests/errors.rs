@@ -44,11 +44,17 @@ fn service_validations_expose_codes_for_reviewed_developer_messages() {
             .code,
         Code::InvalidInput
     );
+    struct Keep;
+    impl crate::diagnostics::LogRedactor for Keep {
+        fn redact(&mut self, text: &str) -> String {
+            text.into()
+        }
+    }
     let (_temp, mut storage) = super::test_storage();
     assert_eq!(
         crate::diagnostics::Diagnostics::log(
             &mut storage,
-            &mut crate::diagnostics::OmitText,
+            &mut Keep,
             crate::diagnostics::Level::Error,
             "synthetic",
             &"x".repeat(64 * 1024 + 1),
@@ -67,17 +73,9 @@ fn service_validations_expose_codes_for_reviewed_developer_messages() {
 }
 #[test]
 fn worker_returns_the_original_initialization_and_task_codes() {
-    use std::time::{Duration, Instant};
-    fn wait<T>(pending: crate::worker::Pending<T>) -> ServiceError {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match pending.try_take() {
-                Err(error) => return error,
-                Ok(None) => assert!(Instant::now() < deadline),
-                Ok(Some(_)) => panic!("expected an error"),
-            }
-            std::thread::yield_now();
-        }
+    use std::time::Duration;
+    fn wait<T: std::fmt::Debug>(pending: crate::worker::Pending<T>) -> ServiceError {
+        pending.wait_timeout(Duration::from_secs(3)).unwrap_err()
     }
     let worker = crate::worker::ServiceWorker::<()>::start(|| {
         Err(ServiceError::message(Code::DiskFull, "init diagnostic"))

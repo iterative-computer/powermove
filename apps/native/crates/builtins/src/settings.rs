@@ -11,6 +11,8 @@ use pm_kernel::{
 };
 use serde_json::{Value, json};
 
+const REDUCE_MOTION: &str = "interface.reduceMotion";
+
 /// The shipped composition size presets (v1.2.0 `RESOLUTION_PRESETS`).
 /// Settings ▸ Project ▸ Export defaults: (row id, field, label, detail).
 const EXPORT_ROWS: [(&str, &str, &str, &str); 8] = [
@@ -103,20 +105,12 @@ impl Backend {
         {
             remember["binding"] = fields["account.remember"].clone();
         }
-        let powermove = self
-            .native
-            .agent_link
-            .environment()
-            .is_some_and(|env| env.aero.is_some());
-        if powermove {
-            // Settings › Providers replaces the agent account rows.
-            rows.extend(self.providers_rows());
-            rows.push(notification_row());
-        } else {
-            rows.extend(self.subscription_rows());
-            rows.extend(provider_rows(&self.native.facts["provider"]));
-        }
+        rows.extend(self.providers_rows());
+        rows.push(notification_row());
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
+        let on = self.kernel.state().settings.get("agentUserMcpServers")
+            == Some(&pm_model::Value::Bool(true));
+        rows.push(user_mcp_row(on, &self.native.facts["userMcp"]));
         rows
     }
     /// Settings › Providers: three providers, each for its harness (the
@@ -148,8 +142,21 @@ impl Backend {
                 Some(pm_agents::account::Download::Failed(_))
             )
         };
+        // A sign-in waiting on the browser keeps its page one click away.
+        let sign_in_page = |mut row: Value, status: &pm_agents::account::Status, open: &str| {
+            if status.sign_in_url.is_some() {
+                row["secondaryAction"] = json!(open);
+                row["secondaryActionLabel"] = json!("Open Sign-In Page");
+            }
+            row
+        };
         let mut rows = self.powermove_provider_rows(&row, &action);
         let accounts = self.native.agent_link.accounts();
+        // Signed out, whether the person's own CLI has signed in since.
+        if let Some(accounts) = &accounts {
+            accounts.recheck_import(Provider::Chatgpt);
+            accounts.recheck_import(Provider::Claude);
+        }
         // OpenAI: Sign in with ChatGPT (Codex's sign-in) or an API key, in
         // Codex's own Keychain item.
         const OPENAI: &str = "OpenAI (Codex)";
@@ -178,8 +185,12 @@ impl Backend {
                     let mut r = action(
                         row("openai-key", OPENAI, "API key"),
                         "providers.openai.sign-out",
-                        "Remove",
-                        format!("Added. {both}"),
+                        if status.shared { "Stop Using" } else { "Remove" },
+                        if status.shared {
+                            format!("Added in Codex on this Mac, and shared with it. {both}")
+                        } else {
+                            format!("Added. {both}")
+                        },
                     );
                     // Codex never hands out the key: the sign-in it was
                     // added under stands for it (a new key moves it on).
@@ -191,15 +202,18 @@ impl Backend {
                         .flatten()
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    let detail = if name.is_empty() {
-                        format!("Signed in. {both}")
+                    let who = if name.is_empty() { String::new() } else { format!(" as {name}") };
+                    let detail = if status.shared {
+                        format!("Signed in{who}, shared with Codex on this Mac. {both}")
                     } else {
-                        format!("Signed in as {name}. {both}")
+                        format!("Signed in{who}. {both}")
                     };
+                    // A shared login is let go of, never signed out: that
+                    // would sign Codex out on this Mac too.
                     let mut r = action(
                         row("openai", OPENAI, "Sign in with ChatGPT"),
                         "providers.openai.sign-out",
-                        "Sign Out",
+                        if status.shared { "Stop Using" } else { "Sign Out" },
                         detail,
                     );
                     r["target"] = json!(name);
@@ -212,12 +226,27 @@ impl Backend {
                     ));
                 }
             }
-            Some((State::Connecting, status)) => rows.push(downloading(
+            Some((State::Connecting, status)) => rows.push(sign_in_page(
+                downloading(
+                    action(
+                        row("openai", OPENAI, "Sign in with ChatGPT"),
+                        "providers.openai.cancel",
+                        "Cancel",
+                        status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                    ),
+                    status,
+                ),
+                status,
+                "providers.openai.open-sign-in",
+            )),
+            // A saved sign-in whose Codex is downloading again: its bar and
+            // Cancel, the sign-in untouched.
+            Some((State::Checking, status)) if status.download.is_some() => rows.push(downloading(
                 action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
-                    "providers.openai.sign-out",
+                    "providers.openai.cancel",
                     "Cancel",
-                    status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                    status.detail.clone().unwrap_or_default(),
                 ),
                 status,
             )),
@@ -227,26 +256,49 @@ impl Backend {
                 rows.push(r);
             }
             _ => {
-                let retry = openai.as_ref().is_some_and(failed);
+                // A fault (a saved sign-in whose Codex couldn't come back,
+                // say) is no sign-out: it says what happened beside Try Again.
+                let fault = openai.as_ref().is_some_and(|s| s.state == State::Unavailable);
+                let retry = fault || openai.as_ref().is_some_and(failed);
+                let importable = openai.as_ref().is_some_and(|s| s.importable && !fault);
                 let detail = openai.and_then(|s| s.detail);
                 let detail = match (retry, detail) {
                     (true, Some(d)) => d,
                     (_, None) => format!("Signed out. {both}"),
                     (_, Some(d)) => format!("Signed out. {d}"),
                 };
+                // The person's own Codex is signed in: one click uses it.
+                if importable {
+                    rows.push(action(
+                        row("openai-import", OPENAI, "Use your existing Codex login"),
+                        "providers.openai.import",
+                        "Use Login",
+                        "Codex is signed in on this Mac. Powermove can share its login, so you don’t sign in again.".into(),
+                    ));
+                }
                 rows.push(action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
-                    "providers.openai.sign-in",
+                    // A fault asks Codex again (a saved sign-in's runtime
+                    // comes back); a sign-in that failed starts again.
+                    if fault { "providers.openai.retry" } else { "providers.openai.sign-in" },
                     if retry { "Try Again" } else { "Sign In…" },
                     detail,
                 ));
-                rows.push(action(
-                    row("openai-key", OPENAI, "API key"),
-                    "providers.openai.key",
-                    "Add Key…",
-                    format!("Not added. {both}"),
-                ));
+                // A fault can't say whether a key is saved: only Codex can.
+                if !fault {
+                    rows.push(action(
+                        row("openai-key", OPENAI, "API key"),
+                        "providers.openai.key",
+                        "Add Key…",
+                        format!("Not added. {both}"),
+                    ));
+                }
             }
+        }
+        if let Some(saved) =
+            compatible_connection_row(&self.native.facts["provider"], OPENAI, &row, &action)
+        {
+            rows.push(saved);
         }
         // Anthropic: Claude Code's own sign-in, or an API key it runs on
         // while signed out.
@@ -257,23 +309,33 @@ impl Backend {
             let who = [claude.email.clone(), claude.plan.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let r = match claude.state {
                 State::Connected => {
+                    // What didn't finish (Sign In Again, its models) reads
+                    // after who is signed in.
+                    let detail = claude.detail.as_deref().map_or_else(String::new, |d| format!(" {d}"));
+                    let shared = if claude.shared { ", shared with Claude Code on this Mac" } else { "" };
+                    // A shared login is let go of, never signed out: that
+                    // would sign Claude Code out on this Mac too.
                     let mut r = action(
                         row("claude", ANTHROPIC, "Sign in with Claude"),
                         "providers.claude.sign-out",
-                        "Sign Out",
-                        format!("Signed in as {who}. {terms}"),
+                        if claude.shared { "Stop Using" } else { "Sign Out" },
+                        format!("Signed in as {who}{shared}. {terms}{detail}"),
                     );
                     r["target"] = json!(who);
                     r
                 }
-                State::Connecting => downloading(
-                    action(
-                        row("claude", ANTHROPIC, "Sign in with Claude"),
-                        "providers.claude.sign-out",
-                        "Cancel",
-                        claude.detail.clone().unwrap_or_default(),
+                State::Connecting => sign_in_page(
+                    downloading(
+                        action(
+                            row("claude", ANTHROPIC, "Sign in with Claude"),
+                            "providers.claude.cancel",
+                            "Cancel",
+                            claude.detail.clone().unwrap_or_default(),
+                        ),
+                        &claude,
                     ),
                     &claude,
+                    "providers.claude.open-sign-in",
                 ),
                 State::Disconnected if failed(&claude) => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
@@ -293,21 +355,39 @@ impl Backend {
                         detail,
                     )
                 }
+                State::Checking if claude.download.is_some() => downloading(
+                    action(
+                        row("claude", ANTHROPIC, "Sign in with Claude"),
+                        "providers.claude.cancel",
+                        "Cancel",
+                        claude.detail.clone().unwrap_or_default(),
+                    ),
+                    &claude,
+                ),
                 State::Checking => {
                     let mut r = row("claude", ANTHROPIC, "Sign in with Claude");
                     r["value"] = json!("Checking…");
                     r["detail"] = json!(terms);
                     r
                 }
-                // What went wrong reads under the title, and signing in
-                // again is at hand.
+                // What went wrong reads under the title (never "signed
+                // out": the runtime didn't say so), and Try Again is at hand.
                 State::Unavailable => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
-                    "providers.claude.sign-in",
-                    "Sign In…",
+                    "providers.claude.retry",
+                    "Try Again",
                     format!("{} {terms}", claude.detail.clone().unwrap_or_default()).trim().to_owned(),
                 ),
             };
+            // The person's own Claude Code is signed in: one click uses it.
+            if claude.state == State::Disconnected && claude.importable {
+                rows.push(action(
+                    row("claude-import", ANTHROPIC, "Use your existing Claude Code login"),
+                    "providers.claude.import",
+                    "Use Login",
+                    "Claude Code is signed in on this Mac. Powermove can share its login, so you don’t sign in again.".into(),
+                ));
+            }
             rows.push(r);
             let key = accounts.anthropic();
             let used = "Used by Claude Code while signed out of Claude.";
@@ -420,56 +500,17 @@ impl Backend {
         }
         vec![row]
     }
-    fn subscription_rows(&self) -> Vec<Value> {
-        let aerolite = aerolite_subscription_row(&self.native.facts["cloud"]);
-        let Some(accounts) = self.native.agent_link.accounts() else {
-            return vec![aerolite, notification_row()];
-        };
-        std::iter::once(aerolite)
-            .chain(
-                [(Provider::Chatgpt, "ChatGPT"), (Provider::Claude, "Claude")]
-                    .into_iter()
-                    .map(|(provider, name)| {
-                        let status = accounts.status(provider);
-                        let target = status.email.clone();
-                        let who = [status.email, status.plan]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        let id = format!("account.{}", name.to_lowercase());
-                        // The signed-in account (none while signing in) a press acts on.
-                        let mut row = json!({"id":id,"section":"agents","group":"Subscriptions",
-                            "label":name,"target":target});
-                        let (action, label) = match status.state {
-                            State::Connected => (Some("account.disconnect"), "Sign Out"),
-                            State::Connecting => (Some("account.disconnect"), "Cancel"),
-                            State::Disconnected => (Some("account.connect"), "Sign In…"),
-                            State::Checking | State::Unavailable => (None, ""),
-                        };
-                        match action {
-                            Some(action) => {
-                                row["control"] = json!("action");
-                                row["action"] = json!(action);
-                                row["actionLabel"] = json!(label);
-                                if let Some(detail) = status.detail {
-                                    row["detail"] = json!(detail);
-                                } else if !who.is_empty() {
-                                    row["detail"] = json!(who);
-                                }
-                            }
-                            None => {
-                                row["control"] = json!("status");
-                                let checking = status.state == State::Checking;
-                                let value = status.detail.filter(|_| !checking);
-                                row["value"] = json!(value.as_deref().unwrap_or("Checking…"));
-                            }
-                        }
-                        row
-                    }),
-            )
-            .chain([notification_row()])
-            .collect()
+    /// Settings › General › Interface: this Mac's choice, shown with or
+    /// without a project. Off until turned on.
+    pub(crate) fn interface_rows(&mut self) -> Vec<Value> {
+        let on = self.native.facts["reduceInterfaceMotion"] == true;
+        let mut row = json!({"id":REDUCE_MOTION,"section":"general","group":"Interface",
+            "label":"Reduce Interface Motion","control":"switch","value":on,
+            "detail":"Turn off animations in Powermove’s interface. Your projects and their playback don’t change."});
+        if let Ok(fields) = self.fields(&json!([REDUCE_MOTION])) {
+            row["binding"] = fields[REDUCE_MOTION].clone();
+        }
+        vec![row]
     }
     /// Settings › Media: proxy preferences and storage, from the host's
     /// `mediaSettings` fact (this Mac's, so shown without a project).
@@ -834,7 +875,9 @@ impl Backend {
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == action["id"]))
             .is_some_and(|row| {
-                row["action"] == action["action"] && row["disabled"] != true && row["busy"] != true
+                (row["action"] == action["action"] || row["secondaryAction"] == action["action"])
+                    && row["disabled"] != true
+                    && row["busy"] != true
             });
         let id = action["id"].as_str().unwrap_or_default();
         let target = |revision: u64| {
@@ -847,7 +890,13 @@ impl Backend {
         let now = target(self.native.settings_sequence);
         Ok(offered
             && match seen.and_then(target) {
-                Some(then) => then["action"] == action["action"] && Some(then) == now,
+                Some(then) => {
+                    let offers = |row: &Value| {
+                        row["action"] == action["action"] || row["secondary"] == action["action"]
+                    };
+                    offers(&then)
+                        && now.is_some_and(|now| offers(&now) && now["target"] == then["target"])
+                }
                 None => !destructive(action["action"].as_str().unwrap_or_default()),
             })
     }
@@ -900,6 +949,26 @@ impl Backend {
         }
         let shortcuts = |op: &str, value: &Value| json!({"name": "shortcuts", "args": [{"op": op, "value": value}]});
         match action["type"].as_str() {
+            Some("row") if action["id"] == "memory.forget" => {
+                let id = action["action"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 120)
+                    .ok_or("Missing project note to forget")?;
+                let p = self.published().ok_or("No open project")?;
+                let root = p.snapshot.root().ok_or("Project closed")?;
+                Ok(NativeCommand::Kernel(
+                    Request::new(
+                        self.caller,
+                        pm_kernel::MemoryCall::Mutate {
+                            expected: root.get("memory").map(pm_model::Node::to_value),
+                            operation: pm_model::memory::Operation::Remove { id: id.into() },
+                            now: crate::agent_host::now_ms() as f64,
+                            id: Default::default(),
+                        },
+                    )
+                    .with_document(p.snapshot.doc_id),
+                ))
+            }
             Some("write") if action["id"] == "shortcuts.preset" => {
                 let options = &self.native.facts["shortcuts"]["presets"];
                 if !options
@@ -971,16 +1040,10 @@ impl Backend {
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("row")
-                if matches!(
-                    action["action"].as_str(),
-                    Some("provider.setup" | "provider.disconnect")
-                ) =>
+                if action["action"].as_str().is_some_and(|a| simple_row_command(a).is_some()) =>
             {
-                let name = if action["action"] == "provider.setup" {
-                    "providerSetUp"
-                } else {
-                    "providerDisconnect"
-                };
+                let name = simple_row_command(action["action"].as_str().unwrap_or_default())
+                    .unwrap_or_default();
                 self.native
                     .platform
                     .push(("command".into(), json!({ "name": name })));
@@ -1007,27 +1070,24 @@ impl Backend {
                     .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            Some("write") if action["id"] == "timeline.skimming" => {
-                let on = action["value"]
-                    .as_bool()
-                    .ok_or("Hover to Scrub must be on or off")?;
-                // The row shows the choice at once; the app saves it.
-                std::sync::Arc::make_mut(&mut self.native.facts)["skimming"] = json!(on);
-                let name = if on { "skimmingOn" } else { "skimmingOff" };
-                self.native
-                    .platform
-                    .push(("command".into(), json!({ "name": name })));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("write") if action["id"] == "account.remember" => {
-                let on = action["value"]
-                    .as_bool()
-                    .ok_or("Remember Installs must be on or off")?;
-                let name = if on {
-                    "cloudRememberOn"
-                } else {
-                    "cloudRememberOff"
+            Some("write")
+                if matches!(
+                    action["id"].as_str(),
+                    Some("timeline.skimming" | REDUCE_MOTION | "account.remember")
+                ) =>
+            {
+                let (label, fact_key, on_cmd, off_cmd) = match action["id"].as_str().unwrap_or_default() {
+                    "timeline.skimming" => ("Hover to Scrub", Some("skimming"), "skimmingOn", "skimmingOff"),
+                    REDUCE_MOTION => ("Reduce Interface Motion", Some("reduceInterfaceMotion"), "reduceMotionOn", "reduceMotionOff"),
+                    _ => ("Remember Installs", None, "cloudRememberOn", "cloudRememberOff"),
                 };
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or_else(|| format!("{label} must be on or off"))?;
+                if let Some(key) = fact_key {
+                    std::sync::Arc::make_mut(&mut self.native.facts)[key] = json!(on);
+                }
+                let name = if on { on_cmd } else { off_cmd };
                 self.native
                     .platform
                     .push(("command".into(), json!({ "name": name })));
@@ -1065,29 +1125,6 @@ impl Backend {
                 };
                 store.set_source(source)?;
                 crate::speech::set_note(None);
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("row") if action["action"] == "speech.buy" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({ "name": "cloudSubscribeOffered" })));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            // The secure field and the Keychain are the app's.
-            Some("row")
-                if matches!(
-                    action["action"].as_str(),
-                    Some("speech.cloud.key" | "speech.cloud.key.remove")
-                ) =>
-            {
-                let name = if action["action"] == "speech.cloud.key" {
-                    "providerKey.elevenlabs"
-                } else {
-                    "speechCloudKeyRemove"
-                };
-                self.native
-                    .platform
-                    .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("write") if action["id"] == "speech.language" => {
@@ -1347,45 +1384,6 @@ impl Backend {
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            Some("row") if action["action"] == "about.support" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "contactSupport"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("row") if action["action"] == "about.check-updates" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "checkForUpdates"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            // Settings › Privacy › What We Collect: the public list.
-            Some("row") if action["action"] == "privacy.what-we-collect" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "openTelemetryDocs"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            // The After Effects workspace comes over with the agent, in its panel.
-            Some("row") if action["action"] == "workspace.import" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "bringWorkspace"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("row") if action["action"] == "theme.reset" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "themeReset"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            // Keychain consent belongs to the app: it asks before anything is read.
-            Some("row") if action["action"] == "account.bring-sign-ins" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "bringSignIns"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
             Some("row")
                 if action["action"]
                     .as_str()
@@ -1401,6 +1399,18 @@ impl Backend {
                     "providers.openai.sign-out" => accounts.disconnect(Provider::Chatgpt),
                     "providers.claude.sign-in" => accounts.connect(Provider::Claude),
                     "providers.claude.sign-out" => accounts.disconnect(Provider::Claude),
+                    // Use the person's own CLI login (they chose it here).
+                    "providers.openai.import" => accounts.import(Provider::Chatgpt),
+                    "providers.claude.import" => accounts.import(Provider::Claude),
+                    // Try Again on a fault asks the runtime again: a saved
+                    // sign-in stays saved while its runtime comes back.
+                    "providers.openai.retry" => accounts.refresh(Provider::Chatgpt),
+                    "providers.claude.retry" => accounts.refresh(Provider::Claude),
+                    // Cancel stops the sign-in or download; it signs nobody out.
+                    "providers.openai.cancel" => accounts.cancel(Provider::Chatgpt),
+                    "providers.claude.cancel" => accounts.cancel(Provider::Claude),
+                    "providers.openai.open-sign-in" => accounts.open_sign_in(Provider::Chatgpt)?,
+                    "providers.claude.open-sign-in" => accounts.open_sign_in(Provider::Claude)?,
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {
@@ -1411,25 +1421,6 @@ impl Backend {
                         ));
                     }
                     _ => return Err("Unknown provider action".into()),
-                }
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("row") => {
-                let id = action["id"].as_str().unwrap_or_default();
-                let provider = match id {
-                    "account.chatgpt" => Provider::Chatgpt,
-                    "account.claude" => Provider::Claude,
-                    _ => return Err("Settings service is unavailable for this action".into()),
-                };
-                let accounts = self
-                    .native
-                    .agent_link
-                    .accounts()
-                    .ok_or("Agent accounts are unavailable")?;
-                match action["action"].as_str() {
-                    Some("account.connect") => accounts.connect(provider),
-                    Some("account.disconnect") => accounts.disconnect(provider),
-                    _ => return Err("Unknown account action".into()),
                 }
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
@@ -1453,6 +1444,46 @@ impl Backend {
                 self.native.platform.push((
                     "command".into(),
                     json!({"name": format!("extensionReload.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // History (its versions, read by the app when the page opens)
+            // and Restore… (the app asks first) are the app's.
+            Some("extension.history") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionHistory.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // Allow… (it waits on the person's OK): the app asks first.
+            Some("extension.allow") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionAllow.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("extension.restore") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                let version = action["version"]
+                    .as_str()
+                    .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or("Extension version")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionRestore.{version}.{id}")}),
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
@@ -1508,8 +1539,7 @@ pub(crate) fn destructive_for_test(action: &str) -> bool {
 fn destructive(action: &str) -> bool {
     matches!(
         action,
-        "account.disconnect"
-            | "account.sign-out"
+        "account.sign-out"
             | "account.delete"
             | "provider.disconnect"
             | "agents.remove"
@@ -1517,60 +1547,6 @@ fn destructive(action: &str) -> bool {
             | "providers.claude.sign-out"
             | "providers.anthropic.remove"
     ) || action.starts_with("storage.delete.")
-}
-/// Settings › Agents › Subscriptions: Powermove’s own Aerolite subscription,
-/// alongside ChatGPT and Claude.
-pub(crate) fn aerolite_subscription_row(cloud: &Value) -> Value {
-    let signed_in = cloud["signedIn"] == true;
-    let billing = &cloud["billing"];
-    let mut row = json!({
-        "id": "account.aerolite",
-        "section": "agents",
-        "group": "Subscriptions",
-        "label": "Aerolite",
-        "control": "action",
-        "disabled": cloud["busy"] == true,
-    });
-    if !signed_in {
-        row["action"] = json!("account.sign-in");
-        row["actionLabel"] = json!("Sign In…");
-        if cloud["sessionEnded"] == true {
-            row["detail"] = json!("Your session ended. Sign in again.");
-            row["reading"] = json!(true);
-        } else {
-            row["detail"] = json!("Powermove’s built-in agent, with inference included.");
-        }
-        return row;
-    }
-    let identity = cloud["identity"].as_str().unwrap_or_default();
-    if !identity.is_empty() {
-        row["target"] = json!(identity);
-    }
-    row["action"] = json!("settings.show-account");
-    if billing["state"] == "ready" && billing["subscribed"] == true {
-        let plan = billing["plan"]["name"].as_str().unwrap_or("Aerolite");
-        let remaining = billing["credits"]["remaining"].as_u64();
-        let included = billing["credits"]["included"].as_u64();
-        row["actionLabel"] = json!("Manage…");
-        row["detail"] = json!(match (remaining, included) {
-            _ if billing["status"] == "past_due" => format!("{plan} · Payment failed"),
-            (Some(rem), Some(inc)) if inc > 0 => format!(
-                "{plan} · {} of {} credits left",
-                pm_agents::inference::grouped(rem),
-                pm_agents::inference::grouped(inc),
-            ),
-            _ => format!("{plan} · Active"),
-        });
-    } else if billing["state"] == "ready" && billing["subscribed"] == false {
-        row["actionLabel"] = json!("Get Aerolite");
-        row["detail"] = json!("Your editing agent, with inference included.");
-    } else {
-        row["actionLabel"] = json!("Manage…");
-        if !identity.is_empty() {
-            row["detail"] = json!(identity);
-        }
-    }
-    row
 }
 /// (v1.2.0 SettingsScreen): Sign In… while signed out; the identity with Sign
 /// Out, Remember Installs and Delete Account… while signed in.
@@ -1870,77 +1846,33 @@ fn credits_left(credits: u64) -> String {
     let noun = if credits == 1 { "credit" } else { "credits" };
     format!("{} {noun} left", pm_agents::inference::grouped(credits))
 }
-/// Settings › Agents › API or Local Model, from the app's `provider` fact:
-/// what is connected (never the key), then Set Up… / Change… and Disconnect.
-/// The address, key and model are entered in the app's connection sheet.
-pub(crate) fn provider_rows(provider: &Value) -> Vec<Value> {
-    if !provider.is_object() {
-        return Vec::new();
+/// Settings › Providers: one quiet "Remove connection" row when a migrated
+/// v1 compatible connection (`agent-provider.json`) is present.
+pub(crate) fn compatible_connection_row(
+    provider: &Value,
+    group: &str,
+    row: &dyn Fn(&str, &str, &str) -> Value,
+    action: &dyn Fn(Value, &str, &str, String) -> Value,
+) -> Option<Value> {
+    if provider["connected"] != true {
+        return None;
     }
-    let status = |id: &str, label: &str, value: Value| {
-        json!({"id":format!("account.{id}"),"section":"agents","group":"API or Local Model",
-            "label":label,"control":"status","value":value})
+    let url = provider["url"].as_str().unwrap_or("");
+    let model = provider["model"].as_str().unwrap_or("");
+    let detail = match (model.is_empty(), url.is_empty()) {
+        (false, false) => format!("{model} · {url}"),
+        (false, true) => model.to_owned(),
+        (true, false) => url.to_owned(),
+        (true, true) => "Saved from an earlier version.".to_owned(),
     };
-    let connected = provider["connected"] == true;
-    let text = |key: &str| provider[key].as_str().unwrap_or("").to_owned();
-    let dash = || "—".to_owned();
-    let mut rows = vec![
-        status(
-            "provider",
-            "Connection Type",
-            json!(if connected {
-                text("type")
-            } else {
-                "Not set up".into()
-            }),
-        ),
-        status(
-            "url",
-            "API Base URL",
-            json!(if connected { text("url") } else { dash() }),
-        ),
-        status(
-            "key",
-            "API Key",
-            json!(match (connected, provider["hasKey"] == true) {
-                (true, true) => "Saved in Keychain",
-                (true, false) => "None",
-                _ => "—",
-            }),
-        ),
-        status(
-            "model",
-            "Model Name",
-            json!(if connected { text("model") } else { dash() }),
-        ),
-        status(
-            "vision",
-            "This Model Supports Images",
-            json!(match (connected, provider["vision"] == true) {
-                (true, true) => "Yes",
-                (true, false) => "No",
-                _ => "—",
-            }),
-        ),
-    ];
-    let mut action = json!({"id":"account.status","section":"agents","group":"API or Local Model",
-        "label":"Status","control":"action","action":"provider.setup",
-        "actionLabel":if connected { "Change…" } else { "Set Up…" },"disabled":provider["busy"] == true});
-    action["detail"] = json!(if connected {
-        "Tested and saved."
-    } else {
-        "Use an API, Ollama, or LM Studio."
-    });
-    // The connection a press acts on: its type, address and model.
-    let target = connected.then(|| json!([text("type"), text("url"), text("model")]));
-    action["target"] = json!(target);
-    rows.push(action);
-    if connected {
-        rows.push(json!({"id":"account.disconnect","section":"agents","group":"API or Local Model",
-            "label":"Disconnect","control":"action","action":"provider.disconnect","actionLabel":"Disconnect",
-            "target":target}));
-    }
-    rows
+    let mut out = action(
+        row("compatible", group, "Compatible connection"),
+        "provider.disconnect",
+        "Remove connection",
+        detail,
+    );
+    out["target"] = json!([url, model]);
+    Some(out)
 }
 /// Settings › Agents › Other Agent Apps (main's AgentClientsSettings): one
 /// row per agent app on this Mac with Add Powermove / Remove, then Copy Setup
@@ -2006,6 +1938,46 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
         "detail":"Paste into any app that supports MCP servers, such as Cline, Roo Code or Kiro. It runs on that app’s own plan."}));
     rows
 }
+/// Settings › Agents › Use My MCP Servers: whether Codex and Claude runs also
+/// get the MCP servers set up in those apps (off by default), and how many
+/// each lists.
+pub(crate) fn user_mcp_row(on: bool, found: &Value) -> Value {
+    let from = [("codex", "Codex"), ("claude", "Claude Code")]
+        .into_iter()
+        .filter_map(|(key, app)| {
+            found[key]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .map(|n| format!("{n} from {app}"))
+        })
+        .collect::<Vec<_>>();
+    let found = if !found.is_object() {
+        "The MCP servers you set up in Codex and Claude Code".into()
+    } else if from.is_empty() {
+        "None found in Codex or Claude Code".into()
+    } else {
+        from.join(", ")
+    };
+    json!({"id":"agents.user-mcp","section":"agents","group":"Your MCP Servers",
+        "label":"Use My MCP Servers","control":"switch","value":on,"profileKey":"agentUserMcpServers",
+        "detail":format!("{found}. Agents start them beside Powermove’s tools. One that fails to start is left out until Powermove restarts.")})
+}
+fn simple_row_command(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "provider.disconnect" => "providerDisconnect",
+        "speech.buy" => "cloudSubscribeOffered",
+        "speech.cloud.key" => "providerKey.elevenlabs",
+        "speech.cloud.key.remove" => "speechCloudKeyRemove",
+        "about.support" => "contactSupport",
+        "about.check-updates" => "checkForUpdates",
+        "privacy.what-we-collect" => "openTelemetryDocs",
+        "workspace.import" => "bringWorkspace",
+        "theme.reset" => "themeReset",
+        "account.bring-sign-ins" => "bringSignIns",
+        _ => return None,
+    })
+}
+
 fn number(value: &Value, min: f64, max: f64) -> Result<f64, String> {
     value
         .as_f64()
@@ -2081,9 +2053,11 @@ pub(crate) fn validate_profile(key: &str, value: &Value) -> Result<(), String> {
         "previewMemoryMiB" => value
             .as_f64()
             .is_some_and(|n| [0., 128., 256., 512., 1024., 2048.].contains(&n)),
-        "autoDownloadCloudMedia" | "restoreWindows" | "shareUsageData" | "autoDownloadUpdates" => {
-            value.is_boolean()
-        }
+        "autoDownloadCloudMedia"
+        | "restoreWindows"
+        | "shareUsageData"
+        | "autoDownloadUpdates"
+        | "agentUserMcpServers" => value.is_boolean(),
         _ => false,
     };
     if valid {
@@ -2211,54 +2185,9 @@ mod protected_folders_tests {
 }
 #[cfg(test)]
 mod cloud_tests {
-    use super::{aerolite_subscription_row, cloud_rows};
+    use super::cloud_rows;
     use serde_json::json;
 
-    #[test]
-    fn aerolite_subscription_row_follows_account_and_plan_state() {
-        let out = aerolite_subscription_row(&json!({"signedIn": false}));
-        assert_eq!(out["id"], "account.aerolite");
-        assert_eq!(out["group"], "Subscriptions");
-        assert_eq!(out["label"], "Aerolite");
-        assert_eq!(out["action"], "account.sign-in");
-        assert_eq!(out["actionLabel"], "Sign In…");
-
-        let ended = aerolite_subscription_row(&json!({"signedIn": false, "sessionEnded": true}));
-        assert_eq!(ended["detail"], "Your session ended. Sign in again.");
-
-        let free = aerolite_subscription_row(&json!({
-            "signedIn": true,
-            "identity": "@maker",
-            "billing": { "state": "ready", "subscribed": false }
-        }));
-        assert_eq!(free["action"], "settings.show-account");
-        assert_eq!(free["actionLabel"], "Get Aerolite");
-
-        let active = aerolite_subscription_row(&json!({
-            "signedIn": true,
-            "identity": "@maker",
-            "billing": {
-                "state": "ready",
-                "subscribed": true,
-                "plan": { "id": "aerolite", "name": "Aerolite" },
-                "credits": { "included": 1000, "remaining": 812 }
-            }
-        }));
-        assert_eq!(active["action"], "settings.show-account");
-        assert_eq!(active["actionLabel"], "Manage…");
-        assert_eq!(active["detail"], "Aerolite · 812 of 1,000 credits left");
-        let mut due = json!({"signedIn": true, "billing": {"state": "ready", "subscribed": true,
-            "status": "past_due", "plan": {"name": "Aerolite"}, "credits": {"included": 0, "remaining": 0}}});
-        assert_eq!(
-            aerolite_subscription_row(&due)["detail"],
-            "Aerolite · Payment failed"
-        );
-        due["billing"]["status"] = json!("active");
-        assert_eq!(
-            aerolite_subscription_row(&due)["detail"],
-            "Aerolite · Active"
-        );
-    }
     #[test]
     fn powermove_account_rows_follow_the_session() {
         assert!(cloud_rows(&serde_json::Value::Null).is_empty());
@@ -2541,24 +2470,47 @@ mod cloud_tests {
 }
 #[cfg(test)]
 mod provider_tests {
-    use super::provider_rows;
-    use serde_json::json;
+    use super::compatible_connection_row;
+    use serde_json::{Value, json};
     #[test]
-    fn model_rows_show_the_connection_never_the_key() {
-        let out = provider_rows(&json!({"revision":1,"connected":false}));
-        assert_eq!(out[0]["value"], "Not set up");
-        assert_eq!(out.last().unwrap()["actionLabel"], "Set Up…");
-        let out = provider_rows(&json!({"revision":2,"connected":true,"type":"Ollama",
-            "url":"http://localhost:11434/v1","model":"llama","vision":false,"hasKey":true}));
-        assert_eq!(out[2]["value"], "Saved in Keychain");
-        assert_eq!(out[5]["actionLabel"], "Change…");
-        assert_eq!(out[6]["action"], "provider.disconnect");
-        assert!(!out.iter().any(|r| r.to_string().contains("secret")));
+    fn migrated_compatible_connection_adds_one_quiet_remove_row() {
+        let row = |id: &str, group: &str, label: &str| {
+            json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"})
+        };
+        let action = |mut row: Value, action: &str, label: &str, detail: String| {
+            row["control"] = json!("action");
+            row["action"] = json!(action);
+            row["actionLabel"] = json!(label);
+            row["detail"] = json!(detail);
+            row
+        };
+        assert!(
+            compatible_connection_row(
+                &json!({"revision":1,"connected":false}),
+                "OpenAI (Codex)",
+                &row,
+                &action
+            )
+            .is_none()
+        );
+        let out = compatible_connection_row(
+            &json!({"revision":2,"connected":true,"url":"http://localhost:11434/v1","model":"llama"}),
+            "OpenAI (Codex)",
+            &row,
+            &action,
+        )
+        .unwrap();
+        assert_eq!(out["id"], "providers.compatible");
+        assert_eq!(out["section"], "providers");
+        assert_eq!(out["action"], "provider.disconnect");
+        assert_eq!(out["actionLabel"], "Remove connection");
+        assert_eq!(out["detail"], "llama · http://localhost:11434/v1");
+        assert_eq!(out["target"], json!(["http://localhost:11434/v1", "llama"]));
     }
 }
 #[cfg(test)]
 mod agent_client_tests {
-    use super::agent_client_rows;
+    use super::{agent_client_rows, user_mcp_row, validate_profile};
     use serde_json::json;
     #[test]
     fn agent_app_rows_offer_add_remove_and_copy_setup() {
@@ -2576,6 +2528,36 @@ mod agent_client_tests {
         assert_eq!(rows[1]["detail"], "Quit and reopen Claude to use it.");
         assert_eq!(rows[2]["value"], "Added");
         assert_eq!(rows[3]["action"], "agents.copy");
+    }
+    #[test]
+    fn your_mcp_servers_row_is_a_profile_switch_naming_what_it_found() {
+        let row = user_mcp_row(false, &json!({"codex":3,"claude":1}));
+        assert_eq!(row["control"], "switch");
+        assert_eq!(row["value"], false);
+        assert_eq!(row["profileKey"], "agentUserMcpServers");
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("3 from Codex, 1 from Claude Code. ")
+        );
+        let row = user_mcp_row(true, &json!({"codex":0,"claude":2}));
+        assert_eq!(row["value"], true);
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("2 from Claude Code. ")
+        );
+        let row = user_mcp_row(false, &json!({"codex":0,"claude":0}));
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("None found in Codex or Claude Code. ")
+        );
+        assert!(validate_profile("agentUserMcpServers", &json!(true)).is_ok());
+        assert!(validate_profile("agentUserMcpServers", &json!("on")).is_err());
     }
     #[test]
     fn agent_app_rows_surface_errors_visibly() {

@@ -33,7 +33,7 @@ pub const SNAPPING_SETTING: &str = "timelineSnapping";
 pub use interaction::*;
 pub use marquee::*;
 pub use reveal::{Disclosure, PropertyFacts, RevealState, RevealTarget};
-pub use snapshot::{Channel, Key, Layer, Marker, Row, RowId, TimelineIndex, Transition, Window};
+pub use snapshot::{Channel, Key, Layer, Row, RowId, TimelineIndex, Transition, Window};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1226,34 +1226,6 @@ impl TimelineModel {
             .into_iter()
             .map(|(l, _, k)| (l.id.clone(), k.id.clone()))
             .collect()
-    }
-
-    /// Semantic marquee: caller supplies intersected IDs after hit testing. Never seeks.
-    pub fn marquee(&mut self, layers: Vec<String>, keys: Vec<String>, additive: bool) -> Vec<Call> {
-        self.key_selection_active = !keys.is_empty();
-        let mut selected_keys = if additive {
-            self.selection.keys().to_vec()
-        } else {
-            Vec::new()
-        };
-        for key in unique_ids(keys) {
-            if additive && selected_keys.contains(&key) {
-                selected_keys.retain(|id| id != &key);
-            } else if !selected_keys.contains(&key) {
-                selected_keys.push(key);
-            }
-        }
-        vec![
-            SelectionCall::Batch(vec![
-                SelectionCall::Layers {
-                    ids: layers,
-                    add: additive,
-                },
-                SelectionCall::Keys(selected_keys),
-            ])
-            .user()
-            .into(),
-        ]
     }
 
     pub fn property_visible(&self, layer: &str, channel: &Channel) -> bool {

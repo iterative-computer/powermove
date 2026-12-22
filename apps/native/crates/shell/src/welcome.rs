@@ -357,25 +357,8 @@ impl Frame {
     }
 }
 
-/// v1.2.0's scene: duration in seconds and 1920 × 1080 stage.
+/// v1.2.0's scene, in seconds, on its 1920 × 1080 stage.
 pub const ANIMATION_SECONDS: f64 = 9.766666666666667;
-const STAGE: [f64; 2] = [1920., 1080.];
-
-/// The Powermove mark: anchors with incoming and outgoing tangents, centred.
-pub const MARK: [[f64; 6]; 12] = [
-    [-37.1115, 48.544, 21.9931, -6.7673, 0., 0.],
-    [-65.30264, 57.218, 0., 0., -3.92762, 1.208],
-    [-69.38743, 50.648, -2.8211, 2.988, 0., 0.],
-    [-42.2946, 21.9531, 0., 0., 14.7007, -15.5703],
-    [-12.4301, -33.6651, -4.8582, 20.8553, 0., 0.],
-    [-7.4817, -54.90751, 0., 0., 0.9693, -4.16062],
-    [0.3251, -54.83898, -0.8961, -4.17699, 0., 0.],
-    [3.6448, -39.3633, 0., 0., 5.2402, 24.4279],
-    [39.924, 24.2092, -18.366, -16.9375, 0., 0.],
-    [68.329, 50.405, 0., 0., 3.089, 2.849],
-    [64.539, 57.198, 4.047, 1.132, 0., 0.],
-    [30.516, 47.677, 0., 0., -22.1595, -6.2013],
-];
 
 #[derive(Clone, Copy)]
 struct Key {
@@ -489,17 +472,6 @@ pub fn mark_at(t: f64) -> Option<MarkState> {
         }
     })
 }
-/// Stage to window: scaled to fit, centred and clipped by the content area.
-pub fn fit_stage(window: [f64; 2]) -> (f64, [f64; 2]) {
-    let scale = (window[0] / STAGE[0]).min(window[1] / STAGE[1]);
-    (
-        scale,
-        [
-            (window[0] - STAGE[0] * scale) / 2.,
-            (window[1] - STAGE[1] * scale) / 2.,
-        ],
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -533,13 +505,6 @@ mod tests {
             last = scale;
         }
         assert!((last - 1.67152).abs() < 1e-3);
-    }
-    #[test]
-    fn the_stage_fits_the_window_and_stays_centred() {
-        let (scale, origin) = fit_stage([900., 640.]);
-        assert!((scale - 900. / 1920.).abs() < 1e-9);
-        assert_eq!(origin[0], 0.);
-        assert!((origin[1] - (640. - 1080. * scale) / 2.).abs() < 1e-9);
     }
     #[test]
     fn return_never_activates_a_disabled_default() {

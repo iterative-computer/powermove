@@ -1,7 +1,6 @@
 //! Robustness of the translation pipeline against untrusted GLSL (plan
 //! section 11: "Store GLSL is untrusted input: the pipeline is fuzzed and
-//! resource-limited"). Ported from spike S3 (`docs/engine/spikes/S3.md`,
-//! "Fuzzing and compile parity").
+//! resource-limited").
 //!
 //! Two inputs:
 //!

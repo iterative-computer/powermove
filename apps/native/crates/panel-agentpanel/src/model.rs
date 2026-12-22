@@ -91,6 +91,9 @@ pub struct Session {
     pub run: Option<Run>,
     pub(crate) starting: bool,
     last_run: Option<String>,
+    /// The run admitted before `last_run`: the one whose session the latest
+    /// may continue, whether or not it left a row in the thread.
+    previous_run: Option<String>,
     /// An unacknowledged completion: true for failure; session-local only.
     toolbar_notice: Option<bool>,
     settings_dirty: bool,
@@ -112,6 +115,9 @@ pub struct Session {
     pub archiving: bool,
     pub activity: String,
     pub progress: Vec<String>,
+    /// Since when the live turn's provider has been silent, while the panel
+    /// offers Keep Waiting and Restart Turn (a `stall` trace).
+    pub stalled: Option<u64>,
     pub plan: Option<Value>,
     pub result: Option<Value>,
     result_message: Option<String>,
@@ -122,8 +128,33 @@ pub struct Session {
     pub disclosures: HashMap<String, bool>,
     pub(crate) questions: HashMap<String, QuestionDraft>,
     pub(crate) next_message: u64,
+    /// The live direction last sent: its message, the trace row its sending
+    /// sealed, and the trace as it was, for a refusal to take up again.
+    steered: Option<Steered>,
+}
+#[derive(Clone, Debug)]
+struct Steered {
+    message: String,
+    row: String,
+    trace: Trace,
 }
 impl Session {
+    /// The run admitted before `current`, the thread's latest, even one
+    /// that left no row (a reply only, or a stop before its first step);
+    /// for a thread saved before that was kept, the latest run before
+    /// `current` that left a message in the thread.
+    pub fn previous_run(&self, current: &str) -> Option<&str> {
+        if self.last_run.as_deref() == Some(current)
+            && let Some(previous) = self.previous_run.as_deref()
+        {
+            return Some(previous);
+        }
+        self.conversation
+            .values()
+            .filter_map(|message| message["runId"].as_str())
+            .filter(|run| *run != current)
+            .last()
+    }
     /// The thread's latest run, live or finished.
     pub fn last_run(&self) -> Option<&str> {
         self.run
@@ -194,6 +225,7 @@ impl Session {
             starting: false,
             toolbar_notice: None,
             last_run: v["lastRunId"].as_str().map(str::to_owned),
+            previous_run: v["previousRunId"].as_str().map(str::to_owned),
             settings_dirty: false,
             access_dirty: false,
             provider_unset: v["provider"].as_str().is_none(),
@@ -211,6 +243,7 @@ impl Session {
             archiving: false,
             activity: String::new(),
             progress: vec![],
+            stalled: None,
             plan: None,
             result: None,
             result_message: None,
@@ -221,6 +254,7 @@ impl Session {
             disclosures: HashMap::new(),
             questions: HashMap::new(),
             next_message: messages.len() as u64,
+            steered: None,
         };
         s.trace.seal(v["updatedAt"].as_u64().unwrap_or_default())?;
         s.trace.close_held_questions()?;
@@ -336,7 +370,12 @@ impl Session {
                 Some(json!({
                     "id": id,
                     "text": row.value["text"].as_str().unwrap_or_default(),
-                    "attachments": row.value["attachments"].as_array().map_or(0, Vec::len),
+                    "attachments": row.value["attachments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(crate::v4::attachment_card)
+                        .collect::<Vec<_>>(),
                     "editing": self.editing.as_deref() == Some(id.as_str()),
                 }))
             })
@@ -356,11 +395,13 @@ impl Session {
             }) || live_group
         })
     }
-    fn archive_trace(&mut self, now: u64, steering: bool) -> Result<()> {
+    fn archive_trace(&mut self, now: u64, steering: bool) -> Result<Option<String>> {
         self.trace.seal(now)?;
         if !steering {
             self.trace.close_held_questions()?;
+            self.steered = None;
         }
+        let mut archived_row = None;
         if !self.trace.rows.is_empty() {
             let duration = self.run.as_ref().map(|r| now.saturating_sub(r.started_at));
             let live_quotes = self.draft.citations().iter().any(|q| {
@@ -400,8 +441,36 @@ impl Session {
                 }
                 self.draft.set_citations(quotes)?;
             }
+            // Step ids run on across a run's checkpoints: a refused
+            // direction's steps rejoin those streamed since without a clash.
+            let serial = self.trace.serial;
             self.trace = Trace::default();
+            if steering {
+                self.trace.serial = serial;
+            }
+            archived_row = Some(archived);
         }
+        Ok(archived_row)
+    }
+    /// A live direction the run refused: the checkpoint its sending sealed
+    /// leaves the thread, and the run's steps read on unbroken, a thought or
+    /// reply it cut mid-sentence whole again.
+    fn rejoin_steered(&mut self, message: &str, now: u64) -> Result<()> {
+        let Some(steered) = self.steered.take_if(|s| s.message == message) else {
+            return Ok(());
+        };
+        let before = self
+            .conversation
+            .position(message)
+            .and_then(|at| at.checked_sub(1))
+            .and_then(|at| self.conversation.at(at));
+        if before.is_none_or(|row| row.id != steered.row) {
+            return Ok(());
+        }
+        let row = self.conversation.remove(&steered.row)?;
+        let steps = row.value["steps"].as_array().cloned().unwrap_or_default();
+        let live = std::mem::take(&mut self.trace);
+        self.trace = steered.trace.rejoin(&steps, live, now)?;
         Ok(())
     }
     fn archive_result(&mut self) -> Result<()> {
@@ -489,6 +558,10 @@ pub enum EffectKind {
     },
     Queued,
     Stop,
+    /// The person's answer to a stalled turn: keep waiting, or restart it.
+    ResolveStall {
+        restart: bool,
+    },
     Answer {
         question: String,
         request_id: Option<String>,
@@ -529,6 +602,8 @@ pub enum EffectKind {
 pub enum SettingsPage {
     Providers,
     Account,
+    /// Settings › Project, at the project's memory notes.
+    Memory,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellAction {
@@ -542,9 +617,6 @@ pub enum ShellAction {
     CommitDrag {
         dock: Option<String>,
     },
-    OpenGlobal,
-    ImportWorkspace,
-    RepairExtension(String),
 }
 #[derive(Clone, Debug)]
 pub(crate) struct ComposerSubmission {
@@ -644,11 +716,25 @@ impl Panel {
                     record["nativeInterruptedRuns"].as_array_mut()
                         .ok_or_else(|| io::Error::other("Unknown interrupted-run archive shape"))?.push(previous);
                     record["lastRunStatus"] = json!("interrupted");
-                    for row in record["conversation"].as_array_mut().into_iter().flatten() {
+                    // A direction saved before it went in is one a recovery
+                    // asks again (`steer_live`): its row reads as sent.
+                    let carried = record["nativeRunRequest"]["directions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|direction| direction["message"].as_str().map(str::to_owned))
+                        .collect::<std::collections::HashSet<_>>();
+                    for (index, row) in record["conversation"].as_array_mut().into_iter().flatten().enumerate() {
                         if row["delivery"] == "steering" {
-                            // The old provider may have accepted it before shutdown.
-                            // Keep its text visible without sending it a second time.
-                            row["delivery"] = json!("failed");
+                            if carried.contains(&format!("message-{index}"))
+                                && let Some(row) = row.as_object_mut()
+                            {
+                                row.remove("delivery");
+                            } else {
+                                // The old provider may have accepted it before shutdown.
+                                // Keep its text visible without sending it a second time.
+                                row["delivery"] = json!("failed");
+                            }
                         }
                     }
                 }
@@ -762,6 +848,7 @@ impl Panel {
         let conversation = s.conversation.values().cloned().collect::<Vec<_>>();
         let trace = s.trace.rows.values().cloned().collect::<Vec<_>>();
         let run = s.run.as_ref().map(|r| r.id.clone());
+        let previous_run = s.previous_run.clone();
         let admitted_request = s.admitted_request.clone();
         let settings = s.settings.clone();
         let settings_dirty = s.settings_dirty;
@@ -806,6 +893,9 @@ impl Panel {
         if let Some(run) = run {
             record["lastRunId"] = json!(run);
             record["lastRunStatus"] = json!("running");
+        }
+        if previous_run.is_some() {
+            record["previousRunId"] = json!(previous_run);
         }
         // Provider title generation is shared with pm-agents, not invented copy.
         if !conversation.is_empty()
@@ -1419,9 +1509,12 @@ impl Panel {
         }
         // Archive steering checkpoints before the next user turn, retaining all
         // reasoning and work. Tool updates can still find archived step ids.
-        if steer || session.recovery.is_some() {
-            session.archive_trace(now, steer)?;
-        }
+        let unsealed = steer.then(|| session.trace.clone());
+        let checkpoint = if steer || session.recovery.is_some() {
+            session.archive_trace(now, steer)?
+        } else {
+            None
+        };
         let citations = session.draft.citations().to_vec();
         let provider_text = pm_agents::citations::context(&text, &citations);
         let row = json!({"role":"user","text":typed,"citations":citations,"attachments":placed,"steering":steer});
@@ -1432,6 +1525,25 @@ impl Panel {
         } else {
             session.append(row)?
         };
+        // A live direction whose words quote the checkpoint stays after it.
+        session.steered = unsealed.zip(checkpoint).and_then(|(trace, row)| {
+            let quoted = session.conversation.get(&message).is_some_and(|m| {
+                m.value["citations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|q| {
+                        q["messageId"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with(&format!("history:{row}/")))
+                    })
+            });
+            (!quoted).then(|| Steered {
+                message: message.clone(),
+                row,
+                trace,
+            })
+        });
         session.archive_result()?;
         session.draft.clear_after_send();
         session.plan = None;
@@ -1441,7 +1553,9 @@ impl Panel {
             session.recovery = None;
             session.admitted_request = None;
             session.resume_request = None;
-            session.last_run = Some(run_id.into());
+            if session.last_run.as_deref() != Some(run_id) {
+                session.previous_run = session.last_run.replace(run_id.into());
+            }
             session.run = Some(Run {
                 id: run_id.into(),
                 request_id: request_id.into(),
@@ -1450,12 +1564,15 @@ impl Panel {
                 stopping: false,
             });
             session.progress.clear();
+            session.stalled = None;
         }
         session.phase = Phase::Running;
         let settings = session.settings.clone();
+        let previous_run = session.previous_run.clone();
         let record = self.archive.thread_mut(id).ok_or(Error::Stale)?;
         record["updatedAt"] = json!(now);
         if !steer {
+            record["previousRunId"] = json!(previous_run);
             record["lastRunId"] = json!(run_id);
             record["lastRunStatus"] = json!("running");
         }
@@ -1519,6 +1636,36 @@ impl Panel {
             draft.set_citations(citations.clone())?;
         }
         Ok(draft)
+    }
+    /// Send Again: a message the run refused goes again whole, its words,
+    /// attachments and citations, through an empty composer.
+    pub fn restore_refused(&mut self, id: &str, message: &str) -> Result<()> {
+        let session = self.session(id)?;
+        let row = session.conversation.get(message).ok_or(Error::Stale)?;
+        if row.value["role"] != "user" || row.value["delivery"] != "failed" {
+            return Err(Error::Stale);
+        }
+        if session.editing.is_some()
+            || !session.draft.text().is_empty()
+            || session.draft.sendable()
+            || !session.draft.citations().is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        let mut draft = self.queued_draft(id, message)?;
+        let end = draft.text().encode_utf16().count();
+        draft.select_text(end..end)?;
+        self.session_mut(id)?.draft = draft;
+        Ok(())
+    }
+    /// The refused message Send Again sent: it reads as sent again, offers
+    /// it no more, and stays out of the thread's history (its copy is in).
+    pub fn mark_resent(&mut self, id: &str, message: &str, now: u64) -> Result<()> {
+        self.session_mut(id)?
+            .conversation
+            .update(message, |row| row["delivery"] = json!("resent"))?;
+        self.defer_save(now);
+        Ok(())
     }
     /// Take a queued message back before it is sent.
     pub fn remove_queued(&mut self, id: &str, message: &str, now: u64) -> Result<()> {
@@ -1627,9 +1774,6 @@ impl Panel {
         Ok(effect)
     }
 
-    pub fn queued_thread(&self, available: impl Fn(Provider) -> bool) -> Option<String> {
-        self.queued_thread_with(|settings| available(settings.provider))
-    }
     /// The next thread whose queued messages may go out, as `ready` judges
     /// its settings (its harness, and the model it would run on).
     pub fn queued_thread_with(&self, ready: impl Fn(&Settings) -> bool) -> Option<String> {
@@ -1703,11 +1847,13 @@ impl Panel {
         self.track_live_direction(effect)
     }
 
-    pub(crate) fn provider_started(&mut self, effect: &Effect, now: u64) -> Result<()> {
+    /// The provider took the run. Its clock keeps counting from the send: the
+    /// pill, "Worked for" and "You stopped after" all read the one turn clock
+    /// the person started when they pressed Send, slow start included.
+    pub(crate) fn provider_started(&mut self, effect: &Effect, _now: u64) -> Result<()> {
         let session = self.session_mut(&effect.target.thread)?;
         if session.starting {
-            let run = session.run.as_mut().ok_or(Error::Stale)?;
-            run.started_at = now;
+            session.run.as_ref().ok_or(Error::Stale)?;
             session.starting = false;
         }
         Ok(())
@@ -1727,9 +1873,10 @@ impl Panel {
         Ok(())
     }
 
-    pub(crate) fn queue_direction(&mut self, effect: &Effect) -> Result<()> {
+    pub(crate) fn queue_direction(&mut self, effect: &Effect, now: u64) -> Result<()> {
         let message = effect.message.as_ref().ok_or(Error::Stale)?;
         let session = self.session_mut(&effect.target.thread)?;
+        session.rejoin_steered(message, now)?;
         session.conversation.update(message, |row| {
             row["delivery"] = json!("queued");
             row["steering"] = json!(false);
@@ -1747,13 +1894,13 @@ impl Panel {
 
     pub fn settle_direction(&mut self, effect: &Effect, now: u64) -> Result<()> {
         let message = effect.message_id().ok_or(Error::Stale)?;
-        self.session_mut(&effect.target.thread)?
-            .conversation
-            .update(message, |row| {
-                if let Some(row) = row.as_object_mut() {
-                    row.remove("delivery");
-                }
-            })?;
+        let session = self.session_mut(&effect.target.thread)?;
+        session.steered.take_if(|s| s.message == message);
+        session.conversation.update(message, |row| {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("delivery");
+            }
+        })?;
         self.defer_save(now);
         Ok(())
     }
@@ -1844,6 +1991,10 @@ impl Panel {
             return Err(Error::Invalid("stream sequence gap"));
         }
         match update {
+            Update::Trace(event) if event["kind"] == "stall" => {
+                s.stalled = (event["stalled"] == true)
+                    .then(|| now.saturating_sub(event["silentMs"].as_u64().unwrap_or(0)));
+            }
             Update::Trace(mut event) => {
                 if event["kind"] == "question"
                     && event["transport"] == "reply"
@@ -1930,11 +2081,19 @@ impl Panel {
                 // so escaping and hidden placement metadata cannot duplicate it.
                 let text = if error { text } else { pm_agents::launch::reply_text(&text) };
                 let reply = crate::placement::split(&text, false).text;
-                let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-                let streamed = flat(&s.trace.settled_answers().collect::<Vec<_>>().join(" "));
-                let final_answer = flat(&reply);
-                let spoke = !final_answer.is_empty() && streamed.contains(&final_answer)
-                    || text.trim().is_empty() && !streamed.is_empty();
+                let streamed = s.trace.settled_answers().any(|t| !t.trim().is_empty());
+                // The run's own answer is the turn's reply, wherever it streamed:
+                // a status after it, or a note before it, is part of the work.
+                // An answer no row says whole is a message of its own.
+                let replied = if error {
+                    vec![]
+                } else {
+                    s.trace.reply_rows(&reply)
+                };
+                for row in &replied {
+                    s.trace.rows.update(row, |v| v["reply"] = json!(true))?;
+                }
+                let spoke = !replied.is_empty() || text.trim().is_empty() && streamed;
                 s.archive_trace(now, false)?;
                 let held: Vec<_> = s
                     .conversation
@@ -1969,6 +2128,7 @@ impl Panel {
                 s.run = None;
                 s.starting = false;
                 s.activity.clear();
+                s.stalled = None;
                 s.phase = if s.plan.is_some() {
                     Phase::Preview
                 } else if s.result.is_some() {
@@ -2030,6 +2190,15 @@ impl Panel {
         self.pending.insert(effect.id, Pending::Stop(target));
         Ok(effect)
     }
+    /// Keep Waiting or Restart Turn on a live turn whose provider went quiet.
+    pub fn resolve_stall(&mut self, id: &str, restart: bool) -> Result<Effect> {
+        let target = self.target(id)?;
+        let s = self.sessions.get_mut(id).expect("validated");
+        if s.run.as_ref().is_none_or(|r| r.stopping) || s.stalled.take().is_none() {
+            return Err(Error::Stale);
+        }
+        Ok(self.effect(target, EffectKind::ResolveStall { restart }))
+    }
     pub fn choose_answer(
         &mut self,
         thread: &str,
@@ -2069,14 +2238,6 @@ impl Panel {
             .entry(step.into())
             .or_default()
             .type_answer(&value, question, text)
-    }
-    pub fn answer(&mut self, thread: &str, step: &str, skip: bool) -> Result<Effect> {
-        let now = self
-            .archive
-            .thread(thread)
-            .and_then(|v| v["updatedAt"].as_u64())
-            .unwrap_or_default();
-        self.answer_at(thread, step, skip, now)
     }
     pub fn answer_at(&mut self, thread: &str, step: &str, skip: bool, now: u64) -> Result<Effect> {
         let s = self.session(thread)?;
@@ -2678,51 +2839,6 @@ impl Panel {
         }
         Ok(effect)
     }
-    /// Retry refers to a stable message id, never a mutable rendered index.
-    pub fn retry(
-        &mut self,
-        thread: &str,
-        message: Option<&str>,
-        continue_with_project: bool,
-    ) -> Result<Effect> {
-        let target = self.target(thread)?;
-        let s = self.session(thread)?;
-        if s.run.is_some() {
-            return Err(Error::Busy);
-        }
-        let end = if let Some(id) = message {
-            let row = s
-                .conversation
-                .get(id)
-                .ok_or_else(|| Error::UnknownId(id.into()))?;
-            if continue_with_project && row.value["requiresProject"] != true {
-                return Err(Error::Invalid("project continuation"));
-            }
-            s.conversation
-                .page(0..s.conversation.len())
-                .iter()
-                .position(|r| r.id == id)
-                .expect("found")
-        } else {
-            s.conversation.len()
-        };
-        let user = s
-            .conversation
-            .page(0..end)
-            .iter()
-            .rev()
-            .find(|r| r.value["role"] == "user")
-            .ok_or(Error::Invalid("retry has no user turn"))?
-            .id
-            .clone();
-        Ok(self.effect(
-            target,
-            EffectKind::Retry {
-                message: user,
-                continue_with_project,
-            },
-        ))
-    }
     pub fn host_settings(&mut self, thread: &str, page: SettingsPage) -> Result<Effect> {
         let target = self.target(thread)?;
         Ok(self.effect(target, EffectKind::OpenSettings(page)))
@@ -2751,7 +2867,7 @@ impl Panel {
     pub fn inspect(&self, thread: &str) -> Result<Value> {
         let s = self.session(thread)?;
         Ok(
-            json!({"projectId":self.project,"threadId":thread,"phase":format!("{:?}",s.phase).to_lowercase(),"runId":s.run.as_ref().map(|r|&r.id),"messageCount":s.conversation.len(),"liveRowCount":s.trace.rows.len(),"backgroundRuns":self.background_runs(),"sendable":s.draft.sendable(),"composerDisabled":s.composer_disabled(),"applying":s.applying,"archiving":s.archiving,"stopError":s.stop_error,"saveError":self.save_error,"attachments":s.draft.attachments().map(|a|json!({"id":a.id(),"name":a.name(),"type":a.record()["type"],"payloadAvailable":a.payload_available(),"thumbnail":a.record()["thumbnail"],"duration":a.record()["duration"],"screenPick":a.record()["screenPick"],"caption":a.record()["caption"]})).collect::<Vec<_>>()}),
+            json!({"projectId":self.project,"threadId":thread,"phase":format!("{:?}",s.phase).to_lowercase(),"runId":s.run.as_ref().map(|r|&r.id),"messageCount":s.conversation.len(),"liveRowCount":s.trace.rows.len(),"backgroundRuns":self.background_runs(),"sendable":s.draft.sendable(),"composerDisabled":s.composer_disabled(),"applying":s.applying,"archiving":s.archiving,"stopError":s.stop_error,"saveError":self.save_error,"attachments":s.draft.attachments().map(|a|json!({"id":a.id(),"name":a.name(),"type":a.record()["type"],"payloadAvailable":a.payload_available(),"thumbnail":a.record()["thumbnail"],"duration":a.record()["duration"],"screenPick":a.record()["screenPick"],"caption":a.record()["caption"],"width":a.record()["width"],"height":a.record()["height"]})).collect::<Vec<_>>()}),
         )
     }
     /// Source: spatial.ts:710–727, threads.ts:100–108. An old asynchronous title

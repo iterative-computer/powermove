@@ -3,8 +3,7 @@
 //! for any pixel outside MSAA edges (and shadow penumbrae, none in Phase 2),
 //! and per-object SSIM at least 0.99.
 //!
-//! Definitions follow the S7 spike's scorer (`docs/engine/spikes/S7.md`):
-//! differences are per channel on 8-bit premultiplied RGBA and a pixel's
+//! Differences are per channel on 8-bit premultiplied RGBA and a pixel's
 //! difference is its largest channel difference; MSAA edges are the pixels
 //! where the reference rendered without MSAA differs from the reference with
 //! MSAA, dilated by one pixel; SSIM is the mean of the four per-channel SSIM

@@ -942,7 +942,7 @@ fn transcribe_in_cloud(
             match pm_transcribe::cloud::powermove(&session.origin, &session.token, &samples, language.as_deref(), &scratch, cancel) {
                 Ok(heard) => heard,
                 Err(Refusal::Cancelled) => return Err(Failure::Cancelled.into()),
-                Err(refusal @ (Refusal::Unreachable(_) | Refusal::Billing(_))) => {
+                Err(refusal @ (Refusal::Unreachable(_) | Refusal::Unavailable(_) | Refusal::Billing(_))) => {
                     return Err(CloudFailure::Fallback(refusal.to_string()));
                 }
                 Err(Refusal::SignedOut) => {

@@ -22,11 +22,8 @@ regex = "1"
 percent-encoding = "2"
 url = "2.5"
 semver = "1"
+unicode-ident = "1"
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
-toml_edit = "0.25"
-pm-native-migrate = { path = "../migrate" }
-pm-model = { path = "../../../../engine/crates/pm-model" }
-pm-promedia = { path = "../promedia" }
 
 [dev-dependencies]
 tempfile = "3"

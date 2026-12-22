@@ -13,6 +13,7 @@ pub(super) const BACKUP_LIMIT: u64 = 2_000_000_000;
 pub(super) const JOURNAL_LIMIT: u64 = 500_000_000;
 pub(super) const HISTORY_LIMIT: u64 = 500_000_000;
 pub(super) const LOG_LIMIT: u64 = 100_000_000;
+#[cfg(test)]
 pub(super) const CACHE_DEFAULT: u64 = 1_000_000_000;
 
 /// Lists only real directories. A shortcut or substituted directory is not

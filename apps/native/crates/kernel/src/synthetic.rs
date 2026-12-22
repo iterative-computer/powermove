@@ -72,7 +72,7 @@ pub fn project_json(layers: usize) -> String {
         );
     }
     format!(
-        r##"{{"id":"scale{layers}","name":"Scale {layers}","w":1920,"h":1080,"fps":30,"dur":{SECONDS},"bg":"#000000","compId":"{MAIN}","compName":"Main","work":[0,{SECONDS}],"markers":[],"assets":{{}},"layers":[{main}],"comps":{{{comps}}}}}"##
+        r##"{{"id":"scale{layers}","name":"Scale {layers}","w":1920,"h":1080,"fps":30,"dur":{SECONDS},"bg":"#000000","compId":"{MAIN}","compName":"Main","work":[0,{SECONDS}],"assets":{{}},"layers":[{main}],"comps":{{{comps}}}}}"##
     )
 }
 

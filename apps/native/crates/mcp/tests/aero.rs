@@ -1102,7 +1102,6 @@ fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
     assert!(bodies[1].contains("Cut the flubbed take."));
 }
 
-// ---- Sol's handback review, P1-1 to P1-6 -----------------------------------
 
 struct Extensions(std::path::PathBuf);
 impl pm_mcp::extensions::ExtensionHost for Extensions {
@@ -3137,7 +3136,11 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     // know) and the customize-editor skill in the index add 159.
     // 20,503 on 12-03 (w255): main after w254's skills was 20,494, and the
     // owner's rule that exports happen only when asked adds 9.
-    assert!(first < 20_600, "first call {first} bytes");
+    // 23,390 on 12-16 (PMV-7): main at bb21eca2f was already 22,376, past
+    // this cap; the shared instructions' project memory line (what PROJECT
+    // MEMORY is, what to keep with pm.project.remember, fixing a stale note
+    // by id) and pm.watch line add 1,014.
+    assert!(first < 23_500, "first call {first} bytes");
     assert!(second < 30_000, "follow-up {second} bytes");
     let body: Value = serde_json::from_slice(&sent[1]).unwrap();
     // The cached prefix: Aero's system prompt first, then the tools, the same on both calls.

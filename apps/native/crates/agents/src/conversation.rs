@@ -193,9 +193,6 @@ fn excerpts<'a>(messages: impl Iterator<Item = (usize, &'a Value)>) -> Vec<Excer
     }
     selected.into_values().collect()
 }
-pub fn context(messages: &[Value], thread: &str) -> Value {
-    indexed_context(messages.iter().enumerate(), messages.len(), thread)
-}
 
 /// Keep positions from the archived conversation when some rows are private
 /// to the composer, such as queued directions or failed sends.

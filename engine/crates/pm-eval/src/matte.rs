@@ -5,9 +5,6 @@ use pm_model::Node;
 use crate::js_sem::{self, JsValue};
 use crate::node;
 
-/// The four track matte modes (`MATTE_MODES`).
-pub const MATTE_MODES: [&str; 4] = ["alpha", "alpha-inverted", "luma", "luma-inverted"];
-
 /// `validMatteSource(layers, layer, id)`: whether `id` names a chain of
 /// matte sources (each the first layer with that id) that never revisits a
 /// layer and never reaches a missing layer or an audio, null, adjustment, or

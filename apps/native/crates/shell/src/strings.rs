@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 static WORDS: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
-static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Replaces the renames (longest phrase first, so "New Composition" wins
 /// over "Composition"). Answers whether anything changed.
@@ -24,12 +23,7 @@ pub fn set(map: &BTreeMap<String, String>) -> bool {
         return false;
     }
     *words = next;
-    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
-}
-/// Moves whenever the renames change (menus are built again).
-pub fn revision() -> u64 {
-    REVISION.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn boundary(text: &str, at: usize) -> bool {
     text[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric())

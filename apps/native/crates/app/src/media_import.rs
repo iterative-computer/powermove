@@ -2,7 +2,7 @@
 //! probing, byte retention and the kernel's reply all wait on a worker.
 use crate::{platform, session::Controller};
 use gpui::{App, Context};
-use pm_builtins::media_import::{ImportProgress, ImportRequest, Outcome, SvgPlacement, extensions};
+use pm_builtins::media_import::{ImportProgress, ImportRequest, SvgPlacement, extensions};
 use serde_json::json;
 use std::{
     path::PathBuf,
@@ -320,8 +320,12 @@ impl Controller {
         }
     }
 
-    /// Files dropped on the window: projects open, media lands at the playhead.
+    /// Files dropped on the window: projects open, media lands at the
+    /// playhead. On Home there is no playhead: media starts a new project.
     pub(crate) fn import_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.home_shown() {
+            return self.drop_on_home(paths, cx);
+        }
         let place = self.places_imports().then(|| (self.time(), None));
         self.import_drop(paths, false, place, None, SvgPlacement::default(), cx);
     }
@@ -353,6 +357,10 @@ impl Controller {
             occupied,
             preferred_lane,
         })
+    }
+    /// Whether several files imported at once lie one after another.
+    pub(crate) fn lays_imports_end_to_end(&self, cx: &App) -> bool {
+        self.places_imports() && self.track_run(None, cx).is_some()
     }
     /// Files dropped on the viewer: placed at the playhead, on top.
     pub(crate) fn drop_on_viewer(
@@ -947,12 +955,9 @@ impl Controller {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Vec<PathBuf> {
-        let (projects, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| {
-            matches!(
-                path.extension().and_then(|x| x.to_str()),
-                Some("pmv" | "json")
-            )
-        });
+        let (projects, media): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|path| crate::new_from_media::is_project(path));
         match projects.into_iter().next() {
             Some(path) => {
                 self.open_file(path, cx);
@@ -993,7 +998,7 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let staged = download.await;
             let _ = this.update(cx, |v, cx| match staged {
-                Ok(file) => v.import_for_extension(answer, file, None, cx),
+                Ok(file) => v.import_for_extension(answer, file, None, String::new(), cx),
                 Err(error) => {
                     if let Some(host) = &v.extensions.host {
                         host.answer(answer, json!({ "error": error }));
@@ -1008,22 +1013,58 @@ impl Controller {
         answer: u64,
         file: u64,
         layer_definition: Option<String>,
+        kind: String,
         cx: &mut Context<Self>,
     ) {
+        let import = ExtensionImport { answer, file };
         let Some(path) = pm_compat_runner::files::path(file) else {
-            self.answer_import(
-                &ExtensionImport { answer, file },
-                Err("The file is no longer available"),
-            );
+            self.answer_import(&import, Err("The file is no longer available"));
             return;
         };
         if self.session.is_none() {
-            self.answer_import(
-                &ExtensionImport { answer, file },
-                Err("Open a project before importing media"),
-            );
+            self.answer_import(&import, Err("Open a project before importing media"));
             return;
         }
+        // As v1's assets.import: a LUT is a `lut` asset, as Apply LUT… keeps it.
+        if crate::colour::lut_file(&path).is_some() {
+            self.import_lut_for_extension(import, path, cx);
+            return;
+        }
+        // v1 took a file as media by its type before its name: bytes an
+        // extension made as `video/mp4` import under any name. The copy
+        // written for it takes the name Import Media reads it by.
+        if pm_builtins::media_import::classify(&path).is_none() && typed_media(&kind) {
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                executor.spawn(async move {
+                    let mut head = Vec::with_capacity(1024);
+                    use std::io::Read;
+                    std::fs::File::open(&path).ok()?.take(1024).read_to_end(&mut head).ok()?;
+                    let extension = typed_extension(&kind, &head)?;
+                    let name = path.file_name()?.to_string_lossy().into_owned();
+                    let typed = format!("{name}.{extension}");
+                    pm_compat_runner::files::rename_staged(file, &typed).ok()
+                })
+                .await;
+                // Renamed or not (a picked file keeps its name), Import Media
+                // takes it or says why it can't.
+                let _ = this.update(cx, |v, cx| match pm_compat_runner::files::path(file) {
+                    Some(path) => v.queue_extension_import(import, path, layer_definition, cx),
+                    None => v.answer_import(&import, Err("The file is no longer available")),
+                });
+            })
+            .detach();
+            return;
+        }
+        self.queue_extension_import(import, path, layer_definition, cx);
+    }
+    fn queue_extension_import(
+        &mut self,
+        import: ExtensionImport,
+        path: PathBuf,
+        layer_definition: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         // As main's assets.import: 3D models too, and the layer definition kept.
         let request = ImportRequest {
             paths: vec![path],
@@ -1031,23 +1072,78 @@ impl Controller {
             layer_definition,
             ..Default::default()
         };
-        self.imports
-            .push_back((request, Some(ExtensionImport { answer, file })));
+        self.imports.push_back((request, Some(import)));
         self.next_import(cx);
     }
-    fn answer_import(&self, import: &ExtensionImport, result: Result<&Outcome, &str>) {
-        let value = match result {
-            Ok(outcome) => match outcome.assets.first() {
-                Some(id) => json!({ "id": id }),
-                None => json!({ "error": outcome.summary() }),
-            },
-            Err(error) => json!({ "error": error }),
-        };
+    /// A `.cube` or `.3dl` an extension imports: checked and kept as Apply
+    /// LUT… keeps one, then a `lut` asset in the Project panel.
+    fn import_lut_for_extension(
+        &mut self,
+        import: ExtensionImport,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = self.profile.clone();
+        let name = path
+            .file_name()
+            .map_or_else(|| "LUT".into(), |n| n.to_string_lossy().into_owned());
+        let retained = cx
+            .background_executor()
+            .spawn(async move { crate::colour::retain_lut(&profile, &path) });
+        cx.spawn(async move |this, cx| {
+            let retained = retained.await;
+            let start = this.update(cx, |v, _| {
+                let retained = retained?;
+                let p = v
+                    .published
+                    .clone()
+                    .ok_or("Open a project before importing media")?;
+                let id = pm_kernel::new_id("lut");
+                let add = pm_kernel::MediaCommand::AddAsset {
+                    asset_id: id.clone(),
+                    asset: crate::colour::lut_asset(&name, &retained),
+                };
+                let request = crate::colour::transact(&p, "Import LUT", vec![add.into()]);
+                Ok::<_, String>((id, v.kernel.call(&p.project, request)))
+            });
+            let result = match start {
+                Ok(Ok((id, pending))) => match pending.await {
+                    Some(Ok(_)) => Ok(id),
+                    Some(Err(error)) => Err(error.to_string()),
+                    None => Err("The app is closing.".to_owned()),
+                },
+                Ok(Err(error)) => Err(error),
+                // The window closed: nobody waits on the answer.
+                Err(_) => {
+                    let file = import.file;
+                    std::thread::spawn(move || pm_compat_runner::files::release_staged(file));
+                    return;
+                }
+            };
+            let _ = this.update(cx, |v, cx| {
+                v.answer_import(&import, result.as_deref().map_err(String::as_str));
+                v.refresh(cx);
+            });
+        })
+        .detach();
+    }
+    /// An import's answer: an error at once; the new asset once the media
+    /// catalog holds its file (`answer_cataloged_imports`), so the extension
+    /// can read it back straight away, as v1 answered once it was stored.
+    fn answer_import(&mut self, import: &ExtensionImport, result: Result<&str, &str>) {
         let file = import.file;
         // Deleting a staged copy is disk work: never on the main thread.
         std::thread::spawn(move || pm_compat_runner::files::release_staged(file));
-        if let Some(host) = &self.extensions.host {
-            host.answer(import.answer, value);
+        match result {
+            Ok(id) => {
+                self.import_answers.push((import.answer, id.to_owned()));
+                self.answer_cataloged_imports(false);
+            }
+            Err(error) => {
+                if let Some(host) = &self.extensions.host {
+                    host.answer(import.answer, json!({ "error": error }));
+                }
+            }
         }
     }
     /// Abandons queued batches; an extension waiting on one hears why.
@@ -1098,7 +1194,9 @@ impl Controller {
         .detach();
     }
     /// `PM.MediaStore.get`: the original file of a project asset, held like a
-    /// picked file (read only when the extension reads it), or null.
+    /// picked file (read only when the extension reads it), or null. An
+    /// import answers only once the catalog holds its file, so one just
+    /// imported is here.
     pub(crate) fn media_file_for_extension(
         &mut self,
         answer: u64,
@@ -1106,19 +1204,11 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         let path = self.media.originals.get(asset).cloned();
-        let executor = cx.background_executor().clone();
+        let file = cx
+            .background_executor()
+            .spawn(async move { path.as_deref().and_then(held_media_file) });
         cx.spawn(async move |this, cx| {
-            let file = executor
-                .spawn(async move {
-                    let path = path?;
-                    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
-                    let name = path.file_name()?.to_string_lossy().into_owned();
-                    let kind = pm_builtins::media_import::classify(&path).map(|(_, mime)| mime);
-                    let token = pm_compat_runner::files::hold_picked(path);
-                    Some(json!({"token":token.to_string(),"name":name,"type":kind.unwrap_or_default(),
-                        "size":meta.len(),"lastModified":0}))
-                })
-                .await;
+            let file = file.await;
             let _ = this.update(cx, |v, _| {
                 if let Some(host) = &v.extensions.host {
                     host.answer(answer, file.unwrap_or(serde_json::Value::Null));
@@ -1281,7 +1371,13 @@ impl Controller {
             let _ = this.update(cx, |v, cx| {
                 v.importing = None;
                 if let Some(extension) = &extension {
-                    v.answer_import(extension, result.as_ref().map_err(String::as_str));
+                    match &result {
+                        Ok(outcome) => match outcome.assets.first() {
+                            Some(id) => v.answer_import(extension, Ok(id)),
+                            None => v.answer_import(extension, Err(&outcome.summary())),
+                        },
+                        Err(error) => v.answer_import(extension, Err(error)),
+                    }
                 }
                 v.message = match result {
                     Ok(outcome) => {
@@ -1315,6 +1411,51 @@ impl Controller {
         })
         .detach();
     }
+}
+
+/// Whether v1 took a file of this type as media whatever its name
+/// (`assetKind`: images, video, audio and 3D models).
+pub(crate) fn typed_media(kind: &str) -> bool {
+    let kind = kind.to_ascii_lowercase();
+    ["image/", "video/", "audio/"].iter().any(|family| kind.starts_with(family))
+        || matches!(
+            kind.as_str(),
+            "model/obj" | "text/plain+obj" | "model/gltf-binary" | "model/gltf+json"
+        )
+}
+/// The extension Import Media reads a file of type `kind` by: what its
+/// first bytes are, else what its type names. `None` when that is no media
+/// Import Media takes.
+pub(crate) fn typed_extension(kind: &str, head: &[u8]) -> Option<String> {
+    let kind = kind.to_ascii_lowercase();
+    let named = match kind.as_str() {
+        "model/obj" | "text/plain+obj" => "obj",
+        "model/gltf-binary" => "glb",
+        "model/gltf+json" => "gltf",
+        "image/jpeg" => "jpg",
+        "image/svg+xml" => "svg",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/x-wav" | "audio/wave" => "wav",
+        "video/quicktime" => "mov",
+        "video/x-matroska" => "mkv",
+        other => other.split('/').nth(1).unwrap_or_default(),
+    };
+    let extension = pm_compat_runner::files::media_extension(head)
+        .unwrap_or(named)
+        .trim_start_matches("x-");
+    pm_builtins::media_import::classify(std::path::Path::new(&format!("file.{extension}")))
+        .map(|_| extension.to_owned())
+}
+/// The file of an asset as an extension holds it: a token and its facts.
+/// Disk work: on a worker.
+pub(crate) fn held_media_file(path: &std::path::Path) -> Option<serde_json::Value> {
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let kind = pm_builtins::media_import::classify(path).map(|(_, mime)| mime);
+    let token = pm_compat_runner::files::hold_picked(path.to_owned());
+    Some(json!({"token":token.to_string(),"name":name,"type":kind.unwrap_or_default(),
+        "size":meta.len(),"lastModified":0}))
 }
 
 pub(crate) fn svg_drop_placement(
@@ -1488,6 +1629,38 @@ fn folder_frames(dir: &std::path::Path) -> Vec<PathBuf> {
 mod drop_tests {
     use super::{Brought, folder_frames, plan_import};
 
+    /// An extension's `assets.import` takes what the shipped v1 took as
+    /// media (`assetKind`): by type before name, LUTs, 3D models. A text
+    /// file was refused there too ("Unsupported media file").
+    #[test]
+    fn an_extension_imports_what_v1_took_as_media() {
+        use super::{typed_extension, typed_media};
+        let png = b"\x89PNG\r\n\x1a\n";
+        let mp4 = b"\0\0\0\x18ftypisom";
+        // Bytes made as media import under any name, as what they are.
+        assert_eq!(typed_extension("video/mp4", mp4).as_deref(), Some("mp4"));
+        assert_eq!(typed_extension("image/png", png).as_deref(), Some("png"));
+        assert_eq!(typed_extension("image/png", b"not yet").as_deref(), Some("png"));
+        assert_eq!(typed_extension("audio/mpeg", b"").as_deref(), Some("mp3"));
+        assert_eq!(typed_extension("video/quicktime", b"").as_deref(), Some("mov"));
+        assert_eq!(typed_extension("model/gltf-binary", b"glTF").as_deref(), Some("glb"));
+        assert_eq!(typed_extension("text/plain+obj", b"v 0 0 0").as_deref(), Some("obj"));
+        assert_eq!(typed_extension("image/x-nothing", b"").as_deref(), None);
+        assert!(typed_media("IMAGE/PNG") && typed_media("audio/x-wav") && typed_media("model/obj"));
+        // Not media to v1 either.
+        for kind in ["text/plain", "application/json", "application/octet-stream", ""] {
+            assert!(!typed_media(kind), "{kind}");
+        }
+        // A LUT imports as a `lut` asset; a text file isn't media.
+        assert!(crate::colour::lut_file(std::path::Path::new("Grade.CUBE")).is_some());
+        assert!(crate::colour::lut_file(std::path::Path::new("look.3dl")).is_some());
+        assert!(pm_builtins::media_import::classify(std::path::Path::new("notes.txt")).is_none());
+        // A file written for it is named for Import Media in its own folder.
+        let file = pm_compat_runner::files::stage(mp4, "clip").unwrap();
+        let renamed = pm_compat_runner::files::rename_staged(file, "clip.mp4").unwrap();
+        assert_eq!(pm_builtins::media_import::classify(&renamed).unwrap().0, "video");
+        pm_compat_runner::files::release(file);
+    }
     /// What Import and a drop bring: a folder of numbered frames and one
     /// numbered frame with its run each offer one sequence (Individual
     /// Images keeps what was picked); with Option they import apart; another

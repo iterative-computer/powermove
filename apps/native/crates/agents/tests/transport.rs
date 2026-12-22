@@ -244,8 +244,7 @@ fn checked_delivery_distinguishes_mailbox_admission_from_held_question_acceptanc
 }
 
 #[test]
-fn typed_process_drain_preserves_lifecycle_separately_from_provider_callbacks() {
-    use pm_agents::delivery::Delivery;
+fn process_drain_delivers_lifecycle_and_provider_events() {
     let temp = Temp::new();
     let handle = transport::spawn(
         spec(&temp, "codex-happy"),
@@ -257,20 +256,20 @@ fn typed_process_drain_preserves_lifecycle_separately_from_provider_callbacks() 
     let (mut ready, mut session, mut stopped, mut completed, mut traces) =
         (false, false, false, 0, 0);
     while Instant::now() < deadline {
-        match handle.try_delivery() {
-            Ok(Delivery::Inspection(Event::Ready)) => ready = true,
-            Ok(Delivery::Inspection(Event::Session { .. })) => session = true,
-            Ok(Delivery::Inspection(Event::Stopped(_))) => {
+        match handle.try_event() {
+            Ok(Event::Ready) => ready = true,
+            Ok(Event::Session { .. }) => session = true,
+            Ok(Event::Stopped(_)) => {
                 stopped = true;
                 break;
             }
-            Ok(Delivery::Callback(Event::Completed {
+            Ok(Event::Completed {
                 result: RunResult::Success { .. },
                 ..
-            })) => completed += 1,
-            Ok(Delivery::Callback(Event::Trace { .. })) => traces += 1,
-            Ok(Delivery::Callback(Event::Progress { .. })) => {}
-            Ok(other) => panic!("unexpected delivery {other:?}"),
+            }) => completed += 1,
+            Ok(Event::Trace { .. }) => traces += 1,
+            Ok(Event::Progress { .. }) => {}
+            Ok(other) => panic!("unexpected event {other:?}"),
             Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
             Err(TryRecvError::Disconnected) => break,
         }
@@ -317,6 +316,16 @@ fn codex_exec_receives_eof_before_starting_work() {
 /// streamed delta in order instead of ending as "not draining events".
 #[test]
 fn a_slow_subscriber_pauses_the_runtime_instead_of_ending_the_turn() {
+    replay_paused_stream(Duration::from_millis(300));
+}
+
+#[test]
+#[ignore = "real-time regression for the former one-minute delivery timeout"]
+fn a_backgrounded_panel_can_resume_after_more_than_a_minute() {
+    replay_paused_stream(Duration::from_secs(65));
+}
+
+fn replay_paused_stream(pause: Duration) {
     let t = Temp::new();
     let script = r#"
 import json, sys
@@ -347,7 +356,7 @@ sys.stdout.flush()
         vec![],
     );
     // The subscriber is busy (a kernel save) while the runtime streams.
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(pause);
     let end = Instant::now() + Duration::from_secs(10);
     let mut deltas = 0;
     let mut result = None;
@@ -372,4 +381,101 @@ sys.stdout.flush()
         matches!(result, Some(RunResult::Success { .. })),
         "{result:?}"
     );
+}
+
+#[test]
+fn a_full_mailbox_preserves_the_codex_exec_exit_result() {
+    let t = Temp::new();
+    let mut process = spec(&t, "unused");
+    process.args = vec![
+        "-c".into(),
+        r#"import pathlib
+for i in range(256):
+    print('{"type":"item.started","item":{"type":"web_search"}}')
+pathlib.Path('reply.json').write_text('done')"#
+            .into(),
+    ];
+    let handle = transport::spawn(
+        process,
+        Machine::CodexExec {
+            client: pm_agents::codex_exec::Client::new(
+                "r".into(),
+                Authority::new(Access::Project, ApprovalMode::Auto, false).unwrap(),
+                0,
+            ),
+            output: t.0.join("reply.json"),
+        },
+        vec![],
+    );
+    thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut results = vec![];
+    loop {
+        assert!(Instant::now() < deadline);
+        match handle.try_event() {
+            Ok(Event::Completed { result, .. }) => results.push(result),
+            Ok(Event::Stopped(_)) => break,
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
+            Err(TryRecvError::Disconnected) => panic!("missing stop"),
+        }
+    }
+    assert_eq!(
+        results,
+        [RunResult::success("done".into(), Access::Project)]
+    );
+}
+
+#[test]
+fn cancellation_is_acknowledged_before_a_full_mailbox_drains() {
+    let t = Temp::new();
+    let mut process = spec(&t, "unused");
+    process.args = vec!["-c".into(), "import sys; sys.stdin.read()".into()];
+    let handle = transport::spawn(
+        process,
+        Machine::Claude(claude::Client::new(
+            "r".into(),
+            Authority::new(Access::Editor, ApprovalMode::Auto, false).unwrap(),
+            0,
+        )),
+        vec![],
+    );
+    // Each rejected run emits a warning. Receipts let us fill the mailbox
+    // exactly, without relying on how quickly a subprocess writes to stdout.
+    for _ in 0..2 {
+        let replies: Vec<_> = (0..128)
+            .map(|_| {
+                handle
+                    .send_checked(Action::Run(Box::new(run())))
+                    .ok()
+                    .unwrap()
+            })
+            .collect();
+        for reply in replies {
+            assert!(!reply.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+    }
+    let reply = handle
+        .send_checked(Action::Cancel("r".into()))
+        .ok()
+        .unwrap();
+    assert!(reply.recv_timeout(Duration::from_secs(2)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut warnings = 0;
+    loop {
+        assert!(Instant::now() < deadline);
+        match handle.try_event() {
+            Ok(Event::Warning(_)) => warnings += 1,
+            Ok(Event::Completed {
+                result:
+                    RunResult::Failure {
+                        cancelled: true, ..
+                    },
+                ..
+            }) => break,
+            Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
+            other => panic!("expected cancellation, got {other:?}"),
+        }
+    }
+    assert_eq!(warnings, 256);
 }

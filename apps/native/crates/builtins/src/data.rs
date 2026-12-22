@@ -113,6 +113,7 @@ pub(crate) struct Backend {
     timeline_waiter: Option<(HostRequest, SyncSender<HostAck>)>,
 }
 impl Backend {
+    #[cfg(test)]
     pub fn new(
         kernel: KernelHandle,
         identity: Identity,
@@ -298,6 +299,7 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
+            let stamp = format!("{stamp}:{}", self.native.facts["agentAtMinimumDockWidth"]);
             if self.native.stamp != stamp {
                 self.native.stamp = stamp;
                 self.native.settings_sequence += 1;
@@ -323,8 +325,13 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
-            // A page's own Agent suggestions change with the page.
-            let stamp = format!("{stamp}:{}", self.native.facts["agentStarters"]);
+            // A page's own Agent suggestions change with the page; a turn's
+            // Changes card with what it changed, undid or plays.
+            let stamp = format!(
+                "{stamp}:{}:{}:{}",
+                self.native.facts["agentStarters"], self.native.facts["agentChanges"]["revision"],
+                self.native.facts["agentAtMinimumDockWidth"]
+            );
             // A finished encoder check is news for the Export sheet.
             let stamp = format!(
                 "{stamp}:{}",
@@ -544,6 +551,7 @@ impl Backend {
             || !self.states.is_empty()
             || self.timeline_waiter.is_some()
             || !self.native.platform.is_empty()
+            || !self.native.typed_platform.is_empty()
     }
     pub fn registry(&self) -> Value {
         let state = self.kernel.state();
@@ -828,10 +836,16 @@ impl Backend {
                     && let Some(p) = self.published()
                     && p.revision() == ack.revision
                 {
-                    self.native.platform.push(("project.effect".into(), serde_json::to_value(pm_panel_media::HostRequest {
-                        owner: pm_panel_media::Stamp { project: p.project.clone(), document: p.snapshot.doc_id, revision: ack.revision },
-                        effect: pm_panel_media::Effect::Deleted { message },
-                    }).map_err(|e| e.to_string())?));
+                    self.native
+                        .typed_platform
+                        .push(crate::PlatformAction::Project(pm_panel_media::HostRequest {
+                            owner: pm_panel_media::Stamp {
+                                project: p.project.clone(),
+                                document: p.snapshot.doc_id,
+                                revision: ack.revision,
+                            },
+                            effect: pm_panel_media::Effect::Deleted { message },
+                        }));
                 }
                 if let Some(plan) = item.plan {
                     self.panel
@@ -1523,10 +1537,15 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["storageSettings"].to_string().hash(&mut hash);
     // Settings › General › Timeline › Hover to Scrub follows View ▸ Skimming.
     facts["skimming"].as_bool().hash(&mut hash);
+    // Settings › General › Interface › Reduce Interface Motion.
+    facts["reduceInterfaceMotion"].as_bool().hash(&mut hash);
     // Settings › Shortcuts: its page is rebuilt with a new stamp.
     facts["shortcuts"]["stamp"].as_u64().hash(&mut hash);
     // Settings › Project's header: the poster, the path, the open projects.
     facts["settingsHeader"].to_string().hash(&mut hash);
+    facts["settingsKeptNotes"].to_string().hash(&mut hash);
+    // Settings › Extensions: the History an extension's page asked for.
+    facts["extensionHistory"].to_string().hash(&mut hash);
     hash.finish()
 }
 

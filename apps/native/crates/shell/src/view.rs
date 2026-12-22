@@ -1,4 +1,4 @@
-use crate::kit::Recipes as _;
+use crate::kit::{Recipes as _, framed};
 use crate::{
     layout::{self, Divider, DropPreview, DropTarget, Edge, Geometry, Layout, Rect},
     native::{Command, Host, MenuEntry, MenuState, NativePanelGeometry},
@@ -150,6 +150,8 @@ pub struct Editor {
     #[cfg(test)]
     native_ground_holes: Rc<RefCell<Vec<Rect>>>,
     maximized_panel: Option<String>,
+    /// Restore shortcut and the time its fade begins.
+    maximize_hint: Option<(SharedString, std::time::Instant)>,
     /// Tabs of panels whose owner went away for a moment (an extension
     /// reloading), and where they were: the panel returns there.
     /// Parked panels: where each goes back, and the tab that was showing in
@@ -208,6 +210,11 @@ pub struct Editor {
     /// last one: the record shown belongs to that one, so it is never
     /// written as this project's workspace (PM-454).
     binding: bool,
+    /// Until when UI changes apply without re-inking: a project opening
+    /// (or a window restoring one) brings its workspace, interface and
+    /// control styles in over a moment, and none of that is an edit to
+    /// show (owner, 2026-12-20: the dot-matrix on open is annoying).
+    ink_quiet_until: Option<std::time::Instant>,
     /// The status last passed to the app's status line.
     noted: String,
     project: String,
@@ -367,6 +374,7 @@ impl Editor {
             #[cfg(test)]
             native_ground_holes: Rc::default(),
             maximized_panel: None,
+            maximize_hint: None,
             parked: HashMap::new(),
             awaiting_panels: true,
             absent: Default::default(),
@@ -394,6 +402,7 @@ impl Editor {
             preferred_for: None,
             outbox: vec![],
             binding: false,
+            ink_quiet_until: None,
             noted: String::new(),
             project,
             split_focus: None,
@@ -432,6 +441,29 @@ impl Editor {
         this
     }
 
+    fn sync_chrome_and_host(
+        &mut self,
+        keymap_table: Option<Vec<crate::keyboard::Binding>>,
+        persist: bool,
+    ) {
+        self.sync_hidden_panel_headers_from_chrome();
+        self.chrome_rail_sizes.borrow_mut().clear();
+        self.chrome_rail_rects.clear();
+        self.prune_mounted_component_state();
+        self.rebuild_tokens();
+        if let Some(h) = &self.host {
+            let mut h = h.borrow_mut();
+            if let Some(table) = keymap_table {
+                h.set_keymap(table);
+            }
+            h.apply_control_styles(&self.controls);
+            h.apply_toolbar_override(&self.chrome.toolbar);
+        }
+        if persist {
+            self.persist_interface_mod();
+        }
+    }
+
     fn hydrate_interface_mod(&mut self) {
         let Some(session_path) = &self.session_path else {
             return;
@@ -448,30 +480,20 @@ impl Editor {
             let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
         }
         self.chrome = persisted.chrome;
-        self.sync_hidden_panel_headers_from_chrome();
         self.controls = persisted.controls;
         self.suspended_mods = persisted.suspended_mods;
         self.interface_baseline = persisted.baseline;
         self.studio_name = persisted.studio_name;
-        self.prune_mounted_component_state();
-        if let Some(km_val) = persisted.keymap {
+        let keymap_table = persisted.keymap.and_then(|km_val| {
             match crate::keymap::parse(&km_val).and_then(crate::keymap::set_active_keymap) {
-                Ok(table) => {
-                    if let Some(h) = &self.host {
-                        h.borrow_mut().set_keymap(table);
-                    }
-                }
+                Ok(table) => Some(table),
                 Err(err) => {
                     eprintln!("Warning: could not apply persisted keymap: {err}");
+                    None
                 }
             }
-        }
-        self.rebuild_tokens();
-        if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            h.apply_toolbar_override(&self.chrome.toolbar);
-            h.apply_control_styles(&self.controls);
-        }
+        });
+        self.sync_chrome_and_host(keymap_table, false);
     }
 
     /// Persists the live interface mod bundle beside `session.json` when `session_path` is set.
@@ -496,7 +518,7 @@ impl Editor {
     pub fn interface_mods_fact(&self) -> serde_json::Value {
         let plane = self.control_plane();
         let workspace_name = workspace::record_name(&self.record);
-        let mut fact = crate::interface_mod::build_interface_mods_fact_with_baseline(
+        let mut fact = crate::interface_mod::build_interface_mods_fact(
             &plane,
             &self.tokens,
             workspace_name,
@@ -524,6 +546,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         use serde_json::json;
+        let mut keymap_table = None;
         match id {
             "mod.studio" => {
                 // Already off: its saved copy stays the mod (never the stock
@@ -557,17 +580,10 @@ impl Editor {
                     let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
                     self.chrome = crate::control_plane::EditorChromeState::default();
                     self.chrome.toolbar.hide_extension_items = Some(true);
-                    self.sync_hidden_panel_headers_from_chrome();
-                    self.chrome_rail_sizes.borrow_mut().clear();
-                    self.chrome_rail_rects.clear();
                     self.controls = pm_design::ControlStyleRegistry::default();
                     self.studio_name = None;
-                    self.prune_mounted_component_state();
-                    if let Ok(table) = crate::keymap::set_active_keymap(crate::keymap::Keymap::default())
-                        && let Some(h) = &self.host
-                    {
-                        h.borrow_mut().set_keymap(table);
-                    }
+                    keymap_table =
+                        crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok();
                 } else if let Some(saved) = self.suspended_mods.remove("mod.studio") {
                     if let Ok(bundle) = serde_json::from_value::<crate::interface_mod::PersistedInterfaceMod>(
                         saved["bundle"].clone(),
@@ -669,47 +685,7 @@ impl Editor {
             }
             _ => return Err(format!("Unknown interface mod {id:?}")),
         }
-        self.sync_hidden_panel_headers_from_chrome();
-        self.chrome_rail_sizes.borrow_mut().clear();
-        self.chrome_rail_rects.clear();
-        self.prune_mounted_component_state();
-        self.rebuild_tokens();
-        if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            h.apply_control_styles(&self.controls);
-            h.apply_toolbar_override(&self.chrome.toolbar);
-        }
-        self.persist_interface_mod();
-        cx.notify();
-        Ok(())
-    }
-
-    /// Resets all active and suspended interface mods back to stock Powermove.
-    pub fn reset_interface_mods(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.suspended_mods.clear();
-        self.interface_baseline = None;
-        self.interface_app_changes.clear();
-        self.studio_name = None;
-        self.chrome = crate::control_plane::EditorChromeState::default();
-        self.chrome.toolbar.hide_extension_items = Some(true);
-        self.hidden_panel_headers.clear();
-        self.controls = pm_design::ControlStyleRegistry::default();
-        self.chrome_rail_sizes.borrow_mut().clear();
-        self.chrome_rail_rects.clear();
-        self.prune_mounted_component_state();
-        let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
-        let keymap_table = crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok();
-        let _ = self.apply_workspace_preset(crate::workspace::FALLBACK);
-        self.rebuild_tokens();
-        if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            if let Some(table) = keymap_table {
-                h.set_keymap(table);
-            }
-            h.apply_control_styles(&self.controls);
-            h.apply_toolbar_override(&self.chrome.toolbar);
-        }
-        self.persist_interface_mod();
+        self.sync_chrome_and_host(keymap_table, true);
         cx.notify();
         Ok(())
     }
@@ -739,26 +715,13 @@ impl Editor {
             crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok()
         };
         self.chrome = bundle.chrome;
-        self.sync_hidden_panel_headers_from_chrome();
         self.controls = bundle.controls;
         self.suspended_mods = bundle.suspended_mods;
         self.studio_name = bundle.studio_name;
-        self.chrome_rail_sizes.borrow_mut().clear();
-        self.chrome_rail_rects.clear();
-        self.prune_mounted_component_state();
         if let Some(ws) = workspace_preset {
             let _ = self.apply_workspace_preset(ws);
         }
-        self.rebuild_tokens();
-        if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            if let Some(table) = keymap_table {
-                h.set_keymap(table);
-            }
-            h.apply_control_styles(&self.controls);
-            h.apply_toolbar_override(&self.chrome.toolbar);
-        }
-        self.persist_interface_mod();
+        self.sync_chrome_and_host(keymap_table, true);
         cx.notify();
         Ok(())
     }
@@ -797,6 +760,77 @@ impl Editor {
         .detach();
         cx.notify();
     }
+    fn show_maximize_hint(&mut self, token: Option<u64>, cx: &mut Context<Self>) {
+        let chord = token
+            .and_then(|token| self.host.as_ref()?.borrow().shortcut_chord(token))
+            .or_else(|| {
+                crate::keymap::current()
+                    .into_iter()
+                    .find(|b| b.command == "maximizePanel" && b.args.is_empty())
+                    .map(|b| b.chord)
+            });
+        let Some(chord) = chord else { return };
+        let key = match chord.as_str() {
+            "`" => "Backtick (`)".to_owned(),
+            _ => crate::menu::glyphs(&chord),
+        };
+        let message = format!("Press {key} again to return to full view");
+        let hold = Duration::from_secs_f64(self.tokens.motion.note_hold);
+        let fade_at = cx.background_executor().now() + hold;
+        self.maximize_hint = Some((message.into(), fade_at));
+        // Wake once after the hold. Only the fade needs animation frames.
+        let timer = cx.background_executor().timer(hold);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.maximize_hint.as_ref().is_some_and(|(_, at)| *at == fade_at) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_maximize_hint(
+        &mut self,
+        kit: &crate::kit::Kit,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let (message, fade_at) = self.maximize_hint.as_ref()?;
+        let t = &kit.t;
+        let now = cx.background_executor().now();
+        let fade = if t.accessibility.reduce_motion {
+            t.motion.reduced
+        } else {
+            t.motion.exit
+        };
+        let elapsed = now.saturating_duration_since(*fade_at).as_secs_f64();
+        if self.maximized_panel.is_none() || elapsed >= fade {
+            self.maximize_hint = None;
+            return None;
+        }
+        if now >= *fade_at {
+            window.request_animation_frame();
+        }
+        Some(
+            div()
+                .absolute()
+                .top(px(self.dock_bounds.y + t.metrics.header + t.space.lg))
+                .left_0()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    kit.message_toast("maximize-hint", message.clone())
+                        .debug_selector(|| "maximize-hint".into())
+                        .role(Role::Status)
+                        .opacity((1. - elapsed / fade) as f32),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The dragged panel's name, or its stack's names joined (“Effects +
     /// Takes”), as the original app's drag card says it.
     fn moving_name(
@@ -868,6 +902,7 @@ impl Editor {
         self.project = state.project.clone();
         self.preferred = Some(state.workspace.clone());
         self.preferred_for = Some(state.project.clone()).filter(|p| !p.is_empty());
+        self.quiet_ink_for_open();
         self.show_record(self.workspaces.active(self.preferred.as_deref()));
     }
     pub fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -897,19 +932,6 @@ impl Editor {
             cx.notify();
         }
     }
-    /// Title, `Edited`/`Saving…` subtitle (`document_subtitle`) and proxy icon.
-    pub fn set_document_metadata(
-        &mut self,
-        title: &str,
-        subtitle: &str,
-        edited: bool,
-        path: Option<&std::path::Path>,
-    ) {
-        if let Some(host) = &self.host {
-            host.borrow()
-                .set_document_metadata(title, subtitle, edited, path);
-        }
-    }
     /// Shows `look` in this window (the app resolved its selection), in
     /// both appearances. The same look again rebuilds nothing.
     pub fn apply_look(&mut self, look: crate::theme::Look, cx: &mut Context<Self>) {
@@ -932,6 +954,19 @@ impl Editor {
             h.look = self.look.clone();
             h.update_tokens(self.tokens.clone());
             h.apply_control_styles(&self.controls);
+        }
+    }
+
+    /// Snapshots host facts needed by [`crate::control_plane::EditorControlPlane::execute`].
+    pub fn execute_context(
+        &self,
+        cx: &App,
+    ) -> crate::control_plane::ExecuteContext {
+        crate::control_plane::ExecuteContext {
+            panels: self.panels(cx),
+            look: self.look.clone(),
+            fallback_scheme: self.tokens.scheme,
+            accessibility: self.tokens.accessibility,
         }
     }
 
@@ -986,6 +1021,15 @@ impl Editor {
             && self.host.is_some()
             && !self.tokens.accessibility.reduce_motion
             && std::env::var_os("PM_UI_INK_OFF").is_none()
+            && !self.binding
+            && self
+                .ink_quiet_until
+                .is_none_or(|until| std::time::Instant::now() >= until)
+    }
+    /// A project is coming in: what it brings shows at once, never re-inked.
+    fn quiet_ink_for_open(&mut self) {
+        const OPENING: std::time::Duration = std::time::Duration::from_secs(4);
+        self.ink_quiet_until = Some(std::time::Instant::now() + OPENING);
     }
 
     /// Applies an [`EditorControlPlane`] to this live editor window. The
@@ -1002,14 +1046,8 @@ impl Editor {
         if !self.ink_enabled() {
             return self.apply_control_plane_now(plane, cx);
         }
-        // Validate exactly as the swap will, without showing anything yet.
-        plane.layout.validate().map_err(|e| e.to_string())?;
-        let theme = crate::theme::current_override();
-        crate::theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
-        let _ = crate::theme::set_override(theme);
-        let keys = crate::keymap::active_keymap();
-        crate::keymap::set_active_keymap(plane.keymap.clone())?;
-        let _ = crate::keymap::set_active_keymap(keys);
+        // Validate purely as a value before scheduling the ink swap.
+        plane.validate()?;
         let regions = crate::ui_ink::regions(&self.shown_control_plane(), plane);
         if regions == crate::ui_ink::Regions::None && self.ink.pending.is_none() {
             // Nothing visible changes (a workspace's catalogue entry, say).
@@ -1101,19 +1139,12 @@ impl Editor {
         self.maximized_panel = plane.maximized_panel.clone();
         self.tool = plane.active_tool.clone();
         self.chrome = plane.chrome.clone();
-        self.sync_hidden_panel_headers_from_chrome();
         self.controls = plane.controls.clone();
-        self.chrome_rail_sizes.borrow_mut().clear();
-        self.chrome_rail_rects.clear();
-        self.prune_mounted_component_state();
-        self.rebuild_tokens();
+        self.sync_chrome_and_host(Some(table), false);
         if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            h.set_keymap(table);
+            let h = h.borrow();
             h.select_tool(&self.tool);
             h.set_shape_variant(&plane.active_shape_variant);
-            h.apply_control_styles(&self.controls);
-            h.apply_toolbar_override(&self.chrome.toolbar);
         }
         self.save();
         cx.notify();
@@ -1259,107 +1290,73 @@ impl Editor {
         self.apply_control_plane(&plane, cx)
     }
 
-    /// Atomically applies a named editor preset (`"after-effects"`, `"premiere-pro"`,
-    /// `"davinci-resolve"`, `"final-cut-pro"`, `"powermove"`).
-    pub fn apply_named_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) -> Result<(), String> {
-        self.suspended_mods.clear();
-        self.studio_name = None;
-        let mut plane = self.control_plane();
-        plane.apply_named_preset(preset_id)?;
-        self.apply_control_plane(&plane, cx)
-    }
-
-    /// Sets or updates a programmatic panel header override (protects `"settings"`).
-    pub fn set_panel_header_override(
+    /// Applies what [`crate::control_plane::EditorControlPlane::execute`] did
+    /// to `plane`: chrome edits at once, everything else through the re-ink.
+    pub fn apply_executed(
         &mut self,
-        panel_id: &str,
-        patch: crate::control_plane::PanelHeaderOverride,
+        out: &crate::control_plane::ExecuteOutput,
+        plane: &crate::control_plane::EditorControlPlane,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.chrome.set_panel_header(panel_id, patch.clone())?;
-        // A swap still waiting to show carries this too, or it would put
-        // back what was there before when it lands.
-        if let Some(pending) = self.ink.pending.as_mut() {
-            let _ = pending.chrome.set_panel_header(panel_id, patch);
+        if !out.mutated {
+            return Ok(());
         }
-        self.sync_hidden_panel_headers_from_chrome();
-        self.persist_interface_mod();
-        cx.notify();
-        Ok(())
+        if out.chrome_only {
+            self.apply_chrome(&plane.chrome, cx);
+            return Ok(());
+        }
+        self.apply_control_plane(plane, cx)
     }
 
-    /// Applies a programmatic toolbar override to this editor window.
-    pub fn set_toolbar_override(
+    /// Shows an edit to the toolbar, panel headers, status bar, timeline or
+    /// wording at once. A swap still waiting to show carries it too, or it
+    /// would put back what was there before when it lands.
+    pub fn apply_chrome(
         &mut self,
-        override_: crate::control_plane::ToolbarOverride,
+        next: &crate::control_plane::EditorChromeState,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        self.chrome.set_toolbar(override_.clone())?;
-        if let Some(pending) = self.ink.pending.as_mut() {
-            let _ = pending.chrome.set_toolbar(override_);
+    ) {
+        let before = self.control_plane().chrome;
+        let timeline_changed = before.timeline != next.timeline;
+        for chrome in std::iter::once(&mut self.chrome)
+            .chain(self.ink.pending.as_mut().map(|pending| &mut pending.chrome))
+        {
+            if before.toolbar != next.toolbar {
+                chrome.toolbar = next.toolbar.clone();
+            }
+            if before.panel_headers != next.panel_headers {
+                chrome.panel_headers = next.panel_headers.clone();
+            }
+            if before.status_bar != next.status_bar {
+                chrome.status_bar = next.status_bar.clone();
+            }
+            if timeline_changed {
+                chrome.timeline = next.timeline.clone();
+            }
+            if before.strings != next.strings {
+                chrome.strings = next.strings.clone();
+            }
+        }
+        if timeline_changed {
+            // The window's workspace record keeps the timeline chrome it shows
+            // (`chrome.timeline`, which the timeline reads from the project's
+            // workspace): its next save writes these, never what it showed
+            // before.
+            workspace::write_timeline_chrome(&mut self.record, &next.timeline);
+            if let Some(pending) = self.ink.pending.as_mut()
+                && let Some(record) = pending.workspaces.iter_mut().find(|r| {
+                    workspace::record_id(r) == Some(pending.active_workspace_id.as_str())
+                })
+            {
+                workspace::write_timeline_chrome(record, &next.timeline);
+            }
         }
         if let Some(h) = &self.host {
             h.borrow_mut().apply_toolbar_override(&self.chrome.toolbar);
         }
-        self.persist_interface_mod();
+        self.sync_hidden_panel_headers_from_chrome();
+        self.save();
         cx.notify();
-        Ok(())
-    }
-
-    /// Applies a programmatic status bar override to this editor window.
-    pub fn set_status_bar_override(
-        &mut self,
-        override_: crate::control_plane::StatusBarOverride,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.set_status_bar(override_.clone());
-        if let Some(pending) = self.ink.pending.as_mut() {
-            pending.chrome.set_status_bar(override_);
-        }
-        self.persist_interface_mod();
-        cx.notify();
-    }
-
-    /// Applies a programmatic timeline chrome override to this editor window.
-    pub fn set_timeline_chrome_override(
-        &mut self,
-        override_: crate::control_plane::TimelineChromeOverride,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.set_timeline(override_.clone());
-        if let Some(pending) = self.ink.pending.as_mut() {
-            pending.chrome.set_timeline(override_);
-        }
-        // The window's workspace record keeps the timeline chrome it shows
-        // (`chrome.timeline`, which the timeline reads from the project's
-        // workspace): its next save writes these, never what it showed
-        // before.
-        let timeline = &self.chrome.timeline;
-        if timeline.is_empty() {
-            if let Some(chrome) = self.record.get_mut("chrome").and_then(|c| c.as_object_mut()) {
-                chrome.remove("timeline");
-            }
-        } else {
-            if !self.record["chrome"].is_object() {
-                self.record["chrome"] = serde_json::json!({});
-            }
-            self.record["chrome"]["timeline"] = timeline.to_camel_json();
-        }
-        self.persist_interface_mod();
-        cx.notify();
-    }
-
-    /// Pops out `panel_id` into a floating panel overlay.
-    pub fn popout_panel(
-        &mut self,
-        panel_id: &str,
-        rect: crate::control_plane::FloatingPanelRect,
-        cx: &mut Context<Self>,
-    ) -> Result<crate::control_plane::FloatingPanelRect, String> {
-        let mut plane = self.control_plane();
-        let stored = plane.popout_panel(panel_id, rect)?;
-        self.apply_control_plane(&plane, cx)?;
-        Ok(stored)
     }
 
     /// Docks a floating panel back into `dock_id`.
@@ -1386,6 +1383,7 @@ impl Editor {
         // edited layout a new tab showed before it (PM-454).
         self.seen = None;
         self.binding = true;
+        self.quiet_ink_for_open();
         self.pending.clear();
         self.outbox
             .retain(|w| !matches!(w, workspace::Write::Active { .. }));
@@ -1913,6 +1911,19 @@ impl Editor {
                 group.collapsed && !self.group_header_hidden(group)
             })
     }
+    /// How much of panel `id`'s body extensions' parts take above and below.
+    fn mount_heights(&self, id: &str) -> [f32; 2] {
+        let heights = self.extension_slot_heights.borrow();
+        let mode = self.controls.components.get(&format!("panel.{id}")).map(|mount| mount.mode);
+        [(pm_design::UiMountMode::Prepend, "top"), (pm_design::UiMountMode::Append, "bottom")].map(
+            |(edge, name)| match mode {
+                Some(mode) if mode == edge => {
+                    heights.get(&format!("panel-mount:{id}.{name}")).copied().unwrap_or_default()
+                }
+                _ => 0.,
+            },
+        )
+    }
     /// Collapse a dock group's tab/header strip when its lone panel is marked
     /// hidden, or when every panel in a multi-tab group is explicitly marked hidden.
     fn group_header_hidden(&self, group: &crate::layout::Group) -> bool {
@@ -2223,6 +2234,7 @@ impl Editor {
             }
             // Maximize Panel, or Restore Panel Size on the maximized stack.
             ("panel", "maximize") => {
+                self.maximize_hint = None;
                 let in_stack = |m: &str| {
                     self.layout.find(rest).is_some_and(|(d, g, _)| {
                         self.layout.docks[d].groups[g].tabs.iter().any(|t| t == m)
@@ -2712,6 +2724,7 @@ impl Editor {
                 }
             }
             "maximizePanel" => {
+                self.maximize_hint = None;
                 if self.maximized_panel.take().is_none() {
                     // The panel under the pointer as it is now (a key press
                     // right after coming to the app: GPUI has not seen the
@@ -2747,6 +2760,9 @@ impl Editor {
                                 .cloned()
                         });
                     handled = self.maximized_panel.is_some();
+                    if handled {
+                        self.show_maximize_hint(cmd.token, cx);
+                    }
                 }
             }
             "restorePanel" => {
@@ -2764,14 +2780,16 @@ impl Editor {
                     self.save();
                 }
             }
-            "shellAppearanceChanged" => self.rebuild_tokens(),
+            "shellAppearanceChanged" => {
+                self.rebuild_tokens();
+                cx.set_reduce_motion(crate::native::motion_reduced());
+            }
             // This window was brought forward in its tab group: draw again,
             // which publishes the strip for the new selection.
             "shellTabShown" => {}
             // AppKit may move the full-screen toolbar without a window resize.
             "shellFullscreenChanged" => {}
             "layout:define" => self.define_workspace(&cmd.args),
-            "settings" => crate::open_settings(cx),
             "newWindow" => crate::open_editor(cx),
             // Tabs mode: a new tab of this window; else a new window.
             "newTab" => crate::open_editor_tab(cx, self.window_id),
@@ -3532,13 +3550,8 @@ impl Editor {
         self.geometry.side_docks.iter().filter_map(|(index, rect)|
             self.layout.docks.get(*index).map(|dock| (dock.id.clone(), *rect))).collect()
     }
-    /// The window-point rect of a mounted window chrome rail (`chrome.topBar`,
-    /// `chrome.bottomBar`, `chrome.leftRail`, `chrome.rightRail`) in the last
-    /// layout pass; `None` when unmounted or hidden.
-    pub fn chrome_rail_rect(&self, target: &str) -> Option<Rect> {
-        self.chrome_rail_rects.get(target).copied()
-    }
     /// The header's window-space rect after column scrolling.
+    #[cfg(any(debug_assertions, feature = "test-support"))]
     pub fn panel_header_rect(&self, id: &str) -> Option<Rect> {
         let (dock, group, _) = self.layout.find(id)?;
         if self.group_header_hidden(&self.layout.docks[dock].groups[group]) {
@@ -3938,11 +3951,6 @@ fn measure_tab_text(text: &str, size: f32, weight: FontWeight, window: &Window) 
         .text_system()
         .shape_line(text.to_string().into(), px(size), &[run]);
     f32::from(line.width).ceil()
-}
-// The docked trigger has a label, a chevron and two insets. Round up for the
-// native text layout.
-fn agent_header_width(label: f32, m: &pm_design::Metrics) -> f32 {
-    label.ceil() + m.symbol_inline + 4. * m.pill_inset
 }
 
 /// Room for a header's tabs: its width less the tools, the ⌄ menu when the
@@ -4458,16 +4466,9 @@ impl Editor {
             }
         }
         self.hidden_panel_headers = hidden_headers;
-        let status_bar_style = if self.controls.is_empty() {
-            pm_design::ResolvedControlStyle::unmodified(&t)
-        } else {
-            self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar")
-        };
-        let effective_status_h = if status_bar_style.has_override {
-            status_bar_style.height.unwrap_or(m.status)
-        } else {
-            m.status
-        };
+        let status_bar_style =
+            self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar");
+        let effective_status_h = status_bar_style.height.unwrap_or(m.status);
         let status_visible =
             self.chrome.status_bar.visible != Some(false) && !status_bar_style.hidden;
         let status_h = if status_visible { effective_status_h } else { 0. };
@@ -4806,12 +4807,11 @@ impl Editor {
             .integration
             .as_ref()
             .is_some_and(|i| i.panel_replaced("viewer", cx))
-            || (!self.controls.is_empty()
-                && self
-                    .controls
-                    .components
-                    .get("panel.viewer")
-                    .is_some_and(|m| m.mode == pm_design::UiMountMode::Replace));
+            || self
+                .controls
+                .components
+                .get("panel.viewer")
+                .is_some_and(|m| m.mode == pm_design::UiMountMode::Replace);
         let viewer = if viewer_replaced {
             None
         } else {
@@ -4828,29 +4828,9 @@ impl Editor {
                     let [mut start, mut end] = panel_slots
                         .get("viewer")
                         .map_or([0., 0.], |slots| [slots[0].1, slots[1].1]);
-                    if !self.controls.is_empty()
-                        && let Some(mount) = self.controls.components.get("panel.viewer")
-                    {
-                        match mount.mode {
-                            pm_design::UiMountMode::Prepend => {
-                                start += self
-                                    .extension_slot_heights
-                                    .borrow()
-                                    .get("panel-mount:viewer.top")
-                                    .copied()
-                                    .unwrap_or_default();
-                            }
-                            pm_design::UiMountMode::Append => {
-                                end += self
-                                    .extension_slot_heights
-                                    .borrow()
-                                    .get("panel-mount:viewer.bottom")
-                                    .copied()
-                                    .unwrap_or_default();
-                            }
-                            pm_design::UiMountMode::Replace => {}
-                        }
-                    }
+                    let [top, bottom] = self.mount_heights("viewer");
+                    start += top;
+                    end += bottom;
                     Rect {
                         x: p.rect.x + m.border,
                         y: p.rect.y + header + start,
@@ -5497,6 +5477,22 @@ impl Editor {
             let mounted = self.mounted_values.borrow();
             crate::kit::merge_component_state(&base, &mounted)
         };
+        // An extension's part as the kit draws it, by where it goes.
+        let mounted = |mount: Option<&pm_design::UiComponentMount>| {
+            let mut parts = Mounted::default();
+            if let Some(mount) = mount {
+                *match mount.mode {
+                    pm_design::UiMountMode::Prepend => &mut parts.before,
+                    pm_design::UiMountMode::Replace => &mut parts.instead,
+                    pm_design::UiMountMode::Append => &mut parts.after,
+                } = Some(kit.render_component_interactive(
+                    &mount.component,
+                    &component_state,
+                    &component_interaction,
+                ));
+            }
+            parts
+        };
         let bottom_reserved = status_h + bottom_bar_h;
         let bottom_margin = if bottom_bar_h > 0. {
             m.dock_gap
@@ -5659,50 +5655,25 @@ impl Editor {
             };
             let panel_id_target = format!("panel.{id}");
             let panel_protected = pm_design::is_protected_ui_target(&id).is_some();
-            let panel_style = if self.controls.is_empty() || panel_protected {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else if self.controls.controls.contains_key(&panel_id_target) {
-                self.controls.resolve(&t, "card", "panelHeader", &panel_id_target)
-            } else if self.controls.controls.contains_key("chrome.panel") {
-                self.controls.resolve(&t, "card", "panelHeader", "chrome.panel")
-            } else {
-                self.controls.resolve(&t, "card", "panelHeader", &panel_id_target)
-            };
-            let panel_explicit_radius = !self.controls.is_empty()
-                && !panel_protected
-                && (crate::kit::has_explicit_radius(
-                    &self.controls,
-                    "card",
-                    "panelHeader",
-                    &panel_id_target,
-                ) || crate::kit::has_explicit_radius(
-                    &self.controls,
-                    "card",
-                    "panelHeader",
-                    "chrome.panel",
-                ));
             let header_target = format!("panelHeader.{id}");
-            let header_style = if self.controls.is_empty() || panel_protected {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else if self.controls.controls.contains_key(&header_target) {
-                self.controls.resolve(&t, "tabBar", "panelHeader", &header_target)
+            // A protected panel keeps the stock look and takes no mounts.
+            let unstyled = pm_design::ControlStyleRegistry::default();
+            let controls = if panel_protected { &unstyled } else { &self.controls };
+            let panel_style = controls.resolve_first(
+                &t,
+                "card",
+                "panelHeader",
+                &[&panel_id_target, "chrome.panel"],
+                &panel_id_target,
+            );
+            let header_style = if controls.controls.contains_key(&header_target) {
+                controls.resolve(&t, "tabBar", "panelHeader", &header_target)
             } else {
-                self.controls.resolve(&t, "panelHeader", "panelHeader", "chrome.panelHeader")
+                controls.resolve(&t, "panelHeader", "panelHeader", "chrome.panelHeader")
             };
-            let tab_style = if self.controls.is_empty() || panel_protected {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else {
-                self.controls.resolve(&t, "tab", "panelHeader", "chrome.tab")
-            };
-            let tab_explicit_radius = !self.controls.is_empty()
-                && !panel_protected
-                && crate::kit::has_explicit_radius(&self.controls, "tab", "panelHeader", "chrome.tab");
-            let header_mount = (!self.controls.is_empty() && !panel_protected)
-                .then(|| self.controls.components.get(&header_target))
-                .flatten();
-            let panel_mount = (!self.controls.is_empty() && !panel_protected)
-                .then(|| self.controls.components.get(&panel_id_target))
-                .flatten();
+            let tab_style = controls.resolve(&t, "tab", "panelHeader", "chrome.tab");
+            let header_mount = controls.components.get(&header_target);
+            let panel_mount = controls.components.get(&panel_id_target);
             // Where the panel shows this frame: its place, plus what is left
             // of its travel there. Its tabs and its extension body follow.
             let shown = self.slides.shown(&id, p.rect);
@@ -5732,27 +5703,13 @@ impl Editor {
             if let Some(f) = self.ink.filter(&ink_key, ink_now, c.accent, c.panel) {
                 panel = panel.filter(vec![f]);
             }
-            if panel_style.has_override {
-                if panel_explicit_radius {
-                    panel = panel.rounded(px(panel_style.radius));
-                }
-                if panel_style.shadow == Some(false) {
-                    panel = panel.shadow_none();
-                }
-                if let Some(bc) = panel_style.border_color {
-                    let bw = if panel_style.border_width > 0.0 {
-                        panel_style.border_width
-                    } else {
-                        1.0
-                    };
-                    panel = panel.border(px(bw)).border_color(rgb(bc));
-                } else if panel_style.border_width > 0.0 {
-                    panel = panel.border(px(panel_style.border_width));
-                }
-                if panel_style.opacity < 1.0 {
-                    panel = panel.opacity(panel_style.opacity);
-                }
+            if panel_style.explicit_radius {
+                panel = panel.rounded(px(panel_style.radius));
             }
+            if panel_style.shadow == Some(false) {
+                panel = panel.shadow_none();
+            }
+            panel = framed(panel, &panel_style, 0., Styled::border);
             let native_body_visible = native_id.is_some() && !collapsed;
             if let Some(native_id) = native_id.filter(|_| !collapsed) {
                 // A native body (an extension's web page) takes the pointer
@@ -5818,7 +5775,7 @@ impl Editor {
             } else if !is_viewer || !native {
                 panel = panel.bg(if is_viewer {
                     rgb(c.viewer)
-                } else if panel_style.has_override && let Some(fill) = panel_style.fill {
+                } else if let Some(fill) = panel_style.fill {
                     tint(fill, 1.)
                 } else {
                     tint(c.panel, t.translucency.panel)
@@ -5889,61 +5846,27 @@ impl Editor {
                         this.tab_menu(&menu_header, e.position, cx);
                     }),
                 );
-            if panel_style.has_override && panel_explicit_radius {
+            if panel_style.explicit_radius {
                 header = header.rounded_t(px(panel_style.radius));
             }
-            if header_style.has_override {
-                if let Some(fill) = header_style.fill {
-                    header = header.bg(rgb(fill));
-                }
-                if let Some(h_val) = header_style.height {
-                    header = header.h(px(h_val));
-                }
-                if let Some(px_val) = header_style.padding_x {
-                    header = header.px(px(px_val));
-                }
-                if let Some(py_val) = header_style.padding_y {
-                    header = header.py(px(py_val));
-                }
-                if let Some(bc) = header_style.border_color {
-                    let bw = if header_style.border_width > 0.0 {
-                        header_style.border_width
-                    } else {
-                        1.0
-                    };
-                    header = header.border_b(px(bw)).border_color(rgb(bc));
-                } else if header_style.border_width > 0.0 {
-                    header = header.border_b(px(header_style.border_width));
-                }
-                if header_style.opacity < 1.0 {
-                    header = header.opacity(header_style.opacity);
-                }
+            if let Some(fill) = header_style.fill {
+                header = header.bg(rgb(fill));
             }
-            let header_replaced = header_mount
-                .is_some_and(|mount| mount.mode == pm_design::UiMountMode::Replace);
-            if let Some(mount) = header_mount
-                && mount.mode == pm_design::UiMountMode::Prepend
-            {
-                header = header.child(kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                ));
+            if let Some(h_val) = header_style.height {
+                header = header.h(px(h_val));
             }
-            if header_replaced && let Some(mount) = header_mount {
-                header = header.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .items_center()
-                        .child(kit.render_component_interactive(
-                            &mount.component,
-                            &component_state,
-                            &component_interaction,
-                        )),
-                );
+            if let Some(px_val) = header_style.padding_x {
+                header = header.px(px(px_val));
             }
+            if let Some(py_val) = header_style.padding_y {
+                header = header.py(px(py_val));
+            }
+            header = framed(header, &header_style, 0., Styled::border_b);
+            let header_parts = mounted(header_mount);
+            let header_replaced = header_parts.instead.is_some();
+            header = header.children(header_parts.before).children(header_parts.instead.map(
+                |part| div().flex_1().min_w(px(0.)).flex().items_center().child(part),
+            ));
             let explicit_empty_title = !multi
                 && header_mod_for(&id)
                     .and_then(|patch| patch.title.as_deref())
@@ -5967,6 +5890,7 @@ impl Editor {
             // the panel's corner.
             let tab_inset = ((m.header - m.control) / 2.).max(0.);
             let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
+            let tab_style = tab_style.with_stock_radius(tab_radius);
             if multi {
                 header = header
                     .pl(px(tab_inset))
@@ -5983,15 +5907,7 @@ impl Editor {
                         .get(&id)
                         .copied()
                         .unwrap_or_else(|| {
-                            if id == "agent" {
-                                let label = measure_tab_text(
-                                    "Threads",
-                                    t.typography.body,
-                                    FontWeight::NORMAL,
-                                    w,
-                                );
-                                agent_header_width(label, &m)
-                            } else if id == "assets" {
+                            if id == "assets" {
                                 // Two view segments, Search, Add, and the header insets.
                                 4. * m.hit + 2. * (m.inset + m.pill_inset)
                             } else {
@@ -6063,25 +5979,20 @@ impl Editor {
                 let mut row = div().flex().items_center().gap(px(TAB_SPACING));
                 let mut span_x = p.rect.x + if multi { -offset } else { m.inset };
                 let mut spans = vec![];
-                // Room the strip has past its tabs: a hovered tab grows into it
-                // to show its close button beside its title, never over it.
-                let spare = if scrolling {
-                    0.
-                } else {
-                    viewport - track.widths.iter().sum::<f32>() - gaps
-                };
-                let close_room =
-                    pm_design::tab::CLOSE_PAD + pm_design::tab::CLOSE + pm_design::tab::GAP
-                        - TAB_PADDING;
+                // Share spare space before hover so showing a close button
+                // never moves adjacent labels or their click targets.
+                let close_inset = pm_design::tab::CLOSE_PAD + pm_design::tab::CLOSE
+                    + pm_design::tab::GAP;
+                let reserve = ((viewport - content).max(0.) / tabs.len().max(1) as f32)
+                    .min(close_inset - TAB_PADDING);
                 for (ti, tab) in tabs.iter().enumerate() {
                     let closable = layout::closable(tab) && multi;
                     let hover_key = crate::kit::key(&format!("tab-{tab}"));
                     // 0 at rest, 1 under the pointer, on the wash springs.
                     let hovered = if dragging { 0. } else { kit.hovered(hover_key) };
                     let reveal = if closable && !dragging { hovered } else { 0. };
-                    let grows = spare >= close_room;
                     let drawn = if multi {
-                        track.widths[ti] + if grows { close_room * reveal } else { 0. }
+                        track.widths[ti] + reserve
                     } else {
                         single_width
                     };
@@ -6137,10 +6048,14 @@ impl Editor {
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
                     };
-                    let eff_tab_radius = if tab_style.has_override && tab_explicit_radius {
-                        tab_style.radius
+                    let ink = if ghost {
+                        tint(c.text, 0.4)
+                    } else if selected || !multi {
+                        let own = tab_style.selected_text();
+                        let own = own.or(header_style.text_color.filter(|_| !multi));
+                        tint(own.unwrap_or(c.text), 1.)
                     } else {
-                        tab_radius
+                        tint(tab_style.text_color.unwrap_or(c.secondary), 1.)
                     };
                     let mut cell = div()
                         .id(format!("tab-{tab}"))
@@ -6166,98 +6081,39 @@ impl Editor {
                         .items_center()
                         .h(px(if multi { m.control } else { m.hit }))
                         .when(multi, |s| {
-                            s.rounded(px(eff_tab_radius)).when(fill > 0.004, |s| {
+                            s.rounded(px(tab_style.radius)).when(fill > 0.004, |s| {
                                 s.bg(tint(pm_design::tab::ink(t.scheme), fill))
                             })
                         })
                         .when(slide != 0., |s| s.left(px(slide)))
-                        .text_color(if ghost {
-                            tint(c.text, 0.4)
-                        } else if selected || !multi {
-                            if tab_style.has_override
-                                && let Some(tc) = tab_style.active_text_color.or(tab_style.text_color)
-                            {
-                                tint(tc, 1.)
-                            } else if !multi
-                                && header_style.has_override
-                                && let Some(tc) = header_style.text_color
-                            {
-                                tint(tc, 1.)
-                            } else {
-                                tint(c.text, 1.)
-                            }
-                        } else if tab_style.has_override
-                            && let Some(tc) = tab_style.text_color
-                        {
-                            tint(tc, 1.)
-                        } else {
-                            tint(c.secondary, 1.)
-                        })
-                        .text_size(px(if tab_style.has_override {
-                            tab_style.font_size.unwrap_or(label_size)
-                        } else {
-                            label_size
-                        }))
+                        .text_color(ink)
+                        .text_size(px(tab_style.font_size.unwrap_or(label_size)))
                         .font_family(pm_design::TEXT_FONT)
-                        .font_weight(if tab_style.has_override
-                            && let Some(fw) = tab_style.font_weight
-                        {
-                            FontWeight(fw)
-                        } else {
-                            label_weight
-                        })
+                        .font_weight(tab_style.font_weight.map_or(label_weight, FontWeight))
                         .whitespace_nowrap();
-                    if tab_style.has_override {
-                        if multi {
-                            if selected {
-                                if let Some(sf) = tab_style.selected_fill.or(tab_style.fill) {
-                                    cell = cell.bg(rgb(sf));
-                                }
-                            } else {
-                                if let Some(f) = tab_style.fill {
-                                    cell = cell.bg(rgb(f));
-                                }
-                                if let Some(hf) = tab_style.hover_fill {
-                                    cell = cell.hover_style(move |s| s.bg(rgb(hf)));
-                                }
-                            }
-                            if let Some(bc) = tab_style.border_color {
-                                let bw = if tab_style.border_width > 0.0 {
-                                    tab_style.border_width
-                                } else {
-                                    1.0
-                                };
-                                cell = cell.border(px(bw)).border_color(rgb(bc));
-                            } else if tab_style.border_width > 0.0 {
-                                cell = cell.border(px(tab_style.border_width));
-                            }
-                            if let Some(px_val) = tab_style.padding_x {
-                                cell = cell.px(px(px_val));
-                            }
+                    if multi {
+                        let fill = tab_style.selected_fill.filter(|_| selected).or(tab_style.fill);
+                        if let Some(fill) = fill {
+                            cell = cell.bg(rgb(fill));
                         }
-                        if let Some(h_val) = tab_style.height {
-                            cell = cell.h(px(h_val));
+                        if !selected && let Some(hf) = tab_style.hover_fill {
+                            cell = cell.hover_style(move |s| s.bg(rgb(hf)));
                         }
-                        if tab_style.opacity < 1.0 {
-                            cell = cell.opacity(tab_style.opacity);
+                        if let Some(px_val) = tab_style.padding_x {
+                            cell = cell.px(px(px_val));
                         }
                     }
+                    if let Some(h_val) = tab_style.height {
+                        cell = cell.h(px(h_val));
+                    }
+                    cell = framed(cell, &tab_style, 0., |cell, width| {
+                        if multi { cell.border(width) } else { cell }
+                    });
                     if multi {
                         cell = kit.track_hover(cell, hover_key);
                     }
-                    // A closable tab's close button slides in at its trailing
-                    // end with the hover while the title's end fades out under
-                    // it (the window's tabs); the title itself never moves.
-                    // Grown, the title keeps its whole room. Only in a full
-                    // strip does the button stand over the title's end, which
-                    // fades out under it (the window's tabs); the title itself
-                    // is never cut again.
-                    let close_lead = pm_design::tab::CLOSE_PAD + pm_design::tab::CLOSE;
-                    let label_right = if grows {
-                        TAB_PADDING
-                    } else {
-                        TAB_PADDING + (close_lead - TAB_PADDING) * reveal
-                    };
+                    // In crowded strips only the end of this title fades under the button.
+                    let label_right = TAB_PADDING + (close_inset - TAB_PADDING) * reveal;
                     cell = cell
                         .when(multi, |s| s.w(px(drawn)))
                         .when(!multi, |s| s.max_w(px(drawn)))
@@ -6269,25 +6125,9 @@ impl Editor {
                                 .when(icon.is_some() || badge.is_some(), |d| {
                                     d.flex().items_center().gap(px(t.space.xs))
                                 })
-                                .children(icon.map(|icon| {
-                                    crate::symbol::symbol(
-                                        icon,
-                                        m.symbol_inline,
-                                        crate::symbol::Weight::Medium,
-                                        c.secondary,
-                                        w,
-                                    )
-                                }))
+                                .children(icon.map(|icon| header_icon(icon, &t, w)))
                                 .child(label.clone())
-                                .children(badge.map(|badge| {
-                                    div()
-                                        .px(px(t.space.xs))
-                                        .rounded(px(m.control_radius))
-                                        .bg(rgb(c.selected_fill))
-                                        .text_color(rgb(c.accent))
-                                        .text_size(px(t.typography.minimum))
-                                        .child(badge.to_owned())
-                                }));
+                                .children(badge.map(|badge| header_badge(badge, &t)));
                             if multi {
                                 div()
                                     .absolute()
@@ -6319,7 +6159,6 @@ impl Editor {
                     // Always there for the keyboard (Tab reaches it, and it
                     // shows while focused); seen only with the hover.
                     if closable && !dragging {
-                        let slide = pm_design::tab::CLOSE_SLIDE * (1. - reveal);
                         cell = cell.child(
                             div()
                                 .id(format!("close-{tab}"))
@@ -6328,7 +6167,7 @@ impl Editor {
                                 .tab_index(0)
                                 .absolute()
                                 .top(px((m.control - pm_design::tab::CLOSE) / 2.))
-                                .right(px(pm_design::tab::CLOSE_PAD - slide))
+                                .right(px(pm_design::tab::CLOSE_PAD))
                                 .size(px(pm_design::tab::CLOSE))
                                 .rounded(px(t
                                     .radius
@@ -6348,8 +6187,15 @@ impl Editor {
                                     c.secondary,
                                     w,
                                 ))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    if reveal >= 0.5 {
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                    if reveal < 0.5 && !event.is_keyboard() {
+                                        return;
+                                    }
                                     cx.stop_propagation();
                                     this.shell_command(&format!("panel:close:{close_id}"), cx);
                                 })),
@@ -6693,15 +6539,7 @@ impl Editor {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 );
             }
-            if let Some(mount) = header_mount
-                && mount.mode == pm_design::UiMountMode::Append
-            {
-                header = header.child(kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                ));
-            }
+            header = header.children(header_parts.after);
             // A folded panel says so: an unfold button at the header's
             // trailing edge (a double-click on the header does the same).
             // It opens toward the room: up from the bottom row, down
@@ -6748,7 +6586,7 @@ impl Editor {
                 );
             }
             if !dragging && let Some((highlighted, start)) = &self.header_wash {
-                let progress = start.elapsed().as_secs_f32() / 1.2;
+                let progress = start.elapsed().as_secs_f32() / 0.2;
                 if highlighted == &id && progress < 1. && !t.accessibility.reduce_motion {
                     header = header.bg(rgb(pm_design::color::mix(
                         c.selected_fill,
@@ -6792,28 +6630,8 @@ impl Editor {
                 let focused = f.contains_focused(w, cx);
                 i.panel_focused(&id, focused, cx);
             }
-            let (mount_top, mount_bottom) = match panel_mount {
-                Some(mount) => match mount.mode {
-                    pm_design::UiMountMode::Prepend => (
-                        self.extension_slot_heights
-                            .borrow()
-                            .get(&format!("panel-mount:{id}.top"))
-                            .copied()
-                            .unwrap_or_default(),
-                        0.,
-                    ),
-                    pm_design::UiMountMode::Append => (
-                        0.,
-                        self.extension_slot_heights
-                            .borrow()
-                            .get(&format!("panel-mount:{id}.bottom"))
-                            .copied()
-                            .unwrap_or_default(),
-                    ),
-                    pm_design::UiMountMode::Replace => (0., 0.),
-                },
-                None => (0., 0.),
-            };
+            let [mount_top, mount_bottom] =
+                if panel_mount.is_some() { self.mount_heights(&id) } else { [0., 0.] };
             let body_height = (p.rect.h - header_height - top_height - bottom_height - mount_top - mount_bottom).max(0.);
             // The app's panel callback measures a header-inclusive rect.
             let body_bounds = Rect {
@@ -6862,87 +6680,38 @@ impl Editor {
             } else {
                 content
             };
-            let content = if let Some(mount) = panel_mount {
-                let mounted = kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                );
-                let body_h = (p.rect.h - header_height).max(0.);
-                let mount_heights = self.extension_slot_heights.clone();
-                let top_key = format!("panel-mount:{id}.top");
-                let bottom_key = format!("panel-mount:{id}.bottom");
-                match mount.mode {
-                    pm_design::UiMountMode::Replace => Some(
-                        div()
-                            .w_full()
-                            .h(px(body_h))
-                            .p(px(t.space.md))
-                            .overflow_hidden()
-                            .child(mounted)
-                            .into_any_element(),
-                    ),
-                    pm_design::UiMountMode::Prepend => {
-                        let heights = mount_heights.clone();
-                        Some(
-                            div()
-                                .w_full()
-                                .h(px(body_h))
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .p(px(t.space.xs))
-                                        .child(mounted)
-                                        .on_children_prepainted(move |bounds, w, _| {
-                                            let h = bounds
-                                                .first()
-                                                .map_or(0., |b| f32::from(b.size.height))
-                                                + t.space.xs * 2.;
-                                            let mut map = heights.borrow_mut();
-                                            if (map.get(&top_key).copied().unwrap_or_default() - h).abs() > 0.5 {
-                                                map.insert(top_key.clone(), h);
-                                                w.on_next_frame(|w, _| w.refresh());
-                                            }
-                                        }),
-                                )
-                                .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
-                                .into_any_element(),
-                        )
-                    }
-                    pm_design::UiMountMode::Append => {
-                        let heights = mount_heights.clone();
-                        Some(
-                            div()
-                                .w_full()
-                                .h(px(body_h))
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .p(px(t.space.xs))
-                                        .child(mounted)
-                                        .on_children_prepainted(move |bounds, w, _| {
-                                            let h = bounds
-                                                .first()
-                                                .map_or(0., |b| f32::from(b.size.height))
-                                                + t.space.xs * 2.;
-                                            let mut map = heights.borrow_mut();
-                                            if (map.get(&bottom_key).copied().unwrap_or_default() - h).abs() > 0.5 {
-                                                map.insert(bottom_key.clone(), h);
-                                                w.on_next_frame(|w, _| w.refresh());
-                                            }
-                                        }),
-                                )
-                                .into_any_element(),
-                        )
-                    }
-                }
+            let content = if panel_mount.is_some() {
+                let parts = mounted(panel_mount);
+                // How tall the part is, for the body beside it (`mount_heights`).
+                let measured = |part: AnyElement, edge: &str| {
+                    let heights = self.extension_slot_heights.clone();
+                    let key = format!("panel-mount:{id}.{edge}");
+                    div().flex_none().p(px(t.space.xs)).child(part).on_children_prepainted(
+                        move |bounds, w, _| {
+                            let h = bounds.first().map_or(0., |b| f32::from(b.size.height))
+                                + t.space.xs * 2.;
+                            let mut map = heights.borrow_mut();
+                            if (map.get(&key).copied().unwrap_or_default() - h).abs() > 0.5 {
+                                map.insert(key.clone(), h);
+                                w.on_next_frame(|w, _| w.refresh());
+                            }
+                        },
+                    )
+                };
+                let body = div()
+                    .w_full()
+                    .h(px((p.rect.h - header_height).max(0.)))
+                    .overflow_hidden();
+                let body = match parts.instead {
+                    Some(part) => body.p(px(t.space.md)).child(part),
+                    None => body
+                        .flex()
+                        .flex_col()
+                        .children(parts.before.map(|part| measured(part, "top")))
+                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
+                        .children(parts.after.map(|part| measured(part, "bottom"))),
+                };
+                Some(body.into_any_element())
             } else {
                 content
             };
@@ -7095,6 +6864,11 @@ impl Editor {
                 .filter(|id| !self.folded(id))
                 .collect();
             integration.shown_panels(&shown, cx);
+            let widths: Vec<(&str, f32)> = shown
+                .iter()
+                .filter_map(|id| self.panel_rect(id).map(|r| (*id, r.w)))
+                .collect();
+            integration.shown_widths(&widths, cx);
         }
         self.native_body_rects = native_panels.bodies.clone();
         #[cfg(test)]
@@ -7102,21 +6876,10 @@ impl Editor {
             self.native_clip_rects = native_panels.clips.clone();
         }
         let _ = native_geometry.set(native_panels);
-        let splitter_style = if self.controls.is_empty() {
-            pm_design::ResolvedControlStyle::unmodified(&t)
-        } else {
-            self.controls.resolve(&t, "divider", "panelHeader", "chrome.splitter")
-        };
-        let splitter_accent = if splitter_style.has_override {
-            splitter_style.accent.unwrap_or(c.accent)
-        } else {
-            c.accent
-        };
-        let splitter_line_color = if splitter_style.has_override {
-            splitter_style.border_color.or(splitter_style.fill)
-        } else {
-            None
-        };
+        let splitter_style =
+            self.controls.resolve(&t, "divider", "panelHeader", "chrome.splitter");
+        let splitter_accent = splitter_style.accent.unwrap_or(c.accent);
+        let splitter_line_color = splitter_style.border_color.or(splitter_style.fill);
         for (i, d) in self.geometry.dividers.clone().into_iter().enumerate() {
             let divd = d.clone();
             let key_divider = d.clone();
@@ -7273,7 +7036,7 @@ impl Editor {
                         if e.click_count >= 2 {
                             this.gesture = None;
                             if this.layout.reset_dock(&divd)
-                                || this.layout.reset_split_from_geometry(
+                                || this.layout.reset_split(
                                     &divd,
                                     this.dock_bounds,
                                     &this.tokens,
@@ -7290,7 +7053,7 @@ impl Editor {
                         // A folded panel beside it opens first, so the
                         // drag has room to work with.
                         let next = divd.group.and_then(|g| this.geometry.next_group(divd.dock, g));
-                        if this.layout.expand_visible_beside(&divd, next) {
+                        if this.layout.expand_beside(&divd, next) {
                             this.save();
                         }
                         this.resize_live = false;
@@ -7646,40 +7409,18 @@ impl Editor {
                 continue;
             }
             let float_target = format!("floating.{float_id}");
-            let floating_style = if self.controls.is_empty() {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else if self.controls.controls.contains_key(&float_target) {
-                self.controls.resolve(&t, "card", "floating", &float_target)
-            } else if self.controls.controls.contains_key("chrome.floatingPanel") {
-                self.controls.resolve(&t, "card", "floating", "chrome.floatingPanel")
-            } else if self.controls.controls.contains_key("glass.floating") {
-                self.controls.resolve(&t, "card", "floating", "glass.floating")
-            } else {
-                self.controls.resolve(&t, "card", "floating", "chrome.floatingPanel")
-            };
+            let floating_style = self.controls.resolve_first(
+                &t,
+                "card",
+                "floating",
+                &[&float_target, "chrome.floatingPanel", "glass.floating"],
+                "chrome.floatingPanel",
+            );
             if floating_style.hidden {
                 continue;
             }
-            let floating_explicit_radius = !self.controls.is_empty()
-                && (crate::kit::has_explicit_radius(&self.controls, "card", "floating", &float_target)
-                    || crate::kit::has_explicit_radius(
-                        &self.controls,
-                        "card",
-                        "floating",
-                        "chrome.floatingPanel",
-                    )
-                    || crate::kit::has_explicit_radius(
-                        &self.controls,
-                        "card",
-                        "floating",
-                        "glass.floating",
-                    ));
-            let float_header_style = if self.controls.is_empty() {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else {
-                self.controls
-                    .resolve(&t, "panelHeader", "floating", "chrome.panelHeader")
-            };
+            let float_header_style =
+                self.controls.resolve(&t, "panelHeader", "floating", "chrome.panelHeader");
             let header_mod = panel_header_mod(&header_mods, float_id);
             let hide_header = header_mod.and_then(|p| p.hidden) == Some(true)
                 || self.hidden_panel_headers.contains(float_id.as_str());
@@ -7699,10 +7440,8 @@ impl Editor {
                 .filter(|b| !b.is_empty());
             let header_h = if hide_header {
                 0.
-            } else if float_header_style.has_override {
-                float_header_style.height.unwrap_or(m.header)
             } else {
-                m.header
+                float_header_style.height.unwrap_or(m.header)
             };
             header_facts.push(serde_json::json!({
                 "key":region_key,"kind":"floating","active":float_id,
@@ -7728,40 +7467,25 @@ impl Editor {
                     )
                 })
                 .unwrap_or_else(|| div().flex_1().into_any_element());
-            let body = if !self.controls.is_empty()
-                && let Some(mount) = self.controls.components.get(&float_target)
-            {
-                let mounted = kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                );
-                match mount.mode {
-                    pm_design::UiMountMode::Replace => div()
-                        .size_full()
-                        .p(px(t.space.md))
-                        .overflow_hidden()
-                        .child(mounted)
-                        .into_any_element(),
-                    pm_design::UiMountMode::Prepend => div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(div().flex_none().p(px(t.space.xs)).child(mounted))
-                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
-                        .into_any_element(),
-                    pm_design::UiMountMode::Append => div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
-                        .child(div().flex_none().p(px(t.space.xs)).child(mounted))
-                        .into_any_element(),
-                }
-            } else {
-                body
+            let parts = mounted(self.controls.components.get(&float_target));
+            let edge = |part| div().flex_none().p(px(t.space.xs)).child(part);
+            let body = match parts {
+                Mounted { instead: Some(part), .. } => div()
+                    .size_full()
+                    .p(px(t.space.md))
+                    .overflow_hidden()
+                    .child(part)
+                    .into_any_element(),
+                Mounted { before: None, after: None, .. } => body,
+                Mounted { before, after, .. } => div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .children(before.map(edge))
+                    .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+                    .children(after.map(edge))
+                    .into_any_element(),
             };
             let dock_target_id = float_id.clone();
             let mut float_panel = positioned(Rect {
@@ -7780,43 +7504,16 @@ impl Editor {
             .elevated(&t, pm_design::Elevation::Sheet)
             .bg(rgb(c.floating))
             .overflow_hidden();
-            if floating_style.has_override {
-                if floating_explicit_radius {
-                    float_panel = float_panel.rounded(px(floating_style.radius));
-                }
-                if floating_style.shadow == Some(false) {
-                    float_panel = float_panel.shadow_none();
-                }
-                if let Some(fill) = floating_style.fill {
-                    if floating_style.material.is_glass()
-                        && let Some(alpha) = floating_style.glass_opacity
-                    {
-                        float_panel = float_panel.bg(crate::kit::ink(fill, alpha));
-                    } else {
-                        float_panel = float_panel.bg(rgb(fill));
-                    }
-                } else if floating_style.material.is_glass()
-                    && let Some(gt) = floating_style.glass_tint
-                {
-                    float_panel = float_panel.bg(crate::kit::ink(
-                        gt,
-                        floating_style.glass_opacity.unwrap_or(0.75),
-                    ));
-                }
-                if let Some(bc) = floating_style.border_color {
-                    let bw = if floating_style.border_width > 0.0 {
-                        floating_style.border_width
-                    } else {
-                        1.0
-                    };
-                    float_panel = float_panel.border(px(bw)).border_color(rgb(bc));
-                } else if floating_style.border_width > 0.0 {
-                    float_panel = float_panel.border(px(floating_style.border_width));
-                }
-                if floating_style.opacity < 1.0 {
-                    float_panel = float_panel.opacity(floating_style.opacity);
-                }
+            if floating_style.explicit_radius {
+                float_panel = float_panel.rounded(px(floating_style.radius));
             }
+            if floating_style.shadow == Some(false) {
+                float_panel = float_panel.shadow_none();
+            }
+            if let Some((color, alpha)) = floating_style.ground(floating_style.fill, 0.75) {
+                float_panel = float_panel.bg(crate::kit::ink(color, alpha));
+            }
+            float_panel = framed(float_panel, &floating_style, 0., Styled::border);
             if !hide_header {
                 let mut float_hdr = div()
                     .h(px(header_h))
@@ -7826,26 +7523,14 @@ impl Editor {
                     .justify_between()
                     .px(px(m.inset))
                     .border_b_1()
-                    .border_color(rgb(if floating_style.has_override
-                        && let Some(bc) = floating_style.border_color
-                    {
-                        bc
-                    } else {
-                        c.separator
-                    }));
-                if float_header_style.has_override {
-                    if let Some(fill) = float_header_style.fill {
-                        float_hdr = float_hdr.bg(rgb(fill));
-                    }
-                    if let Some(bc) = float_header_style.border_color {
-                        float_hdr = float_hdr.border_color(rgb(bc));
-                    }
+                    .border_color(rgb(float_header_style
+                        .border_color
+                        .or(floating_style.border_color)
+                        .unwrap_or(c.separator)));
+                if let Some(fill) = float_header_style.fill {
+                    float_hdr = float_hdr.bg(rgb(fill));
                 }
-                let title_color = if floating_style.has_override {
-                    floating_style.text_color.unwrap_or(c.text)
-                } else {
-                    c.text
-                };
+                let title_color = floating_style.text_color.unwrap_or(c.text);
                 float_hdr = float_hdr
                     .child(
                         div()
@@ -7854,15 +7539,7 @@ impl Editor {
                             .gap(px(t.space.xs))
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .children(icon.map(|icon| {
-                                crate::symbol::symbol(
-                                    icon,
-                                    m.symbol_inline,
-                                    crate::symbol::Weight::Medium,
-                                    c.secondary,
-                                    w,
-                                )
-                            }))
+                            .children(icon.map(|icon| header_icon(icon, &t, w)))
                             .child(
                                 div()
                                     .text_size(px(t.typography.title))
@@ -7870,15 +7547,7 @@ impl Editor {
                                     .text_color(rgb(title_color))
                                     .child(title),
                             )
-                            .children(badge.map(|badge| {
-                                div()
-                                    .px(px(t.space.xs))
-                                    .rounded(px(m.control_radius))
-                                    .bg(rgb(c.selected_fill))
-                                    .text_color(rgb(c.accent))
-                                    .text_size(px(t.typography.minimum))
-                                    .child(badge.to_owned())
-                            })),
+                            .children(badge.map(|badge| header_badge(badge, &t))),
                     )
                     .child(
                         div()
@@ -7912,44 +7581,24 @@ impl Editor {
         if let Some(i) = &self.integration {
             i.publish_panel_header_regions(header_facts, cx);
         }
+        if self.maximize_hint.is_some() && let Some(hint) = self.render_maximize_hint(&kit, w, cx) {
+            root = root.child(hint);
+        }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
         }
         let status_left = status_zones.next().flatten();
         let status_center = status_zones.next().flatten();
         let status_right = status_zones.next().flatten();
-        let sb_leading_mount = (!self.controls.is_empty())
-            .then(|| self.controls.components.get("statusBar.leading"))
-            .flatten();
-        let sb_trailing_mount = (!self.controls.is_empty())
-            .then(|| self.controls.components.get("statusBar.trailing"))
-            .flatten();
-        let ws_style = if self.controls.is_empty() {
-            pm_design::ResolvedControlStyle::unmodified(&t)
-        } else if self.controls.controls.contains_key("status.workspace") {
-            self.controls.resolve(&t, "select", "statusBar", "status.workspace")
-        } else {
-            self.controls.resolve(&t, "select", "statusBar", "chrome.statusWorkspace")
-        };
-        let ws_explicit_radius = !self.controls.is_empty()
-            && (crate::kit::has_explicit_radius(
-                &self.controls,
-                "select",
-                "statusBar",
-                "chrome.statusWorkspace",
-            ) || crate::kit::has_explicit_radius(
-                &self.controls,
-                "select",
-                "statusBar",
-                "status.workspace",
-            ));
-        let status_explicit_radius = !self.controls.is_empty()
-            && crate::kit::has_explicit_radius(
-                &self.controls,
-                "banner",
-                "statusBar",
-                "chrome.statusBar",
-            );
+        let sb_leading_mount = self.controls.components.get("statusBar.leading");
+        let sb_trailing_mount = self.controls.components.get("statusBar.trailing");
+        let ws_style = self.controls.resolve_first(
+            &t,
+            "select",
+            "statusBar",
+            &["status.workspace", "chrome.statusWorkspace"],
+            "chrome.statusWorkspace",
+        );
         let status_bounds = Rect {
             x: 0.,
             y: f32::from(viewport.height) - effective_status_h,
@@ -7997,91 +7646,23 @@ impl Editor {
         if !status_visible {
             return root.into_any_element();
         }
-        let leading_el = if let Some(mount) = sb_leading_mount {
-            let mounted = kit.render_component_interactive(
-                &mount.component,
-                &component_state,
-                &component_interaction,
-            );
-            match mount.mode {
-                pm_design::UiMountMode::Replace => div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(m.gap))
-                    .child(mounted),
-                pm_design::UiMountMode::Prepend => div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(m.gap))
-                    .child(mounted)
-                    .children(left.clone().map(|text| div().truncate().child(text)))
-                    .children(status_left),
-                pm_design::UiMountMode::Append => div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(m.gap))
-                    .children(left.clone().map(|text| div().truncate().child(text)))
-                    .children(status_left)
-                    .child(mounted),
-            }
-        } else {
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .gap(px(m.gap))
+        let status_row = || div().min_w(px(0.)).flex().items_center().gap(px(m.gap));
+        let leading = mounted(sb_leading_mount);
+        let leading_el = status_row().flex_1();
+        let leading_el = match leading.instead {
+            Some(part) => leading_el.child(part),
+            None => leading_el
+                .children(leading.before)
                 .children(left.clone().map(|text| div().truncate().child(text)))
                 .children(status_left)
+                .children(leading.after),
         };
-        let trailing_el = if let Some(mount) = sb_trailing_mount
-            && mount.mode == pm_design::UiMountMode::Replace
-        {
-            div()
-                .when(has_center, |d| d.flex_1())
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(m.gap))
-                .child(kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                ))
-        } else {
-            let prepended = sb_trailing_mount
-                .filter(|m| m.mode == pm_design::UiMountMode::Prepend)
-                .map(|mount| {
-                    kit.render_component_interactive(
-                        &mount.component,
-                        &component_state,
-                        &component_interaction,
-                    )
-                });
-            let appended = sb_trailing_mount
-                .filter(|m| m.mode == pm_design::UiMountMode::Append)
-                .map(|mount| {
-                    kit.render_component_interactive(
-                        &mount.component,
-                        &component_state,
-                        &component_interaction,
-                    )
-                });
-            div()
-                .when(has_center, |d| d.flex_1())
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(m.gap))
-                .children(prepended)
+        let trailing = mounted(sb_trailing_mount);
+        let trailing_el = status_row().when(has_center, |d| d.flex_1()).justify_end();
+        let trailing_el = match trailing.instead {
+            Some(part) => trailing_el.child(part),
+            None => trailing_el
+                .children(trailing.before)
                 .children(status_right)
                 .children(offline.filter(|s| !s.is_empty()).map(|alert| {
                     div()
@@ -8114,24 +7695,9 @@ impl Editor {
                         .child(facts)
                 }))
                 .children(workspace.map(|workspace| {
-                    let ws_hover = if ws_style.has_override {
-                        ws_style.hover_fill.unwrap_or(c.hover)
-                    } else {
-                        c.hover
-                    };
-                    let ws_text = if ws_style.has_override {
-                        ws_style.text_color.unwrap_or(c.text)
-                    } else {
-                        c.text
-                    };
-                    let ws_chevron = if ws_style.has_override {
-                        ws_style
-                            .muted_text_color
-                            .or(ws_style.text_color)
-                            .unwrap_or(c.muted)
-                    } else {
-                        c.muted
-                    };
+                    let ws_hover = ws_style.hover_fill.unwrap_or(c.hover);
+                    let ws_text = ws_style.text_color.unwrap_or(c.text);
+                    let ws_chevron = ws_style.quiet_text().unwrap_or(c.muted);
                     let mut ws_btn = div()
                         .id("status-workspace")
                         .track_focus(&self.workspace_focus)
@@ -8159,33 +7725,21 @@ impl Editor {
                             ws_chevron,
                             w,
                         ));
-                    if ws_style.has_override {
-                        if ws_explicit_radius {
-                            ws_btn = ws_btn.rounded(px(ws_style.radius));
-                        }
-                        if let Some(fill) = ws_style.fill {
-                            ws_btn = ws_btn.bg(rgb(fill));
-                        }
-                        if let Some(bc) = ws_style.border_color {
-                            ws_btn = ws_btn
-                                .border(px(ws_style.border_width.max(1.0)))
-                                .border_color(rgb(bc));
-                        } else if ws_style.border_width > 0.0 {
-                            ws_btn = ws_btn.border(px(ws_style.border_width));
-                        }
-                        if let Some(h_val) = ws_style.height {
-                            ws_btn = ws_btn.h(px(h_val));
-                        }
-                        if let Some(px_val) = ws_style.padding_x {
-                            ws_btn = ws_btn.px(px(px_val));
-                        }
-                        if ws_style.opacity < 1.0 {
-                            ws_btn = ws_btn.opacity(ws_style.opacity);
-                        }
+                    if ws_style.explicit_radius {
+                        ws_btn = ws_btn.rounded(px(ws_style.radius));
                     }
-                    ws_btn
+                    if let Some(fill) = ws_style.fill {
+                        ws_btn = ws_btn.bg(rgb(fill));
+                    }
+                    if let Some(h_val) = ws_style.height {
+                        ws_btn = ws_btn.h(px(h_val));
+                    }
+                    if let Some(px_val) = ws_style.padding_x {
+                        ws_btn = ws_btn.px(px(px_val));
+                    }
+                    framed(ws_btn, &ws_style, 1., Styled::border)
                 }))
-                .children(appended)
+                .children(trailing.after),
         };
         let mut status_bar = positioned(Rect {
             x: 0.,
@@ -8212,33 +7766,19 @@ impl Editor {
         .px(px(m.inset + m.gap))
         .text_size(px(t.typography.minimum))
         .text_color(rgb(c.muted));
-        if status_bar_style.has_override {
-            if let Some(fill) = status_bar_style.fill {
-                status_bar = status_bar.bg(rgb(fill));
-            }
-            if let Some(tc) = status_bar_style.text_color {
-                status_bar = status_bar.text_color(rgb(tc));
-            }
-            if let Some(bc) = status_bar_style.border_color {
-                let bw = if status_bar_style.border_width > 0.0 {
-                    status_bar_style.border_width
-                } else {
-                    1.0
-                };
-                status_bar = status_bar.border_t(px(bw)).border_color(rgb(bc));
-            } else if status_bar_style.border_width > 0.0 {
-                status_bar = status_bar.border_t(px(status_bar_style.border_width));
-            }
-            if status_explicit_radius {
-                status_bar = status_bar.rounded(px(status_bar_style.radius));
-            }
-            if let Some(px_val) = status_bar_style.padding_x {
-                status_bar = status_bar.px(px(px_val));
-            }
-            if status_bar_style.opacity < 1.0 {
-                status_bar = status_bar.opacity(status_bar_style.opacity);
-            }
+        if let Some(fill) = status_bar_style.fill {
+            status_bar = status_bar.bg(rgb(fill));
         }
+        if let Some(tc) = status_bar_style.text_color {
+            status_bar = status_bar.text_color(rgb(tc));
+        }
+        if status_bar_style.explicit_radius {
+            status_bar = status_bar.rounded(px(status_bar_style.radius));
+        }
+        if let Some(px_val) = status_bar_style.padding_x {
+            status_bar = status_bar.px(px(px_val));
+        }
+        status_bar = framed(status_bar, &status_bar_style, 0., Styled::border_t);
         let ink_rect = (0., f32::from(viewport.height) - effective_status_h, f32::from(viewport.width), effective_status_h);
         self.ink.place("status", ink_rect);
         if let Some(f) = self.ink.filter("status", std::time::Instant::now(), c.accent, c.panel) {
@@ -9739,18 +9279,57 @@ mod tests {
         window
             .update(cx, |v, _, cx| {
                 v.sync_workspaces(cx);
-                let mut timeline = v.chrome.timeline.clone();
-                timeline.apply_patch(&serde_json::json!({
+                let mut chrome = v.chrome.clone();
+                chrome.timeline.apply_patch(&serde_json::json!({
                     "columns": ["visibility", "solo", "blendMode"],
                     "showColumnHeaders": true,
                 }));
-                v.set_timeline_chrome_override(timeline, cx);
+                v.apply_chrome(&chrome, cx);
                 assert_eq!(
                     v.workspace_record()["chrome"]["timeline"]["columns"],
                     serde_json::json!(["visibility", "solo", "blendMode"])
                 );
-                v.set_timeline_chrome_override(Default::default(), cx);
+                v.apply_chrome(&Default::default(), cx);
                 assert!(v.workspace_record()["chrome"].get("timeline").is_none());
+            })
+            .unwrap();
+    }
+
+    /// A chrome edit shows at once, and survives a swap that was already on
+    /// its way when it came.
+    #[gpui::test]
+    fn chrome_edits_show_at_once_and_outlive_a_pending_swap(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx)
+        });
+        window
+            .update(cx, |v, _, cx| {
+                let host = crate::control_plane::HostProfile::LIVE_MCP;
+                let mut plane = v.control_plane();
+                let ctx = v.execute_context(cx);
+                let wide = serde_json::json!({"spec": {"fullWidthBottom": true}});
+                plane.execute("layout.set", &wide, &ctx, host).unwrap();
+                v.ink.edit(plane, crate::ui_ink::Regions::All, std::time::Instant::now());
+
+                for (op, args) in [
+                    ("chrome.timeline.set", serde_json::json!({"rowHeight": 34})),
+                    ("chrome.toolbar.set", serde_json::json!({"hidden": ["share"]})),
+                    ("chrome.statusBar.set", serde_json::json!({"visible": false})),
+                ] {
+                    let mut plane = v.control_plane();
+                    let out = plane.execute(op, &args, &ctx, host).unwrap();
+                    v.apply_executed(&out, &plane, cx).unwrap();
+                }
+                assert!(!v.layout.full_width_bottom, "the layout still waits for its swap");
+                let pending = v.ink.pending.take().unwrap();
+                for _ in 0..2 {
+                    assert_eq!(v.chrome.timeline.row_height, Some(34.));
+                    assert!(v.chrome.toolbar.hidden.iter().any(|id| id == "share"));
+                    assert_eq!(v.chrome.status_bar.visible, Some(false));
+                    assert_eq!(v.workspace_record()["chrome"]["timeline"]["rowHeight"], 34.);
+                    v.apply_control_plane_now(&pending, cx).unwrap();
+                    assert!(v.layout.full_width_bottom);
+                }
             })
             .unwrap();
     }
@@ -10360,6 +9939,59 @@ mod tests {
             assert_ne!(v.layout, before, "drop commits in the release dispatch");
         });
         eprintln!("PANEL_AWAY release-to-observed-commit {:?}", released.elapsed());
+    }
+
+    #[gpui::test]
+    fn maximize_panel_hint_fades_and_resets_on_restore(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let hold = Duration::from_secs_f64(tokens.motion.note_hold);
+        let fade = Duration::from_secs_f64(tokens.motion.exit);
+        let (view, cx) = cx.add_window_view(|_, cx| Editor::new(tokens, None, cx));
+        let toggle = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    let command = crate::Command {
+                        name: "maximizePanel".into(),
+                        args: vec![],
+                        token: None,
+                    };
+                    v.command(command, w, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        cx.run_until_parked();
+        toggle(cx);
+        assert!(cx.debug_bounds("maximize-hint").is_some());
+        view.read_with(cx, |v, _| {
+            let (message, _) = v.maximize_hint.as_ref().unwrap();
+            assert_eq!(message.as_ref(), "Press Backtick (`) again to return to full view");
+        });
+        cx.executor().advance_clock(hold / 2);
+        toggle(cx);
+        assert!(cx.debug_bounds("maximize-hint").is_none());
+        let original = crate::keymap::current();
+        let mut remapped = original.clone();
+        let binding = remapped.iter_mut().find(|b| b.command == "maximizePanel").unwrap();
+        binding.chord = "cmd+shift+j".into();
+        crate::keymap::set_current(remapped);
+        toggle(cx);
+        crate::keymap::set_current(original);
+        view.read_with(cx, |v, _| {
+            let (message, _) = v.maximize_hint.as_ref().unwrap();
+            assert_eq!(message.as_ref(), "Press ⇧⌘J again to return to full view");
+        });
+        cx.executor().advance_clock(hold / 2 + fade);
+        cx.simulate_frame();
+        assert!(cx.debug_bounds("maximize-hint").is_some());
+        cx.executor().advance_clock(hold / 2 - fade / 2);
+        cx.simulate_frame();
+        assert!(cx.debug_bounds("maximize-hint").is_some());
+        cx.executor().advance_clock(fade);
+        cx.simulate_frame();
+        assert!(cx.debug_bounds("maximize-hint").is_none());
+        view.read_with(cx, |v, _| assert!(v.maximized_panel.is_some()));
     }
 
     #[gpui::test]
@@ -11298,7 +10930,7 @@ mod tests {
                 .expect("the row's splitter")
         });
         view.update(cx, |v, cx| {
-            assert!(v.layout.expand_beside(&band));
+            assert!(v.layout.expand_beside(&band, band.group.map(|i| i + 1)));
             cx.notify();
         });
         cx.run_until_parked();
@@ -11352,6 +10984,37 @@ mod tests {
     fn at(p: (f32, f32)) -> gpui::Point<gpui::Pixels> {
         gpui::point(gpui::px(p.0), gpui::px(p.1))
     }
+    #[gpui::test]
+    fn revealing_a_close_button_keeps_neighbouring_tabs_fixed(cx: &mut TestAppContext) {
+        let mut tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        tokens.motion.reduced = 0.001;
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(tokens, None, cx);
+            let right = editor.layout.docks.iter_mut().find(|d| d.id == "right").unwrap();
+            right.size = Some(420.);
+            right.groups = vec![crate::layout::Group {
+                tabs: vec!["inspector".into(), "easing".into()],
+                active: 0,
+                size: None,
+                collapsed: false,
+            }];
+            editor
+        });
+        cx.run_until_parked();
+        let (target, before) = view.read_with(cx, |v, _| {
+            (tab_middle(v, "inspector"), v.tab_rect("easing").unwrap())
+        });
+        cx.simulate_mouse_move(at(target), None, drag_none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.motion.hovers.amount(crate::kit::key("tab-inspector")), 1.);
+            assert_eq!(v.tab_rect("easing").unwrap(), before);
+        });
+    }
+
     /// The middle of `id`'s tab (or lone title).
     fn tab_middle(v: &Editor, id: &str) -> (f32, f32) {
         let r = v.tab_rect(id).unwrap_or_else(|| panic!("{id} has a tab"));
@@ -11900,9 +11563,11 @@ mod tests {
             assert_eq!(v.geometry_with_painted_tabs().tabs[&(d,g)].len(), painted.len());
         });
         view.update(cx, |v, cx| {
-            v.set_panel_header_override("timeline", crate::control_plane::PanelHeaderOverride {
+            let mut chrome = v.chrome.clone();
+            chrome.set_panel_header("timeline", crate::control_plane::PanelHeaderOverride {
                 hidden: Some(true), ..Default::default()
-            }, cx).unwrap();
+            }).unwrap();
+            v.apply_chrome(&chrome, cx);
             // Floating chrome follows the same private-region lifecycle, but
             // retains its original native Dock button.
             v.chrome.floating_panels.insert("color".into(), crate::control_plane::FloatingPanelRect {
@@ -12712,6 +12377,29 @@ fn panel_header_alias(id: &str) -> Option<&'static str> {
     }
 }
 
+/// An extension's part before, instead of or after what it is mounted on.
+#[derive(Default)]
+struct Mounted {
+    before: Option<AnyElement>,
+    instead: Option<AnyElement>,
+    after: Option<AnyElement>,
+}
+
+/// The symbol and the badge an extension puts beside a panel's title.
+fn header_icon(icon: &str, t: &Tokens, w: &mut Window) -> impl IntoElement {
+    let weight = crate::symbol::Weight::Medium;
+    crate::symbol::symbol(icon, t.metrics.symbol_inline, weight, t.colors.secondary, w)
+}
+fn header_badge(badge: &str, t: &Tokens) -> Div {
+    div()
+        .px(px(t.space.xs))
+        .rounded(px(t.metrics.control_radius))
+        .bg(rgb(t.colors.selected_fill))
+        .text_color(rgb(t.colors.accent))
+        .text_size(px(t.typography.minimum))
+        .child(badge.to_owned())
+}
+
 fn panel_header_mod<'a>(
     mods: &'a HashMap<String, PanelHeaderMod>,
     id: &str,
@@ -12847,7 +12535,6 @@ fn chrome_rail_aria_label(target: &str) -> &'static str {
 struct ChromeRailPlan {
     target: &'static str,
     style: pm_design::ResolvedControlStyle,
-    explicit_radius: bool,
     horizontal: bool,
     window_drag: bool,
     pad_left: f32,
@@ -12867,16 +12554,13 @@ impl Editor {
         window_drag: bool,
         t: &Tokens,
     ) -> Option<ChromeRailPlan> {
-        if self.controls.is_empty() {
+        if !self.controls.components.contains_key(target) {
             return None;
         }
-        let _mount = self.controls.components.get(target)?;
         let style = self.controls.resolve(t, "card", "panelHeader", target);
         if style.hidden {
             return None;
         }
-        let explicit_radius =
-            crate::kit::has_explicit_radius(&self.controls, "card", "panelHeader", target);
         let m = &t.metrics;
         let default_px = if horizontal { m.inset } else { m.gap };
         let default_py = if horizontal { t.space.xs } else { m.inset };
@@ -12888,15 +12572,7 @@ impl Editor {
         };
         let pad_y = style.padding_y.unwrap_or(default_py).max(0.);
         let gap = style.gap.unwrap_or(t.space.sm).max(0.);
-        let border_width = if style.has_override {
-            if style.border_color.is_some() {
-                style.border_width.max(1.0)
-            } else {
-                style.border_width.max(0.0)
-            }
-        } else {
-            0.0
-        };
+        let border_width = style.border(1.).map_or(0., |(width, _)| width);
         let measured = self
             .chrome_rail_sizes
             .borrow()
@@ -12928,7 +12604,6 @@ impl Editor {
         Some(ChromeRailPlan {
             target,
             style,
-            explicit_radius,
             horizontal,
             window_drag,
             pad_left,
@@ -12952,11 +12627,7 @@ impl Editor {
         let mount = &self.controls.components[plan.target];
         let c = &t.colors;
         let style = &plan.style;
-        let outer_radius = if style.has_override && plan.explicit_radius {
-            style.radius.max(0.)
-        } else {
-            0.
-        };
+        let outer_radius = if style.explicit_radius { style.radius.max(0.) } else { 0. };
         let mut rail = positioned(plan.rect)
             .id(SharedString::from(format!("chrome-rail-{}", plan.target)))
             .accessibility_id(format!("shell.{}", plan.target))
@@ -12978,22 +12649,10 @@ impl Editor {
             .overflow_hidden()
             .text_color(rgb(style.text_color.unwrap_or(c.text)));
 
-        if let Some(fill) = style.fill {
-            if style.material.is_glass()
-                && let Some(alpha) = style.glass_opacity
-            {
-                rail = rail.bg(crate::kit::ink(fill, alpha));
-            } else {
-                rail = rail.bg(rgb(fill));
-            }
-        } else if style.material.is_glass()
-            && let Some(gt) = style.glass_tint
-        {
-            rail = rail.bg(crate::kit::ink(gt, style.glass_opacity.unwrap_or(0.68)));
-        } else {
-            rail = rail.bg(tint(c.panel, t.translucency.panel));
-        }
-
+        rail = rail.bg(match style.ground(style.fill, 0.68) {
+            Some((color, alpha)) => crate::kit::ink(color, alpha),
+            None => tint(c.panel, t.translucency.panel),
+        });
         if let Some(fs) = style.font_size {
             rail = rail.text_size(px(fs));
         }
@@ -13024,7 +12683,7 @@ impl Editor {
         } else if style.shadow == Some(false) {
             rail = rail.shadow_none();
         }
-        if style.has_override && style.opacity < 1.0 {
+        if style.opacity < 1.0 {
             rail = rail.opacity(style.opacity);
         }
         if plan.window_drag {
@@ -13277,10 +12936,10 @@ mod chrome_rail_tests {
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
             let m = v.tokens.metrics;
-            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
-            let bottom = v.chrome_rail_rect(CHROME_BOTTOM_BAR).expect("bottomBar rect");
-            let left = v.chrome_rail_rect(CHROME_LEFT_RAIL).expect("leftRail rect");
-            let right = v.chrome_rail_rect(CHROME_RIGHT_RAIL).expect("rightRail rect");
+            let top = v.chrome_rail_rects.get(CHROME_TOP_BAR).copied().expect("topBar rect");
+            let bottom = v.chrome_rail_rects.get(CHROME_BOTTOM_BAR).copied().expect("bottomBar rect");
+            let left = v.chrome_rail_rects.get(CHROME_LEFT_RAIL).copied().expect("leftRail rect");
+            let right = v.chrome_rail_rects.get(CHROME_RIGHT_RAIL).copied().expect("rightRail rect");
 
             let vw = top.w;
             let vh = bottom.y + bottom.h;
@@ -13342,7 +13001,7 @@ mod chrome_rail_tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
-            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
+            let top = v.chrome_rail_rects.get(CHROME_TOP_BAR).copied().expect("topBar rect");
             assert_eq!(top.x, 0.);
             assert_eq!(top.y, 0.);
             assert_eq!(top.h, 40.);
@@ -13360,7 +13019,7 @@ mod chrome_rail_tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
-            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
+            let top = v.chrome_rail_rects.get(CHROME_TOP_BAR).copied().expect("topBar rect");
             assert_eq!(top.y, v.tokens.metrics.toolbar);
             let plan = v
                 .resolve_chrome_rail(CHROME_TOP_BAR, true, false, &v.tokens)
@@ -13416,9 +13075,9 @@ mod chrome_rail_tests {
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
             let m = v.tokens.metrics;
-            assert!(v.chrome_rail_rect(CHROME_TOP_BAR).is_none());
-            assert!(v.chrome_rail_rect(CHROME_LEFT_RAIL).is_none());
-            let bottom = v.chrome_rail_rect(CHROME_BOTTOM_BAR).expect("bottomBar rect");
+            assert!(v.chrome_rail_rects.get(CHROME_TOP_BAR).is_none());
+            assert!(v.chrome_rail_rects.get(CHROME_LEFT_RAIL).is_none());
+            let bottom = v.chrome_rail_rects.get(CHROME_BOTTOM_BAR).copied().expect("bottomBar rect");
             let vh = bottom.y + bottom.h + m.status;
             assert_eq!(bottom.y, vh - m.status - 42.);
             assert_eq!(v.dock_bounds.x, m.dock_gap);
@@ -13524,9 +13183,7 @@ mod chrome_rail_tests {
                 // 4. Onboarding's named preset must write the whole workspace,
                 // not just the shell's theme and controls.
                 let before = v.control_plane();
-                let (bundle, preset) = crate::interface_mod::build_onboarding_blend(
-                    &["after-effects".into()], "");
-                v.apply_persisted_interface_mod(bundle, Some(&preset), cx).unwrap();
+                v.apply_persisted_interface_mod(Default::default(), Some("after-effects"), cx).unwrap();
                 v.sync_workspaces(cx);
                 assert_eq!(v.layout.workspace, "after-effects");
                 assert!(v.layout.full_width_bottom);

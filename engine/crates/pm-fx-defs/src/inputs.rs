@@ -142,21 +142,6 @@ pub fn empty_reference(kind: &str) -> Option<EffectInput> {
     })
 }
 
-/// Only known layer identities change. Path and asset identities and explicit
-/// empty selections survive. Deletion/Undo policy belongs to the single writer.
-pub fn remap_layers(inputs: &mut Inputs, ids: &BTreeMap<String, String>) {
-    for input in inputs.values_mut() {
-        let id = match input {
-            EffectInput::Layer(r) => &mut r.layer_id,
-            EffectInput::Path(r) => &mut r.layer_id,
-            EffectInput::Asset(_) => continue,
-        };
-        if let Some(mapped) = id.as_ref().and_then(|id| ids.get(id)) {
-            *id = Some(mapped.clone());
-        }
-    }
-}
-
 /// Source/masks/effects, processing space, exact timestamp and exclusive prefix
 /// all contribute to identity. No quantization to nominal video frames.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -219,52 +204,6 @@ pub fn temporal_times(
                 Err(CatalogError("invalid temporal input timestamp".into()))
             } else {
                 Ok(if at == 0. { 0. } else { at })
-            }
-        })
-        .collect()
-}
-
-/// Ordinary stack + masks + ping-pong reserve six surfaces in addition to
-/// exact input leases. Checked arithmetic refuses overflow before allocation.
-pub fn assert_input_budget(
-    count: usize,
-    frame_bytes: u64,
-    budget: u64,
-) -> Result<(), CatalogError> {
-    let bytes = u64::try_from(count)
-        .ok()
-        .and_then(|n| n.checked_add(6))
-        .and_then(|n| n.checked_mul(frame_bytes));
-    if bytes.is_none_or(|n| n > budget) {
-        return Err(CatalogError(
-            "layer inputs exceed framebuffer memory budget".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Exact shutter phases; negative shutters keep their authored sample order.
-/// Zero options use the reference's existing default (`||`), not a new UX rule.
-pub fn motion_blur_times(
-    time: f64,
-    fps: f64,
-    samples: Option<f64>,
-    shutter: Option<f64>,
-) -> Result<Vec<f64>, CatalogError> {
-    let count = samples.filter(|v| *v != 0.).unwrap_or(10.);
-    let shutter = shutter.filter(|v| *v != 0.).unwrap_or(0.5);
-    if ![time, fps, count, shutter].iter().all(|v| v.is_finite()) {
-        return Err(CatalogError("non-finite shutter sampling".into()));
-    }
-    let count = (count + 0.5).floor().clamp(1., 64.) as u32;
-    let interval = shutter / fps.max(1.);
-    (0..count)
-        .map(|i| {
-            let at = time + ((f64::from(i) + 0.5) / f64::from(count) - 0.5) * interval;
-            if at.is_finite() {
-                Ok(at)
-            } else {
-                Err(CatalogError("non-finite shutter timestamp".into()))
             }
         })
         .collect()

@@ -33,14 +33,12 @@ fn main() {
     let mut seeks = 60usize;
     let mut fresh = false;
     let mut gop = false;
-    let mut skip = true;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--seeks" => seeks = it.next().unwrap().parse().unwrap(),
             "--fresh" => fresh = true,
             "--gop" => gop = true,
-            "--no-skip" => skip = false,
             other => panic!("unknown argument {other}"),
         }
     }
@@ -79,7 +77,6 @@ fn main() {
             let t = Instant::now();
             let s =
                 guard.get_or_insert_with(|| svc.session(&src, 1, DecodePurpose::Display).unwrap());
-            s.set_skip_disposable(skip);
             let before = s.stats();
             let f = s.frame(k).unwrap_or_else(|e| panic!("frame {k}: {e}"));
             let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -104,7 +101,6 @@ fn main() {
     println!("random seek: {}", dist(&mut lat));
     // A forward drag one frame at a time (the spec's drag), from frame 1.
     let mut s = svc.session(&src, 2, DecodePurpose::Display).unwrap();
-    s.set_skip_disposable(skip);
     let mut step = vec![];
     let t0 = Instant::now();
     for k in 1..=360usize.min(frames) {
