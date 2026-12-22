@@ -685,33 +685,6 @@ impl Automation {
         }
         Ok(identity)
     }
-    pub fn project_memory(
-        &mut self,
-        id: &str,
-        args: &Value,
-        writer: u32,
-    ) -> Result<pm_model::Value> {
-        let view = self.view(id)?;
-        let document = view.document;
-        let prepared = crate::memory_admission::prepare(
-            view.snapshot
-                .root()
-                .ok_or_else(|| Error::invalid("Missing document"))?,
-            args,
-        )?;
-        match prepared {
-            crate::memory_admission::Prepared::Read(value) => Ok(value),
-            crate::memory_admission::Prepared::Write(call) => {
-                let ack = self.call(
-                    id,
-                    Request::new(Caller::realm(writer, 1, Origin::Mcp), call)
-                        .with_document(document),
-                )?;
-                crate::memory_admission::result(ack)
-            }
-        }
-    }
-
     pub fn read_document(&self, id: &str) -> Result<Value> {
         document_json(&self.view(id)?.snapshot)
     }

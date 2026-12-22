@@ -1615,7 +1615,7 @@ fn another_servers_tool_is_never_read_as_powermoves() {
             .get("scriptIntent")
             .is_none()
     );
-    assert!(tool_trace(&own, true).unwrap()["effects"]["memory"].is_array());
+    assert!(tool_trace(&own, true).unwrap()["effects"]["trace"].is_array());
 }
 
 /// PMV-11: a Codex script's row read "Editing the composition…" because its

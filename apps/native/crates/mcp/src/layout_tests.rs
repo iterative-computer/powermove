@@ -274,6 +274,9 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
                 // projectName carry the project's).
                 assert_eq!(actual["composition"]["id"], before["compId"]);
                 assert_eq!(actual["composition"]["name"], before["compName"]);
+                // The legacy reference still returns the retired agent notes index.
+                assert!(actual.get("memory").is_none());
+                expected.as_object_mut().unwrap().remove("memory");
                 expected["composition"]["id"] = before["compId"].clone();
                 expected["composition"]["name"] = before["compName"].clone();
                 let operations = expected["availableOperations"].as_array_mut().unwrap();

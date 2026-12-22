@@ -180,7 +180,7 @@ pub(super) fn place(
     };
     let (_, camera_layer) = cx.layer(&camera_id)?;
     if camera_layer.get("lock").and_then(Value::as_bool) == Some(true)
-        || (cx.origin().is_generated()
+        || (cx.origin().preserves_hand_edits(false)
             && camera_layer
                 .get("locked_intent")
                 .and_then(Value::as_object)

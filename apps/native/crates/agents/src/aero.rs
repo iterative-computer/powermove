@@ -3044,7 +3044,7 @@ mod limits_tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(effects["trace"][0]["label"], "Watched intro");
-        assert_eq!(effects["memory"][0]["text"], "Blue");
+        assert!(effects.get("memory").is_none());
     }
 
     /// The handles a request's tool results named, oldest first.

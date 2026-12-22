@@ -36,6 +36,9 @@ pub struct Host {
     pub closing: AtomicBool,
     paused: Mutex<std::collections::HashSet<String>>,
     held: Mutex<std::collections::HashSet<String>>,
+    /// Held agent writes that replaced the person's values, by project,
+    /// until the project's window shows them.
+    overwrites: Mutex<std::collections::HashMap<String, Vec<crate::overwrite::Overwrite>>>,
     recent_turn: Mutex<std::collections::HashMap<String, ProjectTurns>>,
     pause_changed: std::sync::Condvar,
     extension_state: Mutex<std::collections::BTreeMap<u64, ProjectExtensions>>,
@@ -278,6 +281,7 @@ impl Host {
             paused: Mutex::default(),
             recent_turn: Mutex::default(),
             held: Mutex::default(),
+            overwrites: Mutex::default(),
             pause_changed: std::sync::Condvar::new(),
             extension_state: Mutex::default(),
         })
@@ -625,6 +629,35 @@ impl Host {
         }
         drop(presence);
         let _ = tx.try_send(());
+    }
+    /// A held write replaced values the person changed while it waited:
+    /// the project's window tells them and offers Undo.
+    pub fn publish_overwrite(&self, overwrite: crate::overwrite::Overwrite) {
+        let project = overwrite.project.clone();
+        {
+            let mut overwrites = self.overwrites.lock().unwrap();
+            let queue = overwrites.entry(project.clone()).or_default();
+            if queue.len() == 16 {
+                queue.remove(0);
+            }
+            queue.push(overwrite);
+        }
+        let tx = {
+            let windows = self.windows.lock().unwrap();
+            windows
+                .showing(&project)
+                .and_then(|(id, _)| windows.slots.get(&id)?.changed.clone())
+        };
+        if let Some(tx) = tx {
+            let _ = tx.try_send(());
+        }
+    }
+    pub fn take_overwrites(&self, project: &str) -> Vec<crate::overwrite::Overwrite> {
+        self.overwrites
+            .lock()
+            .unwrap()
+            .remove(project)
+            .unwrap_or_default()
     }
     pub fn take_presence(&self, project: &str) -> Vec<crate::presence::Presence> {
         self.presence
