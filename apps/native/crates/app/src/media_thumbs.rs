@@ -248,6 +248,19 @@ pub fn register(key: &str, path: PathBuf) {
         keys.insert(key.to_owned(), path);
     }
 }
+/// The media thumbnails this run can draw, for cleanup to keep: they are made
+/// again only when a project opens, and the timeline remembers a missing frame.
+pub(crate) fn drawn_files() -> HashSet<PathBuf> {
+    registry().lock().map_or_else(
+        |_| HashSet::new(),
+        |keys| {
+            keys.iter()
+                .filter(|(key, _)| key.starts_with("thumb/"))
+                .map(|(_, path)| path.clone())
+                .collect()
+        },
+    )
+}
 pub fn resolve(key: &str) -> Option<PathBuf> {
     if let Some(raw_path) = key.strip_prefix("local-image:") {
         return resolve_local_image(raw_path);

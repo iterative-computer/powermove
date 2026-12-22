@@ -120,6 +120,23 @@ pub(super) const CATEGORIES: &[Category] = &[
     },
 ];
 
+/// A media thumbnail's poster, filmstrip, or one of its filmstrip or skim
+/// frames (`media_thumbs`): `<digest>` then nothing, `-strip`, `-f<n>` or `-s<n>`.
+fn media_thumbnail(name: &str) -> bool {
+    let Some((digest, part)) = name
+        .strip_suffix(".png")
+        .and_then(|name| name.split_at_checked(32))
+    else {
+        return false;
+    };
+    digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (matches!(part, "" | "-strip")
+            || part
+                .strip_prefix("-f")
+                .or_else(|| part.strip_prefix("-s"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit())))
+}
+
 fn cached_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -135,7 +152,8 @@ fn cached_file(path: &Path) -> bool {
         .and_then(|name| name.to_str())
     {
         Some("objects") => content_named(name),
-        Some("agent-thumbnails" | "media-thumbnails") => stemmed(32),
+        Some("agent-thumbnails") => stemmed(32),
+        Some("media-thumbnails") => media_thumbnail(name),
         Some("panel-covers-v1") => stemmed(64),
         Some("thumbnails" | "last-frame") if name.ends_with(".png") => {
             let stamp = path.with_extension("stamp");
@@ -244,7 +262,9 @@ fn clean_cache(
                 list.push(file);
             }
         }
-        let freed = prune_files(list, limit, |path| pinned.contains(path), idle)?;
+        let drawn = crate::media_thumbs::drawn_files();
+        let keep = |path: &Path| pinned.contains(path) || drawn.contains(path);
+        let freed = prune_files(list, limit, keep, idle)?;
         for path in proxies.into_iter().filter(|path| !path.exists()) {
             if !idle() {
                 break;
@@ -652,6 +672,56 @@ mod tests {
         .unwrap();
         assert!(authored.is_file());
         assert!(!generated.exists());
+    }
+
+    #[test]
+    fn media_thumbnail_cleanup_covers_filmstrips_and_skims_but_not_drawn_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::media::cache_root(root.path()).join("media-thumbnails");
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: String| {
+            let path = dir.join(name);
+            fs::write(&path, "picture").unwrap();
+            path
+        };
+        let set = |digest: &str| {
+            ["", "-strip", "-f0", "-f7", "-s0", "-s239"]
+                .map(|part| write(format!("{digest}{part}.png")))
+        };
+        let old = set("0123456789abcdef0123456789abcdef");
+        let drawn = set("fedcba9876543210fedcba9876543210");
+        for (n, path) in drawn.iter().enumerate() {
+            crate::media_thumbs::register(&format!("thumb/cleanup-test/{n}"), path.clone());
+        }
+        let unrelated = [
+            "holiday-strip.png",
+            "0123456789abcdef-f0.png",
+            "0123456789abcdef0123456789abcdef-f.png",
+            "0123456789abcdef0123456789abcdef-s1a.png",
+            "0123456789abcdef0123456789abcdef-x1.png",
+            "0123456789abcdef0123456789abcdef-strip2.png",
+            "0123456789abcdef0123456789abcdef-strip.jpg",
+            "0123456789abcdef0123456789abcde\u{e9}-f0.png",
+        ]
+        .map(|name| write(name.into()));
+        clean_cache(
+            root.path(),
+            0,
+            true,
+            &BTreeSet::new(),
+            SystemTime::now(),
+            &|| true,
+        )
+        .unwrap();
+        for n in 0..drawn.len() {
+            crate::media_thumbs::forget(&format!("thumb/cleanup-test/{n}"));
+        }
+        for path in &old {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in drawn.iter().chain(&unrelated) {
+            assert!(path.is_file(), "{}", path.display());
+        }
     }
 
     #[test]
