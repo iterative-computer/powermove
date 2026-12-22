@@ -174,16 +174,16 @@ pub(crate) const MODELS: [Model; 4] = [
         default_effort: "",
     },
     Model {
-        id: "claude:claude-opus-5-5",
-        label: "Opus 5.5",
+        id: "claude:opus",
+        label: "Opus",
         mark: "provider.claude",
         connect: "Connect Claude",
         efforts: CLAUDE_EFFORTS,
         default_effort: "high",
     },
     Model {
-        id: "claude:claude-sonnet-5-5",
-        label: "Sonnet 5.5",
+        id: "claude:sonnet",
+        label: "Sonnet",
         mark: "provider.claude",
         connect: "Connect Claude",
         efforts: CLAUDE_EFFORTS,
@@ -963,7 +963,7 @@ mod tests {
         mash.pick("after-effects");
         let none = BTreeMap::new();
         let frame = mashup_frame(&mash, "claude", &none, false, outline());
-        assert_eq!(frame.default.as_deref(), Some("pill:claude:claude-opus-5-5"));
+        assert_eq!(frame.default.as_deref(), Some("pill:claude:opus"));
         assert_eq!(frame.buttons[0].label, "Connect Claude");
         assert!(!frame.request.as_ref().unwrap().can_send);
         assert_eq!(frame.title, "What do you love about it?");
@@ -984,7 +984,7 @@ mod tests {
         let sent = frame.request.unwrap().sent.unwrap();
         assert!(sent.check, "a check forms, not the old editor");
         let tasks = frame.tasks.unwrap();
-        assert!(tasks.title.starts_with("Opus 5.5’s plan · 0 of"));
+        assert!(tasks.title.starts_with("Opus’s plan · 0 of"));
         assert!(tasks.items.iter().any(|(t, _)| t == "Switch columns, from After Effects"));
         assert!(tasks.items.iter().all(|(_, s)| *s == TaskState::Queued));
         assert!(agent_button(&mash, Onboard::Transcription).is_some());
@@ -1009,11 +1009,11 @@ mod tests {
     #[test]
     fn the_model_follows_the_agent_until_one_is_picked() {
         let mut mash = Mash::default();
-        assert_eq!(mash.model_for("claude"), "claude:claude-opus-5-5");
+        assert_eq!(mash.model_for("claude"), "claude:opus");
         assert_eq!(mash.model_for("chatgpt"), "chatgpt:gpt-5.5");
         assert_eq!(mash.model_for("compatible"), "aero:");
-        mash.model = Some("claude:claude-sonnet-5-5".into());
-        assert_eq!(mash.model_for("aero"), "claude:claude-sonnet-5-5");
+        mash.model = Some("claude:sonnet".into());
+        assert_eq!(mash.model_for("aero"), "claude:sonnet");
     }
 
     #[test]
@@ -1025,7 +1025,7 @@ mod tests {
         mash.sent = true;
         let r = record(&mash, "claude").unwrap();
         assert_eq!(r["provider"], "claude");
-        assert_eq!(r["model"], "claude-opus-5-5");
+        assert_eq!(r["model"], "opus");
         assert_eq!(r["editors"][0], "premiere-pro");
         assert_eq!(r["purposes"][0], "film");
         assert!(r["prompt"].as_str().unwrap().contains("Premiere Pro"));
