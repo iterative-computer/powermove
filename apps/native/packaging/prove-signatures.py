@@ -67,7 +67,7 @@ def synthetic(root):
     checks["both_architectures"] = all(set(run(["lipo", "-archs", app / "Contents/MacOS/Powermove"]).stdout.decode().split()) == {"arm64", "x86_64"} for app in apps)
     entitlement_data = run(["codesign", "-d", "--entitlements", ":-", apps[1]]).stdout
     entitlements = plistlib.loads(entitlement_data)
-    checks["only_reviewed_jit_entitlement"] = entitlements == {"com.apple.security.cs.allow-jit": True}
+    checks["only_reviewed_jit_and_microphone_entitlements"] = entitlements == {"com.apple.security.cs.allow-jit": True, "com.apple.security.device.audio-input": True}
     store_helper_entitlements = plistlib.loads(run(["codesign", "-d", "--entitlements", ":-", apps[1] / "Contents/MacOS/pm-store-helper"]).stdout)
     checks["store_helper_only_reviewed_jit_entitlement"] = store_helper_entitlements == {"com.apple.security.cs.allow-jit": True}
     proof_helper_entitlements = run(["codesign", "-d", "--entitlements", ":-", apps[1] / "Contents/Helpers/proof-helper"]).stdout

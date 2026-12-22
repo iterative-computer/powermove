@@ -167,24 +167,6 @@ pub fn make_attachment(path: &Path, of: PreviewOf, ffmpeg: Option<&Path>) -> Opt
     })
 }
 
-/// Captures already have pixels. Build their preview without staging or decoding
-/// another copy of the full image.
-pub(crate) fn capture_preview(png: &[u8], pixels: &image::RgbaImage) -> Option<Preview> {
-    let key = format!("agent-thumb/{}", &blake3::hash(png).to_hex()[..32]);
-    let preview = cached_preview(key, || {
-        let scale = (f64::from(PREVIEW_EDGE) / f64::from(pixels.width().max(pixels.height()))).min(1.);
-        let side = |length: u32| ((f64::from(length) * scale).round() as u32).max(1);
-        Some(image::imageops::resize(
-            pixels,
-            side(pixels.width()),
-            side(pixels.height()),
-            image::imageops::FilterType::Triangle,
-        ))
-    })?;
-    register(&preview.key, preview.file.clone());
-    Some(preview)
-}
-
 /// The preview kept under `key`, or `make`'s picture kept there now.
 fn cached_preview(key: String, make: impl FnOnce() -> Option<image::RgbaImage>) -> Option<Preview> {
     let root = agent_cache()?;

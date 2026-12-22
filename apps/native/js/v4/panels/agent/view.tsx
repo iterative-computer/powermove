@@ -4901,7 +4901,7 @@ function Composer({
       if (typeof id === "string") send({ type: "chooseSlash", id });
     });
   }, [slashDraft]);
-  // The "+" menu: what can go with the draft (files or a screen region).
+  // The "+" menu: what can go with the draft (files).
   const full = s.attachments.length >= 6;
   const canAttach = !disabled;
   const approvalsInRow = fit === "wide";
@@ -5300,29 +5300,34 @@ function Composer({
             />
           )}
         </button>}
-        {/* v1's Select Part of the Screen: click for the whole window or
-            drag a box; then draw on it to mark it up before it's attached. */}
+        {/* The viewer's Comment tool: a click or a drag there opens a
+            comment to write, draw, attach and record on; posted, it is
+            attached to this message. It is the project's either way, so it
+            needs no agent signed in and no room in the message. */}
         <button
-          id="agent-capture"
+          id="agent-comment"
           role="button"
           tabIndex={0}
-          label="Capture Window"
-          title="Capture the window or drag over part of it, then mark it up"
-          disabled={!canAttach || full}
+          label="Comment"
+          title={
+            n.commenting
+              ? "Commenting is on. Click to turn it off"
+              : "Click or drag on the picture to comment, draw or record (⇧C)"
+          }
+          aria-pressed={n.commenting === true}
           preventDefault={{ keydown: ["Enter", " "] }}
-          onClick={() => {
-            if (canAttach && !full) send({ type: "pickRegion" });
-          }}
+          onClick={() => send({ type: "comment" })}
           onKeyDown={(e) => {
-            if (!canAttach || full || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-            if (e.key === "Enter" || e.key === " ") send({ type: "pickRegion" });
+            if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+            if (e.key === "Enter" || e.key === " ") send({ type: "comment" });
           }}
-          // The agent can't press it: it captures the person's screen.
-          metadata={{ symbol: "composer.capture", userGestureOnly: true }}
+          metadata={{ symbol: "composer.comment" }}
           style={{
             ...hitBox,
             flexShrink: 0,
-            color: t(!canAttach || full ? "colors.faint" : "colors.muted"),
+            // On, it looks held down, in the accent of the comment pins.
+            ...(n.commenting ? { background: t("colors.selected_fill") } : {}),
+            color: t(n.commenting ? "colors.accent_text" : "colors.muted"),
             symbolSize: t("metrics.composer_symbol"),
           }}
         />

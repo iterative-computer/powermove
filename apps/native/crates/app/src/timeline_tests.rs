@@ -6656,6 +6656,42 @@ fn quick_easing_opens_on_hover_and_commits_one_edit(cx: &mut TestAppContext) {
     );
 }
 
+/// An agent's changes wait for review until Keep All or Undo All: the keys it
+/// made are eased meanwhile. Only an open change card takes the lanes.
+#[gpui::test]
+fn quick_easing_works_while_an_agents_changes_wait_for_review(cx: &mut TestAppContext) {
+    use pm_panel_timeline::changes::{Mark, Review, Treatment};
+    let mut s = stage(cx, 2);
+    keyed(&mut s, cx, &[0.5, 0.8, 1., 1.2, 1.7]);
+    let review = Review {
+        marks: vec![Mark {
+            layer: "l0".into(),
+            treatment: Treatment::Changed,
+            lines: vec!["Opacity".into()],
+        }],
+        ..Default::default()
+    };
+    s.surface.update(&mut s.vcx, |t, cx| t.set_review(std::sync::Arc::new(review), Default::default(), cx));
+    s.idle(cx);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    let start = point(s.at(0, 1.45).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    let shown = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_button());
+    let button = shown(&s).expect("the button shows beside the agent's keys");
+    s.vcx.simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(310));
+    s.idle(cx);
+    assert!(s.surface.read_with(&s.vcx, |t, _| t.easing_graph().is_some()), "hover opens it");
+    // The bar's › opens the layer's change card over its lanes.
+    s.surface.update(&mut s.vcx, |t, cx| t.show_change(Some("l0"), cx));
+    s.idle(cx);
+    assert!(shown(&s).is_none(), "the open card keeps its place");
+    s.surface.update(&mut s.vcx, |t, cx| t.show_change(None, cx));
+    s.idle(cx);
+    assert!(shown(&s).is_some(), "it is back once the card closes");
+}
+
 #[gpui::test]
 fn quick_easing_plays_in_place_and_tracks_composition_time(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);
@@ -6975,4 +7011,104 @@ fn quick_easing_pair_stops_at_neighbour_and_escape_cancels(cx: &mut TestAppConte
         s.surface
             .read_with(&s.vcx, |t, _| t.easing_graph().is_none())
     );
+}
+
+/// An extension's beat grid draws through the tracks (#324): the panel reads
+/// the window's `timeline.chrome`, follows it on a wake that brings no
+/// publication, and the grid leaves when the extension withdraws it (null)
+/// or unloads.
+#[gpui::test]
+fn an_extensions_beat_grid_draws_through_the_tracks_and_leaves_with_it(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    fn done(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                result.expect("the extension ran");
+                return;
+            }
+            assert!(Instant::now() < deadline, "the extension did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    /// What a wake does (`drain_builtins`), then the grid the scene draws.
+    fn drawn(s: &mut Stage, cx: &mut TestAppContext) -> (Vec<f64>, Vec<f64>) {
+        s.surface.update(&mut s.vcx, |t, cx| t.follow_chrome(cx));
+        s.idle(cx);
+        s.surface.read_with(&s.vcx, |t, _| {
+            let scene = t.scene().unwrap();
+            (scene.beats.clone(), scene.downbeats.clone())
+        })
+    }
+    fn until(s: &mut Stage, cx: &mut TestAppContext, want: (Vec<f64>, Vec<f64>)) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = drawn(s, cx);
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the timeline drew {got:?}, not {want:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut s = stage(cx, 2);
+    assert_eq!(drawn(&mut s, cx), (vec![], vec![]));
+    let source = "export function activate({ timeline, commands }) {
+        timeline.chrome({ beatGrid: { beats: [0, 0.5, 1], downbeats: [0] } });
+        commands.register({ id: 'show', title: 'Show' }, () => timeline.chrome({ beatGrid: { beats: [2], downbeats: [] } }));
+        commands.register({ id: 'clear', title: 'Clear' }, () => timeline.chrome({ beatGrid: null }));
+    }";
+    let graph = serde_json::json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    /// The window's chrome shows a grid (or none), before the timeline does.
+    fn chrome_has_grid(s: &Stage, shown: bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while s
+            .rig
+            .runtime
+            .timeline_published(s.rig.kernel.published(PROJECT).unwrap())
+            .workspace
+            .get("chrome")
+            .and_then(|c| c.get("timeline"))
+            .and_then(|t| t.get("beatGrid"))
+            .is_some()
+            != shown
+        {
+            assert!(Instant::now() < deadline, "the window's chrome never changed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let runtime = s.rig.runtime.clone();
+    done(runtime.mount_extension("beats", &graph, None).unwrap());
+    chrome_has_grid(&s, true);
+    // Wakes before the scene installs ask for it once: the first starts a
+    // sync, the rest queue nothing behind it.
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.follow_chrome(cx);
+        t.follow_chrome(cx);
+        t.follow_chrome(cx);
+        assert_eq!(t.queued_jobs(), 0);
+    });
+    until(&mut s, cx, (vec![0., 0.5, 1.], vec![0.]));
+    done(runtime.run_command("beats", "clear", &[]).unwrap());
+    until(&mut s, cx, (vec![], vec![]));
+    // A grid comes and goes while the sync that read it is in flight: the
+    // timeline already shows none, but one more sync follows, so the
+    // withdrawn grid can't install and stay.
+    done(runtime.run_command("beats", "show", &[]).unwrap());
+    chrome_has_grid(&s, true);
+    s.surface.update(&mut s.vcx, |t, cx| t.follow_chrome(cx));
+    done(runtime.run_command("beats", "clear", &[]).unwrap());
+    chrome_has_grid(&s, false);
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.follow_chrome(cx);
+        assert_eq!(t.queued_jobs(), 1);
+    });
+    until(&mut s, cx, (vec![], vec![]));
+    done(runtime.run_command("beats", "show", &[]).unwrap());
+    until(&mut s, cx, (vec![2.], vec![]));
+    runtime.unmount_extension("beats");
+    until(&mut s, cx, (vec![], vec![]));
 }

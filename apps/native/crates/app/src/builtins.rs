@@ -390,6 +390,7 @@ pub struct Host {
     painters: u64,
     /// v4 extensions' viewer overlays (`overlays.viewer`).
     pub overlays: Option<Entity<crate::viewer_overlays::ViewerOverlays>>,
+    pub comments: Option<Entity<crate::comments::CommentsSurface>>,
     clock: crate::playback::PanelClock,
     /// The frame (ticks) Properties last followed while playing.
     followed: Option<i64>,
@@ -679,6 +680,19 @@ impl Controller {
                 .borrow_mut()
                 .insert("viewer.overlays".into(), overlays.clone().into());
             self.builtins.overlays = Some(overlays);
+            let host: Rc<dyn crate::gizmo::Host> =
+                Rc::new(ControllerDelegate(cx.entity().downgrade()));
+            let (kernel, tokens) = (self.kernel.clone(), self.host.borrow().tokens.clone());
+            let comments = cx.new(|_| {
+                crate::comments::CommentsSurface::new(kernel, project.clone(), tokens, host)
+            });
+            self.builtins
+                .natives
+                .views
+                .borrow_mut()
+                .insert("viewer.comments".into(), comments.clone().into());
+            comments.update(cx, |c, cx| c.refresh(cx));
+            self.builtins.comments = Some(comments);
         }
         self.start_extensions(cx);
         let (tx, rx) = async_channel::bounded(1);
@@ -1227,6 +1241,7 @@ impl Controller {
                     if let Some(gizmos) = &self.builtins.gizmos {
                         gizmos.update(cx, |g, cx| g.refresh(cx));
                     }
+                    self.refresh_comments(cx);
                 }
             }
             self.follow_playback(time, playing, cx);
@@ -1243,6 +1258,7 @@ impl Controller {
         if let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));
         }
+        self.refresh_comments(cx);
         self.update_view_builtins(cx);
     }
     /// Playing or scrubbing, Properties — and Timeline when it shows expanded
@@ -1343,12 +1359,64 @@ impl Controller {
         })
         .detach();
     }
+    /// The document, the playhead or the tool moved: the viewer's comments
+    /// follow.
+    pub(crate) fn refresh_comments(&self, cx: &mut Context<Self>) {
+        if let Some(comments) = &self.builtins.comments {
+            comments.update(cx, |c, cx| c.refresh(cx));
+        }
+    }
+    /// `comment.open`, `.close`, `.resolve`, `.reopen` and `.delete`, each on
+    /// a thread's id: the comments list's rows. False when not one of them.
+    pub(crate) fn comment_command(
+        &mut self,
+        name: &str,
+        id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(action), Some(comments)) =
+            (name.strip_prefix("comment."), self.builtins.comments.clone())
+        else {
+            return false;
+        };
+        if action == "close" {
+            comments.update(cx, |c, cx| c.close(cx));
+            return true;
+        }
+        let Some(id) = id else { return false };
+        // A thread of another composition opens there.
+        if action == "open"
+            && let Some(comp) = self.published.as_ref().and_then(|p| {
+                let threads = p.snapshot.root()?.get("comments")?.to_value();
+                let thread = threads.as_array()?.iter().find(|t| {
+                    t.get("id").and_then(pm_model::Value::as_str) == Some(&id)
+                })?;
+                Some(thread.get("comp")?.as_str()?.to_owned())
+            })
+        {
+            self.open_builtin_composition(&comp, cx);
+        }
+        let action = action.to_owned();
+        // It reads the controller through its host: after this update.
+        cx.defer(move |cx| {
+            comments.update(cx, |c, cx| match action.as_str() {
+                "open" => c.show(id, cx),
+                "resolve" => c.resolve(id, true, cx),
+                "reopen" => c.resolve(id, false, cx),
+                "delete" => c.delete(id, cx),
+                _ => {}
+            })
+        });
+        true
+    }
     /// Escape during a drag restores through the kernel gesture that drag owns.
     pub fn cancel_gesture(&mut self, cx: &mut Context<Self>) -> bool {
         let timeline = self.builtins.timeline.clone();
         let gizmos = self.builtins.gizmos.clone();
         let views: Vec<_> = self.builtins.views.values().cloned().collect();
+        let comments = self.builtins.comments.clone();
         self.mixer_cancel(cx)
+            || comments.is_some_and(|c| c.update(cx, |c, cx| c.close(cx)))
             || timeline.is_some_and(|t| t.update(cx, |t, cx| t.cancel(cx)))
             || gizmos.is_some_and(|g| {
                 // A text session ends here (it reads nothing of this
@@ -2296,6 +2364,11 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
+        // An extension's `timeline.chrome` publishes nothing: its beat grid
+        // reaches the timeline from here.
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |t, cx| t.follow_chrome(cx));
+        }
         for (id, error) in runtime.take_panel_memory_failures() {
             if id == "toolbar" {
                 self.report_toolbar_runtime_error(&error.to_string());
@@ -2308,6 +2381,7 @@ impl Controller {
         for ticket in [
             runtime.publish_finished_checks(),
             runtime.publish_speech_changes(),
+            runtime.publish_part_groups(),
         ]
         .into_iter()
         .flatten()
@@ -2971,9 +3045,15 @@ impl Controller {
         let body = (bounds.h - t.metrics.header).max(0.);
         let keep = {
             let view = view.clone();
+            let comments = self.builtins.comments.clone().filter(|_| id == "viewer");
             canvas(
                 |_, _, _| (),
-                move |_, _, window, cx| view.read(cx).keep_native_slots(window, cx),
+                move |_, _, window, cx| {
+                    view.read(cx).keep_native_slots(window, cx);
+                    if let Some(comments) = &comments {
+                        comments.read(cx).keep_native_slots(cx);
+                    }
+                },
             )
             .absolute()
             .size_0()
@@ -3541,7 +3621,8 @@ impl Controller {
         if prompt.trim().is_empty() {
             return;
         }
-        self.show_builtin("agent", window, cx);
+        // Docked, it comes forward where it is; no second one pops up.
+        self.open_agent_from_launcher(window, cx);
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
@@ -4725,118 +4806,6 @@ impl Controller {
                     self.show_builtin_with_notes("settings", kept_notes, window, cx);
                     Ok(Value::Null)
                 }
-                // Select part of the screen (v1's): the popover gives way to a
-                // crosshair over the editor; what is selected is attached, and
-                // the popover comes back either way.
-                "agent.pickRegion" => 'pick: {
-                    let (Some(project), Some(thread)) = (
-                        request.input["project"].as_str(),
-                        request.input["thread"].as_str(),
-                    ) else {
-                        break 'pick Err("The attachment's thread is unavailable.".into());
-                    };
-                    let (project, thread) = (project.to_owned(), thread.to_owned());
-                    if self.builtins.agent_picking {
-                        break 'pick Ok(Value::Null);
-                    }
-                    let editor = self.host.borrow().window.clone();
-                    let current = window.window_handle();
-                    let native = pm_shell::appkit::ns_window(window);
-                    let editor_handle = native.as_ref()
-                        .filter(|native| {
-                            objc2::rc::Retained::as_ptr(native) == objc2::rc::Retained::as_ptr(&editor)
-                        })
-                        .map(|_| current)
-                        .or(self.close_window);
-                    let Some(editor_handle) = editor_handle else {
-                        break 'pick Err("The editor window is unavailable.".into());
-                    };
-                    let popover_handle = self.builtins.windows.get("agent").copied();
-                    let tokens = self.host.borrow().tokens.clone();
-                    self.builtins.agent_picking = true;
-                    let gizmos = self.builtins.gizmos.clone();
-                    // The box is attached only to the document it was drawn
-                    // over: closing or replacing the project cancels the
-                    // pick, and a late answer is checked again here.
-                    let document = self.session.as_ref().map(|s| s.project.clone())
-                        .zip(self.published.as_ref().map(|p| p.snapshot.doc_id));
-                    cx.spawn(async move |this, cx| {
-                        let popover = popover_handle.and_then(|handle| {
-                            if handle == current {
-                                native
-                            } else {
-                                handle.update(cx, |_, w, _| pm_shell::appkit::ns_window(w))
-                                    .ok().flatten()
-                            }
-                        });
-                        if let Some(gizmos) = gizmos {
-                            gizmos.update(cx, |g, cx| g.clear_hover(cx));
-                        }
-                        // AppKit sends delegate callbacks synchronously. Leave
-                        // both GPUI's app and entity updates before ordering windows.
-                        if let Some(popover) = &popover {
-                            if let Some(parent) = popover.parentWindow() {
-                                parent.removeChildWindow(popover);
-                            }
-                            popover.orderOut(None);
-                            if editor.isVisible() && !editor.isKeyWindow() {
-                                editor.makeKeyWindow();
-                            }
-                        }
-                        use pm_shell::region_pick::Picked;
-                        let answers = pm_shell::region_pick::pick(&editor, &tokens);
-                        // What the area held is frozen when it is chosen, with
-                        // its picture: playback during markup changes neither.
-                        let mut moment = None;
-                        while let Ok(answer) = answers.recv().await {
-                            match answer {
-                                Picked::Chosen { rect, whole } => {
-                                    moment = editor_handle
-                                        .update(cx, |_, window, cx| {
-                                            this.update(cx, |v, cx| {
-                                                v.region_moment(rect, whole, window, cx)
-                                            })
-                                            .ok()
-                                        })
-                                        .ok()
-                                        .flatten();
-                                }
-                                Picked::Attached(selection) => {
-                                    let _ = this.update(cx, |v, cx| {
-                                        let now = v.session.as_ref().map(|s| s.project.clone())
-                                            .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
-                                        if let Some(moment) = moment.take()
-                                            && document.is_some()
-                                            && now == document
-                                        {
-                                            v.attach_region(moment, selection, project, thread, cx)
-                                        }
-                                    });
-                                    break;
-                                }
-                                Picked::Failed(message) => {
-                                    let _ = this.update(cx, |v, cx| v.region_failed(&message, cx));
-                                    break;
-                                }
-                                Picked::Cancelled => break,
-                            }
-                        }
-                        // The editor update flushes its deferred capture before
-                        // the popover is ordered back in.
-                        let restore = this.update(cx, |v, _| {
-                            v.builtins.agent_picking = false;
-                            popover_handle.is_some()
-                                && v.builtins.windows.get("agent").copied() == popover_handle
-                        }).unwrap_or(false);
-                        if restore && editor.isVisible() && let Some(popover) = popover {
-                            let key = editor.isKeyWindow();
-                            gpui_macos::child_window::attach(&popover, &editor);
-                            gpui_macos::child_window::show(&popover, key);
-                        }
-                    })
-                    .detach();
-                    Ok(Value::Null)
-                }
                 "agent.previewAttachment" => {
                     let record = request.input.clone();
                     cx.spawn(async move |this, cx| {
@@ -5789,6 +5758,7 @@ impl Controller {
                         "" | "select" => "toolSelect".to_owned(),
                         "pen" => "toolPen".to_owned(),
                         "text" => "toolText".to_owned(),
+                        "comment" => "toolComment".to_owned(),
                         "shape" => "toolShape".to_owned(),
                         "camera" => "toolCamera".to_owned(),
                         "hand" => "toolHand".to_owned(),
@@ -6706,6 +6676,7 @@ impl crate::gizmo::Host for ControllerDelegate {
             "toolAnchor" => Tool::Anchor,
             "toolShape" => Tool::Shape,
             "toolText" => Tool::Text,
+            "toolComment" => Tool::Comment,
             "toolPen" => Tool::Pen,
             "toolEditPoints" => Tool::EditPoints,
             "toolBend" => Tool::Bend,
@@ -6929,6 +6900,68 @@ impl crate::gizmo::Host for ControllerDelegate {
         self.0
             .upgrade()
             .map_or_else(|| "rect".into(), |c| c.read(cx).shape_variant.clone())
+    }
+    fn comment_area(&self, area: Option<[f64; 4]>, cx: &mut App) {
+        let comments = self.0.upgrade().and_then(|c| c.read(cx).builtins.comments.clone());
+        if let Some(comments) = comments {
+            cx.defer(move |cx| comments.update(cx, |c, cx| c.mark(area, cx)));
+        }
+    }
+    fn comment(&self, area: [f64; 4], cx: &mut App) {
+        let comments = self.0.upgrade().and_then(|c| c.read(cx).builtins.comments.clone());
+        if let Some(comments) = comments {
+            cx.defer(move |cx| comments.update(cx, |c, cx| c.begin(area, cx)));
+        }
+    }
+    fn still(&self, time: f64, cx: &App) -> Option<crate::gizmo::Still> {
+        let c = self.0.upgrade()?;
+        let c = c.read(cx);
+        let status = c.viewer.as_ref()?.status();
+        let (frame, picture) = (status.frame?, status.settled_picture?);
+        let shown = picture.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
+        (picture.stamp.doc_id == c.published.as_ref()?.snapshot.doc_id
+            && picture.stamp.revision == frame.stamp.revision
+            && picture.time == frame.time
+            && (shown - time).abs() < 0.02)
+            .then(|| -> crate::gizmo::Still {
+                Arc::new(move || {
+                    let (w, h, rgba) = picture.srgb8(crate::comment_attach::STILL_WIDTH)?;
+                    image::RgbaImage::from_raw(w, h, rgba)
+                })
+            })
+    }
+    fn comment_folder(&self, id: &str, cx: &App) -> Option<std::path::PathBuf> {
+        let c = self.0.upgrade()?;
+        let c = c.read(cx);
+        let name = |id: &str| -> String {
+            id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
+        };
+        let project = name(&c.session.as_ref()?.project);
+        Some(c.profile.join("comment-files").join(project).join(name(id)))
+    }
+    fn choose_files(&self, cx: &mut App) -> Option<async_channel::Receiver<Vec<std::path::PathBuf>>> {
+        let window = self.0.upgrade()?.read(cx).host.borrow().window.clone();
+        Some(crate::platform::attach_paths(&window))
+    }
+    fn confirm(
+        &self,
+        question: &str,
+        confirm: &'static str,
+        cx: &mut App,
+    ) -> Option<async_channel::Receiver<Option<bool>>> {
+        use crate::alert::{Alert, Button};
+        let window = self.0.upgrade()?.read(cx).host.borrow().window.clone();
+        let buttons = vec![Button::new(confirm, true).destructive(), Button::new("Cancel", false).cancel()];
+        Some(Alert::new(question, "", buttons).sheet(&window))
+    }
+    fn comment_posted(&self, posted: crate::comment_attach::Posted, cx: &mut App) {
+        let _ = self.0.update(cx, |v, cx| v.attach_comment(posted, cx));
+    }
+    fn free_view(&self, cx: &App) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|c| c.read(cx).builtins.gizmos.clone())
+            .is_some_and(|g| g.read(cx).studio_free())
     }
     fn pause(&self, cx: &mut App) {
         if let Some(controller) = self.0.upgrade()

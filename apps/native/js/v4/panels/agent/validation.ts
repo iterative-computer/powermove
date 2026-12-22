@@ -118,6 +118,7 @@ export function publication(
     ) ||
     !["popover", "docked"].includes(String(n.presentation)) ||
     typeof n.reason !== "string" ||
+    (n.commenting !== undefined && typeof n.commenting !== "boolean") ||
     ![
       "atMinimumDockWidth",
       "visible",

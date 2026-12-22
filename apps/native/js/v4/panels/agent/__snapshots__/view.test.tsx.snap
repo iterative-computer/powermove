@@ -1546,12 +1546,11 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
       },
       "parent": 34,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -1589,7 +1588,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -3687,12 +3686,11 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
       },
       "parent": 34,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -3730,7 +3728,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -5828,12 +5826,11 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
       },
       "parent": 34,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -5871,7 +5868,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -6432,6 +6429,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
     20,
     24,
     28,
+    50,
   ],
   "nodes": {
     "0": {
@@ -7967,12 +7965,11 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
       },
       "parent": 34,
       "props": {
-        "disabled": true,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -7987,7 +7984,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
             "token": "metrics.hit",
           },
           "color": {
-            "token": "colors.faint",
+            "token": "colors.muted",
           },
           "display": "flex",
           "flexDirection": "row",
@@ -8010,7 +8007,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -12536,12 +12533,11 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
       },
       "parent": 37,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -12579,7 +12575,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -14268,12 +14264,11 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       },
       "parent": 26,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -14311,7 +14306,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -15921,12 +15916,11 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       },
       "parent": 25,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -15964,7 +15958,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -18228,12 +18222,11 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       },
       "parent": 41,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -18271,7 +18264,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -20159,12 +20152,11 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       },
       "parent": 26,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -20202,7 +20194,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -22369,12 +22361,11 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
       },
       "parent": 35,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -22412,7 +22403,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -24619,12 +24610,11 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
       },
       "parent": 35,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -24662,7 +24652,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -25235,6 +25225,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
     20,
     24,
     28,
+    50,
   ],
   "nodes": {
     "0": {
@@ -26770,12 +26761,11 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
       },
       "parent": 34,
       "props": {
-        "disabled": true,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -26790,7 +26780,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
             "token": "metrics.hit",
           },
           "color": {
-            "token": "colors.faint",
+            "token": "colors.muted",
           },
           "display": "flex",
           "flexDirection": "row",
@@ -26813,7 +26803,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -28978,12 +28968,11 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
       },
       "parent": 41,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -29021,7 +29010,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -31198,12 +31187,11 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
       },
       "parent": 37,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -31241,7 +31229,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -33444,12 +33432,11 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
       },
       "parent": 35,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -33487,7 +33474,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -35694,12 +35681,11 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
       },
       "parent": 35,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -35737,7 +35723,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -37765,12 +37751,11 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       },
       "parent": 34,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -37808,7 +37793,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -39942,12 +39927,11 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
       },
       "parent": 34,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -39985,7 +39969,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -42067,12 +42051,11 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
       },
       "parent": 34,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -42110,7 +42093,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -44208,12 +44191,11 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
       },
       "parent": 34,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -44251,7 +44233,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -46349,12 +46331,11 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
       },
       "parent": 34,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -46392,7 +46373,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -48880,12 +48861,11 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
       },
       "parent": 54,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -48923,7 +48903,7 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -49648,12 +49628,11 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       },
       "parent": 84,
       "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
+        "aria-pressed": false,
+        "id": "agent-comment",
+        "label": "Comment",
         "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
+          "symbol": "composer.comment",
         },
         "preventDefault": {
           "keydown": [
@@ -49691,7 +49670,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
+        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
