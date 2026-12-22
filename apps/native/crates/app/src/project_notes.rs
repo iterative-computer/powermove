@@ -211,7 +211,7 @@ fn failure(result: Option<Result<pm_kernel::Ack, pm_kernel::KernelFailure>>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Value, delete_alert, notes_text};
     fn stored(json: &str) -> Option<Value> {
         Some(pm_model::json::parse(json).unwrap())
     }
