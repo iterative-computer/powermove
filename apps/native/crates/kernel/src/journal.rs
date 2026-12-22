@@ -1702,10 +1702,15 @@ pub fn recover(
     base_document: Option<&Value>,
 ) -> Recovery {
     let document = base_document.map(|v| Document::new(Some(v.clone()), 1));
+    let stored = document
+        .as_ref()
+        .and_then(Document::canonical_hash)
+        .unwrap_or_default();
     recover_from(
         project_dir,
         current_base,
         document.as_ref().map(|document| Base {
+            stored: &stored,
             document,
             history: None,
             workspace: None,
@@ -1716,7 +1721,10 @@ pub fn recover(
 /// What a session's base holds, for replay when no checkpoint landed.
 #[derive(Clone, Copy)]
 pub struct Base<'a> {
-    /// The canonical document (its hash is checked against the session's).
+    /// The canonical hash of what the file or library slot holds.
+    pub stored: &'a str,
+    /// The document a session whose base is `stored` began from. A library
+    /// project's has the upgrades its open makes, which `stored` lacks.
     pub document: &'a Document,
     /// Its undo history and workspace (`None`: none).
     pub history: Option<&'a History>,
@@ -1751,7 +1759,13 @@ pub fn recover_from(
         // Opened (or saved) and never changed: the base holds all of it.
         return Recovery::Nothing;
     }
-    match recover_session(&session, base) {
+    let found = recover_session(&session, base).map(|mut recovered| {
+        if let Some(base) = base.filter(|b| current_base == Some(b.stored)) {
+            name_start(&mut recovered.bases, base);
+        }
+        recovered
+    });
+    match found {
         Err(reason) => Recovery::Unrecoverable { session, reason },
         Ok(mut recovered) => match current_base {
             // A base the session passed through (its start, or one of its
@@ -1775,6 +1789,21 @@ pub fn recover_from(
     }
 }
 
+/// A session that began from what opening made of `base` names that state as
+/// its start; what it descends from is the base as it is stored.
+fn name_start(bases: &mut [Ancestor], base: Base) {
+    if bases.iter().any(|b| b.hash == base.stored) {
+        return;
+    }
+    let began = opened(base).0.canonical_hash();
+    if let Some(start) = bases
+        .iter_mut()
+        .find(|b| b.history.is_none() && Some(&b.hash) == began.as_ref())
+    {
+        start.hash = base.stored.to_owned();
+    }
+}
+
 /// The identity of the undo history a base holds (`None`: no base given).
 fn history_identity(base: Option<Base>) -> Option<String> {
     let base = base?;
@@ -1782,6 +1811,15 @@ fn history_identity(base: Option<Base>) -> Option<String> {
         Some(history) => history.identity(),
         None => History::new().identity(),
     })
+}
+
+/// The state an open makes of `base`: old 3D objects are upgraded, in the
+/// document and in its undo steps.
+fn opened(base: Base) -> (Document, History) {
+    crate::commands::scene3d::upgrade_document_history(
+        base.document.clone(),
+        base.history.cloned().unwrap_or_default(),
+    )
 }
 
 /// The session a session continues while its checkpoint 0 has not landed.
@@ -1968,7 +2006,17 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
         None => {
             let identity = history_identity(base);
             let base = base.ok_or("no checkpoint was written and no base was given")?;
-            let hash = base.document.canonical_hash().unwrap_or_default();
+            let hash = base.stored.to_owned();
+            let mut document = base.document.clone();
+            let mut history = base.history.cloned().unwrap_or_default();
+            let mut start = hash == session_base;
+            if !start {
+                let upgraded = opened(base);
+                if upgraded.0.canonical_hash().as_deref() == Some(session_base.as_str()) {
+                    (document, history) = upgraded;
+                    start = true;
+                }
+            }
             let mut bases = bases_of(&head, &session_base);
             // The base may be a save this session published while edits
             // went on (or that a Quit Now left without a checkpoint): replay
@@ -1976,7 +2024,7 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
             // that save wrote too (another writer's same document with its
             // own history is not this session's save).
             let mut point = None;
-            if hash != session_base {
+            if !start {
                 for (n, segment) in &lines {
                     for (i, value) in segment.iter().enumerate() {
                         let Some((ancestor, revision)) = value.as_ref().ok().and_then(save_point)
@@ -1997,7 +2045,7 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
                 None if first != 0 => {
                     return Err("no checkpoint covers the oldest journal segment".into());
                 }
-                None if hash != session_base => {
+                None if !start => {
                     return Err("the given document is not this journal's base".into());
                 }
                 None => (
@@ -2011,8 +2059,8 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
                     revision,
                     base: hash,
                     bases,
-                    document: base.document.root().cloned(),
-                    history: LoadedHistory::Ready(base.history.cloned().unwrap_or_default()),
+                    document: document.root().cloned(),
+                    history: LoadedHistory::Ready(history),
                     workspace: base.workspace.cloned().unwrap_or(Value::Null),
                 },
             )
