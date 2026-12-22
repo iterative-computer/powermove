@@ -600,7 +600,6 @@ impl Backend {
             "project.name",
             "project.fps",
             "project.duration",
-            "project.background",
             "project.colorDepth",
             "project.output",
             "project.masteringPeak"
@@ -636,17 +635,6 @@ impl Backend {
                     .map(|n| wire(&n.to_value()))
                     .unwrap_or(json!(0.1)),
                 "",
-            ),
-            (
-                "project.background",
-                "Composition",
-                "Background",
-                "colour",
-                // No `bg` renders black (the engine's `normalize_fill`).
-                comp.get("bg")
-                    .map(|n| wire(&n.to_value()))
-                    .unwrap_or(json!("#000000")),
-                "Colour shown behind every layer of the composition.",
             ),
         ] {
             let mut row = json!({"id":id,"section":"project","group":group,"label":label,"control":control,"value":value,"detail":detail,"binding":fields[id],"disabled":false});
@@ -1254,16 +1242,6 @@ impl Backend {
                             pm_model::json::parse(&checked.to_string())
                                 .map_err(|e| format!("{e:?}"))?,
                         );
-                    }
-                    Some("project.background") => {
-                        let s = value.as_str().ok_or("Background must be a colour")?;
-                        if s.len() != 7
-                            || !s.starts_with('#')
-                            || !s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
-                        {
-                            return Err("Background must be #RRGGBB".into());
-                        }
-                        patch.background = Some(s.into());
                     }
                     _ => return Err("Settings service is unavailable for this row".into()),
                 }

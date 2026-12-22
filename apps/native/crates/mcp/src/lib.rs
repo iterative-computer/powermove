@@ -82,6 +82,18 @@ impl Error {
             backing: Some(backing),
         }
     }
+    /// A run without a project has no window it may use or capture: every
+    /// open one has a project.
+    pub fn no_window(message: impl Into<String>) -> Self {
+        Self {
+            code: "no_window".into(),
+            message: message.into(),
+            backing: None,
+        }
+    }
+    pub fn is_no_window(&self) -> bool {
+        self.code == "no_window"
+    }
     pub fn kernel(e: impl std::fmt::Debug) -> Self {
         Self {
             code: "kernel_error".into(),

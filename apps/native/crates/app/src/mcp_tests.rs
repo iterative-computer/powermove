@@ -2902,6 +2902,35 @@ fn locked_library_attach_reports_clean_user_facing_message() {
     first.shutdown();
 }
 
+/// 1.4 s of quiet with a tone from 0.6 to 0.8 s, as a spoken word would sit.
+fn write_word(path: &std::path::Path) {
+    const RATE: u32 = 48_000;
+    let samples: Vec<i16> = (0..RATE * 14 / 10)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(RATE);
+            let on = (0.6..0.8).contains(&t);
+            if on { ((t * 440. * std::f64::consts::TAU).sin() * 9000.) as i16 } else { 0 }
+        })
+        .collect();
+    let bytes = samples.len() as u32 * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for half in [1u16, 1] {
+        wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    for half in [2u16, 16] {
+        wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, wav).unwrap();
+}
+
 /// "Here's my footage, make the video" in one script on the real engine:
 /// understand the file, assemble takes, cut a range out of the edit, grade,
 /// title, a music bed, review, and a vertical variant.
@@ -2926,14 +2955,25 @@ fn a_script_makes_a_video_from_dropped_off_footage() {
         .join("../../../../engine/fixtures/tone.wav")
         .canonicalize()
         .unwrap();
+    let word = f._root.path().join("word.wav");
+    write_word(&word);
     let script = format!(
         r#"const added = await pm.media.add({path}, {{ place: false }});
 const music = await pm.media.add({tone}, {{ place: false }});
-const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
+const [footage] = await pm.media.understand(added.asset, {{ transcript: false, shots: true }});
 const half = footage.duration / 2;
+// A word with quiet either side of it.
+const voice = await pm.timeline.insert((await pm.media.add({word}, {{ place: false }})).asset, {{ at: 0 }});
+const kept = {{ words: [{{ text: "kept", start: 0.6, end: 0.8 }}] }};
+const why = (range: [number, number]) => pm.timeline.cut([range], kept).then(() => "", (e) => String(e));
+// What is left beside the word: too short for a cut, or nothing at all.
+const refused = [await why([0.51, 0.89]), await why([0.55, 0.85])];
+const spoken = await pm.timeline.cut([[0.2, 1.2]], kept);
+await pm.layers.remove(spoken.clips.length ? spoken.clips : [voice]);
 const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
+// The footage is one steady tone: an edge no word explains is held.
+refused.push(await why([0.3, 1]));
 const cut = await pm.timeline.cut([[0.2, 0.4]]);
-const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }});
 await pm.color.grade(clips, {{ look: "cinematic" }});
 const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
 const caps = await pm.captions.add([{{ start: 0.1, end: 0.4, text: "First part" }}, {{ start: 0.7, end: 1.0, text: "Second part" }}], {{ style: "whisper" }});
@@ -2978,7 +3018,7 @@ const vertInfo = await pm.compositions.with(vertical, async (vp) => {{
 }});
 const again = await pm.review({{ composition: vertical, frames: false, transcript: false }});
 return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
-  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
+  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, refused, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
   ducked: ducked.dips, reducked: reducked.dips, box: vertInfo.box, gains,
   ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter, cueBefore, cueAfter, bedEndBefore, bedEndAfter],
   normalized, reviewLoudness: review.loudness,
@@ -2986,7 +3026,8 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
   barRight: Number(vertInfo.barX ?? 0) + Number(vertInfo.barW ?? 0),
   shots: shots.map((s) => [s.start, s.end, s.flags]), scale: vertInfo.scale, size: [vertInfo.size.width, vertInfo.size.height] }};"#,
         path = json!(clip.to_str().unwrap()),
-        tone = json!(tone.to_str().unwrap())
+        tone = json!(tone.to_str().unwrap()),
+        word = json!(word.to_str().unwrap())
     );
     let ran = connection
         .invoke(
@@ -3010,8 +3051,15 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
     assert!(value["footage"]["transfer"].is_string(), "{out}");
     assert_eq!(value["clips"], 2, "{out}");
     assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
-    // Only the unspoken edges of [0.5, 0.9] go, never the word inside it.
-    assert!(value["spokenRemoved"].as_f64().unwrap() < 0.1, "{out}");
+    // Only the unspoken edges of [0.2, 1.2] go, 0.35 s each side of the word
+    // and what is kept around it, never the word inside.
+    let spoken = value["spokenRemoved"].as_f64().unwrap();
+    assert!((spoken - 0.7).abs() < 0.07, "{out}");
+    // A cut takes at least two frames; each refusal says what stopped it.
+    let refused = value["refused"].as_array().unwrap();
+    assert!(refused[0].as_str().unwrap().contains("under two frames"), "{out}");
+    assert!(refused[1].as_str().unwrap().contains("the words kept cover all of it"), "{out}");
+    assert!(refused[2].as_str().unwrap().contains("no word explains"), "{out}");
     assert_eq!(value["title"], true, "{out}");
     assert_eq!(value["bed"], true, "{out}");
     assert_eq!(value["size"], json!([1080, 1920]), "{out}");
@@ -3764,6 +3812,37 @@ async fn wave3c_live_bridge_services_fallback_and_isolated_channel(
         );
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+}
+
+/// A run without a project never captures a window with one open: with no
+/// other window it is told so, and that refusal is one the end check knows.
+#[gpui::test]
+async fn a_run_without_a_project_captures_no_projects_window(cx: &mut gpui::TestAppContext) {
+    use pm_mcp::automation::SurfaceHook;
+    use crate::panel_bridge::own_window;
+    let shown = |id: &str| Some(id.to_owned());
+    assert_eq!(own_window([(shown("a"), 1), (None, 2), (None, 3)], None), Some(2));
+    assert_eq!(own_window([(shown("a"), 1), (shown("b"), 2)], None), None);
+    assert_eq!(own_window([(None, 1), (shown("b"), 2)], Some("b")), Some(2));
+    assert_eq!(own_window([(None, 1), (shown("b"), 2)], Some("a")), None);
+
+    cx.executor().allow_parking();
+    let (bridge, calls) = crate::panel_bridge::channel_isolated();
+    cx.update(|cx| crate::panel_bridge::serve_isolated(calls, Default::default(), cx));
+    let worker = std::thread::spawn(move || {
+        for panel in ["window", "home", "toolbar", "inspector"] {
+            let refused = bridge
+                .call("capture_panel", None, &json!({"panelId": panel}))
+                .unwrap_err();
+            assert!(refused.is_no_window(), "{panel}: {refused:?}");
+            assert!(refused.message.contains("isn't attached to a project"), "{refused}");
+        }
+    });
+    while !worker.is_finished() {
+        cx.run_until_parked();
+        std::thread::yield_now();
     }
     worker.join().unwrap();
 }

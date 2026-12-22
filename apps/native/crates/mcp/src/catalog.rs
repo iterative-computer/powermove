@@ -363,7 +363,9 @@ pub fn permits(subset: &str, name: &str) -> bool {
     if name == "render_effect_lab" {
         return matches!(subset, "app" | "inspection");
     }
-    if subset == "app" && ["panel_begin", "panel_build"].contains(&name) { return true; }
+    // An app run changes its window's interface and checks it there; the app
+    // refuses a window with a project open.
+    if subset == "app" && ["panel_begin", "panel_build", "capture_panel"].contains(&name) { return true; }
     catalog()[subset]
         .as_array()
         .unwrap()

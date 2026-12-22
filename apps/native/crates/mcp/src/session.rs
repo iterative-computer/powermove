@@ -436,7 +436,8 @@ impl McpSession {
             host.completion_ui_change(&owner, what);
         }
     }
-    /// Records a successful whole-window capture.
+    /// Nothing is left to look at: the whole window was captured, or this
+    /// run has no window it may capture.
     pub(crate) fn note_ui_capture(&mut self) {
         self.ui.verified_revision = self.ui.revision;
         self.ui.pending.clear();
@@ -446,6 +447,22 @@ impl McpSession {
         {
             host.completion_ui_verified(&owner);
         }
+    }
+    /// Whether this run still has to capture the window it changed. A run
+    /// without a project owes nothing while every window has a project.
+    pub fn owes_ui_capture(&self) -> bool {
+        if !self.ui.unverified() {
+            return false;
+        }
+        if self.active.as_ref().is_none_or(|session| session.project.is_some()) {
+            return true;
+        }
+        let surfaces = self.host.lock().ok().and_then(|host| host.surfaces.clone());
+        !surfaces.is_some_and(|surfaces| {
+            surfaces
+                .call("get_panel_layout", None, &json!({}))
+                .is_err_and(|e| e.is_no_window())
+        })
     }
     /// The interface verification state (for completion gates).
     pub fn ui_verification(&self) -> &UiVerification {
@@ -719,10 +736,18 @@ impl McpSession {
                 None
             } else { Some(self.capture_ui_snapshot()) }
         } else { None };
-        let mut result = self.dispatch_inner(name, args)?;
+        let whole_window = name == "capture_panel"
+            && verifies_window(args["panelId"].as_str().unwrap_or_default());
+        let mut result = match self.dispatch_inner(name, args) {
+            Err(e) if whole_window && e.is_no_window() => {
+                // There is no picture this run may take, so none is owed.
+                self.note_ui_capture();
+                return Err(e);
+            }
+            result => result?,
+        };
         if let Some(before) = before { self.record_interface_change(before)?; }
-        if name == "capture_panel" && verifies_window(args["panelId"].as_str().unwrap_or_default())
-        {
+        if whole_window {
             self.note_ui_capture();
         } else if changes_visible_ui(name, args) {
             self.note_ui_change(name);

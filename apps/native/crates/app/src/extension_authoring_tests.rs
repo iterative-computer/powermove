@@ -741,12 +741,55 @@ fn pm555_builtin_effect_reference_is_in_the_working_api_pack() {
     let reference: Value = serde_json::from_str(&source).unwrap();
     assert!(fs::metadata(&path).unwrap().permissions().readonly());
     let effects = reference["effects"].as_array().unwrap();
-    assert_eq!(effects.len(), 45);
+    // One source: exactly the effects the renderer draws, as it draws them.
+    let shipped = &pm_fx_defs::catalog::main_effects().effects;
+    let ids = effects.iter().map(|effect| effect["id"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(ids, shipped.iter().map(|effect| effect.id.as_str()).collect::<Vec<_>>());
+    for (effect, own) in effects.iter().zip(shipped) {
+        assert_eq!(*effect, serde_json::to_value(own).unwrap(), "{}", own.id);
+    }
+    for id in ["fill", "noise", "grain", "colorWheels"] {
+        assert!(ids.contains(&id), "no {id}");
+    }
     assert!(
         effects
             .iter()
             .all(|effect| effect["frag"].is_string() && effect["params"].is_array())
     );
+    fs::remove_dir_all(profile).unwrap();
+}
+
+/// The list agents had before named the effects as first pinned: an edit
+/// using any of those ids still adds that effect.
+#[test]
+fn an_agent_adds_every_effect_by_its_first_pinned_id() {
+    use pm_mcp::{Automation, McpSession};
+    use std::sync::{Arc, Mutex};
+
+    let pinned: Value =
+        serde_json::from_str(include_str!("../../../../../engine/crates/pm-fx-defs/src/main-effects.json"))
+            .unwrap();
+    let ids: Vec<&str> =
+        pinned["effects"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 43);
+    let profile = scratch("pm-pinned-effects");
+    let mut host = Automation::new(profile.clone(), profile.join("exports")).unwrap();
+    host.create_project(&json!({"name":"Synthetic"})).unwrap();
+    let mut session = McpSession::new(Arc::new(Mutex::new(host)));
+    session.dispatch("start_session", &json!({"prompt":"Add effects"})).unwrap();
+    let mut commands = vec![json!({"type":"add_layer","id":"plate","layerType":"solid"})];
+    commands.extend(ids.iter().map(|id| json!({"type":"add_effect","target":"plate","effect":id})));
+    session.dispatch("apply_commands", &json!({"commands":commands})).unwrap();
+    let state = session
+        .dispatch("get_project_state", &json!({"layerIds":["plate"]}))
+        .unwrap();
+    let added: Vec<&str> = state["layers"][0]["effects"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{state}"))
+        .iter()
+        .map(|effect| effect["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(added, ids);
     fs::remove_dir_all(profile).unwrap();
 }
 

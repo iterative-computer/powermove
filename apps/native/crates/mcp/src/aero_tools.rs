@@ -1222,7 +1222,7 @@ impl Tools {
         // Interface work is checked in the real window, not by the model's
         // say-so: a change after the last whole-window capture fails.
         let ui = self.session.ui_verification();
-        if ui.revision > self.ui_turn_base && ui.unverified() {
+        if ui.revision > self.ui_turn_base && self.session.owes_ui_capture() {
             failures.push(failure(
                 Failing::UiUnverified,
                 format!(
@@ -2106,6 +2106,19 @@ mod tests {
             tools.routed("look", &lab("colorWheels")).as_deref(),
             Some("render_effect_lab")
         );
+    }
+
+    /// The project's name reaches a script from its own project's state: Aero
+    /// has no library list, where it was looked up before.
+    #[test]
+    fn an_aero_script_reads_and_sets_the_projects_name() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let script = json!({"op":"run","args":{"script":
+            "const before = (await pm.project.settings.get()).name;\nconst after = (await pm.project.settings.set({ name: 'Renamed' })).name;\nreturn [before, after];"}}).to_string();
+        let ran = tools.call("script", &script, &mut |_| true).unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert_eq!(ran["value"], json!(["Synthetic", "Renamed"]), "{ran}");
     }
 
     /// Aero's script runs each call as the op it names (permission,

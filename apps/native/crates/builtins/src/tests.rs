@@ -8430,6 +8430,41 @@ fn composition_background_lives_in_properties_and_not_project_settings() {
     actor.shutdown();
 }
 
+/// A composition without a background renders black: its row says so.
+#[test]
+fn a_composition_without_a_background_shows_black_in_properties() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    actor
+        .handle()
+        .open(
+            "synthetic",
+            OpenSource::Untitled(
+                pm_model::json::parse(
+                    r#"{"id":"synthetic","name":"Plain","compId":"c","w":640,"h":360,"fps":30,"dur":10,"assets":{},"comps":{},"layers":[]}"#,
+                )
+                .unwrap(),
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut model = pm_panel_inspector::Inspector::new(
+        actor.handle().published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let publication = properties::Properties::default().snapshot(&mut model, 0., false).unwrap();
+    let rows = publication["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "composition")
+        .unwrap()["rows"]
+        .clone();
+    let row = rows.as_array().unwrap().iter().find(|r| r["id"] == "bg").expect("Background row");
+    assert_eq!(row["control"]["value"], "#000000", "{row}");
+    actor.shutdown();
+}
+
 #[test]
 fn parenting_studio_3d_layer_to_null_promotes_it_to_3d_null_at_origin() {
     let actor = actor();
