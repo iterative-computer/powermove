@@ -178,12 +178,18 @@ impl Inspector {
         &self,
         binding: &Binding,
     ) -> Result<Vec<Binding>, InspectorError> {
+        self.binding_targets_for(binding, self.primary() == binding.layer_id())
+    }
+    fn binding_targets_for(
+        &self,
+        binding: &Binding,
+        use_selection: bool,
+    ) -> Result<Vec<Binding>, InspectorError> {
         let Some(primary) = binding.layer_id() else {
             return Ok(vec![binding.clone()]);
         };
         self.layer_node(primary)?;
-        let selected: Vec<&str> = if self.selected.first().is_some_and(|id| id == primary)
-            && self.published.selection.layers().len() > 1
+        let selected: Vec<&str> = if use_selection && self.selected.len() > 1
         {
             self.selected.iter().map(String::as_str).collect()
         } else {
@@ -363,6 +369,25 @@ impl Inspector {
         )
     }
     fn capture(&mut self, bindings: &[Binding], time: f64) -> Result<EditSession, InspectorError> {
+        self.capture_with(bindings, time, Self::binding_targets)
+    }
+    /// A timeline position field can belong to any member of the selection.
+    /// Keep its own value as the drag origin while targeting the whole selection.
+    pub(crate) fn capture_position_scrub(
+        &mut self,
+        binding: &Binding,
+        time: f64,
+    ) -> Result<EditSession, InspectorError> {
+        self.capture_with(std::slice::from_ref(binding), time, |model, binding| {
+            model.binding_targets_for(binding, true)
+        })
+    }
+    fn capture_with(
+        &mut self,
+        bindings: &[Binding],
+        time: f64,
+        resolve: impl Fn(&Self, &Binding) -> Result<Vec<Binding>, InspectorError>,
+    ) -> Result<EditSession, InspectorError> {
         if !time.is_finite() || bindings.is_empty() {
             return Err(InspectorError::InvalidInput);
         }
@@ -422,7 +447,7 @@ impl Inspector {
         for binding in &expanded {
             // A locked primary may still define a shared edit for editable peers.
             initial.insert(binding.clone(), self.read_binding(binding, time)?);
-            let captured = self.binding_targets(binding)?;
+            let captured = resolve(self, binding)?;
             targets.insert(binding.clone(), captured.clone());
             for target in captured {
                 initial.insert(target.clone(), self.read_binding(&target, time)?);
@@ -438,7 +463,7 @@ impl Inspector {
             linked_scale,
         })
     }
-    fn session_commands(
+    pub(crate) fn session_commands(
         &mut self,
         session: &mut EditSession,
         values: &[Value],
@@ -477,7 +502,7 @@ impl Inspector {
                         session.initial.get(binding).and_then(Value::as_f64),
                         session.initial.get(&target).and_then(Value::as_f64),
                     ) {
-                        (Some(v), Some(base), Some(own)) => Value::Number(own + v - base),
+                        (Some(v), Some(base), Some(own)) => Value::Number(own + (v - base)),
                         _ => value.clone(),
                     }
                 } else {
