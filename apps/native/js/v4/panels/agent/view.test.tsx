@@ -986,7 +986,7 @@ test("a failed sign-in offers Sign In Again, which starts the provider's sign-in
   assertWire(commits);
   root.dispose();
 });
-test("question cards choose, answer and skip through the model; Answer waits for a choice", async () => {
+test("question cards choose, answer and skip through the model; one press answers a single question", async () => {
   const { root } = mount();
   const sent: Action[] = [];
   const question: Row = {
@@ -1013,8 +1013,8 @@ test("question cards choose, answer and skip through the model; Answer waits for
     <AgentView publication={withRows([question])} send={send} />,
   );
   expect(byId(root, "live:q-answer").props.disabled).toBe(true);
-  await root.drive(byId(root, "live:q-a-Make Your Move").id, "click");
   await root.drive(byId(root, "live:q-skip").id, "click");
+  await root.drive(byId(root, "live:q-a-Make Your Move").id, "click");
   await root.render(
     <AgentView
       publication={withRows([
@@ -1026,17 +1026,25 @@ test("question cards choose, answer and skip through the model; Answer waits for
   expect(byId(root, "live:q-a-Make Your Move").props["aria-pressed"]).toBe(
     true,
   );
-  await root.drive(byId(root, "live:q-answer").id, "click");
+  await root.drive(byId(root, "live:q-a-Make Your Move").id, "click");
   expect(sent).toEqual([
+    { type: "answer", step: "q", skip: true },
     {
       type: "chooseAnswer",
       step: "q",
       question: "a",
       option: "Make Your Move",
     },
-    { type: "answer", step: "q", skip: true },
     { type: "answer", step: "q", skip: false },
   ]);
+  // One of several answers waits for Answer.
+  sent.length = 0;
+  const several = structuredClone(question);
+  several.id = "live:m";
+  (several.value.questions as { multiSelect?: boolean }[])[0]!.multiSelect = true;
+  await root.render(<AgentView publication={withRows([several])} send={send} />);
+  await root.drive(byId(root, "live:m-a-Make Your Move").id, "click");
+  expect(sent.map((a) => a.type)).toEqual(["chooseAnswer"]);
   root.dispose();
 });
 test("settled questions show the answer, Skipped or Not answered, with no actions", async () => {

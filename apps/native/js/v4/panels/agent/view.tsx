@@ -3461,6 +3461,9 @@ function Question({
   const open = status === "open";
   const questions = (Array.isArray(v.questions) ? v.questions : []).map(obj);
   const answers = obj(v.answers);
+  // One question with one answer: pressing an option answers it.
+  const quick = questions.length === 1 && questions[0]!.multiSelect !== true;
+  const [sent, setSent] = useState(false);
   const typedKey = (q: string) => `${r.id}:${q}`;
   const answered =
     Object.values(r.chosen).some((a) => a.length > 0) ||
@@ -3471,9 +3474,9 @@ function Question({
       label={`Question from the agent: ${plain(str(questions[0]?.question))}`}
       metadata={{ rowId: r.id }}
       style={{
-        ...card,
+        // Open, its options stand on the panel itself; settled, it is a card.
+        ...(open ? column : { ...card, background: t("colors.fill") }),
         gap: t("metrics.inset"),
-        ...(open ? {} : { background: t("colors.fill") }),
       }}
     >
       {questions.map((q) => {
@@ -3505,7 +3508,7 @@ function Question({
                   <div
                     role="radiogroup"
                     label={plain(str(q.question))}
-                    style={{ ...column, gap: t("metrics.pill_inset") }}
+                    style={{ ...column, gap: t("metrics.gap") }}
                   >
                     {options.map((o) => {
                       const label = str(o.label);
@@ -3518,14 +3521,20 @@ function Question({
                           label={plain(label)}
                           aria-pressed={on}
                           tabIndex={0}
-                          onClick={() =>
-                            send({
-                              type: "chooseAnswer",
-                              step: r.commandId,
-                              question: id,
-                              option: label,
-                            })
-                          }
+                          onClick={() => {
+                            if (sent) return;
+                            if (!quick || !on)
+                              send({
+                                type: "chooseAnswer",
+                                step: r.commandId,
+                                question: id,
+                                option: label,
+                              });
+                            if (!quick) return;
+                            setSent(true);
+                            send({ type: "answer", step: r.commandId, skip: false });
+                          }}
+                          metadata={{ hoverStyle: { background: t("colors.fill_strong") } }}
                           style={{
                             ...target,
                             ...row,
@@ -3536,37 +3545,41 @@ function Question({
                             paddingBottom: t("metrics.gap"),
                             paddingLeft: t("metrics.text_padding"),
                             paddingRight: t("metrics.text_padding"),
-                            borderRadius: t("radius.xs"),
+                            borderRadius: t("metrics.inner_radius"),
                             ...(on
                               ? { background: t("colors.fill_strong") }
-                              : {}),
+                              : quick
+                                ? { background: t("colors.field") }
+                                : {}),
                           }}
                         >
-                          <div
-                            metadata={{
-                              symbol: multiple
-                                ? on
-                                  ? "checkmark.square.fill"
-                                  : "square"
-                                : on
-                                  ? "largecircle.fill.circle"
-                                  : "circle",
-                            }}
-                            style={{
-                              color: t(
-                                on ? "colors.accent_text" : "colors.muted",
-                              ),
-                              symbolSize: t("metrics.symbol_panel"),
-                              flexShrink: 0,
-                            }}
-                          />
+                          {!quick && (
+                            <div
+                              metadata={{
+                                symbol: multiple
+                                  ? on
+                                    ? "checkmark.square.fill"
+                                    : "square"
+                                  : on
+                                    ? "largecircle.fill.circle"
+                                    : "circle",
+                              }}
+                              style={{
+                                color: t(
+                                  on ? "colors.accent_text" : "colors.muted",
+                                ),
+                                symbolSize: t("metrics.symbol_panel"),
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
                           <div style={{ ...column, ...shrink, flexGrow: 1 }}>
                             <Para
                               runs={[{ t: plain(label) }]}
                               style={{
                                 ...reading,
                                 color: t(
-                                  on ? "colors.text" : "colors.secondary",
+                                  on || quick ? "colors.text" : "colors.secondary",
                                 ),
                               }}
                             />
