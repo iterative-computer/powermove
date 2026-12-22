@@ -371,6 +371,68 @@ const SPEC_SHADOWLESS_LIGHT: u32 = 1 << 30;
 /// Sample glowing meshes directly (glow.wgsl). CAP_VALID never reaches a
 /// specialized mask, so the same bit is free there.
 const SPEC_GLOW: u32 = 1 << 31;
+/// Capability bits whose presence in a specialized pipeline changes shader
+/// semantics or ray budget unconditionally; cached superset pipelines must
+/// match these bits exactly. All other capability bits are runtime-guarded
+/// in WGSL and can safely reuse a cached superset pipeline.
+pub(crate) const SPEC_EXACT_BITS: u32 = CAP_VOLUMES
+    | CAP_ENVIRONMENT_MAP
+    | SPEC_SHADOW_CATCHER
+    | SPEC_TRANSMISSION
+    | SPEC_ENV_TEX
+    | SPEC_INSTANCE_COLOR
+    | SPEC_ALPHA_CUTOUT
+    | SPEC_MAPPED_EMISSION
+    | SPEC_GLOW;
+
+/// Runtime-guarded specialization bits that a timeline host may pre-enable
+/// across a composition so layers entering/exiting never trigger synchronous
+/// mid-playback Metal shader recompilation.
+pub const TIMELINE_CAP_CAUSTICS: u32 = SPEC_CAUSTICS;
+pub const TIMELINE_CAP_LEGACY_MAPS: u32 = SPEC_LEGACY_MAPS;
+pub const TIMELINE_CAP_IMPORTED_EXT_MAPS: u32 = SPEC_IMPORTED_EXT_MAPS;
+pub const TIMELINE_CAP_IMPORTED_NORMALS: u32 = SPEC_IMPORTED_NORMALS;
+pub const TIMELINE_CAP_CLEARCOAT: u32 = SPEC_CLEARCOAT;
+const TIMELINE_CAP_ALLOWED: u32 = TIMELINE_CAP_CAUSTICS
+    | TIMELINE_CAP_LEGACY_MAPS
+    | TIMELINE_CAP_IMPORTED_EXT_MAPS
+    | TIMELINE_CAP_IMPORTED_NORMALS
+    | TIMELINE_CAP_CLEARCOAT;
+
+impl Rt {
+    fn find_specialized_trace(&self, mask: u32, caps2: u32, mode_opt: u32) -> Option<u32> {
+        if self.trace_specialized.contains_key(&(mask, caps2, mode_opt)) {
+            return Some(mask);
+        }
+        self.trace_specialized
+            .keys()
+            .filter(|&&(cached, c2, mode)| {
+                mode == mode_opt
+                    && c2 == caps2
+                    && (cached & mask) == mask
+                    && (cached & SPEC_EXACT_BITS) == (mask & SPEC_EXACT_BITS)
+            })
+            .map(|&(cached, _, _)| cached)
+            .min_by_key(|cached| cached.count_ones())
+    }
+
+    fn find_specialized_photons(&self, mask: Option<u32>) -> Option<Option<u32>> {
+        if self.photons.contains_key(&mask) {
+            return Some(mask);
+        }
+        let target = mask?;
+        self.photons
+            .keys()
+            .filter_map(|&cached| {
+                let c = cached?;
+                ((c & target) == target
+                    && (c & SPEC_EXACT_BITS) == (target & SPEC_EXACT_BITS))
+                    .then_some(c)
+            })
+            .min_by_key(|c| c.count_ones())
+            .map(Some)
+    }
+}
 // Secondary compile-time specialization bits (passed via override `cap_mask2`).
 const SPEC2_HAIR: u32 = 1 << 0;
 const SPEC2_BEAD_BLAST: u32 = 1 << 1;
@@ -2098,6 +2160,54 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
         assert!(!r.ebuf_full);
         assert_eq!(r.ebuf.size(), 64 * 32 * 16);
     }
+
+    #[test]
+    fn specialized_superset_matching_and_timeline_hints() {
+        let exact = SPEC_EXACT_BITS;
+        let is_compat = |cached: u32, req: u32| {
+            (cached & req) == req && (cached & exact) == (req & exact)
+        };
+        let full = CAP_IMPORTED_MAPS
+            | CAP_COMPLEX_SHADOWS
+            | SPEC_SHADOWLESS_LIGHT
+            | SPEC_CAUSTICS
+            | SPEC_LEGACY_MAPS
+            | SPEC_IMPORTED_EXT_MAPS
+            | SPEC_IMPORTED_NORMALS
+            | SPEC_CLEARCOAT;
+        // Runtime-guarded subsets safely reuse the superset pipeline.
+        assert!(is_compat(full, CAP_IMPORTED_MAPS | CAP_COMPLEX_SHADOWS | SPEC_SHADOWLESS_LIGHT));
+        assert!(is_compat(full, CAP_IMPORTED_MAPS | SPEC_LEGACY_MAPS));
+        assert!(is_compat(full, CAP_IMPORTED_MAPS));
+        // Missing a required bit cannot match.
+        assert!(!is_compat(CAP_IMPORTED_MAPS, CAP_IMPORTED_MAPS | SPEC_CAUSTICS));
+        // Semantic / exact bits must match on both sides.
+        assert!(!is_compat(full | SPEC_TRANSMISSION, full));
+        assert!(!is_compat(full | SPEC_SHADOW_CATCHER, full));
+        assert!(!is_compat(full | CAP_ENVIRONMENT_MAP, full));
+        assert!(!is_compat(full | SPEC_ALPHA_CUTOUT, full));
+
+        // Timeline hints only allow runtime-guarded bits and ignore exact bits.
+        let Ok(mut r) = Renderer::new(32, 32) else { return };
+        r.scene_caps = CAP_VALID | CAP_IMPORTED_MAPS;
+        r.set_timeline_cap_hints(
+            TIMELINE_CAP_CAUSTICS
+                | TIMELINE_CAP_LEGACY_MAPS
+                | TIMELINE_CAP_IMPORTED_EXT_MAPS
+                | TIMELINE_CAP_IMPORTED_NORMALS
+                | TIMELINE_CAP_CLEARCOAT
+                | SPEC_TRANSMISSION
+                | SPEC_SHADOW_CATCHER,
+        );
+        let mask = r.specialized_cap_mask(false).unwrap();
+        assert_ne!(mask & SPEC_CAUSTICS, 0);
+        assert_ne!(mask & SPEC_LEGACY_MAPS, 0);
+        assert_ne!(mask & SPEC_IMPORTED_EXT_MAPS, 0);
+        assert_ne!(mask & SPEC_IMPORTED_NORMALS, 0);
+        assert_ne!(mask & SPEC_CLEARCOAT, 0);
+        assert_eq!(mask & SPEC_TRANSMISSION, 0);
+        assert_eq!(mask & SPEC_SHADOW_CATCHER, 0);
+    }
 }
 
 /// Guide images for the Final denoiser (aov.wgsl), bound as group 1 here;
@@ -2255,6 +2365,7 @@ pub struct Renderer {
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
     scene_caps2: u32,
+    timeline_cap_hints: u32,
     aniso_tri_fraction: f32,
     has_vertex_alpha: bool,
     material_tri_counts: Vec<u32>,
@@ -2309,6 +2420,9 @@ pub struct Renderer {
     /// Let a long moving shot drop its caustic map while nobody can see it.
     /// See caustic_watch.rs.
     pub watch_caustics: Option<Cadence>,
+    /// Keep an active caustic_watch probe/verdict across a history reset
+    /// caused by an adaptive resolution step or dropped-frame gap (not a cut).
+    pub keep_caustic_watch: bool,
     caustic_watch: caustic_watch::Watch,
     /// Build a fixed photon estimate before camera sampling, so error stopping
     /// cannot freeze pixels at different stages of a filling map.
@@ -2621,6 +2735,7 @@ impl Renderer {
             f32_readback: std::cell::RefCell::new(None),
             scene_caps: 0,
             scene_caps2: 0,
+            timeline_cap_hints: 0,
             aniso_tri_fraction: 1.0,
             has_vertex_alpha: false,
             material_tri_counts: Vec::new(),
@@ -2666,6 +2781,7 @@ impl Renderer {
             sharp_caustics: false,
             caustics_enabled: true,
             watch_caustics: None,
+            keep_caustic_watch: false,
             caustic_watch: Default::default(),
             precompute_caustics: false,
             guide_samples: 64,
@@ -3506,7 +3622,7 @@ impl Renderer {
                 let mask = self.trace_mask(self.uses_photons(mode_opt == 1), mode_opt)?;
                 let caps2 = self.effective_scene_caps2(mode_opt);
                 let rt = self.rt.as_ref()?;
-                if will_have_rt && !rt.trace_specialized.contains_key(&(mask, caps2, mode_opt)) {
+                if will_have_rt && rt.find_specialized_trace(mask, caps2, mode_opt).is_none() {
                     Some((mask, caps2, mode_opt))
                 } else {
                     None
@@ -3883,38 +3999,99 @@ impl Renderer {
                 flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
             })
             .collect();
-        let flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+        let compact_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
             | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION;
+        let fast_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
         let t_blas = Instant::now();
-        // Two-stage pipelined single-BLAS build + compact: each encoder builds
-        // strictly one BLAS (avoiding Metal multi-BLAS compaction issues), while
-        // overlapping compaction of BLAS `k-1` with GPU build of BLAS `k`. Huge
-        // meshes (> 300k verts) flush the previous BLAS first so peak scratch
-        // never increases.
+        // Compact meshes large enough for compaction to save meaningful VRAM,
+        // keeping the single-BLAS-per-encoder path (avoiding Metal multi-BLAS
+        // compaction issues). Smaller meshes (up to 16k triangles) save at
+        // most a few hundred kB when compacted and would each wait for the
+        // GPU, which shows as a hitch when one appears mid-playback; build
+        // them in batched encoders with no compaction stall.
+        const COMPACT_MIN_VERTS: u32 = 49_152;
         const LARGE_MESH_VERTS: u32 = 300_000;
-        let mut compacted_blases = Vec::with_capacity(geometries.len());
-        let mut pending: Option<(wgpu::Blas, std::sync::Arc<std::sync::atomic::AtomicBool>)> = None;
-        let flush_pending = |pending: &mut Option<(wgpu::Blas, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
-                             out: &mut Vec<wgpu::Blas>| {
-            if let Some((blas, ready)) = pending.take() {
-                while !ready.load(std::sync::atomic::Ordering::Acquire) {
-                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-                }
-                if blas.ready_for_compaction() {
-                    out.push(queue.compact_blas(&blas));
-                } else {
-                    out.push(blas);
-                }
+        const SMALL_BATCH_VERTS: u32 = 150_000;
+        let mut out: Vec<Option<wgpu::Blas>> = (0..geometries.len()).map(|_| None).collect();
+        let mut small_batch: Vec<(usize, wgpu::Blas)> = Vec::new();
+        let mut small_batch_verts: u32 = 0;
+        let flush_small = |batch: &mut Vec<(usize, wgpu::Blas)>,
+                           batch_verts: &mut u32,
+                           out: &mut [Option<wgpu::Blas>]| {
+            if batch.is_empty() {
+                return;
             }
+            let entries: Vec<_> = batch
+                .iter()
+                .map(|(idx, blas)| wgpu::BlasBuildEntry {
+                    blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                        wgpu::BlasTriangleGeometry {
+                            size: &sizes[*idx],
+                            vertex_buffer: pos_buf,
+                            first_vertex: geometries[*idx].first_vertex,
+                            vertex_stride: 16,
+                            index_buffer: None,
+                            first_index: None,
+                            transform_buffer: None,
+                            transform_buffer_offset: None,
+                        },
+                    ]),
+                })
+                .collect();
+            let mut build = device.create_command_encoder(&Default::default());
+            build.build_acceleration_structures(entries.iter(), std::iter::empty::<&wgpu::Tlas>());
+            queue.submit([build.finish()]);
+            for (idx, blas) in batch.drain(..) {
+                out[idx] = Some(blas);
+            }
+            *batch_verts = 0;
         };
-        for (size, g) in sizes.iter().zip(geometries.iter()) {
+        let mut pending: Option<(usize, wgpu::Blas, std::sync::Arc<std::sync::atomic::AtomicBool>)> = None;
+        let mut compacted_any = false;
+        let flush_pending =
+            |pending: &mut Option<(usize, wgpu::Blas, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+             out: &mut [Option<wgpu::Blas>],
+             compacted_any: &mut bool| {
+                if let Some((idx, blas, ready)) = pending.take() {
+                    while !ready.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    }
+                    if blas.ready_for_compaction() {
+                        out[idx] = Some(queue.compact_blas(&blas));
+                        *compacted_any = true;
+                    } else {
+                        out[idx] = Some(blas);
+                    }
+                }
+            };
+        for (idx, (size, g)) in sizes.iter().zip(geometries.iter()).enumerate() {
+            if g.vertex_count < COMPACT_MIN_VERTS {
+                if small_batch_verts.saturating_add(g.vertex_count) > SMALL_BATCH_VERTS {
+                    flush_small(&mut small_batch, &mut small_batch_verts, &mut out);
+                }
+                let blas = device.create_blas(
+                    &wgpu::CreateBlasDescriptor {
+                        label: Some("studio mesh blas"),
+                        flags: fast_flags,
+                        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                    },
+                    wgpu::BlasGeometrySizeDescriptors::Triangles {
+                        descriptors: vec![size.clone()],
+                    },
+                );
+                small_batch.push((idx, blas));
+                small_batch_verts = small_batch_verts.saturating_add(g.vertex_count);
+                continue;
+            }
+            flush_small(&mut small_batch, &mut small_batch_verts, &mut out);
             if g.vertex_count > LARGE_MESH_VERTS {
-                flush_pending(&mut pending, &mut compacted_blases);
+                flush_pending(&mut pending, &mut out, &mut compacted_any);
             }
             let blas = device.create_blas(
                 &wgpu::CreateBlasDescriptor {
                     label: Some("studio mesh blas"),
-                    flags,
+                    flags: compact_flags,
                     update_mode: wgpu::AccelerationStructureUpdateMode::Build,
                 },
                 wgpu::BlasGeometrySizeDescriptors::Triangles {
@@ -3943,15 +4120,22 @@ impl Renderer {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             });
             // Compact the previous BLAS while GPU builds the current one.
-            flush_pending(&mut pending, &mut compacted_blases);
-            pending = Some((blas, ready));
+            flush_pending(&mut pending, &mut out, &mut compacted_any);
+            pending = Some((idx, blas, ready));
         }
-        flush_pending(&mut pending, &mut compacted_blases);
-        // compact_blas records a pending queue write. Polling alone only
-        // waits for prior submissions. Finish the last copy before Metal
-        // reads the new BLAS bounds for the first top-level build.
-        queue.submit([]);
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        flush_small(&mut small_batch, &mut small_batch_verts, &mut out);
+        flush_pending(&mut pending, &mut out, &mut compacted_any);
+        if compacted_any {
+            // compact_blas records a pending queue write. Polling alone only
+            // waits for prior submissions.
+            queue.submit([]);
+        }
+        if !out.is_empty() {
+            // Finish all BLAS builds and compactions before Metal reads the
+            // new BLAS bounds for the first top-level acceleration build.
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let compacted_blases: Vec<wgpu::Blas> = out.into_iter().map(Option::unwrap).collect();
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!(
                 "STUDIO_BLAS_TIMING count={} blas_ms={:.2}",
@@ -4505,6 +4689,12 @@ impl Renderer {
         caps2
     }
 
+    /// Pre-enable runtime-guarded specialization bits (`TIMELINE_CAP_*`) that
+    /// may become active elsewhere on the composition timeline.
+    pub fn set_timeline_cap_hints(&mut self, bits: u32) {
+        self.timeline_cap_hints = bits & TIMELINE_CAP_ALLOWED;
+    }
+
     fn specialized_cap_mask(&self, photons: bool) -> Option<u32> {
         let base = self.effective_scene_caps();
         if (base & CAP_VALID) == 0 {
@@ -4524,7 +4714,8 @@ impl Renderer {
                     | SPEC_ALPHA_CUTOUT
                     | SPEC_CLEARCOAT
                     | SPEC_NON_PANEL_LIGHT
-                    | SPEC_SHADOWLESS_LIGHT));
+                    | SPEC_SHADOWLESS_LIGHT))
+            | self.timeline_cap_hints;
         if (base & CAP_TEXTURE_COLOR_ALPHA) != 0 {
             mask |= SPEC_ALPHA_CUTOUT;
         }
@@ -4905,17 +5096,18 @@ impl Renderer {
         pipe
     }
 
-    fn ensure_rt_trace_specialized(&mut self, mask: u32, caps2: u32, mode_opt: u32) {
-        let Some(rt) = self.rt.as_mut() else { return };
-        let key = (mask, caps2, mode_opt);
-        if rt.trace_specialized.contains_key(&key) {
-            return;
+    fn ensure_rt_trace_specialized(&mut self, mask: u32, caps2: u32, mode_opt: u32) -> u32 {
+        let Some(rt) = self.rt.as_mut() else { return mask };
+        if let Some(existing) = rt.find_specialized_trace(mask, caps2, mode_opt) {
+            return existing;
         }
+        let key = (mask, caps2, mode_opt);
         if rt.trace_specialized.len() >= 24 {
             rt.trace_specialized.clear();
         }
         let pipe = Self::compile_specialized(&self.device, &rt.pl, &rt.module, mask, caps2, mode_opt);
         rt.trace_specialized.insert(key, pipe);
+        mask
     }
 
     fn ensure_opaque_native(&mut self) {
@@ -4987,10 +5179,10 @@ impl Renderer {
         pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
-    fn ensure_rt_photons(&mut self, mask: Option<u32>) {
-        let Some(rt) = self.rt.as_mut() else { return };
-        if rt.photons.contains_key(&mask) {
-            return;
+    fn ensure_rt_photons(&mut self, mask: Option<u32>) -> Option<u32> {
+        let Some(rt) = self.rt.as_mut() else { return mask };
+        if let Some(existing) = rt.find_specialized_photons(mask) {
+            return existing;
         }
         // Only specialize the temporal path. Other modes and scenes without
         // validated capabilities keep the general photon kernel.
@@ -5013,6 +5205,7 @@ impl Renderer {
             rt.photons.clear();
         }
         rt.photons.insert(mask, pipeline);
+        mask
     }
 
     fn ensure_rt_resampled(&mut self, key: (bool, u32, u32, u32, u32)) {
@@ -5359,7 +5552,8 @@ impl Renderer {
             if let Some(mask) = kernel.aniso_split {
                 self.ensure_aniso_split_pipelines(mask, kernel.caps2, mode_opt);
             } else if let Some(mask) = mask {
-                self.ensure_rt_trace_specialized(mask, kernel.caps2, mode_opt);
+                let resolved = self.ensure_rt_trace_specialized(mask, kernel.caps2, mode_opt);
+                kernel.mask = Some(resolved);
             } else {
                 self.ensure_rt_trace();
             }
@@ -5536,9 +5730,9 @@ impl Renderer {
         let kernel = self.prepare_trace(mode_opt, photons, bounces, path_guiding);
         let use_reservoirs = kernel.uses_reservoirs();
         let clear_air = self.effective_scene_caps() & CAP_VOLUMES == 0;
-        let photon_mask = if mode_opt == 2 { kernel.mask } else { None };
+        let mut photon_mask = if mode_opt == 2 { kernel.mask } else { None };
         if use_rt && photons {
-            self.ensure_rt_photons(photon_mask);
+            photon_mask = self.ensure_rt_photons(photon_mask);
         }
         let batch_chunk: usize = if progress.is_some() || budget_ms > 0 || step_timings || self.live || self.instant_neural || self.instant_cycles || (photons && !self.precompute_caustics) {
             1

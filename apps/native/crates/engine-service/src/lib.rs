@@ -882,7 +882,10 @@ impl View {
             doc_id: self.stamp.doc_id,
             studio_preview: if capture {
                 Preview::Final
-            } else if playing && !camera_motion && self.studio_preview == Preview::Refine {
+            } else if (playing || scrubbing)
+                && !camera_motion
+                && self.studio_preview == Preview::Refine
+            {
                 Preview::Playback
             } else if (playing || scrubbing || camera_motion)
                 && matches!(self.studio_preview, Preview::Refine | Preview::Final)

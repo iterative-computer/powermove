@@ -406,6 +406,11 @@ impl SceneSource for ViewerSource {
         self.read(|s| Ok(s.layer_motion_hints(request, layers))).unwrap_or_default()
     }
 
+    fn timeline_cap_hints(&self, request: &SceneRequest) -> u32 {
+        self.read(|s| Ok(s.timeline_cap_hints(request)))
+            .unwrap_or(0)
+    }
+
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
         self.read(|s| s.scene(request))
     }

@@ -112,10 +112,15 @@ impl Pass {
             .as_ref()
             .ok_or("Studio service is not attached")?;
         let capture = self.capture.get_or_insert_with(|| {
-            pm_render::Renderer::new(
+            let mut renderer = pm_render::Renderer::new(
                 service.device().unwrap().clone(),
                 service.queue().unwrap().clone(),
-            )
+            );
+            // Live screen precomps (e.g. UI mockups with dozens of image layers)
+            // easily exceed the 48 MiB default; keep enough still cache to avoid
+            // re-decoding from disk across cuts and scrubs.
+            renderer.set_image_cache_budget(256 << 20);
+            renderer
         });
         capture.set_studio_source(
             Some(Arc::new(Adapter(self.source.clone()))),
@@ -126,7 +131,10 @@ impl Pass {
             },
         );
         let material_start = std::time::Instant::now();
-        let changed = self.source.prepare_materials(capture, request, tier)?;
+        capture.begin_material_capture_batch();
+        let changed = self.source.prepare_materials(capture, request, tier);
+        capture.end_material_capture_batch();
+        let changed = changed?;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!("STUDIO_MATERIAL_TIMING ticks={} screen_precomp_ms={:.3}", request.ticks, material_start.elapsed().as_secs_f64()*1000.);
         }

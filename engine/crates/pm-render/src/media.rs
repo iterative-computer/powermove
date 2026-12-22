@@ -1433,6 +1433,11 @@ pub struct MediaCache {
     images: BTreeMap<ImageKey, Target>,
     image_seen: BTreeMap<ImageKey, u64>,
     image_budget: u64,
+    /// When set, `flush()` defers image eviction until the enclosing batch of
+    /// sibling renders (e.g., multiple live Studio material captures for one
+    /// parent frame) finishes, so an earlier source never evicts a later
+    /// sibling's stills from the previous frame.
+    image_batch_start: Option<u64>,
     applied_video_lease: Option<MediaLease>,
     /// Critical memory pressure: after a frame is submitted its stills too
     /// go down to the budget ([`Self::flush`]).
@@ -1535,6 +1540,7 @@ impl MediaCache {
             images: BTreeMap::new(),
             image_seen: BTreeMap::new(),
             image_budget: 48 << 20,
+            image_batch_start: None,
             applied_video_lease: None,
             image_pressure: false,
             image_over: None,
@@ -1815,8 +1821,12 @@ impl MediaCache {
         // While the frame draws, the frame before's stills stay: it draws
         // its newest still first (the top layer), and pushing them out here
         // decoded again the ones it reads next. Those it did not read again
-        // go once it is submitted ([`Self::flush`]).
-        self.evict_images(self.frame_epoch.saturating_sub(1));
+        // go once it is submitted ([`Self::flush`]). During a multi-capture
+        // batch, defer eviction until the batch ends so sibling captures never
+        // evict each other's stills mid-frame.
+        if self.image_batch_start.is_none() {
+            self.evict_images(self.frame_epoch.saturating_sub(1));
+        }
         if self.look_ahead && self.image_bytes() > self.image_budget {
             self.apply_shares();
         }
@@ -2494,6 +2504,24 @@ impl MediaCache {
         self.recount();
     }
 
+    pub(crate) fn begin_image_batch(&mut self) {
+        if self.image_batch_start.is_none() {
+            self.image_batch_start = Some(self.frame_epoch.saturating_add(1));
+        }
+    }
+
+    pub(crate) fn end_image_batch(&mut self) {
+        if let Some(start) = self.image_batch_start.take() {
+            let floor = if self.image_pressure {
+                u64::MAX
+            } else {
+                start.min(self.frame_epoch)
+            };
+            self.evict_images(floor);
+            self.recount();
+        }
+    }
+
     /// Keeps the stills within `budget`, oldest first. What the last frame
     /// drawn read stays whatever the budget: a still whose texture alone is
     /// larger than the budget (a full-size read on a 3D plane) was dropped
@@ -2966,7 +2994,9 @@ impl MediaCache {
             .sum();
         let budget = self.effective_image_budget();
         self.image_over = (current > budget).then_some((current, budget));
-        self.evict_images(if self.image_pressure { u64::MAX } else { epoch });
+        if self.image_batch_start.is_none() {
+            self.evict_images(if self.image_pressure { u64::MAX } else { epoch });
+        }
         self.submitted_frame_epoch = epoch;
         let active_instances = self
             .video_seen

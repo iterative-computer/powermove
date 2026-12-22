@@ -934,6 +934,12 @@ impl StudioService {
             );
         }
         let r = self.renderer.as_mut().unwrap();
+        r.set_timeline_cap_hints(source.timeline_cap_hints(&request));
+        // Always sync photon-path replay policy for the current tier; skipping
+        // this when geometry/scene is unchanged leaks `true` from Tier::Final
+        // into QualityPlayback and triggers a full 16M-photon capture stall.
+        r.reuse_photon_paths = matches!(tier, Tier::Final { .. })
+            || crate::gpu::photon_replay_in_previews();
         let limit = u64::from(r.device().limits().max_storage_buffer_binding_size);
         for size in [
             extracted.position_count * std::mem::size_of::<[f32; 4]>(),
@@ -998,8 +1004,6 @@ impl StudioService {
         if (changed || geometry_changed) && !map_updated {
             // Compare against the previous upload, even across a run of frames
             // in which motion was too small to change a GPU transform.
-            r.reuse_photon_paths = matches!(tier, Tier::Final { .. })
-                || crate::gpu::photon_replay_in_previews();
             let worlds = if hw_rt && crate::gpu::photon_replay_enabled() && r.reuse_photon_paths {
                 source.layer_motion_hints(&request, &extracted.layers)
             } else {
@@ -1738,6 +1742,14 @@ impl StudioService {
             } else {
                 instant_spp
             };
+            let same_shot = !preview_shading_cut
+                && prior_preview.is_some_and(|last| preview_camera.follows(last))
+                && self.previous.as_ref().is_some_and(|(prev, _)| {
+                    prev.composition == request.composition
+                        && prev.revision == request.revision
+                        && request.ticks >= prev.ticks
+                        && request.ticks - prev.ticks <= pm_protocol::common::TICKS_PER_SECOND
+                });
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
             r.lean_paths = lean;
@@ -1749,6 +1761,7 @@ impl StudioService {
             } else {
                 pm_studio::gpu::Cadence::Export
             });
+            r.keep_caustic_watch = tier == Tier::QualityPlayback && same_shot;
             // Skip precomputed caustic photon passes during all interactive
             // preview tiers (warm_grid, orbit, scrub, playback) and dense
             // viewport rests so they share one compiled RT pipeline with zero
