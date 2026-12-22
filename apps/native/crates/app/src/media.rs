@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Objects kept beyond those the open project needs, oldest evicted first.
-const OBJECTS: &str = "objects";
+pub(crate) const OBJECTS: &str = "objects";
 /// Desktop cleanup has a shared budget and observes pins from all editors.
 static IDLE_RETENTION: AtomicBool = AtomicBool::new(false);
 
