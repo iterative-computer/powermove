@@ -30,6 +30,8 @@ pub struct Scene {
 /// The viewer's rendered-frame cache (RGBA16F surfaces).
 const FRAME_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
+/// While playing: the frame on screen and the finished ones ahead of it.
+const PLAYING_OUTPUT_FRAMES: u64 = 4;
 fn focus_group_key(group: Option<&str>) -> u64 {
     let Some(group) = group else {
         return 0;
@@ -578,6 +580,8 @@ struct CachedFrame {
     /// zoomed/panned viewer `Output` can sample its crop directly in the
     /// display pass (`params.whole = 1`) without re-rendering.
     whole: bool,
+    /// Drawn ahead of its turn and not shown yet ([`Readback::Ahead`]).
+    ahead: bool,
 }
 /// What a settled picture's renderer may keep of the cache remainder of the
 /// engine's grant (`cache`): an eighth, the worker's caches the rest.
@@ -757,6 +761,9 @@ pub enum Readback {
     Capture,
     /// The picture presented, as presented (the trace's picture hash).
     Presented,
+    /// Nothing is presented: a playing frame drawn ahead of its turn, kept in
+    /// the output cache for it ([`Engine::frames_ahead`]).
+    Ahead,
 }
 impl From<bool> for Readback {
     fn from(capture: bool) -> Self {
@@ -2295,7 +2302,8 @@ impl Engine {
         let current = |c: &CachedFrame| {
             c.key.content != key.content
                 || c.key.same_content(key)
-                || (c.whole && c.key.same_scene_content(key))
+                // Drawn ahead, perhaps before Auto changed the resolution.
+                || ((c.whole || c.ahead) && c.key.same_scene_content(key))
         };
         // A frame is of its key and its composition.
         let of = |c: &CachedFrame| c.key == key && c.composition == scene.comp;
@@ -2388,7 +2396,9 @@ impl Engine {
             && self.setup_edition(scene) == scene.doc.edition()
             && self.focus_group.is_none()
             && self.point_edit_layer.is_none()
-            && self.studio_view == crate::studio::ViewCamera::Active;
+            && self.studio_view == crate::studio::ViewCamera::Active
+            // Its own read-ahead uploads the next frame on disk.
+            && read != Readback::Ahead;
         // A playing or paused frame waits a moment for its frame on disk
         // rather than drawing what was rendered because it can't be drawn
         // in time (a dragged one never waits).
@@ -2472,7 +2482,8 @@ impl Engine {
             size = shown.0.size;
             shown
         } else if let Some(index) = hit {
-            let entry = self.cache.remove(index).unwrap();
+            let mut entry = self.cache.remove(index).unwrap();
+            entry.ahead = false;
             let found = (entry.surface.clone(), entry.failures.clone());
             size = entry.surface.size;
             self.cache.push_back(entry);
@@ -2633,11 +2644,32 @@ impl Engine {
                         surface: surface.clone(),
                         failures: failures.clone(),
                         whole: is_whole,
+                        ahead: read == Readback::Ahead,
                     });
                 }
                 (surface, failures)
             }
         };
+        if read == Readback::Ahead {
+            return Ok(Some(Submission {
+                drawable: None,
+                trace,
+                command: self.queue.new_command_buffer().to_owned(),
+                queue: self.queue.clone(),
+                gpu_free: self.gpu_free.clone(),
+                surface,
+                readback: None,
+                #[cfg(test)]
+                presented: None,
+                #[cfg(test)]
+                before_completed: None,
+                width: output.width,
+                height: output.height,
+                failures,
+                stand_ins,
+                compat_late,
+            }));
+        }
         // Keep every viewer's current good surface, including frames drawn
         // directly rather than by the settler. Idle/cache eviction must not
         // return visible storage to the reusable pool.
@@ -2665,6 +2697,7 @@ impl Engine {
                     surface: surface.clone(),
                     failures: failures.clone(),
                     whole: is_whole,
+                    ahead: false,
                 },
             ));
         }
@@ -2893,12 +2926,18 @@ impl Engine {
             .then(|| FrameSpec::text_grid_scale(scene, output, self.memory_client.grant()))
             .flatten()
     }
-    /// A pooled surface of `size` for a frame the cache will hold, making
-    /// room in the cache first.
-    fn cache_surface(&mut self, size: Size) -> Result<Arc<ExportedSurface>> {
-        self.cache_surface_for(size, false)
+    /// How many playing frames of `spec`'s size may wait finished in the
+    /// output cache beside the one on screen.
+    pub(crate) fn frames_ahead(&self, spec: &FrameSpec) -> usize {
+        self.output_capacity(spec.render_size(), true) - 1
     }
-    fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
+    /// Lets go of the oldest cached frame that is not waiting for its turn.
+    fn drop_shown(&mut self) -> bool {
+        let shown = self.cache.iter().position(|c| !c.ahead);
+        shown.and_then(|at| self.cache.remove(at)).is_some()
+    }
+    /// How many output surfaces of `size` the cache holds.
+    fn output_capacity(&self, size: Size, playing: bool) -> usize {
         let bytes = u64::from(size.width) * u64::from(size.height) * 8;
         // PM_FIX_OUT_HALF: the output frame cache keeps within half the
         // engine's grant, leaving the rest to decode and conversion.
@@ -2914,10 +2953,24 @@ impl Engine {
         // A linear playback run needs its current and upcoming surfaces,
         // not a long cache of frames it has already passed. Returning those
         // bytes lets the same grant retain the live video working set.
-        let capacity =
-            ((limit / bytes).clamp(1, if playing { 3 } else { CACHED_OUTPUT_FRAMES })) as usize;
+        let most = if playing {
+            PLAYING_OUTPUT_FRAMES
+        } else {
+            CACHED_OUTPUT_FRAMES
+        };
+        (limit / bytes.max(1)).clamp(1, most) as usize
+    }
+    /// A pooled surface of `size` for a frame the cache will hold, making
+    /// room in the cache first.
+    fn cache_surface(&mut self, size: Size) -> Result<Arc<ExportedSurface>> {
+        self.cache_surface_for(size, false)
+    }
+    fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
+        let capacity = self.output_capacity(size, playing);
         while self.cache.len() >= capacity {
-            self.cache.pop_front();
+            if !self.drop_shown() {
+                self.cache.pop_front();
+            }
         }
         self.pool
             .retain(|s| s.size == size || Arc::strong_count(s) > 1);
@@ -2950,9 +3003,10 @@ impl Engine {
                 .iter()
                 .any(|s| s.size == size && Arc::strong_count(s) == 1)
         {
-            if self.cache.pop_front().is_none() {
-                // Only pinned surfaces remain. A frame in flight cannot be
-                // reclaimed; the existing eleven-surface bound still applies.
+            if !self.drop_shown() {
+                // Only pinned surfaces and frames waiting for their turn
+                // remain. A frame in flight cannot be reclaimed; the
+                // existing eleven-surface bound still applies.
                 break;
             }
         }
@@ -3148,6 +3202,7 @@ impl Engine {
                         surface: done.surface,
                         failures: failures.into(),
                         whole: is_whole,
+                        ahead: false,
                     });
                     Settled::Kept
                 } else {
@@ -4583,6 +4638,7 @@ mod playback_pool_tests {
                 surface: surface.clone(),
                 failures: Arc::default(),
                 whole: true,
+                ahead: false,
             });
         };
         // Paused pictures cached, and the settled picture shown and the
@@ -4718,6 +4774,7 @@ mod playback_pool_tests {
                     surface: surface.clone(),
                     failures: Arc::default(),
                     whole: true,
+                    ahead: false,
                 });
             }
             // Alternate exact cached pictures and uncached stand-ins, with
@@ -4790,6 +4847,82 @@ mod paused_media_tests {
             assert!(Instant::now() < deadline, "the clip's frame never landed");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    /// A playing frame drawn ahead is shown at its turn without being drawn
+    /// again, and is the picture its turn would have drawn. It waits through
+    /// a change of resolution, and an edit retires it.
+    #[test]
+    fn a_frame_drawn_ahead_is_the_picture_of_its_turn() {
+        let mut engine = Engine::new(Gpu::new("ahead-test").unwrap()).unwrap();
+        engine.keep_playback_loop = false;
+        let mut scene = stripes();
+        let output = Output {
+            width: 64,
+            height: 64,
+            display: 0,
+            headroom: 1.,
+            crop: None,
+        };
+        let at = |frame: i64, scale: f64| FrameSpec {
+            exact: false,
+            moment: Moment::Playing,
+            scale,
+            ..FrameSpec::exact(
+                Ticks::new(frame * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap(),
+                output,
+            )
+        };
+        assert_eq!(engine.frames_ahead(&at(0, 1.)), 3);
+        let ahead = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let none = Default::default();
+                let sub = engine
+                    .frame(scene, spec, None, &none, Readback::Ahead, Arc::default())
+                    .unwrap()
+                    .unwrap();
+                sub.commit();
+                sub.complete().unwrap();
+                if !sub.stand_ins {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the clip's frame never landed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let hit = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
+            let trace = Arc::new(std::sync::Mutex::new(Trace::default()));
+            let none = Default::default();
+            let sub = engine
+                .frame(scene, spec, None, &none, true, trace.clone())
+                .unwrap()
+                .unwrap();
+            sub.commit();
+            sub.complete().unwrap();
+            let hit = trace.lock().unwrap().cache_hit;
+            (hit, sub.pixels())
+        };
+        let shown = drawn(&mut engine, &scene, at(0, 1.));
+        assert!(!shown.is_empty());
+        for (frame, scale) in [(1, 1.), (2, 0.5), (3, 1.)] {
+            ahead(&mut engine, &scene, at(frame, scale));
+        }
+        let mut apart = Engine::new(Gpu::new("at-its-turn-test").unwrap()).unwrap();
+        for (frame, scale) in [(1, 1.), (2, 0.5), (3, 1.)] {
+            let (cached, pixels) = hit(&mut engine, &scene, at(frame, scale));
+            assert!(cached, "frame {frame} was drawn again");
+            assert!(
+                pixels == drawn(&mut apart, &scene, at(frame, scale)),
+                "frame {frame}"
+            );
+        }
+        ahead(&mut engine, &scene, at(4, 1.));
+        scene.content += 1;
+        assert!(
+            !hit(&mut engine, &scene, at(4, 1.)).0,
+            "an edit draws it again"
+        );
+        assert!(engine.cache.len() <= 4 && engine.pool.len() <= POOL_BOUND);
     }
     /// A paused frame shows a large clip drawn small exactly as an export
     /// (a capture) draws it: the source read through the export's path, not

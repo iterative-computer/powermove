@@ -2445,6 +2445,192 @@ struct Runtime {
     capture_waiting: Option<f64>,
     prepared: f64,
     lookahead: Lookahead,
+    ready: ReadyFrames,
+}
+/// Playing frames drawn ahead of their turn: while one is on the GPU the next
+/// is encoded, so playback keeps the pace of its slowest stage and not of
+/// their sum, and a frame dearer than its time is absorbed by the finished
+/// ones before it. The engine's output cache holds the pictures (keyed by
+/// everything they were drawn from, so an edit retires them there).
+#[derive(Default)]
+struct ReadyFrames {
+    stamp: Option<Stamp>,
+    /// Each frame's time and the scale it was drawn at.
+    frames: VecDeque<(Ticks, f64)>,
+    /// A frame that could not be drawn whole ahead (its video or override
+    /// layers have not landed): it is drawn at its turn, and none before it.
+    unready: Option<Ticks>,
+}
+impl ReadyFrames {
+    /// The scale of the picture ready for `time` under `stamp`.
+    fn scale(&self, stamp: Stamp, time: Ticks) -> Option<f64> {
+        (self.stamp == Some(stamp))
+            .then(|| self.frames.iter().find(|f| f.0 == time).map(|f| f.1))
+            .flatten()
+    }
+    /// The next of `coming` (the times playback will show, in order) to draw
+    /// ahead, keeping at most `depth` ready.
+    fn next(&mut self, stamp: Stamp, coming: &[Ticks], depth: usize) -> Option<Ticks> {
+        if self.stamp != Some(stamp) {
+            *self = Self {
+                stamp: Some(stamp),
+                ..Self::default()
+            };
+        }
+        self.frames.retain(|f| coming.contains(&f.0));
+        let ready = |time: &Ticks| self.frames.iter().any(|f| f.0 == *time);
+        let next = *coming.iter().find(|time| !ready(time))?;
+        (self.frames.len() < depth && self.unready != Some(next)).then_some(next)
+    }
+}
+/// A frame drawn ahead, on the GPU.
+struct AheadFlight {
+    id: u64,
+    time: Ticks,
+    scale: f64,
+    submission: render::Submission,
+}
+/// Unfinished frames the GPU may have when another is drawn ahead: the one it
+/// draws and one waiting, so it never idles and an edit waits for little.
+const AHEAD_UNFINISHED: usize = 2;
+impl Runtime {
+    /// Judges Auto's playback by a frame drawn at `scale`. Its waits are not
+    /// work: for a drawable (the display's pace) and, on the GPU, for the
+    /// frame before.
+    fn judge_play(&mut self, t: &trace::Trace, scale: f64) {
+        let cpu = t.commit - t.worker_start - (t.drawable_acquired - t.drawable_asked);
+        let cost = policy::PlayCost {
+            cpu_ms: cpu * 1000.,
+            gpu_ms: t.render_gpu_ms,
+        };
+        self.auto
+            .record_play(cost, self.content_frame * 1000., scale, t.completed);
+    }
+}
+/// Draws the playing frame `spec` ahead of its turn into the output cache.
+#[allow(clippy::too_many_arguments)]
+fn draw_ahead(
+    engine: &mut render::Engine,
+    shared: &Arc<Shared>,
+    r: &mut Runtime,
+    id: u64,
+    stamp: Stamp,
+    scene: &Scene,
+    spec: FrameSpec,
+    trace: Arc<Mutex<trace::Trace>>,
+    interrupt: pm_render::media::Interrupt,
+) -> Option<AheadFlight> {
+    // One rendered on disk is read at its turn, not drawn.
+    if shared.disk.rendered(scene, spec.time) {
+        r.ready.unready = Some(spec.time);
+        return None;
+    }
+    engine.set_playback_interrupt(Some(interrupt.clone()));
+    MATERIAL_PLAYBACK.replace(Some(interrupt));
+    let overlays = OverlayGeometry::default();
+    let frame = engine.frame(scene, spec, None, &overlays, render::Readback::Ahead, trace);
+    MATERIAL_PLAYBACK.replace(None);
+    engine.set_playback_interrupt(None);
+    // Override layers it still waits for are asked for now: by its turn they
+    // may have landed.
+    let ask = |engine: &render::Engine, needs: Vec<_>| {
+        if render::large_scene(scene)
+            && !needs.is_empty()
+            && let Some(store) = engine.compat()
+        {
+            store.request(needs);
+        }
+    };
+    let mut submission = match frame {
+        Ok(Some(frame)) => frame,
+        Ok(None) => {
+            r.ready.unready = Some(spec.time);
+            return None;
+        }
+        Err(error) => {
+            match error.downcast_ref::<pm_render::RenderError>() {
+                // Superseded: what comes next is decided anew.
+                Some(pm_render::RenderError::Abandoned) => return None,
+                Some(pm_render::RenderError::CompatPending(needs)) => ask(engine, needs.clone()),
+                // Reported if it fails at its turn too.
+                _ => {}
+            }
+            r.ready.unready = Some(spec.time);
+            return None;
+        }
+    };
+    ask(engine, std::mem::take(&mut submission.compat_late));
+    if submission.stand_ins {
+        r.ready.unready = Some(spec.time);
+    } else if r.ready.stamp == Some(stamp) {
+        r.ready.frames.push_back((spec.time, spec.scale));
+    }
+    let service = Arc::downgrade(shared);
+    submission.submit_notifying(
+        None,
+        Some(Arc::new(move || {
+            if let Some(shared) = service.upgrade() {
+                shared.wake.try_send(()).ok();
+            }
+        })),
+    );
+    if !render::large_scene(scene) {
+        ask_ahead(engine, &shared.disk, scene, spec, Some(r.transport.rate()));
+    }
+    Some(AheadFlight {
+        id,
+        time: spec.time,
+        scale: spec.scale,
+        submission,
+    })
+}
+/// The refresh a playing frame is for, and the media time shown then.
+///
+/// A timed present reaches glass `lag` after its request (measured from
+/// presentedTime). Pick the picture for that instant, and for forward play
+/// show each frame from the vsync nearest its onset, so picture onsets
+/// straddle their audio instead of trailing it. The request itself never
+/// depends on the estimate (see `present`).
+fn playing_picture(
+    r: &Runtime,
+    sample: &pm_protocol::clock::ClockSample,
+    due: f64,
+    now: f64,
+    legacy: bool,
+) -> (present::Plan, Ticks) {
+    let interval = r.interval;
+    let plan = if legacy {
+        present::Plan {
+            requested: due,
+            shown: due,
+        }
+    } else {
+        present::plan(due, interval, &r.lag, now)
+    };
+    let at = |s: f64| {
+        let host = (s.max(0.) * 1e6) as u64;
+        if pm_media::decode::diag::knob("PM_ABL_PLAY_START_FENCE") == Some(0) {
+            // The old projection, for a controlled latency A/B.
+            sample.media_time_at(pm_protocol::common::HostMicros::new(host).unwrap())
+        } else {
+            Ticks::new(r.transport.clock.picture_at(host as i64)).unwrap_or(Ticks::ZERO)
+        }
+    };
+    let plain = at(plan.shown);
+    let lead = at(plan.shown + interval / 2.);
+    // A lead that wrapped to the loop start is the correct frame.
+    let inside =
+        lead.get() < plain.get() || r.transport.clock.end().is_none_or(|end| lead.get() < end);
+    let media = if sample.rate.num > 0 && inside && !legacy {
+        lead
+    } else {
+        plain
+    };
+    (plan, frame_at(r, media))
+}
+/// The start of the content frame showing at `media`.
+fn frame_at(r: &Runtime, media: Ticks) -> Ticks {
+    Ticks::new(r.transport.clock.snap(media.get()).max(0)).unwrap_or(Ticks::ZERO)
 }
 /// Where media was last prepared ahead of the playhead, and the frames a
 /// video entering since then still needs prepared.
@@ -2518,6 +2704,43 @@ mod lookahead_tests {
             l.refine.is_empty(),
             "a jump says nothing about where it entered"
         );
+    }
+}
+#[cfg(test)]
+mod ready_frames_tests {
+    use super::*;
+
+    /// Frames are drawn ahead in the order they show, up to the depth; one
+    /// that could not be drawn whole waits for its turn, and holds the ones
+    /// after it; passed ones and those of another stamp are forgotten.
+    #[test]
+    fn the_next_frame_not_ready_is_drawn_ahead() {
+        let t = |n: i64| Ticks::new(n).unwrap();
+        let stamp = |sequence| Stamp {
+            generation: 1,
+            doc_id: 1,
+            revision: 1,
+            sequence,
+        };
+        let mut ready = ReadyFrames::default();
+        let mut drawn = Vec::new();
+        while let Some(time) = ready.next(stamp(1), &[t(1), t(2), t(3), t(4)], 3) {
+            ready.frames.push_back((time, 1.));
+            drawn.push(time.get());
+        }
+        assert_eq!(drawn, [1, 2, 3]);
+        assert_eq!(ready.scale(stamp(1), t(2)), Some(1.));
+        assert_eq!(ready.scale(stamp(2), t(2)), None);
+        // 1 and 2 have shown (one was dropped): 4 is next, and not whole.
+        let coming = [t(3), t(4), t(5), t(6)];
+        assert_eq!(ready.next(stamp(1), &coming, 3), Some(t(4)));
+        assert_eq!(ready.frames.len(), 1);
+        ready.unready = Some(t(4));
+        assert_eq!(ready.next(stamp(1), &coming, 3), None);
+        assert_eq!(ready.next(stamp(1), &coming[2..], 3), Some(t(5)));
+        // An edit: nothing is ready.
+        assert_eq!(ready.next(stamp(2), &coming, 3), Some(t(3)));
+        assert_eq!(ready.next(stamp(2), &coming, 0), None);
     }
 }
 struct Flight {
@@ -2673,6 +2896,8 @@ struct Work {
     plan: Option<present::Plan>,
     /// The composition's frame duration (0: not a whole number of ticks).
     frame_ticks: i64,
+    /// A playing frame drawn before its turn: kept, not presented.
+    ahead: bool,
 }
 /// How much of a frame's budget a video may wait for its exact frame.
 const DECODE_SHARE: f64 = 0.35;
@@ -3037,6 +3262,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     shared.disk.set_activity(shared.interactive.clone());
     let mut runtime = BTreeMap::<u64, Runtime>::new();
     let mut flights = VecDeque::<Flight>::new();
+    // Playing frames drawn ahead of their turn, still on the GPU.
+    let mut drawing = VecDeque::<AheadFlight>::new();
     let mut project_gpu_peak = 0;
     // Each view's last played frame (disk render cache index).
     let mut played: std::collections::HashMap<u64, i64> = Default::default();
@@ -3110,6 +3337,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // and draw every viewer again on the new device. A device lost
             // again soon after a rebuild waits longer each time, and says so.
             flights.clear();
+            drawing.clear();
             backoff = if rebuilt_at.is_some_and(|t| t.elapsed() < LOSS_WINDOW) {
                 (backoff * 2).clamp(LOSS_BACKOFF.0, LOSS_BACKOFF.1)
             } else {
@@ -3173,6 +3401,29 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         for v in state.views.values_mut() {
             for retired in v.retired_presenters.drain(..) {
                 engine.forget_presenter(retired);
+            }
+        }
+        while drawing
+            .front()
+            .is_some_and(|f| f.submission.trace.lock().unwrap().completed != 0.)
+        {
+            let f = drawing.pop_front().unwrap();
+            let t = f.submission.trace.lock().unwrap();
+            if !t.gpu_ok {
+                engine.clear_cache();
+            } else if let Some(r) = runtime.get_mut(&f.id) {
+                r.judge_play(&t, f.scale);
+            }
+            if let Some(recorder) = &recorder {
+                recorder.record(serde_json::json!({
+                    "drawn_ahead": true, "viewer_id": f.id, "time": f.time.get(), "scale": f.scale,
+                    "worker": t.worker_start, "render_start": t.render_start,
+                    "render_submitted": t.render_submitted, "commit": t.commit,
+                    "completed": t.completed, "render_cpu_ms": t.render_cpu_ms,
+                    "render_gpu_ms": t.render_gpu_ms, "stand_ins": f.submission.stand_ins,
+                    "gpu_ok": t.gpu_ok,
+                    "work": serde_json::from_str::<serde_json::Value>(&t.work.to_json()).unwrap_or_default(),
+                }));
             }
         }
         // Completion is distinct from display. Never synthesize presentedTime.
@@ -3287,18 +3538,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 // A playing frame drawn here (not read from either cache).
                 if t.gpu_ok && !t.cache_hit && t.disk != 2 && f.spec.moment == Moment::Playing {
-                    // Its waits are not work: for a drawable (the display's
-                    // pace) and, on the GPU, for the frame before.
-                    let cpu = t.commit - t.worker_start - (t.drawable_acquired - t.drawable_asked);
-                    r.auto.record_play(
-                        policy::PlayCost {
-                            cpu_ms: cpu * 1000.,
-                            gpu_ms: t.render_gpu_ms,
-                        },
-                        r.content_frame * 1000.,
-                        f.spec.scale,
-                        t.completed,
-                    );
+                    r.judge_play(&t, f.spec.scale);
                 }
                 // Frames skipped between two played ones at normal speed
                 // didn't play in real time: background rendering renders
@@ -3775,6 +4015,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         let mut ids: Vec<_> = state.views.keys().copied().collect();
         ids.sort_by_key(|id| (*id <= cursor, *id));
         let mut ask = None::<SettleAsk>;
+        let mut ahead = None::<Work>;
         for id in ids {
             let v = state.views.get_mut(&id).unwrap();
             let r = runtime.entry(id).or_insert_with(|| {
@@ -3835,6 +4076,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     capture_waiting: None,
                     prepared: 0.,
                     lookahead: Lookahead::default(),
+                    ready: ReadyFrames::default(),
                 }
             });
             changed |= !v.commands.is_empty() || v.status.clock.is_none();
@@ -3994,12 +4236,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             }) {
                 continue;
             }
-            if !has_render_slot(
+            let slot = has_render_slot(
                 flights.iter().map(Flight::slot),
                 id,
                 playing,
                 layer_drag_bytes(v, r, now),
-            ) {
+            );
+            if !slot && !playing {
                 continue;
             }
             // A playing frame starts a whole content frame before its vsync
@@ -4125,62 +4368,58 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 v.camera_rest_at = None;
                 v.dirty = true;
             }
-            if !v.dirty && (!playing || now < r.next - r.ahead * interval) {
+            let turn = slot && (v.dirty || (playing && now >= r.next - r.ahead * interval));
+            if now < r.not_before || !(turn || playing) {
                 continue;
             }
-            if now < r.not_before {
-                continue;
-            }
-            // A timed present reaches glass `lag` after its request (measured
-            // from presentedTime). Pick the picture for that instant, and for
-            // forward play show each frame from the vsync nearest its onset,
-            // so picture onsets straddle their audio instead of trailing it.
-            // The request itself never depends on the estimate (see present).
-            let plan = due.map(|due| {
-                if legacy {
-                    present::Plan {
-                        requested: due,
-                        shown: due,
-                    }
-                } else {
-                    present::plan(due, interval, &r.lag, now)
+            let (plan, time) = if turn {
+                let plan = due.map(|due| playing_picture(r, &sample, due, now, legacy));
+                let (plan, time) = plan.map_or_else(
+                    // Paused under the skimmer: its time, not the playhead's.
+                    || (None, frame_at(r, v.skim.unwrap_or(sample.media_time))),
+                    |(plan, time)| (Some(plan), time),
+                );
+                r.next = due.unwrap_or(now) + interval;
+                if !legacy
+                    && due.is_some()
+                    && !v.dirty
+                    && !v.capture
+                    && r.last == Some((v.stamp, time))
+                {
+                    // Held content frame: the layer already shows these pixels.
+                    v.status.held_frames += 1;
+                    continue;
                 }
-            });
-            let shown = plan.map(|p| p.shown);
-            let media = if let Some(shown) = shown {
-                let at = |s: f64| {
-                    let host = (s.max(0.) * 1e6) as u64;
-                    if pm_media::decode::diag::knob("PM_ABL_PLAY_START_FENCE") == Some(0) {
-                        // The old projection, for a controlled latency A/B.
-                        sample.media_time_at(pm_protocol::common::HostMicros::new(host).unwrap())
-                    } else {
-                        Ticks::new(r.transport.clock.picture_at(host as i64)).unwrap_or(Ticks::ZERO)
-                    }
-                };
-                let plain = at(shown);
-                let lead = at(shown + interval / 2.);
-                // A lead that wrapped to the loop start is the correct frame.
-                let forward = sample.rate.num > 0;
-                let inside = lead.get() < plain.get()
-                    || r.transport.clock.end().is_none_or(|end| lead.get() < end);
-                if forward && inside && !legacy {
-                    lead
-                } else {
-                    plain
-                }
+                (plan, time)
             } else {
-                // Paused under the skimmer: its time, not the playhead's.
-                v.skim.filter(|_| !playing).unwrap_or(sample.media_time)
+                let unfinished = flights.iter().filter(|f| !f.gpu_done).count() + drawing.len();
+                if ahead.is_some() || v.capture || legacy || unfinished >= AHEAD_UNFINISHED {
+                    continue;
+                }
+                let spec = FrameSpec {
+                    moment: Moment::Playing,
+                    exact: false,
+                    scale: v.quality.scale(&r.auto, Moment::Playing),
+                    ..FrameSpec::exact(Ticks::ZERO, v.config.output)
+                };
+                let depth = engine.frames_ahead(&spec);
+                // The times shown at the coming refreshes.
+                let mut coming = Vec::with_capacity(depth + 1);
+                let refreshes = ((depth + 1) as f64 * (frame / interval).max(1.)).ceil() as u32;
+                for k in 0..refreshes {
+                    let due = due.unwrap_or(now) + f64::from(k) * interval;
+                    let (_, time) = playing_picture(r, &sample, due, now, legacy);
+                    if r.last != Some((v.stamp, time)) && !coming.contains(&time) {
+                        coming.push(time);
+                    }
+                }
+                let Some(time) = r.ready.next(v.stamp, &coming, depth) else {
+                    continue;
+                };
+                (None, time)
             };
-            let time =
-                Ticks::new(r.transport.clock.snap(media.get()).max(0)).unwrap_or(Ticks::ZERO);
-            r.next = due.unwrap_or(now) + interval;
+            let shown = plan.map(|p| p.shown);
             let capture = v.capture;
-            if !legacy && due.is_some() && !v.dirty && !capture && r.last == Some((v.stamp, time)) {
-                // Held content frame: the layer already shows these pixels.
-                v.status.held_frames += 1;
-                continue;
-            }
             let moment = if playing {
                 Moment::Playing
             } else if r.scrub || (v.editing && !v.edit_rested) || v.recent_edit {
@@ -4238,8 +4477,15 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 && (moment != Moment::Scrub || v.editing || v.recent_edit))
                 .then(|| engine.text_grid_scale(&scene, &v.config.output))
                 .flatten();
+            let ready = r
+                .ready
+                .scale(v.stamp, time)
+                .filter(|_| turn && playing && !capture);
             let (scale, settled) = if capture {
                 (full, false)
+            } else if let Some(scale) = ready {
+                // Drawn already, at the resolution playing then.
+                (scale, false)
             } else if let Some(scale) = text_grid {
                 // Keep the native glyph grid at Play and at Stop; the
                 // paused worker can settle directly without flashing a
@@ -4266,13 +4512,34 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             {
                 continue;
             }
-            v.dirty = false;
+            let spec = FrameSpec {
+                time,
+                output: v.config.output,
+                // A capture reads the exact picture: a paused frame at full
+                // resolution whatever the moment and quality, drawn only
+                // from exact answers (no stand-in, cache or disk frame of
+                // another moment).
+                moment: if capture { Moment::Paused } else { moment },
+                scale,
+                decode_deadline: (playing && !capture).then(|| {
+                    std::time::Instant::now() + Duration::from_secs_f64(budget * DECODE_SHARE)
+                }),
+                exact: capture,
+                settled,
+            };
+            if turn {
+                v.dirty = false;
+            } else if r.ready.frames.len() >= engine.frames_ahead(&spec) {
+                // The native text grid draws larger pictures.
+                continue;
+            }
             let frame_ticks = v.config.rate.exact_frame_ticks().unwrap_or(0);
             let keep_playback_loop = sample.loop_range.is_some_and(|range| {
                 range.end.get().saturating_sub(range.start.get())
                     <= frame_ticks.saturating_mul(render::CACHED_OUTPUT_FRAMES as i64)
             });
-            work = Some(Work {
+            let next = Work {
+                ahead: !turn,
                 transient: v.transient_snapshot.is_some(),
                 id,
                 stamp: v.stamp,
@@ -4285,21 +4552,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .then_some(v.setup_edition)
                 .flatten(),
                 rendered_media: v.paused_paths.clone(),
-                spec: FrameSpec {
-                    time,
-                    output: v.config.output,
-                    // A capture reads the exact picture: a paused frame at full
-                    // resolution whatever the moment and quality, drawn only
-                    // from exact answers (no stand-in, cache or disk frame of
-                    // another moment).
-                    moment: if capture { Moment::Paused } else { moment },
-                    scale,
-                    decode_deadline: (playing && !capture).then(|| {
-                        std::time::Instant::now() + Duration::from_secs_f64(budget * DECODE_SHARE)
-                    }),
-                    exact: capture,
-                    settled,
-                },
+                spec,
                 keep_playback_loop,
                 look: v.look(capture, playing || moment == Moment::Scrub),
                 layer: v.config.layer.clone(),
@@ -4313,7 +4566,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     v.capture_owed |= v.capture;
                     std::mem::take(&mut v.capture)
                 },
-                due,
+                due: due.filter(|_| turn),
                 input: v.input,
                 pipeline: v.pipeline,
                 audio_host: r
@@ -4322,9 +4575,16 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     .map(|t| t / 1e6),
                 plan,
                 frame_ticks,
-            });
-            break;
+            };
+            if turn {
+                work = Some(next);
+                break;
+            }
+            // Only when no viewer has a frame due.
+            ahead = Some(next);
         }
+        // A settled picture due goes first too.
+        let work = work.or(ahead.filter(|_| ask.is_none()));
         // Only visible, running transport keeps the playback grant. Check
         // every viewer even when the scheduler picked one and stopped scanning.
         let visible_playback = state.views.iter().any(|(id, view)| {
@@ -4339,7 +4599,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         let now = trace::now();
         // A picture wanted and not submitted yet: a viewer to draw, a
         // command to take, a play about to start.
-        let wanted = work.is_some()
+        let wanted = work.as_ref().is_some_and(|work| !work.ahead)
             || state.views.iter().any(|(id, v)| {
                 (v.dirty && !v.hidden && runtime.get(id).is_none_or(|r| r.not_before <= now))
                     || !v.commands.is_empty()
@@ -4444,6 +4704,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             audio_host,
             plan,
             frame_ticks,
+            ahead,
         }) = work
         {
             let superseded = &shared.superseded;
@@ -4474,13 +4735,33 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .compat()
                 .filter(|store| store.producing_now())
                 .map(|store| store.cache_identity());
-            shared.disk.viewing(spec.render_size());
+            if !ahead {
+                shared.disk.viewing(spec.render_size());
+            }
             // Fonts sync before the cache observes: a font change is seen
             // before this frame looks for a disk frame.
             let fonts = engine.font_generation();
             // And the output tone of this frame's media as they are now,
             // before the cache's identity takes it.
             engine.sync_tone(&scene);
+            if ahead {
+                let interrupt = (superseded.clone(), armed);
+                if let Some(r) = runtime.get_mut(&id) {
+                    drawing.extend(draw_ahead(
+                        &mut engine,
+                        &shared,
+                        r,
+                        id,
+                        stamp,
+                        &scene,
+                        spec,
+                        trace,
+                        interrupt,
+                    ));
+                }
+                pass.mark("ahead");
+                continue;
+            }
             // Rendered frames are a paused frame's picture: observed (and
             // so fingerprinted and filled) with its media even while a
             // playing frame reads an HD proxy, or they would be drawn from
