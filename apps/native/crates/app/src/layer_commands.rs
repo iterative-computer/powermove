@@ -1042,7 +1042,7 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
     if facts.selected.len() == 1 && target.kind == "group" {
         if layer(published, pressed).is_some_and(|l| l.get("smartControls").is_some()) {
             rows.push(submenu(
-                "Stretch Smart Group",
+                "Stretch Agent Group",
                 [0.5, 0.75, 1.25, 1.5, 2.0]
                     .into_iter()
                     .map(|factor| {
@@ -1056,10 +1056,10 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
                     .collect(),
             ));
         } else {
-            rows.push(plain("Convert to Smart Group", "smartGroup"));
+            rows.push(plain("Convert to Agent Group", "smartGroup"));
         }
     } else {
-        rows.push(plain("Create Smart Group", "smartGroup"));
+        rows.push(plain("Create Agent Group", "smartGroup"));
     }
     if facts.selected.iter().any(|l| l.kind == "group") {
         rows.push(plain("Ungroup Layers", "ungroupLayers"));
@@ -1917,7 +1917,7 @@ pub fn command_plan(
             })
         }
         "stretchSmartGroup" if selected.len() == 1 => Some(plain(
-            "Stretch Smart Group",
+            "Stretch Agent Group",
             vec![
                 GroupCommand::Stretch {
                     group_id: selected[0].clone(),
@@ -1942,7 +1942,7 @@ pub fn command_plan(
             Some(Plan {
                 select: Some(vec![group_id.clone()]),
                 ..plain(
-                    "Create Smart Group",
+                    "Create Agent Group",
                     vec![
                         GroupCommand::Smart {
                             group_id,

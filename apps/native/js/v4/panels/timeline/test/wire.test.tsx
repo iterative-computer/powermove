@@ -19,7 +19,7 @@ function hoverOnly(node: ReturnType<typeof byId>) {
     : undefined;
 }
 
-test("Smart Group badges distinguish collapsed elements from ordinary groups", async () => {
+test("Agent Group badges distinguish collapsed elements from ordinary groups", async () => {
   const { root } = recorder();
   for (const smartGroup of [false, true]) {
     const row = { ...layer(), layerKind: "group", smartGroup };

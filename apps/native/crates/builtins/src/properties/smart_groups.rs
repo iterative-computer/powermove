@@ -1,4 +1,4 @@
-//! A Smart Group projects native child bindings into its own Inspector.
+//! An Agent Group projects native child bindings into its own Inspector.
 //! Handles use stable addresses so reordering published controls cannot redirect an edit.
 use super::*;
 
@@ -104,7 +104,7 @@ impl Properties {
         {
             return Ok(());
         }
-        target["first"]["typeLabel"] = json!("Smart Group");
+        target["first"]["typeLabel"] = json!("Agent Group");
         let mut rows = vec![];
         for item in controls(model, &selected) {
             let (Some(layer), Some(path), Some(label)) = (
@@ -172,9 +172,14 @@ impl Properties {
             };
             rows.push(json!({"id":id,"label":label,"locked":!model.editable(layer),"animation":animation,"smartControl":"remove","control":control}));
         }
-        if !rows.is_empty() {
-            sections.insert(0,json!({"id":"smart-controls","title":"Group Controls","collapsed":self.collapsed.get("smart-controls").copied().unwrap_or(false),"rows":rows}));
-        }
+        sections.insert(
+            0,
+            json!({
+                "id": "smart-controls", "title": "Group Controls",
+                "collapsed": self.collapsed.get("smart-controls").copied().unwrap_or(false),
+                "rows": rows
+            }),
+        );
         Ok(())
     }
 
@@ -193,7 +198,7 @@ impl Properties {
         let group_id = if row.starts_with("smart:") {
             selected.clone()
         } else {
-            owner(model, selected).ok_or("Choose a layer in a Smart Group")?
+            owner(model, selected).ok_or("Choose a layer in an Agent Group")?
         };
         let mut items = controls(model, &group_id);
         if row.starts_with("smart:") {
@@ -237,7 +242,7 @@ impl Properties {
         Ok(Request::new(
             caller,
             pm_kernel::Call::Transact {
-                label: Some("Edit Smart Group Controls".into()),
+                label: Some("Edit Agent Group Controls".into()),
                 expected_revision: Some(model.revision()),
                 body: pm_kernel::WriteBody::Commands(vec![cmd.into()]),
             },
@@ -300,6 +305,27 @@ mod tests {
             "After"
         );
         assert_eq!(model.primary(), Some("g"));
+        let keyed = props
+            .intent(
+                &mut model,
+                caller,
+                &json!({"type":"key","row":row["id"]}),
+                1.,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            props.commands.last(),
+            Some(&(
+                "timeline.focusGraph".into(),
+                vec![json!("t"), json!("c.text")]
+            ))
+        );
+        model.sync(run(keyed));
+        assert_eq!(
+            props.snapshot(&mut model, 1., false).unwrap()["sections"][0]["rows"][0]["animation"],
+            "key-at-playhead"
+        );
         let toggle =
             |row: &Value| json!({"type":"row-action","action":"toggle-smart-control","row":row});
         let remove = props
@@ -307,6 +333,9 @@ mod tests {
             .unwrap()
             .unwrap();
         model.sync(run(remove));
+        let empty = props.snapshot(&mut model, 1., false).unwrap();
+        assert_eq!(empty["sections"][0]["title"], "Group Controls");
+        assert_eq!(empty["sections"][0]["rows"], json!([]));
         assert!(
             props
                 .write(&mut model, caller, handle, "Stale".into(), 0.)

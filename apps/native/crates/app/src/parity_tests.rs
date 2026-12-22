@@ -434,7 +434,7 @@ fn smart_group_menu_creates_converts_stretches_and_reopens() {
     let desk = Desk::new(menu_project());
     desk.select(&["a", "b"]);
     let before = desk.document();
-    choose(&desk, "a", 1., &["Create Smart Group"]);
+    choose(&desk, "a", 1., &["Create Agent Group"]);
     let group = desk.selected()[0].clone();
     let created = layer_of(&desk.published(), &group);
     assert_eq!(created.get("collapsed"), Some(&Value::Bool(true)));
@@ -444,7 +444,7 @@ fn smart_group_menu_creates_converts_stretches_and_reopens() {
         created.get("smartControls")
     );
     let duration = created.get("dur").unwrap().as_f64().unwrap();
-    choose(&desk, &group, 1., &["Stretch Smart Group", "150% duration"]);
+    choose(&desk, &group, 1., &["Stretch Agent Group", "150% duration"]);
     assert_eq!(
         layer_of(&desk.published(), &group)
             .get("dur")
@@ -456,7 +456,7 @@ fn smart_group_menu_creates_converts_stretches_and_reopens() {
     desk.undo();
     assert!(before.identical(&desk.document()));
     desk.select(&["g"]);
-    choose(&desk, "g", 1., &["Convert to Smart Group"]);
+    choose(&desk, "g", 1., &["Convert to Agent Group"]);
     assert_eq!(desk.selected(), ["g"]);
     assert!(
         layer_of(&desk.published(), "g")
@@ -479,7 +479,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "-",
             "Duplicate",
             "Group Layers",
-            "Create Smart Group",
+            "Create Agent Group",
             "Pre-compose…",
             "-",
             "Move to Group",
@@ -537,7 +537,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "-",
             "Duplicate",
             "Group Layers",
-            "Create Smart Group",
+            "Create Agent Group",
             "Pre-compose…",
             "Use Bottom Layer as Mask",
             "-",
@@ -554,7 +554,10 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     // An existing group converts in place and can still be ungrouped.
     desk.select(&["g"]);
     let group = labels(&menu(&desk, "g", 1.));
-    assert_eq!(group[6..9], ["Group Layers", "Convert to Smart Group", "Ungroup Layers"]);
+    assert_eq!(
+        group[6..9],
+        ["Group Layers", "Convert to Agent Group", "Ungroup Layers"]
+    );
     assert!(!group.contains(&"Timing".to_owned()));
     // One pre-comp releases into its layers and can rasterize continuously.
     desk.select(&["p"]);
@@ -583,7 +586,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "-",
             "(Duplicate)",
             "(Group Layers)",
-            "(Create Smart Group)",
+            "(Create Agent Group)",
             "(Pre-compose…)",
             "-",
             "(Move to Group)",

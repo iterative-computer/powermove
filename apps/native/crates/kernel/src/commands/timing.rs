@@ -1212,7 +1212,7 @@ fn media_rate(layer: &Value) -> Option<f64> {
 }
 
 /// Preserve the source interval and the relative placement of caption words
-/// when a Smart Group changes duration. Key times are scaled by the caller.
+/// when an Agent Group changes duration. Key times are scaled by the caller.
 pub(super) fn stretch_source(layer: &mut Value, factor: f64) -> Result<(), CommandError> {
     if is_timed(layer) {
         let rate = media_rate(layer).ok_or_else(|| {

@@ -76,7 +76,7 @@ pub enum GroupCommand {
         name: Option<String>,
         time: f64,
     },
-    /// Create a Smart Group, or publish controls on an existing group (no new members).
+    /// Create an Agent Group, or publish controls on an existing group (no new members).
     Smart {
         group_id: String,
         members: Option<Vec<String>>,
@@ -104,8 +104,8 @@ impl GroupCommand {
     pub fn label(&self) -> String {
         match self {
             GroupCommand::Group { .. } => "Group Layers",
-            GroupCommand::Smart { .. } => "Set Smart Group",
-            GroupCommand::Stretch { .. } => "Stretch Smart Group",
+            GroupCommand::Smart { .. } => "Set Agent Group",
+            GroupCommand::Stretch { .. } => "Stretch Agent Group",
             GroupCommand::Ungroup { .. } => "Ungroup",
             GroupCommand::MoveToGroup { .. } => "Move to Group",
         }
@@ -132,7 +132,7 @@ impl GroupCommand {
                         cx,
                         ids,
                         group_id,
-                        Some(name.as_deref().unwrap_or("Smart Group")),
+                        Some(name.as_deref().unwrap_or("Agent Group")),
                         *time,
                     )?;
                 }
@@ -552,7 +552,7 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
     }
     let controls = controls
         .as_array()
-        .ok_or_else(|| CommandError::Invalid("Expected a list of Smart Group controls".into()))?;
+        .ok_or_else(|| CommandError::Invalid("Expected a list of Agent Group controls".into()))?;
     let stack = cx.layer_stack(loc.comp_id.as_deref());
     let members: HashSet<_> = layers::expand_groups(&stack, &HashSet::from([id]))
         .into_iter()
@@ -569,7 +569,7 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
             || !seen.insert((target, path))
         {
             return Err(CommandError::Invalid(
-                "Each Smart Group control needs a label and a unique descendant property".into(),
+                "Each Agent Group control needs a label and a unique descendant property".into(),
             ));
         }
         let (_, child) = cx.layer(target)?;
@@ -607,7 +607,7 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
         };
         if !supported {
             return Err(CommandError::Invalid(format!(
-                "Unsupported Smart Group property: {target}.{path}"
+                "Unsupported Agent Group property: {target}.{path}"
             )));
         }
         let mut item = Map::new();
@@ -642,7 +642,7 @@ fn stretch(cx: &mut Cx<'_>, id: &str, factor: f64) -> Result<(), CommandError> {
     let (loc, group) = cx.layer_mut_checked(id)?;
     if group.get("smartControls").is_none() || !factor.is_finite() || factor <= 0.0 {
         return Err(CommandError::Invalid(
-            "Select a Smart Group and use a positive stretch factor".into(),
+            "Select an Agent Group and use a positive stretch factor".into(),
         ));
     }
     let origin = values::num(&group, "from").unwrap_or(0.);
@@ -661,7 +661,7 @@ fn stretch(cx: &mut Cx<'_>, id: &str, factor: f64) -> Result<(), CommandError> {
         let from = values::finite(origin + (start - origin) * factor, "Start")?;
         values::obj(&mut layer).insert("from", Value::Number(from));
         values::obj(&mut layer).insert("dur", Value::Number(duration));
-        for (_, path) in channels::all(&layer) {
+        for (_, path) in channels::keyed(&layer) {
             if let Some(keys) = channels::get_mut(&mut layer, &path)
                 .and_then(Value::as_object_mut)
                 .and_then(|p| p.get_mut("kf"))
@@ -671,6 +671,19 @@ fn stretch(cx: &mut Cx<'_>, id: &str, factor: f64) -> Result<(), CommandError> {
                     if let Some(t) = values::num(key, "t") {
                         values::obj(key)
                             .insert("t", Value::Number(values::finite(t * factor, "Key time")?));
+                        // Ease speeds are in value units per second.
+                        for side in ["inEase", "outEase"] {
+                            if let Some(ease) = values::obj(key)
+                                .get_mut(side)
+                                .and_then(Value::as_object_mut)
+                                && let Some(speed) = ease.get("speed").and_then(Value::as_f64)
+                            {
+                                ease.insert(
+                                    "speed",
+                                    Value::Number(values::finite(speed / factor, "Ease speed")?),
+                                );
+                            }
+                        }
                     }
                 }
             }

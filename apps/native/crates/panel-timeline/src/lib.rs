@@ -249,6 +249,8 @@ pub struct TimelineModel {
     pub property_labels: HashMap<(String, String), String>,
     pub(crate) anchor: Option<String>,
     rows: Arc<Vec<Row>>,
+    // One real child track per visible control, with its group and display label.
+    control_rows: Arc<HashMap<RowId, (String, String)>>,
     row_positions: Arc<HashMap<RowId, usize>>,
     layer_positions: Arc<Vec<Option<usize>>>,
     track_layout: Arc<std::sync::Mutex<Option<CachedTrackLayout>>>,
@@ -655,7 +657,7 @@ impl TimelineModel {
                 break;
             }
             let parent = self.index.layer(id);
-            // Keying a published control keeps a closed Smart Group compact.
+            // Keying a published control keeps a closed Agent Group compact.
             if (include_ordinary || parent.is_some_and(|group| group.smart_group)) && self
                 .reveal
                 .layers
@@ -673,6 +675,9 @@ impl TimelineModel {
     /// Changes to values and key times do not affect the visible outline.
     fn layer_rows_changed(&self, old: &Layer, new: &Layer) -> bool {
         if self.hide_shy && old.shy != new.shy {
+            return true;
+        }
+        if (old.smart_group || new.smart_group) && !old.controls().eq(new.controls()) {
             return true;
         }
         let disclosure = self.reveal.layers.get(&new.id);
@@ -712,6 +717,7 @@ impl TimelineModel {
         let mut rows = Vec::with_capacity(self.rows.len());
         let mut layer_positions = vec![None; self.index.layers.len()];
         let mut row_positions = HashMap::new();
+        let mut control_rows = HashMap::new();
         let roots = self
             .active_focused_group()
             .and_then(|id| self.index.layer_ordinal(id))
@@ -749,6 +755,14 @@ impl TimelineModel {
                 }
                 continue;
             }
+            let name_matches =
+                query.is_empty() || layer.name.to_string_lossy().to_lowercase().contains(&query);
+            let controls = self
+                .group_controls(layer)
+                .filter(|(_, _, label)| name_matches || label.to_lowercase().contains(&query))
+                .collect::<Vec<_>>();
+            let show_controls = !controls.is_empty()
+                && (!query.is_empty() || disclosure.is_none_or(|d| d.paths.is_none()));
             let mut properties = Vec::new();
             let scale = self.track_channels(&layer.id, "scale");
             let joined_scale = scale.len() >= 2;
@@ -757,7 +771,7 @@ impl TimelineModel {
             let joined_position = !layer.separate_dimensions && position.len() >= 2;
             let first_position = position.first().map(|c| c.path.as_str());
             for channel in layer.channels() {
-                if !layer.channel_available(&channel.path) {
+                if show_controls || !layer.channel_available(&channel.path) {
                     continue;
                 }
                 if joined_scale
@@ -807,9 +821,7 @@ impl TimelineModel {
                 })
                 .cloned()
                 .collect();
-            let include = query.is_empty()
-                || layer.name.to_string_lossy().to_lowercase().contains(&query)
-                || !matching.is_empty();
+            let include = name_matches || !matching.is_empty() || !controls.is_empty();
             if include {
                 layer_positions[i] = Some(rows.len());
                 rows.push(Row {
@@ -817,12 +829,37 @@ impl TimelineModel {
                     depth,
                 });
                 if !collapsed || !query.is_empty() {
+                    if show_controls {
+                        for (child, path, label) in controls {
+                            let id = RowId::Property {
+                                layer_id: child.into(),
+                                channel: path.into(),
+                            };
+                            if row_positions.contains_key(&id) {
+                                continue;
+                            }
+                            control_rows.insert(id.clone(), (layer.id.clone(), label.into()));
+                            row_positions.insert(id.clone(), rows.len());
+                            rows.push(Row {
+                                id,
+                                depth: depth + 1,
+                            });
+                        }
+                    }
                     let mut current_section = None;
                     for path in if !query.is_empty() && !matching.is_empty() {
                         matching
                     } else {
                         properties
                     } {
+                        if !control_rows.is_empty()
+                            && control_rows.contains_key(&RowId::Property {
+                                layer_id: layer.id.clone(),
+                                channel: path.clone(),
+                            })
+                        {
+                            continue;
+                        }
                         let section = self
                             .index
                             .channel(&layer.id, &path)
@@ -868,6 +905,7 @@ impl TimelineModel {
                 stack.extend(kids.iter().rev().map(|i| (*i, depth + 1)));
             }
         }
+        self.control_rows = Arc::new(control_rows);
         self.row_positions = Arc::new(row_positions);
         self.layer_positions = Arc::new(layer_positions);
         self.rows = Arc::new(rows);
@@ -921,12 +959,77 @@ impl TimelineModel {
             self.index.channel(layer, path).into_iter().collect()
         }
     }
+    fn group_controls<'a>(
+        &'a self,
+        group: &'a Layer,
+    ) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
+        group.controls().filter(move |&(id, path, _)| {
+            self.index.layer(id).is_some_and(|child| {
+                child.channel_available(path)
+                    && self
+                        .index
+                        .ancestors(child)
+                        .any(|parent| parent.id == group.id)
+                    && self.index.channel(id, path).is_some()
+            })
+        })
+    }
+
+    fn control_row(&self, layer: &str, path: &str) -> Option<&(String, String)> {
+        if self.control_rows.is_empty() {
+            return None;
+        }
+        self.control_rows.get(&RowId::Property {
+            layer_id: layer.into(),
+            channel: path.into(),
+        })
+    }
+
+    fn selected_control(&self) -> Option<(&str, &str, &str)> {
+        let [id] = self.selection.layers() else {
+            return None;
+        };
+        let group = self.index.layer(id)?;
+        if !group.smart_group {
+            return None;
+        }
+        // An explicitly focused group transform still belongs to the group.
+        if let Some((layer, path)) = &self.graph_focus
+            && layer == id
+            && group.channel(path).is_some()
+        {
+            return None;
+        }
+        // Prefer the control just keyed, then the first plottable curve. A
+        // static group must not inherit another track's last plotted curve.
+        self.group_controls(group).min_by_key(|&(child, path, _)| {
+            if self
+                .graph_focus
+                .as_ref()
+                .is_some_and(|(l, p)| l == child && p == path)
+            {
+                0
+            } else if self
+                .index
+                .channel(child, path)
+                .is_some_and(|c| !c.keys.is_empty() && c.value_f64().is_some())
+            {
+                1
+            } else {
+                2
+            }
+        })
+    }
+
     /// The property the graph plots: the focused curve, else the selected
     /// layer's selected property, else the first revealed one. A revealed
     /// row counts while it is animated or is the selected property (v1's
     /// `drawGraph` rows): a static row first in the list must not leave the
     /// graph empty.
     pub fn graph_property(&self) -> Option<(String, String)> {
+        if let Some((child, path, _)) = self.selected_control() {
+            return Some((child.into(), path.into()));
+        }
         let mut candidates: Vec<(String, String)> = vec![];
         for row in self.rows() {
             if let RowId::Property { layer_id, channel } = &row.id
@@ -1027,6 +1130,16 @@ impl TimelineModel {
                     || family(&c.path).is_some_and(|f| families.contains(&(layer.id.clone(), f)))
             });
             return (series, true);
+        }
+        if let Some((child, path, _)) = self.selected_control() {
+            let series = self
+                .index
+                .channel(child, path)
+                .filter(|c| numeric(c))
+                .map(|_| (child.into(), path.into()))
+                .into_iter()
+                .collect();
+            return (series, false);
         }
         let shown: HashSet<_> = self.graph_shown.iter().cloned().collect();
         let series = in_order(&|layer, c| shown.contains(&(layer.id.clone(), c.path.clone())));
@@ -1405,6 +1518,15 @@ impl TimelineModel {
         .with_document(self.index.doc_id)
     }
     fn channel_label(&self, layer: &str, path: &str) -> String {
+        if let Some((_, label)) = self.control_row(layer, path) {
+            return label.clone();
+        }
+        if let Some((child, channel, label)) = self.selected_control()
+            && child == layer
+            && channel == path
+        {
+            return label.into();
+        }
         self.index
             .channel(layer, path)
             .and_then(|channel| channel.vertex_label().map(str::to_owned))

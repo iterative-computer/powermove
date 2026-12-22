@@ -158,7 +158,7 @@
       id: s.id, index: s.index, name: s.name ?? "", type: s.type, start: s.from, end: s.end, duration: s.duration,
       group: s.group ?? null, parent: s.parent ?? null, locked: !!s.locked, visible: s.visible !== false, solo: !!s.solo,
     };
-    if (s.smartControls !== undefined) l.smartControls = s.smartControls;
+    if (s.smartControls !== undefined) l.agentControls = l.smartControls = s.smartControls;
     if (s.labelColor !== undefined) l.labelColor = s.labelColor;
     if (s.assetId !== undefined) {
       l.asset = s.assetId;
@@ -8504,12 +8504,16 @@
           const r = await one({ type: "group_layers", targets: [...ids], ...(name ? { name } : {}) });
           return needId(r.id ?? r.group ?? r.ids?.[0], "pm.layers.group");
         },
-        smartGroup: async (ids, name, controls = []) => {
+        agentGroup: async (ids, name, controls = []) => {
           const r = await one({ type: "group_layers", targets: [...ids], name, smartControls: controls });
-          return needId(r.id, "pm.layers.smartGroup");
+          return needId(r.id, "pm.layers.agentGroup");
         },
-        setSmartControls: async (id, controls) => void (await one({ type: "set_smart_controls", target: id, controls })),
-        stretchSmartGroup: async (id, factor) => void (await one({ type: "stretch_smart_group", target: id, factor })),
+        setAgentControls: async (id, controls) => void (await one({ type: "set_smart_controls", target: id, controls })),
+        stretchAgentGroup: async (id, factor) => void (await one({ type: "stretch_smart_group", target: id, factor })),
+        // Older scripts use the original names. Both APIs share the document format.
+        smartGroup: (...args) => pm.layers.agentGroup(...args),
+        setSmartControls: (...args) => pm.layers.setAgentControls(...args),
+        stretchSmartGroup: (...args) => pm.layers.stretchAgentGroup(...args),
         ungroup: async (groups) => void (await one({ type: "ungroup_layers", targets: [...groups] })),
         moveToGroup: async (ids, group) => void (await one({ type: "move_to_group", targets: [...ids], group })),
         reorder: async (id, index) => void (await one({ type: "reorder_layer", target: id, index })),
@@ -10045,6 +10049,7 @@
   // sourceOrComposition, composition; "?" allows undefined (and null).
   const ARGS = {
     "layers.get": ["ids:layers"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
+    "layers.agentGroup": ["ids:layerList"], "layers.setAgentControls": ["id:layer"], "layers.stretchAgentGroup": ["id:layer"],
     "layers.smartGroup": ["ids:layerList"], "layers.setSmartControls": ["id:layer"], "layers.stretchSmartGroup": ["id:layer"],
     "layers.group": ["ids:layerList"], "layers.ungroup": ["groups:layerList"], "layers.moveToGroup": ["ids:layerList", "group:layer?"],
     "layers.reorder": ["id:layer"], "layers.reframe": ["clip:layer"], "layers.select": ["ids:layerList"],

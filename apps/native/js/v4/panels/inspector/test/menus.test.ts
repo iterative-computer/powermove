@@ -4,7 +4,7 @@ import { InspectorSession } from "../session";
 import { fixture } from "./fixture";
 import type { Json } from "../../../src";
 
-test("Smart Group membership controls appear only on supported rows", () => {
+test("Agent Group membership controls appear only on supported rows", () => {
   const row = {
     id: "content.text",
     label: "Headline",

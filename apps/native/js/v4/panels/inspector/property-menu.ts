@@ -8,8 +8,8 @@ export function rowMenu(row: Row): MenuItem[] {
           {
             label:
               row.smartControl === "add"
-                ? "Add to Smart Group Controls"
-                : "Remove from Smart Group Controls",
+                ? "Add to Agent Group Controls"
+                : "Remove from Agent Group Controls",
             action: "toggle-smart-control" as RowAction,
             enabled,
           },

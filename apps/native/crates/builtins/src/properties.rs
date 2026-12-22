@@ -4700,8 +4700,20 @@ impl Properties {
         // back to the layer's first animated property, often Opacity).
         let keyed = matches!(action, V4Action::Diamond | V4Action::AddKey);
         let result = self.adapter.action(model, caller, handle, action, time);
-        if keyed
-            && !row.starts_with("smart:")
+        if keyed && result.is_ok() && row.starts_with("smart:") {
+            // Focus the actual child channel without selecting or expanding it.
+            if let Some(target) = self
+                .adapter
+                .targets(model, handle)
+                .map_err(|e| e.to_string())?
+                .first()
+            {
+                self.commands.push((
+                    "timeline.focusGraph".into(),
+                    vec![json!(target.layer), json!(target.path)],
+                ));
+            }
+        } else if keyed
             && result.is_ok()
             && let Some(layer) = model.primary()
         {

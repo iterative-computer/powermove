@@ -2742,6 +2742,11 @@ export function InspectorPanel({
               ) : undefined
             }
           >
+            {section.id === "smart-controls" && section.rows.length === 0 ? (
+              <text role="status" style={{ ...caption, ...vectorInset }}>
+                Right-click a child layer’s property to add it here.
+              </text>
+            ) : null}
             {section.morph ? (
               <div
                 style={{

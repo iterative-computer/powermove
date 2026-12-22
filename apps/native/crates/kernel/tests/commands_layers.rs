@@ -2710,3 +2710,55 @@ fn smart_group_stretch_preserves_source_range_and_refuses_animated_speed() {
     refused(&mut s, stretch(), Origin::Interface);
     assert_eq!(num(&layer(&s, "av"), &["dur"]), 6.);
 }
+
+#[test]
+fn agent_group_stretch_keeps_path_and_vertex_motion_in_sync() {
+    let mut s = store_with(|project| {
+        let top = &mut project
+            .as_object_mut()
+            .unwrap()
+            .get_mut("layers")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()[0];
+        top.as_object_mut()
+            .unwrap()
+            .get_mut("d")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "paths",
+                parse(
+                    r#"[{"id":"line","p":{"trimEnd":{"v":0,"kf":[
+                {"i":"trim","t":2,"v":30,"inEase":{"speed":12},"outEase":{"speed":-4}}]}},
+                "vertices":[{"id":"v1","p":{"y":{"v":0,"kf":[{"i":"vert","t":3,"v":5}]}}}]}]"#,
+                )
+                .unwrap(),
+            );
+    });
+    run(
+        &mut s,
+        GroupCommand::Smart {
+            members: Some(vec!["top".into()]),
+            group_id: "art".into(),
+            name: Some("Line".into()),
+            controls: Value::Array(vec![]),
+            time: 0.,
+        },
+    );
+    run(
+        &mut s,
+        GroupCommand::Stretch {
+            group_id: "art".into(),
+            factor: 0.5,
+        },
+    );
+    let top = layer(&s, "top");
+    let path = get(&top, &["d", "paths", "0"]);
+    let trim = get(path, &["p", "trimEnd", "kf", "0"]);
+    assert_eq!(num(trim, &["t"]), 1.);
+    assert_eq!(num(trim, &["inEase", "speed"]), 24.);
+    assert_eq!(num(trim, &["outEase", "speed"]), -8.);
+    assert_eq!(num(path, &["vertices", "0", "p", "y", "kf", "0", "t"]), 1.5);
+}
