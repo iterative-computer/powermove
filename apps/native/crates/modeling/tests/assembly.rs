@@ -108,3 +108,11 @@ fn profiles_patterns_and_modifiers_produce_valid_meshes() {
         );
     }
 }
+
+#[test]
+fn a_part_has_no_clearance_to_itself() {
+    let mut request = bottle(1.52);
+    request["pairs"] = json!([["body", "body"]]);
+    let error = evaluate(&request).err().unwrap();
+    assert!(error.contains("two different parts"), "{error}");
+}

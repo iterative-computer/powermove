@@ -78,3 +78,34 @@ fn foam_and_glaze_have_distinct_highlights_unless_overridden() {
     assert_eq!(custom.preview_rgb, [18, 52, 86]);
     assert!((custom.roughness - 0.07).abs() < 1e-5);
 }
+
+/// Scripts come from agents: a runaway one must fail, not take the app with it.
+#[test]
+fn runaway_scripts_end_in_an_error() {
+    let deep = format!("x = {}1{}\nC(5,1)", "(".repeat(50_000), ")".repeat(50_000));
+    let negated = format!("x = {}1\nC(5,1)", "-".repeat(50_000));
+    let scripts = [
+        "def a = a\na",
+        "def a { a }\na",
+        "def a { b }\ndef b { a }\na",
+        &deep,
+        &negated,
+        "for i in 0..1000 { for j in 0..1000 { for k in 0..1000 { x = 1 } } }\nC(5,1)",
+        "for i in -1e300..1e300 { x = 1 }\nC(5,1)",
+        "for i in 0..=1e300 { x = 1 }\nC(5,1)",
+        "C(5,1) repeat(512,1,0,0) grid(64,64,1,1) radial(512,5)",
+        "for i in 0..1000 { C(5,1) repeat(512,1,0,0) }",
+        "P(RR(40,40,2),2,hgrid(1000000,1000000,1,1,0.1))",
+        "P(RR(40,40,2),2,hradial(1e18,5,0.1))",
+    ];
+    for script in scripts {
+        let head: String = script.chars().take(60).collect();
+        assert!(eval_dsl(script, false).is_err(), "{head}");
+    }
+}
+
+#[test]
+fn ordinary_nesting_still_builds() {
+    let src = "def leaf(r=1) { cyl(r, ((2 + 1) * (1 + 1)), 8) }\ndef twig { leaf(2) \n leaf(3) @ 9,0,0 }\nfor i in 0..4 { for j in 0..4 { grp { twig } } }";
+    assert_eq!(eval_dsl(src, false).expect("eval").parts.len(), 32);
+}

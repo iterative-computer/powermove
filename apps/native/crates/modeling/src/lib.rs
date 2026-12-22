@@ -237,6 +237,14 @@ impl Solid {
 }
 
 pub fn evaluate(args: &Value) -> Result<Output> {
+    if args.to_string().len() > 2 * 1024 * 1024 {
+        return Err("modeling request exceeds 2 MiB".into());
+    }
+    std::panic::catch_unwind(|| run(args))
+        .map_err(|_| "modeling operation failed; simplify the solid".to_string())?
+}
+
+fn run(args: &Value) -> Result<Output> {
     // Fast path: ultra-compact `.pmm` DSL script!
     if let Some(script) = args.get("script").and_then(|v| v.as_str()) {
         let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -289,12 +297,8 @@ pub fn evaluate(args: &Value) -> Result<Output> {
         return Ok(Output { value, preview });
     }
 
-    if args.to_string().len() > 2 * 1024 * 1024 {
-        return Err("modeling request exceeds 2 MiB".into());
-    }
     let req: Request = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
-    std::panic::catch_unwind(|| assemble(req))
-        .map_err(|_| "modeling operation failed; simplify the solid".to_string())?
+    assemble(req)
 }
 
 fn assemble(req: Request) -> Result<Output> {
@@ -420,6 +424,9 @@ fn assemble(req: Request) -> Result<Output> {
     }
     let mut clearances = vec![];
     for [a_id, b_id] in req.pairs {
+        if a_id == b_id {
+            return Err(format!("clearance needs two different parts, got {a_id} twice"));
+        }
         if !meshes.contains_key(a_id.as_str()) {
             return Err(format!("unknown part {a_id}"));
         }
