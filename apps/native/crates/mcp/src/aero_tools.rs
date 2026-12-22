@@ -2108,6 +2108,19 @@ mod tests {
         );
     }
 
+    /// The project's name reaches a script from its own project's state: Aero
+    /// has no library list, where it was looked up before.
+    #[test]
+    fn an_aero_script_reads_and_sets_the_projects_name() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let script = json!({"op":"run","args":{"script":
+            "const before = (await pm.project.settings.get()).name;\nconst after = (await pm.project.settings.set({ name: 'Renamed' })).name;\nreturn [before, after];"}}).to_string();
+        let ran = tools.call("script", &script, &mut |_| true).unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert_eq!(ran["value"], json!(["Synthetic", "Renamed"]), "{ran}");
+    }
+
     /// Aero's script runs each call as the op it names (permission,
     /// revision and project checks), and the whole script is one Undo step.
     #[test]

@@ -3331,7 +3331,11 @@
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       // Every range asked for comes back once: cut, held (with why) or skipped (with why).
       const skipped = [];
-      const pieces = unspokenNoted(noted(ranges, o), o?.words).filter(({ s, e }) => {
+      const pieces = noted(ranges, o).flatMap((item) => {
+        const parts = unspokenNoted([item], o?.words);
+        if (!parts.length) skipped.push({ range: [item.s, item.e], why: "the words kept cover all of it (0.05 s stays around each)" });
+        return parts;
+      }).filter(({ s, e }) => {
         if (e - s >= 1 / fps) return true;
         skipped.push({ range: [s, e], why: "under one frame once kept off the words around it" });
         return false;
@@ -7826,12 +7830,8 @@
         settings: {
           get: async () => {
             const st = await pm.project.state();
-            let name = null;
-            try {
-              const lib = call("manage_project", { operation: "list" });
-              name = (lib.projects ?? []).find((p) => p.id === (lib.activeProjectId ?? st.projectId))?.name ?? null;
-            } catch { /* library list unavailable here: the name stays null */ }
-            return { projectId: st.projectId, name, composition: st.composition };
+            const { projectName } = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 });
+            return { projectId: st.projectId, name: projectName ?? null, composition: st.composition };
           },
           set: async (patch) => {
             const p = patch ?? {};
