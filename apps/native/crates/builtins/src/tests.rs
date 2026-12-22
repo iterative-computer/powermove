@@ -3856,6 +3856,40 @@ fn timeline_chrome_contributions_stack_per_extension_and_never_reach_the_workspa
     panels.close();
     actor.shutdown();
 }
+/// An extension's beat grid reaches the timeline's model as a script's does
+/// (#324), and `beatGrid: null` takes it away.
+#[test]
+fn an_extensions_beat_grid_reaches_the_timeline_model_and_null_removes_it() {
+    let actor = actor();
+    let panels = Arc::new(Builtins::new(actor.handle(), "synthetic", || {}).unwrap());
+    let graph = graph_of(
+        "export function activate({ timeline, commands }) {
+            timeline.chrome({ beatGrid: { beats: [0, 0.5, 1, 1.5], downbeats: [0] } });
+            commands.register({ id: 'clear', title: 'Clear' }, () => timeline.chrome({ beatGrid: null }));
+        }
+        export const view = () => jsx('text', { children: 'Beats' });",
+    );
+    finish(panels.mount_extension("beats", &graph, None).unwrap());
+    let shown = Some(&*panels);
+    chrome_when(&actor, shown, |c| c["timeline"]["beatGrid"].is_object());
+    let mut client =
+        pm_panel_timeline::TimelineClient::new(actor.handle(), "synthetic", Caller::native()).unwrap();
+    // The stored workspace has no grid; the window's view shows it.
+    assert!(client.model.chrome.beats.is_empty());
+    let window = panels.clone();
+    client.set_view(Arc::new(move |p| window.timeline_published(p)));
+    client.sync().unwrap();
+    assert_eq!(client.model.chrome.beats, [0, 500, 1000, 1500]);
+    assert_eq!(client.model.chrome.downbeats, [0]);
+    assert!(client.model.follows_publication(&client.published().unwrap()));
+    finish(panels.run_command("beats", "clear", &[]).unwrap());
+    // Null withdraws the grid: nothing is left in the window's chrome.
+    chrome_when(&actor, shown, |c| c["timeline"].get("beatGrid").is_none());
+    client.sync().unwrap();
+    assert!(client.model.chrome.beats.is_empty() && client.model.chrome.downbeats.is_empty());
+    panels.close();
+    actor.shutdown();
+}
 #[test]
 fn a_failed_generation_takes_down_its_overlay_chrome_and_painter() {
     let actor = actor();

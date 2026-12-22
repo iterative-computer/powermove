@@ -643,6 +643,12 @@ pub struct TimelineSurface {
     pending_scene_fallback: Option<Task<()>>,
     seen_reveal_serial: u64,
     outline_runtime: std::sync::Weak<pm_builtins::Builtins>,
+    /// How the model reads publications: the window's `timeline.chrome`
+    /// (an extension's beat grid, say) over the stored workspace.
+    publication_view: Option<pm_panel_timeline::PublicationView>,
+    /// The window's `timeline.chrome` revision [`Self::follow_chrome`] last
+    /// followed: `None` until it first looks at this runtime.
+    chrome_revision: Option<u64>,
     /// The timeline panel holds the keyboard (the shell says, as it lays
     /// the panel out): selected rows take the accent tint only then.
     focused: bool,
@@ -925,6 +931,8 @@ impl TimelineSurface {
             pending_scene_fallback: None,
             seen_reveal_serial: 0,
             outline_runtime: std::sync::Weak::new(),
+            publication_view: None,
+            chrome_revision: None,
             snap_guide: None,
             snap_ticks: 0,
             graph: None,
@@ -1147,6 +1155,33 @@ impl TimelineSurface {
     /// A kernel publication landed: follow it on a worker.
     pub fn set_outline_runtime(&mut self, runtime: &Arc<pm_builtins::Builtins>) {
         self.outline_runtime = Arc::downgrade(runtime);
+        self.chrome_revision = None;
+        let runtime = self.outline_runtime.clone();
+        self.publication_view = Some(Arc::new(move |p| match runtime.upgrade() {
+            Some(runtime) => runtime.timeline_published(p),
+            None => p,
+        }));
+    }
+    /// The open project's publication as the model reads it ([`Self::publication_view`]).
+    fn shown_publication(&self) -> Option<Arc<pm_kernel::Published>> {
+        let p = self.kernel.published(&self.project)?;
+        Some(match &self.publication_view {
+            Some(view) => view(p),
+            None => p,
+        })
+    }
+    /// The window's `timeline.chrome` changed with no publication (an
+    /// extension set or removed its beat grid): the timeline follows it, once
+    /// per change. A sync already in flight queues one more behind it.
+    pub fn follow_chrome(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = self.outline_runtime.upgrade() else {
+            return;
+        };
+        let revision = Some(runtime.timeline_chrome_revision());
+        if revision != self.chrome_revision {
+            self.chrome_revision = revision;
+            self.published(cx);
+        }
     }
 
     pub fn published(&mut self, cx: &mut Context<Self>) {
@@ -2113,6 +2148,10 @@ impl TimelineSurface {
             self.queue.push_front(job);
             return;
         };
+        // A client made before the runtime came reads through it from now on.
+        if let Some(view) = &self.publication_view {
+            client.set_view(view.clone());
+        }
         // Latest pointer sample wins while the kernel is busy.
         while matches!(job, Job::Sample(_)) && matches!(self.queue.front(), Some(Job::Sample(_))) {
             job = self.queue.pop_front().unwrap();
@@ -4229,7 +4268,7 @@ impl TimelineSurface {
             self.on_up(cx);
         }
         self.start_pointer_gesture(cx);
-        if let Some(p) = self.kernel.published(&self.project) {
+        if let Some(p) = self.shown_publication() {
             Arc::make_mut(&mut self.model).sync(&p);
         }
         let pressed = if switch == LayerSwitch::Locked
@@ -6717,6 +6756,11 @@ impl TimelineSurface {
     pub fn idle(&self) -> bool {
         !self.busy && self.queue.is_empty() && self.client.is_some()
     }
+    /// Jobs waiting behind the one running.
+    #[cfg(test)]
+    pub(crate) fn queued_jobs(&self) -> usize {
+        self.queue.len()
+    }
     #[cfg(test)]
     pub(crate) fn outline_settled(&self) -> bool {
         self.pending_scene.is_none()
@@ -7682,7 +7726,7 @@ fn build_with(
     outline: Option<(&pm_builtins::Builtins, TimelineMode, bool, Option<&TimelineModel>)>,
     previous: Option<&Scene>,
 ) -> Option<Built> {
-    let mut published = client.kernel.published(&client.project)?;
+    let mut published = client.published()?;
     let mut model = client.model.clone();
     if let Some(snapshot) = preview {
         Arc::make_mut(&mut published).snapshot = snapshot.clone();

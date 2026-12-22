@@ -2270,6 +2270,11 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
+        // An extension's `timeline.chrome` publishes nothing: its beat grid
+        // reaches the timeline from here.
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |t, cx| t.follow_chrome(cx));
+        }
         for (id, error) in runtime.take_panel_memory_failures() {
             if id == "toolbar" {
                 self.report_toolbar_runtime_error(&error.to_string());

@@ -25,7 +25,8 @@ mod v4_actions;
 
 pub use behaviour::*;
 pub use client::{
-    ClientError, KeyMovePreview, LayerPreviewFrame, TimelineClient, snapping_setting,
+    ClientError, KeyMovePreview, LayerPreviewFrame, PublicationView, TimelineClient,
+    snapping_setting,
 };
 /// The person's timeline snapping (the magnet), one setting for every
 /// project and both modes: absent or `true` snaps.
