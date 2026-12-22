@@ -2610,6 +2610,7 @@ impl Renderer {
                 shaders: &mut self.shaders,
                 fallback_pending: Vec::new(),
                 text: &mut self.text_gpu,
+                texts: crate::exec::text_plans(&plan),
                 precision,
                 working: color.working,
                 blend_domain: color.blend_domain,

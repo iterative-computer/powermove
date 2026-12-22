@@ -19,7 +19,7 @@ pub mod served;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use kurbo::{Affine, PathEl};
+use kurbo::{Affine, PathEl, Rect};
 use pm_eval::captions::CaptionFrame;
 use pm_eval::text_geom::{TextMeasure, TextRaster, text_content, text_geometry};
 use pm_eval::transform::Mat2d;
@@ -31,7 +31,8 @@ use pm_text::render::bitmap::Bitmaps;
 use pm_text::render::color::{self, Rgba};
 use pm_text::render::outline::Outlines;
 use pm_text::render::scene::{
-    CanvasRows, ImagePixels, ItemContent, Painter, PathStyle, TextScene, fill_path, rounded_rect,
+    CanvasRows, ImagePixels, Item, ItemContent, Painter, PathStyle, PlacedPath, TextScene,
+    blur_radius, fill_path, rounded_rect,
 };
 
 /// The fonts a renderer lays text out with: `pm-text`'s level 1 layout
@@ -474,6 +475,24 @@ impl TextPlan {
 
     pub fn height(&self) -> u32 {
         self.crop[3] - self.crop[1]
+    }
+
+    /// Whether `item`, with the reach of its blur, has ink in the crop.
+    pub(crate) fn needs(&self, item: &Item) -> bool {
+        let [x0, y0, x1, y1] = self.crop.map(f64::from);
+        let reach = f64::from(blur_radius(item.blur)) + 1.;
+        let bounds = item.bounds.inflate(reach, reach);
+        let r = bounds.intersect(Rect::new(x0, y0, x1, y1));
+        r.width() > 0. && r.height() > 0.
+    }
+
+    /// The outlines painting the crop fills.
+    pub(crate) fn placed_paths(&self) -> impl Iterator<Item = &PlacedPath> {
+        let needed = self.scene.items.iter().filter(|item| self.needs(item));
+        needed.flat_map(|item| match &item.content {
+            ItemContent::Coverage { paths } => paths.as_slice(),
+            _ => &[],
+        })
     }
 }
 
