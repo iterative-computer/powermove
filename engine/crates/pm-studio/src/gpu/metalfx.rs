@@ -1061,6 +1061,21 @@ impl Renderer {
         let raw=(&**hal.raw_device() as *const _ as *mut c_void).cast();
         Some(unsafe{studio_metal_allocated_bytes(raw)})
     }
+    /// Drop the scaler parked for the paused picture. Its textures went when it
+    /// was parked, but a scaler's own memory is 190 to 340 MB at 1080p. While
+    /// playback still shows that picture, the smaller one for motion is the
+    /// spare, and it stays: the next movement needs it at once.
+    pub fn release_spare_scaler(&mut self) {
+        let pixels = |f: &MetalFX| u64::from(f.input_size.0) * u64::from(f.input_size.1);
+        if let (Some(used), Some(spare)) = (&self.metalfx, &self.parked_fx)
+            && pixels(spare) > pixels(used)
+        {
+            self.parked_fx = None;
+        }
+    }
+    pub fn holds_spare_scaler(&self) -> bool {
+        self.parked_fx.is_some()
+    }
 }
 
 #[cfg(test)]
@@ -1729,6 +1744,7 @@ impl Renderer {
                 // Retain only the compiled scaler and pipelines while parked;
                 // release its input textures, output texture, and frame ring
                 // so parking never keeps two full sets of MetalFX surfaces alive.
+                // The scaler itself stays large: see `release_spare_scaler`.
                 fx.park(&self.device);
                 self.parked_fx = Some(fx);
             }

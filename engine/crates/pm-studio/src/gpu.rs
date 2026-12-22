@@ -2397,6 +2397,10 @@ fn uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
 impl Renderer {
     #[cfg(not(all(feature="metalfx",target_os="macos")))]
     pub fn allocated_gpu_bytes(&self)->Option<u64>{None}
+    #[cfg(not(all(feature="metalfx",target_os="macos")))]
+    pub fn release_spare_scaler(&mut self) {}
+    #[cfg(not(all(feature="metalfx",target_os="macos")))]
+    pub fn holds_spare_scaler(&self) -> bool { false }
     pub fn new(width: u32, height: u32) -> Result<Renderer, String> {
         crate::validation::target_bytes(width,height,u64::MAX)?;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();

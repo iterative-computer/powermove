@@ -2170,6 +2170,9 @@ impl EngineService {
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("pm-engine-service".into())
+            // The engine's state passes through the stack by value here. An
+            // unoptimised build needs more than the usual 2 MB for that.
+            .stack_size(8 << 20)
             .spawn(move || {
                 // The frames this thread draws are what the person is looking
                 // at: it runs at the UI's class. At the default class a busy

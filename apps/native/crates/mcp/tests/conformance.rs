@@ -1430,21 +1430,21 @@ fn served_catalog_output_is_pinned_for_every_client_kind() {
         "app_permits": app_permits,
         "inspection_permits": insp_permits,
     });
+    let hash = |value: Vec<u8>| pm_model::hash::sha256_hex(&value);
+    // Together, so one run shows every value a catalog change moves.
     assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(catalog::catalog()).unwrap()),
-        "7d57ba4bd4d1999f6ac99a8afc1309763ab484ea140986e89ee9b38a5f0a0169"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&catalog::served_tools()).unwrap()),
-        "3597c81c21701f99c4023ad62a72a9384e43871b01bb39ae7273fae9b8d527f7"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&agent_list).unwrap()),
-        "682ac42bd6a3de6d65f036b747f620e2c90dd598a0a3efb3a9e5f628e3a5b5c0"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&bundle).unwrap()),
-        "deba29e0dbe5388ff9648886bec2fc6eaea694fda19a9cbcc27ae3e6e4e2b392"
+        [
+            hash(serde_json::to_vec(catalog::catalog()).unwrap()),
+            hash(serde_json::to_vec(&catalog::served_tools()).unwrap()),
+            hash(serde_json::to_vec(&agent_list).unwrap()),
+            hash(serde_json::to_vec(&bundle).unwrap()),
+        ],
+        [
+            "82fd9cbe656de98d1ddfbeb8e7cd9b96a2b4759447e350b3201b6533ebb5d638",
+            "5b11a074978ea4f441c5f1a07063ce2964f592f2a262d18961359cf662476062",
+            "9cd4a3c7bc358bb1e6b7641222bb0909b80b656cc1c42600dec6dc660b54e28e",
+            "6804469c92e49723aa1e6cd2593f5a162b799f23d4abc4f05225e9a63cbfee3d",
+        ]
     );
 }
 

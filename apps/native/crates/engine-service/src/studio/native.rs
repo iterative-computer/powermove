@@ -2186,9 +2186,9 @@ mod immutable_mesh_cache_tests {
     #[test]
     fn shared_models_are_held_within_a_byte_budget() {
         let cache = StudioResourceCache::default();
-        let model = Arc::new(pm_scene3d::render::Resource::new(pm_scene3d::import::Model::Obj(
-            pm_geom3d::obj::parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3").unwrap(),
-        )));
+        let model = Arc::new(pm_scene3d::render::Resource::new(
+            pm_scene3d::import::load("a.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3").unwrap(),
+        ));
         let stamp = |i: u32, bytes| (std::path::PathBuf::from(format!("{i}.glb")), bytes, None);
         const LARGE: u64 = 200 * 1024 * 1024;
         for i in 0..32 {

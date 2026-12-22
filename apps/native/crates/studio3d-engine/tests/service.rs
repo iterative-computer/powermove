@@ -2558,6 +2558,49 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
     assert!(background > 20_000, "{background}");
 }
 
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn long_playback_gives_back_the_paused_pictures_scaler() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Viewer { inner: Source, moving: bool }
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.inner.scene(req)?;
+            let x = if self.moving { req.ticks as f32 / FRAME_30 as f32 * 0.005 } else { 0. };
+            input.scene.camera = Camera::lens(v3(x, 0., 5.), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
+    for moving in [true, false] {
+        let source = Viewer { inner: Source::new(), moving };
+        let mut service = StudioService::for_image_comparison();
+        let mut draw = |frame: i64, tier| {
+            let at = SceneRequest { ticks: frame * FRAME_30, width: 1280, height: 720, ..request() };
+            let drawn = service.render(&source, at, tier).unwrap();
+            (service.holds_spare_scaler(), drawn.hardware_rt && drawn.timings.export_path.is_some())
+        };
+        if !draw(0, Tier::QualityPlayback).1 { return; }
+        // Pausing and playing again at once switches between two ready scalers.
+        assert!(draw(1, still).0, "the playing scaler stays ready while paused");
+        assert!(draw(2, Tier::QualityPlayback).0, "a short play keeps both scalers");
+        for frame in 3..80 { draw(frame, Tier::QualityPlayback); }
+        // A scene that has not moved still shows the paused picture. The
+        // scaler its next movement needs is the spare, and stays.
+        assert_eq!(draw(80, Tier::QualityPlayback).0, !moving);
+        assert!(draw(81, still).0, "pausing again parks the playing scaler");
+    }
+}
+
 #[test]
 fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
     struct OrbitingViewer {
