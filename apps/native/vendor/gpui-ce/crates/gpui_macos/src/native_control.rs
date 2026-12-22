@@ -62,6 +62,11 @@ impl State {
         let paint = crate::composition::open_paint(self.key());
         self.geometry.set(geometry.map(|placement| (paint, placement)));
     }
+    fn keep(&self) {
+        self.stage(self.staged.get());
+        let alpha = self.staged_alpha.get();
+        self.alpha.set(Some((crate::composition::open_paint(self.key()), alpha)));
+    }
     /// Powermove P-SLOT-LAZY: a control joins the window the first time a
     /// paint shows it. AppKit lays out every view in the window, hidden or
     /// not, and on macOS 27 a control's first layout builds its SwiftUI
@@ -250,8 +255,7 @@ impl NativeControlSlot {
     }
     /// A cached GPUI view reuses its paint, so its slot keeps the last geometry.
     pub fn keep(&self) {
-        self.state.stage(self.state.staged.get());
-        self.stage_alpha(self.state.staged_alpha.get());
+        self.state.keep();
     }
     /// The control's wrapper, for tests that read where a present put it.
     #[doc(hidden)]
@@ -352,6 +356,17 @@ pub fn occlude_below(gpui: &NSView, overlay: NSRect) {
                 state.geometry.set(None);
                 state.settled.set(None);
             }
+        }
+    }
+}
+/// Every control of `gpui` on screen stays where it is: a frame that replays
+/// the view all of them are in, whose own keepers do not run.
+pub fn keep_shown(gpui: &NSView) {
+    let key = gpui as *const NSView as usize;
+    let slots = SLOTS.with(|s| s.borrow().get(&key).cloned().unwrap_or_default());
+    for state in slots.into_iter().filter_map(|s| s.upgrade()) {
+        if !state.wrapper.isHidden() {
+            state.keep();
         }
     }
 }
