@@ -258,6 +258,9 @@ impl Drop for ViewTimer {
     }
 }
 fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+    if let Some(id) = view.entity_id() {
+        window.asked_views.forget(id);
+    }
     if draw_trace_enabled() {
         RENDERED.with_borrow_mut(|r| r.push(std::any::type_name::<V>()));
     }
