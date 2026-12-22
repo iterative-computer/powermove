@@ -650,9 +650,7 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
     fn list(&mut self) -> Result<Value> {
         let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *mode {
-            HeadlessMode::Idle | HeadlessMode::HandedOff => {
-                Ok(json!(pm_mcp::catalog::served_tools()))
-            }
+            HeadlessMode::Idle | HeadlessMode::HandedOff => Ok(pm_mcp::script::listing()),
             HeadlessMode::Proxy(bridge) => bridge.list(),
             HeadlessMode::Headless(runtime) => runtime.connection.list(),
         }
