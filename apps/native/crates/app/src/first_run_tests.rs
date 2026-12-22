@@ -2197,18 +2197,18 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
     assert_eq!(frame.chips.len(), 1, "its strengths");
     // The agent chosen on the step before picks the model.
     let request = frame.request.clone().expect("the Agent panel's composer");
-    assert_eq!(request.model, "Opus 5.5");
+    assert_eq!(request.model, "Opus");
     assert_eq!(request.effort.as_deref(), Some("High"));
     assert_eq!(request.efforts.len(), 5, "Claude's five levels");
     assert!(request.text.starts_with("I make "), "the composer holds the prompt");
     assert!(request.sent.is_none());
     // Claude isn't signed in: the primary connects it first, and Send
     // (the composer's square) sends nothing yet.
-    assert_eq!(frame.default_action(), Some("pill:claude:claude-opus-5-5"));
+    assert_eq!(frame.default_action(), Some("pill:claude:opus"));
     assert!(!request.can_send);
     flow.action("send");
     assert!(flow.frame().request.unwrap().sent.is_none(), "no send before a sign-in");
-    let effects = flow.action("pill:claude:claude-opus-5-5");
+    let effects = flow.action("pill:claude:opus");
     assert!(
         matches!(effects[..], [Effect::Connect(pm_agents::Provider::Claude)]),
         "{effects:?}"
@@ -2217,7 +2217,7 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
         pm_agents::Provider::Claude,
         Some("Connected · ana@example.com".into()),
     ));
-    flow.action("choose:claude:claude-sonnet-5-5");
+    flow.action("choose:claude:sonnet");
     flow.action("effort:max");
     assert_eq!(flow.frame().request.unwrap().effort.as_deref(), Some("Max"));
     // A chip names that strength in the prompt.
@@ -2225,7 +2225,7 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
     assert!(flow.frame().request.unwrap().text.contains("DaVinci Resolve (page bar)"));
     flow.action("field:request:Resolve’s page bar. I live on P, S, R, T.");
     let frame = flow.frame();
-    assert_eq!(frame.request.as_ref().unwrap().model, "Sonnet 5.5");
+    assert_eq!(frame.request.as_ref().unwrap().model, "Sonnet");
     assert!(frame.request.as_ref().unwrap().can_send);
     assert_eq!(frame.default_action(), Some("send"), "a prompt to send: Send");
     // Send: the plan shows beside the check, Continue Setup moves on.
@@ -2234,7 +2234,7 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
     titled(&frame, "Your agent is on it");
     assert!(frame.request.as_ref().unwrap().sent.as_ref().unwrap().check);
     let tasks = frame.tasks.clone().expect("the plan");
-    assert!(tasks.title.starts_with("Sonnet 5.5’s plan"));
+    assert!(tasks.title.starts_with("Sonnet’s plan"));
     assert!(tasks.items.iter().any(|(t, _)| t == "Page bar, from DaVinci Resolve"));
     assert!(!tasks.items.iter().any(|(t, _)| t.contains("After Effects")));
     assert!(tasks.items.iter().any(|(t, _)| t == "9:16 and 16:9 canvas presets"));
@@ -2283,7 +2283,7 @@ fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
             "control": "both",
             "strengths": ["davinci-resolve:0"],
             "provider": "claude",
-            "model": "claude-sonnet-5-5",
+            "model": "sonnet",
             "effort": "max",
             "prompt": "Resolve’s page bar. I live on P, S, R, T.",
         })
@@ -2433,7 +2433,7 @@ fn onboarding_review_frames(
     let fcp = with(&f);
     m.toggle_chip("davinci-resolve:0");
     let chips = with(&m);
-    m.model = Some("claude:claude-sonnet-5-5".into());
+    m.model = Some("claude:sonnet".into());
     m.edited = Some(format!("{}. I live on P, S, R, T.", m.words()));
     let sonnet = with(&m);
     m.sent = true;

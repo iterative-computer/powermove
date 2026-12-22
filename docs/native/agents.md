@@ -570,7 +570,7 @@ No Electron code is pruned: its consumers still exist.
   spelling (ChatGPT omits the provider suffix). Replaced handles are archived.
 - `runtime` installs reviewed exact npm packages, never a mutable `latest` tag.
   `bundled_pin` uses reviewed public npm archives: Codex 0.178.0 and Claude
-  2.1.334, both macOS architectures. The HTTPS adapter uses system curl, disables
+  2.1.354, both macOS architectures. The HTTPS adapter uses system curl, disables
   curl configuration, supplies no auth and streams downloads. SHA-512 SRI,
   metadata/version and tar header/path checks precede native executable probing.
   The native vendor tree retains code-mode/voice helpers, the search

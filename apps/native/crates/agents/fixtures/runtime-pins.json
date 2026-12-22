@@ -1,15 +1,15 @@
 {
   "baseline": "v1.2.0:bun.lock; Codex updated to the reviewed npm release",
   "codex": "0.178.0",
-  "claude": "2.1.334",
+  "claude": "2.1.354",
   "pins": [
     {
       "package": "@anthropic-ai/claude-code-darwin-arm64",
-      "integrity": "sha512-azMyWQtTR4f3I5rdlTHXu++Uj/4R0uW6hyZO/S1gD/b2EmTJAOb42wg9kD0ForO8kJJ7quGueTYv9s+sIDGUNw=="
+      "integrity": "sha512-ssJKq5FuFMEhszkBsV61YFcT0slAqs6cpok9pzAVDIyW4V1lEFy+nnPfIxhXETD2DwMPHw7SexmAIRKNro++yQ=="
     },
     {
       "package": "@anthropic-ai/claude-code-darwin-x64",
-      "integrity": "sha512-qTPUABFnIlOutg+ZBZV7efU9CRpYxfj27aLEn/lkC7SGTZOexHZ9U6tM2MsYg2QveWo3HO4ubXtTQTdfUaqsuw=="
+      "integrity": "sha512-TTAWcs9aGo/vL7mjM75ELcvUOLmTyKEyKbjQmjtr54JV+WjKPGyJc7OqA379L3xiUmXVJIRaz4+/n4sTfeTqyQ=="
     },
     {
       "package": "@openai/codex-darwin-arm64",

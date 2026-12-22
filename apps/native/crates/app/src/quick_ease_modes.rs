@@ -1,5 +1,5 @@
-//! Quick Ease uses value/time coordinates for Focus. Together
-//! compares segments in unit space, including tracks moving in reverse.
+//! Both modes show the same time/value graph. Together uses unit coordinates
+//! only to transfer easing between segments of different lengths or directions.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -225,15 +225,6 @@ impl Editor {
             .collect()
     }
 
-    pub(super) fn axis(&self) -> (f64, f64) {
-        let (start, duration) = self.time_axis;
-        if self.mode != Mode::Together {
-            return self.time_axis;
-        }
-        let [a, b] = self.spans[self.active].ends;
-        (start + a.0 * duration, (b.0 - a.0) * duration)
-    }
-
     pub(super) fn layout(&self, bounds: Bounds<Pixels>, t: &Tokens) -> Layout {
         let m = t.metrics;
         let gap = px(m.gap);
@@ -359,18 +350,8 @@ impl Editor {
                 selected: first + j == active_row,
             });
         }
-        let range = if together && let Some(drag) = &self.drag {
-            (drag.graph.min, drag.graph.max)
-        } else if together {
-            group
-                .iter()
-                .map(|(_, c)| ease::range(c))
-                .fold((0_f64, 1_f64), |(l, h), (x, y)| (l.min(x), h.max(y)))
-        } else {
-            self.range
-        };
         Layout {
-            graph: ease::Graph::new(well.inset(pad), range),
+            graph: ease::Graph::new(well.inset(pad), self.range),
             buttons,
         }
     }
@@ -426,9 +407,11 @@ impl Editor {
         let mut best = 6.;
         let mut nearest = None;
         for (i, s) in self.spans.iter().enumerate() {
-            let Some(([a, b], [x, y, u, v], _)) = self.geometry(i) else {
+            if self.mode == Mode::Together && s.unit().is_none() {
                 continue;
-            };
+            }
+            let [a, b] = s.ends;
+            let [x, y, u, v] = s.curve;
             let time = graph.to_value(position).0;
             if time < a.0 || time > b.0 {
                 continue;
@@ -453,12 +436,12 @@ impl Editor {
         nearest
     }
 
-    pub(super) fn geometry(&self, i: usize) -> Option<([(f64, f64); 2], ease::Curve, bool)> {
+    pub(super) fn editable(&self, i: usize) -> bool {
         let s = &self.spans[i];
-        Some(match self.mode {
-            Mode::Together => ([(0., 0.), (1., 1.)], s.unit()?, i == self.active),
-            Mode::Focus => (s.ends, s.curve, s.track == self.spans[self.active].track),
-        })
+        match self.mode {
+            Mode::Together => s.unit().is_some(),
+            Mode::Focus => s.track == self.spans[self.active].track,
+        }
     }
 }
 
@@ -579,12 +562,15 @@ mod tests {
         };
         let t = Tokens::new(pm_design::Scheme::Dark, Default::default());
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(520.), px(232.)));
-        for i in 0..4 {
-            e.activate(Control::Select(i));
-            let l = e.layout(bounds, &t);
-            let at = l.graph.to_point((0.75, 1.));
-            let (hit, side, _) = e.hit(&l, at, 12.).unwrap();
-            assert_eq!((hit, side), (i, 1));
+        for mode in [Mode::Together, Mode::Focus] {
+            e.activate(Control::Mode(mode));
+            for i in 0..4 {
+                e.activate(Control::Select(i));
+                let l = e.layout(bounds, &t);
+                let at = l.graph.to_point((0.75, 1.));
+                let (hit, side, _) = e.hit(&l, at, 12.).unwrap();
+                assert_eq!((hit, side), (i, 1));
+            }
         }
         // A short popup pages through compact rows without moving the header.
         let short = Bounds::new(bounds.origin, size(px(480.), px(146.)));
@@ -633,6 +619,8 @@ mod tests {
             ("b", "opacity", 1.5, 90.),
             ("c", "r", 0.5, 180.),
             ("d", "r", 1., 0.),
+            ("e", "r", 1.2, 120.),
+            ("f", "r", 1.5, 60.),
         ] {
             commands.push(
                 KeyframeCommand::Add {
@@ -648,6 +636,8 @@ mod tests {
         for (pair, curve) in [
             (["a", "b"], [0.25, 0.1, 0.75, 1.]),
             (["c", "d"], [0.4, 0.2, 0.6, 0.8]),
+            (["d", "e"], [0.3, 0.4, 0.8, 0.9]),
+            (["e", "f"], [0.2, 0.3, 0.7, 0.6]),
         ] {
             commands.push(
                 KeyframeCommand::SetEasing {
@@ -688,12 +678,12 @@ mod tests {
             .filter(|o| o.id.starts_with("key:") && !o.decorative)
             .map(|o| origin.y + px((o.bounds.y + o.bounds.height / 2.) as f32))
             .collect();
-        assert_eq!(ys.len(), 4, "both animated property rows are visible");
+        assert_eq!(ys.len(), 6, "both animated property rows are visible");
         let from = point(s.at(0, 3.).x, *ys.iter().min().unwrap());
         let to = point(s.at(0, 0.5).x - px(12.), *ys.iter().max().unwrap());
         s.drag(cx, from, to, Modifiers::none());
         let pos = s.surface.read_with(&s.vcx, |t, _| {
-            assert_eq!(t.model.selection.keys().len(), 4);
+            assert_eq!(t.model.selection.keys().len(), 6);
             t.easing_button()
                 .expect("Quick Ease beside selected keys")
                 .center()
@@ -706,19 +696,19 @@ mod tests {
         s.idle(cx);
         let group = |s: &Stage| editor_state(s, |e, _| e.group());
         let before = group(&s);
-        assert_eq!(before.len(), 2);
+        assert_eq!(before.len(), 4);
         assert!(!same(before[0].1, before[1].1));
         editor_state(&s, |e, l| {
             assert_eq!(e.mode, Mode::Focus);
-            assert!(!e.geometry(1).unwrap().2);
+            assert!(!e.editable(1));
             let p = e.spans[1].curve;
             assert!(e.hit(l, l.graph.to_point((p[0], p[1])), 10.).is_none());
         });
         click(&mut s, cx, Control::Select(1));
         let handle = |s: &Stage, i| {
             editor_state(s, |e, l| {
-                let (_, c, enabled) = e.geometry(i).unwrap();
-                assert!(enabled);
+                assert!(e.editable(i));
+                let c = e.spans[i].curve;
                 l.graph.to_point((c[0], c[1]))
             })
         };
@@ -737,23 +727,51 @@ mod tests {
         assert_ne!(focused[0], before[0]);
         s.undo(cx);
         click(&mut s, cx, Control::Select(1));
+        let positions = |s: &Stage| {
+            editor_state(s, |e, l| {
+                e.spans
+                    .iter()
+                    .map(|span| span.ends.map(|p| l.graph.to_point(p)))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let focus = positions(&s);
         click(&mut s, cx, Control::Mode(Mode::Together));
         assert_eq!(before, group(&s));
+        assert_eq!(positions(&s), focus);
+        // All three legs of the rotation track remain individually pickable.
+        editor_state(&s, |e, l| {
+            for (i, span) in e.spans.iter().enumerate() {
+                let [x, y, u, v] = span.curve;
+                for (side, h) in [(0, (x, y)), (1, (u, v))] {
+                    let hit = e.hit(l, l.graph.to_point(h), 10.).unwrap();
+                    assert_eq!((hit.0, hit.1), (i, side));
+                }
+            }
+        });
+        // Hover past the active segment still follows composition time.
+        s.vcx
+            .simulate_mouse_move(focus[2][1], None, Modifiers::none());
+        s.idle(cx);
+        let time = s
+            .surface
+            .read_with(&s.vcx, |t, _| t.easing_hover_time().unwrap());
+        assert!((time - 1.2).abs() < 1e-5);
         let drag = |s: &mut Stage, cx: &mut TestAppContext| {
-            let at = editor_state(s, |e, l| {
-                let c = e.spans[e.active].unit().unwrap();
-                l.graph.to_point((c[0], c[1]))
-            });
-            s.drag(cx, at, at + point(px(12.), px(-7.)), Modifiers::none());
+            let at = handle(s, 1);
+            let to = at + point(px(12.), px(-7.));
+            s.drag(cx, at, to, Modifiers::none());
+            assert!((handle(s, 1) - to).magnitude() < 0.5);
         };
         drag(&mut s, cx);
         let shifted = group(&s);
-        assert_ne!(shifted, before);
-        for j in 0..4 {
-            assert!(
-                ((shifted[0].1[j] - shifted[1].1[j]) - (before[0].1[j] - before[1].1[j])).abs()
-                    < 1e-7
-            );
+        assert_eq!(positions(&s), focus);
+        assert_eq!(shifted.len(), before.len());
+        let dx = shifted[1].1[0] - before[1].1[0];
+        let dy = shifted[1].1[1] - before[1].1[1];
+        assert!(dx > 0. && dy < 0., "dragging up on a falling segment");
+        for ((_, old), (_, new)) in before.iter().zip(&shifted) {
+            assert!(same(*new, [old[0] + dx, old[1] + dy, old[2], old[3]]));
         }
         s.undo(cx);
         assert_eq!(group(&s), before);
@@ -763,13 +781,15 @@ mod tests {
         drag(&mut s, cx);
         let after = group(&s);
         assert!(!same(after[0].1, matched[0].1));
-        assert!(same(after[0].1, after[1].1));
+        assert!(after.iter().all(|(_, curve)| same(*curve, after[0].1)));
         s.surface.read_with(&s.vcx, |t, _| {
             for (id, time, value) in [
                 ("a", 0.5, 10.),
                 ("b", 1.5, 90.),
                 ("c", 0.5, 180.),
                 ("d", 1., 0.),
+                ("e", 1.2, 120.),
+                ("f", 1.5, 60.),
             ] {
                 let (_, _, key) = t.model.index.key(id).unwrap();
                 assert_eq!((key.time, key.value_f64()), (time, Some(value)));
