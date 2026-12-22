@@ -3181,6 +3181,59 @@ impl Controller {
         self.run_layer_plan_with_svg(plan, revision, None, cx);
     }
 
+    /// Tells the person a held agent write replaced values they changed while
+    /// it waited, with Undo to put theirs back.
+    fn show_overwrite_toast(
+        &mut self,
+        project: String,
+        overwrites: Vec<pm_mcp::overwrite::Overwrite>,
+        cx: &mut Context<Self>,
+    ) {
+        let (shown, all) = &mut self.agent_overwrites;
+        let still_up = shown.as_ref().is_some_and(|toast| {
+            self.action_toast.as_ref() == Some(toast) && toast.read(cx).live()
+        });
+        if !still_up {
+            all.clear();
+        }
+        all.extend(overwrites);
+        let all = all.clone();
+        let message = pm_mcp::overwrite::Overwrite::message(&all);
+        let kernel = self.kernel.clone();
+        let toast = cx.new(|cx| {
+            crate::action_toast::ToastView::new(
+                message,
+                move |cx| {
+                    let Some(publication) = kernel.published(&project) else {
+                        return;
+                    };
+                    let ops = pm_mcp::overwrite::Overwrite::restore(&all, &publication.snapshot);
+                    if ops.is_empty() {
+                        return;
+                    }
+                    let request = pm_kernel::Request::new(
+                        pm_kernel::Caller::native(),
+                        pm_kernel::Call::Transact {
+                            label: Some("Undo Agent Change".into()),
+                            body: pm_kernel::WriteBody::Ops(ops),
+                            expected_revision: Some(publication.revision()),
+                        },
+                    )
+                    .with_document(publication.snapshot.doc_id);
+                    let pending = kernel.call(&project, request);
+                    cx.spawn(async move |_| {
+                        let _ = pending.await;
+                    })
+                    .detach();
+                },
+                cx,
+            )
+        });
+        self.agent_overwrites.0 = Some(toast.clone());
+        self.action_toast = Some(toast);
+        cx.notify();
+    }
+
     pub(crate) fn run_layer_plan_with_svg(
         &mut self,
         plan: crate::layer_commands::Plan,
@@ -4666,59 +4719,6 @@ impl Controller {
     /// empty window shows it; a window that shows a project keeps it and the
     /// placed one joins its tabs, as opening from the window does. Other
     /// windows' projects are theirs; this never follows them.
-    /// Tells the person a held agent write replaced values they changed while
-    /// it waited, with Undo to put theirs back.
-    fn show_overwrite_toast(
-        &mut self,
-        project: String,
-        overwrites: Vec<pm_mcp::overwrite::Overwrite>,
-        cx: &mut Context<Self>,
-    ) {
-        let (shown, all) = &mut self.agent_overwrites;
-        let still_up = shown.as_ref().is_some_and(|toast| {
-            self.action_toast.as_ref() == Some(toast) && toast.read(cx).live()
-        });
-        if !still_up {
-            all.clear();
-        }
-        all.extend(overwrites);
-        let all = all.clone();
-        let message = pm_mcp::overwrite::Overwrite::message(&all);
-        let kernel = self.kernel.clone();
-        let toast = cx.new(|cx| {
-            crate::action_toast::ToastView::new(
-                message,
-                move |cx| {
-                    let Some(publication) = kernel.published(&project) else {
-                        return;
-                    };
-                    let ops = pm_mcp::overwrite::Overwrite::restore(&all, &publication.snapshot);
-                    if ops.is_empty() {
-                        return;
-                    }
-                    let request = pm_kernel::Request::new(
-                        pm_kernel::Caller::native(),
-                        pm_kernel::Call::Transact {
-                            label: Some("Undo Agent Change".into()),
-                            body: pm_kernel::WriteBody::Ops(ops),
-                            expected_revision: Some(publication.revision()),
-                        },
-                    )
-                    .with_document(publication.snapshot.doc_id);
-                    let pending = kernel.call(&project, request);
-                    cx.spawn(async move |_| {
-                        let _ = pending.await;
-                    })
-                    .detach();
-                },
-                cx,
-            )
-        });
-        self.agent_overwrites.0 = Some(toast.clone());
-        self.action_toast = Some(toast);
-        cx.notify();
-    }
-
     pub fn follow_mcp(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
             let events = self.mcp.take_presence(&session.project);
@@ -4727,7 +4727,10 @@ impl Controller {
                     timeline.update(cx, |t, cx| t.agent_presence(events, cx));
                 }
             }
-            let overwrites = self.mcp.take_overwrites(&session.project);
+            let mut overwrites = self.mcp.take_overwrites(&session.project);
+            // One from before the project was reopened has nothing to undo.
+            let open = self.kernel.published(&session.project);
+            overwrites.retain(|o| open.as_ref().is_some_and(|p| p.snapshot.doc_id == o.document));
             if !overwrites.is_empty() {
                 let project = session.project.clone();
                 self.show_overwrite_toast(project, overwrites, cx);

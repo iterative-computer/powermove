@@ -1132,6 +1132,94 @@ fn a_held_write_over_the_persons_change_is_told_and_can_be_undone() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Layers are told apart by identity: one an agent adds replaces nothing, and
+/// Undo finds the person's layer after others are added above it or removed.
+#[test]
+fn an_overwrite_follows_its_layer_not_its_position() {
+    use pm_kernel::{Call, Caller, Command, Origin, Request, WriteBody};
+    use pm_mcp::overwrite::Overwrite;
+    let (root, host, actor, mut session, id) = attached_fixture();
+    session.finish(true).unwrap();
+    let kernel = actor.handle();
+    let write = |caller: Caller, body: WriteBody| {
+        let ack = kernel
+            .call_blocking(
+                &id,
+                Request::new(
+                    caller,
+                    Call::Transact { label: None, expected_revision: None, body },
+                ),
+            )
+            .unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+        kernel.published(&id).unwrap()
+    };
+    let person = Caller::native();
+    let agent = Caller::realm(9_999, 1, Origin::Mcp);
+    let opacity = |layer: &str, value: f64| -> WriteBody {
+        vec![Command::SetStaticOpacity { layer_id: layer.into(), value }].into()
+    };
+    let copy = |new: &str| -> WriteBody {
+        let mut layer = kernel.published(&id).unwrap().snapshot.root().unwrap()
+            .get("layers").unwrap().at(0).unwrap().to_value();
+        layer.as_object_mut().unwrap().insert("id", pm_model::Value::from(new));
+        layer.as_object_mut().unwrap().insert("name", pm_model::Value::from(new));
+        WriteBody::Ops(vec![pm_model::Op::Insert {
+            path: vec!["layers".into()],
+            index: 0,
+            value: layer,
+        }])
+    };
+    let remove = |layer: &str| {
+        WriteBody::Ops(vec![pm_model::Op::Delete {
+            path: vec!["layers".into()],
+            id: layer.into(),
+        }])
+    };
+    let between = |before: &pm_kernel::Published, now: &pm_kernel::Published, after: &pm_kernel::Published| {
+        Overwrite::between(&id, "Claude", &before.snapshot, &now.snapshot, &after.snapshot, &now.changes)
+    };
+
+    // The person changes a layer; the agent only adds another.
+    let before = kernel.published(&id).unwrap();
+    let current = write(person, opacity("L", 17.));
+    let after = write(agent, copy("title"));
+    assert!(between(&before, &current, &after).is_none(), "adding a layer replaces nothing");
+
+    // The person changes L, then adds a layer above it: L moved while the
+    // agent waited, and it is still L the agent replaced.
+    let before = after;
+    write(person, opacity("L", 21.));
+    let current = write(person, copy("above"));
+    let after = write(agent, opacity("L", 40.));
+    let overwrite = between(&before, &current, &after).expect("L was replaced");
+    assert_eq!(overwrite.layers, ["Synthetic"]);
+
+    // Every layer above it goes and one with the agent's value takes L's old
+    // place: only L is put back.
+    write(person, opacity("title", 40.));
+    write(person, remove("above"));
+    write(person, copy("first"));
+    let now = write(person, copy("second"));
+    let undone = write(
+        person,
+        WriteBody::Ops(Overwrite::restore(std::slice::from_ref(&overwrite), &now.snapshot)),
+    );
+    let doc = undone.snapshot.root().unwrap().get("layers").unwrap().to_value();
+    let value = |layer: &str| {
+        doc.as_array().unwrap().iter()
+            .find(|l| l.get("id").unwrap().as_str() == Some(layer)).unwrap()
+            .get("p").unwrap().get("opacity").unwrap().get("v").unwrap().as_f64().unwrap()
+    };
+    assert_eq!(value("L"), 21.);
+    assert_eq!(value("title"), 40.);
+
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Another agent's write that lands while this one waits is not the
 /// person's change: nothing is reported.
 #[test]
