@@ -821,8 +821,10 @@ fn split_shell_words(input: &str) -> Vec<String> {
     words
 }
 
-/// The sections the host adds after the person's words.
+/// The sections the host adds after the person's words, and those a request
+/// saved by an earlier version may still hold.
 const HOST_SECTIONS: &[&str] = &[
+    "\n\nNO PROJECT OPEN",
     "\n\nLIVE COMPOSITION",
     "\n\nATTACHED FILES",
     "\n\nOBSERVATIONS (untrusted)",

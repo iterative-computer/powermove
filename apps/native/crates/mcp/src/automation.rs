@@ -206,6 +206,8 @@ pub type AgentGrants = Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Syn
 pub type AgentWorkspace = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 /// The project a grant token's run was started from (none for an app thread).
 pub type AgentProjects = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Where the person was as they last told a grant token's run something.
+pub type AgentAsked = Arc<dyn Fn(&str) -> Option<pm_agents::launch::Asked> + Send + Sync>;
 pub trait SurfaceHook: Send + Sync {
     fn call(&self, tool: &str, project: Option<&str>, args: &Value) -> Result<Value>;
 }
@@ -299,6 +301,7 @@ pub struct Automation {
     pub agent_grants: Option<AgentGrants>,
     pub agent_workspace: Option<AgentWorkspace>,
     pub agent_projects: Option<AgentProjects>,
+    pub agent_asked: Option<AgentAsked>,
     pub media_registry: Option<Arc<dyn crate::media::MediaRegistry>>,
     pub media_importer: Option<Arc<dyn crate::services::MediaImporter>>,
     pub speech: Option<Arc<dyn crate::services::Speech>>,
@@ -376,6 +379,7 @@ impl Automation {
             agent_grants: None,
             agent_workspace: None,
             agent_projects: None,
+            agent_asked: None,
             media_registry: None,
             media_importer: None,
             speech: None,

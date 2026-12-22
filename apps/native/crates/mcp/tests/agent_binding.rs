@@ -265,3 +265,28 @@ fn an_agent_creates_a_project_with_an_output() {
     assert_eq!(created["output"], "sdr");
     assert!(created.get("masteringPeak").is_none());
 }
+
+/// "Cut here" means where the person was as they sent it: the run reads that,
+/// however far playback has got since, and moves with their next message.
+#[test]
+fn a_run_reads_where_the_person_was_as_they_sent_their_message() {
+    use pm_agents::launch::Asked;
+    let (_root, _actor, _app, mut host, a, _b) = two_windows();
+    let sent = Arc::new(Mutex::new(Asked::new(&a, 4.5, vec!["here".into()], Some("timeline".into()))));
+    let read = sent.clone();
+    host.agent_asked = Some(Arc::new(move |_| Some(read.lock().unwrap().clone())));
+    let (_host, mut session) = agent_session(host, Some(a.clone()));
+    let at = |session: &mut McpSession| {
+        let state = ok(session.call("get_project_state", json!({})));
+        (state["composition"]["playhead"].clone(), state["selection"]["layers"].clone())
+    };
+    assert_eq!(at(&mut session), (json!(4.5), json!(["here"])));
+    // A seek is the run's own, until the person says something more.
+    ok(session.call("run_command", json!({"command":"transport.seek","args":[7.]})));
+    assert_eq!(at(&mut session).0, 7.);
+    *sent.lock().unwrap() = Asked::new(&a, 9., vec![], None);
+    assert_eq!(at(&mut session), (json!(9.), json!([])));
+    // A run started from another project says nothing about this one.
+    *sent.lock().unwrap() = Asked::new("synthetic-other", 1., vec![], None);
+    assert_eq!(at(&mut session).0, 9.);
+}
