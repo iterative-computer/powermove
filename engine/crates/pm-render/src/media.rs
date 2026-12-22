@@ -1554,7 +1554,7 @@ pub struct MediaCache {
     sources: BTreeMap<PathBuf, ((u64, u128), Arc<MediaSource>)>,
     source_seen: BTreeMap<PathBuf, std::time::Instant>,
     frames: BTreeMap<FrameKey, ConvertedFrame>,
-    frame_epoch: u64,
+    pub(crate) frame_epoch: u64,
     submitted_frame_epoch: u64,
     /// Display streams read by recent frames. Background preparation must
     /// not seek their pooled decoder ahead of the playing picture.
@@ -2723,6 +2723,26 @@ impl MediaCache {
             .chain(&self.free_frames)
             .map(Target::bytes)
             .sum();
+    }
+
+    /// Counts the stills at `paths` read since frame `epoch` as read by this
+    /// one, whose number it returns: a copy of their pixels is drawn, and
+    /// they are at hand when it no longer is.
+    pub(crate) fn keep_stills<'a>(
+        &mut self,
+        paths: impl Iterator<Item = &'a Path>,
+        epoch: u64,
+    ) -> u64 {
+        for path in paths {
+            for (_, at) in self
+                .image_seen
+                .iter_mut()
+                .filter(|(key, at)| key.path == path && **at >= epoch)
+            {
+                *at = self.frame_epoch;
+            }
+        }
+        self.frame_epoch
     }
 
     /// Whether every texel of a converted frame or still is opaque.
