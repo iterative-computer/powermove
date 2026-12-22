@@ -1723,6 +1723,8 @@ export interface Run {
   i?: true;
   c?: true;
   a?: true;
+  /** A moment of the composition: pressed, the playhead goes there. */
+  at?: true;
 }
 export type Block =
   | { kind: "p"; runs: Run[] }
@@ -1952,6 +1954,24 @@ function imageBaseName(path: string): string {
 }
 
 /** Inline emphasis, code and links as styled runs; no markup is executed. */
+/** "0:12", "1:02:03", "0:06.5" or "00:00:12:05"; not a clock time ("3:20 pm"). */
+const TIMECODE =
+  /(?<![\w:./])(?:\d{1,2}:){1,3}[0-5]\d(?:\.\d{1,3})?(?![\w:]|\.\d|\s?[ap]\.?m\b)/gi;
+/** Shapes a frame comes in, which read as times but never are. */
+const RATIOS = new Set(["9:16", "10:16", "9:21", "16:10"]);
+function moments(text: string): Run[] {
+  const runs: Run[] = [];
+  let from = 0;
+  for (const m of text.matchAll(TIMECODE)) {
+    if (RATIOS.has(m[0])) continue;
+    if (m.index > from) runs.push({ t: text.slice(from, m.index) });
+    runs.push({ t: m[0], at: true, href: `timeline:${m[0]}` });
+    from = m.index + m[0].length;
+  }
+  if (from < text.length) runs.push({ t: text.slice(from) });
+  return runs;
+}
+
 export function inline(
   text: string,
   refs?: ReadonlyMap<string, string>,
@@ -1990,6 +2010,7 @@ export function inline(
       last.t += run.t;
     else runs.push(run);
   };
+  const say = (t: string) => (allowLinks ? moments(t).forEach(push) : push({ t }));
   const pattern =
     /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<![\w*])\*([^*\s][^*]*?)\*(?!\w)|(?<![\w_])_([^_\s][^_]*?)_(?![\w])|<((?:https?:\/\/|mailto:|file:\/\/)[^>\s]+)>|(?<![\w/])(https?:\/\/[^\s<>]+)|\[/g;
   let at = 0;
@@ -2001,7 +2022,7 @@ export function inline(
       if (!allowLinks) continue;
       const link = scanMarkdownLink(text, start, refs);
       if (!link) continue;
-      push({ t: text.slice(at, start) });
+      say(text.slice(at, start));
       const href = normalizeLinkDest(link.dest);
       if (href) {
         for (const r of inline(link.label, refs, false)) {
@@ -2014,8 +2035,12 @@ export function inline(
       pattern.lastIndex = at;
       continue;
     }
-    push({ t: text.slice(at, start) });
-    if (m[2] !== undefined) push({ t: m[2], c: true });
+    say(text.slice(at, start));
+    if (m[2] !== undefined) {
+      // A time set in code is still a time.
+      const time = allowLinks ? moments(m[2]) : [];
+      push(time.length === 1 && time[0]!.at ? time[0]! : { t: m[2], c: true });
+    }
     else if (m[3] !== undefined || m[4] !== undefined)
       for (const r of inline(m[3] ?? m[4]!, refs, allowLinks)) push({ ...r, b: true });
     else if (m[5] !== undefined || m[6] !== undefined)
@@ -2042,7 +2067,7 @@ export function inline(
     }
     at = start + m[0].length;
   }
-  push({ t: text.slice(at) });
+  say(text.slice(at));
   return runs;
 }
 export function markdown(source: string): Block[] {

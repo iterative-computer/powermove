@@ -582,7 +582,7 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
 /** A paragraph of styled runs, wrapped natively as one text. */
 function Para({ runs, style }: { runs: Run[]; style?: Style }) {
   const text = runs.map((r) => r.t).join("");
-  const styled = runs.some((r) => r.b || r.i || r.c || r.a);
+  const styled = runs.some((r) => r.b || r.i || r.c || r.a || r.at);
   // Long unbroken tokens (paths, links, JSON) get places to wrap.
   const shown = runs.map((r) => ({
     ...r,

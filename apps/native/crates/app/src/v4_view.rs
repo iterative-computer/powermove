@@ -6131,7 +6131,8 @@ impl SurfaceView {
                             let href = up_link.or_else(|| small_slop.then_some(down_link).flatten());
                             if let Some(href) = href {
                                 v.publish_quote(id, cx);
-                                open_prose_link(&href, cx);
+                                let view = cx.weak_entity();
+                                cx.defer(move |cx| open_prose_link(&view, &href, cx));
                             }
                         }
                         cx.notify();
@@ -7763,12 +7764,13 @@ impl SurfaceView {
                 element = element.child(self.quote_text(node.id, text));
             } else {
                 let links = rich.links.clone();
+                let view = cx.weak_entity();
                 element = element.child(
                     InteractiveText::new(("prose-link", node.id), text).on_click(
                         links.iter().map(|(range, _)| range.clone()).collect(),
                         move |index, _, cx| {
                             if let Some((_, href)) = links.get(index) {
-                                open_prose_link(href, cx);
+                                open_prose_link(&view, href, cx);
                             }
                         },
                     ),
@@ -8317,7 +8319,7 @@ pub(crate) fn status_announcements(
 /// Opens a validated prose link: web/mailto links go to the browser/mail app,
 /// while local paths and `file://` URLs are resolved off the main thread and
 /// opened safely as documents/folders (or revealed in Finder for executables).
-fn open_prose_link(href: &str, cx: &App) {
+fn open_prose_link(view: &WeakEntity<SurfaceView>, href: &str, cx: &mut App) {
     match crate::v4_compile::classify_prose_link(href) {
         Some(crate::v4_compile::ProseLink::Web(url)) => {
             crate::platform::open_url(&url);
@@ -8331,11 +8333,17 @@ fn open_prose_link(href: &str, cx: &App) {
                 })
                 .detach();
         }
+        Some(crate::v4_compile::ProseLink::Moment(time)) => {
+            let _ = view.update(cx, |_, cx| cx.emit(GoTo(time)));
+        }
         None => {}
     }
 }
+/// A time in the panel's prose was pressed: the playhead goes there.
+pub(crate) struct GoTo(pub String);
+impl gpui::EventEmitter<GoTo> for SurfaceView {}
 /// A paragraph of styled runs: bold and italic as the system font draws
-/// them, code on a quiet fill, links in the accent's text ink.
+/// them, code on a quiet fill, links and times in the accent's text ink.
 fn rich_text(
     rich: &crate::v4_compile::Rich,
     t: &pm_design::Tokens,
@@ -8357,6 +8365,9 @@ fn rich_text(
             if bits & Rich::CODE != 0 {
                 style.background_color = Some(ink(t.colors.fill));
                 style.color = Some(ink(t.colors.text));
+            }
+            if bits & Rich::TIME != 0 {
+                style.color = Some(ink(t.colors.accent_text));
             }
             if bits & Rich::LINK != 0 {
                 let link_ink = ink(t.colors.accent_text);
