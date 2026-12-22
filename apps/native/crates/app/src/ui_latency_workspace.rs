@@ -1166,6 +1166,189 @@ fn resize_case(ws: &mut Workspace, playback: &mut Option<Playback>, id: &str, na
     case
 }
 
+thread_local! {
+    /// Work this thread did for the app's workers, which the test scheduler
+    /// runs inline: nanoseconds, instructions, and the open task's start.
+    static WORKERS: std::cell::Cell<(u64, u64, Option<(Instant, u64)>)> =
+        const { std::cell::Cell::new((0, 0, None)) };
+}
+
+fn watch_workers(begins: bool) {
+    let (ns, instructions, open) = WORKERS.get();
+    let now = (Instant::now(), thread_instructions().unwrap_or(0));
+    WORKERS.set(match open {
+        None if begins => (ns, instructions, Some(now)),
+        Some((at, from)) if !begins => (
+            ns + (now.0 - at).as_nanos() as u64,
+            instructions + now.1.saturating_sub(from),
+            None,
+        ),
+        _ => (ns, instructions, open),
+    });
+}
+
+/// What the main thread did for one display frame: the tasks since the frame
+/// before, and the draw.
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    tasks_ms: f64,
+    draw_ms: f64,
+    minstr: f64,
+    drew: bool,
+}
+impl Frame {
+    fn ms(&self) -> f64 {
+        self.tasks_ms + self.draw_ms
+    }
+}
+
+/// `inputs` a display frame apart (`None`: a frame without one), then frames
+/// until nothing draws any more. As in the app, a window draws only when the
+/// display asks for a frame, and work for the background executor is left out.
+/// After an input a kernel publication reaches the panels as the
+/// Controller's `refresh` and `update_builtins` bring it: every realm
+/// evaluates on its thread, and each tree is handed over as it arrives.
+fn framed(
+    ws: &mut Workspace,
+    mut inputs: std::collections::VecDeque<Option<Box<dyn FnOnce(&mut Workspace)>>>,
+) -> Vec<Frame> {
+    let revision = |ws: &Workspace| published(&ws.rig.kernel);
+    let mut seen = revision(ws);
+    let mut tickets = std::collections::VecDeque::new();
+    ws.vcx.update(|_, cx| cx.set_draws_on_frames(true));
+    gpui::watch_background(Some(watch_workers));
+    let work = |ws: &mut Workspace, f: &mut dyn FnMut(&mut Workspace)| {
+        let (at, from, worker) = (Instant::now(), thread_instructions(), WORKERS.get());
+        f(ws);
+        let (ms, instructions, now) = (at.elapsed(), thread_instructions(), WORKERS.get());
+        (
+            (ms.as_nanos() as f64 - (now.0 - worker.0) as f64) / 1e6,
+            (instructions.unwrap_or(0) as f64 - from.unwrap_or(0) as f64 - (now.1 - worker.1) as f64)
+                / 1e6,
+        )
+    };
+    let mut frames: Vec<Frame> = vec![];
+    let mut next = Instant::now();
+    let mut quiet = 0;
+    while quiet < 12 || !inputs.is_empty() {
+        let mut frame = Frame::default();
+        let mut add = |(ms, minstr): (f64, f64), draw: bool| {
+            *(if draw { &mut frame.draw_ms } else { &mut frame.tasks_ms }) += ms;
+            frame.minstr += minstr;
+        };
+        if let Some(Some(input)) = inputs.pop_front() {
+            let mut input = Some(input);
+            add(work(ws, &mut |ws| input.take().into_iter().for_each(|i| i(ws))), false);
+        }
+        next += VSYNC;
+        loop {
+            add(
+                work(ws, &mut |ws| {
+                    ws.vcx.run_until_parked();
+                    let now = published(&ws.rig.kernel);
+                    if !Arc::ptr_eq(&now, &seen) {
+                        seen = now;
+                        ws.timeline.update(&mut ws.vcx, |t, cx| t.published(cx));
+                        tickets.extend(ws.rig.runtime.publish().into_iter().filter_map(|(_, t)| t.ok()));
+                    }
+                    while tickets.front().is_some_and(|t: &pm_runtime_v8::Ticket<_>| t.try_take().is_some()) {
+                        tickets.pop_front();
+                        ws.drain(&mut Probe::start());
+                    }
+                }),
+                false,
+            );
+            if Instant::now() >= next {
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+        let mut drew = false;
+        add(
+            work(ws, &mut |ws| {
+                drew = ws.vcx.update(|window, cx| window.simulate_display_frame(cx))
+            }),
+            true,
+        );
+        frame.drew = drew;
+        quiet = if drew || !tickets.is_empty() { 0 } else { quiet + 1 };
+        frames.push(frame);
+        next = next.max(Instant::now());
+    }
+    gpui::watch_background(None);
+    ws.vcx.update(|_, cx| cx.set_draws_on_frames(false));
+    frames.truncate(frames.len() - 12);
+    frames
+}
+
+/// One gesture as its display frames: the sample is its worst frame.
+fn framed_case(
+    ws: &mut Workspace,
+    id: &str,
+    name: &str,
+    mut gesture: impl FnMut(&mut Workspace, usize) -> Vec<Option<Box<dyn FnOnce(&mut Workspace)>>>,
+) -> Case {
+    let mut case = Case::new(id, "workspace", name);
+    let mut all = vec![];
+    for k in 0..iterations() {
+        let inputs = gesture(ws, k).into();
+        let frames = framed(ws, inputs);
+        let worst = frames.iter().copied().max_by(|a, b| a.ms().total_cmp(&b.ms()));
+        let worst = worst.unwrap_or_default();
+        case.samples.push(Sample {
+            input_to_frame_ms: frames.len() as f64 * VSYNC.as_secs_f64() * 1e3,
+            main_ms: worst.ms(),
+            main_cpu_ms: worst.ms(),
+            main_minstr: Some(frames.iter().map(|f| f.minstr).sum()),
+            sliced: true,
+            max_slice_ms: worst.ms(),
+            slices_over: frames.iter().filter(|f| f.ms() > MAIN_SLICE_MS).count() as u32,
+            ..Default::default()
+        });
+        all.push(
+            frames
+                .iter()
+                .map(|f| json!([f.drew, r2(f.tasks_ms), r2(f.draw_ms), r2(f.minstr)]))
+                .collect::<Vec<_>>(),
+        );
+    }
+    case.note("frames", json!(all));
+    case
+}
+
+fn r2(v: f64) -> f64 {
+    (v * 100.).round() / 100.
+}
+
+fn mouse(at: Point<Pixels>, down: bool) -> Option<Box<dyn FnOnce(&mut Workspace)>> {
+    Some(Box::new(move |ws| {
+        if down {
+            ws.vcx.simulate_event(MouseDownEvent {
+                position: at,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            });
+        } else {
+            ws.vcx.simulate_event(MouseUpEvent {
+                position: at,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count: 1,
+            });
+        }
+    }))
+}
+
+/// A press, held for the five frames a click takes, and its release.
+fn press(at: Point<Pixels>) -> Vec<Option<Box<dyn FnOnce(&mut Workspace)>>> {
+    let mut steps = vec![mouse(at, true)];
+    steps.extend((0..4).map(|_| None));
+    steps.push(mouse(at, false));
+    steps
+}
+
 /// The surfaces whose scrolling the owner hit, each wheel and trackpad.
 const SCROLLS: [(&str, &str, &str, bool); 7] = [
     ("W1", "Properties (8 effects)", "inspector", false),
@@ -1304,6 +1487,58 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
             key,
         );
         push(case, ws, playback);
+    }
+    if playback.is_none() {
+        for (id, name) in [
+            ("F1", "Select a layer, worst display frame"),
+            ("F2", "Switch tabs, worst display frame"),
+            ("F3", "Resize the right dock, worst display frame"),
+        ] {
+            if !wanted(id) {
+                continue;
+            }
+            pause(ws, playback);
+            ws.published.clear();
+            let case = match id {
+                "F1" => framed_case(ws, id, name, |ws, k| {
+                    let row = ws.rows[if k % 2 == 0 { "l1" } else { "l0" }];
+                    press(point(row.origin.x + px(12.), row.center().y))
+                }),
+                "F2" => framed_case(ws, id, name, |ws, k| {
+                    let tab = if k % 2 == 0 { "assets" } else { "layer-effects" };
+                    let r = ws.editor.read_with(&ws.vcx, |e, _| e.tab_rect(tab));
+                    r.map_or(vec![], |r| {
+                        press(point(px(r.x + r.w / 2.), px(r.y + r.h / 2.)))
+                    })
+                }),
+                _ => framed_case(ws, id, name, |ws, k| {
+                    let divider = ws.editor.read_with(&ws.vcx, |e, _| {
+                        let right = e.layout.docks.iter().position(|d| d.id == "right")?;
+                        e.dividers()
+                            .iter()
+                            .find(|d| d.dock == right && d.group.is_none())
+                            .map(|d| d.rect)
+                    });
+                    let Some(r) = divider else { return vec![] };
+                    let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+                    let step = if k % 2 == 0 { -6. } else { 6. };
+                    let mut inputs = vec![mouse(point(px(x), px(y)), true)];
+                    for n in 1..=12 {
+                        let at = point(px(x + step * n as f32), px(y));
+                        inputs.push(Some(Box::new(move |ws: &mut Workspace| {
+                            ws.vcx.simulate_event(MouseMoveEvent {
+                                position: at,
+                                pressed_button: Some(MouseButton::Left),
+                                modifiers: Modifiers::none(),
+                            })
+                        })));
+                    }
+                    inputs.push(mouse(point(px(x + step * 12.), px(y)), false));
+                    inputs
+                }),
+            };
+            push(case, ws, playback);
+        }
     }
 }
 

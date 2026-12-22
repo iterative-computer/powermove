@@ -1377,6 +1377,8 @@ pub struct Window {
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+    #[cfg(any(test, feature = "headless-support"))]
+    next_frame_askers: RefCell<Vec<&'static std::panic::Location<'static>>>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     /// Powermove P-ASKED: what each view's drawing asked the window.
@@ -2233,6 +2235,8 @@ impl Window {
             focused_text_input_active: false,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            #[cfg(any(test, feature = "headless-support"))]
+            next_frame_askers: Default::default(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
@@ -2924,6 +2928,10 @@ impl Window {
             let loc = std::panic::Location::caller();
             eprintln!("PM_NEXT_FRAME {}:{}", loc.file(), loc.line());
         }
+        #[cfg(any(test, feature = "headless-support"))]
+        self.next_frame_askers
+            .borrow_mut()
+            .push(std::panic::Location::caller());
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
         self.platform_window.schedule_frame();
         // Next-frame callbacks create frame demand without dirtying the
@@ -2959,12 +2967,31 @@ impl Window {
     /// next frame.
     #[cfg(any(test, feature = "headless-support"))]
     pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+        self.next_frame_askers.borrow_mut().clear();
         let callbacks = self.next_frame_callbacks.take();
         let count = callbacks.len();
         for callback in callbacks {
             callback(self, cx);
         }
         count
+    }
+
+    /// Where the next frame was asked for, since the last one delivered.
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn next_frame_askers(&self) -> Vec<&'static std::panic::Location<'static>> {
+        self.next_frame_askers.borrow().clone()
+    }
+
+    /// Delivers one display frame as a real window's does: its frame callbacks
+    /// run, then it draws if anything invalidated it. Returns whether it drew.
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn simulate_display_frame(&mut self, cx: &mut App) -> bool {
+        self.simulate_next_frame(cx);
+        let dirty = self.invalidator.is_dirty();
+        if dirty {
+            self.draw(cx).clear(cx);
+        }
+        dirty
     }
 
     /// Spawn the future returned by the given closure on the application thread pool.
