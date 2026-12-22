@@ -169,7 +169,8 @@ impl PanelThumb {
         thumbs.insert(id.into(), thumb.clone());
         thumb
     }
-    /// The panel scrolled now: the thumb follows, and goes once it stops.
+    /// The panel scrolled, or was scrolled on at its end: the thumb follows,
+    /// and goes once it stops.
     pub(crate) fn scrolled(&mut self, cx: &mut Context<Self>) {
         // Nothing to scroll shows no thumb.
         if self.handle.max_offset().y <= px(0.5) {
@@ -202,6 +203,10 @@ impl PanelThumb {
             }
         }));
     }
+    /// Whether the last scroll still keeps the thumb up.
+    pub(crate) fn held(&self, cx: &App) -> bool {
+        !self.left(cx).is_zero()
+    }
     /// How much of the hold is left.
     fn left(&self, cx: &App) -> std::time::Duration {
         let now = cx.background_executor().now();
@@ -215,7 +220,7 @@ impl Render for PanelThumb {
         self.at = self.handle.offset().y;
         let thumb = div().absolute();
         let max = f32::from(self.handle.max_offset().y);
-        let shown = !self.left(cx).is_zero() || !cx.should_auto_hide_scrollbars();
+        let shown = self.held(cx) || !cx.should_auto_hide_scrollbars();
         if !shown || max <= 0.5 || self.height <= 0. {
             return thumb;
         }
@@ -224,6 +229,7 @@ impl Render for PanelThumb {
         let top = (self.height - length) * offset / max;
         let thick = SCROLL_BAR - SCROLL_THUMB_INSET * 2.;
         thumb
+            .debug_selector(|| "panel-thumb".into())
             .top(px(top + SCROLL_THUMB_INSET))
             .left(px(self.width - thick - SCROLL_THUMB_INSET - self.look.border * 2.))
             .w(px(thick))
@@ -3205,12 +3211,6 @@ impl Controller {
             v.scrolls_in(&handle);
             v.placed_at(bounds.y);
         });
-        let on_wheel = {
-            let thumb = thumb.clone();
-            move |_: &ScrollWheelEvent, _: &mut Window, cx: &mut App| {
-                thumb.update(cx, |thumb, cx| thumb.scrolled(cx));
-            }
-        };
         // Every panel body is a view of its own and a scroll layer (PM-311):
         // a wheel step inside what it recorded replays it shifted, with no
         // render or layout of the panel; its AppKit controls sit in the
@@ -3232,7 +3232,7 @@ impl Controller {
             vec![]
         };
         // As tall as its content, at least its slot.
-        let plain = PanelBody::around(id, &view, &handle, body, cx);
+        let plain = PanelBody::around(id, &view, &handle, &thumb, body, cx);
         let (leading_slots, trailing_slots) = if id == "inspector" {
             self.inspector_section_slots(&t, &handle, window, cx)
         } else {
@@ -3258,7 +3258,6 @@ impl Controller {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .on_scroll_wheel(on_wheel)
                 .children(top_slots)
                 .child(
                     div()
@@ -8394,6 +8393,7 @@ pub(crate) struct PanelBody {
     id: SharedString,
     view: Entity<crate::v4_view::SurfaceView>,
     handle: ScrollHandle,
+    thumb: Entity<PanelThumb>,
     /// The panel's height: its content, at least the slot.
     height: f32,
     min_height: f32,
@@ -8407,6 +8407,7 @@ impl PanelBody {
         id: &str,
         view: &Entity<crate::v4_view::SurfaceView>,
         handle: &ScrollHandle,
+        thumb: &Entity<PanelThumb>,
         body: f32,
         cx: &App,
     ) -> Self {
@@ -8414,6 +8415,7 @@ impl PanelBody {
             id: SharedString::from(format!("panel-body-{id}")),
             view: view.clone(),
             handle: handle.clone(),
+            thumb: thumb.clone(),
             height: view.read(cx).body_height(body),
             min_height: body,
             leading_slots: vec![],
@@ -8474,11 +8476,19 @@ impl Render for PanelBody {
             || self.leading_slots.iter().any(|s| s.read(cx).has_native())
             || self.trailing_slots.iter().any(|s| s.read(cx).has_native());
         let has_inline_slots = !self.leading_slots.is_empty() || !self.trailing_slots.is_empty();
+        let thumb = self.thumb.clone();
         let scroller = div()
             .id(self.id.clone())
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.handle)
+            // Heard before the scroller moves, which stops a step it uses up;
+            // the thumb is told after. A list inside the panel that uses the
+            // step up stops it before it gets here.
+            .on_scroll_wheel(move |_, _, cx| {
+                let thumb = thumb.clone();
+                cx.defer(move |cx| thumb.update(cx, |thumb, cx| thumb.scrolled(cx)));
+            })
             .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE))
             .when(!native, |d| d.scroll_layer());
         if !has_inline_slots {
