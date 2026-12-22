@@ -1161,7 +1161,7 @@ pub(crate) struct Frame {
     /// a reused view's paint, a replayed scroll layer's included).
     pub(crate) slot_regions: Vec<usize>,
     #[cfg(any(test, feature = "headless-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    pub(crate) debug_bounds: DebugBounds,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1182,9 +1182,28 @@ pub(crate) struct PrepaintStateIndex {
     a11y_index: usize,
 }
 
+/// The bounds painted under each debug selector, in paint order: a replayed
+/// view's are carried over by range like the rest of its paint.
+#[cfg(any(test, feature = "headless-support"))]
+#[derive(Default)]
+pub(crate) struct DebugBounds(Vec<(String, Bounds<Pixels>)>);
+
+#[cfg(any(test, feature = "headless-support"))]
+impl DebugBounds {
+    pub(crate) fn insert(&mut self, selector: String, bounds: Bounds<Pixels>) {
+        self.0.push((selector, bounds));
+    }
+    /// The last painted under `selector`.
+    pub(crate) fn get(&self, selector: &str) -> Option<&Bounds<Pixels>> {
+        self.0.iter().rev().find(|(s, _)| s == selector).map(|(_, bounds)| bounds)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
+    #[cfg(any(test, feature = "headless-support"))]
+    debug_bounds_index: usize,
     mouse_listeners_index: usize,
     pointer_observers_index: usize,
     input_handlers_index: usize,
@@ -1215,7 +1234,7 @@ impl Frame {
             slot_regions: Vec::new(),
 
             #[cfg(any(test, feature = "headless-support"))]
-            debug_bounds: FxHashMap::default(),
+            debug_bounds: DebugBounds::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1245,7 +1264,7 @@ impl Frame {
 
         #[cfg(any(test, feature = "headless-support"))]
         {
-            self.debug_bounds.clear();
+            self.debug_bounds.0.clear();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4598,6 +4617,8 @@ impl Window {
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
+            #[cfg(any(test, feature = "headless-support"))]
+            debug_bounds_index: self.next_frame.debug_bounds.0.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             pointer_observers_index: self.next_frame.pointer_observers.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
@@ -4610,6 +4631,15 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        // A step of a scroll layer moves what was painted in it: the bounds
+        // are known again once its view draws.
+        #[cfg(any(test, feature = "headless-support"))]
+        if !self.scroll_layer_moving {
+            self.next_frame.debug_bounds.0.extend_from_slice(
+                &self.rendered_frame.debug_bounds.0
+                    [range.start.debug_bounds_index..range.end.debug_bounds_index],
+            );
+        }
         Rc::make_mut(&mut self.next_frame.pointer_observers).extend(
             self.rendered_frame.pointer_observers
                 [range.start.pointer_observers_index..range.end.pointer_observers_index]
@@ -5478,23 +5508,8 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
-        let snapped_bounds = self.snap_bounds(quad.bounds);
-        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
         let has_background = !quad.background.is_transparent();
-        let quad = Quad {
-            order: 0,
-            bounds: snapped_bounds,
-            content_mask: self.snapped_content_mask(),
-            background: quad.background.into(),
-            border_color: quad.border_color.into(),
-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
-            border_widths: snapped_border_widths,
-            border_style: quad.border_style,
-            border_dashed_length: quad.border_dashed_length,
-            border_dashed_gap: quad.border_dashed_gap,
-            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
-            padding: 0,
-        };
+        let quad = self.scene_quad(quad);
 
         if has_background {
             self.next_frame.scene.insert_primitive(quad);
@@ -5545,6 +5560,48 @@ impl Window {
                     ..quad
                 });
             }
+        }
+    }
+
+    /// Paints `quad` in whatever `fill` answers when it is drawn: now, and
+    /// each time the view holding it is replayed instead of painted
+    /// (P-LIVE-FILL). A change of the fill needs no view to draw again, only
+    /// a frame ([`Self::refresh_live_fills`]). Its own background and border
+    /// are not drawn.
+    pub fn paint_live_quad(
+        &mut self,
+        quad: PaintQuad,
+        fill: impl Fn() -> Option<Background> + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let quad = self.scene_quad(quad);
+        self.next_frame
+            .scene
+            .insert_live_quad(quad, crate::scene::LiveFill(Rc::new(fill)));
+    }
+
+    /// Asks for a frame that draws no view again: cached views replay, with
+    /// their live quads filled as they are then.
+    pub fn refresh_live_fills(&self) {
+        self.invalidator.set_dirty(true);
+    }
+
+    fn scene_quad(&self, quad: PaintQuad) -> Quad {
+        let snapped_bounds = self.snap_bounds(quad.bounds);
+        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
+        Quad {
+            order: 0,
+            bounds: snapped_bounds,
+            content_mask: self.snapped_content_mask(),
+            background: quad.background.into(),
+            border_color: quad.border_color.into(),
+            corner_radii: quad.corner_radii.scale(self.scale_factor()),
+            border_widths: snapped_border_widths,
+            border_style: quad.border_style,
+            border_dashed_length: quad.border_dashed_length,
+            border_dashed_gap: quad.border_dashed_gap,
+            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
+            padding: 0,
         }
     }
 

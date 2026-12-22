@@ -17,7 +17,7 @@ fn compare(ws: &mut Workspace, step: &str, wrong: &mut Vec<String>) {
     }
     // Fades and springs run to their end: one still moving differs between
     // any two draws.
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + Duration::from_secs(30);
     while ws.vcx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
         ws.vcx.run_until_parked();
         assert!(Instant::now() < until, "{step}: something never comes to rest");

@@ -1067,7 +1067,7 @@ fn capture_agent_states() {
                                 cx,
                             );
                             if timeline {
-                                view.capture_composition_tab_hover(name.contains("-hover"));
+                                view.capture_composition_tab_hover(name.contains("-hover"), window);
                             }
                             view
                         });

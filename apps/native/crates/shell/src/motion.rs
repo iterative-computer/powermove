@@ -89,6 +89,86 @@ impl<K: Copy + Eq + Hash> Hovers<K> {
     }
 }
 
+/// Hover washes a view paints as live fills
+/// ([`gpui::Window::paint_live_quad`]): each frame of one fills its quads
+/// again and draws no view, so a pointer crossing a panel costs the panel
+/// nothing.
+pub struct Washes<K>(Rc<RefCell<Washing<K>>>);
+struct Washing<K> {
+    hovers: Hovers<K>,
+    clock: Clock,
+    /// When the frames that step the washes last ran (a window that closed
+    /// or is covered runs no more of them).
+    stepped: Option<Instant>,
+}
+impl<K> Clone for Washes<K> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<K> Default for Washes<K> {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(Washing {
+            hovers: Hovers::default(),
+            clock: Clock::default(),
+            stepped: None,
+        })))
+    }
+}
+impl<K: Copy + Eq + Hash + 'static> Washes<K> {
+    /// [`Hovers::hover`], animated in `window`.
+    pub fn hover(&self, key: K, hovered: bool, t: &Tokens, window: &Window) {
+        let now = Instant::now();
+        let running = {
+            let mut w = self.0.borrow_mut();
+            w.hovers.hover(key, hovered, t);
+            let running = w
+                .stepped
+                .is_some_and(|at| now.saturating_duration_since(at).as_millis() < 250);
+            if !running {
+                w.clock.rest();
+                w.clock.tick(now);
+                w.stepped = Some(now);
+            }
+            running
+        };
+        if !running {
+            self.clone().step(window);
+        }
+    }
+    /// [`Hovers::set`], shown in the next frame.
+    pub fn set(&self, key: K, hovered: bool, window: &Window) {
+        self.0.borrow_mut().hovers.set(key, hovered);
+        window.refresh_live_fills();
+    }
+    /// [`Hovers::finish`]; the frame that scrolls shows it.
+    pub fn finish(&self) {
+        self.0.borrow_mut().hovers.finish();
+    }
+    pub fn current(&self) -> Option<K> {
+        self.0.borrow().hovers.current()
+    }
+    pub fn amount(&self, key: K) -> f32 {
+        self.0.borrow().hovers.amount(key)
+    }
+    fn step(self, window: &Window) {
+        window.on_next_frame(move |window, _| {
+            let moving = {
+                let mut w = self.0.borrow_mut();
+                let now = Instant::now();
+                let dt = w.clock.tick(now);
+                let moving = w.hovers.step(dt);
+                w.stepped = moving.then_some(now);
+                moving
+            };
+            window.refresh_live_fills();
+            if moving {
+                self.step(window);
+            }
+        });
+    }
+}
+
 /// A selection that slides between items (a segment, a tab): x, y, width,
 /// height, springing on `Preset::Layout` from wherever it is. `item` is the
 /// item it rests on or is heading for.

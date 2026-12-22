@@ -235,6 +235,13 @@ impl ScrollLayer {
                     clip_to(&mut primitive, &clip);
                     scene.insert_primitive(primitive);
                 }
+                PaintOperation::Live(quad, fill) => {
+                    let mut quad = *quad;
+                    shift_bounds(&mut quad.bounds, delta);
+                    shift_mask(&mut quad.content_mask, delta);
+                    quad.content_mask = intersect(&quad.content_mask, &clip);
+                    scene.insert_live_quad(quad, fill.clone());
+                }
                 PaintOperation::StartLayer(bounds) => {
                     let shifted = if zero_delta {
                         *bounds
