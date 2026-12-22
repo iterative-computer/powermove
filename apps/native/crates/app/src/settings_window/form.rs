@@ -3121,6 +3121,7 @@ impl Render<'_, '_> {
                 let mut trailing = Vec::new();
                 let mut wrap = false;
                 for child in node.children.iter().filter_map(|id| self.surface.node(*id)) {
+                    let picker = picker_in(self.surface, child);
                     match self::layout(child) {
                         "copy" => {
                             wrap = wrap_title(child).is_some();
@@ -3149,8 +3150,11 @@ impl Render<'_, '_> {
                                 title => title,
                             };
                         }
-                        // A visual picker runs the card's width under the title.
-                        _ if has_picker(self.surface, child) => footers.extend(self.node(child.id)),
+                        // A visual picker runs the card's width under the
+                        // title, out of the holder a trailing control has.
+                        _ if picker.is_some() => {
+                            footers.extend(picker.and_then(|id| self.node(id)))
+                        }
                         "nameButton" => leading = self.node(child.id),
                         "error" | "meter" | "chart" | "secondary" => {
                             footers.extend(self.node(child.id))
@@ -4102,14 +4106,15 @@ impl Controller {
     }
 }
 
-/// Whether `node` (a row's trailing part) holds a visual picker.
-fn has_picker(surface: &Surface, node: &Node) -> bool {
-    metadata(node)["picker"].is_string()
-        || node
-            .children
-            .iter()
-            .filter_map(|id| surface.node(*id))
-            .any(|child| has_picker(surface, child))
+/// The visual picker in `node` (a row's trailing part).
+fn picker_in(surface: &Surface, node: &Node) -> Option<pm_surface::Id> {
+    if metadata(node)["picker"].is_string() {
+        return Some(node.id);
+    }
+    node.children
+        .iter()
+        .filter_map(|id| surface.node(*id))
+        .find_map(|child| picker_in(surface, child))
 }
 
 define_class!(
@@ -4210,7 +4215,7 @@ impl HelpButton {
 
 /// ⓘ: a borderless button with the system's info symbol (AppKit draws it in
 /// a real control) that shows the row's explanation.
-fn help_button(mtm: objc2::MainThreadMarker, help: &str) -> Retained<NSButton> {
+pub(crate) fn help_button(mtm: objc2::MainThreadMarker, help: &str) -> Retained<NSButton> {
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str("info.circle"),
         Some(&NSString::from_str("More Info")),
@@ -4402,10 +4407,9 @@ impl Render<'_, '_> {
         let stack = NSStackView::new(mtm);
         stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
         stack.setAlignment(NSLayoutAttribute::Top);
-        // Every picker is one left-aligned grid: options in columns of one
-        // width (`settings.picker_column`), `space.lg` apart, the room left
-        // over after the last.
-        stack.setDistribution(NSStackViewDistribution::Fill);
+        // The options share the row's width in equal columns, each picture
+        // centred in its own: as much air on the left as on the right.
+        stack.setDistribution(NSStackViewDistribution::FillEqually);
         stack.setSpacing(space().lg as f64);
         stack.setEdgeInsets(NSEdgeInsets {
             top: space().sm as f64,
@@ -4445,15 +4449,10 @@ impl Render<'_, '_> {
             button.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioButtonRole }));
             button.setAccessibilityLabel(Some(&NSString::from_str(&name)));
             stack.addArrangedSubview(&button);
-            button
-                .widthAnchor()
-                .constraintEqualToConstant(st().picker_column as f64)
-                .setActive(true);
             buttons.push(button);
             options.push(option.to_owned());
             names.push(name);
         }
-        stack.addArrangedSubview(&flexible_space(mtm));
         if let Some(cx) = self.cx.as_deref_mut() {
             forward(rx, cx);
         }

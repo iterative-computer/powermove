@@ -91,10 +91,10 @@ fn assert_fails(task: &str, a: Value, dir: &Path, what: &str) {
     );
 }
 
-/// Marker List as the panel shows it, as both heads read it: the old probe
+/// Layer Starts as the panel shows it, as both heads read it: the old probe
 /// (seek 0, click Drop) and one probe per row and per click.
-fn marker_list(times: [&str; 3], jumps: [f64; 3]) -> Value {
-    let doc = fixture("markers.pmv");
+fn layer_starts(times: [&str; 3], jumps: [f64; 3]) -> Value {
+    let doc = fixture("layer-starts.pmv");
     let names = ["Intro", "Drop", "Outro"];
     let mut rows: Vec<String> = names
         .iter()
@@ -123,25 +123,25 @@ fn marker_list(times: [&str; 3], jumps: [f64; 3]) -> Value {
 }
 
 #[test]
-fn recheck_marker_list_with_intro_and_outro_times_swapped_fails() {
+fn recheck_layer_starts_with_intro_and_outro_times_swapped_fails() {
     let t = tempfile::tempdir().unwrap();
-    let task = "panel-marker-list";
+    let task = "panel-layer-starts";
     assert_passes(
         task,
-        marker_list(["0:00.0", "0:02.5", "0:05.0"], [0.0, 2.5, 5.0]),
+        layer_starts(["0:00.0", "0:02.5", "0:05.0"], [0.0, 2.5, 5.0]),
         t.path(),
     );
     // Sol: Intro and Outro show each other's times; Drop jumps correctly.
     assert_fails(
         task,
-        marker_list(["0:05.0", "0:02.5", "0:00.0"], [0.0, 2.5, 5.0]),
+        layer_starts(["0:05.0", "0:02.5", "0:00.0"], [0.0, 2.5, 5.0]),
         t.path(),
         "swapped Intro and Outro times",
     );
     // Every row is exercised: only Drop's click jumps.
     assert_fails(
         task,
-        marker_list(["0:00.0", "0:02.5", "0:05.0"], [4.0, 2.5, 0.0]),
+        layer_starts(["0:00.0", "0:02.5", "0:05.0"], [4.0, 2.5, 0.0]),
         t.path(),
         "only Drop jumps",
     );
@@ -256,18 +256,9 @@ fn png(dir: &Path, name: &str, rgb: [u8; 3]) -> String {
 }
 
 /// Beat flash: taps at 2 s and 4 s. `follows_playhead` false: Tap always
-/// drops its marker and flash at 2 s.
+/// flashes at 2 s.
 fn beat_flash(dir: &Path, follows_playhead: bool) -> Value {
-    let with = |ts: &[f64]| {
-        let mut d = fixture("promo.pmv");
-        d["proj"]["markers"] = json!(
-            ts.iter()
-                .enumerate()
-                .map(|(i, t)| json!({"id": format!("m{i}"), "t": t, "name": "Beat"}))
-                .collect::<Vec<_>>()
-        );
-        d
-    };
+    let doc = fixture("promo.pmv");
     let grey = [110, 110, 110];
     let mut n = 0;
     let mut frames = |at: f64, flash: f64| {
@@ -289,13 +280,13 @@ fn beat_flash(dir: &Path, follows_playhead: bool) -> Value {
     let obs = json!({
         "panel": "tool.panel", "opened": true,
         "text": ["Tap"], "steps": ["ok", "ok"],
-        "project_before": with(&[]), "project_after": with(&[2.0]),
+        "project_before": doc, "project_after": doc,
         "baseline_frames": b1, "frames": a1,
         "probes": [
-            {"steps": ["ok", "ok"], "project_before": with(&[]), "project_after": with(&[2.0]),
+            {"steps": ["ok", "ok"], "project_before": doc, "project_after": doc,
              "baseline_frames": b1, "frames": a1},
-            {"steps": ["ok", "ok"], "project_before": with(&[2.0]),
-             "project_after": with(&[2.0, if follows_playhead { 4.0 } else { 2.0001 }]),
+            {"steps": ["ok", "ok"], "project_before": doc,
+             "project_after": doc,
              "baseline_frames": b2, "frames": a2}
         ]
     });

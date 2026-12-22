@@ -372,19 +372,6 @@ pub fn work() -> Check {
     f.verify_saved()?;
     Ok(())
 }
-pub fn markers() -> Check {
-    let mut f = Fixture::new()?;
-    f.edit(json!([{"type":"add_marker","time":1.0,"name":"Synthetic beat"}]))?;
-    let marker = f.document()?["markers"][0].clone();
-    assert_eq!(marker["t"], 1);
-    assert!(marker["id"].is_string());
-    f.verify_saved()?;
-    f.edit(json!([{"type":"remove_marker","index":0}]))?;
-    assert_eq!(f.document()?["markers"], json!([]));
-    f.call("rollback_changes", json!({}))?;
-    assert_eq!(f.document()?["markers"], json!([]));
-    Ok(())
-}
 pub fn strips() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;

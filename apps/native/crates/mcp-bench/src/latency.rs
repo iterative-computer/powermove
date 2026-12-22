@@ -116,8 +116,8 @@ return { count: st.layerCount, revision: st.revision };
         "const t = await pm.text.add('Burst Title', { size: 48 }); return t;",
         "const s = await pm.layers.add('shape', { name: 'Burst Shape', content: { shape: 'rect', w: 120, h: 60 } }); return s;",
         "const ls = await pm.layers.list(); await pm.keyframes.set(ls[0].id, 'opacity', [{ time: 0, value: 0 }, { time: 1, value: 100 }]); return ls.length;",
-        "await pm.markers.add(1.5, 'Beat'); return (await pm.markers.list()).length;",
-        "const st = await pm.project.state(); return { layers: st.layerCount, markers: st.markers.length };",
+        "const [l] = await pm.layers.list(); await pm.properties.set(l.id, 'opacity', 80); return l.id;",
+        "const st = await pm.project.state(); return { layers: st.layerCount, revision: st.revision };",
         "const ls = await pm.layers.list(); await pm.layers.remove(ls.map((l) => l.id)); return (await pm.project.state()).layerCount;",
     ];
     let burst_start = Instant::now();

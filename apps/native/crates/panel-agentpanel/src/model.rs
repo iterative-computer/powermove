@@ -370,7 +370,12 @@ impl Session {
                 Some(json!({
                     "id": id,
                     "text": row.value["text"].as_str().unwrap_or_default(),
-                    "attachments": row.value["attachments"].as_array().map_or(0, Vec::len),
+                    "attachments": row.value["attachments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(crate::v4::attachment_card)
+                        .collect::<Vec<_>>(),
                     "editing": self.editing.as_deref() == Some(id.as_str()),
                 }))
             })
@@ -2862,7 +2867,7 @@ impl Panel {
     pub fn inspect(&self, thread: &str) -> Result<Value> {
         let s = self.session(thread)?;
         Ok(
-            json!({"projectId":self.project,"threadId":thread,"phase":format!("{:?}",s.phase).to_lowercase(),"runId":s.run.as_ref().map(|r|&r.id),"messageCount":s.conversation.len(),"liveRowCount":s.trace.rows.len(),"backgroundRuns":self.background_runs(),"sendable":s.draft.sendable(),"composerDisabled":s.composer_disabled(),"applying":s.applying,"archiving":s.archiving,"stopError":s.stop_error,"saveError":self.save_error,"attachments":s.draft.attachments().map(|a|json!({"id":a.id(),"name":a.name(),"type":a.record()["type"],"payloadAvailable":a.payload_available(),"thumbnail":a.record()["thumbnail"],"duration":a.record()["duration"],"screenPick":a.record()["screenPick"],"caption":a.record()["caption"]})).collect::<Vec<_>>()}),
+            json!({"projectId":self.project,"threadId":thread,"phase":format!("{:?}",s.phase).to_lowercase(),"runId":s.run.as_ref().map(|r|&r.id),"messageCount":s.conversation.len(),"liveRowCount":s.trace.rows.len(),"backgroundRuns":self.background_runs(),"sendable":s.draft.sendable(),"composerDisabled":s.composer_disabled(),"applying":s.applying,"archiving":s.archiving,"stopError":s.stop_error,"saveError":self.save_error,"attachments":s.draft.attachments().map(|a|json!({"id":a.id(),"name":a.name(),"type":a.record()["type"],"payloadAvailable":a.payload_available(),"thumbnail":a.record()["thumbnail"],"duration":a.record()["duration"],"screenPick":a.record()["screenPick"],"caption":a.record()["caption"],"width":a.record()["width"],"height":a.record()["height"]})).collect::<Vec<_>>()}),
         )
     }
     /// Source: spatial.ts:710–727, threads.ts:100–108. An old asynchronous title

@@ -376,4 +376,4 @@ Rows after the frozen table, in `apps/native/crates/shell/data/keymap.json` (ids
 
 Pointer: Option-drag on a clip (timeline) or a layer (viewer) leaves it and moves a copy. In Tracks mode Slide is Option-Shift-drag.
 
-More native rows (same file): `*`, `shift+8`, `ctrl+8` → `timeline.addMarker`; `=` / `-` → `timeline.zoomIn` / `timeline.zoomOut` (repeat); `\` → `timeline.fit`; `cmd+alt+h` → `timeline.toggleHold` (priority 90: with no keyframe selected it stays Hide Others); `'` → `viewer.safeAreas`; `cmd+;` → `viewer.guides`.
+More native rows (same file): `=` / `-` → `timeline.zoomIn` / `timeline.zoomOut` (repeat); `\` → `timeline.fit`; `cmd+alt+h` → `timeline.toggleHold` (priority 90: with no keyframe selected it stays Hide Others); `'` → `viewer.safeAreas`; `cmd+;` → `viewer.guides`.

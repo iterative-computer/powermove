@@ -33,7 +33,7 @@ pub const SNAPPING_SETTING: &str = "timelineSnapping";
 pub use interaction::*;
 pub use marquee::*;
 pub use reveal::{Disclosure, PropertyFacts, RevealState, RevealTarget};
-pub use snapshot::{Channel, Key, Layer, Marker, Row, RowId, TimelineIndex, Transition, Window};
+pub use snapshot::{Channel, Key, Layer, Row, RowId, TimelineIndex, Transition, Window};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

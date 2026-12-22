@@ -2284,36 +2284,6 @@
     "loose": false
   },
   {
-    "id": "native.addMarker",
-    "chord": "*",
-    "command": "timeline.addMarker",
-    "args": [],
-    "priority": 100,
-    "in_fields": false,
-    "repeat": false,
-    "loose": false
-  },
-  {
-    "id": "native.addMarker.shift",
-    "chord": "shift+8",
-    "command": "timeline.addMarker",
-    "args": [],
-    "priority": 100,
-    "in_fields": false,
-    "repeat": false,
-    "loose": false
-  },
-  {
-    "id": "native.addMarker.ctrl",
-    "chord": "ctrl+8",
-    "command": "timeline.addMarker",
-    "args": [],
-    "priority": 100,
-    "in_fields": false,
-    "repeat": false,
-    "loose": false
-  },
-  {
     "id": "native.timelineZoomIn",
     "chord": "=",
     "command": "timeline.zoomIn",

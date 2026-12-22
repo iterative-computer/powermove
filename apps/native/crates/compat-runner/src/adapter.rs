@@ -1331,13 +1331,13 @@ mod tests {
         let write = request(
             3,
             "document.directWrite",
-            json!({"ops":[{"path":["markers"],"exists":true,"value":[{"id":"synthetic-marker","t":0,"name":"Synthetic"}]}]}),
+            json!({"ops":[{"path":["work"],"exists":true,"value":[0,1]}]}),
         );
         let reply = adapter.call(&write, 0.).unwrap();
         assert!(reply["publication"].get("document").is_none());
         assert_eq!(
             reply["publication"]["ops"][0]["path"],
-            json!(["markers"]),
+            json!(["work"]),
             "stored comps path maps back to the realized field"
         );
         assert_eq!(adapter.call(&write, 0.).unwrap(), reply);
@@ -1351,7 +1351,7 @@ mod tests {
             .call(&request(5, "history.undo", json!({})), 0.)
             .unwrap();
         assert_eq!(undo["value"], true);
-        assert_eq!(undo["publication"]["ops"][0]["path"], json!(["markers"]));
+        assert_eq!(undo["publication"]["ops"][0]["path"], json!(["work"]));
         drop(adapter);
         actor.shutdown();
     }
@@ -1361,8 +1361,8 @@ mod tests {
         let begin = |txid| request(txid, "edit.mutateBegin", json!({"label":"Synthetic"}));
         let lease = adapter.call(&begin(1), 0.).unwrap()["value"]["data"]["lease"].clone();
         assert!(lease.is_u64(), "the edit's lease: {lease}");
-        let marker = json!({"lease":lease,"ops":[{"path":["markers"],"exists":true,"value":[{"id":"synthetic-marker","t":0,"name":"Synthetic"}]}],"label":"Synthetic"});
-        let finish = request(2, "edit.mutateFinish", marker);
+        let edit = json!({"lease":lease,"ops":[{"path":["work"],"exists":true,"value":[0,1]}],"label":"Synthetic"});
+        let finish = request(2, "edit.mutateFinish", edit);
         let reply = adapter.call(&finish, 0.).unwrap();
         assert_eq!(reply["value"]["ok"], true);
         // The retry is the stored reply, not a second commit.
@@ -1379,7 +1379,7 @@ mod tests {
             .unwrap();
         assert_eq!(undo["value"], true);
         let lease = adapter.call(&begin(5), 0.).unwrap()["value"]["data"]["lease"].clone();
-        let bad = json!({"lease":lease,"ops":[{"path":["markers",0,"t"],"exists":true,"value":1}]});
+        let bad = json!({"lease":lease,"ops":[{"path":["layers",0,"from"],"exists":true,"value":1}]});
         let reply = adapter
             .call(&request(6, "edit.mutateFinish", bad.clone()), 0.)
             .unwrap();

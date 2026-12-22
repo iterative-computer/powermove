@@ -93,7 +93,6 @@ export function placeChanges(list: Entry[], s: Snapshot): Map<string, Placed[]> 
   };
   for (const e of list) {
     if (isPrompt(e)) flush();
-    if (e.kind === "working") continue;
     runs.push(...entryRuns(e));
     last = e.key;
   }
