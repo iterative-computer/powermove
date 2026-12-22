@@ -2856,6 +2856,17 @@ impl Controller {
             if !BUILTIN_PANELS.iter().any(|panel| panel.id == id) {
                 view.update(cx, |v, _| v.inset_body = true);
             }
+            if id == "agent" {
+                cx.subscribe(&view, |c, _, go: &crate::v4_view::GoTo, cx| {
+                    let fps = c.rate.to_f64();
+                    if let Some(seconds) = crate::v4_compile::moment_seconds(&go.0, fps) {
+                        c.end_cut_preview();
+                        c.seek(seconds);
+                        c.tick_builtins(cx);
+                    }
+                })
+                .detach();
+            }
             if id == "timeline" {
                 outline.bind(view.downgrade());
                 if let Some(timeline) = &self.builtins.timeline {

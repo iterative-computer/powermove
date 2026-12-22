@@ -588,7 +588,23 @@ fn source_mesh(source: pm_model::Value) -> Result<Mesh, String> {
     let pm_model::Value::Object(map) = source else {
         return Err("Invalid Studio source".into());
     };
-    Ok(convert_mesh(&pm_render::scene3d::model::source_of(&map)?.geometry()))
+    let mut mesh = convert_mesh(&pm_render::scene3d::model::source_of(&map)?.geometry());
+    // Linear RGB is part of the immutable source and shares its cache lifetime.
+    if let Some(pm_model::Value::Object(inline)) = map.get("mesh")
+        && let Some(pm_model::Value::Array(rgb)) = inline.get("colors")
+    {
+        if rgb.len() != mesh.positions.len() * 3 {
+            return Err("Expected one RGB triple per Studio vertex".into());
+        }
+        let component = |v: &pm_model::Value| match v {
+            pm_model::Value::Number(c) if (0.0..=1.0).contains(c) => Ok(*c as f32),
+            _ => Err("Invalid Studio vertex color"),
+        };
+        for c in rgb.chunks_exact(3) {
+            mesh.colors.push(v3(component(&c[0])?, component(&c[1])?, component(&c[2])?));
+        }
+    }
+    Ok(mesh)
 }
 impl pm_studio3d_engine::compositor::Source for DocumentSource {
     fn final_render_scale(&self,_request:&SceneRequest)->Result<f32,String>{Ok(self.export_render_scale)}
@@ -1503,7 +1519,8 @@ mod immutable_mesh_cache_tests {
 
         let mut comp = json!({"id":"test","w":640,"h":360,"fps":30,"dur":3,"layers":[]});
         let source = json!({"mesh":{
-            "positions":[0,0,0,1,0,0,0,1,0], "indices":[0,1,2]
+            "positions":[0,0,0,1,0,0,0,1,0], "indices":[0,1,2],
+            "colors":[1,0,0,0,0.5,0,0,0,1]
         }});
         let mut layers = vec![];
         for id in ["leaf", "twin"] {
@@ -1528,6 +1545,8 @@ mod immutable_mesh_cache_tests {
         let direct = document.mesh(&source).unwrap();
         assert_eq!(meshes[0].positions, direct.positions);
         assert_eq!(meshes[0].normals, direct.normals);
+        assert_eq!(meshes[0].colors, vec![v3(1., 0., 0.), v3(0., 0.5, 0.), v3(0., 0., 1.)]);
+        assert_eq!(meshes[0].colors, direct.colors);
     }
 
     #[test]
