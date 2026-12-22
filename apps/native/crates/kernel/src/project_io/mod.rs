@@ -76,8 +76,8 @@ pub const ENVELOPE_VERSION: &str = "1.0.0";
 pub enum MediaSource {
     /// A range of a project file we opened or saved. Copied into the new
     /// file and checksum verified; never held in memory. `file` is the
-    /// version the range belongs to and is re-checked before reading, so a
-    /// replaced source is an error, never silent corruption.
+    /// version the range belongs to. PMV4 ranges have their own digest,
+    /// while older ranges require proof of the whole container.
     Embedded {
         file: Arc<FileVersion>,
         offset: u64,
@@ -119,36 +119,10 @@ impl MediaEntry {
     }
 
     /// Stream this read capability to a new private cache file. Never writes a
-    /// source project or creates a source-side lock. Checks version and digest.
-    /// The version check is the save path's: the container was hashed at open,
-    /// and identity, size, mtime and ctime rehash it only when it changed, so a
-    /// project with many items is never hashed once per item (a 285 MB PMV3
-    /// file sat on Opening for minutes). An item's own digest proves its bytes.
+    /// source project or creates a source-side lock. Use the same verified
+    /// reads as Save As, including when retaining an original for Undo.
     pub fn copy_to(&self, destination: &Path) -> Result<(), ProjectIoError> {
-        use std::io::{Read, Seek, SeekFrom, Write};
-        let mut input: Box<dyn Read> = match &self.source {
-            MediaSource::Memory(bytes) => Box::new(std::io::Cursor::new(bytes.clone())),
-            MediaSource::File { path, length, .. } => {
-                let file = File::open(path).map_err(|e| io_err(path, e))?;
-                if file.metadata().map_err(|e| io_err(path, e))?.len() != *length {
-                    return Err(ProjectIoError::Invalid("Media source changed".into()));
-                }
-                Box::new(file.take(*length))
-            }
-            MediaSource::Embedded {
-                file,
-                offset,
-                length,
-                ..
-            } => {
-                file.check(false)?;
-                let mut input = File::open(&file.path).map_err(|e| io_err(&file.path, e))?;
-                input
-                    .seek(SeekFrom::Start(*offset))
-                    .map_err(|e| io_err(&file.path, e))?;
-                Box::new(input.take(*length))
-            }
-        };
+        use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -159,41 +133,14 @@ impl MediaEntry {
         let mut output = options
             .open(destination)
             .map_err(|e| io_err(destination, e))?;
-        let result = (|| {
-            let mut total = 0;
-            let mut digest = Sha256::new();
-            let mut buffer = vec![0; 1 << 20];
-            loop {
-                let n = input
-                    .read(&mut buffer)
-                    .map_err(|e| io_err(destination, e))?;
-                if n == 0 {
-                    break;
-                }
-                output
-                    .write_all(&buffer[..n])
-                    .map_err(|e| io_err(destination, e))?;
-                digest.update(&buffer[..n]);
-                total += n as u64;
-            }
-            let hash = match &self.source {
-                MediaSource::Embedded { sha256, .. } | MediaSource::File { sha256, .. } => {
-                    sha256.as_deref()
-                }
-                _ => None,
-            };
-            if total != self.length()
-                || hash.is_some_and(|hash| hash != durable::hex(&digest.finalize()))
-            {
-                return Err(ProjectIoError::Invalid(
-                    "Media source length or checksum changed".into(),
-                ));
-            }
-            if let MediaSource::Embedded { file, .. } = &self.source {
-                file.check(false)?;
-            }
-            output.sync_all().map_err(|e| io_err(destination, e))
-        })();
+        let mut buffer = vec![0; 1 << 20];
+        let result = save::write_media(
+            self,
+            |bytes| output.write_all(bytes),
+            &mut buffer,
+            destination,
+        )
+        .and_then(|_| output.sync_all().map_err(|e| io_err(destination, e)));
         drop(output);
         if result.is_err() {
             let _ = std::fs::remove_file(destination);

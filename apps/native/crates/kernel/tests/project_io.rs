@@ -406,6 +406,80 @@ fn a_file_changed_on_disk_is_never_overwritten() {
     ));
 }
 
+/// A sync client updates the displaced file while the save is hashing
+/// it. Its size and modification date alone cannot tell us what happened.
+#[test]
+fn a_metadata_race_after_publication_needs_a_stable_read_of_the_previous_bytes() {
+    use pm_kernel::project_io::{PublishHooks, watch_whole_reads};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    };
+
+    for no_exchange in [false, true] {
+        for change in ["metadata", "bytes", "unstable"] {
+            let dir = TempDir::new("judge-sync");
+            let (path, mut store) = edited_copy(&dir);
+            let previous = read(&path);
+            let installed = Arc::new(AtomicBool::new(false));
+            let armed = installed.clone();
+            let count = Arc::new(AtomicUsize::new(0));
+            let reads = count.clone();
+            let _guard = watch_whole_reads(
+                &dir.0,
+                Arc::new(move |file| {
+                    if !installed.load(SeqCst)
+                        || !matches!(
+                            file.extension().and_then(|e| e.to_str()),
+                            Some("tmp" | "aside")
+                        )
+                    {
+                        return;
+                    }
+                    if reads.fetch_add(1, SeqCst) != 0 && change != "unstable" {
+                        return;
+                    }
+                    let original = file.metadata().unwrap().modified().unwrap();
+                    let writer = std::fs::File::options().write(true).open(file).unwrap();
+                    if change == "bytes" {
+                        use std::io::Write;
+                        (&writer).write_all(b"X").unwrap();
+                        writer.set_modified(original).unwrap();
+                    } else {
+                        writer
+                            .set_modified(original - std::time::Duration::from_secs(2))
+                            .unwrap();
+                    }
+                }),
+            );
+            let options = SaveOptions {
+                hooks: PublishHooks {
+                    no_exchange,
+                    after_exchange: Some(Arc::new(move |_| armed.store(true, SeqCst))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let receipt = run_save(&mut store, SaveTarget::InPlace, options).unwrap();
+            let minimum_reads = if change == "bytes" { 1 } else { 2 };
+            assert!(count.load(SeqCst) >= minimum_reads, "{change}");
+            assert_eq!(opacity_of(&open_store(&path), "a"), Some(25.0));
+            if change == "metadata" {
+                assert_eq!(receipt.displaced, None, "no_exchange={no_exchange}");
+            } else {
+                let mut expected = previous;
+                if change == "bytes" {
+                    expected[0] = b'X';
+                }
+                assert_eq!(
+                    read(&receipt.displaced.expect("keep unproven version")),
+                    expected
+                );
+            }
+        }
+    }
+}
+
 /// A v1 project whose export frame rate nobody chose (30, from when it was
 /// created; its composition is 24 fps): the Export sheet opens it on 24 by
 /// reading alone, so a project nobody exports from at another rate saves
