@@ -1057,6 +1057,12 @@ struct Shared {
     /// How each of them ended, in order.
     #[cfg(test)]
     settle_ends: Mutex<Vec<&'static str>>,
+    /// Test hook: runs before the next frame drawn ahead (one that takes long).
+    #[cfg(test)]
+    ahead_hold: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The ready frames shown while another was drawn ahead.
+    #[cfg(test)]
+    shown_ready: Mutex<Vec<Ticks>>,
     /// Test hook: runs on the settling thread before the next settled
     /// picture prepares anything (an original that takes long to decode).
     #[cfg(test)]
@@ -2076,6 +2082,10 @@ impl EngineService {
             #[cfg(test)]
             settle_ends: Mutex::new(Vec::new()),
             #[cfg(test)]
+            ahead_hold: Mutex::new(None),
+            #[cfg(test)]
+            shown_ready: Mutex::new(Vec::new()),
+            #[cfg(test)]
             settle_hold: Mutex::new(None),
             #[cfg(test)]
             lose_device: Default::default(),
@@ -2498,18 +2508,194 @@ impl Runtime {
     /// work: for a drawable (the display's pace) and, on the GPU, for the
     /// frame before.
     fn judge_play(&mut self, t: &trace::Trace, scale: f64) {
+        // Not said yet (its handler can run after the present's).
+        let Some(gpu_ms) = t.render_gpu_ms else {
+            return;
+        };
         let cpu = t.commit - t.worker_start - (t.drawable_acquired - t.drawable_asked);
         let cost = policy::PlayCost {
             cpu_ms: cpu * 1000.,
-            gpu_ms: t.render_gpu_ms,
+            gpu_ms,
         };
         self.auto
             .record_play(cost, self.content_frame * 1000., scale, t.completed);
     }
 }
-/// Draws the playing frame `spec` ahead of its turn into the output cache.
+/// When a frame drawn ahead is shown.
+struct Turn {
+    time: Ticks,
+    scale: f64,
+    /// The refresh it is for, and when to ask for it.
+    due: f64,
+    at: f64,
+    plan: present::Plan,
+    audio_host: Option<f64>,
+}
+/// The frames ready while another is drawn ahead, and how they are shown.
+struct Coming {
+    turns: Vec<Turn>,
+    moves: u64,
+    layer: Option<metal::MetalLayer>,
+    overlays: OverlayGeometry,
+    camera_motion: bool,
+    pipeline: trace::Pipeline,
+    read: render::Readback,
+    count_work: bool,
+}
+/// Frames submitted for one display at most, the one it shows included.
+const MOST_FLIGHTS: usize = 3;
+/// Shows ready frames at their turns while the worker draws another ahead,
+/// however long that takes, until `stop` or a command to their viewer.
+fn show_ready(
+    shared: &Arc<Shared>,
+    id: u64,
+    stamp: Stamp,
+    turns: Vec<(Turn, render::Present)>,
+    mut flying: Vec<(Arc<Mutex<trace::Trace>>, bool)>,
+    interrupt: &pm_render::media::Interrupt,
+    stop: &(Mutex<bool>, std::sync::Condvar),
+) -> Vec<(Turn, render::Submission)> {
+    qos::set_interactive_qos();
+    let mut shown = Vec::new();
+    for (turn, present) in turns {
+        let mut stopped = stop.0.lock().unwrap();
+        loop {
+            if *stopped {
+                return shown;
+            }
+            let now = trace::now();
+            flying.retain(|(trace, layer)| {
+                let t = trace.lock().unwrap();
+                t.completed == 0. || (*layer && t.display.is_none() && now - t.commit < 0.25)
+            });
+            if now >= turn.at && flying.len() < MOST_FLIGHTS {
+                break;
+            }
+            let wait = Duration::from_secs_f64((turn.at - now).clamp(0.001, 1.));
+            stopped = stop.1.wait_timeout(stopped, wait).unwrap().0;
+        }
+        drop(stopped);
+        present.trace.lock().unwrap().worker_start = trace::now();
+        let Some(submission) = objc2::rc::autoreleasepool(|_| present.encode(&mut None)) else {
+            return shown;
+        };
+        let state = shared.state.lock().unwrap();
+        let current = state
+            .views
+            .get(&id)
+            .is_some_and(|v| v.stamp == stamp && v.commands.is_empty() && !v.hidden && !v.capture);
+        if !current || interrupt.0.load(std::sync::atomic::Ordering::Acquire) != interrupt.1 {
+            return shown;
+        }
+        submission.submit_notifying(Some(turn.plan.requested), Some(waker(shared)));
+        #[cfg(test)]
+        shared.shown_ready.lock().unwrap().push(turn.time);
+        drop(state);
+        flying.push((submission.trace.clone(), submission.drawable.is_some()));
+        shown.push((turn, submission));
+    }
+    shown
+}
+/// Wakes the worker (from a Metal callback). Bounded tokens cannot lose a
+/// wake; callbacks never acquire the service state lock.
+fn waker(shared: &Arc<Shared>) -> Arc<dyn Fn() + Send + Sync> {
+    let service = Arc::downgrade(shared);
+    Arc::new(move || {
+        if let Some(shared) = service.upgrade() {
+            shared.wake.try_send(()).ok();
+        }
+    })
+}
+/// Draws the playing frame `spec` ahead of its turn into the output cache,
+/// while the ready ones before it are shown at theirs.
 #[allow(clippy::too_many_arguments)]
 fn draw_ahead(
+    engine: &mut render::Engine,
+    shared: &Arc<Shared>,
+    r: &mut Runtime,
+    flights: &mut VecDeque<Flight>,
+    id: u64,
+    stamp: Stamp,
+    scene: &Scene,
+    spec: FrameSpec,
+    trace: Arc<Mutex<trace::Trace>>,
+    interrupt: pm_render::media::Interrupt,
+    coming: Coming,
+) -> Option<AheadFlight> {
+    // One rendered on disk is read at its turn, not drawn.
+    if shared.disk.rendered(scene, spec.time) {
+        r.ready.unready = Some(spec.time);
+        return None;
+    }
+    let spec_at = |turn: &Turn| FrameSpec {
+        time: turn.time,
+        scale: turn.scale,
+        ..spec
+    };
+    let mut turns = Vec::new();
+    for turn in coming.turns {
+        let trace = Arc::new(Mutex::new(trace::Trace {
+            target: turn.due,
+            requested: turn.plan.requested,
+            predicted: turn.plan.shown,
+            count_work: coming.count_work,
+            ..Default::default()
+        }));
+        let layer = coming.layer.as_ref();
+        let Some(present) = engine.present_ahead(
+            scene,
+            &spec_at(&turn),
+            layer,
+            &coming.overlays,
+            coming.read,
+            trace,
+        ) else {
+            break;
+        };
+        turns.push((turn, present));
+    }
+    let flying = flights
+        .iter()
+        .map(|f| (f.submission.trace.clone(), f.submission.drawable.is_some()))
+        .collect();
+    let stop = (Mutex::new(false), std::sync::Condvar::new());
+    let (drawn, shown) = std::thread::scope(|scope| {
+        let showing = (!turns.is_empty()).then(|| {
+            scope.spawn(|| show_ready(shared, id, stamp, turns, flying, &interrupt, &stop))
+        });
+        let drawn = draw_one_ahead(engine, shared, r, id, stamp, scene, spec, trace, &interrupt);
+        *stop.0.lock().unwrap() = true;
+        stop.1.notify_all();
+        let shown = showing.map(|thread| thread.join().unwrap_or_default());
+        (drawn, shown.unwrap_or_default())
+    });
+    for (turn, submission) in shown {
+        engine.shown(&submission.surface);
+        r.last = Some((stamp, turn.time));
+        r.next = turn.due + r.interval;
+        let spec = spec_at(&turn);
+        flights.push_back(Flight {
+            id,
+            stamp,
+            moves: coming.moves,
+            spec,
+            camera_motion: coming.camera_motion,
+            settled: spec.final_picture(scene),
+            submission,
+            gpu_done: false,
+            drag_bytes: None,
+            input: None,
+            audio_host: turn.audio_host,
+            pipeline: coming.pipeline,
+            played: shared.disk.frame_id(scene, turn.time),
+            late_layers: 0,
+            picture_only: true,
+        });
+    }
+    drawn
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_one_ahead(
     engine: &mut render::Engine,
     shared: &Arc<Shared>,
     r: &mut Runtime,
@@ -2518,15 +2704,14 @@ fn draw_ahead(
     scene: &Scene,
     spec: FrameSpec,
     trace: Arc<Mutex<trace::Trace>>,
-    interrupt: pm_render::media::Interrupt,
+    interrupt: &pm_render::media::Interrupt,
 ) -> Option<AheadFlight> {
-    // One rendered on disk is read at its turn, not drawn.
-    if shared.disk.rendered(scene, spec.time) {
-        r.ready.unready = Some(spec.time);
-        return None;
+    #[cfg(test)]
+    if let Some(hold) = shared.ahead_hold.lock().unwrap().take() {
+        hold();
     }
     engine.set_playback_interrupt(Some(interrupt.clone()));
-    MATERIAL_PLAYBACK.replace(Some(interrupt));
+    MATERIAL_PLAYBACK.replace(Some(interrupt.clone()));
     let overlays = OverlayGeometry::default();
     let frame = engine.frame(scene, spec, None, &overlays, render::Readback::Ahead, trace);
     MATERIAL_PLAYBACK.replace(None);
@@ -2565,15 +2750,7 @@ fn draw_ahead(
     } else if r.ready.stamp == Some(stamp) {
         r.ready.frames.push_back((spec.time, spec.scale));
     }
-    let service = Arc::downgrade(shared);
-    submission.submit_notifying(
-        None,
-        Some(Arc::new(move || {
-            if let Some(shared) = service.upgrade() {
-                shared.wake.try_send(()).ok();
-            }
-        })),
-    );
+    submission.submit_notifying(None, Some(waker(shared)));
     if !render::large_scene(scene) {
         ask_ahead(engine, &shared.disk, scene, spec, Some(r.transport.rate()));
     }
@@ -2826,7 +3003,7 @@ fn has_render_slot(
     playing: bool,
     next_drag_bytes: Option<u64>,
 ) -> bool {
-    if flights.len() >= 3 {
+    if flights.len() >= MOST_FLIGHTS {
         return false;
     }
     if playing {
@@ -2898,6 +3075,8 @@ struct Work {
     frame_ticks: i64,
     /// A playing frame drawn before its turn: kept, not presented.
     ahead: bool,
+    /// Meanwhile, the turns of the ready ones.
+    turns: Vec<Turn>,
 }
 /// How much of a frame's budget a video may wait for its exact frame.
 const DECODE_SHARE: f64 = 0.35;
@@ -3581,7 +3760,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             "stand_ins": f.submission.stand_ins, "late_layers": f.late_layers,
                             "source_stand_ins": t.source_stand_ins,
                             "skipped_targets": v.status.skipped_targets, "held_frames": v.status.held_frames,
-                            "render_gpu_ms": (t.render_submitted > 0.).then_some(t.render_gpu_ms),
+                            "render_gpu_ms": t.render_gpu_ms,
                             "render_size": f.spec.render_size(),
                             "drawable_size": [f.submission.width, f.submission.height],
                             "picture": traced_picture
@@ -4372,6 +4551,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if now < r.not_before || !(turn || playing) {
                 continue;
             }
+            let mut turns = Vec::new();
             let (plan, time) = if turn {
                 let plan = due.map(|due| playing_picture(r, &sample, due, now, legacy));
                 let (plan, time) = plan.map_or_else(
@@ -4408,9 +4588,27 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 let refreshes = ((depth + 1) as f64 * (frame / interval).max(1.)).ceil() as u32;
                 for k in 0..refreshes {
                     let due = due.unwrap_or(now) + f64::from(k) * interval;
-                    let (_, time) = playing_picture(r, &sample, due, now, legacy);
+                    let (plan, time) = playing_picture(r, &sample, due, now, legacy);
                     if r.last != Some((v.stamp, time)) && !coming.contains(&time) {
                         coming.push(time);
+                        // Those ready show meanwhile. A host that draws the
+                        // overlays of each frame does so on the worker.
+                        if let Some(scale) = r.ready.scale(v.stamp, time)
+                            && v.overlay_time.is_none()
+                            && v.locked_provider.is_none()
+                        {
+                            turns.push(Turn {
+                                time,
+                                scale,
+                                due,
+                                at: due - r.ahead * interval,
+                                plan,
+                                audio_host: r
+                                    .transport
+                                    .audio_host_for(time, (plan.shown * 1e6) as i64)
+                                    .map(|t| t / 1e6),
+                            });
+                        }
                     }
                 }
                 let Some(time) = r.ready.next(v.stamp, &coming, depth) else {
@@ -4540,6 +4738,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             });
             let next = Work {
                 ahead: !turn,
+                turns,
                 transient: v.transient_snapshot.is_some(),
                 id,
                 stamp: v.stamp,
@@ -4705,6 +4904,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             plan,
             frame_ticks,
             ahead,
+            turns,
         }) = work
         {
             let superseded = &shared.superseded;
@@ -4746,17 +4946,33 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             engine.sync_tone(&scene);
             if ahead {
                 let interrupt = (superseded.clone(), armed);
+                let coming = Coming {
+                    turns,
+                    moves,
+                    layer,
+                    overlays,
+                    camera_motion: look.camera_motion,
+                    pipeline,
+                    read: if trace_pictures {
+                        render::Readback::Presented
+                    } else {
+                        render::Readback::None
+                    },
+                    count_work: recorder.is_some(),
+                };
                 if let Some(r) = runtime.get_mut(&id) {
                     drawing.extend(draw_ahead(
                         &mut engine,
                         &shared,
                         r,
+                        &mut flights,
                         id,
                         stamp,
                         &scene,
                         spec,
                         trace,
                         interrupt,
+                        coming,
                     ));
                 }
                 pass.mark("ahead");
@@ -5096,20 +5312,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                 engine.invalidate_submission(&mut s);
                             }
                         }
-                        let completed = Arc::downgrade(&shared);
                         let sync = v
                             .present_sync
                             .clone()
                             .filter(|_| spec.moment != Moment::Playing);
                         s.submit_synced(
                             plan.map(|p| p.requested),
-                            Some(Arc::new(move || {
-                                // Bounded tokens cannot lose a wake; callbacks
-                                // never acquire the service state lock.
-                                if let Some(completed) = completed.upgrade() {
-                                    completed.wake.try_send(()).ok();
-                                }
-                            })),
+                            Some(waker(&shared)),
                             sync.is_some(),
                         );
                         present_after = sync;
@@ -7720,6 +7929,56 @@ mod worker_tests {
             .expect("stopping the service waited for a settled picture");
         release.send(()).unwrap();
         stop.join().unwrap();
+    }
+
+    /// The frames ready show at their turns while the worker is held by one
+    /// that takes long, and none shows once the viewer took a command.
+    #[test]
+    fn ready_frames_show_while_the_next_is_drawn() {
+        let service = EngineService::start(pm_gpu::Gpu::new("ready-frames").unwrap()).unwrap();
+        let v = shapes_viewer(&service, None);
+        wait_for(&v, "the first picture", |s| s.frame.is_some());
+        v.command(TransportCommand::Play {
+            rate: pm_protocol::common::PlaybackRate::NORMAL,
+        })
+        .unwrap();
+        let shown = || service.shared.shown_ready.lock().unwrap().clone();
+        // Holds the worker before the next frame it draws ahead.
+        let hold = || {
+            wait_for(&v, "frames shown from ahead", |s| {
+                s.frame
+                    .as_ref()
+                    .is_some_and(|f| f.moment == Moment::Playing && f.cache_hit)
+            });
+            let (entered, began) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel::<()>();
+            *service.shared.ahead_hold.lock().unwrap() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+            began.recv_timeout(Duration::from_secs(10)).unwrap();
+            release
+        };
+        let release = hold();
+        let before = shown().len();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while shown().len() < before + 2 {
+            assert!(std::time::Instant::now() < deadline, "{:?}", shown());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(shown().is_sorted(), "in order: {:?}", shown());
+        release.send(()).unwrap();
+        let release = hold();
+        v.command(TransportCommand::Pause).unwrap();
+        let after = shown().len();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(shown().len(), after, "none after the pause");
+        release.send(()).unwrap();
+        wait_for(&v, "the exact stopped frame", |s| {
+            s.frame
+                .as_ref()
+                .is_some_and(|f| f.moment == Moment::Paused && f.scale >= 1.)
+        });
     }
 
     #[test]
