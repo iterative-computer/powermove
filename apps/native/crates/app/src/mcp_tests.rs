@@ -1512,14 +1512,13 @@ fn headless_publication_loads_effect_before_first_add_effect() {
             &json!({"extensions":[{"id":"cps-probe","action":"created","summary":"Synthetic effect regression"}]}),
         )
         .unwrap();
-    assert!(
-        f.host
-            .kernel
-            .state()
-            .provider("effects", "cps-probe.fx")
-            .is_none(),
-        "publication alone creates no persistent realm"
-    );
+    let registered = || {
+        let state = f.host.kernel.state();
+        state.registries["effects"].iter().filter(|e| e.id == "cps-probe.fx").count()
+    };
+    // The health read after publishing loads the effect, and its first use
+    // takes that one: it is never registered twice.
+    assert_eq!(registered(), 1, "after publishing");
     connection
         .dispatch(
             "apply_commands",
@@ -1932,6 +1931,19 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
     }
     .unwrap();
     let frames = worker.is_some();
+    /// The person's window, for the look every run takes after it changes the
+    /// interface (publishing an extension counts).
+    struct Window;
+    impl pm_mcp::automation::SurfaceHook for Window {
+        fn call(&self, tool: &str, _: Option<&str>, args: &Value) -> pm_mcp::Result<Value> {
+            if tool != "capture_panel" || args["panelId"] != "window" {
+                return Err(pm_mcp::Error::unavailable(tool));
+            }
+            let png = crate::mcp_services::png(&[40, 40, 40, 255], 1, 1).unwrap();
+            Ok(json!([{"type":"image","data":crate::mcp_services::base64(&png),"mimeType":"image/png"}]))
+        }
+    }
+    fixture.tools.automation.lock().unwrap().surfaces = Some(Arc::new(Window));
     let scope = fixture.host.profile.join("aero/sessions/extension");
     let host = fixture.tools.automation.clone();
     let source = include_str!("../../../js/compat/api-pack/samples/gradient-tint/index.ts");
@@ -1982,8 +1994,9 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                     "args":{"script":"await pm.effects.add(pm.ids.layer(\"plate\"), \"gradient-tint.effect\", {});"}}),
                 }
             }
-            7 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
-            8 if frames => {
+            7 => tool("look", "window", json!({})),
+            8 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
+            9 if frames => {
                 assert!(text.contains("Capture id"), "{text}");
                 Reply::Text("Published the repaired gradient tint.".into())
             }

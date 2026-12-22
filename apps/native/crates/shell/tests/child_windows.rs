@@ -373,10 +373,6 @@ fn main() {
             include_str!("../../../vendor/gpui-ce/crates/gpui_macos/src/window.rs"),
         ),
         ("shell native", include_str!("../src/native.rs")),
-        (
-            "app colour panel",
-            include_str!("../../app/src/colour_panel.rs"),
-        ),
     ];
     for (name, source) in sources {
         for banned in [

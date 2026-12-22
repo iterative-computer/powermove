@@ -34,6 +34,27 @@ pub(crate) fn finish(ticket: Ticket<Evaluation>) -> Evaluation {
         thread::sleep(Duration::from_millis(1));
     }
 }
+/// The next publication a panel sends that `ready` accepts. The panel's worker
+/// publishes on its own time, after the ticket of what asked for it is done.
+#[track_caller]
+pub(crate) fn publication(
+    panels: &Builtins,
+    ready: impl Fn(&Publication) -> bool,
+) -> Publication {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(publication) = panels.take_publications().into_iter().rev().find(&ready) {
+            return publication;
+        }
+        assert!(Instant::now() < deadline, "no such publication: {:?}", panels.take_errors());
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+/// Whether a publication has a node with this `prop`.
+pub(crate) fn has(publication: &Publication, prop: &str, value: &str) -> bool {
+    let nodes = publication.surface.nodes();
+    nodes.values().any(|n| n.props.get(prop).and_then(Value::as_str) == Some(value))
+}
 pub(crate) fn actor() -> KernelActor {
     let actor = KernelActor::spawn(KernelConfig::default());
     let project=pm_model::json::parse(r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[{"id":"a","type":"shape","name":"Headline","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]},"position.x":{"v":320,"kf":[]},"position.y":{"v":180,"kf":[]}},"d":{"w":100,"h":100},"fx":[]}]}"##).unwrap();
@@ -91,14 +112,13 @@ fn queue_busy_builtin_publication_arrives_without_another_change() {
     let (_, update) = panels.publish().pop().unwrap();
     finish(held);
     finish(update.expect("publication survives a full queue"));
-    let updated = panels.take_publications().pop().unwrap();
-    assert!(
+    publication(&panels, |updated| {
         updated
             .surface
             .nodes()
             .values()
             .any(|node| node.text == "Headline")
-    );
+    });
     panels.close();
     actor.shutdown();
 }
@@ -128,7 +148,7 @@ fn queue_panel() -> (KernelActor, Builtins, Publication, u64, Realm) {
         }
     });
     finish(panels.mount_extension(QUEUE_PANEL, &graph, None).unwrap());
-    let publication = panels.take_publications().pop().unwrap();
+    let publication = publication(&panels, |p| has(p, "id", "queue-target"));
     let id = publication
         .surface
         .nodes()
@@ -1699,10 +1719,11 @@ fn properties_independent_corners_seed_from_uniform_radius_in_one_actor_edit() {
     }
     let publication = presenter.snapshot(&mut model, 0., false).unwrap();
     assert_eq!(
-        publication["sections"][0]["rows"]
+        publication["sections"]
             .as_array()
             .unwrap()
             .iter()
+            .flat_map(|s| s["rows"].as_array().unwrap())
             .filter(|r| r["id"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("content.radius")))
@@ -7258,7 +7279,8 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("easing").unwrap());
-    let publication = panels.take_publications().pop().unwrap();
+    let mounted = publication(&panels, |p| has(p, "id", "easing:save-preset"));
+    let publication = &mounted;
     let components: Vec<(String, String)> = publication
         .surface
         .nodes()
@@ -7312,8 +7334,8 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .unwrap(),
         );
     };
-    fire(&publication, "easing:save-preset", "click", Default::default());
-    let editor = panels.take_publications().pop().unwrap();
+    fire(publication, "easing:save-preset", "click", Default::default());
+    let editor = crate::tests::publication(&panels, |p| has(p, "id", "easing:save-name"));
     fire(
         &editor,
         "easing:save-name",
@@ -7323,8 +7345,8 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
             ..Default::default()
         },
     );
-    let edited = panels.take_publications().pop().unwrap();
-    fire(&edited, "easing:save", "click", Default::default());
+    // The field already shows what was typed, so nothing is published for it.
+    fire(&editor, "easing:save", "click", Default::default());
     let stored = data::wire(&kernel.state().settings[crate::timeline_easing::STORAGE]);
     let library = &stored[pm_services::surfaces::easing::STORAGE_KEY];
     assert_eq!(library["groups"][0]["presets"][0]["name"], "Test preset");

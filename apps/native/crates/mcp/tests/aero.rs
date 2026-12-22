@@ -332,13 +332,13 @@ fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
             Err("Stopped.".into())
         }
     }
-    let dropped = "The connection to the model dropped before its reply finished. Try again.";
+    let dropped = "Aero lost the stream and couldn’t reconnect. Try again to continue.";
     for (broken, expected) in [
         (Broken::Reset, dropped),
         (Broken::Ends, dropped),
         (
             Broken::Silent,
-            "The model stopped responding: nothing arrived for 0.3 seconds. Try again.",
+            "Aero timed out waiting for the model. Check the connection and try again.",
         ),
     ] {
         let fixture = Fixture::new();
@@ -425,10 +425,13 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
         }
     }
     for (mid, words) in [
-        (false, "The provider refused the request as invalid."),
+        (
+            false,
+            "The model rejected this request. Remove attachments or start a new thread.",
+        ),
         (
             true,
-            "Powermove refused the session. Sign in to Powermove again in Settings › Providers.",
+            "Powermove couldn’t access this model. Choose another model or contact support.",
         ),
     ] {
         let fixture = Fixture::new();
@@ -461,7 +464,18 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
                 other => panic!("the turn did not finish: {other:?}"),
             }
         };
-        assert_eq!(result, RunResult::failure(words, false), "mid={mid}");
+        // Aero's words, then its own id for the request and nothing else.
+        let RunResult::Failure { ok: false, error, cancelled: false } = &result else {
+            panic!("mid={mid}: {result:?}");
+        };
+        let id = error
+            .strip_prefix(words)
+            .and_then(|rest| rest.strip_prefix(" Request ID: aero-"))
+            .unwrap_or_else(|| panic!("mid={mid}: {error}"));
+        assert!(
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "mid={mid}: {error}"
+        );
         seen.extend(notes.try_iter().map(|note| note.to_string()));
         fn files(dir: &std::path::Path, out: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {

@@ -806,8 +806,10 @@ impl pm_agents::edge::Secrets for Counting {
     }
 }
 
-/// Item 6: with the switch off, a populated store is never read, no key
-/// catalog is fetched, and Codex keeps today's file store.
+/// Item 6: with the switch off no credential store is attached
+/// (`Environment::provider_keys`), so a key saved with it on is not shown, no
+/// key catalog is fetched, and Codex keeps today's file store. Aero stays on
+/// offer, as in shipping builds.
 #[test]
 fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
     let _serial = serial();
@@ -821,24 +823,15 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
             b"sk-ant-fake-abcdef12",
         )
         .unwrap();
-    let counting = Arc::new(Counting(
-        FakeKeychain(f.keychain.clone()),
-        Default::default(),
-    ));
     let env = Environment {
-        aero: None,
-        secrets: Some(counting.clone()),
+        secrets: None,
         ..f.env.clone()
     };
+    assert!(env.providers() && !env.provider_keys());
     let accounts = Accounts::new(env.clone(), browser(), Arc::new(|| {}));
     accounts.refresh_anthropic();
     let vars = env.codex_vars().unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        counting.1.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "a credential was read"
-    );
     assert!(accounts.anthropic().masked.is_none());
     assert!(!vars.contains_key("CODEX_REFRESH_TOKEN_URL_OVERRIDE"));
     let config = std::fs::read_to_string(env.profile.join("codex-runtime").join("config.toml")).unwrap();

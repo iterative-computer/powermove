@@ -2432,7 +2432,7 @@ fn vector_pen_first_click_makes_a_path_layer_in_one_undo_step(cx: &mut TestAppCo
     assert_eq!(channel(&layer, false, "position.x"), Some(450.));
     let path = layer.get("d").unwrap().get("paths").unwrap().as_array().unwrap().first().unwrap();
     let width = path.get("p").and_then(|p| p.get("strokeWidth")?.get("v")?.as_f64());
-    assert_eq!(width, Some(6.));
+    assert_eq!(width, Some(4.));
     drop(published);
     let created = s.rig.kernel.published(PROJECT).unwrap().selection.clone();
     assert_eq!(

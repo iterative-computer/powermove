@@ -169,6 +169,10 @@ fn main_saved_project_opens_and_an_untouched_save_keeps_every_document_value() {
     save_as(&mut store, &output);
     let saved = document(&output);
     let opened = as_opened(&original);
+    // Opening also gives each older path its Path track, and nothing else.
+    let stripped = common::without_added_path_tracks(&saved, &original);
+    assert_ne!(stripped, saved, "the fixture has older paths");
+    let saved = stripped;
     assert_ne!(opened, original, "the fixture has a v1 video asset");
     let mut changed = vec![];
     diff(&opened, &saved, "", &mut changed);
@@ -214,7 +218,7 @@ fn an_edit_with_undo_and_redo_saves_and_reopens_changing_only_the_edited_field()
         .unwrap();
     let edited = dir.path("edited.pmv");
     save_as(&mut store, &edited);
-    let after = document(&edited);
+    let after = common::without_added_path_tracks(&document(&edited), &original);
     let mut changed = vec![];
     diff(
         as_opened(&original).get("proj").unwrap(),
@@ -249,7 +253,7 @@ fn an_edit_with_undo_and_redo_saves_and_reopens_changing_only_the_edited_field()
     reopened.undo().unwrap();
     let undone = dir.path("undone.pmv");
     save_as(&mut reopened, &undone);
-    let back = document(&undone);
+    let back = common::without_added_path_tracks(&document(&undone), &original);
     let mut changed = vec![];
     diff(
         as_opened(&original).get("proj").unwrap(),
@@ -270,7 +274,7 @@ fn an_edit_with_undo_and_redo_saves_and_reopens_changing_only_the_edited_field()
     save_as(&mut reopened, &redone);
     assert_eq!(
         to_canonical_string(
-            document(&redone)
+            common::without_added_path_tracks(&document(&redone), &original)
                 .get("proj")
                 .unwrap()
                 .get("layers")

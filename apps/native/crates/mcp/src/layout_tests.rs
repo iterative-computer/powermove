@@ -277,6 +277,8 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
                 // The legacy reference still returns the retired agent notes index.
                 assert!(actual.get("memory").is_none());
                 expected.as_object_mut().unwrap().remove("memory");
+                // Composition markers left the editor.
+                assert_eq!(expected.as_object_mut().unwrap().remove("markers"), Some(json!([])));
                 expected["composition"]["id"] = before["compId"].clone();
                 expected["composition"]["name"] = before["compName"].clone();
                 let operations = expected["availableOperations"].as_array_mut().unwrap();
@@ -287,6 +289,17 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
                 operations.insert(index + 1, json!("edit_vector"));
                 operations.insert(index + 2, json!("edit_mask"));
                 operations.insert(index + 3, json!("edit_timing"));
+                // Smart controls and stretching came with Agent Groups; composition
+                // markers left the editor.
+                let index = operations
+                    .iter()
+                    .position(|operation| operation == "group_layers")
+                    .unwrap();
+                operations.insert(index + 1, json!("set_smart_controls"));
+                operations.insert(index + 2, json!("stretch_smart_group"));
+                operations.retain(|operation| {
+                    operation != "add_marker" && operation != "remove_marker"
+                });
                 let index = operations
                     .iter()
                     .position(|operation| operation == "set_composition")

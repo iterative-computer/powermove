@@ -3019,7 +3019,8 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
         ready(&v.shelves) && ready(&v.library)
     });
     view.update(cx, |v, cx| {
-        let mut tokens = pm_shell::tokens();
+        // As `open`: reading the Mac's own appearance needs the main thread.
+        let mut tokens = Tokens::new(Scheme::Light, Accessibility::default());
         tokens.accessibility.reduce_motion = true;
         v.set_tokens(tokens, cx);
         v.store_capture_publish(true, false);

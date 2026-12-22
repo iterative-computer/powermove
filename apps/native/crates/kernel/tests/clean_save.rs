@@ -155,6 +155,46 @@ fn a_clean_save_leaves_the_file_untouched() {
     assert_eq!(on_disk(&path), written);
 }
 
+/// Opening a project from an older version gives its paths a Path track in
+/// memory (docs/native/vector-model.md, "Older projects"). That is not an
+/// edit: the project is not unsaved, and neither Cmd-S nor closing it writes
+/// the file.
+#[test]
+fn an_older_project_with_paths_opened_and_left_alone_is_not_written() {
+    let root = TempDir::new("clean-save-older-paths");
+    let path = root.path("current.pmv");
+    fs::copy(
+        common::crate_dir().join("tests/fixtures/main-current/current.pmv"),
+        &path,
+    )
+    .unwrap();
+    let before = on_disk(&path);
+    let mut k = kernel(&root.0);
+    for save_first in [false, true] {
+        let s = opened(
+            k.shell(ShellCall::Open {
+                id: "p".into(),
+                source: SessionSource::File(path.clone()),
+                electron_profile: None,
+            })
+            .unwrap(),
+        );
+        let root = k.project("p").unwrap().store().root().unwrap().to_value();
+        assert!(
+            pm_model::json::to_canonical_string(&root).contains(r#""legacyVertices":true"#),
+            "the open gave no path its track"
+        );
+        assert!(!dirty(&k), "opening made the project unsaved");
+        if save_first {
+            save(&mut k, &s);
+            assert!(!dirty(&k));
+            assert_eq!(on_disk(&path), before, "Cmd-S wrote an unchanged project");
+        }
+        k.shell(ShellCall::Close(s)).unwrap();
+        assert_eq!(on_disk(&path), before, "closing wrote an unchanged project");
+    }
+}
+
 /// An extension's raw write is recorded in no undo step; the project is
 /// unsaved all the same, and Cmd-S writes it.
 #[test]
