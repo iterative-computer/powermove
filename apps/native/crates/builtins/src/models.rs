@@ -1204,27 +1204,6 @@ impl Backend {
             rows.extend(self.account_rows());
             rows.extend(speech_rows);
             publication["rows"] = json!(rows);
-            let p = self.published().ok_or("Project closed")?;
-            let root = p.snapshot.root().ok_or("Project closed")?;
-            let mut notes = pm_model::Map::new();
-            for key in ["memory", "memoryEnabled"] {
-                if let Some(node) = root.get(key) {
-                    notes.insert(key, node.to_value());
-                }
-            }
-            let root = pm_model::Value::Object(notes);
-            let entries = pm_model::memory::list(&root, None, 100).iter().map(|note| {
-                let text = |key| note.get(key).and_then(pm_model::Value::as_js_string)
-                    .map(pm_model::JsString::to_string_lossy).unwrap_or_default();
-                json!({"id":text("id"),"kind":text("kind"),"text":text("text"),"why":text("why"),
-                    "author":text("author"),"updatedAt":note.get("updatedAt").and_then(pm_model::Value::as_f64),
-                    "resolved":note.get("resolved")==Some(&pm_model::Value::Bool(true))})
-            }).collect::<Vec<_>>();
-            publication["memory"] =
-                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries,"forget":true});
-            if let Some(kept) = self.native.facts["settingsKeptNotes"].as_array() {
-                publication["memory"]["keptNotes"] = json!(kept);
-            }
         }
         // Settings › Shortcuts, General › Timeline and Storage show with or
         // without a project.
@@ -3200,27 +3179,12 @@ impl Backend {
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
                         EffectKind::OpenSettings(page) => {
-                            let mut input = json!({
+                            let input = json!({
                                 "section": match page {
                                     SettingsPage::Account => "account",
                                     SettingsPage::Providers => "providers",
-                                    SettingsPage::Memory => "memory",
                                 }
                             });
-                            if matches!(page, SettingsPage::Memory) {
-                                let mut seen = std::collections::BTreeSet::new();
-                                let kept: Vec<_> = args["action"]["keptNotes"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(Value::as_str)
-                                    .filter(|id| {
-                                        !id.trim().is_empty() && id.len() <= 120 && seen.insert(*id)
-                                    })
-                                    .take(100)
-                                    .collect();
-                                input["keptNotes"] = json!(kept);
-                            }
                             Some(("agent.settings", input))
                         }
                         EffectKind::OpenSpeechSettings => {

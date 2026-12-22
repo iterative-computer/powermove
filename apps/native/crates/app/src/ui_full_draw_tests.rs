@@ -1,0 +1,149 @@
+//! Every step of the workspace shows what a full redraw of the window shows:
+//! presses, focus moves, shortcuts and drags draw only the views they change
+//! (P-ASKED), so a view left out would keep an old picture.
+use super::*;
+use gpui::{KeyDownEvent, Keystroke};
+
+/// The frame a step left, then the same frame with every view drawn again.
+fn compare(ws: &mut Workspace, step: &str, wrong: &mut Vec<String>) {
+    let mut probe = Probe::start();
+    // A published tree compiles in the background before its view shows it,
+    // and showing it may publish again.
+    loop {
+        ws.settle(&mut probe, None);
+        if ws.drain(&mut probe) == 0 {
+            break;
+        }
+    }
+    // Fades and springs run to their end: one still moving differs between
+    // any two draws.
+    let until = Instant::now() + Duration::from_secs(3);
+    while ws.vcx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+        ws.vcx.run_until_parked();
+        assert!(Instant::now() < until, "{step}: something never comes to rest");
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let shown = ws.vcx.update(|window, _| window.painted_primitives());
+    ws.vcx.update(|window, _| window.refresh());
+    ws.vcx.run_until_parked();
+    let full = ws.vcx.update(|window, _| window.painted_primitives());
+    let only = |a: &[String], b: &[String]| -> Vec<String> {
+        let b: std::collections::HashSet<_> = b.iter().collect();
+        a.iter().filter(|p| !b.contains(p)).take(2).cloned().collect()
+    };
+    let (stale, missing) = (only(&shown, &full), only(&full, &shown));
+    if !stale.is_empty() || !missing.is_empty() || shown.len() != full.len() {
+        wrong.push(format!(
+            "{step}: {} drawn, {} in full\n  stale {stale:#?}\n  missing {missing:#?}",
+            shown.len(),
+            full.len()
+        ));
+    }
+}
+
+/// Up to `most` controls of a panel, spread over its painted ones.
+fn controls(ws: &mut Workspace, panel: &str, most: usize) -> Vec<Point<Pixels>> {
+    let Some(view) = ws.dock.views.borrow().get(panel).cloned() else {
+        return vec![];
+    };
+    ws.vcx.update(|window, _| window.refresh());
+    ws.vcx.run_until_parked();
+    let Some(body) = ws.rect(panel) else {
+        return vec![];
+    };
+    let ids = nodes(&view, &ws.vcx, |n| {
+        !role(n).is_empty() || matches!(n.r#type.as_str(), "button" | "input")
+    });
+    let mut spots: Vec<Point<Pixels>> = vec![];
+    for id in ids {
+        if let Some(b) = painted(&view, &mut ws.vcx, id) {
+            let c = b.center();
+            if f32::from(c.y) > body.y + 40.
+                && f32::from(c.y) < body.y + body.h
+                && !spots.contains(&c)
+            {
+                spots.push(c);
+            }
+        }
+    }
+    let every = spots.len().div_ceil(most).max(1);
+    spots.into_iter().step_by(every).collect()
+}
+
+fn press(ws: &mut Workspace, at: Point<Pixels>, down: bool) {
+    if down {
+        ws.vcx
+            .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    } else {
+        ws.vcx
+            .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    }
+}
+
+fn key(ws: &mut Workspace, stroke: &str) {
+    ws.vcx.simulate_event(KeyDownEvent {
+        keystroke: Keystroke::parse(stroke).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+}
+
+#[gpui::test]
+fn a_step_shows_what_a_full_draw_shows(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut ws = workspace(cx).expect("the workspace opens");
+    let ws = &mut ws;
+    let mut wrong = vec![];
+    compare(ws, "at rest", &mut wrong);
+    let outside = point(px(864.), px(2.));
+    let mut pressed = 0;
+    for panel in ["inspector", "layer-effects", "color", "fxbrowser", "assets"] {
+        ws.show_tab(panel);
+        for (i, at) in controls(ws, panel, 5).into_iter().enumerate() {
+            pressed += 1;
+            ws.vcx.simulate_mouse_move(at, None, Modifiers::none());
+            compare(ws, &format!("{panel} {i} hovered"), &mut wrong);
+            press(ws, at, true);
+            compare(ws, &format!("{panel} {i} pressed"), &mut wrong);
+            // Let go beside it: nothing is clicked, the press still ends.
+            ws.vcx
+                .simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+            compare(ws, &format!("{panel} {i} dragged off"), &mut wrong);
+            press(ws, outside, false);
+            compare(ws, &format!("{panel} {i} let go"), &mut wrong);
+            // The keys take the hover off, and move the focus.
+            ws.vcx.simulate_mouse_move(at, None, Modifiers::none());
+            key(ws, "f13");
+            compare(ws, &format!("{panel} {i} key"), &mut wrong);
+            ws.vcx.update(|window, cx| window.focus_next(cx));
+            compare(ws, &format!("{panel} {i} focus next"), &mut wrong);
+            ws.vcx.simulate_mouse_move(outside, None, Modifiers::none());
+            ws.vcx.update(|window, cx| window.blur(cx));
+            compare(ws, &format!("{panel} {i} blurred"), &mut wrong);
+        }
+    }
+    assert!(pressed >= 15, "only {pressed} controls were pressed");
+    for layer in ["l1", "l2", "l0"] {
+        let Some(b) = ws.rows.get(layer).copied() else {
+            continue;
+        };
+        let at = point(b.origin.x + px(12.), b.center().y);
+        press(ws, at, true);
+        compare(ws, &format!("row {layer} pressed"), &mut wrong);
+        press(ws, at, false);
+        let mut probe = Probe::start();
+        ws.settle(&mut probe, None);
+        ws.refresh(&mut probe, None);
+        compare(ws, &format!("row {layer} selected"), &mut wrong);
+    }
+    for tab in ["assets", "layer-effects"] {
+        ws.show_tab(tab);
+        compare(ws, &format!("tab {tab}"), &mut wrong);
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} steps kept an old picture:\n{}",
+        wrong.len(),
+        wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
+}

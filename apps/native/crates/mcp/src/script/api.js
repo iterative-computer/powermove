@@ -39,7 +39,7 @@
   };
   const checkDropped = (tool, r) => {
     if (r && typeof r === "object" && r.status === "dropped") {
-      fail(r.reason ?? (r.error === "user_owned" ? "The user owns this value for this turn." : `${tool} was dropped.`));
+      fail(r.reason ?? `${tool} was dropped.`);
     }
     return r;
   };
@@ -7820,8 +7820,6 @@
           const r = call("check_project", {});
           return { ok: r.ok, issues: (r.issues ?? []).map((i) => ({ kind: i.kind ?? i.code ?? "", message: i.message ?? "", ...(i.layerId ? { layerId: i.layerId } : {}), ...(i.ranges ? { ranges: i.ranges } : {}) })) };
         },
-        memory: () => run("project_memory", { operation: "list" }),
-        remember: (entry) => run("project_memory", { operation: "add", ...entry }),
         // Settings ▸ Project in one place: the project's name and the open
         // composition's size, rate, duration, background, colour depth…
         // (document edits: each set is one Undo step).

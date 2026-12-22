@@ -167,7 +167,7 @@ fn guard(cx: &Cx<'_>, id: &str, path: &str) -> Result<(), CommandError> {
 }
 
 fn guard_intent(cx: &Cx<'_>, id: &str, path: &str, layer: &Value) -> Result<(), CommandError> {
-    if cx.origin().is_generated()
+    if cx.origin().preserves_hand_edits(false)
         && (properties::locked_intent(layer, path) || properties::locked_intent(layer, "3d"))
     {
         return Err(CommandError::PreservedHandEdit {
@@ -184,7 +184,7 @@ fn set_data(cx: &mut Cx<'_>, id: &str, data: Value) -> Result<(), CommandError> 
     let role =
         schema::role(&json).ok_or_else(|| invalid("Choose a model, light or camera layer"))?;
     // Whole-content replacement may not overwrite any preserved content channel.
-    if cx.origin().is_generated()
+    if cx.origin().preserves_hand_edits(false)
         && l.get("locked_intent")
             .and_then(Value::as_object)
             .is_some_and(|m| {
@@ -344,7 +344,7 @@ fn apply(
                 let before=layer.clone();
                 let content=values::obj(&mut layer).get_mut("d").ok_or_else(||invalid("Missing layer content"))?;
                 values::obj(content).insert("extrusion",pm_scene3d::to_model(&data));
-                if cx.origin().is_generated() {
+                if cx.origin().preserves_hand_edits(false) {
                     for (name,path) in all(&before) {
                         if properties::locked_intent(&before,&name) && channels::get(&before,&path)!=channels::get(&layer,&path) {
                             return Err(CommandError::PreservedHandEdit {layer_id:id.clone(),channel:name});
@@ -370,7 +370,7 @@ fn apply(
                         .ok_or_else(|| invalid("Missing 3D content"))?,
                 )
                 .insert("data", pm_scene3d::to_model(&data));
-                if cx.origin().is_generated() {
+                if cx.origin().preserves_hand_edits(false) {
                     for (name, path) in all(&before) {
                         if properties::locked_intent(&before, &name)
                             && channels::get(&before, &path) != channels::get(&layer, &path)
@@ -425,11 +425,7 @@ fn apply(
                     let p = channels::materialize(&mut layer, &path)
                         .ok_or_else(|| invalid(format!("Unknown 3D channel: {path}")))?;
                     let mut value = pm_scene3d::to_model(&value);
-                    let keyed = !super::track::keys_of(&value).is_empty()
-                        || channels::get(&layer, &p).is_some_and(|old| !super::track::keys_of(old).is_empty());
-                    if !properties::agent_keyframe(cx, keyed) {
-                        guard_intent(cx, &id, &path, &layer)?;
-                    }
+                    guard_intent(cx, &id, &path, &layer)?;
                     if let Some(expr) = value
                         .get("expr")
                         .and_then(Value::as_str)

@@ -111,41 +111,114 @@ const SCROLL_THUMB_HOLD: std::time::Duration = std::time::Duration::from_millis(
 /// The original app's scrollbar: 9 pt across, its thumb inset 2 pt within it.
 const SCROLL_BAR: f32 = 9.;
 const SCROLL_THUMB_INSET: f32 = 2.;
+
 /// A panel body's overlay scroll thumb (the original app's thin one: 9 pt,
 /// inset 2 pt, text ink at `translucency.faint`), when its content is taller
-/// than its slot of `width` × `height`.
-fn scroll_thumb(
-    handle: &ScrollHandle,
+/// than its slot: for `SCROLL_THUMB_HOLD` after the last scroll, or always
+/// where the system shows scrollbars. A view of its own: a wheel step draws
+/// it again without notifying the Controller, whose observers are the whole
+/// app's, and one timer hides it however many steps a gesture made.
+pub(crate) struct PanelThumb {
+    handle: ScrollHandle,
     width: f32,
     height: f32,
-    t: &pm_design::Tokens,
-) -> Option<AnyElement> {
-    let max = f32::from(handle.max_offset().y);
-    if max <= 0.5 || height <= 0. {
-        return None;
+    look: ThumbLook,
+    scrolled_at: Option<std::time::Instant>,
+    hides: Option<gpui::Task<()>>,
+}
+/// What a thumb takes from the panel's tokens.
+#[derive(Clone, Copy)]
+struct ThumbLook {
+    ink: gpui::Rgba,
+    least: f32,
+    border: f32,
+}
+impl PanelThumb {
+    /// Panel `id`'s thumb in `thumbs` for a slot of `width` × `height`, made
+    /// on first use. Its parent draws it in the same frame.
+    pub(crate) fn sync(
+        thumbs: &mut BTreeMap<String, Entity<Self>>,
+        id: &str,
+        handle: &ScrollHandle,
+        (width, height): (f32, f32),
+        t: &pm_design::Tokens,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let look = ThumbLook {
+            ink: pm_shell::kit::ink(t.colors.text, t.translucency.faint * 0.8),
+            least: t.metrics.hit,
+            border: t.metrics.border,
+        };
+        if let Some(thumb) = thumbs.get(id) {
+            thumb.update(cx, |v, _| {
+                (v.width, v.height, v.look) = (width, height, look);
+            });
+            return thumb.clone();
+        }
+        let thumb = cx.new(|_| Self {
+            handle: handle.clone(),
+            width,
+            height,
+            look,
+            scrolled_at: None,
+            hides: None,
+        });
+        thumbs.insert(id.into(), thumb.clone());
+        thumb
     }
-    let content = height + max;
-    let length = (height * height / content).max(t.metrics.hit);
-    let offset = (-f32::from(handle.offset().y)).clamp(0., max);
-    let top = (height - length) * offset / max;
-    let thick = SCROLL_BAR - SCROLL_THUMB_INSET * 2.;
-    Some(
-        div()
-            .absolute()
+    /// The panel scrolled now: the thumb follows, and goes once it stops.
+    pub(crate) fn scrolled(&mut self, cx: &mut Context<Self>) {
+        // On the executor's clock, which the hold's timer runs on (a test's
+        // fake clock included).
+        self.scrolled_at = Some(cx.background_executor().now());
+        cx.notify();
+        if self.hides.is_some() {
+            return;
+        }
+        self.hides = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(left) = this.update(cx, |v, cx| v.left(cx)) else {
+                    return;
+                };
+                if left.is_zero() {
+                    let _ = this.update(cx, |v, cx| {
+                        v.hides = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+                cx.background_executor().timer(left).await;
+            }
+        }));
+    }
+    /// How much of the hold is left.
+    fn left(&self, cx: &App) -> std::time::Duration {
+        let now = cx.background_executor().now();
+        self.scrolled_at.map_or(std::time::Duration::ZERO, |at| {
+            SCROLL_THUMB_HOLD.saturating_sub(now.saturating_duration_since(at))
+        })
+    }
+}
+impl Render for PanelThumb {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let thumb = div().absolute();
+        let max = f32::from(self.handle.max_offset().y);
+        let shown = !self.left(cx).is_zero() || !cx.should_auto_hide_scrollbars();
+        if !shown || max <= 0.5 || self.height <= 0. {
+            return thumb;
+        }
+        let length = (self.height * self.height / (self.height + max)).max(self.look.least);
+        let offset = (-f32::from(self.handle.offset().y)).clamp(0., max);
+        let top = (self.height - length) * offset / max;
+        let thick = SCROLL_BAR - SCROLL_THUMB_INSET * 2.;
+        thumb
             .top(px(top + SCROLL_THUMB_INSET))
-            .left(px(width
-                - thick
-                - SCROLL_THUMB_INSET
-                - t.metrics.border * 2.))
+            .left(px(self.width - thick - SCROLL_THUMB_INSET - self.look.border * 2.))
             .w(px(thick))
             .h(px((length - SCROLL_THUMB_INSET * 2.).max(thick)))
             .rounded(px(thick / 2.))
-            .bg(pm_shell::kit::ink(
-                t.colors.text,
-                t.translucency.faint * 0.8,
-            ))
-            .into_any_element(),
-    )
+            .bg(self.look.ink)
+    }
 }
 /// Rows the font picker lists at once; typing narrows the rest.
 const FONT_PAGE: usize = 80;
@@ -411,7 +484,7 @@ pub struct Host {
     /// Each side panel's body, a cached view: a wheel step on it only
     /// replays its drawing at the new offset (PM-311).
     bodies: BTreeMap<String, Entity<PanelBody>>,
-    scrolled_at: BTreeMap<String, std::time::Instant>,
+    thumbs: BTreeMap<String, Entity<PanelThumb>>,
     pub(crate) ready: BTreeSet<String>,
     generations: BTreeMap<String, u64>,
     pub(crate) requests: VecDeque<PlatformRequest>,
@@ -436,7 +509,6 @@ pub struct Host {
     pub(crate) steer_dismissed: Option<std::time::Instant>,
     /// The Settings page the next show asks for (Keyboard Shortcuts…).
     pub settings_page: Option<String>,
-    settings_kept_notes: Vec<String>,
     /// Settings › Extensions › History: the versions of the extension whose
     /// page asked last, by its id, and what its files wait on the person's
     /// OK for (permission names).
@@ -1176,7 +1248,6 @@ impl Controller {
             "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
-            "settingsKeptNotes":self.builtins.settings_kept_notes,
             "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
                 "waiting":(!waiting.is_empty()).then(|| pm_services::surfaces::store::waiting_text(waiting))})),
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
@@ -3079,30 +3150,20 @@ impl Controller {
             );
         }
         let handle = self.builtins.scrolls.entry(id.into()).or_default().clone();
-        let shown = self
-            .builtins
-            .scrolled_at
-            .get(id)
-            .is_some_and(|at| at.elapsed() < SCROLL_THUMB_HOLD);
-        let thumb = (shown || !cx.should_auto_hide_scrollbars())
-            .then(|| scroll_thumb(&handle, bounds.w, body, &t))
-            .flatten();
-        let panel = id.to_owned();
+        let thumb = PanelThumb::sync(
+            &mut self.builtins.thumbs,
+            id,
+            &handle,
+            (bounds.w, body),
+            &t,
+            cx,
+        );
         view.update(cx, |v, _| v.scrolls_in(&handle));
         let on_wheel = {
-            let panel = panel.clone();
-            cx.listener(move |v, _: &ScrollWheelEvent, window, cx| {
-                v.builtins
-                    .scrolled_at
-                    .insert(panel.clone(), std::time::Instant::now());
-                // The thumb goes once the scrolling has stopped.
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(SCROLL_THUMB_HOLD).await;
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
-                cx.notify();
-            })
+            let thumb = thumb.clone();
+            move |_: &ScrollWheelEvent, _: &mut Window, cx: &mut App| {
+                thumb.update(cx, |thumb, cx| thumb.scrolled(cx));
+            }
         };
         // Every panel body is a view of its own and a scroll layer (PM-311):
         // a wheel step inside what it recorded replays it shifted, with no
@@ -3125,50 +3186,24 @@ impl Controller {
             vec![]
         };
         // As tall as its content, at least its slot.
-        let fitted_height = view.read(cx).body_height(body);
+        let plain = PanelBody::around(id, &view, &handle, body, cx);
         let (leading_slots, trailing_slots) = if id == "inspector" {
             self.inspector_section_slots(&t, &handle, window, cx)
         } else {
             (vec![], vec![])
         };
-        let height = if trailing_slots.is_empty() {
-            fitted_height
-        } else {
-            let natural = view.read(cx).natural_body_height();
-            if natural > 0.5 { natural } else { fitted_height }
-        };
-        let panel_body = self
-            .builtins
-            .bodies
-            .entry(id.into())
-            .or_insert_with(|| {
-                cx.new(|_| PanelBody {
-                    id: SharedString::from(format!("panel-body-{id}")),
-                    view: view.clone(),
-                    handle: handle.clone(),
-                    height,
-                    min_height: body,
-                    leading_slots: leading_slots.clone(),
-                    trailing_slots: trailing_slots.clone(),
-                })
-            })
-            .clone();
-        panel_body.update(cx, |b, cx| {
-            // Half a point: the content's height is measured again every frame.
-            if (b.height - height).abs() > 0.5
-                || (b.min_height - body).abs() > 0.5
-                || b.view != view
-                || b.leading_slots != leading_slots
-                || b.trailing_slots != trailing_slots
-            {
-                b.height = height;
-                b.min_height = body;
-                b.view = view.clone();
-                b.leading_slots = leading_slots;
-                b.trailing_slots = trailing_slots;
-                cx.notify();
-            }
-        });
+        let natural = view.read(cx).natural_body_height();
+        let panel_body = PanelBody {
+            height: if trailing_slots.is_empty() || natural <= 0.5 {
+                plain.height
+            } else {
+                natural
+            },
+            leading_slots,
+            trailing_slots,
+            ..plain
+        }
+        .sync(&mut self.builtins.bodies, id, cx);
         Some(
             div()
                 .relative()
@@ -3190,7 +3225,7 @@ impl Controller {
                 )
                 .children(bottom_slots)
                 .child(keep)
-                .children(thumb)
+                .child(thumb)
                 .into_any_element(),
         )
     }
@@ -3781,16 +3816,6 @@ impl Controller {
         }
     }
     pub fn show_builtin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_builtin_with_notes(id, Vec::new(), window, cx);
-    }
-
-    fn show_builtin_with_notes(
-        &mut self,
-        id: &str,
-        kept_notes: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         // The Export sheet stands over a project in front: never over Home,
         // whatever asked for it (PM-472).
         if id == "export" && (self.session.is_none() || self.home_visible) {
@@ -3798,13 +3823,6 @@ impl Controller {
         }
         self.start_builtins(cx);
         if id == "settings" {
-            let notes_changed = self.builtins.settings_kept_notes != kept_notes;
-            self.builtins.settings_kept_notes = kept_notes;
-            // Settings republishes with the notes to mark, and the project's
-            // notes as they are now, open or not (its window outlives a close).
-            if notes_changed {
-                self.update_builtins(cx);
-            }
             // Settings › Media shows the protected folders as they are now,
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
@@ -3822,13 +3840,8 @@ impl Controller {
                 if let Some(page) = self.builtins.settings_page.take()
                     && let Some(runtime) = self.builtins.runtime.clone()
                 {
-                    let facts = notes_changed.then(|| self.facts_deferred(cx));
                     cx.background_executor()
                         .spawn(async move {
-                            if let Some((mut facts, io)) = facts {
-                                io.resolve(&mut facts);
-                                runtime.update_facts(facts);
-                            }
                             if let Ok(ticket) = runtime.show_section("settings", &page) {
                                 let _ = ticket.await;
                             }
@@ -4768,18 +4781,10 @@ impl Controller {
                     let page = match request.input["section"].as_str() {
                         Some("transcription") => "transcription",
                         Some("account") => "account",
-                        Some("memory") => "memory",
                         _ => "providers",
                     };
                     self.builtins.settings_page = Some(page.into());
-                    let kept_notes = request.input["keptNotes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                    self.show_builtin_with_notes("settings", kept_notes, window, cx);
+                    self.show_builtin("settings", window, cx);
                     Ok(Value::Null)
                 }
                 "agent.previewAttachment" => {
@@ -5128,10 +5133,7 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "settings.present" => {
-                    // Settings' own model brings its window forward: the
-                    // notes a Remembered row opened it at stay marked.
-                    let kept = self.builtins.settings_kept_notes.clone();
-                    self.show_builtin_with_notes("settings", kept, window, cx);
+                    self.show_builtin("settings", window, cx);
                     Ok(Value::Null)
                 }
                 "settings.close" => {
@@ -8282,6 +8284,54 @@ pub(crate) struct PanelBody {
     min_height: f32,
     leading_slots: Vec<Entity<crate::v4_view::SurfaceView>>,
     trailing_slots: Vec<Entity<crate::v4_view::SurfaceView>>,
+}
+impl PanelBody {
+    /// Panel `id`'s body around `view` alone, as tall as the panel's content
+    /// and at least its slot of `body` points.
+    pub(crate) fn around(
+        id: &str,
+        view: &Entity<crate::v4_view::SurfaceView>,
+        handle: &ScrollHandle,
+        body: f32,
+        cx: &App,
+    ) -> Self {
+        Self {
+            id: SharedString::from(format!("panel-body-{id}")),
+            view: view.clone(),
+            handle: handle.clone(),
+            height: view.read(cx).body_height(body),
+            min_height: body,
+            leading_slots: vec![],
+            trailing_slots: vec![],
+        }
+    }
+    /// Panel `id`'s body view in `bodies` with this content, made on first
+    /// use (the UI-latency bench draws its panels through this too).
+    pub(crate) fn sync(
+        self,
+        bodies: &mut BTreeMap<String, Entity<PanelBody>>,
+        id: &str,
+        cx: &mut App,
+    ) -> Entity<PanelBody> {
+        let Some(shown) = bodies.get(id).cloned() else {
+            let body = cx.new(|_| self);
+            bodies.insert(id.into(), body.clone());
+            return body;
+        };
+        shown.update(cx, |b, cx| {
+            // Half a point: the content's height is measured again every frame.
+            if (b.height - self.height).abs() > 0.5
+                || (b.min_height - self.min_height).abs() > 0.5
+                || b.view != self.view
+                || b.leading_slots != self.leading_slots
+                || b.trailing_slots != self.trailing_slots
+            {
+                *b = self;
+                cx.notify();
+            }
+        });
+        shown
+    }
 }
 impl Render for PanelBody {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

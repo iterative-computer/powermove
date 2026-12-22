@@ -1712,7 +1712,6 @@ impl McpSession {
         drop(host);
         if let Some(session) = self.active.as_mut() {
             session.baseline = revision;
-            session.observed_revision = revision;
             if let Some(tx) = session.transaction.as_mut() {
                 tx.revision = revision;
                 tx.changed = before_tx_changed;
@@ -1744,7 +1743,6 @@ impl McpSession {
         drop(host);
         if let Some(session) = self.active.as_mut() {
             session.baseline = revision;
-            session.observed_revision = revision;
             if let Some(tx) = session.transaction.as_mut() {
                 tx.revision = revision;
                 tx.changed = before_tx_changed;
@@ -2212,9 +2210,6 @@ fn trace_json(trace: &[pm_runtime_v8::ScriptCallRecord]) -> Vec<Value> {
             });
             if let Some(error) = &c.error {
                 row["error"] = json!(error);
-            }
-            if let Some(memory) = &c.memory {
-                row["memory"] = memory.clone();
             }
             row
         })
@@ -3286,7 +3281,7 @@ mod tests {
 
     /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
     #[test]
-    fn api_throws_on_dropped_user_owned_result() {
+    fn api_throws_on_dropped_result() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let ran = session.call_script_with(
@@ -3295,8 +3290,8 @@ mod tests {
                 if name == "apply_commands" {
                     return Ok(json!({
                         "status": "dropped",
-                        "error": "user_owned",
-                        "reason": "The user owns this value for this turn."
+                        "error": "target_removed",
+                        "reason": "The layer was removed."
                     }));
                 }
                 Ok(json!({}))
@@ -3308,7 +3303,7 @@ mod tests {
             out["error"]
                 .as_str()
                 .unwrap()
-                .contains("The user owns this value for this turn."),
+                .contains("The layer was removed."),
             "{out}"
         );
     }

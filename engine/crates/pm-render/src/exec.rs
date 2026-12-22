@@ -25,6 +25,8 @@ pub(crate) struct Resolved {
     /// Linear view depth of a 3D layer (`r32float`).
     pub depth: Option<wgpu::TextureView>,
     pub alpha: f64,
+    /// Every texel of the source is opaque.
+    pub opaque: bool,
     /// Solid premultiplied color.
     pub solid: Option<[f64; 4]>,
     /// The texture is a target in GL row order (`u_fromFbo`).
@@ -401,6 +403,53 @@ impl<'p> Bound<'p> {
     }
 }
 
+/// Whether the unit quad's `uv` window under `matrix` covers every pixel of
+/// `area` (left, top, right, bottom) wholly, by arithmetic the shaders'
+/// coverage repeats exactly: unrotated, each edge on a pixel boundary or at
+/// least a pixel outside.
+fn covers(matrix: &[f64; 6], uv: [f64; 4], area: [u32; 4]) -> bool {
+    if matrix[1] != 0.0 || matrix[2] != 0.0 {
+        return false;
+    }
+    let Some(placed) = crate::sampling::gpu::placement(crate::sampling::gpu::affine3(matrix), uv)
+    else {
+        return false;
+    };
+    let edge = |axis: usize, pick: fn(f64, f64) -> f64| {
+        placed
+            .polygon
+            .iter()
+            .map(|p| p[axis])
+            .reduce(pick)
+            .unwrap_or(f64::NAN)
+    };
+    let past =
+        |edge: f64, limit: f64| edge <= limit && (edge == edge.round() || edge <= limit - 1.0);
+    let [left, top, right, bottom] = area.map(f64::from);
+    past(edge(0, f64::min), left)
+        && past(edge(1, f64::min), top)
+        && past(-edge(0, f64::max), -right)
+        && past(-edge(1, f64::max), -bottom)
+}
+
+/// Whether `r` replaces every pixel of `area`: nothing beneath it shows.
+fn hides(r: &Resolved, area: [u32; 4]) -> bool {
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    match r.solid {
+        Some(color) => color[3] == 1.0 && r.uv[2] == 0.0 && covers(&r.matrix, whole, area),
+        // The kernel keeps an opaque source's alpha at exactly one.
+        None => {
+            r.opaque
+                && r.view.is_some()
+                && r.pyramid.is_some()
+                && r.plane.is_none()
+                && r.level2 == Some(crate::sampling::Sampling::Final)
+                && r.alpha == 1.0
+                && covers(&r.matrix, r.uv, area)
+        }
+    }
+}
+
 fn region_viewport(
     pass: &mut wgpu::RenderPass<'_>,
     region: Option<Region>,
@@ -443,18 +492,20 @@ impl Exec<'_> {
     /// Resolves the sources of `draws` (of `plan`), recording any passes
     /// they need, and returns the group passes it rendered that only the pass
     /// drawing `resolved` reads: the caller gives them back (`release`) once
-    /// that pass is recorded. Empty without [`Exec::recycle`].
+    /// that pass is recorded. Empty without [`Exec::recycle`]. `over`: they
+    /// are drawn over one another, not added.
     pub(crate) fn resolve_draws_owned(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         plan: &CompPlan,
         draws: &[Draw],
         region: Option<Region>,
+        over: bool,
     ) -> (Vec<Resolved>, Vec<Target>) {
         // Nested resolves hand theirs to their own passes first, so what is
         // above the mark is this call's.
         let mark = self.drawn.len();
-        let resolved = self.resolve_draws_inner(encoder, plan, draws, region);
+        let resolved = self.resolve_draws_inner(encoder, plan, draws, region, over);
         (resolved, self.drawn.split_off(mark))
     }
 
@@ -464,6 +515,7 @@ impl Exec<'_> {
         plan: &CompPlan,
         draws: &[Draw],
         region: Option<Region>,
+        over: bool,
     ) -> Vec<Resolved> {
         // The draw list's coverage scenes the cache misses render together
         // first (`VectorCache::prepare_scenes_in`); each resolves as before.
@@ -479,6 +531,17 @@ impl Exec<'_> {
                 &scenes,
                 self.precision,
             );
+        }
+        // A video that hides the draws beneath it resolves first: once it
+        // has, the videos among them keep decoding but are not converted.
+        let mut cover = None;
+        let mut hidden = 0;
+        if let Some(at) = over.then(|| self.hiding_video(plan, draws)).flatten() {
+            let r = self.resolve_draw(encoder, plan, &draws[at], region);
+            if hides(&r, [0, 0, plan.width, plan.height]) {
+                hidden = at;
+            }
+            cover = Some((at, r));
         }
         let mut out = Vec::with_capacity(draws.len());
         let mut idx = 0usize;
@@ -576,6 +639,7 @@ impl Exec<'_> {
                                 view: Some(rendered.color.view.clone()),
                                 depth: rendered.depth.as_ref().map(|d| d.view.clone()),
                                 alpha: 1.0,
+                                opaque: false,
                                 solid: None,
                                 from_fbo: true,
                                 encoded: true,
@@ -612,28 +676,79 @@ impl Exec<'_> {
                     }
                 }
             }
-            let mut r = Resolved {
-                transient_source: false,
-                sample_bounds: None,
-                matrix: draw.matrix,
-                view: None,
-                depth: None,
-                alpha: 1.0,
-                solid: None,
-                from_fbo: false,
-                encoded: false,
-                scene: None,
-                uv: [0.0, 0.0, 1.0, 1.0],
-                layer: draw.layer.clone(),
-                plane: None,
-                level2: None,
-                pyramid: None,
-            };
-            self.resolve_content(encoder, plan, draw, &draw.content, region, &mut r);
+            if let Some((_, r)) = cover.take_if(|(at, _)| *at == idx) {
+                out.push(r);
+                idx += 1;
+                continue;
+            }
+            self.media.hidden = idx < hidden;
+            let r = self.resolve_draw(encoder, plan, draw, region);
+            self.media.hidden = false;
             out.push(r);
             idx += 1;
         }
         out
+    }
+
+    /// The last of `draws` that shows a video over the whole frame, when
+    /// there are videos beneath it. Whether it hides them is known once it
+    /// has resolved ([`hides`]).
+    fn hiding_video(&self, plan: &CompPlan, draws: &[Draw]) -> Option<usize> {
+        fn video(content: &Content) -> Option<([f64; 4], f64, bool)> {
+            match content {
+                Content::Texture {
+                    source: Source::Video { .. },
+                    uv,
+                    alpha,
+                } => Some((*uv, *alpha, false)),
+                Content::Placed(p) if p.plane.is_none() => {
+                    video(&p.content).map(|(uv, alpha, _)| (uv, alpha, p.level2.is_some()))
+                }
+                _ => None,
+            }
+        }
+        if self.depth_id {
+            return None;
+        }
+        let frame = [0, 0, plan.width, plan.height];
+        let at = draws.iter().rposition(|draw| {
+            video(&draw.content).is_some_and(|(uv, alpha, sampled)| {
+                sampled && alpha == 1.0 && covers(&draw.matrix, uv, frame)
+            })
+        })?;
+        draws[..at]
+            .iter()
+            .any(|draw| video(&draw.content).is_some())
+            .then_some(at)
+    }
+
+    fn resolve_draw(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &CompPlan,
+        draw: &Draw,
+        region: Option<Region>,
+    ) -> Resolved {
+        let mut r = Resolved {
+            transient_source: false,
+            sample_bounds: None,
+            matrix: draw.matrix,
+            view: None,
+            depth: None,
+            alpha: 1.0,
+            opaque: false,
+            solid: None,
+            from_fbo: false,
+            encoded: false,
+            scene: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            layer: draw.layer.clone(),
+            plane: None,
+            level2: None,
+            pyramid: None,
+        };
+        self.resolve_content(encoder, plan, draw, &draw.content, region, &mut r);
+        r
     }
 
     fn resolve_content(
@@ -911,6 +1026,7 @@ impl Exec<'_> {
                                 match other {
                                     None => {
                                         r.view = Some(t.view.clone());
+                                        r.opaque = self.media.opaque(&t.texture);
                                         self.prepare_level2(encoder, r, &t.texture, Some(0));
                                     }
                                     Some(_) if *card_when_unreadable => {
@@ -986,6 +1102,7 @@ impl Exec<'_> {
                             Ok(Some(t)) => {
                                 r.view = Some(t.view.clone());
                                 let revision = self.media.texture_revision(&t.texture);
+                                r.opaque = self.media.opaque(&t.texture);
                                 self.prepare_level2(encoder, r, &t.texture, revision);
                             }
                             Ok(None) => {}
@@ -1335,7 +1452,8 @@ impl Exec<'_> {
         blend: PassBlend,
         clear: bool,
     ) -> Vec<Resolved> {
-        let (resolved, owned) = self.resolve_draws_owned(encoder, plan, draws, region);
+        let over = matches!(blend, PassBlend::Over);
+        let (resolved, owned) = self.resolve_draws_owned(encoder, plan, draws, region, over);
         self.draw_pass_with(encoder, plan, &resolved, region, target, clear, blend);
         // The pass that reads the group passes is recorded.
         for t in owned {
@@ -1584,6 +1702,18 @@ impl Exec<'_> {
         } else {
             wgpu::LoadOp::Load
         };
+        // What the last draw over the whole target hides, and the background,
+        // are not drawn.
+        let area = [
+            ox as u32,
+            oy as u32,
+            ox as u32 + target.width(),
+            oy as u32 + th,
+        ];
+        let cover = match blend {
+            PassBlend::Over => resolved.iter().rposition(|r| hides(r, area)),
+            PassBlend::Additive => None,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pm composite"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1601,7 +1731,7 @@ impl Exec<'_> {
             multiview_mask: None,
         });
         region_viewport(&mut pass, region, fw, fh, th);
-        if let Some((fill, fill_offset)) = fill_bind.as_ref() {
+        if let Some((fill, fill_offset)) = fill_bind.as_ref().filter(|_| cover.is_none()) {
             pass.set_pipeline(self.pipelines.background(format));
             pass.set_bind_group(0, &quad_bind, &[base]);
             pass.set_bind_group(1, fill, &[*fill_offset]);
@@ -1610,7 +1740,7 @@ impl Exec<'_> {
         // Consecutive draws of one kind keep their pipeline, and a repeated
         // source keeps its group; a pipeline change rebinds the source.
         let mut bound = Bound::default();
-        for (i, r) in resolved.iter().enumerate() {
+        for (i, r) in resolved.iter().enumerate().skip(cover.unwrap_or(0)) {
             let offset = base + ((i + 1) as u64 * UNIFORM_STRIDE) as u32;
             if r.level2.is_some() && r.solid.is_none() {
                 // Level 2: the resampler, or nothing when no part of the

@@ -70,7 +70,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
     let viewer: Value =
         serde_json::from_str(include_str!("../fixtures/viewer-handles-native-catalog.json"))
             .unwrap();
-    assert_eq!(catalog::tools().len(), 68);
+    assert_eq!(catalog::tools().len(), 67);
     for tool in catalog::tools() {
         let name = tool["name"].as_str().unwrap();
         // The composition tools add only an optional `compositionId`
@@ -87,6 +87,16 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 .cloned()
                 .unwrap_or_default();
             assert!(!required.contains(&Value::from("compositionId")), "{name}");
+        }
+        if name == "get_project_state" {
+            let prefix = "Honor the project memory index (goal, rules, open items and latest decisions); use project_memory for details. ";
+            tool["description"] = json!(format!("{prefix}{}", tool["description"].as_str().unwrap()));
+        }
+        if name == "edit_layer_strips" {
+            tool["description"] = json!(tool["description"].as_str().unwrap().replace(
+                "To unlock a layer, first send a state patch containing only locked: false.",
+                "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
+            ));
         }
         if name == "generate_captions" {
             // Reels' cue length and misheard-word fixes (w221, additive).
@@ -143,21 +153,6 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
             assert_eq!(
                 tool,
                 media["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|t| t["name"] == name)
-                    .unwrap()
-            );
-        } else if name == "project_memory" {
-            // Project memory keeps facts too (what footage shows, names,
-            // brand values): the native overlay replaces main's description.
-            let memory: Value =
-                serde_json::from_str(include_str!("../fixtures/memory-native-catalog.json"))
-                    .unwrap();
-            assert_eq!(
-                tool,
-                memory["tools"]
                     .as_array()
                     .unwrap()
                     .iter()
