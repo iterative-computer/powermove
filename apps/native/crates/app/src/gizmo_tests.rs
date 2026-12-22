@@ -18,9 +18,12 @@ use std::{
     sync::Arc,
 };
 
+type SurfacePick = async_channel::Receiver<Result<pm_engine_service::SurfaceReply, String>>;
+
 #[derive(Default)]
 struct Recorder {
     canvas_focuses: Cell<usize>,
+    surface_pick: Cell<Option<SurfacePick>>,
     studio_view: Cell<Option<pm_engine_service::studio::FreeView>>,
     lines: RefCell<Vec<OverlayLine>>,
     /// The marks sent with them (handles, knob, anchor rings, keyline).
@@ -225,6 +228,13 @@ impl Host for Recording {
     }
     fn focus_group(&self, group: Option<String>, _: &mut App) {
         self.0.focused_groups.borrow_mut().push(group);
+    }
+    fn pick_surface(
+        &self,
+        _: [f32; 2],
+        _: &App,
+    ) -> Option<SurfacePick> {
+        self.0.surface_pick.take()
     }
     fn scene3d_assets(&self, _: &App) -> Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>> {
         self.0.assets.borrow().clone()
@@ -1674,6 +1684,8 @@ fn the_text_tool_keeps_the_key_typed_until_its_text_has_the_keyboard(cx: &mut Te
 #[gpui::test]
 fn the_text_tool_types_a_new_layer_in_one_undo_step(cx: &mut TestAppContext) {
     let mut s = stage(cx);
+    let mut review = crate::see_changes::State::default();
+    assert!(!review.follow_edits(&s.rig.kernel.published(PROJECT).unwrap()));
     s.recorder.tool.set(Some(Tool::Text));
     let at = s.point_of([400., 300.]);
     s.vcx.simulate_click(at, Modifiers::none());
@@ -1712,6 +1724,10 @@ fn the_text_tool_types_a_new_layer_in_one_undo_step(cx: &mut TestAppContext) {
         Some("Hello there")
     );
     assert_eq!(channel(&layer, false, "position.x"), Some(400.));
+    assert!(
+        review.follow_edits(&s.rig.kernel.published(PROJECT).unwrap()),
+        "typing a new layer must retire the previous agent's review marks"
+    );
     assert_eq!(s.recorder.commands.borrow().as_slice(), ["toolSelect"]);
     let undo = Request::new(Caller::native(), Call::History(HistoryCall::Undo));
     s.rig.kernel.call(PROJECT, undo).wait().unwrap().unwrap();
@@ -3166,12 +3182,18 @@ fn a_double_click_on_an_imported_model_focuses_the_part_under_the_pointer(cx: &m
 }
 /// The stage with a camera, a softbox and a box added as Studio 3D layers.
 fn studio_stage(cx: &mut TestAppContext) -> Stage {
+    stage_with_studio_layers(cx, true)
+}
+fn stage_with_studio_layers(cx: &mut TestAppContext, with_model: bool) -> Stage {
     let mut s = stage(cx);
     for args in [
         serde_json::json!({"operation":"add_camera","id":"cam","patch":{"p":{"x":0,"y":1,"z":6,"targetX":0,"targetY":0,"targetZ":0}}}),
         serde_json::json!({"operation":"add_object","id":"box","object":{"source":{"primitive":"box"}}}),
         serde_json::json!({"operation":"add_light","id":"key","light":{"type":"area","p":{"x":1.2,"y":1,"z":1.5,"targetX":0.2,"targetY":0.5,"targetZ":0,"width":1,"height":0.6}}}),
     ] {
+        if !with_model && args["operation"] == "add_object" {
+            continue;
+        }
         let ack = s
             .rig
             .kernel
@@ -3211,6 +3233,43 @@ fn studio_stage(cx: &mut TestAppContext) -> Stage {
     });
     s
 }
+#[gpui::test]
+fn selected_2d_layer_drags_without_waiting_for_a_3d_surface(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    select_ids(&mut s, cx, &["l0"]);
+    let before = s.pose().position;
+    let (body, ..) = s.points();
+    let at = s.point_of(body);
+    // A displayed frame accepts asynchronous picks. Hold the reply until
+    // after mouse-up so the drag cannot depend on the render worker.
+    let (_sender, reply) = async_channel::bounded(1);
+    s.recorder.surface_pick.set(Some(reply));
+    // Command: the box's outline is close enough to snap to.
+    s.drag(cx, at, point(px(40.), px(-10.)), Modifiers::command());
+    assert_eq!(s.pose().position, [before[0] + 40., before[1] - 10.]);
+    assert!(s.recorder.surface_pick.take().is_some());
+    s.undo(cx);
+    assert_eq!(s.pose().position, before);
+    // A click in the same place still picks an overlapping model.
+    let (_sender, reply) = async_channel::bounded(1);
+    s.recorder.surface_pick.set(Some(reply));
+    click(&mut s, cx, body, Modifiers::none(), 1);
+    assert!(s.recorder.surface_pick.take().is_none());
+}
+
+#[gpui::test]
+fn a_light_alone_does_not_intercept_2d_picking(cx: &mut TestAppContext) {
+    let mut s = stage_with_studio_layers(cx, false);
+    select_ids(&mut s, cx, &["l0"]);
+    let (body, ..) = s.points();
+    select_ids(&mut s, cx, &[]);
+    let (_sender, reply) = async_channel::bounded(1);
+    s.recorder.surface_pick.set(Some(reply));
+    click(&mut s, cx, body, Modifiers::none(), 1);
+    assert!(s.recorder.surface_pick.take().is_some());
+    assert_eq!(selected(&s), ["l0"]);
+}
+
 /// Refresh for a 3D selection: it has no 2D poses to wait for.
 fn refresh_3d(s: &mut Stage, cx: &mut TestAppContext) {
     s.surface.update(&mut s.vcx, |g, cx| g.refresh(cx));
