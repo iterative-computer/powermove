@@ -42,6 +42,17 @@ pub struct Models {
     asset_versions: HashMap<String, u64>,
 }
 
+impl Models {
+    /// Answers the next questions with `asset` as model `id`, or, with
+    /// `None`, asks the host for it again.
+    pub fn stand_in(&mut self, id: &str, asset: Option<ModelAsset>) {
+        match asset {
+            Some(asset) => self.assets.insert(id.to_owned(), asset),
+            None => self.assets.remove(id),
+        };
+    }
+}
+
 /// A question's geometry host: the models, the request's editor camera,
 /// and the model ids it met without having them.
 pub struct GeomHost<'m> {

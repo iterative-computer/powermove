@@ -5337,27 +5337,31 @@ impl Controller {
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {
-                let Some(id) = cmd
+                let ids: Vec<String> = cmd
                     .args
                     .first()
                     .and_then(|v| v.as_array())
-                    .and_then(|v| v.first())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                // The layer clicked, or (a caller that names none) the first.
+                let Some(layer) = cmd
+                    .args
+                    .get(1)
                     .and_then(|v| v.as_str())
+                    .or_else(|| ids.first().map(String::as_str))
                 else {
                     return false;
                 };
                 let Some(published) = self.published.as_ref() else {
                     return false;
                 };
-                let rows = crate::layer_commands::layer_menu(published, id, self.time(), crate::layer_commands::can_paste());
-                let items = rows
-                    .iter()
-                    .find(|row| row["label"] == "Parent")
-                    .and_then(|row| row["children"].as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let items = crate::layer_commands::link_menu(published, layer, &ids);
+                if items.is_empty() {
+                    return false;
+                }
                 let choices = items.clone();
-                let ids = cmd.args.first().cloned().unwrap_or_default();
                 let host = self.host.clone();
                 crate::v4_native::menu(
                     window,
