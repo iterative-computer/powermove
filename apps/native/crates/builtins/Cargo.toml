@@ -18,6 +18,7 @@ pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-scene3d = { path = "../scene3d" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
 serde_json = "1"
+sha2 = "0.10"
 pm-time = { path = "../../../../engine/crates/pm-time" }
 pm-protocol = { path = "../../../../engine/crates/pm-protocol" }
 tempfile = "3"
@@ -44,7 +45,6 @@ pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }
 pm-media = { path = "../../../../engine/crates/pm-media" }
 roxmltree = "0.21"
-sha2 = "0.10"
 
 [dev-dependencies]
 pm-store-host = { path = "../store-host" }

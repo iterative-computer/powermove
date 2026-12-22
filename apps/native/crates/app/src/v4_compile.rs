@@ -1432,6 +1432,14 @@ fn compile(
         .map(|s| SharedString::from(s.to_owned()));
     let fixed_items = virtual_window.is_some()
         && meta.and_then(|m| m.get("fixedItems")) == Some(&Value::Bool(true));
+    // The model's material colour is content. Its frame uses theme tokens.
+    if let Some(swatch) = meta
+        .and_then(|m| m.get("materialSwatch"))
+        .and_then(Value::as_str)
+        .and_then(parse_hex)
+    {
+        compiled.sheet = compiled.sheet.bg(rgb(swatch));
+    }
     NodeView {
         slot_root: node.props.contains_key("data-pm-slot"),
         control_role: node.props.contains_key("aria-selected")

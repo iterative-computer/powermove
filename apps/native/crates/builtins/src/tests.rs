@@ -3856,6 +3856,40 @@ fn timeline_chrome_contributions_stack_per_extension_and_never_reach_the_workspa
     panels.close();
     actor.shutdown();
 }
+/// An extension's beat grid reaches the timeline's model as a script's does
+/// (#324), and `beatGrid: null` takes it away.
+#[test]
+fn an_extensions_beat_grid_reaches_the_timeline_model_and_null_removes_it() {
+    let actor = actor();
+    let panels = Arc::new(Builtins::new(actor.handle(), "synthetic", || {}).unwrap());
+    let graph = graph_of(
+        "export function activate({ timeline, commands }) {
+            timeline.chrome({ beatGrid: { beats: [0, 0.5, 1, 1.5], downbeats: [0] } });
+            commands.register({ id: 'clear', title: 'Clear' }, () => timeline.chrome({ beatGrid: null }));
+        }
+        export const view = () => jsx('text', { children: 'Beats' });",
+    );
+    finish(panels.mount_extension("beats", &graph, None).unwrap());
+    let shown = Some(&*panels);
+    chrome_when(&actor, shown, |c| c["timeline"]["beatGrid"].is_object());
+    let mut client =
+        pm_panel_timeline::TimelineClient::new(actor.handle(), "synthetic", Caller::native()).unwrap();
+    // The stored workspace has no grid; the window's view shows it.
+    assert!(client.model.chrome.beats.is_empty());
+    let window = panels.clone();
+    client.set_view(Arc::new(move |p| window.timeline_published(p)));
+    client.sync().unwrap();
+    assert_eq!(client.model.chrome.beats, [0, 500, 1000, 1500]);
+    assert_eq!(client.model.chrome.downbeats, [0]);
+    assert!(client.model.follows_publication(&client.published().unwrap()));
+    finish(panels.run_command("beats", "clear", &[]).unwrap());
+    // Null withdraws the grid: nothing is left in the window's chrome.
+    chrome_when(&actor, shown, |c| c["timeline"].get("beatGrid").is_none());
+    client.sync().unwrap();
+    assert!(client.model.chrome.beats.is_empty() && client.model.chrome.downbeats.is_empty());
+    panels.close();
+    actor.shutdown();
+}
 #[test]
 fn a_failed_generation_takes_down_its_overlay_chrome_and_painter() {
     let actor = actor();
@@ -6540,6 +6574,7 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     select_layer(&kernel, "model");
 
     let mut presenter = properties::Properties::default();
+    presenter.part_profile = Some(dir.path().into());
     presenter.originals.insert("a1".into(), file);
     let inspector = || {
         pm_panel_inspector::Inspector::new(
@@ -6586,6 +6621,7 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
         item,
         json!({
             "v":"0","label":name,"parent":null,"depth":0,"children":0,"visible":true,"edited":false,
+            "alias":item["alias"],"raw":item["raw"],"material":item["material"],"swatch":item["swatch"],"group":"",
         })
     );
     send(&mut presenter, select(json!("0")), 0.);
@@ -6593,6 +6629,12 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     assert_eq!(parts(&p)["parts"]["active"], "0");
     assert_eq!(parts(&p)["parts"]["activeName"], name);
+    assert_eq!(parts(&p)["parts"]["editableLabels"], true);
+    assert!(presenter.intent(&mut inspector(), native,
+        &json!({"type":"set-value","row":"3d.organize.0.label","value":"Display"}), 0.).unwrap().is_none());
+    let renamed = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    assert_eq!(parts(&renamed)["parts"]["items"][0]["alias"], "Display");
+    assert_eq!(parts(&renamed)["parts"]["items"][0]["label"], name);
     assert_eq!(parts(&p)["parts"]["activeEdited"], false);
     assert_eq!(parts(&p)["rows"].as_array().unwrap().len(), 3);
     let position = row(&p, "3d.part.0.position");
@@ -9277,6 +9319,49 @@ fn panel_header_regions_are_keyed_and_generation_scoped() {
     assert!(panels.panel_header_plans(restored).is_empty());
 }
 
+#[test]
+fn part_organizer_setting_round_trips_without_touching_the_agent_model() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
+    let row = |p: &Value| p["rows"].as_array().unwrap().iter()
+        .find(|r| r["id"] == "modelPartOrganizer").unwrap().clone();
+    let before = backend.settings_snapshot().unwrap();
+    assert_eq!(row(&before)["value"], "auto");
+    assert!(row(&before)["binding"].is_string());
+    let options = row(&before)["options"].clone();
+    assert!(options.as_array().unwrap().iter().any(|v|
+        v["v"] == "aero-sol" && v["label"] == "GPT Sol · Aero"
+    ));
+    let write = |value: &str| json!({"revision":before["revision"],"action":{
+        "type":"write","id":"modelPartOrganizer","value":value
+    }});
+    assert!(backend.settings_action(&write("arbitrary")).is_err());
+    let models::NativeCommand::State(tx) = backend.settings_action(&write("aero-sol")).unwrap()
+        else { panic!("Expected profile setting") };
+    kernel.state_transaction(tx).wait().unwrap().unwrap();
+    assert_eq!(row(&backend.settings_snapshot().unwrap())["value"], "aero-sol");
+}
+/// Opening a project never spends an organizing request on the models it
+/// already has, linked files the document only names included.
+#[test]
+fn models_a_project_opens_with_are_not_new_imports() {
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let document = json!({"id":"linked","name":"Linked","compId":"c","w":640,"h":360,"fps":30,"dur":10,
+        "bg":"#000000","comps":{},"layers":[],
+        "assets":{"model":{"id":"model","kind":"model","name":"phone.glb","sourcePath":"/models/phone.glb"}}});
+    let document = pm_model::json::parse(&document.to_string()).unwrap();
+    actor.handle().open("linked", pm_kernel::OpenSource::Untitled(document)).wait().unwrap().unwrap();
+    let panels = Builtins::new(actor.handle(), "linked", || {}).unwrap();
+    assert!(panels.known_assets.shared().contains("model"));
+    panels.close();
+    actor.shutdown();
+}
 /// The same source draws the same surface tree whether it runs here or in a
 /// confined helper: only where the JavaScript runs differs.
 #[test]
