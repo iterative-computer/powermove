@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(crate::continuation_guard::user_brief(&pinned), question);
         assert_eq!(
             crate::context::with_memory(&pinned, memory),
-            format!("{pinned}{memory}")
+            format!("{memory}\n\nUSER REQUEST\n{pinned}")
         );
         fs::remove_dir_all(profile).unwrap();
     }

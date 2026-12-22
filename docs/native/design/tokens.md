@@ -101,10 +101,11 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `colors.welcome_section_light` | Welcome stage: the Your Interface section's violet field, light end | `#8F7BFF` | `#8F7BFF` | `#8F7BFF` | `#8F7BFF` |
 | `colors.white` | Pure white: marks over the welcome field | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` |
 | `colors.window` | Chrome tone: the window ground under the toolbar, sidebar and status bar, around the content | `#EEEEF1` | `#0C0A08` | `#EEEEF1` | `#0C0A08` |
-| `metrics.agent_attachment` | Square draft attachment thumbnail edge | 56 | 56 | 56 | 56 |
-| `metrics.agent_attachment_sent` | Square sent attachment thumbnail edge | 40 | 40 | 40 | 40 |
+| `metrics.agent_attachment` | A row of the files a reply names | 56 | 56 | 56 | 56 |
+| `metrics.agent_attachment_sent` | The poster of a file a reply names | 40 | 40 | 40 | 40 |
 | `metrics.agent_gap` | Space between turns in the Agent conversation | 16 | 16 | 16 | 16 |
 | `metrics.agent_height` | Agent popover height when the window has room | 680 | 680 | 680 | 680 |
+| `metrics.agent_preview` | An attachment preview's height, in the composer and beside others in a message | 72 | 72 | 72 | 72 |
 | `metrics.agent_width` | Default agent panel width | 440 | 440 | 440 | 440 |
 | `metrics.align_well` | Least width of an alignment well: three cells at the least hit target | 72 | 72 | 72 | 72 |
 | `metrics.anchor_mark` | Anchor point crosshair circle | 11 | 11 | 11 | 11 |

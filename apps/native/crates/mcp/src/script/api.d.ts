@@ -94,7 +94,7 @@ declare namespace pm {
   function change<T>(label: string, fn: () => Promise<T> | T): Promise<T>;
   /** Run a named change block with a reason as an atomic sub-transaction; errors roll back only changes inside the block. */
   function change<T>(label: string, why: string, fn: () => Promise<T> | T): Promise<T>;
-  /** Live editor context: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. */
+  /** The editor as it is now: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. `asked`: where the person was as they sent their last message ({ playhead, selection, panel: the panel they last worked in }), null for a session no message started. */
   function context(): Promise<JsonObject>;
 
   /** Scratchpad for this project and agent run, kept across scripts, sessions and connections (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. A set never fails the script: what cannot be kept comes back as `{ ok: false, warning }` (logged too) and the edits stay. */
@@ -982,7 +982,9 @@ interface ProjectState {
   composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
   /** Set when the open composition changed since this session's last read (the person opened another tab, or a command did): which one it was and which it is now, in words. null otherwise. The script's result says it too. */
   compositionChanged: string | null;
+  /** The person's playhead as they sent their message; a script's transport.seek moves it for this session only. */
   playhead: Seconds;
+  /** The layers they had selected as they sent it. */
   selection: LayerId[];
   layerCount: number;
 }

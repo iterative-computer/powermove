@@ -710,6 +710,7 @@ fn main() -> Result<()> {
                 })
             }));
             automation.agent_projects = Some(Arc::new(pm_agents::launch::grants::project));
+            automation.agent_asked = Some(Arc::new(pm_agents::launch::grants::asked));
         }
         // The server itself starts once the library is attached (first_run).
         Ok((actor, engine, mcp_host, tools))

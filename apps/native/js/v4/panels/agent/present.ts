@@ -1105,8 +1105,9 @@ export type Entry =
       said: Message[];
       /** The person stopped it. */
       stopped?: boolean;
+      /** The turn still runs: the directions in it the agent hasn't answered. */
+      live?: { unanswered: Set<string> };
     }
-  | { kind: "working"; key: string; label: string }
   /** What a finished turn kept in project memory, under its reply. */
   | { kind: "kept"; key: string; notes: string[]; ids: string[] };
 
@@ -1362,9 +1363,94 @@ function fold(
     ...(durations.length ? { durationMs: Math.max(...durations) } : {}),
   };
 }
+const liveWork = (key: string, s: Snapshot, items: Message[], unanswered: Set<string>): Entry => ({
+  kind: "work",
+  key,
+  label: s.elapsedMs === null ? "Working" : `Working for ${workDuration(s.elapsedMs)}`,
+  summary: workSummary(items.flatMap((m) => m.steps.map((row) => row.value as Obj)), true, false),
+  items,
+  said: items.filter((m) => m.role === "user"),
+  live: { unanswered },
+});
+/** The words of a finished turn's reply, whole, as Copy takes them. */
+export function replyText(list: Entry[]): string {
+  return list
+    .flatMap((e) => (e.kind === "message" && e.message.role !== "user" ? [e.message] : []))
+    .flatMap((m) =>
+      m.role === "assistant"
+        ? m.value.error === true || m.value.stopped === true ? [] : [str(m.value.text)]
+        : m.steps.filter((row) => row.value.kind === "text").map((row) => str(row.value.text)))
+    .filter((text) => text.trim() !== "")
+    .join("\n\n");
+}
+/** A long message folds to its first lines (null: it is short enough whole). */
+export function foldedMessage(text: string): string | null {
+  const wide = 44; // characters on a line of a docked panel's bubble
+  const lines = (part: string) => Math.max(1, Math.ceil(part.length / wide));
+  const total = text.split("\n").reduce((sum, part) => sum + lines(part), 0);
+  if (total <= 12) return null;
+  const kept: string[] = [];
+  let room = 8;
+  for (const part of text.split("\n")) {
+    if (lines(part) > room) {
+      if (room > 0) kept.push(part.slice(0, room * wide).replace(/\s+\S*$/, ""));
+      break;
+    }
+    kept.push(part);
+    room -= lines(part);
+  }
+  return kept.join("\n").trimEnd();
+}
+/** One thing a running turn shows: a message whole, or one row of its trace
+ * (`only`: which of a run of tool calls; `aside`: words the agent has worked on
+ * since). */
+export type Latest =
+  | { kind: "message"; message: Message }
+  | { kind: "row"; message: Message; row: Activity; only?: Set<number>; aside?: boolean };
+/** How many of a running turn's latest steps stand in view. */
+export const LATEST_STEPS = 4;
 /**
- * A finished turn reads prompt → "Worked for 2m 30s" → answer; the work it
- * did folds behind that row. The running turn stays open with its timer.
+ * What a running turn shows while its work is folded: its latest steps, a
+ * window that rolls on in place, so a long turn never grows down the panel.
+ * What the person said, asked for or must act on always stays; the step in
+ * flight is the live line's.
+ */
+export function latestWork(items: Message[], keep = LATEST_STEPS): Latest[] {
+  const out: Latest[] = [];
+  let left = keep;
+  for (const message of [...items].reverse()) {
+    if (message.role !== "trace") {
+      out.push({ kind: "message", message });
+      continue;
+    }
+    let aside = false;
+    for (const row of activity(message.steps).reverse()) {
+      if (row.kind === "tools") {
+        aside = true;
+        const only = new Set<number>();
+        for (let i = row.details.length - 1; i >= 0; i--) {
+          const d = row.details[i]!;
+          if (d.status === "running" && !d.task) continue;
+          if (d.needsModel || (d.task && d.status === "running")) only.add(i);
+          else if (left > 0) {
+            only.add(i);
+            left--;
+          }
+        }
+        if (only.size) out.push({ kind: "row", message, row, only });
+      } else if (row.kind === "question") out.push({ kind: "row", message, row });
+      else if (left > 0) {
+        out.push({ kind: "row", message, row, aside });
+        left--;
+      }
+    }
+  }
+  return out.reverse();
+}
+/**
+ * A turn reads prompt → "Worked for 2m 30s" → answer; the work it did folds
+ * behind that row. The running turn has the same row in the same place,
+ * counting ("Working for 12s").
  */
 export function entries(s: Snapshot, list = messages(s)): Entry[] {
   // Queued messages wait above the composer (`s.queue`), not in the thread.
@@ -1389,17 +1475,18 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     });
   let i = 0;
   while (i < list.length && !isPrompt(list[i]!)) plain(list[i++]!);
-  let lastPrompt = -1;
   while (i < list.length) {
     const start = i;
     let end = start + 1;
     while (end < list.length && !isPrompt(list[end]!)) end++;
     i = end;
-    lastPrompt = out.length;
     plain(list[start]!);
     const body = list.slice(start + 1, end);
-    const live = running && end === list.length;
-    const grouped = live ? null : fold(body);
+    if (running && end === list.length) {
+      out.push(liveWork(`work-${list[start]!.key}`, s, body, unanswered));
+      continue;
+    }
+    const grouped = fold(body);
     if (!grouped) {
       body.forEach(plain);
       continue;
@@ -1425,14 +1512,8 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     grouped.reply.forEach(plain);
     if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes, ids });
   }
-  if (running) {
-    const label = s.stopping
-      ? "Stopping…"
-      : `Working for ${workDuration(s.elapsedMs ?? 0)}`;
-    // The timer sits under the request it answers, above the work.
-    const at = lastPrompt >= 0 ? lastPrompt + 1 : out.length;
-    out.splice(at, 0, { kind: "working", key: "working", label });
-  }
+  if (running && !out.some((e) => e.kind === "work" && e.live))
+    out.push(liveWork("work-live", s, [], unanswered));
   return out;
 }
 
