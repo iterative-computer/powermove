@@ -15,6 +15,35 @@ fn full(width: u32, height: u32) -> [f64; 6] {
     [f64::from(width), 0.0, 0.0, f64::from(height), 0.0, 0.0]
 }
 
+/// When every shutter sample of a blurred layer produces an identical draw
+/// (stationary transform and identical content), restore its full `alpha` so
+/// the layer draws directly without allocating an accumulation target.
+fn restore_full_alpha(content: &mut Content, sample_alpha: f64, alpha: f64) -> bool {
+    match content {
+        Content::Placed(p) => restore_full_alpha(&mut p.content, sample_alpha, alpha),
+        Content::Texture {
+            source, alpha: a, ..
+        } => {
+            if matches!(source, Source::Object3d(_)) || (*a - sample_alpha).abs() > 1e-12 {
+                return false;
+            }
+            *a = alpha;
+            true
+        }
+        Content::Solid(s) => {
+            if sample_alpha <= 1e-12 {
+                return false;
+            }
+            let scale = alpha / sample_alpha;
+            for c in &mut s.color {
+                *c *= scale;
+            }
+            true
+        }
+        Content::Composite(_) => false,
+    }
+}
+
 /// The accumulation target of one blurred layer: transparent, in the
 /// parent's pixel space.
 fn accumulation(
@@ -56,6 +85,7 @@ pub(crate) fn blur_layer<'d>(
     let fps = level_fps(scope.comp);
     let sample_alpha = alpha / f64::from(n);
     let outer_center = b.video_center;
+    let outer_blur_precomps = std::mem::take(&mut b.blur_precomps);
     b.video_center = Some(outer_center.unwrap_or(time));
     let mut draws = Vec::with_capacity(n as usize);
     let mut result = Ok(());
@@ -83,10 +113,18 @@ pub(crate) fn blur_layer<'d>(
         }
     }
     b.video_center = outer_center;
+    b.blur_precomps = outer_blur_precomps;
     b.studio_shutters = outer_shutters;
     result?;
     if draws.is_empty() {
         return Ok(None);
+    }
+    if draws.len() == n as usize
+        && n > 1
+        && draws[1..].iter().all(|d| d == &draws[0])
+        && restore_full_alpha(&mut draws[0].content, sample_alpha, alpha)
+    {
+        return Ok(Some(draws.swap_remove(0)));
     }
     Ok(Some(Draw {
         layer: js::layer_id(layer),
@@ -126,6 +164,7 @@ pub(crate) fn blur_group<'d>(
     let fps = level_fps(scope.comp);
     let outer_blur = b.blur.take();
     let outer_center = b.video_center;
+    let outer_blur_precomps = std::mem::take(&mut b.blur_precomps);
     b.video_center = Some(outer_center.unwrap_or(time));
     let mut draws = Vec::with_capacity(n as usize);
     for s in 0..n {
@@ -142,6 +181,7 @@ pub(crate) fn blur_group<'d>(
         });
     }
     b.video_center = outer_center;
+    b.blur_precomps = outer_blur_precomps;
     b.studio_shutters = outer_shutters;
     b.blur = outer_blur;
     Draw {

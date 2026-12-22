@@ -232,7 +232,11 @@ impl CompUpcoming {
                 continue;
             };
             let media = matches!(kind, "image" | "video" | "precomp");
-            if !media && kind != "shader" && !has_program_stages(layer) {
+            if !media
+                && kind != "shader"
+                && !has_program_stages(layer)
+                && !has_material_comp_refs(layer)
+            {
                 continue;
             }
             if kind == "group" {
@@ -322,7 +326,35 @@ fn visit_upcoming_indexed<'d>(
                 && let Some(at) = upcoming_source_time(layer, seconds)
             {
                 let at = crate::retime::keep_frame_rate(layer, &child, at);
-                visit_upcoming_indexed(&child, at, (0., 0.), depth + 1, deadline, Some(cache), visit);
+                let child_scale = upcoming_precomp_scale(comp, layer, &child, seconds, scale);
+                visit_upcoming_indexed(
+                    &child,
+                    at,
+                    child_scale,
+                    depth + 1,
+                    deadline,
+                    Some(cache),
+                    visit,
+                );
+            }
+            if depth < plan::PRECOMP_MAX_DEPTH {
+                for comp_id in material_comp_ids(layer) {
+                    if let Ok(child) = Comp::in_root(comp.root(), &comp_id, comp.revision()) {
+                        let at = upcoming_source_time(layer, seconds)
+                            .unwrap_or(0.)
+                            .clamp(0., child.duration().max(0.));
+                        let mat_scale = material_capture_scale(&child);
+                        visit_upcoming_indexed(
+                            &child,
+                            at,
+                            mat_scale,
+                            depth + 1,
+                            deadline,
+                            Some(cache),
+                            visit,
+                        );
+                    }
+                }
             }
         }
         return;
@@ -336,7 +368,11 @@ fn visit_upcoming_indexed<'d>(
             continue;
         };
         let media = matches!(kind, "image" | "video" | "precomp");
-        if !media && kind != "shader" && !has_program_stages(layer) {
+        if !media
+            && kind != "shader"
+            && !has_program_stages(layer)
+            && !has_material_comp_refs(layer)
+        {
             continue;
         }
         let from = to_number(member(layer_node, "from"));
@@ -354,9 +390,27 @@ fn visit_upcoming_indexed<'d>(
             && let Some(at) = upcoming_source_time(layer, seconds)
         {
             let at = crate::retime::keep_frame_rate(layer, &child, at);
-            // Use the original still for nested draws, where the child's
-            // projected density can differ from the outer render scale.
-            visit_upcoming_indexed(&child, at, (0., 0.), depth + 1, deadline, None, visit);
+            let child_scale = upcoming_precomp_scale(comp, layer, &child, seconds, scale);
+            visit_upcoming_indexed(&child, at, child_scale, depth + 1, deadline, None, visit);
+        }
+        if depth < plan::PRECOMP_MAX_DEPTH {
+            for comp_id in material_comp_ids(layer) {
+                if let Ok(child) = Comp::in_root(comp.root(), &comp_id, comp.revision()) {
+                    let at = upcoming_source_time(layer, seconds)
+                        .unwrap_or(0.)
+                        .clamp(0., child.duration().max(0.));
+                    let mat_scale = material_capture_scale(&child);
+                    visit_upcoming_indexed(
+                        &child,
+                        at,
+                        mat_scale,
+                        depth + 1,
+                        deadline,
+                        None,
+                        visit,
+                    );
+                }
+            }
         }
     }
 }
@@ -379,6 +433,74 @@ fn has_program_stages(layer: &pm_model::Node) -> bool {
         || truthy(layer.get("transitionIn"))
         || truthy(layer.get("transitionOut"))
         || is_str(layer.get("type"), "extension")
+}
+
+/// Composition IDs referenced as live Studio 3D or extrusion surface maps on
+/// `layer` (matching `studio/material_capture.rs::references`).
+fn material_comp_ids(layer: &pm_model::Node) -> Vec<String> {
+    use pm_eval::node::{entries, member, string, truthy};
+    let mut out = Vec::new();
+    let mut push = |id: &pm_model::JsString| {
+        if let Some(s) = id.as_str()
+            && !s.is_empty()
+            && !out.iter().any(|existing: &String| existing == s)
+        {
+            out.push(s.to_owned());
+        }
+    };
+    let data = member(Some(layer), "d");
+    let object = member(member(data, "data"), "object");
+    if let Some(screen) = string(member(member(object, "material"), "screen")) {
+        push(screen);
+    }
+    let mut scan_maps = |maps: Option<&pm_model::Node>| {
+        let Some(maps) = maps else {
+            return;
+        };
+        for (_, source) in entries(maps) {
+            if let Some(comp_id) = string(member(source.node(), "compositionId")) {
+                push(comp_id);
+            }
+        }
+    };
+    scan_maps(member(member(object, "material"), "maps"));
+    if let Some(source_mats) = member(object, "sourceMaterials") {
+        for (_, mat_maps) in entries(source_mats) {
+            scan_maps(mat_maps.node());
+        }
+    }
+    let extrusion = member(data, "extrusion");
+    if truthy(member(extrusion, "enabled"))
+        && let Some(surfaces) = member(extrusion, "surfaces")
+    {
+        for (_, surface) in entries(surfaces) {
+            scan_maps(member(surface.node(), "maps"));
+        }
+    }
+    out
+}
+
+fn has_material_comp_refs(layer: &pm_model::Node) -> bool {
+    !material_comp_ids(layer).is_empty()
+}
+
+/// Playback material capture scale for a referenced Studio 3D / extrusion
+/// composition (matching `material_capture.rs`'s 512px playback target).
+fn material_capture_scale(comp: &Comp<'_>) -> (f64, f64) {
+    use pm_eval::node::to_number;
+    let cw = to_number(comp.member("w"));
+    let ch = to_number(comp.member("h"));
+    let sx = if cw.is_finite() && cw > 0. {
+        (512. / cw).clamp(0.05, 1.)
+    } else {
+        0.5
+    };
+    let sy = if ch.is_finite() && ch > 0. {
+        (512. / ch).clamp(0.05, 1.)
+    } else {
+        0.5
+    };
+    (sx, sy)
 }
 
 fn upcoming_programs<'a>(
@@ -493,6 +615,29 @@ pub(super) fn program_layers<'a>(
                     seen,
                 );
             }
+            if depth < plan::PRECOMP_MAX_DEPTH {
+                for comp_id in material_comp_ids(layer) {
+                    if let Ok(child) = Comp::in_root(comp.root(), &comp_id, comp.revision()) {
+                        let at = upcoming_source_time(layer, from).unwrap_or(0.);
+                        let speed =
+                            upcoming_source_time(layer, from + 1.).map_or(0., |next| next - at);
+                        collect(
+                            &child,
+                            &|time| {
+                                let mapped = if speed > 0. {
+                                    from + (time - at) / speed
+                                } else {
+                                    from
+                                };
+                                parent_time(mapped.max(from).min(end))
+                            },
+                            depth + 1,
+                            layers,
+                            seen,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -521,44 +666,165 @@ pub(super) fn program_layers<'a>(
     result
 }
 
+/// Multiply non-expression parent scale factors along `layer`'s parent chain
+/// and report whether any ancestor is 3D or has an expression-driven scale.
+fn upcoming_parent_chain(
+    comp: &Comp<'_>,
+    layer: &pm_model::Node,
+    seconds: f64,
+) -> ((f64, f64), bool) {
+    use pm_eval::node::{is_str, member, string, truthy};
+    let mut sx = 1.0_f64;
+    let mut sy = 1.0_f64;
+    let mut uncertain = truthy(member(Some(layer), "is3D")) || truthy(member(Some(layer), "threeD"));
+    let mut current = layer;
+    let mut visited = [std::ptr::null::<pm_model::Node>(); 16];
+    let mut hops = 0usize;
+    while hops < visited.len() {
+        let Some(parent_id) = string(member(Some(current), "parent")).and_then(|s| s.as_str())
+        else {
+            break;
+        };
+        if parent_id.is_empty() {
+            break;
+        }
+        let Some(parent) = comp
+            .layers()
+            .iter()
+            .find(|candidate| is_str(candidate.get("id"), parent_id))
+        else {
+            uncertain = true;
+            break;
+        };
+        let ptr = std::ptr::from_ref(parent);
+        if visited[..hops].contains(&ptr) {
+            break;
+        }
+        visited[hops] = ptr;
+        hops += 1;
+        if truthy(member(Some(parent), "is3D")) || truthy(member(Some(parent), "threeD")) {
+            uncertain = true;
+        }
+        let p = member(Some(parent), "p");
+        for (channel_name, acc) in [("scale.x", &mut sx), ("scale.y", &mut sy)] {
+            let channel = member(p, channel_name);
+            if truthy(member(channel, "expr")) {
+                uncertain = true;
+            } else {
+                let zoom = upcoming_value(channel, seconds).to_number();
+                if zoom.is_finite() {
+                    *acc *= (zoom.abs() / 100.).clamp(0.01, 16.);
+                }
+            }
+        }
+        current = parent;
+    }
+    ((sx, sy), uncertain)
+}
+
+/// Approximate render scale inside a nested `precomp` layer so stills inside
+/// precomps request viewer-sized previews that fit within the prefetch budget
+/// instead of falling back to unprefetched full-resolution decodes.
+fn upcoming_precomp_scale(
+    comp: &Comp<'_>,
+    layer: &pm_model::Node,
+    child: &Comp<'_>,
+    seconds: f64,
+    scale: (f64, f64),
+) -> (f64, f64) {
+    use pm_eval::node::{member, to_number, truthy};
+    if scale.0 <= 0. || scale.1 <= 0. {
+        return (0., 0.);
+    }
+    let data = member(Some(layer), "d");
+    let p = member(Some(layer), "p");
+    let cw = to_number(child.member("w"));
+    let ch = to_number(child.member("h"));
+    let dim = |key, fallback: f64| {
+        let v = upcoming_value(member(data, key), seconds).to_number();
+        if v.is_finite() && v > 0. {
+            v
+        } else if fallback.is_finite() && fallback > 0. {
+            fallback
+        } else {
+            1.
+        }
+    };
+    let lw = dim("w", cw);
+    let lh = dim("h", ch);
+    let base_x = scale.0 * (lw / if cw.is_finite() && cw > 0. { cw } else { lw });
+    let base_y = scale.1 * (lh / if ch.is_finite() && ch > 0. { ch } else { lh });
+    let continuous = truthy(member(Some(layer), "collapse"))
+        || truthy(member(Some(layer), "continuous"))
+        || truthy(member(data, "continuous"));
+    if !continuous {
+        return (base_x.clamp(0.05, 4.), base_y.clamp(0.05, 4.));
+    }
+    let ((psx, psy), uncertain) = upcoming_parent_chain(comp, layer, seconds);
+    let zoom = |key| {
+        let ch = member(p, key);
+        if truthy(member(ch, "expr")) {
+            1.5
+        } else {
+            let z = upcoming_value(ch, seconds).to_number();
+            if z.is_finite() {
+                (z.abs() / 100.).clamp(0.05, 8.)
+            } else {
+                1.
+            }
+        }
+    };
+    let margin = if uncertain { 1.5 } else { 1. };
+    let sx = (base_x * zoom("scale.x") * psx * margin).max(base_x);
+    let sy = (base_y * zoom("scale.y") * psy * margin).max(base_y);
+    (sx.clamp(0.05, 4.), sy.clamp(0.05, 4.))
+}
+
 fn upcoming_edge(
+    comp: &Comp<'_>,
     layer: &pm_model::Node,
     record: &pm_model::Node,
     seconds: f64,
     scale: (f64, f64),
 ) -> Option<u32> {
     use pm_eval::node::{member, to_number, truthy};
-    let layer = Some(layer);
-    if scale.0 == 0. || truthy(member(layer, "parent")) || truthy(member(layer, "is3D")) {
+    if scale.0 <= 0. || scale.1 <= 0. {
         return None;
     }
+    let ((parent_sx, parent_sy), mut uncertain) = upcoming_parent_chain(comp, layer, seconds);
+    let layer = Some(layer);
     let data = member(layer, "d");
     let p = member(layer, "p");
-    let dimension = |size, transform| {
+    let mut dimension = |size, transform, parent_scale: f64| {
         let native = to_number(member(Some(record), size));
         let size = upcoming_value(member(data, size), seconds).to_number();
-        let channel = member(p, transform);
-        if truthy(member(channel, "expr")) {
+        let base = if size.is_finite() && size > 0. {
+            size
+        } else {
+            native
+        };
+        if !base.is_finite() || base <= 0. {
             return None;
         }
-        let zoom = upcoming_value(channel, seconds).to_number();
-        Some(
-            if size.is_finite() && size > 0. {
-                size
-            } else {
-                native
-            } * if zoom.is_finite() {
-                zoom.abs() / 100.
-            } else {
-                1.
-            },
-        )
+        let channel = member(p, transform);
+        let zoom = if truthy(member(channel, "expr")) {
+            uncertain = true;
+            1.
+        } else {
+            let z = upcoming_value(channel, seconds).to_number();
+            if z.is_finite() { z.abs() / 100. } else { 1. }
+        };
+        Some(base * zoom * parent_scale)
     };
     // Use the larger output scale so rotated layers get enough pixels.
     let density = scale.0.max(scale.1);
-    let (w, h) = (dimension("w", "scale.x")?, dimension("h", "scale.y")?);
+    let (w, h) = (
+        dimension("w", "scale.x", parent_sx)?,
+        dimension("h", "scale.y", parent_sy)?,
+    );
+    let margin = if uncertain { 1.5 } else { 1. };
     crate::exec::source_edge(
-        &[w * density, 0., 0., h * density, 0., 0.],
+        &[w * density * margin, 0., 0., h * density * margin, 0., 0.],
         [0., 0., 1., 1.],
         None,
     )
@@ -709,7 +975,7 @@ impl Renderer {
                 };
                 let interpret = crate::footage::interpretation(record);
                 if kind == "image" {
-                    let edge = upcoming_edge(layer, record, seconds, scale);
+                    let edge = upcoming_edge(comp, layer, record, seconds, scale);
                     if !request.export && stills.insert((asset, edge)) {
                         self.media.prepare_image(&path, edge, interpret.as_ref());
                     }
@@ -895,5 +1161,96 @@ mod upcoming_tests {
                 ("nested".into(), "video".into(), Some(2.5))
             ]
         );
+    }
+
+    #[test]
+    fn precomp_parented_and_3d_stills_compute_bounded_preview_edges() {
+        let project = json!({
+            "id":"root","w":1080,"h":1920,"layers":[
+                {"id":"pc","type":"precomp","on":true,"from":0,"dur":2,"d":{"comp":"child","w":1080,"h":1920}}
+            ],
+            "comps":{"child":{"w":1080,"h":1920,"layers":[
+                {"id":"rig","type":"null","on":true,"from":0,"dur":2,"p":{"scale.x":{"v":50},"scale.y":{"v":50}}},
+                {"id":"ui","type":"image","on":true,"from":0,"dur":2,"parent":"rig","is3D":true,
+                    "d":{"asset":"shell","w":1500,"h":1040},"p":{"scale.x":{"v":100},"scale.y":{"v":100}}}
+            ]}},
+            "assets":{"shell":{"w":6000,"h":4160,"format":"png"}}
+        });
+        let doc = Document::new(
+            Some(pm_model::json::parse(&project.to_string()).unwrap()),
+            1,
+        );
+        let comp = Comp::resolve(&doc, "root").unwrap();
+        let mut edges = Vec::new();
+        visit_upcoming(
+            &comp,
+            0.5,
+            (0.5, 0.5),
+            0,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            &mut |c, layer, kind, seconds, scale| {
+                if kind == "image" {
+                    let record = c.root().get("assets").unwrap().get("shell").unwrap();
+                    edges.push(upcoming_edge(c, layer, record, seconds, scale));
+                }
+            },
+        );
+        assert_eq!(edges.len(), 1);
+        let edge = edges[0].expect("nested parented 3D still should request a bounded preview");
+        assert!(
+            edge <= 2048,
+            "preview edge {edge} should stay well below native 6000px"
+        );
+    }
+
+    #[test]
+    fn lookahead_follows_extrusion_surface_material_compositions() {
+        let project = json!({
+            "id":"root","w":1080,"h":1920,"layers":[
+                {"id":"slab","type":"shape","threeD":true,"on":true,"from":1,"dur":3,"d":{
+                    "extrusion":{
+                        "enabled":true,
+                        "surfaces":{"front":{"maps":{"color":{"compositionId":"screen"}}}}
+                    }
+                }}
+            ],
+            "comps":{"screen":{"w":3000,"h":2080,"layers":[
+                {"id":"bg","type":"shader","on":true,"from":0,"dur":5,"d":{"code":"// screen shader"}},
+                {"id":"pic","type":"image","on":true,"from":0,"dur":5,"d":{"asset":"ui","w":3000,"h":2080}}
+            ]}},
+            "assets":{"ui":{"w":6000,"h":4160,"format":"png"}}
+        });
+        let doc = Document::new(
+            Some(pm_model::json::parse(&project.to_string()).unwrap()),
+            1,
+        );
+        let selected = program_layers(&doc, "root")
+            .into_iter()
+            .filter_map(crate::shader_layers::exec::prewarm_source)
+            .map(|(_, source, _)| source)
+            .collect::<Vec<_>>();
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].contains("// screen shader"));
+
+        let comp = Comp::resolve(&doc, "root").unwrap();
+        let mut seen_shader = false;
+        let mut seen_edge = None;
+        visit_upcoming(
+            &comp,
+            2.,
+            (0.5, 0.5),
+            0,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            &mut |c, layer, kind, seconds, scale| {
+                if kind == "shader" {
+                    seen_shader = true;
+                } else if kind == "image" {
+                    let record = c.root().get("assets").unwrap().get("ui").unwrap();
+                    seen_edge = upcoming_edge(c, layer, record, seconds, scale);
+                }
+            },
+        );
+        assert!(seen_shader);
+        assert_eq!(seen_edge, Some(1024));
     }
 }

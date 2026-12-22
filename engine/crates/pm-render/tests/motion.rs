@@ -797,3 +797,78 @@ fn blurred_precomps_hold_one_sample_at_a_time() {
     // The frame's row-order target, the accumulation, and one sample.
     assert!(pooled <= (2 * frame + 2 * sample) as u64, "{pooled}");
 }
+
+#[test]
+fn stationary_blurred_layer_skips_accumulation_with_exact_parity() {
+    let mut still = layer(
+        "still",
+        "solid",
+        json!({ "color": "#33AAFF", "w": 120.0, "h": 80.0 }),
+        40.0,
+        30.0,
+        4.0,
+    );
+    still["p"]["opacity"]["v"] = json!(60.0);
+    still["mblur"] = json!(true);
+    let doc_blur = load(&project(200, 140, 60.0, no_fill(), vec![still.clone()]));
+    still["mblur"] = json!(false);
+    let doc_sharp = load(&project(200, 140, 60.0, no_fill(), vec![still]));
+
+    let mut renderer = Renderer::headless().unwrap();
+    let mut request = RenderRequest::sized(Size::new(200, 140), Precision::Float16);
+    request.motion_blur = MotionBlur::Samples(6);
+    let blurred = render(&mut renderer, &doc_blur, 0.5, &request);
+    let sharp = render(&mut renderer, &doc_sharp, 0.5, &request);
+    assert_eq!(blurred, sharp, "stationary blurred layer must match sharp render");
+}
+
+#[test]
+fn playback_blurred_precomp_reuses_center_time_comp_across_shutter_samples() {
+    let mut inner = layer(
+        "i",
+        "solid",
+        json!({ "color": "#FF6B1A", "w": 100.0, "h": 100.0 }),
+        10.0,
+        10.0,
+        4.0,
+    );
+    set(
+        &mut inner,
+        "rotation",
+        keys(json!(0), &[(0.0, json!(0)), (2.0, json!(180))]),
+    );
+    let mut pc = layer(
+        "pc",
+        "precomp",
+        json!({ "comp": "K", "w": 200, "h": 160 }),
+        0.0,
+        0.0,
+        4.0,
+    );
+    set(
+        &mut pc,
+        "position.x",
+        keys(json!(0), &[(0.0, json!(0)), (2.0, json!(200))]),
+    );
+    pc["mblur"] = json!(true);
+    let mut doc = project(400, 200, 60.0, no_fill(), vec![pc]);
+    composition(&mut doc, "K", 200, 160, 60.0, vec![inner]);
+    let doc = load(&doc);
+
+    let mut renderer = Renderer::headless().unwrap();
+    let mut playback = RenderRequest::sized(Size::new(400, 200), Precision::Float16);
+    playback.motion_blur = MotionBlur::Kind(MotionBlurKind::PreviewPlaying);
+    playback.read_ahead = true;
+    let blurred = render(&mut renderer, &doc, 0.5, &playback);
+
+    let mut sharp_req = playback.clone();
+    sharp_req.motion_blur = MotionBlur::Off;
+    let sharp = render(&mut renderer, &doc, 0.5, &sharp_req);
+
+    // Outer transform must still blur across shutter samples while reusing
+    // the center-time precomp target within the pool budget.
+    assert_ne!(blurred, sharp, "playback precomp should retain outer motion blur");
+    let sample = 200 * 160 * 8;
+    let frame = 400 * 200 * 8;
+    assert!(renderer.pooled_bytes() <= (2 * frame + 2 * sample) as u64);
+}

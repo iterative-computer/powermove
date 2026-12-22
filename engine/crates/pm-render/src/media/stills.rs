@@ -243,32 +243,37 @@ fn decode(
             blocked = wake.wait(blocked).unwrap();
         }
     }
-    // The frame's probe reads the file's facts first, once per stamp. Read
-    // whole here, the still gives them, and is not decoded twice for them.
-    // The file's facts are those of its default reading (a gain-map still
-    // as HDR); a still read for its SDR base is decoded as such.
-    let rendition = key.3.rendition;
-    let default = rendition == pm_media::image::Rendition::default();
-    let (facts, whole) = match known {
-        Some(facts) => (facts, None),
-        None => {
-            let whole = pm_media::image::read(path, pool).ok();
-            (super::still_facts_from(path, whole.as_ref()), whole)
+    // The frame's probe reads the file's facts first, once per stamp. For a
+    // large 8-bit sRGB PNG/JPEG preview, probe the header and decode only the
+    // requested thumbnail instead of decoding the full-resolution image first.
+    let decoded = if known.is_none()
+        && let Some((preview_still, edge)) = super::try_preview_first(path, pool, key.3)
+    {
+        Ok((preview_still, Some(edge)))
+    } else {
+        let rendition = key.3.rendition;
+        let default = rendition == pm_media::image::Rendition::default();
+        let (facts, whole) = match known {
+            Some(facts) => (facts, None),
+            None => {
+                let whole = pm_media::image::read(path, pool).ok();
+                (super::still_facts_from(path, whole.as_ref()), whole)
+            }
+        };
+        let whole = whole.filter(|_| default);
+        // The facts say whether the frame reads a preview of this still or the
+        // whole of it.
+        let edge = key.3.normalized(Some(&facts)).edge;
+        match (edge, whole) {
+            (Some(edge), whole) => pm_media::image::imageio::read_preview(path, pool, edge)
+                .map(|still| (still, Some(edge)))
+                .or_else(|_| match whole {
+                    Some(whole) => Ok((whole, None)),
+                    None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
+                }),
+            (None, Some(whole)) => Ok((whole, None)),
+            (None, None) => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
         }
-    };
-    let whole = whole.filter(|_| default);
-    // The facts say whether the frame reads a preview of this still or the
-    // whole of it.
-    let edge = key.3.normalized(Some(&facts)).edge;
-    let decoded = match (edge, whole) {
-        (Some(edge), whole) => pm_media::image::imageio::read_preview(path, pool, edge)
-            .map(|still| (still, Some(edge)))
-            .or_else(|_| match whole {
-                Some(whole) => Ok((whole, None)),
-                None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
-            }),
-        (None, Some(whole)) => Ok((whole, None)),
-        (None, None) => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
     };
     if estimate.is_none() {
         shared.unknown.store(false, Ordering::Release);

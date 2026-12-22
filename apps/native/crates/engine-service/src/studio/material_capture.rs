@@ -182,6 +182,232 @@ fn has_expression(value: &Value) -> bool {
         _ => false,
     }
 }
+
+/// Built-in effects whose fragment shaders do not read `u_time`, `u_frame`,
+/// or temporal history, so a layer with only constant-parameter instances
+/// of these effects (and no external layer inputs) remains a static still.
+fn is_time_independent_builtin_fx(ty: &str) -> bool {
+    matches!(
+        ty,
+        "applyColorLut"
+            | "arithmetic"
+            | "blackWhite"
+            | "blend"
+            | "blur"
+            | "brightnessContrast"
+            | "calculations"
+            | "channelCombiner"
+            | "channelMixer"
+            | "chroma"
+            | "color"
+            | "colorBalanceHLS"
+            | "colorProfileConverter"
+            | "compoundBlur"
+            | "displacementMap"
+            | "duotone"
+            | "exposure"
+            | "findEdges"
+            | "glow"
+            | "gradient"
+            | "hdrCompander"
+            | "invert"
+            | "levels"
+            | "levelsIndividual"
+            | "motionblurDir"
+            | "pixelate"
+            | "posterize"
+            | "setChannels"
+            | "setMatte"
+            | "shadow"
+            | "sharpen"
+            | "shiftChannels"
+            | "solidComposite"
+            | "stroke"
+            | "texturize"
+            | "threshold"
+            | "tint"
+            | "tritone"
+            | "unsharpMask"
+            | "vignette"
+    )
+}
+
+fn static_fx_list(fx: Option<&Vec<Value>>) -> bool {
+    let Some(list) = fx else {
+        return true;
+    };
+    list.iter().all(|effect| {
+        if effect["on"] == false {
+            return true;
+        }
+        let no_inputs = effect["inputs"].as_object().is_none_or(serde_json::Map::is_empty);
+        let known_static = effect["type"]
+            .as_str()
+            .is_some_and(is_time_independent_builtin_fx);
+        no_inputs && known_static && constant(effect)
+    })
+}
+
+/// Which extrusion cap (`Some(true)` = front only, `Some(false)` = back only)
+/// exclusively uses `source_key` on `layer`. Returns `None` if `layer` is not
+/// an extruded layer or if `source_key` is also used by bevel/side/both caps
+/// or an object material.
+fn exclusive_extrusion_cap(layer: &pm_model::Node, source_key: &str) -> Option<bool> {
+    let stored = pm_scene3d::from_model(&layer.to_value()).ok()?;
+    if !pm_scene3d::extrusion::enabled(&stored) {
+        return None;
+    }
+    let object = &stored["d"]["data"]["object"];
+    if let Some(id) = object["material"]["screen"].as_str()
+        && map_key(&json!({"compositionId": id})) == source_key
+    {
+        return None;
+    }
+    let object_maps = std::iter::once(&object["material"]["maps"]).chain(
+        object["sourceMaterials"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values()),
+    );
+    for maps in object_maps {
+        for source in maps.as_object().into_iter().flat_map(|m| m.values()) {
+            if map_key(source) == source_key {
+                return None;
+            }
+        }
+    }
+    let surfaces = &stored["d"]["extrusion"]["surfaces"];
+    let mut front = false;
+    let mut back = false;
+    for name in pm_scene3d::extrusion::SURFACES {
+        let used = surfaces[name]["maps"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .any(|source| map_key(source) == source_key);
+        if used {
+            match *name {
+                "front" => front = true,
+                "back" => back = true,
+                _ => return None,
+            }
+        }
+    }
+    match (front, back) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+fn vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Exact flat-plane half-space test for an extruded layer's `front` (`z = 0`,
+/// outward normal `+z`) or `back` (`z = -depth`, outward normal `-z`) cap:
+/// returns `true` only when the camera lies strictly behind the cap plane.
+#[allow(clippy::too_many_arguments)]
+fn extrusion_cap_facing_away<'d>(
+    scope: &mut Scope<'_, 'd>,
+    layer: &'d pm_model::Node,
+    time: f64,
+    depth: f64,
+    bridge: &[f64; 16],
+    flip: &[f64; 16],
+    eye: [f64; 3],
+    target: [f64; 3],
+    ortho: bool,
+    is_front: bool,
+) -> bool {
+    if !depth.is_finite() || depth < 0. {
+        return false;
+    }
+    let Ok(world3d) = scope.world3d(layer, time, false) else {
+        return false;
+    };
+    let m = pm_scene3d::render::gltf::math::multiply(
+        bridge,
+        &pm_scene3d::render::gltf::math::multiply(&world3d, flip),
+    );
+    let c0 = [m[0], m[1], m[2]];
+    let c1 = [m[4], m[5], m[6]];
+    let c2 = [m[8], m[9], m[10]];
+    let origin = [m[12], m[13], m[14]];
+    let cross = vec3_cross(c0, c1);
+    let det = vec3_dot(cross, c2);
+    if !det.is_finite() || det <= 1e-12 {
+        return false;
+    }
+    let n_len = vec3_dot(cross, cross).sqrt();
+    if !n_len.is_finite() || n_len <= 1e-12 {
+        return false;
+    }
+    let n_front = [cross[0] / n_len, cross[1] / n_len, cross[2] / n_len];
+    let n_cap = if is_front {
+        n_front
+    } else {
+        [-n_front[0], -n_front[1], -n_front[2]]
+    };
+    let p_cap = if is_front {
+        origin
+    } else {
+        [
+            origin[0] - depth * c2[0],
+            origin[1] - depth * c2[1],
+            origin[2] - depth * c2[2],
+        ]
+    };
+    let view = if ortho {
+        vec3_sub(eye, target)
+    } else {
+        vec3_sub(eye, p_cap)
+    };
+    let v_len = vec3_dot(view, view).sqrt();
+    if !v_len.is_finite() || v_len <= 1e-12 {
+        return false;
+    }
+    vec3_dot(view, n_cap) / v_len <= -0.02
+}
+
+fn extrusion_depth_at<'d>(
+    scope: &mut Scope<'_, 'd>,
+    layer: &'d pm_model::Node,
+    time: f64,
+    is_front: bool,
+) -> Option<f64> {
+    if is_front {
+        return Some(0.);
+    }
+    let prop = pm_eval::address::find_prop(layer, &pm_model::JsString::from("geo.depth")).ok()?;
+    let value = if let Some(prop) = prop.node() {
+        scope
+            .evaluated(layer, Some(prop), time, "geo.depth")
+            .ok()?
+            .to_number()
+    } else {
+        layer
+            .get("d")
+            .and_then(|d| d.get("extrusion"))
+            .and_then(|e| e.get("p"))
+            .and_then(|p| p.get("depth"))
+            .and_then(|v| {
+                pm_eval::node::number(v.get("v")).or_else(|| pm_eval::node::number(Some(v)))
+            })
+            .unwrap_or(0.)
+    };
+    value.is_finite().then_some(value)
+}
 struct Planner<'a> {
     document: &'a pm_model::Document,
     receiver_comp: &'a str,
@@ -322,7 +548,7 @@ impl Planner<'_> {
                 )
                 && layer["transitionIn"].is_null()
                 && layer["transitionOut"].is_null()
-                && layer["fx"].as_array().is_none_or(Vec::is_empty)
+                && static_fx_list(layer["fx"].as_array())
                 && layer["d"]["animators"].as_array().is_none_or(Vec::is_empty);
             let from = layer["from"].as_f64().unwrap_or(0.);
             let duration = layer["dur"].as_f64().unwrap_or(0.);
@@ -542,7 +768,56 @@ impl DocumentSource {
                 .and_then(|o| o.get("scatter"))
                 .is_some()
         });
+        let playback_camera = if playback && !has_scatter {
+            self.resolve(request).ok().and_then(|resolved| {
+                let c = &resolved.scene["camera"];
+                let cp = &c["p"];
+                let choice = self.camera_for(request);
+                let ortho = matches!(
+                    choice,
+                    super::ViewCamera::Orthographic { .. }
+                        | super::ViewCamera::Custom {
+                            view: FreeView { ortho: true, .. }
+                        }
+                );
+                let (eye, target) = if let Some(view) = choice.pose() {
+                    (view.eye, view.target)
+                } else {
+                    let eye = resolved.camera_position.unwrap_or_else(|| {
+                        let e = xyz(cp);
+                        [f64::from(e.x), f64::from(e.y), f64::from(e.z)]
+                    });
+                    let target = resolved
+                        .camera_id
+                        .as_ref()
+                        .and_then(|id| resolved.targets.get(id))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            let t = point(cp, "target");
+                            [f64::from(t.x), f64::from(t.y), f64::from(t.z)]
+                        });
+                    (eye, target)
+                };
+                let width = pm_eval::node::number(receiver.member("w")).unwrap_or(1.);
+                let height = pm_eval::node::number(receiver.member("h"))
+                    .unwrap_or(1.)
+                    .max(1.);
+                let bridge = pm_eval::space3d::pixel_to_scene(width, height);
+                let flip = pm_scene3d::render::gltf::math::compose(
+                    [0.; 3],
+                    [0., 0., 0., 1.],
+                    [1., -1., -1.],
+                );
+                Some((eye, target, ortho, constant(c), bridge, flip))
+            })
+        } else {
+            None
+        };
         let mut frames = HashMap::new();
+        let mut frame_dedup: HashMap<
+            (String, Option<String>, i64, u32, String, String),
+            Option<Frame>,
+        > = HashMap::new();
         for (owner, source) in refs {
             let receiver_layer = receiver
                 .layers()
@@ -565,7 +840,43 @@ impl DocumentSource {
             } else {
                 time
             };
-            let binding_key = (owner.clone(), map_key(&source));
+            let source_key_id = map_key(&source);
+            if let (Some(receiver_layer), Some((eye, target, ortho, cam_const, bridge, flip))) =
+                (receiver_layer, &playback_camera)
+                && let Some(is_front) = exclusive_extrusion_cap(receiver_layer, &source_key_id)
+                && let Some(d_now) = extrusion_depth_at(&mut scope, receiver_layer, time, is_front)
+                && extrusion_cap_facing_away(
+                    &mut scope,
+                    receiver_layer,
+                    time,
+                    d_now,
+                    bridge,
+                    flip,
+                    *eye,
+                    *target,
+                    *ortho,
+                    is_front,
+                )
+                && (!*cam_const
+                    || extrusion_depth_at(&mut scope, receiver_layer, time + 0.25, is_front)
+                        .is_some_and(|d_next| {
+                            extrusion_cap_facing_away(
+                                &mut scope,
+                                receiver_layer,
+                                time + 0.25,
+                                d_next,
+                                bridge,
+                                flip,
+                                *eye,
+                                *target,
+                                *ortho,
+                                is_front,
+                            )
+                        }))
+            {
+                continue;
+            }
+            let binding_key = (owner.clone(), source_key_id);
             let result = (|| -> Result<Option<Frame>, String> {
                 let plan = {
                     let mut plans = self
@@ -622,21 +933,16 @@ impl DocumentSource {
                         .min((target.duration() * fps).ceil().max(1.) - 1.))
                         / fps
                 };
-                let mut key = plan.key.clone();
-                if playback {
-                    // Retimed receivers can use different frames of one
-                    // source. A queued preview belongs to its own receiver.
-                    key.push_str(&format!(":receiver:{owner}"));
-                }
+                let mut base_key = plan.key.clone();
                 if plan.expressions {
-                    key.push_str(&format!(":revision:{}", self.snapshot.revision));
+                    base_key.push_str(&format!(":revision:{}", self.snapshot.revision));
                 }
                 for asset in &plan.files {
-                    key.push_str(asset);
+                    base_key.push_str(asset);
                     if let Some(path) = self.media.paths.get(asset) {
-                        key.push_str(&path.to_string_lossy());
+                        base_key.push_str(&path.to_string_lossy());
                         if let Ok(metadata) = std::fs::metadata(path) {
-                            key.push_str(&format!(
+                            base_key.push_str(&format!(
                                 ":{}:{:?}",
                                 metadata.len(),
                                 metadata.modified().ok()
@@ -652,17 +958,34 @@ impl DocumentSource {
                     return Ok(None);
                 }
                 let size = if playback { 512 } else { 1024 };
+                let at_ticks = (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64;
+                let frame_key = plan.clock.key(&self.snapshot.document, at)?;
+                let dedup_key = (
+                    plan.composition.clone(),
+                    plan.layer.clone(),
+                    at_ticks,
+                    size,
+                    base_key.clone(),
+                    frame_key.clone(),
+                );
+                if let Some(cached) = frame_dedup.get(&dedup_key) {
+                    return Ok(cached.clone());
+                }
+                let mut key = base_key;
+                if playback {
+                    // Retimed receivers can use different frames of one
+                    // source. A queued preview belongs to its own receiver.
+                    key.push_str(&format!(":receiver:{owner}"));
+                }
                 let capture = pm_render::MaterialCaptureRequest {
                     composition: plan.composition.clone(),
                     layer: plan.layer.clone(),
-                    time: pm_protocol::common::Ticks::new(
-                        (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64,
-                    )
-                    .map_err(|e| format!("{e:?}"))?,
+                    time: pm_protocol::common::Ticks::new(at_ticks)
+                        .map_err(|e| format!("{e:?}"))?,
                     width: size,
                     height: size,
                     source_key: key,
-                    frame_key: plan.clock.key(&self.snapshot.document, at)?,
+                    frame_key,
                     cache_bytes: if playback {
                         16 * 1024 * 1024
                     } else {
@@ -688,15 +1011,19 @@ impl DocumentSource {
                 match result {
                     Ok(Some(frame)) => {
                         let key = frame.key.clone();
-                        if let Some(frame) = previous.filter(|frame| frame.key == key) {
-                            return Ok(Some(frame));
-                        }
-                        let pixels = if playback {
-                            Arc::new(expand_playback_map(&frame.pixels, size as usize))
-                        } else {
-                            frame.pixels.clone()
-                        };
-                        Ok(Some(Frame { key, pixels }))
+                        let resolved =
+                            if let Some(frame) = previous.filter(|frame| frame.key == key) {
+                                frame
+                            } else {
+                                let pixels = if playback {
+                                    Arc::new(expand_playback_map(&frame.pixels, size as usize))
+                                } else {
+                                    frame.pixels.clone()
+                                };
+                                Frame { key, pixels }
+                            };
+                        frame_dedup.insert(dedup_key, Some(resolved.clone()));
+                        Ok(Some(resolved))
                     }
                     Ok(None) | Err(pm_render::RenderError::MediaPending) => {
                         Ok(previous.filter(|_| playback))

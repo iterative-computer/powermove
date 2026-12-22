@@ -3079,6 +3079,60 @@ fn material_capture_preserves_source_masks_effects_and_child_visibility() {
 }
 
 #[test]
+fn material_capture_deduplicates_same_frame_receivers_and_caches_static_fx() {
+    use pm_studio3d_engine::compositor::Source;
+    use studio::SceneSource;
+    let mut project = captured_project(json!({"layerId":"art"}));
+    let layers = project["comps"]["test"]["layers"].as_array_mut().unwrap();
+    let index = layers.iter().position(|l| l["id"] == "terrain").unwrap();
+    layers[index]["d"]["data"]["object"]["materialOptions"]["p"]["acceptsLights"] = json!(true);
+    layers[index]["d"]["data"]["object"]["material"] =
+        json!({"screen":"screen","p":{"color":"#FFFFFF"}});
+    let mut second = layers[index].clone();
+    second["id"] = json!("second");
+    layers.push(second);
+    let mut bg = source_art("bg", "solid", None, "#204080");
+    bg["fx"] = json!([{"id":"grad","type":"gradient","on":true,"p":{}}]);
+    project["comps"]["screen"] = json!({
+        "id":"screen","w":32,"h":32,"fps":30,"dur":2,
+        "backgroundFill":{"type":"none"},"layers":[bg]
+    });
+    let doc = project_document(&project);
+    let mut renderer = Renderer::headless().unwrap();
+    let req = studio::SceneRequest {
+        composition: "test".into(),
+        revision: doc.revision(),
+        ticks: pm_protocol::common::TICKS_PER_SECOND / 4,
+        width: 64,
+        height: 64,
+    };
+    let source = studio::DocumentSource::new(doc, Default::default());
+    source
+        .prepare_materials(&mut renderer, &req, studio::Tier::QualityLive)
+        .unwrap();
+    let input = source.scene(&req).unwrap();
+    assert!(source.layer_failures(&req).unwrap().is_empty());
+    assert_eq!(input.maps.as_ref().unwrap().layers.len(), 1);
+    assert_eq!(
+        renderer.material_capture_stats().captures,
+        1,
+        "identical same-frame receiver captures must deduplicate"
+    );
+    let next = studio::SceneRequest {
+        ticks: pm_protocol::common::TICKS_PER_SECOND / 2,
+        ..req
+    };
+    source
+        .prepare_materials(&mut renderer, &next, studio::Tier::QualityLive)
+        .unwrap();
+    assert_eq!(
+        renderer.material_capture_stats().captures,
+        1,
+        "static time-independent built-in fx must keep Clock::fixed caching"
+    );
+}
+
+#[test]
 fn studio_view_cameras_select_named_layers_and_all_six_orthographic_axes() {
     use studio::{Axis, SceneSource, ViewCamera};
     let original = document(false, 100.);

@@ -320,11 +320,12 @@ pub(crate) fn comp_twins(plan: &CompPlan) -> Vec<(usize, usize)> {
     let mut twins = Vec::new();
     for (j, later) in comps.iter().enumerate() {
         if let Some(first) = comps[..j].iter().find(|first| {
-            first.width == later.width
-                && first.height == later.height
-                && first.draws.len() == later.draws.len()
-                && first.composition == later.composition
-                && ***first == **later
+            std::ptr::eq(**first, *later)
+                || (first.width == later.width
+                    && first.height == later.height
+                    && first.draws.len() == later.draws.len()
+                    && first.composition == later.composition
+                    && ***first == **later)
         }) {
             twins.push((plan_address(later), plan_address(first)));
         }
@@ -1130,9 +1131,11 @@ impl Exec<'_> {
             );
             return;
         }
+        let acc_comps = self.comps.len();
+        let mut shared_targets = Vec::new();
         for (i, draw) in plan.draws.iter().enumerate() {
             let mark = self.taken.len();
-            let comps = self.comps.len();
+            let sample_comps = self.comps.len();
             self.render_draws(
                 encoder,
                 plan,
@@ -1144,19 +1147,31 @@ impl Exec<'_> {
             );
             let done: Vec<Target> = self.taken.drain(mark..).collect();
             for t in done {
-                // Kept for the next sample past the free budget, which
-                // would destroy a full-frame target as soon as it is given.
-                if self.recycle {
+                // Keep targets backing a shared twin composition alive until
+                // this accumulation completes so later shutter samples reuse
+                // the rendered texture instead of re-executing the precomp.
+                if self.comps[sample_comps..]
+                    .iter()
+                    .any(|c| c.texture == t.texture)
+                {
+                    shared_targets.push(t);
+                } else if self.recycle {
+                    // Kept for the next sample past the free budget, which
+                    // would destroy a full-frame target as soon as it is given.
                     self.pool.recycle(t);
                 } else {
                     self.pool.give(t);
                 }
             }
-            // Compositions rendered for this sample lived in those targets,
-            // which the pool hands out again: they are no longer there to
-            // share.
-            self.comps.truncate(comps);
         }
+        for t in shared_targets {
+            if self.recycle {
+                self.pool.recycle(t);
+            } else {
+                self.pool.give(t);
+            }
+        }
+        self.comps.truncate(acc_comps);
     }
 
     /// [`Self::render_comp`] of a plan without compositing nodes, with the

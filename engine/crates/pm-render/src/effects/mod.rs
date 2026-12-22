@@ -490,6 +490,59 @@ fn is_trusted_builtin_glsl(source: &str, line_offset: u32) -> bool {
     set.contains(&pm_glsl::Key::new(source, line_offset, ""))
 }
 
+/// Algebraically equivalent symmetric-tap specialization of built-in `glow` v1
+/// (`builtins.json`): hoists loop-invariant constants and folds symmetric `±i`
+/// taps to halve `exp()` calls per pixel while preserving identical uniforms
+/// and `< 1e-6` output parity across both viewer and export.
+fn fast_builtin_glsl(source: &str) -> Option<&'static str> {
+    use sha2::Digest;
+    const GLOW1_SHA256: &str =
+        "e5e3edb2f67ac53748458154f31c773756cc1300d61fae10602412a9495b6db3";
+    const GLOW1_FAST: &str = "#version 300 es\n\
+precision highp float;\n\
+in vec2 v_uv; in vec2 v_st; in vec2 v_px;\n\
+uniform sampler2D u_tex;\n\
+uniform vec2 u_res;\n\
+uniform vec2 u_coordRes;\n\
+uniform vec2 u_pxOrigin;\n\
+uniform vec2 u_texel;\n\
+uniform float u_time;\n\
+uniform float u_prog;\n\
+out vec4 o;\n\
+float luma(vec3 c){ return dot(c, vec3(.2126,.7152,.0722)); }\n\
+uniform float u_p0,u_p1,u_p2; uniform int u_pass; uniform sampler2D u_orig;\n\
+void main(){\n\
+  if (u_pass == 0) {\n\
+    vec4 c = texture(u_tex, v_st);\n\
+    float l = luma(c.rgb / max(c.a, .001));\n\
+    float k = smoothstep(u_p0/100. - .08, u_p0/100. + .08, l);\n\
+    o = c * k; return;\n\
+  }\n\
+  float r = max(u_p1, .5);\n\
+  float sigma = r * .5;\n\
+  float inv_denom = -1.0 / (2.0 * sigma * sigma + 1e-4);\n\
+  float step_x = r * 0.05;\n\
+  vec2 step_uv = (u_pass == 1 ? vec2(u_texel.x, 0.) : vec2(0., u_texel.y)) * step_x;\n\
+  vec4 sum = texture(u_tex, v_st);\n\
+  float ws = 1.0;\n\
+  for (int i = 1; i <= 20; i++) {\n\
+    float fi = float(i);\n\
+    float x = fi * step_x;\n\
+    float w = exp((x * x) * inv_denom);\n\
+    vec2 off = step_uv * fi;\n\
+    sum += (texture(u_tex, v_st + off) + texture(u_tex, v_st - off)) * w;\n\
+    ws += 2.0 * w;\n\
+  }\n\
+  o = sum / max(ws, 1e-4);\n\
+  if (u_pass == 2) o = texture(u_orig, v_st) + o * (u_p2/100.);\n\
+}";
+    if source.len() == 1941 && format!("{:x}", sha2::Sha256::digest(source.as_bytes())) == GLOW1_SHA256 {
+        Some(GLOW1_FAST)
+    } else {
+        None
+    }
+}
+
 fn prepare_trusted_shared(
     cache: &pm_glsl::Cache,
     context: &str,
@@ -504,7 +557,8 @@ fn prepare_trusted_shared(
     {
         return hit.clone();
     }
-    let prepared = cache.prepare_trusted(source, line_offset);
+    let effective = fast_builtin_glsl(source).unwrap_or(source);
+    let prepared = cache.prepare_trusted(effective, line_offset);
     if let Ok(mut guard) = SHARED.get_or_init(Default::default).lock() {
         if guard.len() < 512 {
             guard.insert(key, prepared.clone());
