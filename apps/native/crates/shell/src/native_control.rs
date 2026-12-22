@@ -247,7 +247,7 @@ define_class!(
             if self.isBezeled() || self.isBordered() {
                 return rect;
             }
-            centered_text_rect(rect, self.font())
+            centered_text_rect(self.between_ends(rect), self.font())
         }
         /// The field editor takes the rect the text draws in (after the
         /// magnifier, centred): unbezeled, AppKit gave it the whole field and
@@ -290,8 +290,24 @@ impl PMCenteredSearchFieldCell {
         if self.isBezeled() || self.isBordered() {
             return rect;
         }
-        let text: NSRect = unsafe { msg_send![super(self), searchTextRectForBounds: rect] };
-        centered_text_rect(text, self.font())
+        centered_text_rect(self.between_ends(rect), self.font())
+    }
+    /// `rect` kept clear of the drawn magnifier and of the hint or clear
+    /// button. The same again when AppKit asks about a rect already kept.
+    fn between_ends(&self, rect: NSRect) -> NSRect {
+        let Some(field) = (unsafe { self.controlView() }) else {
+            return rect;
+        };
+        let left = rect
+            .origin
+            .x
+            .max(SEARCH_INSET + SEARCH_GLYPH + SEARCH_GAP);
+        let right =
+            (rect.origin.x + rect.size.width).min(field.bounds().size.width - SEARCH_TRAIL);
+        NSRect::new(
+            NSPoint::new(left, rect.origin.y),
+            NSSize::new((right - left).max(0.), rect.size.height),
+        )
     }
 }
 
@@ -1704,6 +1720,60 @@ fn add_search_hint(
     v.addSubview(&hint);
 }
 
+/// A glass search's height, and where its parts stand: the magnifier and the
+/// shortcut hint one inset from the capsule's ends, the text after a gap.
+pub const HEADER_SEARCH_HEIGHT: f32 = 32.;
+const SEARCH_INSET: f64 = 12.;
+const SEARCH_GLYPH: f64 = 14.;
+const SEARCH_GAP: f64 = 8.;
+const SEARCH_TRAIL: f64 = 36.;
+/// The app's own magnifier in the placeholder's quiet ink. AppKit's is a
+/// heavy black in a light window, larger than the text beside it.
+fn add_search_glyph(v: &NSSearchField, mtm: MainThreadMarker) {
+    if let Some(cell) = v
+        .cell()
+        .and_then(|cell| cell.downcast::<NSSearchFieldCell>().ok())
+    {
+        cell.setSearchButtonCell(None);
+        // The clear button in the same quiet ink, not a black disc.
+        if let Some(clear) = cell.cancelButtonCell() {
+            let quiet = NSImageSymbolConfiguration::configurationWithHierarchicalColor(
+                &NSColor::secondaryLabelColor(),
+            );
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("xmark.circle.fill"),
+                Some(&NSString::from_str("Clear")),
+            )
+            .and_then(|image| image.imageWithSymbolConfiguration(&quiet));
+            if let Some(image) = image {
+                clear.setImage(Some(&image));
+                clear.setAlternateImage(Some(&image));
+            }
+        }
+    }
+    let Some(image) = crate::icons::glyph("magnifyingglass")
+        .and_then(|glyph| crate::native::glyph_image(glyph, SEARCH_GLYPH, ""))
+    else {
+        return;
+    };
+    let view = NSImageView::imageViewWithImage(&image, mtm);
+    view.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+    view.setAccessibilityElement(false);
+    view.setFrame(NSRect::new(
+        NSPoint::new(
+            SEARCH_INSET,
+            ((v.frame().size.height - SEARCH_GLYPH) / 2.).round(),
+        ),
+        NSSize::new(SEARCH_GLYPH, SEARCH_GLYPH),
+    ));
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewMaxXMargin
+            | NSAutoresizingMaskOptions::ViewMinYMargin
+            | NSAutoresizingMaskOptions::ViewMaxYMargin,
+    );
+    v.addSubview(&view);
+}
+
 fn search_hint(field: &NSView, empty: bool) {
     if let Some(hint) = field.viewWithTag(SEARCH_HINT) {
         hint.setHidden(!empty);
@@ -2716,8 +2786,12 @@ impl NativeControl {
             let mtm = MainThreadMarker::new().expect("main thread");
             field.setControlSize(NSControlSize::Large);
             field.sizeToFit();
-            control.height = field.fittingSize().height as f32;
-            add_search_hint(field, shortcut, t.typography.body, f64::from(t.space.md), mtm);
+            control.height = HEADER_SEARCH_HEIGHT;
+            let mut frame = field.frame();
+            frame.size.height = f64::from(HEADER_SEARCH_HEIGHT);
+            field.setFrame(frame);
+            add_search_glyph(field, mtm);
+            add_search_hint(field, shortcut, t.typography.body, SEARCH_INSET, mtm);
             search_hint(field, value.is_empty());
         }
         // The capsule is the glass: the field draws only its text, icons and

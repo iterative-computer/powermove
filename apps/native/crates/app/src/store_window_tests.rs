@@ -1648,6 +1648,26 @@ fn a_store_without_release_objects_still_installs_from_its_archive() {
     shown(cx, "store-folder-shaders");
 }
 
+/// The files are fetched when the listing opens, so reading them shows them
+/// at once.
+#[::core::prelude::v1::test]
+fn a_listings_files_are_ready_before_they_are_asked_for() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    settle(&view, cx, "files ahead", |v| v.source_ready());
+    assert!(cx.debug_bounds("store-folder-shaders").is_none());
+    click(cx, "store-source-toggle");
+    assert!(cx.debug_bounds("store-folder-shaders").is_some());
+    // Two highlights in the tree never touch.
+    let upper = cx.debug_bounds("store-folder-shaders").unwrap();
+    let lower = cx.debug_bounds("store-file-2").unwrap();
+    assert!(lower.top() - upper.bottom() >= gpui::px(1.));
+}
+
 /// A release not installed here, on a Store that doesn't send git objects,
 /// still shows its files: read from its archive, held to the registry's
 /// record of it.

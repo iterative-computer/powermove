@@ -108,6 +108,24 @@ test('public bytes are revalidated on every use, so a withdrawal holds at once',
       expect([path, stale.status]).toEqual([path, 410]);
     }
   }));
+test('objects are read from storage several at a time, a few at most, and still sent in order', () =>
+  withData(async (data) => {
+    const { env, release, app } = await published(data);
+    const path = `/v1/store/releases/${release.id}/objects`;
+    const before = (await decodeFrames(await app.request(path, {}, env))).map((f) => f.sha);
+    const bucket = env.OBJECTS, get = bucket.get.bind(bucket);
+    let now = 0, most = 0;
+    bucket.get = (async (key: string) => {
+      most = Math.max(most, ++now);
+      await new Promise((done) => setTimeout(done, 5));
+      now--;
+      return get(key);
+    }) as typeof bucket.get;
+    const frames = await decodeFrames(await app.request(path, {}, env));
+    expect(frames.map((f) => f.sha)).toEqual(before);
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(6);
+  }));
 test('objects route has the same read authorization as tar', () =>
   withData(async (data) => {
     const { env, alice, bob, release, app } = await published(data);

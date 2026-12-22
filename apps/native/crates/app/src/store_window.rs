@@ -452,7 +452,7 @@ enum Reply {
     OwnerForks(u64, Result<Vec<Listing>, String>),
     ForkChanges(u64, String, Result<Vec<SourceChange>, String>),
     /// A release's files, read from its objects (by release id).
-    SourceRelease(u64, String, Result<Arc<SourceFiles>, String>),
+    SourceRelease(String, Result<Arc<SourceFiles>, String>),
     /// What is installed, what was made here, a note, and whether the Store
     /// was asked about updates (the first, local reply was not).
     /// From load `u64` (an older load's late answer is dropped).
@@ -495,6 +495,8 @@ pub struct StoreWindow {
     source_file: Option<(String, Load<Code>)>,
     /// The last release whose files were read, by id: read once per release.
     source_release: Option<(String, Arc<SourceFiles>)>,
+    /// The release whose files are on their way.
+    source_fetching: Option<String>,
     /// The folders closed in the release's file tree.
     source_closed: HashSet<String>,
     source_generation: u64,
@@ -619,6 +621,7 @@ impl StoreWindow {
             source_paths: None,
             source_file: None,
             source_release: None,
+            source_fetching: None,
             source_closed: HashSet::new(),
             source_generation: 0,
             frame_kit: None,
@@ -1363,6 +1366,7 @@ impl StoreWindow {
                 if let Some(url) = detail_icon {
                     self.ensure_icons([url]);
                 }
+                self.fetch_source_ahead();
             }
             Reply::OwnerListing(generation, result) if generation == self.generation => {
                 match result {
@@ -1399,18 +1403,25 @@ impl StoreWindow {
                 }
                 self.message = Some(result.unwrap_or_else(|error| error));
             }
-            Reply::SourceRelease(generation, release, result)
-                if generation == self.source_generation =>
+            Reply::SourceRelease(release, result)
+                if self.source_fetching.as_ref() == Some(&release) =>
             {
-                self.source_paths = Some(match result {
+                self.source_fetching = None;
+                // Fetched ahead, it waits; a failure is asked again when the
+                // source is opened.
+                let waited = matches!(self.source_paths, Some(Load::Loading));
+                let paths = match result {
                     Ok(files) => {
                         let paths = files.keys().cloned().collect();
                         self.source_release = Some((release, files));
                         Load::Ready(paths)
                     }
                     Err(error) => Load::Failed(error),
-                });
-                self.read_main_source(cx);
+                };
+                if waited {
+                    self.source_paths = Some(paths);
+                    self.read_main_source(cx);
+                }
             }
             Reply::Library(generation, mut items, yours, note, checked)
                 if generation == self.library_generation =>
@@ -2127,6 +2138,23 @@ struct Here {
     id: String,
     repo: String,
     version: String,
+}
+impl Here {
+    fn new(listing: &Listing, release: &pm_services::surfaces::store::Release) -> Self {
+        Self {
+            id: listing.slug.clone(),
+            repo: listing.repo_id.clone(),
+            version: release.version.clone(),
+        }
+    }
+}
+/// The largest release whose files are fetched when its page opens; a
+/// larger one's wait until they are asked for.
+const SOURCE_AHEAD: u64 = 4 * 1024 * 1024;
+/// The release a listing offers now.
+fn live_release(detail: &Detail) -> Option<&pm_services::surfaces::store::Release> {
+    let latest = detail.listing.latest.as_ref()?;
+    detail.releases.iter().find(|release| release.id == latest.0)
 }
 /// Release `release`'s files from this Mac's history, when it is the release
 /// installed here: the Store's commit when history holds it (an install
@@ -4268,12 +4296,7 @@ impl StoreWindow {
                     .into_any_element(),
             );
         }
-        let latest = listing.latest.as_ref().and_then(|latest| {
-            detail
-                .releases
-                .iter()
-                .find(|release| release.id == latest.0)
-        });
+        let latest = live_release(detail);
         // The controls row: the version in a chip, quiet counts beside it,
         // the action at the trailing end.
         let mut meta = div()
@@ -4511,11 +4534,7 @@ impl StoreWindow {
         }
         if let Some(release) = latest.filter(|r| r.file_count.is_some_and(|n| n > 0)) {
             let (id, commit) = (release.id.clone(), release.commit.clone());
-            let here = Here {
-                id: listing.slug.clone(),
-                repo: listing.repo_id.clone(),
-                version: release.version.clone(),
-            };
+            let here = Here::new(listing, release);
             let count = release.file_count.unwrap_or_default();
             let noun = if count == 1 { "File" } else { "Files" };
             facts.push(
@@ -4928,10 +4947,7 @@ impl StoreWindow {
         }
     }
 
-    /// Shows the release's files in the listing's table. They come from
-    /// its objects, fetched once and checked: each object by its hash, and
-    /// the commit the Store names for the release. When the Store can't send
-    /// them and the release is installed here, from this Mac's history.
+    /// Shows the release's files in the listing's table.
     fn open_source(
         &mut self,
         release: &str,
@@ -4940,38 +4956,69 @@ impl StoreWindow {
         cx: &mut Context<Self>,
     ) {
         self.source_generation += 1;
-        let generation = self.source_generation;
-        let release = release.to_owned();
         self.source_closed.clear();
         self.transitions.swap(Swap::Rows, &self.tokens);
         if let Some((_, files)) = self
             .source_release
             .as_ref()
-            .filter(|(id, _)| *id == release)
+            .filter(|(id, _)| id == release)
         {
             self.source_paths = Some(Load::Ready(files.keys().cloned().collect()));
             self.read_main_source(cx);
             return;
         }
         self.source_paths = Some(Load::Loading);
+        self.fetch_source(release, commit, here);
+        cx.notify();
+    }
+
+    /// The open listing's files, before they are asked for: reading them is
+    /// then a click, not a wait.
+    fn fetch_source_ahead(&mut self) {
+        let Some((listing, Load::Ready(detail))) = &self.detail else {
+            return;
+        };
+        let Some(release) = live_release(detail)
+            .filter(|r| r.size_bytes.is_some_and(|size| size <= SOURCE_AHEAD))
+        else {
+            return;
+        };
+        let (id, commit) = (release.id.clone(), release.commit.clone());
+        let here = Here::new(listing, release);
+        self.fetch_source(&id, commit, here);
+    }
+
+    /// Gets a release's files, once: from this Mac's history when it is
+    /// installed here, else from its objects, each checked by its hash and
+    /// their commit against the one the Store names for the release.
+    fn fetch_source(&mut self, release: &str, commit: Option<String>, here: Here) {
+        let have = self.source_release.as_ref().is_some_and(|(id, _)| id == release);
+        if have || self.source_fetching.as_deref() == Some(release) {
+            return;
+        }
+        let release = release.to_owned();
+        self.source_fetching = Some(release.clone());
         let profile = self.services.profile.clone();
         let origin = self.services.source.as_ref().map(|source| source.origin);
         self.run(move |client| {
-            // Its git objects; else the copy installed here; else, on a
+            // The copy installed here; else its git objects; else, on a
             // Store that doesn't send objects, its archive checked against
             // the registry's record.
-            let files = client
-                .and_then(|mut c| c.objects(&release))
-                .map_err(load_error)
-                .and_then(|frames| source_files(&frames, commit.as_deref()))
-                .or_else(|error| {
-                    installed_source(&profile, &here, &release, commit.as_deref())
-                        .or_else(|| store_install::archived_files(origin?, &release).ok())
-                        .ok_or(error)
-                });
-            Reply::SourceRelease(generation, release, files.map(Arc::new))
+            let files = installed_source(&profile, &here, &release, commit.as_deref()).map_or_else(
+                || {
+                    client
+                        .and_then(|mut c| c.objects(&release))
+                        .map_err(load_error)
+                        .and_then(|frames| source_files(&frames, commit.as_deref()))
+                        .or_else(|error| {
+                            store_install::archived_files(origin.ok_or(error.clone())?, &release)
+                                .map_err(|_| error)
+                        })
+                },
+                Ok,
+            );
+            Reply::SourceRelease(release, files.map(Arc::new))
         });
-        cx.notify();
     }
 
     /// Back to the listing's facts, with About under them.
@@ -5073,7 +5120,7 @@ impl StoreWindow {
             }
         }
         let body = match paths {
-            Load::Loading => self.card_status("Loading files…"),
+            Load::Loading => self.tree_skeleton(),
             Load::Failed(error) => self.card_status(error),
             Load::Ready(paths) => {
                 let mut tree = div()
@@ -5082,6 +5129,7 @@ impl StoreWindow {
                     .flex_none()
                     .w(px(TREE_WIDTH))
                     .p(px(t.space.sm))
+                    .gap(px(t.metrics.list_gap))
                     .border_r_1()
                     .border_color(rgb(c.hairline));
                 self.tree_rows(paths, "", 0, &mut |row| {
@@ -5184,6 +5232,41 @@ impl StoreWindow {
                 self.tree_rows(paths, &path, depth + 1, add, cx);
             }
         }
+    }
+
+    /// The file tree and its code while they are on their way.
+    fn tree_skeleton(&self) -> Div {
+        let t = &self.tokens;
+        let m = &t.metrics;
+        let bar = |width: f32| self.skeleton_block(width, t.space.md + t.space.hair, t.radius.xs);
+        let tree = [72., 96., 56., 112., 80.].map(|width| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.sm))
+                .h(px(m.row))
+                .pl(px(t.space.sm * 2. + m.symbol_inline))
+                .child(self.skeleton_block(m.symbol_panel, m.symbol_panel, t.radius.xs))
+                .child(bar(width))
+        });
+        let code = [240., 176., 312., 208., 264., 144.].map(|width| {
+            div().flex().items_center().h(px(CODE_LINE)).child(bar(width))
+        });
+        div()
+            .flex()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(px(TREE_WIDTH))
+                    .p(px(t.space.sm))
+                    .gap(px(m.list_gap))
+                    .border_r_1()
+                    .border_color(rgb(t.colors.hairline))
+                    .children(tree),
+            )
+            .child(div().p(px(t.space.lg)).children(code))
     }
 
     /// An open file's text in its language's colours, numbered by line.
@@ -5979,6 +6062,11 @@ impl StoreWindow {
         self.page = Page::MadeByYou;
         self.transitions.set_agent_sidebar(false, true);
         self.publishing = Some(PublishPage::fixture(&self.services.profile, failed, progress));
+    }
+
+    /// Whether the open listing's files are here, asked for or not.
+    pub(crate) fn source_ready(&self) -> bool {
+        self.source_release.is_some() && self.source_fetching.is_none()
     }
 
     /// The failed checks with their findings open.
