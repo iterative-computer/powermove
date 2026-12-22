@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{cell::OnceCell, fmt::Debug};
 
 use ::sum_tree::SumTree;
 use collections::FxHashMap;
@@ -6,13 +6,22 @@ use sum_tree::Bias;
 
 use crate::{FocusHandle, FocusId};
 
-/// Represents a collection of focus handles using the tab-index APIs.
 #[derive(Debug)]
-pub(crate) struct TabStopMap {
-    current_path: TabStopPath,
-    pub(crate) insertion_history: Vec<TabStopOperation>,
+struct TabStopIndex {
     by_id: FxHashMap<FocusId, TabStopNode>,
     order: SumTree<TabStopNode>,
+}
+
+/// Represents a collection of focus handles using the tab-index APIs.
+///
+/// Powermove P-LAZY-TABSTOPS: `insert`/`replay` run for every focusable element
+/// on every frame (including cached views), whereas `next`/`prev` only run on
+/// Tab navigation. Record the operation log during paint and materialize the
+/// lookup map and `SumTree` lazily on first query.
+#[derive(Debug, Default)]
+pub(crate) struct TabStopMap {
+    pub(crate) insertion_history: Vec<TabStopOperation>,
+    index: OnceCell<TabStopIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,78 +72,86 @@ impl PartialOrd for TabStopNode {
     }
 }
 
-impl Default for TabStopMap {
-    fn default() -> Self {
-        Self {
-            current_path: TabStopPath::default(),
-            insertion_history: Vec::new(),
-            by_id: FxHashMap::default(),
-            order: SumTree::new(()),
-        }
-    }
-}
-
 impl TabStopMap {
     pub fn insert(&mut self, focus_handle: &FocusHandle) {
+        self.index.take();
         self.insertion_history
             .push(TabStopOperation::Insert(focus_handle.clone()));
-        let mut path = self.current_path.clone();
-        path.0.push(focus_handle.tab_index);
-        let order = TabStopNode {
-            node_insertion_index: self.insertion_history.len() - 1,
-            tab_stop: focus_handle.tab_stop,
-            path,
-        };
-        self.by_id.insert(focus_handle.id, order.clone());
-        self.order.insert_or_replace(order, ());
     }
 
     pub fn begin_group(&mut self, tab_index: isize) {
+        self.index.take();
         self.insertion_history
             .push(TabStopOperation::Group(tab_index));
-        self.current_path.0.push(tab_index);
     }
 
     pub fn end_group(&mut self) {
+        self.index.take();
         self.insertion_history.push(TabStopOperation::GroupEnd);
-        self.current_path.0.pop();
     }
 
     pub fn clear(&mut self) {
-        *self = Self::default();
-        self.current_path.0.clear();
         self.insertion_history.clear();
-        self.by_id.clear();
-        self.order = SumTree::new(());
+        self.index.take();
+    }
+
+    fn index(&self) -> &TabStopIndex {
+        self.index.get_or_init(|| {
+            let mut current_path = TabStopPath::default();
+            let mut by_id = FxHashMap::default();
+            let mut order = SumTree::new(());
+            for (node_insertion_index, op) in self.insertion_history.iter().enumerate() {
+                match op {
+                    TabStopOperation::Insert(focus_handle) => {
+                        let mut path = current_path.clone();
+                        path.0.push(focus_handle.tab_index);
+                        let node = TabStopNode {
+                            node_insertion_index,
+                            tab_stop: focus_handle.tab_stop,
+                            path,
+                        };
+                        by_id.insert(focus_handle.id, node.clone());
+                        order.insert_or_replace(node, ());
+                    }
+                    TabStopOperation::Group(tab_index) => {
+                        current_path.0.push(*tab_index);
+                    }
+                    TabStopOperation::GroupEnd => {
+                        current_path.0.pop();
+                    }
+                }
+            }
+            TabStopIndex { by_id, order }
+        })
     }
 
     pub fn next(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+        let index = self.index();
         let Some(focused_id) = focused_id else {
-            let first = self.order.first()?;
+            let first = index.order.first()?;
             if first.tab_stop {
                 return self.focus_handle_for_order(first);
             } else {
-                return self
-                    .next_inner(first)
+                return Self::next_inner(index, first)
                     .and_then(|order| self.focus_handle_for_order(order));
             }
         };
 
-        let Some(node) = self.tab_node_for_focus_id(focused_id) else {
+        let Some(node) = index.by_id.get(focused_id) else {
             return self.next(None);
         };
-        let item = self.next_inner(node);
+        let item = Self::next_inner(index, node);
 
         if let Some(item) = item {
-            self.focus_handle_for_order(&item)
+            self.focus_handle_for_order(item)
         } else {
             self.next(None)
         }
     }
 
-    fn next_inner(&self, node: &TabStopNode) -> Option<&TabStopNode> {
-        let mut cursor = self.order.cursor::<TabStopNode>(());
-        cursor.seek(&node, Bias::Left);
+    fn next_inner<'a>(index: &'a TabStopIndex, node: &TabStopNode) -> Option<&'a TabStopNode> {
+        let mut cursor = index.order.cursor::<TabStopNode>(());
+        cursor.seek(node, Bias::Left);
         cursor.next();
         while let Some(item) = cursor.item()
             && !item.tab_stop
@@ -146,32 +163,32 @@ impl TabStopMap {
     }
 
     pub fn prev(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+        let index = self.index();
         let Some(focused_id) = focused_id else {
-            let last = self.order.last()?;
+            let last = index.order.last()?;
             if last.tab_stop {
                 return self.focus_handle_for_order(last);
             } else {
-                return self
-                    .prev_inner(last)
+                return Self::prev_inner(index, last)
                     .and_then(|order| self.focus_handle_for_order(order));
             }
         };
 
-        let Some(node) = self.tab_node_for_focus_id(focused_id) else {
+        let Some(node) = index.by_id.get(focused_id) else {
             return self.prev(None);
         };
-        let item = self.prev_inner(node);
+        let item = Self::prev_inner(index, node);
 
         if let Some(item) = item {
-            self.focus_handle_for_order(&item)
+            self.focus_handle_for_order(item)
         } else {
             self.prev(None)
         }
     }
 
-    fn prev_inner(&self, node: &TabStopNode) -> Option<&TabStopNode> {
-        let mut cursor = self.order.cursor::<TabStopNode>(());
-        cursor.seek(&node, Bias::Left);
+    fn prev_inner<'a>(index: &'a TabStopIndex, node: &TabStopNode) -> Option<&'a TabStopNode> {
+        let mut cursor = index.order.cursor::<TabStopNode>(());
+        cursor.seek(node, Bias::Left);
         cursor.prev();
         while let Some(item) = cursor.item()
             && !item.tab_stop
@@ -183,13 +200,8 @@ impl TabStopMap {
     }
 
     pub fn replay(&mut self, nodes: &[TabStopOperation]) {
-        for node in nodes {
-            match node {
-                TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
-                TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
-                TabStopOperation::GroupEnd => self.end_group(),
-            }
-        }
+        self.index.take();
+        self.insertion_history.extend_from_slice(nodes);
     }
 
     pub fn paint_index(&self) -> usize {
@@ -197,7 +209,16 @@ impl TabStopMap {
     }
 
     pub(crate) fn tab_stop_count(&self) -> usize {
-        self.by_id.values().filter(|node| node.tab_stop).count()
+        if let Some(index) = self.index.get() {
+            return index.by_id.values().filter(|node| node.tab_stop).count();
+        }
+        let mut by_id: FxHashMap<FocusId, bool> = FxHashMap::default();
+        for op in &self.insertion_history {
+            if let TabStopOperation::Insert(handle) = op {
+                by_id.insert(handle.id, handle.tab_stop);
+            }
+        }
+        by_id.values().filter(|&&tab_stop| tab_stop).count()
     }
 
     fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<FocusHandle> {
@@ -207,13 +228,6 @@ impl TabStopMap {
             "The order node did not correspond to an element, this is a GPUI bug"
         );
         handle.cloned()
-    }
-
-    fn tab_node_for_focus_id(&self, focused_id: &FocusId) -> Option<&TabStopNode> {
-        let Some(order) = self.by_id.get(focused_id) else {
-            return None;
-        };
-        Some(order)
     }
 }
 
@@ -611,5 +625,38 @@ mod tests {
             .tab_stop(3, 0)
             .tab_stop(4, 1)
             .assert();
+    }
+
+    #[test]
+    fn lazy_index_invalidates_on_replay_and_insert_and_counts_unique_stops() {
+        let focus_map = std::sync::Arc::new(FocusMap::default());
+        let a = FocusHandle::new(&focus_map).tab_stop(true).tab_index(1);
+        let b = FocusHandle::new(&focus_map).tab_stop(true).tab_index(2);
+        let c = FocusHandle::new(&focus_map).tab_stop(false).tab_index(3);
+        let mut first = TabStopMap::default();
+        first.insert(&a);
+        first.insert(&c);
+        assert_eq!(first.tab_stop_count(), 1);
+        assert_eq!(first.next(None).map(|h| h.id), Some(a.id));
+
+        // Replaying into a fresh map defers index build until queried.
+        let mut replayed = TabStopMap::default();
+        replayed.replay(&first.insertion_history);
+        assert!(replayed.index.get().is_none());
+        assert_eq!(replayed.tab_stop_count(), 1);
+        assert!(replayed.index.get().is_none());
+        assert_eq!(replayed.next(None).map(|h| h.id), Some(a.id));
+        assert!(replayed.index.get().is_some());
+
+        // Inserting after query invalidates the cached index.
+        replayed.insert(&b);
+        assert!(replayed.index.get().is_none());
+        assert_eq!(replayed.tab_stop_count(), 2);
+        assert_eq!(replayed.next(Some(&a.id)).map(|h| h.id), Some(b.id));
+        assert_eq!(replayed.prev(Some(&b.id)).map(|h| h.id), Some(a.id));
+
+        replayed.clear();
+        assert_eq!(replayed.tab_stop_count(), 0);
+        assert!(replayed.next(None).is_none());
     }
 }

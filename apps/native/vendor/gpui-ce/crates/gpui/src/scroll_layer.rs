@@ -76,6 +76,10 @@ pub(crate) struct ScrollLayer {
     /// (a panel that redraws while it scrolls) only pays for recording.
     pub recorded_at: u64,
     pub idle_records: u32,
+    /// Offset and scale factor last replayed into the rendered scene.
+    pub replayed: Option<(Point<Pixels>, f32)>,
+    /// Offset last replayed into the rendered hitboxes.
+    pub replayed_hitboxes: Option<Point<Pixels>>,
 }
 
 impl ScrollLayer {
@@ -110,26 +114,51 @@ impl ScrollLayer {
         })
     }
 
-    /// The recorded content shifted to the current offset and clipped to the
-    /// div, ready to insert into a scene.
-    pub fn shifted_ops(&self, scale_factor: f32) -> impl Iterator<Item = PaintOperation> + '_ {
+    /// Inserts the recorded content directly into `scene`, shifted to the
+    /// current offset and clipped to the div, culling off-screen primitives
+    /// before cloning or shifting their geometry.
+    pub fn replay_into(&self, scene: &mut crate::Scene, scale_factor: f32) {
         let delta = (self.current() - self.recorded).scale(scale_factor);
         let clip = self.clip.scale(scale_factor);
-        self.ops.iter().filter_map(move |op| match op {
-            PaintOperation::Primitive(primitive) => {
-                let mut primitive = primitive.clone();
-                shift(&mut primitive, delta);
-                clip_to(&mut primitive, &clip);
-                Some(PaintOperation::Primitive(primitive))
+        let zero_delta = delta.x == ScaledPixels(0.0) && delta.y == ScaledPixels(0.0);
+        for op in &self.ops {
+            match op {
+                PaintOperation::Primitive(primitive) => {
+                    if !matches!(primitive, Primitive::FilterBoundary(_)) {
+                        let bounds = primitive.bounds();
+                        let mask = primitive.content_mask().bounds;
+                        let visible = if zero_delta {
+                            bounds.intersect(&mask).intersect(&clip.bounds)
+                        } else {
+                            Bounds::new(bounds.origin + delta, bounds.size)
+                                .intersect(&Bounds::new(mask.origin + delta, mask.size))
+                                .intersect(&clip.bounds)
+                        };
+                        if visible.is_empty() {
+                            continue;
+                        }
+                    }
+                    let mut primitive = primitive.clone();
+                    if !zero_delta {
+                        shift(&mut primitive, delta);
+                    }
+                    clip_to(&mut primitive, &clip);
+                    scene.insert_primitive(primitive);
+                }
+                PaintOperation::StartLayer(bounds) => {
+                    let shifted = if zero_delta {
+                        *bounds
+                    } else {
+                        Bounds::new(bounds.origin + delta, bounds.size)
+                    };
+                    scene.push_layer(shifted.intersect(&clip.bounds));
+                }
+                PaintOperation::EndLayer => scene.pop_layer(),
+                // A nested layer's content was recorded into this one at its own
+                // offset; the markers carry no content.
+                PaintOperation::ScrollLayerStart(_) | PaintOperation::ScrollLayerEnd => {}
             }
-            PaintOperation::StartLayer(bounds) => Some(PaintOperation::StartLayer(
-                Bounds::new(bounds.origin + delta, bounds.size).intersect(&clip.bounds),
-            )),
-            PaintOperation::EndLayer => Some(PaintOperation::EndLayer),
-            // A nested layer's content was recorded into this one at its own
-            // offset; the markers carry no content.
-            PaintOperation::ScrollLayerStart(_) | PaintOperation::ScrollLayerEnd => None,
-        })
+        }
     }
 }
 
