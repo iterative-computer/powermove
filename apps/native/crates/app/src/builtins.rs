@@ -8042,9 +8042,8 @@ mod quick_look_tests {
         use serde_json::json;
         let kernel = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
         let layer = |id: &str, name: &str| json!({"id":id,"name":name,"type":"solid","dur":5});
-        let source = json!({"id":"p","compId":"c","w":64,"h":64,"fps":30,"dur":5,"layers":[],
-            "comps":{"c":{"id":"c","name":"Film","w":64,"h":64,"fps":30,"dur":5,
-                "layers":[layer("a","Title"),layer("b","Sky"),layer("d","Title")]}}});
+        let source = json!({"id":"p","name":"Film","compId":"c","w":64,"h":64,"fps":30,"dur":5,
+            "layers":[layer("a","Title"),layer("b","Sky"),layer("d","Title")]});
         kernel
             .handle()
             .open(

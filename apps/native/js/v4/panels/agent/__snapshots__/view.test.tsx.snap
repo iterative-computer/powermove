@@ -851,7 +851,6 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -2993,7 +2992,6 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -5135,7 +5133,6 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -7275,7 +7272,6 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Connect an agent to start",
           "submitOnReturn": true,
         },
@@ -11845,7 +11841,6 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -13701,7 +13696,6 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Add direction…",
           "submitOnReturn": true,
         },
@@ -15355,7 +15349,6 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Add direction…",
           "submitOnReturn": true,
         },
@@ -17568,7 +17561,6 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -19425,7 +19417,6 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -21683,7 +21674,6 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -23934,7 +23924,6 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -26086,7 +26075,6 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -28323,7 +28311,6 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -30516,7 +30503,6 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -32763,7 +32749,6 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -35014,7 +34999,6 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -37238,7 +37222,6 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -39264,7 +39247,6 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -41390,7 +41372,6 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -43532,7 +43513,6 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -45674,7 +45654,6 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
@@ -48363,7 +48342,6 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Add direction…",
           "submitOnReturn": true,
         },
@@ -52072,7 +52050,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
         "metadata": {
           "attachmentProject": "synthetic-project",
           "attachmentThread": "thread",
-          "menuAnchor": true,
           "placeholder": "Ask, edit, build anything.",
           "submitOnReturn": true,
         },
