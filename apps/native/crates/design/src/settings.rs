@@ -134,10 +134,8 @@ pub struct Settings {
     /// Settings › Agents' app marks and the space after them.
     pub app_icon: f32,
     pub app_icon_gap: f32,
-    /// The dark sidebar's veil over the system material (Raycast's depth),
-    /// and a hovered row's wash relative to the selection.
+    /// The dark sidebar's veil over the system material (Raycast's depth).
     pub dark_veil: f32,
-    pub hover_opacity: f32,
     /// Weights (CSS numbers): the page header, a sidebar group's name, the
     /// account's name and initial.
     pub header_weight: f32,
@@ -199,7 +197,6 @@ impl Settings {
             app_icon: 20.,
             app_icon_gap: 10.,
             dark_veil: 0.37,
-            hover_opacity: 0.5,
             header_weight: 700.,
             heading_weight: 600.,
             group_weight: 600.,

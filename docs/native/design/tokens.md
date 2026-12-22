@@ -364,7 +364,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `settings.heading_weight` | Settings group heading and chosen picker label weight | 600 | 600 | 600 | 600 |
 | `settings.help_delay` | Seconds the pointer rests before an ⓘ popover opens | 0.3 | 0.3 | 0.3 | 0.3 |
 | `settings.help_width` | The ⓘ popover's text width | 260 | 260 | 260 | 260 |
-| `settings.hover_opacity` | A hovered sidebar row's wash relative to the selection | 0.5 | 0.5 | 0.5 | 0.5 |
 | `settings.page_bottom` | Air under the last Settings card | 20 | 20 | 20 | 20 |
 | `settings.page_inset` | Settings page side inset | 20 | 20 | 20 | 20 |
 | `settings.page_top` | Air above the first Settings card | 4 | 4 | 4 | 4 |

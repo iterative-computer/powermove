@@ -68,7 +68,6 @@ const ROLES: &[(&str, &str)] = &[
     ("settings.app_icon", "Settings › Agents app mark side"),
     ("settings.app_icon_gap", "Space after a Settings › Agents app mark"),
     ("settings.dark_veil", "Dark Settings sidebar veil over the system material"),
-    ("settings.hover_opacity", "A hovered sidebar row's wash relative to the selection"),
     ("settings.header_weight", "Settings page header weight"),
     ("settings.heading_weight", "Settings group heading and chosen picker label weight"),
     ("settings.group_weight", "Settings sidebar group name weight"),

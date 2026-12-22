@@ -9,7 +9,7 @@
 //! appearance and size from SVG: Pierre's glyphs (ours in its grammar where
 //! it has none) on a monochrome lit squircle.
 
-use crate::appkit::{native_color_alpha, track_pointer};
+use crate::appkit::native_color_alpha;
 use objc2::{
     AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     msg_send, rc::Retained, runtime::AnyObject, sel,
@@ -42,8 +42,7 @@ pub fn min_size() -> (f64, f64) {
     (s.window_width as f64, s.window_height as f64)
 }
 /// A section row's highlight: its tile with an equal inset on all four
-/// sides. Rows stand `metrics.list_gap` apart, so two highlights (hover and
-/// selection) never touch.
+/// sides. Rows stand `metrics.list_gap` apart.
 fn row_height() -> f64 {
     st().sidebar_row as f64
 }
@@ -279,11 +278,9 @@ define_class!(
 define_class!(
     /// The sidebar's list. Its cells span their rows edge to edge (AppKit
     /// insets them otherwise), so a tile's place in its row is ours exactly.
-    /// A faint wash marks the row under the pointer.
     #[unsafe(super(NSTableView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMSettingsSidebar"]
-    #[ivars = Hover]
     struct Sidebar;
 
     impl Sidebar {
@@ -291,64 +288,8 @@ define_class!(
         fn cell_frame(&self, _: NSInteger, row: NSInteger) -> NSRect {
             self.rectOfRow(row)
         }
-        #[unsafe(method(mouseMoved:))]
-        fn mouse_moved(&self, event: &NSEvent) {
-            let at = self.convertPoint_fromView(event.locationInWindow(), None);
-            self.hover(self.rowAtPoint(at));
-        }
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _: &NSEvent) {
-            self.hover(-1);
-        }
     }
 );
-
-#[derive(Default)]
-struct Hover {
-    wash: RefCell<Option<Retained<NSView>>>,
-    /// The row the pointer is on (-1: none).
-    row: Cell<NSInteger>,
-}
-
-impl Sidebar {
-    /// The pointer is on `row`: the wash goes under it, unless the row is
-    /// the selected one or no section's.
-    fn hover(&self, row: NSInteger) {
-        use objc2_quartz_core::CATransaction;
-        let section = row >= 0 && row < self.numberOfRows() && {
-            let delegate: *mut AnyObject = unsafe { msg_send![self, delegate] };
-            !delegate.is_null()
-                && unsafe { msg_send![delegate, tableView: self, shouldSelectRow: row] }
-        };
-        let target = if section && row != self.selectedRow() {
-            row
-        } else {
-            -1
-        };
-        if self.ivars().row.replace(target) == target {
-            return;
-        }
-        let Some(wash) = self.ivars().wash.borrow().clone() else {
-            return;
-        };
-        let Some(layer) = wash.layer() else { return };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        let to = if target >= 0 { st().hover_opacity } else { 0. };
-        if target >= 0 {
-            let rect = self.rectOfRow(target);
-            let rect = band(rect, self.bounds().size.width);
-            wash.setFrame(rect);
-            layer.setCornerRadius(if rect.size.height > row_height() {
-                rect.size.height / 2.
-            } else {
-                selection_radius()
-            });
-        }
-        layer.setOpacity(to);
-        CATransaction::commit();
-    }
-}
 
 define_class!(
     /// Clicks pass through the selection fill to the rows.
@@ -429,11 +370,6 @@ define_class!(
             if self.ivars().quiet.get() { return; }
             self.place_selection();
             let Some(table) = self.ivars().table.borrow().clone() else { return };
-            if let Some(list) = table.downcast_ref::<Sidebar>() {
-                // The row just chosen loses its hover wash to the selection.
-                let row = list.ivars().row.replace(-2);
-                list.hover(row);
-            }
             let row = table.selectedRow();
             if row < 0 { return; }
             let id = self.ivars().rows.borrow().get(row as usize)
@@ -514,15 +450,9 @@ impl Chrome {
         let Some(fill) = self.ivars().selection.borrow().clone() else {
             return;
         };
-        let wash = self.ivars().table.borrow().as_ref().and_then(|t| {
-            t.downcast_ref::<Sidebar>()
-                .and_then(|s| s.ivars().wash.borrow().clone())
-        });
-        let layers = [fill.layer(), wash.and_then(|w| w.layer())];
         appearance.performAsCurrentDrawingAppearance(&block2::RcBlock::new(|| {
-            let colour = NSColor::quaternaryLabelColor().CGColor();
-            for layer in layers.iter().flatten() {
-                layer.setBackgroundColor(Some(&colour));
+            if let Some(layer) = fill.layer() {
+                layer.setBackgroundColor(Some(&NSColor::quaternaryLabelColor().CGColor()));
             }
         }));
     }
@@ -696,9 +626,8 @@ impl SettingsChrome {
         }
         search.setTranslatesAutoresizingMaskIntoConstraints(false);
         let table: Retained<Sidebar> = unsafe {
-            msg_send![super(Sidebar::alloc(mtm).set_ivars(Hover::default())), initWithFrame: NSRect::ZERO]
+            msg_send![super(Sidebar::alloc(mtm).set_ivars(())), initWithFrame: NSRect::ZERO]
         };
-        let sidebar_list = table.clone();
         let table: Retained<NSTableView> = Retained::into_super(table);
         table.setFocusRingType(NSFocusRingType::None);
         let column =
@@ -734,21 +663,6 @@ impl SettingsChrome {
         }
         selection.setHidden(true);
         table.addSubview_positioned_relativeTo(&selection, NSWindowOrderingMode::Below, None);
-        // The hover wash, under the selection; the pointer is tracked over
-        // the list while the window is open, key or not.
-        let wash: Retained<Selection> = unsafe {
-            msg_send![super(Selection::alloc(mtm).set_ivars(())), initWithFrame: NSRect::ZERO]
-        };
-        let wash: Retained<NSView> = Retained::into_super(wash);
-        wash.setWantsLayer(true);
-        if let Some(layer) = wash.layer() {
-            layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
-            layer.setOpacity(0.);
-        }
-        table.addSubview_positioned_relativeTo(&wash, NSWindowOrderingMode::Below, None);
-        *sidebar_list.ivars().wash.borrow_mut() = Some(wash);
-        sidebar_list.ivars().row.set(-1);
-        track_pointer(&table, NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveAlways);
         let scroll = NSScrollView::new(mtm);
         scroll.setDocumentView(Some(&table));
         scroll.setDrawsBackground(false);
