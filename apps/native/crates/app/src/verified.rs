@@ -21,7 +21,11 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 /// A disagreement this near a join (seconds) is the join's.
@@ -39,6 +43,14 @@ const OPAQUE: f64 = 99.;
 /// A word shown by a word animation is fully visible this long after its
 /// time (seconds): the longest reveal (a fade) of the caption styles.
 const WORD_REVEAL: f64 = 0.16;
+/// How long the check waits for other transcriptions to finish before its
+/// own starts. The export counts as running meanwhile and no other can
+/// start, so it is kept near what the check itself takes (50–120 s): long
+/// enough for a short clip's transcript, not for an hour of rushes.
+const TURN: Duration = Duration::from_secs(60);
+/// Why a check was cut short, as `skipped` says it.
+const CANCELLED: &str = "the export was cancelled after its file was written";
+const NO_TURN: &str = "another transcription was still running";
 /// The most frames read for captions in one file.
 const MOST_FRAMES: usize = 400;
 /// Heard words this long without a caption (seconds) are uncaptioned.
@@ -615,7 +627,12 @@ fn letters_heard(plan: &Plan, pcm: &[f32], f: &mut Value) {
 /// Reads the written file at `path` back against `plan` (`size` its frame,
 /// `fps` its rate): `{ ok, words, captions, findings }`, every blocking
 /// finding first. `burned`: whether captions should be in the picture.
-pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool) -> Value {
+/// `cancel` ends it early, and so does a speech model busy with something
+/// else: `skipped` then says why, and `ok` is null, neither passed nor
+/// failed, unless what was read is already blocking.
+pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool, cancel: &AtomicBool) -> Value {
+    let cancelled = || cancel.load(Ordering::Acquire);
+    let mut skipped: Option<&str> = None;
     let started = std::time::Instant::now();
     // Where the time goes (ms per step), said with the result (w261: the
     // export took 50–120 s after its last frame and nothing said why).
@@ -634,26 +651,38 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
             let times: Vec<f64> = frames.iter().map(|f| f.0).collect();
             scope.spawn(move || {
                 let at = std::time::Instant::now();
-                (crate::captions_seen::read_frames(path, &times, size), at.elapsed().as_millis() as u64)
+                (crate::captions_seen::read_frames(path, &times, size, cancel), at.elapsed().as_millis() as u64)
             })
         });
         let at = std::time::Instant::now();
-        let pcm = crate::dialogue::pcm(path, 0., plan.duration + 0.5);
+        let pcm = if cancelled() { None } else { crate::dialogue::pcm(path, 0., plan.duration + 0.5) };
         lap(&mut took, "decode", at);
         match &pcm {
+            _ if cancelled() => skipped = Some(CANCELLED),
             Some(pcm) if !pcm.is_empty() => {
                 let at = std::time::Instant::now();
-                match crate::transcription::hear(pcm.clone(), Arc::new(AtomicBool::new(false))) {
-                    Ok(w) => ear = w.into_iter().filter(|w| !w.text.trim().is_empty()).collect(),
+                match crate::transcription::hear_in_turn(pcm.clone(), cancel, TURN) {
+                    Ok(Some(w)) => ear = w.into_iter().filter(|w| !w.text.trim().is_empty()).collect(),
+                    Ok(None) => skipped = Some(NO_TURN),
+                    Err(crate::transcription::Failure::Cancelled) => skipped = Some(CANCELLED),
                     Err(e) => heard_error = Some(format!("{e:?}")),
                 }
                 lap(&mut took, "hear", at);
                 let at = std::time::Instant::now();
-                if let Some(aligner) = crate::transcription::word_aligner() {
-                    let em = aligner.emissions(pcm);
-                    // The speech model's words timed on the file itself.
-                    align::refine(&em, &mut ear);
-                    second = align::greedy(&em);
+                if skipped.is_none() && let Some(aligner) = crate::transcription::word_aligner() {
+                    let mut stream = aligner.stream();
+                    // Fifteen seconds at a time, so a cancel is seen between.
+                    for part in pcm.chunks(15 * 16_000).take_while(|_| !cancelled()) {
+                        stream.push(part);
+                    }
+                    if cancelled() {
+                        skipped = Some(CANCELLED);
+                    } else {
+                        let em = stream.finish();
+                        // The speech model's words timed on the file itself.
+                        align::refine(&em, &mut ear);
+                        second = align::greedy(&em);
+                    }
                 }
                 lap(&mut took, "align", at);
             }
@@ -665,8 +694,9 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
     if let Some((_, ms)) = &read {
         took.insert("frames".into(), json!(ms));
     }
-    let mut words = match &heard_error {
-        Some(e) => json!({"checked": false, "why": format!("the file's sound couldn't be heard: {e}")}),
+    let unheard = skipped.map(str::to_owned).or(heard_error.map(|e| format!("the file's sound couldn't be heard: {e}")));
+    let mut words = match &unheard {
+        Some(why) => json!({"checked": false, "why": why}),
         None => judge_words(plan, &ear, &second),
     };
     if let (Some(pcm), Some(findings)) = (&pcm, words["findings"].as_array_mut()) {
@@ -692,11 +722,16 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
             }
         })
         .collect();
-    let mut caption_findings: Vec<Value> = if heard_error.is_none() { judge_cue_timing(&plan.cues, &timed, fps) } else { vec![] };
+    let mut caption_findings: Vec<Value> = if unheard.is_none() { judge_cue_timing(&plan.cues, &timed, fps) } else { vec![] };
     let mut frames_read = 0;
     let mut seen = 0;
+    let mut cut = false;
     if let Some((read, _)) = read {
         frames_read = read.len();
+        if frames_read < frames.len() && cancelled() {
+            cut = true;
+            skipped = Some(CANCELLED);
+        }
         // A cue is missing when most of its frames read don't show it: text
         // recognition misses a styled word on one frame now and then.
         let mut misses: HashMap<usize, (usize, usize, Option<Value>)> = HashMap::new();
@@ -729,20 +764,29 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
         }
     }
     kept.sort_by(|a, b| a["time"].as_f64().unwrap_or(0.).total_cmp(&b["time"].as_f64().unwrap_or(0.)));
-    let captions = json!({"cues": plan.cues.len(), "framesRead": frames_read, "seen": seen, "checked": frames_read, "findings": kept, "ok": !kept.iter().any(|f| f["rank"] == "blocking")});
+    // What wasn't looked at hasn't passed.
+    let ok = |blocking: bool, whole: bool| if blocking { json!(false) } else if whole { json!(true) } else { Value::Null };
+    let captions = json!({"cues": plan.cues.len(), "framesRead": frames_read, "seen": seen, "checked": frames_read, "findings": kept, "ok": ok(kept.iter().any(|f| f["rank"] == "blocking"), !cut)});
     let mut findings: Vec<Value> = words["findings"].as_array().cloned().unwrap_or_default();
     findings.extend(kept.iter().cloned());
     findings.sort_by_key(|f| if f["rank"] == "blocking" { 0 } else { 1 });
     let blocking = findings.iter().filter(|f| f["rank"] == "blocking").count();
-    json!({"ok": blocking == 0, "blocking": blocking, "words": words, "captions": captions, "findings": findings,
-        "ms": started.elapsed().as_millis() as u64, "took": took})
+    let mut result = json!({"ok": ok(blocking > 0, skipped.is_none()), "blocking": blocking, "words": words, "captions": captions, "findings": findings,
+        "ms": started.elapsed().as_millis() as u64, "took": took});
+    if let Some(why) = skipped {
+        result["skipped"] = json!(why);
+    }
+    result
 }
 
-/// The note the agent and the person are told with the file when it fails.
+/// The note the agent and the person are told with the file when it fails,
+/// or when the check was cut short before it found anything.
 pub fn note(verified: &Value) -> Option<String> {
     let findings = verified["findings"].as_array()?;
     let blocking: Vec<&Value> = findings.iter().filter(|f| f["rank"] == "blocking").collect();
-    let first = blocking.first()?;
+    let Some(first) = blocking.first() else {
+        return verified["skipped"].as_str().map(|why| format!("The file is complete, but it wasn't fully checked against the edit: {why}."));
+    };
     Some(format!(
         "Read back from the file: {} blocking problem{} (words heard against the edit's words, captions against when they are said). {}",
         blocking.len(),
@@ -782,6 +826,17 @@ mod tests {
         // One ear alone is counted, not listed.
         let v = judge_words(&plan, &ear, &second2);
         assert_eq!((v["findings"].as_array().unwrap().len(), v["unsure"].as_u64()), (0, Some(1)), "{v}");
+    }
+    #[test]
+    fn a_cancelled_check_is_neither_passed_nor_failed_and_says_so() {
+        let mut plan = plan_from(&[("hello", 0.5)], &[]);
+        plan.cues = vec![Cue { text: "hello".into(), start: 0.5, end: 1.5, words: vec![("hello".into(), 0.5)], opaque: (0.5, 1.5), word_by_word: false }];
+        // Cancelled as the file was finished: nothing of it is read.
+        let v = check(Path::new("/nowhere/reel.mp4"), &plan, (1920, 1080), 30., true, &AtomicBool::new(true));
+        assert_eq!((&v["ok"], v["blocking"].as_u64(), &v["captions"]["ok"]), (&Value::Null, Some(0), &Value::Null), "{v}");
+        assert_eq!((v["words"]["checked"].as_bool(), v["words"]["why"].as_str()), (Some(false), Some(CANCELLED)), "{v}");
+        assert_eq!(v["findings"], json!([]));
+        assert_eq!(note(&v).unwrap(), "The file is complete, but it wasn't fully checked against the edit: the export was cancelled after its file was written.");
     }
     #[test]
     fn cues_are_held_against_when_their_words_are_said() {
