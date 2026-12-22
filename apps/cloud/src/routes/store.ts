@@ -216,11 +216,47 @@ async function releaseShas(c: Context<Env>, release: Release) {
   }
   return rows.map((row) => row.sha);
 }
-async function* frames(bucket: R2Bucket, shas: string[]) {
-  for (const sha of shas) {
+// Small objects are read this many at a time, whole, ahead of their turn: one after another, a release of many small
+// files took a round trip each. Larger ones are streamed when their turn comes, so memory stays bounded.
+const AHEAD = 6, SMALL_OBJECT = 256 * 1024;
+interface StoredObject {
+  sha: string;
+  size: number;
+}
+async function* frames(bucket: R2Bucket, stored: StoredObject[]) {
+  const gone = (sha: string) => new Error(`object ${sha} disappeared`);
+  const ahead = new Map<string, Promise<Uint8Array>>();
+  for (const [i, { sha, size }] of stored.entries()) {
+    for (const next of stored.slice(i, i + AHEAD)) {
+      if (next.size <= SMALL_OBJECT && !ahead.has(next.sha)) {
+        const read = bucket.get(`objects/${next.sha}`).then(async (object) => {
+          if (!object) {
+            throw gone(next.sha);
+          }
+          return new Uint8Array(await object.arrayBuffer());
+        });
+        // Reported when its turn comes; the stream may end before it does.
+        read.catch(() => undefined);
+        ahead.set(next.sha, read);
+      }
+    }
+    const small = ahead.get(sha);
+    if (small) {
+      const bytes = await small;
+      ahead.delete(sha);
+      if (bytes.byteLength !== size) {
+        throw new Error(`object ${sha} is ${bytes.byteLength} bytes, not ${size}`);
+      }
+      const frame = new Uint8Array(24 + size);
+      frame.set(hexToBytes(sha));
+      new DataView(frame.buffer).setUint32(20, size);
+      frame.set(bytes, 24);
+      yield frame;
+      continue;
+    }
     const object = await bucket.get(`objects/${sha}`);
     if (!object) {
-      throw new Error(`object ${sha} disappeared`);
+      throw gone(sha);
     }
     const header = new Uint8Array(24);
     header.set(hexToBytes(sha));
@@ -255,18 +291,22 @@ async function objectStream(c: Context<Env>, release: Release, ownerOnly: boolea
   }, async () => {
     // Check every object before the 200: a failure mid-stream can only cut the body short.
     let total = 0;
+    const stored: StoredObject[] = [];
     for (let i = 0; i < shas.length; i += 8) {
-      for (const head of await Promise.all(shas.slice(i, i + 8).map((sha) => c.env.OBJECTS.head(`objects/${sha}`)))) {
+      const batch = shas.slice(i, i + 8);
+      const heads = await Promise.all(batch.map((sha) => c.env.OBJECTS.head(`objects/${sha}`)));
+      for (const [at, head] of heads.entries()) {
         if (!head || head.size > STORED_OBJECT_BYTES || (total += head.size) > maxStoredTotal) {
           throw broken();
         }
+        stored.push({ sha: batch[at]!, size: head.size });
       }
     }
-    return stream(c.env.OBJECTS, shas);
+    return stream(c.env.OBJECTS, stored);
   });
 }
-function stream(bucket: R2Bucket, shas: string[]) {
-  const source = frames(bucket, shas);
+function stream(bucket: R2Bucket, stored: StoredObject[]) {
+  const source = frames(bucket, stored);
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       const next = await source.next();
