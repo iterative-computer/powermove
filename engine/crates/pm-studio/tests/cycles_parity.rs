@@ -1142,6 +1142,23 @@ fn fine_detail_budget_stabilizes_small_reflectors() {
     let fine = flicker(128);
     eprintln!("inlay flicker {coarse} -> {fine}");
     assert!(fine * 4 < coarse * 3, "small highlights still flicker");
+
+    // Under a bright lamp they get all their samples. Far out of focus the
+    // same highlights are smooth, and more samples would only take time.
+    s.lights[0] = Softbox::aimed(Vec3::ZERO, 25., 18., 3., 0.6, 1., Vec3::splat(60.));
+    let mut spends_more = |s: &Scene| {
+        let [low, high] = [48, 128].map(|budget| {
+            r.detail_samples = budget;
+            r.set_time_seed(1);
+            r.set_scene(s, &s.prepare());
+            r.render_instant_cycles(1, 4, Quality::Balanced).unwrap().0
+        });
+        low != high
+    };
+    assert!(spends_more(&s), "sharp highlights lost their samples");
+    s.camera.f_stop = 0.5;
+    s.camera.focus = Some(v3(0., 0., 3.5));
+    assert!(!spends_more(&s), "blurred highlights still take the samples of sharp ones");
 }
 
 /// A glossy surface behind a window never receives a primary ray. The
