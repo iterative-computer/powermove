@@ -782,20 +782,22 @@ impl Colors {
     /// and the accent. Every other neutral is the ink over a ground at an
     /// alpha step, raised where needed to clear its contrast floor.
     ///
-    /// Dark is warm stone (hue about 55°, chroma under 0.01): the grounds step
-    /// up in lightness toward the viewer's surround, so elevation is tonal.
+    /// Dark is graphite, as neutral as the system's own dark greys: a tint
+    /// this deep reads as mud, and beside a picture it skews its colour. The
+    /// grounds stand clear of black and step up from the viewer to the
+    /// floating surface, so elevation is tonal and a shadow still shows.
     /// Light is a cool paper (hue 286°). The accent is Powermove orange; it
     /// marks one action or one state per view and is never a selected fill.
     pub fn of(scheme: Scheme) -> Self {
         let dark = scheme == Scheme::Dark;
         let (ink, window, panel, recess, viewer, floating) = if dark {
             (
-                oklch(0.97, 0.0013, 106.),
-                oklch(0.147, 0.004, 49.),
-                oklch(0.216, 0.006, 56.),
-                oklch(0.188, 0.005, 67.),
-                oklch(0.135, 0.003, 70.),
-                oklch(0.268, 0.006, 34.),
+                oklch(0.955, 0., 0.),
+                oklch(0.178, 0., 0.),
+                oklch(0.243, 0.0012, 286.),
+                oklch(0.231, 0.0012, 286.),
+                oklch(0.16, 0., 0.),
+                oklch(0.298, 0.0015, 286.),
             )
         } else {
             (
@@ -1313,19 +1315,18 @@ impl Tokens {
                 // content) is one heavy tint of the window colour over the
                 // behind-window blur, the same alpha on the blur and on the
                 // glass so they land on one tone; content (Home's sheet,
-                // panels, the viewer's surround) is the panel colour. Light
-                // content is solid paper, as a Mac's light content areas: a
-                // translucent light panel picked up the desktop, a second
-                // content tone beside Home's solid sheet. Reduce
-                // Transparency makes the chrome solid too.
+                // panels, the viewer's surround) is the panel colour, solid
+                // as a Mac's content areas: a translucent panel picked up the
+                // desktop, a second content tone beside Home's solid sheet.
+                // Reduce Transparency makes the chrome solid too.
                 let solid = accessibility.reduce_transparency;
                 match scheme {
                     Scheme::Dark => Translucency {
                         ground,
                         window: if solid { 1. } else { 0.9 },
-                        panel: if solid { 1. } else { 0.72 },
-                        edge: 0.07,
-                        line: 0.07,
+                        panel: 1.,
+                        edge: 0.08,
+                        line: 0.08,
                         tick_minor: 0.14,
                         tick_major: 0.3,
                         grid: 0.04,

@@ -473,6 +473,7 @@ const ROLES: &[(&str, &str)] = &[
     ("metrics.symbol_toolbar", "SF Symbol size in toolbar items"),
     ("metrics.symbol_panel", "SF Symbol size in panel headers"),
     ("metrics.symbol_inline", "SF Symbol size inside rows"),
+    ("metrics.status_workspace_symbol", "Compact chevron in the status strip"),
     (
         "metrics.symbol_action",
         "SF Symbol size of a surface's one primary action glyph",
@@ -1153,10 +1154,18 @@ fn neutrals_are_one_ink_over_a_ground() {
         assert!(steps.windows(2).all(|w| w[0] > w[1]), "{steps:?}");
         assert!(steps[3] >= 2., "faint still reads as text");
     }
-    // Dark is warm stone, light is cool paper: the identity v1 established.
-    let hue = |scheme| pm_design::color::to_oklch(Colors::of(scheme).panel).2;
-    assert!((30. ..90.).contains(&hue(Scheme::Dark)));
-    assert!((250. ..300.).contains(&hue(Scheme::Light)));
+    // Dark is neutral graphite, light is cool paper.
+    let panel = |scheme| pm_design::color::to_oklch(Colors::of(scheme).panel);
+    assert!((250. ..300.).contains(&panel(Scheme::Light).2));
+    let dark = Colors::of(Scheme::Dark);
+    for ground in [dark.window, dark.panel, dark.panel_secondary, dark.viewer, dark.floating] {
+        let (_, chroma, _) = pm_design::color::to_oklch(ground);
+        assert!(chroma < 0.004, "#{ground:06x} is tinted ({chroma:.4})");
+    }
+    // The grounds step up from the viewer, each clear of the one under it.
+    let steps = [dark.viewer, dark.window, dark.panel, dark.floating]
+        .map(|ground| pm_design::color::to_oklch(ground).0);
+    assert!(steps.windows(2).all(|w| w[1] - w[0] > 0.015), "{steps:?}");
     assert_eq!(pm_design::color::oklch(1., 0., 0.), 0xffffff);
     assert_eq!(pm_design::color::oklch(0., 0., 0.), 0x000000);
 }
