@@ -185,6 +185,17 @@ pub fn move_to_group(
         None => Some(Value::Null),
     };
     let units = group_units(edit, target)?;
+    // A layer that is in the group already keeps the units it has always read
+    // it in: solving its pose in others could need shear its channels lack.
+    let mut joining = roots.to_vec();
+    if let Some(g) = target {
+        let id = id_of(layer(edit, g)?);
+        edit.read(|s| {
+            let layers = s.layers();
+            joining.retain(|&r| !js_sem::strict_eq(&node::get(&layers[r], b"group").to_js(), &id));
+            Ok(())
+        })?;
+    }
     let patches: Vec<Patch> = roots
         .iter()
         .map(|&r| Patch {
@@ -194,7 +205,7 @@ pub fn move_to_group(
         })
         .collect();
     edit.write(patches)?;
-    record_units(edit, roots, units)?;
+    record_units(edit, &joining, units)?;
     rebase(edit, roots, &poses, time)?;
     for &r in roots {
         let aim = aims.get(&key_of(layer(edit, r)?)).copied().flatten();

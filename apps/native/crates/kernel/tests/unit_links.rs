@@ -771,6 +771,24 @@ fn saved_groups_keep_their_look_until_regrouped() {
     carries_both(&mut s, "g");
 }
 
+/// Moving a model to the group it is in already changes nothing, even where
+/// the group is skewed and the model turned, so that its pose has no channels
+/// in other units.
+#[test]
+fn moving_to_the_same_group_keeps_a_saved_model_as_it_is() {
+    let mut s = store();
+    layer_add(&mut s, "card", "shape");
+    cube(&mut s);
+    group(&mut s, "g", &["card", "cube"]);
+    let mut s = without_group_units(&s);
+    set(&mut s, "g", "skew", 30.);
+    set(&mut s, "cube", "rotation.y", 25.);
+    let before = world(&mut s, "cube");
+    regroup(&mut s, "cube", Some("g"));
+    same(&world(&mut s, "cube"), &before);
+    assert!(layer(&s, "cube").get("groupSpace").is_none());
+}
+
 /// A group made of models alone was placed in scene units. It stays so, and
 /// what joins it converts.
 #[test]
