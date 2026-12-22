@@ -4675,7 +4675,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     scale: v.quality.scale(&r.auto, Moment::Playing),
                     ..FrameSpec::exact(Ticks::ZERO, v.config.output)
                 };
-                engine.playing_frame = frame;
+                engine.playing_frame = Some(frame);
                 let depth = engine.frames_ahead(&spec);
                 // The times shown at the coming refreshes.
                 let mut coming = Vec::with_capacity(depth + 1);
@@ -5103,6 +5103,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // And the output tone of this frame's media as they are now,
             // before the cache's identity takes it.
             engine.sync_tone(&scene);
+            if !ahead && engine.draws_studio(&scene, spec.time) {
+                // Drawn at its turn: it needs no room for frames ahead.
+                engine.playing_frame = None;
+            }
             if ahead {
                 let interrupt = (superseded.clone(), armed);
                 let coming = Coming {

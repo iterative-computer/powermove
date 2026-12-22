@@ -647,8 +647,9 @@ pub struct Engine {
     draws: u64,
     /// When the queue's last drawn frame left the GPU (seconds, bits).
     gpu_free: Arc<std::sync::atomic::AtomicU64>,
-    /// How long a playing frame shows (seconds).
-    pub(crate) playing_frame: f64,
+    /// How long a playing frame shows (seconds), while frames are drawn ahead
+    /// of their turn.
+    pub(crate) playing_frame: Option<f64>,
     pipeline: metal::RenderPipelineState,
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
@@ -1677,7 +1678,7 @@ impl Engine {
             present_queue: metal.new_command_queue(),
             drawn: metal.new_event(),
             draws: 0,
-            playing_frame: 1. / 30.,
+            playing_frame: None,
             // The producer's actual queue: `drawn` is signalled on it after
             // each frame, so presents need no CPU completion wait (N8).
             queue: unsafe {
@@ -3214,7 +3215,9 @@ impl Engine {
         // not a long cache of frames it has already passed. Returning those
         // bytes lets the same grant retain the live video working set.
         let most = if playing {
-            let ahead = (PLAYING_AHEAD_SECONDS / self.playing_frame).ceil() as u64;
+            let ahead = self
+                .playing_frame
+                .map_or(0, |frame| (PLAYING_AHEAD_SECONDS / frame).ceil() as u64);
             (ahead + 1).clamp(3, CACHED_OUTPUT_FRAMES)
         } else {
             CACHED_OUTPUT_FRAMES
@@ -5111,6 +5114,9 @@ mod paused_media_tests {
                 output,
             )
         };
+        // No room is kept until frames are drawn ahead.
+        assert_eq!(engine.frames_ahead(&at(0, 1.)), 2);
+        engine.playing_frame = Some(1. / 30.);
         assert_eq!(engine.frames_ahead(&at(0, 1.)), 5);
         let ahead = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
             let deadline = Instant::now() + Duration::from_secs(20);
