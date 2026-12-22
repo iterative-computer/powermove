@@ -120,6 +120,7 @@ impl Panel {
             .into_iter()
             .find(|c| c.id == id)
             .ok_or_else(|| Error::UnknownId(id.into()))?;
+        self.session_mut(thread)?.draft_put += 1;
         if let (SlashAction::Skill, Some(name)) = (&choice.action, &choice.value) {
             self.draft_mut(thread)?.set_text(&format!("/{name} "), now)?;
             return Ok(None);

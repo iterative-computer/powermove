@@ -456,7 +456,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 if let Some(p) = &placeholder {
                     p.show(!crate::panels::ghost_shows(v, "viewer"));
                 }
-                let next_studio_status=(status.refine_progress,status.export_estimate.clone());
+                let next_studio_status = (
+                    status.studio_render, status.refine_progress, status.export_estimate.clone(),
+                    status.effective_quality.to_bits(),
+                );
                 if studio_status.as_ref()!=Some(&next_studio_status) {
                     studio_status=Some(next_studio_status);
                     v.update_builtins(cx);

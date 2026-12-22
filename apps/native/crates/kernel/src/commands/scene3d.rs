@@ -19,6 +19,13 @@ use pm_scene3d::{
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Scene3dCommand {
+    /// Resolve against the gesture's scratch tree, which can predate the
+    /// published frame used to plan a replacement drag step.
+    EnsurePart {
+        layer_id: String,
+        key: String,
+        name: String,
+    },
     SetData {
         layer_id: String,
         data: Value,
@@ -103,6 +110,16 @@ impl Scene3dCommand {
                 *time,
                 *setup_studio,
             ),
+            Self::EnsurePart { layer_id, key, name } => {
+                let (_, layer) = cx.layer_mut_checked(layer_id)?;
+                let record = pm_scene3d::from_model(&layer).map_err(invalid)?;
+                if let Some(data) = pm_scene3d::part_material::install_part(&record, key, name)
+                    .map_err(invalid)?
+                {
+                    set_data(cx, layer_id, pm_scene3d::to_model(&data))?;
+                }
+                Ok(())
+            }
             Self::SetData { layer_id, data } => set_data(cx, layer_id, data.clone()),
             Self::Edit { layer_id, ops } => {
                 let raw = pm_scene3d::from_model(ops).map_err(invalid)?;
@@ -1480,10 +1497,10 @@ fn split_mesh(
         (std::sync::Weak<Fields>, std::sync::Arc<str>, usize),
     >;
     static KNOWN: std::sync::OnceLock<std::sync::Mutex<Known>> = std::sync::OnceLock::new();
-    let except = |fields: &Fields, skip: &str| -> pm_model::Map {
+    let except = |fields: &Fields, skip: &[&str]| -> pm_model::Map {
         fields
             .iter()
-            .filter(|(key, _)| key.as_bytes() != skip.as_bytes())
+            .filter(|(key, _)| !skip.iter().any(|skip| key.as_bytes() == skip.as_bytes()))
             .map(|(key, value)| (key.clone(), value.to_value()))
             .collect()
     };
@@ -1521,9 +1538,10 @@ fn split_mesh(
             (key, vertices)
         }
     };
-    let mut object = except(object, "source");
+    // A model's recipe describes the mesh taken out here; frames do not read it.
+    let mut object = except(object, &["source", "modeling"]);
     object.insert("source", pm_scene3d::to_model(&SharedMesh::stand_in()));
-    let mut data = except(data, "object");
+    let mut data = except(data, &["object"]);
     data.insert("object", Value::Object(object));
     let mut fields = pm_scene3d::node_fields(content, &["definition"]);
     fields.insert("data", Value::Object(data));
@@ -1613,6 +1631,46 @@ pub fn resolve_scene_with_camera(
     time: f64,
     camera: Option<&str>,
 ) -> Result<pm_scene3d::service::ResolvedScene, CommandError> {
+    resolve_scene_with_evaluator(snapshot, comp, time, camera, &mut scene_evaluator())
+}
+
+/// Keep prepared animation tracks while rendering an immutable document.
+/// Scopes, transform results and expression queries still belong to one frame.
+pub fn scene_evaluator() -> pm_eval::Evaluator {
+    pm_eval::Evaluator::new()
+        .with_expressions(std::sync::Arc::new(pm_wasm::expr::PmExpressions))
+}
+
+/// Animated channels of one projected composition, as document nodes. Keyed
+/// by address within that projection, which outlives this table.
+type Channels = std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<pm_model::Node>>>;
+
+/// Whether `channel` is the one stored at `path` in this layer, rather than
+/// a temporary whose address a later channel could reuse.
+fn stored_channel(layer: &serde_json::Value, path: &str, channel: &serde_json::Value) -> bool {
+    let Some((group, key)) = path.split_once('.') else {
+        return false;
+    };
+    let data = &layer["d"]["data"];
+    let holder = match group {
+        "light" | "camera" | "environment" => &data[group],
+        "world" if data.get("light").is_some() => &data["light"]["world"],
+        "m" => &data["object"]["material"],
+        _ => &data["object"][group],
+    };
+    holder
+        .get("p")
+        .and_then(|p| p.get(key))
+        .is_some_and(|stored| std::ptr::eq(stored, channel))
+}
+
+pub fn resolve_scene_with_evaluator(
+    snapshot: &crate::Snapshot,
+    comp: Option<&str>,
+    time: f64,
+    camera: Option<&str>,
+    eval: &mut pm_eval::Evaluator,
+) -> Result<pm_scene3d::service::ResolvedScene, CommandError> {
     struct Evaluator<'a, 'scope, 'd> {
         document: &'d pm_model::Document,
         scope: Option<&'a mut pm_eval::Scope<'scope, 'd>>,
@@ -1620,6 +1678,7 @@ pub fn resolve_scene_with_camera(
         comp: &'a str,
         camera: Option<&'a str>,
         layer_indices: &'a std::collections::HashMap<String, usize>,
+        channels: &'a Channels,
     }
     impl<'d> Evaluator<'_, '_, 'd> {
         fn read<T>(
@@ -1682,13 +1741,44 @@ pub fn resolve_scene_with_camera(
             {
                 return Ok(value.clone());
             }
+            let channels = self.channels;
             if no_expr
                 && let Some(result) = self.read(l, |scope, node| {
-                    let prop_node = pm_model::Node::from_value(pm_scene3d::to_model(c), 0);
+                    // Only layer.p is projected verbatim. Borrow its immutable
+                    // keyframes so both this read and the world transform share
+                    // one prepared track. Normalized channels keep their values.
+                    let stored = l.get("p").and_then(|p| p.get(path))
+                        .filter(|prop| std::ptr::eq(*prop, c))
+                        .and_then(|_| node.get("p")?.get(path));
+                    let detached;
+                    let prop_node = match stored {
+                        Some(prop) => prop,
+                        None => {
+                            let convert = || {
+                                std::sync::Arc::new(pm_model::Node::from_value(
+                                    pm_scene3d::to_model(c),
+                                    0,
+                                ))
+                            };
+                            // A long track costs milliseconds to convert. The
+                            // projection is immutable, so do that only once.
+                            detached = if stored_channel(l, path, c) {
+                                channels
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .entry(std::ptr::from_ref(c) as usize)
+                                    .or_insert_with(convert)
+                                    .clone()
+                            } else {
+                                convert()
+                            };
+                            &*detached
+                        }
+                    };
                     let val = scope.ev.ev_p(
                         scope.comp,
                         Some(node),
-                        Some(&prop_node),
+                        Some(prop_node),
                         t,
                         &pm_model::JsString::from(path),
                     )?;
@@ -1795,18 +1885,28 @@ pub fn resolve_scene_with_camera(
     type ProjectedScene = (
         std::sync::Arc<serde_json::Value>,
         std::sync::Arc<std::collections::HashMap<String, usize>>,
+        std::sync::Arc<Channels>,
         std::sync::Arc<pm_scene3d::service::SharedMeshes>,
     );
+    // A new document can reuse both the old node address and its revision.
+    // The weak key tracks the immutable composition without retaining the project.
+    type CompositionKey = (std::sync::Weak<pm_model::json::ObjectMap<pm_model::Node>>, u64);
     static PROJECTED_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Vec<((u64, usize), ProjectedScene)>>,
+        std::sync::Mutex<Vec<(CompositionKey, ProjectedScene)>>,
     > = std::sync::OnceLock::new();
-    let cache_key = (snapshot.document.edition(), std::ptr::from_ref(c_node) as usize);
-    let (c, layer_indices, meshes) = {
+    let pm_model::NodeKind::Object(fields) = c_node.kind() else {
+        return Err(invalid("Invalid composition"));
+    };
+    let cache_key = (std::sync::Arc::downgrade(fields), c_node.rev());
+    let (c, layer_indices, channels, meshes) = {
         let mut cache = PROJECTED_CACHE
             .get_or_init(|| std::sync::Mutex::new(Vec::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = cache.iter().position(|(k, _)| *k == cache_key) {
+        cache.retain(|(k, _)| k.0.strong_count() != 0);
+        if let Some(pos) = cache.iter().position(|(k, _)| {
+            k.1 == cache_key.1 && k.0.ptr_eq(&cache_key.0)
+        }) {
             let entry = cache.remove(pos);
             let res = entry.1.clone();
             cache.push(entry);
@@ -1854,7 +1954,8 @@ pub fn resolve_scene_with_camera(
             if cache.len() >= 4 {
                 cache.remove(0);
             }
-            let scene = (projected, indices, std::sync::Arc::new(meshes));
+            let channels = std::sync::Arc::new(Channels::default());
+            let scene = (projected, indices, channels, std::sync::Arc::new(meshes));
             cache.push((cache_key, scene.clone()));
             scene
         }
@@ -1877,10 +1978,8 @@ pub fn resolve_scene_with_camera(
     // Share one evaluator for activity, transforms and opacity. Animated
     // detached properties can still use the raw query path when needed.
     let address = pm_eval::Comp::resolve(&snapshot.document, &comp).ok();
-    let mut eval = pm_eval::Evaluator::new()
-        .with_expressions(std::sync::Arc::new(pm_wasm::expr::PmExpressions));
     let mut scope = address.as_ref().map(|comp| {
-        let mut scope = pm_eval::Scope::open(&mut eval, comp);
+        let mut scope = pm_eval::Scope::open(eval, comp);
         scope.memoize_transforms();
         scope
     });
@@ -1895,6 +1994,7 @@ pub fn resolve_scene_with_camera(
             comp: &comp,
             camera,
             layer_indices: &layer_indices,
+            channels: &channels,
         },
     )
     .map_err(invalid)

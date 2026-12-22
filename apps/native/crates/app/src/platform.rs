@@ -377,11 +377,11 @@ pub(crate) fn drop_option_held(window: &gpui::Window) -> bool {
     window.modifiers().alt || NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option)
 }
 
-pub(crate) enum AgentPaste {
+pub(crate) enum AttachmentPaste {
     Files(Vec<PathBuf>),
     Image { board: String, change_count: isize },
 }
-impl AgentPaste {
+impl AttachmentPaste {
     pub(crate) fn into_media(self) -> Result<PastedMedia, String> {
         match self {
             Self::Files(paths) => Ok(PastedMedia::Files(paths)),
@@ -408,11 +408,23 @@ impl AgentPaste {
 }
 
 /// Agent paste accepts copied pictures/files and existing textual file paths.
-pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
+pub(crate) fn agent_pasteboard() -> Option<AttachmentPaste> {
     let board = paste_board();
-    let files = pasteboard_files(&board);
+    attachment_on(&board).or_else(|| {
+        let text = board.stringForType(unsafe { NSPasteboardTypeString })?;
+        crate::media::agent_pasted_path(&text.to_string()).map(|p| AttachmentPaste::Files(vec![p]))
+    })
+}
+
+/// Leave plain text, including paths typed as text, to the comment field.
+pub(crate) fn comment_pasteboard() -> Option<AttachmentPaste> {
+    attachment_on(&paste_board())
+}
+
+fn attachment_on(board: &NSPasteboard) -> Option<AttachmentPaste> {
+    let files = pasteboard_files(board);
     if !files.is_empty() {
-        return Some(AgentPaste::Files(files));
+        return Some(AttachmentPaste::Files(files));
     }
     // Read only type metadata here. A clipboard owner can provide its image
     // lazily, so loading the actual PNG/TIFF must stay on the worker.
@@ -422,13 +434,12 @@ pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
         types.iter().any(|kind| &*kind == png || &*kind == tiff)
     });
     if image {
-        return Some(AgentPaste::Image {
+        return Some(AttachmentPaste::Image {
             board: board.name().to_string(),
             change_count,
         });
     }
-    let text = board.stringForType(unsafe { NSPasteboardTypeString })?;
-    crate::media::agent_pasted_path(&text.to_string()).map(|p| AgentPaste::Files(vec![p]))
+    None
 }
 fn pasteboard_files(board: &NSPasteboard) -> Vec<PathBuf> {
     objc2::rc::autoreleasepool(|_| {
@@ -1334,7 +1345,7 @@ mod signal_tests {
 
 #[cfg(test)]
 mod paste_tests {
-    use super::{AgentPaste, PastedMedia, read_media, text_clipboard_on, tiff_to_png};
+    use super::{PastedMedia, attachment_on, read_media, text_clipboard_on, tiff_to_png};
     /// An extension's `navigator.clipboard` text reaches the pasteboard and
     /// comes back, from a thread of its own as the realm calls it.
     #[test]
@@ -1429,16 +1440,14 @@ mod paste_tests {
             NSPasteboardTypeString
         });
         assert_eq!(read_media(&text), None);
+        assert!(attachment_on(&text).is_none());
 
         // A screenshot or a copied image: its PNG as it is.
         let shot = board("picture");
         shot.setData_forType(Some(&NSData::with_bytes(&png)), unsafe {
             NSPasteboardTypePNG
         });
-        let image = AgentPaste::Image {
-            board: shot.name().to_string(),
-            change_count: shot.changeCount(),
-        };
+        let image = attachment_on(&shot).unwrap();
         assert_eq!(
             std::thread::spawn(move || image.into_media()).join().unwrap(),
             Ok(PastedMedia::Image {
@@ -1481,6 +1490,7 @@ mod paste_tests {
             read_media(&finder),
             Some(PastedMedia::Files(vec![clip.clone()]))
         );
+        assert_eq!(attachment_on(&finder).unwrap().into_media(), Ok(PastedMedia::Files(vec![clip])));
         for board in [text, shot, tiff_only, finder] {
             board.clearContents();
         }

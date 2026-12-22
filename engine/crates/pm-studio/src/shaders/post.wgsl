@@ -16,9 +16,10 @@
 //          the history there saw the same surface (distance and normal agree)
 //          the new sample blends into it, up to 16 frames deep.
 
-// dims: width, height, step, history valid (1); k: exposure, color sigma;
+// dims: width, height, step (compose: filtered catcher), history valid (1);
+// k: exposure, color sigma;
 // backdrop: display rgb, w: its opacity (1: the void shows the backdrop; 0:
-// the void is transparent). Cameras: position (w: unused), forward, right
+// the void is transparent). Cameras: position (current w: floor height), forward, right
 // (w: tan(fov/2)·aspect), up (w: tan(fov/2)) — now and one frame ago.
 // dof: lens_radius, focus_dist, max_coc_px, enabled (>0.5);
 // iris: blades (0 or >=3), rotation (rad), roundness (0..1), aspect (anamorphic).
@@ -31,7 +32,8 @@ struct Post {
 // History: accumulated linear color (w: frames) and the surface it saw (as gbuf).
 struct Hist { c: vec4f, g: vec4f }
 
-// gbuf: first-hit normal (octahedral xy), object + 1 (z), distance (w; -1: the void).
+// gbuf: first-hit normal (octahedral xy), object + 1 (z), distance (w).
+// Void depth is -1. Pure catcher depth is -2 with irradiance sums in xy.
 fn oct_decode(e: vec2f) -> vec3f {
   var n = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
   if (n.z < 0.0) { n = vec3f((1.0 - abs(n.yx)) * select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0)), n.z); }
@@ -51,18 +53,88 @@ fn oct_decode(e: vec2f) -> vec3f {
 @group(0) @binding(9) var<storage, read_write> hist_out: array<Hist>;
 @group(0) @binding(10) var<storage, read> quality_guides: array<vec4f>;
 
+fn native_film() -> bool { return (u32(Q.k.w) & 32u) != 0u; }
+// The native film already holds exposed light. These passes expose later.
+fn unexpose() -> f32 { return select(1., 1. / max(Q.k.x, 1e-9), native_film()); }
+
+// Samples that missed everything: light and count (w). The native film keeps
+// its void in the coverage, and uses this plane for the denoiser's guides.
+fn void_light(i: u32) -> vec4f {
+  return select(bgsum[i], vec4f(0.), native_film());
+}
+
 @compute @workgroup_size(8, 8)
 fn resolve(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
   let a = accum[i];
-  let b = bgsum[i];
+  let b = void_light(i);
   let scene_n = max(a.w - b.w, 0.0);
   var rgb = vec3f(0.0);
-  if (scene_n > 0.0) { rgb = a.xyz / scene_n; }
+  if (scene_n > 0.0) { rgb = a.xyz / scene_n * unexpose(); }
   var shade = 1.0;
   if (b.w > 0.0) { shade = dot(b.xyz / b.w, vec3f(1.0)) / max(dot(Q.backdrop.xyz, vec3f(1.0)), 1e-6); }
+  // Pure precomputed shadow catchers keep total lit and unobstructed
+  // irradiance in the unused normal channels, marked by depth -2.
+  if (b.w == a.w && b.w > 0.0) {
+    let receiver = gbuf[i];
+    if (receiver.w == -2. && receiver.y > 0.) { shade = receiver.x / receiver.y; }
+  }
   dst[i] = vec4f(rgb, shade);
+}
+
+// Filtering an almost constant unit matte can tint even an empty backdrop.
+// Only restore full brightness inside a neighbourhood where every raw
+// estimate is unattenuated. Keep the filtered penumbra and silhouettes.
+fn unshadowed(xy: vec2u) -> bool {
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let p = clamp(vec2i(xy) + vec2i(x, y), vec2i(0), vec2i(Q.dims.xy) - 1);
+      let r = gbuf[u32(p.y) * Q.dims.x + u32(p.x)];
+      if (r.w != -2. || r.x < r.y) { return false; }
+    }
+  }
+  return true;
+}
+
+// Near silhouettes the foreground guides preserve noise in the shadow
+// matte as if it were object detail. Use a normalized tent over samples
+// that saw only the floor. Never borrow colour or coverage from the object,
+// and never use empty sky as evidence for a fully illuminated receiver.
+fn contact_shade(xy: vec2u, i: u32, shade: f32, samples: f32) -> f32 {
+  let center = quality_guides[2u*i+1u];
+  let mixed = bgsum[i].w < samples;
+  if (!mixed && (center.w != 0. || center.y < .9)) { return shade; }
+  if (mixed) {
+    // The object can own the guide even if its uncovered samples see sky.
+    let ndc = (vec2f(xy) + .5) / vec2f(Q.dims.xy) * 2. - 1.;
+    let offset = Q.cur_right.y * ndc.x * Q.cur_right.w - Q.cur_up.y * ndc.y * Q.cur_up.w;
+    let ortho = (u32(Q.k.w) & 4u) != 0u;
+    let height = Q.cur_pos.y + select(0., offset, ortho) - Q.cur_pos.w;
+    let direction = Q.cur_fwd.y + select(offset, 0., ortho);
+    if (height <= 0. || direction >= -1e-6) { return shade; }
+  }
+  var sum = vec2f(0.);
+  var edge = mixed;
+  for (var y = -3; y <= 3; y++) {
+    for (var x = -3; x <= 3; x++) {
+      let p = vec2i(xy) + vec2i(x, y);
+      if (any(p < vec2i(0)) || any(p >= vec2i(Q.dims.xy))) { continue; }
+      let j = u32(p.y) * Q.dims.x + u32(p.x);
+      let guide = quality_guides[2u*j+1u];
+      if (guide.w != 0. || bgsum[j].w < accum[j].w) { edge = true; continue; }
+      if (guide.y < .9) { continue; }
+      let weight = f32((4 - abs(x)) * (4 - abs(y)));
+      sum += weight * vec2f(src[j].w, 1.);
+    }
+  }
+  if (!edge || sum.y == 0.) { return shade; }
+  let estimate = sum.x / sum.y;
+  // Protect sharp contact lines and caustics. A partly covered pixel may
+  // have just one floor ray, so its own contrast is a poor guide.
+  let detail = smoothstep(.12, .28, abs(shade - estimate));
+  let strength = select(1. - detail, 1., mixed) * (1. - smoothstep(128., 512., samples));
+  return mix(shade, estimate, strength);
 }
 
 @compute @workgroup_size(8, 8)
@@ -70,15 +142,23 @@ fn compose(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
   let a = accum[i];
-  let b = bgsum[i];
+  let b = void_light(i);
   let d = src[i];
   let n = max(a.w, 1.0);
   let scene_n = max(a.w - b.w, 0.0);
   // Premultiplied: scene color weighted by coverage, plus the backdrop.
   let void_a = (b.w / n) * Q.backdrop.w;
-  var c = Q.backdrop.xyz * d.w * void_a;
+  // The display catcher is a shadow matte. Apply its opacity limit only
+  // after accumulation and filtering. Scene lighting retains HDR energy.
+  var shade = d.w;
+  if (Q.dims.z != 0u && void_a > 0. && n < 512.) {
+    shade = contact_shade(g.xy, i, shade, n);
+  }
+  shade = clamp(shade, 0., 1.);
+  if (shade < 1. && void_a > 0. && gbuf[i].w == -2. && unshadowed(g.xy)) { shade = 1.; }
+  var c = Q.backdrop.xyz * shade * void_a;
   if (scene_n > 0.0) {
-    let mean = (d.xyz + ebuf[i].xyz / scene_n) * Q.k.x;
+    let mean = (d.xyz + ebuf[i].xyz / scene_n * unexpose()) * Q.k.x;
     c += encode(clamp(neutral(mean), vec3f(0.0), vec3f(1.0))) * (scene_n / n);
   }
   dst[i] = vec4f(c, scene_n / n + void_a);

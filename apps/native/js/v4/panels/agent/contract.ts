@@ -98,6 +98,9 @@ export interface Snapshot {
     armed: string | null;
     /** Advances when the host consumes this thread’s composer draft. */
     sent?: number;
+    /** Advances when words are put in the draft for the person: the open
+     * composer takes them mid-edit. */
+    put?: number;
   };
   attachments: {
     id: string;
@@ -240,6 +243,9 @@ export type Action =
       /** The draft the person saw when they typed (from the publication). */
       base?: string;
       composerEpoch?: number;
+      /** Words the panel puts there (a name chosen after "@", the last
+       * message), which the person has not typed. */
+      put?: true;
     }
   | { type: "focus"; focused: boolean }
   | { type: "key"; key: EventDetail; composerEpoch?: number }

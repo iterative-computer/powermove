@@ -1,10 +1,6 @@
-//! What a posted comment gives the Agent's message: the frame as the person
-//! saw it with the area and their drawing burned in, the files they attached
-//! and what they recorded, each told which comment it belongs to.
+//! File lifetime and annotated frames for viewer comments.
 use crate::session::Controller;
 use gpui::*;
-use pm_kernel::CommentFile;
-use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -150,69 +146,6 @@ impl Drop for Folder {
     }
 }
 
-/// A comment just added, for the Agent's message.
-#[derive(Clone)]
-pub(crate) struct Posted {
-    pub id: String,
-    pub time: f64,
-    pub area: [f64; 4],
-    pub text: String,
-    /// The frame, marked up (`mark_up`), when the viewer had it.
-    pub still: Option<PathBuf>,
-    /// The person drew on it.
-    pub drawn: bool,
-    /// What they attached or recorded.
-    pub files: Vec<CommentFile>,
-    /// Holds the files until they are read.
-    pub folder: Option<Arc<Folder>>,
-}
-
-/// What the agent is told beside the first attachment.
-fn note(p: &Posted) -> String {
-    let [x, y, w, h] = p.area.map(|v| v.round());
-    let place = if w > 0. && h > 0. {
-        format!("the area at {x},{y}, {w} by {h}")
-    } else {
-        format!("the point {x},{y}")
-    };
-    let drawn = if p.drawn { ", with what the person drew in red" } else { "" };
-    format!(
-        "Comment {} on the viewer at {:.3}s, about {place} in composition pixels (outlined on the \
-         frame{drawn}): “{}”. Answer it on the thread with pm.comments.reply and resolve it with \
-         pm.comments.setStatus once it is done.",
-        p.id, p.time, p.text
-    )
-}
-
-/// The attachments of `p`, read from its files.
-pub(crate) fn records(p: &Posted) -> Result<Vec<Value>, String> {
-    let paths: Vec<PathBuf> =
-        p.still.iter().cloned().chain(p.files.iter().map(|f| f.path.clone().into())).collect();
-    let mut records = crate::media::attachment_records(&paths)?;
-    let files = usize::from(p.still.is_some());
-    for (record, file) in records.iter_mut().skip(files).zip(&p.files) {
-        if let Some(note) = &file.note {
-            record["promptNote"] = json!(format!("Comment {}. {note}", p.id));
-        }
-    }
-    let first = note(p);
-    match records.first_mut() {
-        Some(record) => {
-            let own = record["promptNote"].as_str().map(|n| format!(" {n}")).unwrap_or_default();
-            record["promptNote"] = json!(format!("{first}{own}"));
-        }
-        // No picture yet and no files: the words alone.
-        None => records.push(json!({
-            "id": pm_kernel::new_id("attachment"),
-            "name": "Comment.txt",
-            "type": "text/plain",
-            "size": first.len(),
-            "content": first,
-        })),
-    }
-    Ok(records)
-}
-
 impl Controller {
     /// Where the composition is drawn in the window, at what scale (the
     /// viewer's frame; `None` while it shows nothing).
@@ -229,41 +162,12 @@ impl Controller {
             size: self.dimensions,
         })
     }
-
-    /// Puts a comment just added in the Agent's message, ready to send.
-    pub(crate) fn attach_comment(&mut self, posted: Posted, cx: &mut Context<Self>) {
-        let runtime = self.builtins.runtime.clone();
-        let target = runtime
-            .as_ref()
-            .and_then(|r| Some((r.project_id().to_owned(), r.agent_current_thread()?)));
-        let (Some(runtime), Some((project, thread))) = (runtime, target) else {
-            self.message = "Comment added".into();
-            cx.notify();
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move { runtime.agent_attach_for(&project, &thread, records(&posted)?) })
-                .await;
-            let _ = this.update(cx, |v, cx| {
-                match outcome {
-                    Ok(()) => v.message = "Comment added to the Agent’s message".into(),
-                    // The comment is in the project either way.
-                    Err(e) if e == "The Agent panel closed." => v.message = "Comment added".into(),
-                    Err(e) => v.errors.borrow_mut().tell("Agent", &e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` would come with it.
-    use super::{CommentFile, PEN, Posted, burn, decode_png, encode_png, mark_up, records};
+    use super::{PEN, burn, decode_png, encode_png, mark_up};
 
     #[test]
     fn a_drawing_is_burned_in_and_stays_inside_the_picture() {
@@ -289,41 +193,6 @@ mod tests {
         assert!(edge[0] > 150 && edge[2] == 0, "the area's top edge: {edge:?}");
         assert_eq!(at(200, 100)[..3], [0, 0, 0], "nothing over what it is about");
         assert_eq!(at(425, 300)[..3], [255, 59, 48], "the drawing");
-    }
-    #[test]
-    fn a_posted_comment_tells_the_agent_which_thread_it_is() {
-        let folder = tempfile::tempdir().unwrap();
-        let still = folder.path().join("Frame.png");
-        std::fs::write(&still, encode_png(2, 2, &[255; 16]).unwrap()).unwrap();
-        let notes = folder.path().join("notes.txt");
-        std::fs::write(&notes, "Match the brand red").unwrap();
-        let mut posted = Posted {
-            id: "comment_1".into(),
-            time: 2.5,
-            area: [10., 20., 30., 40.],
-            text: "Bigger".into(),
-            still: Some(still),
-            drawn: true,
-            files: vec![CommentFile {
-                name: "notes.txt".into(),
-                mime: "text/plain".into(),
-                path: notes.to_string_lossy().into_owned(),
-                note: Some("Read me".into()),
-            }],
-            folder: None,
-        };
-        let all = records(&posted).unwrap();
-        assert_eq!(all.len(), 2);
-        let first = all[0]["promptNote"].as_str().unwrap();
-        for part in ["comment_1", "2.500s", "10,20, 30 by 40", "in red", "“Bigger”", "pm.comments.reply"] {
-            assert!(first.contains(part), "{part}: {first}");
-        }
-        assert_eq!(all[1]["promptNote"], "Comment comment_1. Read me");
-        // Without a picture its words still arrive.
-        (posted.still, posted.files, posted.drawn) = (None, vec![], false);
-        let alone = records(&posted).unwrap();
-        assert_eq!(alone.len(), 1);
-        assert!(alone[0]["content"].as_str().unwrap().contains("“Bigger”"));
     }
     #[test]
     fn a_picture_goes_through_png_unchanged() {

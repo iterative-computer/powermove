@@ -13,7 +13,7 @@ pub use gpui_macros::{
 };
 use palette::{Hsla, IntoColor};
 use refineable::Refineable;
-const ELLIPSIS: SharedString = SharedString::new_static("…");
+pub(crate) const ELLIPSIS: SharedString = SharedString::new_static("…");
 
 /// A trait for elements that can be styled.
 /// Use this to opt-in to a utility CSS-like styling API.
@@ -262,6 +262,13 @@ pub trait Styled: Sized {
     /// Note: This doesn't exist in Tailwind CSS.
     fn text_ellipsis_middle(mut self) -> Self {
         self.text_style().text_overflow = Some(TextOverflow::TruncateMiddle(ELLIPSIS));
+        self
+    }
+
+    /// Lets one unwrapped line that overflows fade out over its last `depth` instead of
+    /// ending in an ellipsis.
+    fn text_fade(mut self, depth: Pixels) -> Self {
+        self.text_style().text_overflow = Some(TextOverflow::Fade(depth));
         self
     }
 

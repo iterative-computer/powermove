@@ -3979,6 +3979,9 @@ impl TimelineSurface {
                 None => Spec::Layers,
             };
             let selected = self.model.selection.contains(&layer);
+            // Command-Option staggers the existing selection in order. Don't
+            // toggle the pressed member or collapse the group on a short click.
+            let keep_selection = selected && matches!(spec, Spec::Offset);
             if let Some(owner) = lock {
                 let index = &self.model.index;
                 let can_edit_selection = selected
@@ -3999,7 +4002,9 @@ impl TimelineSurface {
                         Spec::Offset => "offset",
                         _ => "move",
                     };
-                    self.queue.push_back(Job::SelectLayer(layer.clone(), mods));
+                    if !keep_selection {
+                        self.queue.push_back(Job::SelectLayer(layer.clone(), mods));
+                    }
                     self.gesture = Gesture::Pressed(Press {
                         origin: event.position,
                         spec: Some(Spec::Locked {
@@ -4023,26 +4028,30 @@ impl TimelineSurface {
             } else {
                 mods
             };
-            self.queue
-                .push_back(Job::SelectLayer(layer.clone(), picking));
+            if !keep_selection {
+                self.queue
+                    .push_back(Job::SelectLayer(layer.clone(), picking));
+            }
+            let collapse = selected
+                && !keep_selection
+                && !additive
+                && self.model.selection.layers().len() > 1;
             self.gesture = Gesture::Pressed(Press {
                 origin: event.position,
                 spec: Some(spec),
-                release: (selected && !additive && self.model.selection.layers().len() > 1).then(
-                    || {
-                        Job::Apply(Plan {
-                            calls: vec![
-                                SelectionCall::Layers {
-                                    ids: vec![layer],
-                                    add: false,
-                                }
-                                .user()
-                                .into(),
-                            ],
-                            ..Default::default()
-                        })
-                    },
-                ),
+                release: collapse.then(|| {
+                    Job::Apply(Plan {
+                        calls: vec![
+                            SelectionCall::Layers {
+                                ids: vec![layer],
+                                add: false,
+                            }
+                            .user()
+                            .into(),
+                        ],
+                        ..Default::default()
+                    })
+                }),
             });
             self.pump(cx);
             return;

@@ -400,6 +400,9 @@ pub struct Host {
         Vec<(Value, Option<Value>)>,
         Option<pm_shell::transient::ComposerPicker>,
     )>,
+    /// That menu was asked for by typing in the composer ("/", "@"): the
+    /// panel whose composer has the keyboard back when it closes.
+    agent_typed: Option<String>,
     /// The Agent panel is in the workspace's docks (pinned), and whether its
     /// toolbar item has parked it (hidden, its place kept).
     pub agent_docked: bool,
@@ -1243,7 +1246,9 @@ impl Controller {
             .unwrap_or(1.);
         let interface_mods = self.builtins.interface_mods.clone();
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
-            "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
+            "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,
+            "studioRender": status.as_ref().and_then(|s| s.studio_render),
+            "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
@@ -1712,13 +1717,28 @@ impl Controller {
             matches!(kind, ComposerPicker::Model | ComposerPicker::Threads)
                 && request.input["search"] == true
         });
-        let options = request.input["options"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let options = if request.input["typed"] == "names" {
+            self.published
+                .as_ref()
+                .map(|p| project_names(p, &self.asset_names()))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(category, name)| json!({"label":name,"value":name,"category":category}))
+                .collect()
+        } else {
+            request.input["options"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
         let anchor = request.input["anchor"].as_u64().and_then(|id| {
             let view = self.builtins.views.get(&request.panel)?;
-            let b = view.read(cx).anchor_bounds(id)?;
+            // A menu asked for by typing stands on the composer's card.
+            let b = if request.input["typed"].is_string() {
+                view.read(cx).semantic_bounds("agent-composer")?
+            } else {
+                view.read(cx).anchor_bounds(id)?
+            };
             Some(pm_shell::layout::Rect {
                 x: f32::from(b.origin.x),
                 y: f32::from(b.origin.y),
@@ -1760,6 +1780,7 @@ impl Controller {
             drop(host);
             if shown {
                 self.builtins.agent_pick = Some((runtime.clone(), request.id, values, None));
+                self.builtins.agent_typed = None;
             } else {
                 runtime.platform_reply(request.id, Ok(Value::Null));
             }
@@ -1844,6 +1865,8 @@ impl Controller {
             return;
         }
         self.builtins.agent_pick = Some((runtime.clone(), request.id, values, picker));
+        self.builtins.agent_typed =
+            request.input["typed"].is_string().then(|| request.panel.clone());
         let other_triggers = request.input["anchor"]
             .as_u64()
             .and_then(|id| {
@@ -1877,9 +1900,9 @@ impl Controller {
             .flatten()
     }
     /// Ignore a dismissal that belonged to a picker the caller replaced.
-    pub fn dismiss_agent_picker(&mut self, id: u64) {
+    pub fn dismiss_agent_picker(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.builtins.agent_pick.as_ref().is_some_and(|pending| pending.1 == id) {
-            self.agent_picked("");
+            self.agent_picked("", cx);
         }
     }
     pub fn dismiss_font_picker(&mut self, id: u64) {
@@ -1888,7 +1911,7 @@ impl Controller {
         }
     }
     /// The Agent menu's answer: a row's value, or none when it closed unchosen.
-    pub fn agent_picked(&mut self, index: &str) {
+    pub fn agent_picked(&mut self, index: &str, cx: &mut Context<Self>) {
         if let Some((runtime, id, values, _)) = self.builtins.agent_pick.take() {
             let value = index
                 .parse::<usize>()
@@ -1896,6 +1919,11 @@ impl Controller {
                 .and_then(|i| values.get(i).map(|(v, _)| v.clone()))
                 .unwrap_or(Value::Null);
             runtime.platform_reply(id, Ok(value));
+            if let Some(panel) = self.builtins.agent_typed.take()
+                && let Some(view) = self.builtins.views.get(&panel)
+            {
+                view.update(cx, |v, cx| v.focus_when_ready("agent-composer-text", cx));
+            }
         }
     }
     /// The Agent menu's trailing delete button answer: the row's `deleteValue`.
@@ -6588,7 +6616,9 @@ impl crate::gizmo::Host for ControllerDelegate {
     fn focus_canvas(&self, window: &mut Window, cx: &mut App) {
         let shell = self.0.upgrade().and_then(|c| c.read(cx).shell.clone());
         if let Some(shell) = shell {
-            let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+            window.defer(cx, move |window, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+            });
         }
     }
     fn effect_visible(&self, layer: &str, effect: &str, cx: &App) -> Option<bool> {
@@ -6697,18 +6727,14 @@ impl crate::gizmo::Host for ControllerDelegate {
     fn pick_surface(
         &self,
         at: [f32; 2],
+        kind: pm_engine_service::SurfaceQueryKind,
         cx: &App,
     ) -> Option<async_channel::Receiver<Result<pm_engine_service::SurfaceReply, String>>> {
         let c = self.0.upgrade()?;
         let viewer = c.read(cx).viewer.as_ref()?;
         let frame = viewer.status().frame?;
         viewer
-            .pick_surface(
-                frame.stamp,
-                frame.time,
-                at,
-                pm_engine_service::SurfaceQueryKind::Click,
-            )
+            .pick_surface(frame.stamp, frame.time, at, kind)
             .ok()
     }
     fn open_composition(&self, comp: String, cx: &mut App) {
@@ -6930,8 +6956,11 @@ impl crate::gizmo::Host for ControllerDelegate {
         let buttons = vec![Button::new(confirm, true).destructive(), Button::new("Cancel", false).cancel()];
         Some(Alert::new(question, "", buttons).sheet(&window))
     }
-    fn comment_posted(&self, posted: crate::comment_attach::Posted, cx: &mut App) {
-        let _ = self.0.update(cx, |v, cx| v.attach_comment(posted, cx));
+    fn comment_posted(&self, cx: &mut App) {
+        let _ = self.0.update(cx, |v, cx| {
+            v.message = "Comment added".into();
+            cx.notify();
+        });
     }
     fn free_view(&self, cx: &App) -> bool {
         self.0
@@ -7964,6 +7993,34 @@ impl Controller {
     }
 }
 
+/// What a request can name in the project, by section: the open composition's
+/// layers from the top, the compositions, then the media. A name shared
+/// within a section is listed once.
+fn project_names(
+    published: &pm_kernel::Published,
+    assets: &std::collections::HashMap<String, String>,
+) -> Vec<(&'static str, String)> {
+    let mut names: Vec<_> = published
+        .snapshot
+        .layers(None)
+        .into_iter()
+        .map(|layer| ("Layers", layer.name))
+        .collect();
+    if let Some(pm_model::doc::NodeKind::Object(comps)) =
+        published.snapshot.root().and_then(|r| r.get("comps")).map(|c| c.kind())
+    {
+        names.extend(comps.iter().filter_map(|(_, comp)| {
+            Some(("Compositions", comp.get("name")?.to_value().as_str()?.to_owned()))
+        }));
+    }
+    let mut media: Vec<_> = assets.values().map(|name| ("Media", name.clone())).collect();
+    media.sort_by_cached_key(|(_, name)| name.to_lowercase());
+    names.extend(media);
+    let mut listed = std::collections::HashSet::new();
+    names.retain(|entry| !entry.1.trim().is_empty() && listed.insert(entry.clone()));
+    names
+}
+
 /// The files Quick Look shows for Space on `pressed`: the whole selection
 /// when it holds that item (the arrow keys then move through it), else that
 /// item; each asset's original, an image sequence as its first frame.
@@ -8015,6 +8072,40 @@ mod quick_look_tests {
         assert_eq!(
             super::quick_look_files(&["b".to_owned()], "a", &originals),
             [("a".to_owned(), std::path::PathBuf::from("/m/a.mov"))]
+        );
+    }
+
+    #[test]
+    fn a_request_can_name_what_the_project_holds_each_name_once() {
+        use serde_json::json;
+        let kernel = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        let layer = |id: &str, name: &str| json!({"id":id,"name":name,"type":"solid","dur":5});
+        let source = json!({"id":"p","compId":"c","w":64,"h":64,"fps":30,"dur":5,
+            "layers":[layer("a","Title"),layer("b","Sky"),layer("d","Title")],
+            "comps":{"e":{"id":"e","name":"Film","w":64,"h":64,"fps":30,"dur":5,"layers":[]}}});
+        kernel
+            .handle()
+            .open(
+                "p",
+                pm_kernel::OpenSource::Untitled(pm_model::json::parse(&source.to_string()).unwrap()),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        let assets = [("1", "sky.png"), ("2", "Bed.wav")]
+            .map(|(id, name)| (id.to_owned(), name.to_owned()))
+            .into();
+        let names = super::project_names(&kernel.handle().published("p").unwrap(), &assets);
+        let names: Vec<_> = names.iter().map(|(of, name)| (*of, name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("Layers", "Title"),
+                ("Layers", "Sky"),
+                ("Compositions", "Film"),
+                ("Media", "Bed.wav"),
+                ("Media", "sky.png"),
+            ]
         );
     }
 

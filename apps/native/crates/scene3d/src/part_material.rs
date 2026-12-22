@@ -74,7 +74,7 @@ pub fn edited(part: &Value, defaults: &Value) -> bool {
     })
 }
 
-fn editable_part(layer: &Value, key: &str) -> Result<()> {
+pub fn editable_part(layer: &Value, key: &str) -> Result<()> {
     if !is_model(layer) || !valid_part_key(key) {
         return fail("Choose a model part");
     }

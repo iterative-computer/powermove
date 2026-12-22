@@ -82,6 +82,10 @@ impl Settings {
 pub struct Session {
     pub draft: Draft,
     pub(crate) composer_epoch: u64,
+    /// Rises each time words are put in the draft for the person (a menu's
+    /// choice, their last message, an agent's prompt): an open composer
+    /// takes them even while it is being typed in.
+    pub(crate) draft_put: u64,
     queued_messages: VecDeque<String>,
     /// The queued message whose words are in the composer for an edit: it
     /// keeps its place in the queue and holds the queue until it is saved.
@@ -217,6 +221,7 @@ impl Session {
         let mut s = Self {
             draft: restored_draft,
             composer_epoch: 0,
+            draft_put: 0,
             queued_messages,
             editing: None,
             conversation,
@@ -788,8 +793,8 @@ impl Panel {
         s.slash.changed();
         Ok(&mut s.draft)
     }
-    /// Replaces a thread's composer draft from the host (without sending) and
-    /// advances `composer_epoch` so the open composer view adopts the new text.
+    /// Replaces a thread's composer draft from the host (without sending); the
+    /// open composer view adopts the new text.
     pub fn set_draft_text(&mut self, id: &str, text: &str, now: u64) -> Result<()> {
         let s = self
             .sessions
@@ -801,6 +806,7 @@ impl Panel {
         s.slash.changed();
         s.draft.set_text(text, now)?;
         s.composer_epoch += 1;
+        s.draft_put += 1;
         Ok(())
     }
     pub(crate) fn session_mut(&mut self, id: &str) -> Result<&mut Session> {

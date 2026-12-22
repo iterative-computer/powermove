@@ -719,7 +719,6 @@ fn claude_question_is_answered_with_the_cards_own_buttons() {
     );
     assert!(panel.panels.agent_thread_live("no-such-thread").is_none());
     panel.click("live:question-question-0-Soft");
-    panel.click("live:question-answer");
     panel.wait(idle);
     assert!(panel.text().contains("Using Soft"));
     let settled = panel.panels.agent_thread_live(&thread).unwrap();
@@ -758,7 +757,6 @@ fn supervised_approval_reaches_the_process_and_deny_too() {
             .map(|row| row["id"].as_str().unwrap().to_owned())
             .unwrap();
         panel.click(&format!("live:{answer}-decision-{choice}"));
-        panel.click(&format!("live:{answer}-answer"));
         panel.wait(idle);
         assert!(panel.text().contains(reply), "{}", panel.text());
         panel.panels.close();
@@ -1628,7 +1626,7 @@ fn reconfiguring_a_running_thread_restarts_it_and_cancel_stops_it() {
     panel.panels.close();
 }
 /// The composer's Comment: the panel asks the window for the viewer's
-/// Comment tool; what is posted there comes back through `agent_attach_for`.
+/// Comment tool.
 #[test]
 fn comment_asks_the_window_for_the_viewers_comment_tool() {
     let root = tempfile::tempdir().unwrap();

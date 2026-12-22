@@ -2529,7 +2529,15 @@ impl Controller {
         if let Ok(chrome) = pm_panel_viewerchrome::Chrome::read(&p.ui_state) {
             self.view.adopt(&chrome.navigation);
             // Preview Resolution in the viewer bar: the engine renders at it.
-            let quality = crate::viewer2::engine_quality(chrome.quality);
+            let mut quality = crate::viewer2::engine_quality(chrome.quality);
+            // Older projects can carry a fixed low preview resolution. Keep
+            // the stored 2D preference intact when entering a 3D composition.
+            use pm_engine_service::Quality;
+            if matches!(quality, Quality::Half | Quality::Quarter)
+                && pm_engine_service::draws_studio(&p.snapshot.document, &p.snapshot.render_comp())
+            {
+                quality = Quality::Auto;
+            }
             if self.quality != quality {
                 self.quality = quality;
                 viewer_changed = true;
@@ -5350,7 +5358,7 @@ impl Controller {
             return true;
         }
         if let Some(id) = cmd.name.strip_prefix("dismissAgentPicker:").and_then(|id| id.parse().ok()) {
-            self.dismiss_agent_picker(id);
+            self.dismiss_agent_picker(id, cx);
             return true;
         }
         if let Some(id) = cmd.name.strip_prefix("dismissFontPicker:").and_then(|id| id.parse().ok()) {
@@ -5358,7 +5366,7 @@ impl Controller {
             return true;
         }
         if let Some(index) = cmd.name.strip_prefix("agentPick:") {
-            self.agent_picked(index);
+            self.agent_picked(index, cx);
             return true;
         }
         if let Some(index) = cmd.name.strip_prefix("agentPickDelete:") {
@@ -6075,6 +6083,19 @@ impl Controller {
                     return false;
                 };
                 timeline.update(cx, |t, cx| t.focus_graph(layer, channel, cx));
+            }
+            "properties.pickFocus" => {
+                let (Some(layer), Some(gizmos)) = (
+                    cmd.args.first().and_then(|v| v.as_str()),
+                    self.builtins.gizmos.clone(),
+                ) else { return false };
+                let hint = gizmos.update(cx, |g, cx| g.toggle_focus_pick(layer, cx));
+                if let Some(shell) = self.shell.clone() {
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+                    });
+                }
+                self.note(hint.into(), cx);
             }
             "properties.expression" => {
                 let Some(input) = cmd.args.first() else {

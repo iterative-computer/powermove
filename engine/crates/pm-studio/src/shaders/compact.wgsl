@@ -26,7 +26,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read> bgsum: array<vec4f>;
 @group(0) @binding(4) var<storage, read> ebuf: array<vec4f>;
 @group(0) @binding(5) var<storage, read_write> active_pixels: array<u32>;
-@group(0) @binding(6) var<storage, read_write> indirect: array<atomic<u32>, 4>;
+@group(0) @binding(6) var<storage, read_write> indirect: array<atomic<u32>, 12>;
 
 fn world_base() -> u32 { return 4u * P.counts.x + 9u * P.opts.z; }
 fn world_on() -> bool {
@@ -38,19 +38,84 @@ fn world_row(i: u32) -> vec4f { return sdata[world_base() + i]; }
 fn film_data() -> bool { return arrayLength(&ebuf) >= 2u * P.dims.x * P.dims.y + 256u; }
 
 fn is_converged(idx: u32) -> bool {
+  if (P.counts.z != 0u) { return false; }
   let w = P.dims.x;
   let h = P.dims.y;
+  // High-quality Instant stills: variance-gated floors per material class.
+  // Quiet backdrop exits at 8 spp; shadowed floor up to 16 spp; matte
+  // interiors from 12 spp; brushed/polished metal from 32-64 spp; edges from
+  // 48-96 spp (glass 64-128) with RGB standard-error convergence.
+  if ((u32(P.ambient.w) & (1u << 23u)) != 0u) {
+    if (!film_data()) { return false; }
+    let flags = u32(ebuf[w * h + idx].w);
+    let obs = flags >> 1u;
+    let n = accum[idx].w;
+    let background = bgsum[idx].w;
+    let detail = (flags & 1u) != 0u || (background > 0. && background < n);
+    let pure_bg = !detail && background == n;
+    let matte = !detail && !pure_bg && obs < 16u;
+    let glass = obs >= 128u;
+    if (pure_bg) {
+      if (n < 8.) { return false; }
+      var quiet = n >= 16.;
+      if (!quiet && n > 1.) {
+        let mean_bg = bgsum[idx].xyz / n;
+        let mean_l = dot(mean_bg, vec3f(0.2126, 0.7152, 0.0722));
+        let bg_var = max(0., (ebuf[idx].w - n * mean_l * mean_l) / max(n - 1., 1.));
+        let err = sqrt(bg_var / n);
+        quiet = err < max(0.002, abs(mean_l) * 0.010);
+      }
+      if (!quiet) { return false; }
+      if ((P.opts.y & 131072u) == 0u) { return true; }
+    } else {
+      let sample_floor = select(
+        select(select(48u, 64u, glass), 16u, matte),
+        64u,
+        detail,
+      );
+      let sample_cap = select(64u, 128u, detail || glass);
+      if (n < f32(sample_floor)) { return false; }
+      var quiet = n >= f32(sample_cap);
+      if (!quiet && n > 1.) {
+        let mean_rgb = (accum[idx].xyz + ebuf[idx].xyz + bgsum[idx].xyz) / n;
+        let mean = dot(mean_rgb, vec3f(0.2126, 0.7152, 0.0722));
+        let variance = max(0., (ebuf[idx].w - n * mean * mean) / max(n - 1., 1.));
+        let err = sqrt(variance / n);
+        let rel = select(0.010, 0.020, matte);
+        let abs_e = select(0.0014, 0.0025, matte);
+        let limit = max(abs_e, abs(mean) * rel);
+        if (err < limit) {
+          let rgb_var = max(vec3f(0.), (ebuf[w * h + idx].xyz - n * mean_rgb * mean_rgb) / max(n - 1., 1.));
+          quiet = all(sqrt(rgb_var / n) < max(vec3f(abs_e), abs(mean_rgb) * rel));
+        }
+      }
+      if (!quiet) { return false; }
+      // The native export preset also requires its own noise test below.
+      if ((P.opts.y & 131072u) == 0u) { return true; }
+    }
+  }
   if (!world_on()) { return false; }
   let settings = world_row(5u);
   let a = accum[idx];
   var minimum = max(settings.y, select(0., 512., settings.x < 1.5 && P.caustic.z > .5 && P.caustic.z < 1.5));
   let full_film = film_data();
+  let fast_adaptive = (P.opts.y & 131072u) != 0u;
   var observations = 0u;
+  var is_edge = false;
   if (full_film) {
-    observations = u32(ebuf[w * h + idx].w) >> 1u;
-    minimum = max(minimum, f32(observations));
+    let flags = u32(ebuf[w * h + idx].w);
+    observations = flags >> 1u;
+    is_edge = (flags & 1u) != 0u;
+    if (!fast_adaptive) {
+      minimum = max(minimum, f32(observations));
+    }
   }
-  if (full_film && (u32(ebuf[w * h + idx].w) & 1u) != 0u) {
+  let detail = fast_adaptive && (is_edge || observations >= 16u);
+  if (fast_adaptive) {
+    if (detail) {
+      minimum = max(minimum, max(settings.y * 2., 16.));
+    }
+  } else if (is_edge) {
     let edge = u32(P.ambient.w) & 15u;
     minimum = max(minimum, settings.y * f32(select(4u, edge, edge > 0u)));
   }
@@ -58,17 +123,31 @@ fn is_converged(idx: u32) -> bool {
     let mean_rgb = (a.xyz + ebuf[idx].xyz + bgsum[idx].xyz) / a.w;
     let mean = dot(mean_rgb, vec3f(0.2126, 0.7152, 0.0722));
     let variance = max(0., (ebuf[idx].w - a.w * mean * mean) / max(a.w - 1., 1.));
-    let relative = select(settings.z, min(settings.z, .06), observations == 32u);
+    var relative = select(settings.z, min(settings.z, .06), observations == 32u);
+    var abs_err = settings.w;
+    if (fast_adaptive) {
+      if (detail) {
+        // Tight convergence on edges, micro-bevels, knurling, and glossy metal
+        // so close-up detail climbs from 16 -> 1024 spp at 100% SIMD occupancy.
+        relative = settings.z * 0.28;
+        abs_err = settings.w * 0.25;
+      } else {
+        // Smooth diffuse interiors (no geometry/normal/contrast edge and matte)
+        // denoise cleanly via OIDN cleanAux=true right at min_samples (8 spp).
+        relative = max(settings.z * 3.0, 0.28);
+        abs_err = max(settings.w * 2.5, 0.025);
+      }
+    }
     let error = sqrt(variance / a.w);
-    let limit = max(settings.w, abs(mean) * relative);
+    let limit = max(abs_err, abs(mean) * relative);
     var quiet = error < limit;
-    if (full_film) {
+    if (full_film && (!fast_adaptive || detail)) {
       let rgb_variance = max(vec3f(0.), (ebuf[w * h + idx].xyz - a.w * mean_rgb * mean_rgb) / max(a.w - 1., 1.));
       let rgb_error = sqrt(rgb_variance / a.w);
       if ((u32(P.ambient.w) & (1u << 22u)) != 0u) {
         quiet = quiet && all(rgb_error * vec3f(.2126, .7152, .0722) < vec3f(limit));
       } else {
-        quiet = quiet && all(rgb_error < max(vec3f(settings.w), abs(mean_rgb) * settings.z));
+        quiet = quiet && all(rgb_error < max(vec3f(abs_err), abs(mean_rgb) * relative));
       }
     }
     return quiet;
@@ -76,44 +155,107 @@ fn is_converged(idx: u32) -> bool {
   return false;
 }
 
-@compute @workgroup_size(1)
-fn compact_reset() {
-  atomicStore(&indirect[0], 0u);
-  atomicStore(&indirect[1], 1u);
-  atomicStore(&indirect[2], 1u);
-  atomicStore(&indirect[3], 0u);
+// Classify active pixel into material-coherent bucket (0=bg, 1=matte, 2=specular/edge)
+// or 3u if converged. Grouping homogeneous pixels eliminates Apple GPU SIMD divergence.
+fn pixel_bucket(idx: u32) -> u32 {
+  if (is_converged(idx)) { return 3u; }
+  if (!film_data()) { return 2u; }
+  let flags = u32(ebuf[P.dims.x * P.dims.y + idx].w);
+  let n = accum[idx].w;
+  let background = bgsum[idx].w;
+  let detail = (flags & 1u) != 0u || (background > 0. && background < n);
+  if (!detail && background == n) { return 0u; }
+  if (!detail && (flags >> 1u) < 16u) { return 1u; }
+  return 2u;
 }
 
-var<workgroup> wg_count: atomic<u32>;
-var<workgroup> wg_base: u32;
+@compute @workgroup_size(1)
+fn compact_reset() {
+  for (var i = 0u; i < 12u; i++) {
+    atomicStore(&indirect[i], 0u);
+  }
+  atomicStore(&indirect[1], 1u);
+  atomicStore(&indirect[2], 1u);
+}
+
+var<workgroup> wg_b: array<u32, 64>;
+var<workgroup> wg_off: array<u32, 64>;
+var<workgroup> wg_base3: array<u32, 3>;
+
+@compute @workgroup_size(8, 8)
+fn compact_count(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32,
+) {
+  let in_bounds = gid.x < P.dims.x && gid.y < P.dims.y;
+  let idx = gid.y * P.dims.x + gid.x;
+  var b = 3u;
+  if (in_bounds) {
+    b = pixel_bucket(idx);
+  }
+  wg_b[lid] = b;
+  workgroupBarrier();
+  if (lid == 0u) {
+    var c0 = 0u;
+    var c1 = 0u;
+    var c2 = 0u;
+    for (var i = 0u; i < 64u; i++) {
+      let b = wg_b[i];
+      if (b == 0u) { c0++; }
+      else if (b == 1u) { c1++; }
+      else if (b == 2u) { c2++; }
+    }
+    if (c0 > 0u) { atomicAdd(&indirect[4], c0); }
+    if (c1 > 0u) { atomicAdd(&indirect[5], c1); }
+    if (c2 > 0u) { atomicAdd(&indirect[6], c2); }
+  }
+}
+
+@compute @workgroup_size(1)
+fn compact_finalize() {
+  let c0 = atomicLoad(&indirect[4]);
+  let c1 = atomicLoad(&indirect[5]);
+  let c2 = atomicLoad(&indirect[6]);
+  let total = c0 + c1 + c2;
+  atomicStore(&indirect[3], total);
+  atomicStore(&indirect[8], 0u);
+  atomicStore(&indirect[9], c0);
+  atomicStore(&indirect[10], c0 + c1);
+  let grid = queue_grid(total);
+  atomicStore(&indirect[0], grid.x);
+  atomicStore(&indirect[1], grid.y);
+  atomicStore(&indirect[2], 1u);
+}
 
 @compute @workgroup_size(8, 8)
 fn compact_pixels(
   @builtin(global_invocation_id) gid: vec3u,
   @builtin(local_invocation_index) lid: u32,
 ) {
-  if (lid == 0u) { atomicStore(&wg_count, 0u); }
-  workgroupBarrier();
   let in_bounds = gid.x < P.dims.x && gid.y < P.dims.y;
   let idx = gid.y * P.dims.x + gid.x;
-  let need_sample = in_bounds && !is_converged(idx);
-  var local_slot = 0u;
-  if (need_sample) { local_slot = atomicAdd(&wg_count, 1u); }
+  var b = 3u;
+  if (in_bounds) {
+    b = pixel_bucket(idx);
+  }
+  wg_b[lid] = b;
   workgroupBarrier();
   if (lid == 0u) {
-    let n = atomicLoad(&wg_count);
-    if (n > 0u) { wg_base = atomicAdd(&indirect[3], n); }
+    var c0 = 0u;
+    var c1 = 0u;
+    var c2 = 0u;
+    for (var i = 0u; i < 64u; i++) {
+      let bi = wg_b[i];
+      if (bi == 0u) { wg_off[i] = c0; c0++; }
+      else if (bi == 1u) { wg_off[i] = c1; c1++; }
+      else if (bi == 2u) { wg_off[i] = c2; c2++; }
+    }
+    if (c0 > 0u) { wg_base3[0] = atomicAdd(&indirect[8], c0); }
+    if (c1 > 0u) { wg_base3[1] = atomicAdd(&indirect[9], c1); }
+    if (c2 > 0u) { wg_base3[2] = atomicAdd(&indirect[10], c2); }
   }
   workgroupBarrier();
-  if (need_sample) {
-    active_pixels[wg_base + local_slot] = idx;
+  if (b < 3u) {
+    active_pixels[wg_base3[b] + wg_off[lid]] = idx;
   }
-}
-
-@compute @workgroup_size(1)
-fn compact_finalize() {
-  let count = atomicLoad(&indirect[3]);
-  atomicStore(&indirect[0], (count + 63u) / 64u);
-  atomicStore(&indirect[1], 1u);
-  atomicStore(&indirect[2], 1u);
 }

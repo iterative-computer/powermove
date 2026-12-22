@@ -14,9 +14,19 @@ pub struct World {
     pub hdri: Option<EnvironmentMap>,
     pub atmosphere: Atmosphere,
     pub volumes: Vec<Volume>,
+    /// Optional per-volume procedural 3D noise / soft falloff / emission overrides
+    /// indexed in parallel with [`Self::volumes`]. Missing entries default to
+    /// homogeneous non-emissive media.
+    pub volume_noise: Vec<VolumeNoise>,
+    /// Optional per-light bitmask (24-bit) restricting each light to surfaces
+    /// whose group mask shares a bit. Zero (or empty vec) illuminates all surfaces.
+    pub light_link_masks: Vec<u32>,
+    /// Optional per-material light-linking group bitmask (24-bit) indexed by
+    /// `Scene::materials` index.
+    pub material_light_groups: Vec<u32>,
     pub adaptive: AdaptiveSampling,
 }
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Sky {
     pub elevation: f32,
@@ -132,6 +142,9 @@ impl Sky {
         // optical distance toward the horizon gives aerial perspective; the
         // tangent sky is the haze's in-scattered radiance and joins continuously.
         let horizon = self.sky_radiance(v3(d.x, 0., d.z).normalize());
+        self.below_horizon(d, ground, horizon)
+    }
+    fn below_horizon(&self, d: Vec3, ground: Vec3, horizon: Vec3) -> Vec3 {
         let distance = 200. / (-d.y).max(1e-6);
         let tr = exp3(v3(-0.00012, -0.00018, -0.0003) * (distance * self.turbidity.max(1.) / 2.));
         mul3(ground, tr) + mul3(horizon, Vec3::splat(1.) - tr)
@@ -178,22 +191,58 @@ impl Sky {
     }
     pub fn bake(&self, width: u32, height: u32) -> EnvironmentMap {
         let ground = self.ground_radiance();
-        let pixels = (0..height)
-            .flat_map(|y| {
-                (0..width).map(move |x| {
-                    let theta = PI * (y as f32 + 0.5) / height as f32;
-                    let phi = TAU * (x as f32 + 0.5) / width as f32;
-                    self.with_ground(
-                        v3(
-                            theta.sin() * phi.sin(),
-                            theta.cos(),
-                            theta.sin() * phi.cos(),
-                        ),
-                        ground,
-                    )
-                })
-            })
-            .collect();
+        let len = (width as usize).checked_mul(height as usize).expect("sky dimensions overflow");
+        let mut pixels = vec![Vec3::ZERO; len];
+        let fill = |start: usize, rows: &mut [Vec3]| {
+            // Ground texels at a given longitude see the same horizon.
+            // Keep the original normalization and only reuse identical rays.
+            let mut horizon = std::collections::HashMap::new();
+            for (offset, pixel) in rows.iter_mut().enumerate() {
+                let index = start + offset;
+                let y = index / width as usize;
+                let x = index % width as usize;
+                let theta = PI * (y as f32 + 0.5) / height as f32;
+                let phi = TAU * (x as f32 + 0.5) / width as f32;
+                let d = v3(theta.sin() * phi.sin(), theta.cos(), theta.sin() * phi.cos());
+                *pixel = if d.y >= 0. {
+                    self.sky_radiance(d)
+                } else {
+                    let h = v3(d.x, 0., d.z).normalize();
+                    let key = (h.x.to_bits(), h.z.to_bits());
+                    if horizon.len() >= 1024 { horizon.clear(); }
+                    let color = *horizon.entry(key).or_insert_with(|| self.sky_radiance(h));
+                    self.below_horizon(d, ground, color)
+                };
+            }
+        };
+        let workers = if pixels.len() < 4096 || cfg!(target_family = "wasm") {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        };
+        if workers == 1 {
+            fill(0, &mut pixels);
+        } else {
+            // Give each worker both sky and ground. The horizon cache makes
+            // the lower hemisphere much cheaper than the upper one.
+            let half = pixels.len() / 2;
+            let (upper, lower) = pixels.split_at_mut(half);
+            let chunk = lower.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let bands = upper.chunks_mut(chunk).zip(lower.chunks_mut(chunk));
+                for (i, (sky, floor)) in bands.enumerate() {
+                    let mut render = move || {
+                        fill(i * chunk, sky);
+                        fill(half + i * chunk, floor);
+                    };
+                    if i + 1 == workers {
+                        render();
+                    } else {
+                        scope.spawn(render);
+                    }
+                }
+            });
+        }
         EnvironmentMap {
             width,
             height,
@@ -235,15 +284,45 @@ pub fn hg(cos_theta: f32, g: f32) -> f32 {
     (1. - g * g) / (4. * PI * (1. + g * g - 2. * g * cos_theta).max(1e-8).powf(1.5))
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+/// Only a checked environment can create one. Sharing the read-only buffer
+/// cannot introduce negative or non-finite pixels after validation.
+#[derive(Clone, Debug)]
+pub struct SharedPixels(std::sync::Arc<[Vec3]>);
+
+impl SharedPixels {
+    pub fn as_arc(&self) -> &std::sync::Arc<[Vec3]> {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default)]
 pub struct EnvironmentMap {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<Vec3>,
+    /// Validated immutable pixel storage shared across frames. When present and
+    /// `pixels` is empty, cloning, validation, and identity checks are O(1).
+    #[serde(skip)]
+    pub shared_pixels: Option<SharedPixels>,
     pub rotation: f32,
     pub intensity: f32,
     pub visible: bool,
+}
+// The backing store is a runtime detail. Keep the existing wire format even
+// when the native viewer has moved the pixels out of the inline vector.
+impl serde::Serialize for EnvironmentMap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut map = serializer.serialize_struct("EnvironmentMap", 6)?;
+        map.serialize_field("width", &self.width)?;
+        map.serialize_field("height", &self.height)?;
+        map.serialize_field("pixels", self.pixel_slice())?;
+        map.serialize_field("rotation", &self.rotation)?;
+        map.serialize_field("intensity", &self.intensity)?;
+        map.serialize_field("visible", &self.visible)?;
+        map.end()
+    }
 }
 impl Default for EnvironmentMap {
     fn default() -> Self {
@@ -251,6 +330,7 @@ impl Default for EnvironmentMap {
             width: 0,
             height: 0,
             pixels: vec![],
+            shared_pixels: None,
             rotation: 0.,
             intensity: 1.,
             visible: true,
@@ -258,6 +338,30 @@ impl Default for EnvironmentMap {
     }
 }
 impl EnvironmentMap {
+    /// Dynamic row of the six-row world header. These controls leave the
+    /// pixel array and its normalized sampling distribution unchanged.
+    pub fn packed_controls(&self) -> [f32; 4] {
+        [self.rotation.to_radians(), self.intensity, u32::from(self.visible) as f32, 6.]
+    }
+
+    /// Active linear HDR pixel slice (inline `pixels` if populated, else `shared_pixels`).
+    pub fn pixel_slice(&self) -> &[Vec3] {
+        if !self.pixels.is_empty() {
+            &self.pixels
+        } else {
+            self.shared_pixels.as_ref().map_or(&[], |pixels| &pixels.0)
+        }
+    }
+    /// Validate once and move pixels into immutable shared storage so repeated
+    /// frames clone and validate in O(1) without copying megabytes of HDR data.
+    pub fn into_shared(mut self) -> Result<Self, String> {
+        self.validate()?;
+        if !self.pixels.is_empty() {
+            let pixels = std::mem::take(&mut self.pixels);
+            self.shared_pixels = Some(SharedPixels(std::sync::Arc::from(pixels)));
+        }
+        Ok(self)
+    }
     /// HDR/RGBE, EXR and grayscale/PNG sources use the same linear float contract.
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
         Self::load_with_dimensions(path).map(|(map, _)| map)
@@ -315,20 +419,24 @@ impl EnvironmentMap {
         Ok((map, dimensions))
     }
     pub fn validate(&self) -> Result<(), String> {
+        let pixels = self.pixel_slice();
         if self.width == 0
             || self.height == 0
             || self.width > 2048
             || self.height > 1024
-            || self.pixels.len() != self.width as usize * self.height as usize
+            || pixels.len() != self.width as usize * self.height as usize
         {
             return Err(
                 "environment map must contain width × height pixels, at most 2048 × 1024".into(),
             );
         }
-        if !self.rotation.is_finite()
-            || !self.intensity.is_finite()
-            || self.intensity < 0.
-            || self
+        if !self.rotation.is_finite() || !self.intensity.is_finite() || self.intensity < 0. {
+            return Err("environment pixels and intensity must be finite and nonnegative".into());
+        }
+        // Pixels in `shared_pixels` were validated once on `into_shared()` and
+        // are immutable; only inline `pixels` need per-element validation.
+        if !self.pixels.is_empty()
+            && self
                 .pixels
                 .iter()
                 .any(|p| p.to_array().iter().any(|v| !v.is_finite() || *v < 0.))
@@ -343,42 +451,87 @@ impl EnvironmentMap {
         let b = std::f64::consts::PI * (y + 1) as f64 / self.height as f64;
         std::f64::consts::TAU / self.width as f64 * (a.cos() - b.cos())
     }
-    /// CDF is accumulated in f64; a small uniform mixture preserves support in
-    /// very dark texels. Sampling is uniform in solid angle within each texel.
+    /// CDF and O(1) Vose alias table are accumulated in f64; a small uniform
+    /// mixture preserves support in very dark texels. Sampling is uniform in
+    /// solid angle within each texel.
     pub fn distribution(&self) -> Vec<[f32; 4]> {
-        let raw: Vec<f64> = self
-            .pixels
+        let mut out = Vec::with_capacity(self.pixel_slice().len());
+        self.append_distribution_into(&mut out);
+        out
+    }
+
+    /// Append the CDF and Vose alias table directly into `out`, reusing a
+    /// single f64 weight buffer and a dual-ended u32 worklist instead of
+    /// allocating seven full-resolution temporary vectors (~120 MB saved for a
+    /// 2048x1024 HDRI) with bit-identical f32 output.
+    pub(crate) fn append_distribution_into(&self, out: &mut Vec<[f32; 4]>) {
+        let pixels = self.pixel_slice();
+        let n = pixels.len();
+        if n == 0 {
+            return;
+        }
+        debug_assert!(u32::try_from(n).is_ok());
+        let mut weights: Vec<f64> = pixels
             .iter()
             .enumerate()
             .map(|(i, p)| p.dot(v3(0.2126, 0.7152, 0.0722)) as f64 * self.solid_angle(i))
             .collect();
-        let energy = raw.iter().sum::<f64>();
-        let weights: Vec<f64> = raw
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                if energy > 0. {
-                    0.99 * w / energy + 0.01 * self.solid_angle(i) / (4. * std::f64::consts::PI)
-                } else {
-                    self.solid_angle(i) / (4. * std::f64::consts::PI)
-                }
-            })
-            .collect();
+        let energy = weights.iter().sum::<f64>();
+        for (i, w) in weights.iter_mut().enumerate() {
+            let sa = self.solid_angle(i);
+            *w = if energy > 0. {
+                0.99 * *w / energy + 0.01 * sa / (4. * std::f64::consts::PI)
+            } else {
+                sa / (4. * std::f64::consts::PI)
+            };
+        }
         let total = weights.iter().sum::<f64>().max(1e-30);
+        let base = out.len();
+        out.reserve(n);
         let mut cdf = 0.;
-        weights
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                cdf += w / total;
-                [
-                    (if i + 1 == weights.len() { 1. } else { cdf }) as f32,
-                    (w / total / self.solid_angle(i)) as f32,
-                    0.,
-                    0.,
-                ]
-            })
-            .collect()
+        for (i, &w) in weights.iter().enumerate() {
+            cdf += w / total;
+            out.push([
+                (if i + 1 == n { 1. } else { cdf }) as f32,
+                (w / total / self.solid_angle(i)) as f32,
+                1.0,
+                (i + 1) as f32,
+            ]);
+        }
+        // Convert weights in-place to scaled probabilities and partition into
+        // a single dual-ended LIFO worklist: small grows from 0 upward, large
+        // grows from n downward. Pop order matches two separate Vec stacks.
+        for w in &mut weights {
+            *w = (*w / total) * n as f64;
+        }
+        let mut work = vec![0u32; n];
+        let mut small_len = 0usize;
+        let mut large_start = n;
+        for (i, &s) in weights.iter().enumerate() {
+            if s < 1.0 {
+                work[small_len] = i as u32;
+                small_len += 1;
+            } else {
+                large_start -= 1;
+                work[large_start] = i as u32;
+            }
+        }
+        while small_len > 0 && large_start < n {
+            small_len -= 1;
+            let s = work[small_len] as usize;
+            let l = work[large_start] as usize;
+            large_start += 1;
+            out[base + s][2] = weights[s].clamp(0.0, 1.0) as f32;
+            out[base + s][3] = (l + 1) as f32;
+            weights[l] = (weights[l] + weights[s]) - 1.0;
+            if weights[l] < 1.0 {
+                work[small_len] = l as u32;
+                small_len += 1;
+            } else {
+                large_start -= 1;
+                work[large_start] = l as u32;
+            }
+        }
     }
 }
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -424,6 +577,19 @@ pub struct Volume {
     pub color: Vec3,
     pub anisotropy: f32,
 }
+/// Optional heterogeneous density & emission parameters for a local [`Volume`].
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VolumeNoise {
+    /// World-space frequency of 3-octave 3D fBm density modulation (`0` = homogeneous).
+    pub noise_scale: f32,
+    /// Modulation depth in `[0, 1]`. Peak density remains bounded by `Volume::density`.
+    pub noise_amp: f32,
+    /// Smooth radial/box boundary feathering in `[0, 1]` (`0` = hard bounds).
+    pub edge_softness: f32,
+    /// Volumetric blackbody/glow emission multiplier scaled by local density and `color`.
+    pub emission: f32,
+}
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AdaptiveSampling {
@@ -442,6 +608,33 @@ impl Default for AdaptiveSampling {
         }
     }
 }
+/// Split GPU representation of [`World::pack`] that borrows HDRI pixels
+/// instead of duplicating `[Vec3]` into a separate `[f32; 4]` vector (~32 MB
+/// saved for a 2048x1024 HDRI during scene upload).
+pub struct PackedWorldParts<'a> {
+    pub header: [[f32; 4]; 6],
+    /// Borrowed HDRI pixels (`World::hdri`), or empty when using `baked_pixels`.
+    pub borrowed_pixels: &'a [Vec3],
+    /// Owned pixels baked from `World::sky` (empty when `World::hdri` is used).
+    pub baked_pixels: Vec<Vec3>,
+    /// Packed `[distribution..., volumes..., light_cdf..., light_tree...]` rows.
+    pub tail: Vec<[f32; 4]>,
+}
+
+impl<'a> PackedWorldParts<'a> {
+    pub fn pixels(&self) -> &[Vec3] {
+        if !self.borrowed_pixels.is_empty() {
+            self.borrowed_pixels
+        } else {
+            &self.baked_pixels
+        }
+    }
+
+    pub fn total_vec4s(&self) -> usize {
+        6 + self.pixels().len() + self.tail.len()
+    }
+}
+
 impl World {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(m) = &self.hdri {
@@ -485,7 +678,7 @@ impl World {
         {
             return Err("invalid atmosphere (maximum 32 local volumes)".into());
         }
-        for v in &self.volumes {
+        for (i, v) in self.volumes.iter().enumerate() {
             if !v.density.is_finite()
                 || v.density < 0.
                 || !v.anisotropy.is_finite()
@@ -495,6 +688,19 @@ impl World {
                 || v.center.to_array().iter().any(|x| !x.is_finite())
             {
                 return Err("invalid fog volume".into());
+            }
+            if let Some(n) = self.volume_noise.get(i) {
+                if !n.noise_scale.is_finite()
+                    || n.noise_scale < 0.
+                    || !n.noise_amp.is_finite()
+                    || !(0. ..=1.).contains(&n.noise_amp)
+                    || !n.edge_softness.is_finite()
+                    || !(0. ..=1.).contains(&n.edge_softness)
+                    || !n.emission.is_finite()
+                    || n.emission < 0.
+                {
+                    return Err("invalid volume noise parameters".into());
+                }
             }
         }
         if self.adaptive.min_samples < 4
@@ -515,66 +721,106 @@ impl World {
     /// fog color/density; g/base/falloff/distance; volumesOffset/count/lightCDF/0;
     /// adaptive enabled/min/relative/absolute. Then pixels, CDF, volumes, lights.
     pub fn pack(&self, lights: &[GpuLight]) -> Vec<[f32; 4]> {
-        let baked = self.sky.map(|s| s.bake(128, 64));
+        let parts = self.pack_parts(lights);
+        let mut data = Vec::with_capacity(parts.total_vec4s());
+        data.extend_from_slice(&parts.header);
+        data.extend(parts.pixels().iter().map(|p| p.to4(0.)));
+        data.extend_from_slice(&parts.tail);
+        data
+    }
+
+    /// Streamable variant of [`Self::pack`] that avoids copying HDRI pixels into
+    /// a transient 32 MB `[f32; 4]` buffer on the CPU. Reassembling
+    /// `[header, pixels.map(|p| p.to4(0.)), tail]` is bit-identical to [`Self::pack`].
+    pub fn pack_parts(&self, lights: &[GpuLight]) -> PackedWorldParts<'_> {
+        let baked = if self.hdri.is_none() {
+            self.sky.map(|s| s.bake(128, 64))
+        } else {
+            None
+        };
         let map = self.hdri.as_ref().or(baked.as_ref());
         let a = self.atmosphere;
-        let mut data = vec![[0.; 4]; 6];
-        data[0] = [
+        let map_len = map.map_or(0, |m| m.pixel_slice().len());
+        let mut header = [[0.; 4]; 6];
+        header[0] = [
             735_031.,
             1.,
             map.map_or(0., |m| m.width as f32),
             map.map_or(0., |m| m.height as f32),
         ];
-        data[1] = [
-            map.map_or(0., |m| m.rotation.to_radians()),
-            map.map_or(1., |m| m.intensity),
-            map.map_or(0., |m| u32::from(m.visible) as f32),
-            6.,
+        header[1] = map.map_or([0., 1., 0., 6.], EnvironmentMap::packed_controls);
+        header[2] = a.color.to4(a.density);
+        header[3] = [a.anisotropy, a.base_height, a.height_falloff, a.distance];
+        let s = self.adaptive;
+        header[5] = [
+            u32::from(s.enabled) as f32,
+            s.min_samples as f32,
+            s.relative_error,
+            s.absolute_error,
         ];
-        data[2] = a.color.to4(a.density);
-        data[3] = [a.anisotropy, a.base_height, a.height_falloff, a.distance];
+        let tail_base = 6 + map_len;
+        let has_links = !lights.is_empty() && self.light_link_masks.iter().any(|&m| (m & 0x00ff_ffff) != 0);
+        let mat_group_count = if has_links { self.material_light_groups.len() } else { 0 };
+        let link_rows = if has_links {
+            1 + lights.len().div_ceil(4) + mat_group_count.div_ceil(4)
+        } else {
+            0
+        };
+        let tail_cap = map_len + self.volumes.len() * 4 + link_rows + light_distribution_rows(lights.len());
+        let mut tail = Vec::with_capacity(tail_cap);
         if let Some(m) = map {
-            data.extend(m.pixels.iter().map(|p| p.to4(0.)));
-            data.extend(m.distribution());
+            m.append_distribution_into(&mut tail);
         }
-        data[4] = [data.len() as f32, self.volumes.len() as f32, 0., 0.];
-        for v in &self.volumes {
-            data.extend([
+        header[4] = [(tail_base + tail.len()) as f32, self.volumes.len() as f32, 0., 0.];
+        for (i, v) in self.volumes.iter().enumerate() {
+            let n = self.volume_noise.get(i).copied().unwrap_or_default();
+            tail.extend([
                 v.center.to4(match v.shape {
                     VolumeShape::Box => 0.,
                     VolumeShape::Sphere => 1.,
                 }),
                 v.size.to4(v.density),
                 v.color.to4(v.anisotropy),
+                [n.noise_scale, n.noise_amp, n.edge_softness, n.emission],
             ]);
         }
-        data[4][2] = data.len() as f32;
-        let weights: Vec<f64> = lights.iter().map(|l| light_power(l).max(1e-12)).collect();
-        let sum = weights.iter().sum::<f64>().max(1e-30);
-        let mut cdf = 0.;
-        for (i, w) in weights.iter().enumerate() {
-            cdf += w / sum;
-            data.push([
-                if i + 1 == weights.len() {
-                    1.
-                } else {
-                    cdf as f32
-                },
-                (w / sum) as f32,
-                0.,
-                0.,
-            ]);
+        if has_links {
+            header[0][1] = (1 + tail_base + tail.len()) as f32;
+            tail.push([lights.len() as f32, mat_group_count as f32, 0., 0.]);
+            for chunk in (0..lights.len()).step_by(4) {
+                let mut row = [0.; 4];
+                for lane in 0..4 {
+                    let li = chunk + lane;
+                    if li < lights.len() {
+                        row[lane] = (self.light_link_masks.get(li).copied().unwrap_or(0) & 0x00ff_ffff) as f32;
+                    }
+                }
+                tail.push(row);
+            }
+            for chunk in (0..mat_group_count).step_by(4) {
+                let mut row = [0.; 4];
+                for lane in 0..4 {
+                    let mi = chunk + lane;
+                    if mi < mat_group_count {
+                        row[lane] = (self.material_light_groups[mi] & 0x00ff_ffff) as f32;
+                    }
+                }
+                tail.push(row);
+            }
         }
-        let cdf = data[4][2] as usize;
-        append_light_tree(&mut data, lights, cdf);
-        let s = self.adaptive;
-        data[5] = [
-            u32::from(s.enabled) as f32,
-            s.min_samples as f32,
-            s.relative_error,
-            s.absolute_error,
-        ];
-        data
+        let cdf_tail_idx = tail.len();
+        header[4][2] = (tail_base + cdf_tail_idx) as f32;
+        if let Some(tree_base) = append_light_distribution(&mut tail, lights, tail_base) {
+            header[4][3] = tree_base as f32;
+        }
+        let borrowed_pixels = self.hdri.as_ref().map_or(&[][..], EnvironmentMap::pixel_slice);
+        let baked_pixels = baked.map_or_else(Vec::new, |m| m.pixels);
+        PackedWorldParts {
+            header,
+            borrowed_pixels,
+            baked_pixels,
+            tail,
+        }
     }
 }
 fn color_valid(p: Vec3) -> bool {
@@ -582,6 +828,11 @@ fn color_valid(p: Vec3) -> bool {
         .iter()
         .all(|v| v.is_finite() && (0. ..=1.).contains(v))
 }
+/// CDF entries plus three rows per node in the optional binary light tree.
+pub fn light_distribution_rows(count: usize) -> usize {
+    count + if count > 8 { (2 * count - 1) * 3 } else { 0 }
+}
+
 pub fn light_power(l: &GpuLight) -> f64 {
     let lum =
         (l.radiance[0] * 0.2126 + l.radiance[1] * 0.7152 + l.radiance[2] * 0.0722).max(0.) as f64;
@@ -595,6 +846,23 @@ pub fn light_power(l: &GpuLight) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sharing_environment_pixels_preserves_wire_data_and_validation() {
+        let map = EnvironmentMap {
+            width: 1, height: 1, pixels: vec![v3(4., 1., 0.5)], ..Default::default()
+        };
+        let wire = serde_json::to_string(&map).unwrap();
+        let mut shared = map.into_shared().unwrap();
+        let copy = shared.clone();
+        assert_eq!(shared.pixel_slice().as_ptr(), copy.pixel_slice().as_ptr());
+        assert_eq!(serde_json::to_string(&shared).unwrap(), wire);
+        let restored: EnvironmentMap = serde_json::from_str(&wire).unwrap();
+        assert_eq!(restored.pixel_slice(), shared.pixel_slice());
+        shared.pixels.push(v3(-1., 0., 0.));
+        assert!(shared.validate().is_err());
+        assert!(copy.validate().is_ok());
+    }
+
     #[test]
     fn retained_image_paths_decode_by_content_and_keep_linear_hdr_values() {
         let root = std::env::temp_dir().join(format!("pm-studio-env-image-{}", std::process::id()));
@@ -656,6 +924,27 @@ mod tests {
         let s = Sky::default();
         let c = s.radiance(Vec3::Y);
         assert!(c.z > c.x, "Rayleigh sky must be blue: {c:?}");
+    }
+    #[test]
+    fn baked_sky_matches_independent_rays_across_the_horizon() {
+        for (width, height, elevation) in [(128, 64, 14.), (127, 63, -2.), (7, 5, 65.)] {
+            let sky = Sky { elevation, azimuth: -79., overcast: 0.31, ..Default::default() };
+            let baked = sky.bake(width, height);
+            let ground = sky.ground_radiance();
+            assert_eq!(baked.pixels.len(), (width * height) as usize);
+            for y in 0..height {
+                let theta = PI * (y as f32 + 0.5) / height as f32;
+                for x in 0..width {
+                    let phi = TAU * (x as f32 + 0.5) / width as f32;
+                    let dir = v3(theta.sin() * phi.sin(), theta.cos(), theta.sin() * phi.cos());
+                    let reference = sky.with_ground(dir, ground);
+                    let actual = baked.pixels[(y * width + x) as usize];
+                    assert_eq!(actual.to_array().map(f32::to_bits),
+                               reference.to_array().map(f32::to_bits), "pixel {x},{y}");
+                }
+            }
+        }
+        assert!(Sky::default().bake(0, 8).pixels.is_empty());
     }
     #[test]
     fn sky_ground_energy_horizon_and_portable_parity() {
@@ -783,6 +1072,121 @@ mod tests {
         w.atmosphere.density = -1.;
         assert!(w.validate().is_err());
     }
+
+    #[test]
+    fn in_place_distribution_and_pack_parts_are_bit_identical() {
+        let mut pixels = Vec::with_capacity(32 * 16);
+        for y in 0..16 {
+            for x in 0..32 {
+                let r = ((x * 13 + y * 7) % 29) as f32 * 0.25;
+                let g = if x == 5 && y == 3 { 400.0 } else { (y as f32 + 0.5) * 0.1 };
+                let b = ((x ^ y) as f32) * 0.05;
+                pixels.push(v3(r, g, b));
+            }
+        }
+        let hdri = EnvironmentMap {
+            width: 32,
+            height: 16,
+            pixels,
+            rotation: 17.5,
+            intensity: 1.75,
+            visible: true,
+            ..Default::default()
+        };
+        // Reference Vose alias table with separate stacks.
+        let raw: Vec<f64> = hdri
+            .pixels
+            .iter()
+            .enumerate()
+            .map(|(i, p)| p.dot(v3(0.2126, 0.7152, 0.0722)) as f64 * hdri.solid_angle(i))
+            .collect();
+        let energy = raw.iter().sum::<f64>();
+        let weights: Vec<f64> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, w)| 0.99 * w / energy + 0.01 * hdri.solid_angle(i) / (4. * std::f64::consts::PI))
+            .collect();
+        let total = weights.iter().sum::<f64>().max(1e-30);
+        let n = weights.len();
+        let mut scaled: Vec<f64> = weights.iter().map(|w| (*w / total) * n as f64).collect();
+        let mut prob = vec![1.0f64; n];
+        let mut alias: Vec<usize> = (0..n).collect();
+        let (mut small, mut large) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for (i, &s) in scaled.iter().enumerate() {
+            if s < 1.0 { small.push(i); } else { large.push(i); }
+        }
+        while let (Some(s), Some(l)) = (small.pop(), large.pop()) {
+            prob[s] = scaled[s];
+            alias[s] = l;
+            scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+            if scaled[l] < 1.0 { small.push(l); } else { large.push(l); }
+        }
+        let mut cdf = 0.;
+        let expected: Vec<[f32; 4]> = weights
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                cdf += w / total;
+                [
+                    (if i + 1 == n { 1. } else { cdf }) as f32,
+                    (w / total / hdri.solid_angle(i)) as f32,
+                    prob[i].clamp(0.0, 1.0) as f32,
+                    (alias[i] + 1) as f32,
+                ]
+            })
+            .collect();
+        let actual = hdri.distribution();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            for c in 0..4 {
+                assert_eq!(a[c].to_bits(), e[c].to_bits(), "mismatch at texel {i} lane {c}");
+            }
+        }
+
+        // Verify World::pack_parts reassembled matches World::pack bit-for-bit
+        // including >8 lights (spatial light tree) and local fog volumes.
+        let lights: Vec<GpuLight> = (0..12)
+            .map(|i| GpuLight::sphere(v3(i as f32, 2.0, -(i as f32)), 0.5, Vec3::splat(i as f32 + 1.0)))
+            .collect();
+        let world = World {
+            hdri: Some(hdri),
+            volumes: vec![Volume {
+                shape: VolumeShape::Box,
+                center: v3(0., 1., 0.),
+                size: v3(2., 2., 2.),
+                density: 0.25,
+                color: v3(0.8, 0.7, 0.6),
+                anisotropy: 0.3,
+            }],
+            ..Default::default()
+        };
+        // A light-only edit writes the same suffix at both sides of the
+        // tree threshold, including when volumes precede the light rows.
+        for count in [0, 1, 8, 9, 12] {
+            let lights = &lights[..count];
+            let full = world.pack(lights);
+            let start = full[4][2] as usize;
+            let mut rows = Vec::new();
+            let tree = append_light_distribution(&mut rows, lights, start);
+            assert_eq!(tree.unwrap_or_default() as f32, full[4][3]);
+            assert_eq!(rows.len(), light_distribution_rows(count));
+            assert_eq!(rows, full[start..]);
+        }
+        let packed = world.pack(&lights);
+        let parts = world.pack_parts(&lights);
+        assert_eq!(parts.total_vec4s(), packed.len());
+        assert!(parts.baked_pixels.is_empty());
+        let mut reassembled = Vec::with_capacity(parts.total_vec4s());
+        reassembled.extend_from_slice(&parts.header);
+        reassembled.extend(parts.pixels().iter().map(|p| p.to4(0.)));
+        reassembled.extend_from_slice(&parts.tail);
+        assert_eq!(reassembled.len(), packed.len());
+        for (i, (a, b)) in reassembled.iter().zip(&packed).enumerate() {
+            for c in 0..4 {
+                assert_eq!(a[c].to_bits(), b[c].to_bits(), "world pack mismatch row {i} lane {c}");
+            }
+        }
+    }
 }
 
 /// Validate optional GPU trailers before accepting untrusted binary uploads.
@@ -790,7 +1194,12 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
     if data.is_empty() {
         return Ok(());
     }
-    if data.len() < 6 || data[0][0] != 735031. || data[0][1] != 1. {
+    if data.len() < 6
+        || data[0][0] != 735031.
+        || !data[0][1].is_finite()
+        || data[0][1].fract() != 0.
+        || data[0][1] < 1.
+    {
         return Err("invalid environment trailer header".into());
     }
     let integer = |v: f32, max: usize| -> Result<usize, String> {
@@ -807,12 +1216,29 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
     }
     let pixels = w * h;
     let volumes = integer(data[4][1], 32)?;
+    let volumes_end = 6 + pixels * 2 + volumes * 4;
+    let link_rows = if data[0][1] > 1. {
+        if light_count == 0
+            || data[0][1] != (1 + volumes_end) as f32
+            || volumes_end >= data.len()
+        {
+            return Err("invalid light link offset".into());
+        }
+        let ctrl = data[volumes_end];
+        if ctrl[0] != light_count as f32 {
+            return Err("invalid light link count".into());
+        }
+        let mat_groups = integer(ctrl[1], 1_048_576)?;
+        1 + light_count.div_ceil(4) + mat_groups.div_ceil(4)
+    } else {
+        0
+    };
+    let cdf_base = volumes_end + link_rows;
     if data[1][3] != 6.
         || data[4][0] != (6 + pixels * 2) as f32
-        || data[4][2] != (6 + pixels * 2 + volumes * 3) as f32
+        || data[4][2] != cdf_base as f32
         || data.len()
-            != 6 + pixels * 2
-                + volumes * 3
+            != cdf_base
                 + light_count
                 + if data[4][3] > 0. {
                     3 * (2 * light_count).saturating_sub(1)
@@ -845,7 +1271,7 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
         }
     }
     if data[4][3] > 0. {
-        if light_count <= 8 || data[4][3] != (6 + pixels * 2 + volumes * 3 + light_count) as f32 {
+        if light_count <= 8 || data[4][3] != (cdf_base + light_count) as f32 {
             return Err("invalid light tree offset".into());
         }
         let base = data[4][3] as usize;
@@ -873,11 +1299,15 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
         }
     }
     for i in 0..volumes {
-        let at = data[4][0] as usize + i * 3;
+        let at = data[4][0] as usize + i * 4;
         if data[at + 1][3] < 0.
             || data[at + 1][..3].iter().any(|x| *x <= 0.)
             || data[at + 2][3].abs() > 0.95
             || !color_valid(v3(data[at + 2][0], data[at + 2][1], data[at + 2][2]))
+            || data[at + 3][0] < 0.
+            || !(0. ..=1.).contains(&data[at + 3][1])
+            || !(0. ..=1.).contains(&data[at + 3][2])
+            || data[at + 3][3] < 0.
         {
             return Err("invalid packed volume".into());
         }
@@ -885,14 +1315,46 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
     Ok(())
 }
 
+/// The light CDF and optional tree are the last rows of every packed world.
+/// Node links are relative to the tree, so the same routine can also emit
+/// just the replacement rows when all environment data is already resident.
+pub(crate) fn append_light_distribution(
+    tail: &mut Vec<[f32; 4]>,
+    lights: &[GpuLight],
+    tail_base: usize,
+) -> Option<usize> {
+    let cdf_tail_idx = tail.len();
+    let weights: Vec<f64> = lights.iter().map(|l| light_power(l).max(1e-12)).collect();
+    let sum = weights.iter().sum::<f64>().max(1e-30);
+    let mut cdf = 0.;
+    for (i, w) in weights.iter().enumerate() {
+        cdf += w / sum;
+        tail.push([
+            if i + 1 == weights.len() {
+                1.
+            } else {
+                cdf as f32
+            },
+            (w / sum) as f32,
+            0.,
+            0.,
+        ]);
+    }
+    append_light_tree_into(tail, lights, tail_base, cdf_tail_idx)
+}
+
 /// Balanced spatial light hierarchy. Each node stores bounds, finite/infinite
 /// power and parent. Leaf indices in the CDF allow O(log N) reverse PMF lookup.
-fn append_light_tree(data: &mut Vec<[f32; 4]>, lights: &[GpuLight], cdf: usize) {
+fn append_light_tree_into(
+    data: &mut Vec<[f32; 4]>,
+    lights: &[GpuLight],
+    trailer_offset: usize,
+    cdf: usize,
+) -> Option<usize> {
     if lights.len() <= 8 {
-        return;
+        return None;
     }
     let base = data.len();
-    data[4][3] = base as f32;
     fn bounds(l: &GpuLight) -> (Vec3, Vec3) {
         let p = v3(l.pos[0], l.pos[1], l.pos[2]);
         if l.pos[3] == 3. {
@@ -970,6 +1432,7 @@ fn append_light_tree(data: &mut Vec<[f32; 4]>, lights: &[GpuLight], cdf: usize) 
         cdf,
         0,
     );
+    Some(trailer_offset + base)
 }
 
 /// True only for a validated optional trailer carrying nonzero extinction.

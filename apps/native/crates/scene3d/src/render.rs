@@ -12,6 +12,8 @@ pub struct VertexAttributes {
 }
 
 pub struct Part {
+    /// A skin or morph can change the vertex positions at each sample time.
+    pub deformed: bool,
     pub geometry: Arc<Geometry>,
     pub world: [f64; 16],
     pub material: Option<gltf::Material>,
@@ -24,7 +26,9 @@ pub struct Part {
 pub struct Resource {
     pub model: Model,
     pub key: String,
-    meshes: std::sync::Mutex<HashMap<(usize, u64), Arc<Geometry>>>,
+    // Rigid geometry is shared by mesh index. A skinned/morphed drawable
+    // owns only its latest sample; outstanding frames own their own Arcs.
+    meshes: std::sync::Mutex<HashMap<(usize, bool), (u64, Arc<Geometry>)>>,
     attributes: std::sync::Mutex<HashMap<usize, Arc<VertexAttributes>>>,
     /// The triangle picker (its BVH builds once per resource).
     picker: std::sync::OnceLock<Option<Arc<gltf::pick::Picker>>>,
@@ -113,19 +117,20 @@ impl Resource {
         match &self.model {
             Model::Obj(m) => {
                 let geometry = cache
-                    .entry((0, 0))
+                    .entry((0, false))
                     .or_insert_with(|| {
-                        Arc::new(Geometry {
+                        (0, Arc::new(Geometry {
                             positions: m.positions.clone(),
                             normals: m.normals.clone(),
                             uvs: m.texcoords.clone(),
                             indices: (0..m.vertex_count as u32).collect(),
                             indexed: false,
                             groups: vec![],
-                        })
+                        }))
                     })
-                    .clone();
+                    .1.clone();
                 Ok(vec![Part {
+                    deformed: false,
                     geometry,
                     world: math::IDENTITY,
                     material: None,
@@ -151,12 +156,11 @@ impl Resource {
                     }
                     // Node motion changes only world; deformation changes geometry.
                     let deformed = d.skin.is_some() || g.morph.count() != 0;
-                    let key = if deformed {
-                        (object, time.to_bits())
-                    } else {
-                        (d.geometry, u64::MAX)
-                    };
-                    let geometry = if let Some(geometry) = cache.get(&key) {
+                    let key = (if deformed { object } else { d.geometry }, deformed);
+                    let sample = if deformed { time.to_bits() } else { 0 };
+                    let geometry = if let Some((last, geometry)) = cache.get(&key)
+                        && *last == sample
+                    {
                         geometry.clone()
                     } else {
                         let poser =
@@ -214,11 +218,7 @@ impl Resource {
                             indexed: g.index.is_some(),
                             groups: vec![],
                         });
-                        // Bound worker-derived pose retention without changing pixels.
-                        if cache.len() >= 512 {
-                            cache.retain(|(_, t), _| *t == u64::MAX || *t == 0);
-                        }
-                        cache.insert(key, geometry.clone());
+                        cache.insert(key, (sample, geometry.clone()));
                         geometry
                     };
                     let attributes = {
@@ -268,6 +268,7 @@ impl Resource {
                     if let Some(instances) = &d.instances {
                         for instance in &instances.matrices {
                             parts.push(Part {
+                                deformed,
                                 geometry: geometry.clone(),
                                 world: math::multiply(&worlds[object], &instance.map(f64::from)),
                                 material: material.clone(),
@@ -277,6 +278,7 @@ impl Resource {
                         }
                     } else {
                         parts.push(Part {
+                            deformed,
                             geometry,
                             world: worlds[object],
                             material,

@@ -7627,6 +7627,113 @@
       },
     };
 
+    // Recipes are inert, versioned JSON. The kernel resolves all supports, checks
+    // geometry and returns meshes before a single layer is touched.
+    const model = {
+      box: (width, height, depth) => ({ kind: "box", size: [width, height, depth] }),
+      cylinder: (radius, height, segments) => ({ kind: "cylinder", radius, height, segments }),
+      sphere: (radius, segments) => ({ kind: "sphere", radius, segments }),
+      revolve: (profile, segments) => ({ kind: "revolve", profile, segments }),
+      sweep: (profile, path) => ({ kind: "sweep", profile, path }),
+      loft: (sections) => ({ kind: "loft", sections }),
+      tube: (path, radius, segments) => ({ kind: "tube", path, radius, segments }),
+    };
+    // Document round-trips may reorder keys. Ignore key order and optional
+    // undefined fields when deciding whether the baked source needs a write.
+    const recipeKey = (value) => JSON.stringify(value, (_, v) =>
+      v && typeof v === "object" && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v);
+    const recipeOf = ({ id, solid, at, on, floor }) => ({ id, solid, at, on, floor });
+    const authored = (layers) => layers.flatMap((layer) => {
+      const data = layer.content?.object?.modeling;
+      return data?.version === 1 ? [recipeOf({ ...data, id: layer.id })] : [];
+    });
+    const evaluateModels = (parts, options, bake, preview) => {
+      const { pairs, section, features, strict } = options ?? {};
+      const args = { parts: parts.map(recipeOf), pairs, section, features, strict, bake, preview };
+      return JSON.parse(raw("script.model", JSON.stringify(args)));
+    };
+    const readModels = () => run("get_3d_scene", { recipes: true });
+    const scene = {
+      measure: (time) => run("get_3d_scene", { measure: true, time }),
+      pick: async (x, y) => (await run("get_3d_scene", { pick: [x, y] })).pick,
+      parts: async () => authored((await readModels()).layers),
+      inspect: async (parts, options) =>
+        evaluateModels(parts ?? await scene.parts(), options, false).report,
+      preview: async (parts, view = "quad") => {
+        const r = evaluateModels(parts ?? await scene.parts(), {}, false, view);
+        return framesOf(r, () => ({ label: "Model " + view, time: null }))[0];
+      },
+      build: async (parts, options) => {
+        const { layers, channels } = await readModels();
+        const existing = new Map(layers.map((l) => [l.id, l]));
+        const recipes = new Map(authored(layers).map((p) => [p.id, p]));
+        const edits = new Map();
+        for (const p of parts) {
+          if (edits.has(p.id)) fail("Duplicate part " + p.id);
+          if (existing.has(p.id) && !recipes.has(p.id)) fail("Layer is not a procedural model: " + p.id);
+          edits.set(p.id, p);
+          recipes.set(p.id, recipeOf(p));
+        }
+        // Include dependants and their supports regardless of input order.
+        // Unrelated assemblies are left alone, including any hand edits.
+        const affected = new Set(edits.keys());
+        for (const id of affected) {
+          for (const part of recipes.values()) if (part.on === id) affected.add(part.id);
+        }
+        const selected = new Set(affected);
+        for (const id of selected) {
+          const parent = recipes.get(id)?.on;
+          if (parent) selected.add(parent);
+        }
+        const batch = [...selected].map((id) => recipes.get(id) ?? fail("Missing support: " + id));
+        const { report, sources } = evaluateModels(batch, options, true);
+        const writes = [];
+        const changed = [];
+        for (const [i, { id, position: [x, y, z] }] of report.parts.entries()) {
+          const layer = existing.get(id);
+          const edit = edits.get(id);
+          const { solid, at, on, floor } = recipes.get(id);
+          const modeling = { version: 1, solid, at, on, floor };
+          const p = { x, y, z };
+          const source = sources[i];
+          const name = edit?.name;
+          if (layer) {
+            const props = channels.filter((c) => c.layerId === id);
+            const value = (path, fallback) => props.find((c) => c.path === path)?.value ?? fallback;
+            if (layer.parent || props.some((c) => c.animated)
+                || ["x","y","z"].some((a) => value("scale." + a, 100) !== 100 || value("orientation." + a, 0) !== 0 || value("anchor." + a, 0) !== 0)
+                || ["rotation","rotation.x","rotation.y"].some((a) => value(a, 0) !== 0)) {
+              fail("Build before parenting, rotating, scaling or animating " + id);
+            }
+            const moved = ["x","y","z"].some((a) => Math.abs(value("position." + a, 0) - p[a]) > 1e-7);
+            if (!affected.has(id)) {
+              if (moved) fail("Support " + id + " moved outside its recipe. Include its updated position in this build.");
+              continue;
+            }
+            const patch = {};
+            if (edit && recipeKey(layer.content.object.modeling) !== recipeKey(modeling)) {
+              patch.source = source;
+              patch.modeling = modeling;
+            }
+            if (moved) patch.p = p;
+            if (name && name !== layer.name) patch.name = name;
+            if (Object.keys(patch).length) writes.push({ operation: "update_object", target: id, patch });
+            else if (!edit?.material) continue;
+          } else {
+            writes.push({ operation: "add_object", id, name: name ?? id, object: { source, modeling, p } });
+          }
+          if (edit?.material) writes.push({ operation: "apply_material", target: id, preset: edit.material.preset, p: edit.material.p });
+          changed.push(id);
+        }
+        if (writes.length) await pm.change("Build 3D assembly", async () => {
+          for (const command of writes) await pm.scene3d.edit(command);
+        });
+        return { ...report, changed };
+      },
+      studio: async (target) => pm.scene3d.edit({ operation: "auto_studio", target }),
+    };
+
     const pm = {
       show: (...frames) => {
         // Never throws (w242): what cannot be shown is a warning.
@@ -9645,6 +9752,8 @@
           return out;
         },
       },
+      model,
+      scene,
       geometry: makeGeometry((args) => run("edit_3d", args)),
       comments: {
         list: async (o = {}) => {

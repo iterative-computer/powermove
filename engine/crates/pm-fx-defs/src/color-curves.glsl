@@ -31,9 +31,51 @@ float pm_curve(float xs[15],float ys[15],int n,float v){
  float h=xs[i+1]-xs[i],t=(v-xs[i])/h,t2=t*t,t3=t2*t;
  return (2.*t3-3.*t2+1.)*ys[i]+(t3-2.*t2+t)*h*pm_tangent(xs,ys,n,i)+(-2.*t3+3.*t2)*ys[i+1]+(t3-t2)*h*pm_tangent(xs,ys,n,i+1);
 }
+// The same curve without the arrays, for points already held, in order and
+// apart, as the editor writes them. Sorting them again in every pixel took
+// longer than all the rest of a grade.
+bool pm_point(float x,float y){
+ uint e=0x7f800000u;
+ return (floatBitsToUint(x)&e)!=e&&(floatBitsToUint(y)&e)!=e&&x>=0.&&x<=1.&&y>=-1.&&y<=2.;
+}
+#define PM_FAR(k,x0,x1,y1) if(k<n)ok=ok&&pm_point(x1,y1)&&x1-x0>=1e-6;
+bool pm_in_order(int n){
+ bool ok=pm_point(u_x0,u_y0);
+ PM_FAR(1,u_x0,u_x1,u_y1)PM_FAR(2,u_x1,u_x2,u_y2)PM_FAR(3,u_x2,u_x3,u_y3)PM_FAR(4,u_x3,u_x4,u_y4)PM_FAR(5,u_x4,u_x5,u_y5)PM_FAR(6,u_x5,u_x6,u_y6)PM_FAR(7,u_x6,u_x7,u_y7)PM_FAR(8,u_x7,u_x8,u_y8)PM_FAR(9,u_x8,u_x9,u_y9)PM_FAR(10,u_x9,u_x10,u_y10)PM_FAR(11,u_x10,u_x11,u_y11)PM_FAR(12,u_x11,u_x12,u_y12)PM_FAR(13,u_x12,u_x13,u_y13)PM_FAR(14,u_x13,u_x14,u_y14)
+ return ok;
+}
+float pm_mid(vec2 p,vec2 q,vec2 r){
+ float ha=q.x-p.x,hb=r.x-q.x,a=(q.y-p.y)/ha,b=(r.y-q.y)/hb;
+ if(a*b<=0.)return 0.;
+ return 3.*(ha+hb)/((2.*hb+ha)/a+(hb+2.*ha)/b);
+}
+// Walks the points until q and r are the two around v.
+#define PM_NEXT(k,next) if(k<n-1&&v>=r.x){p=q;q=r;r=s;s=next;i=k;}
+float pm_ordered(int n,float v){
+ vec2 p=vec2(u_x0,u_y0),q=p,r=vec2(u_x1,u_y1),s=vec2(u_x2,u_y2);
+ int i=0;
+ PM_NEXT(1,vec2(u_x3,u_y3))PM_NEXT(2,vec2(u_x4,u_y4))PM_NEXT(3,vec2(u_x5,u_y5))PM_NEXT(4,vec2(u_x6,u_y6))PM_NEXT(5,vec2(u_x7,u_y7))PM_NEXT(6,vec2(u_x8,u_y8))PM_NEXT(7,vec2(u_x9,u_y9))PM_NEXT(8,vec2(u_x10,u_y10))PM_NEXT(9,vec2(u_x11,u_y11))PM_NEXT(10,vec2(u_x12,u_y12))PM_NEXT(11,vec2(u_x13,u_y13))PM_NEXT(12,vec2(u_x14,u_y14))PM_NEXT(13,vec2(u_x14,u_y14))
+ float h=r.x-q.x,k=(r.y-q.y)/h;
+ if(v<=q.x&&i==0)return q.y+k*(v-q.x);
+ if(v>=r.x)return r.y+k*(v-r.x);
+ float a=i==0?k:pm_mid(p,q,r),b=i==n-2?k:pm_mid(q,r,s);
+ float t=(v-q.x)/h,t2=t*t,t3=t2*t;
+ return (2.*t3-3.*t2+1.)*q.y+(t3-2.*t2+t)*h*a+(-2.*t3+3.*t2)*r.y+(t3-t2)*h*b;
+}
 void main(){
  vec4 c=texture(u_tex,v_st);if(c.a<=0.){o=c;return;}
  int n=int(pm_held(u_count,2.,15.,2.)+.5);
+ int channel=int(u_channel+.5);
+ vec3 x=c.rgb/c.a,y=x;
+ if(pm_in_order(n)){
+  if(n==2&&u_x0==0.&&u_y0==0.&&u_x1==1.&&u_y1==1.){o=c;return;}
+  if(channel==0||channel==1)y.r=pm_ordered(n,x.r);
+  if(channel==0||channel==2)y.g=pm_ordered(n,x.g);
+  if(channel==0||channel==3)y.b=pm_ordered(n,x.b);
+  vec3 graded=y*c.a;
+  o=vec4(y.r==x.r?c.r:graded.r,y.g==x.g?c.g:graded.g,y.b==x.b?c.b:graded.b,c.a);
+  return;
+ }
  float xs[15]=float[15](u_x0,u_x1,u_x2,u_x3,u_x4,u_x5,u_x6,u_x7,u_x8,u_x9,u_x10,u_x11,u_x12,u_x13,u_x14),ys[15]=float[15](u_y0,u_y1,u_y2,u_y3,u_y4,u_y5,u_y6,u_y7,u_y8,u_y9,u_y10,u_y11,u_y12,u_y13,u_y14);
  // Points are held to the editor's range (In 0..1, Out -1..2); one that is
  // not a number waits at white, as an unused point does.
@@ -50,8 +92,6 @@ void main(){
   prev=kx;}
  n=m;
  if(n==2&&xs[0]==0.&&ys[0]==0.&&xs[1]==1.&&ys[1]==1.){o=c;return;}
- vec3 x=c.rgb/c.a,y=x;
- int channel=int(u_channel+.5);
  if(channel==0||channel==1)y.r=pm_curve(xs,ys,n,x.r);
  if(channel==0||channel==2)y.g=pm_curve(xs,ys,n,x.g);
  if(channel==0||channel==3)y.b=pm_curve(xs,ys,n,x.b);

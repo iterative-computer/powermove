@@ -87,6 +87,32 @@ class MetricsTests(unittest.TestCase):
         self.assertTrue(np.all((normalized>=0)&(normalized<=1)))
         self.assertTrue(np.all((average>=0)&(average<1)))
 
+    def test_charlie_energy_matches_analytic_limits(self):
+        """Check the integral independently of both the sampler and its LUT."""
+        from math import exp, lgamma, pi, sqrt
+        from generate_sheen_lut import tables
+        energy, _ = tables()
+        powers = 1 / np.geomspace(.07, 1., len(energy))
+        # Looking straight down, sin²(theta_h) = (1 - N.L)/2.
+        normal = 2 ** (-powers / 2) / (4 + powers)
+        # At grazing incidence the projected-area term cancels visibility.
+        # In half-vector coordinates the remaining integral is
+        # (p + 2)/π times the integral of sin(theta)^(p+2) over [0, π/2].
+        grazing = [(p + 2) / (2 * sqrt(pi)) *
+                   exp(lgamma((p + 3) / 2) - lgamma((p + 4) / 2)) for p in powers]
+        np.testing.assert_allclose(energy[:, 0], grazing, atol=1e-6, rtol=0)
+        np.testing.assert_allclose(energy[:, -1], normal, atol=1e-6, rtol=0)
+
+    def test_sheen_base_reservation_matches_shader_interpolation(self):
+        from generate_sheen_lut import tables
+        energy, average = tables()
+        # Integrate in cosine, independent of how the table was generated.
+        mu = (np.arange(16384) + .5) / 16384
+        column = (np.sqrt(mu + .001) - np.sqrt(.001)) / (np.sqrt(1.001) - np.sqrt(.001))
+        knots = np.linspace(0, 1, energy.shape[1])
+        projected = [np.mean(2 * mu * np.interp(column, knots, row)) for row in energy]
+        np.testing.assert_allclose(average, projected, atol=1e-7, rtol=0)
+
     def test_reused_reference_can_be_reused_again_and_rejects_stale_mapping(self):
         import json
         import tempfile

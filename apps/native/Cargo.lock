@@ -6185,6 +6185,7 @@ dependencies = [
  "pm-glsl",
  "pm-kernel",
  "pm-model",
+ "pm-modeling",
  "pm-panel-studio3d",
  "pm-runtime-v8",
  "pm-scene3d",
@@ -6257,6 +6258,20 @@ dependencies = [
  "ryu-js",
  "sha2",
 ]
+
+[[package]]
+name = "pm-modeling"
+version = "0.1.0"
+dependencies = [
+ "pm-modeling-core",
+ "pm-studio",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pm-modeling-core"
+version = "0.1.0"
 
 [[package]]
 name = "pm-native-app"
@@ -6651,6 +6666,8 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "png",
  "pollster 0.4.0",
  "serde",

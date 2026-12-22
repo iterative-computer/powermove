@@ -76,6 +76,7 @@ impl SceneSource for Product {
             denoise: true,
             fast_denoise: false,
             half_resolution_guides: true,
+            custom: false,
         }))
     }
 }
@@ -178,7 +179,7 @@ fn draft_spatial_denoise_keeps_targets_and_reuses_geometry() {
     struct Draft(Product);
     impl SceneSource for Draft {
         fn scene(&self,r:&SceneRequest)->Result<SceneInput,String>{self.0.scene(r)}
-        fn final_quality(&self,_:&SceneRequest)->Result<Option<FinalQuality>,String>{Ok(Some(FinalQuality{sampling:Default::default(),min_samples:4,max_samples:16,noise_threshold:0.12,max_bounces:4,caustics:false,denoise:true,fast_denoise:true,half_resolution_guides:true}))}
+        fn final_quality(&self,_:&SceneRequest)->Result<Option<FinalQuality>,String>{Ok(Some(FinalQuality{sampling:Default::default(),min_samples:4,max_samples:16,noise_threshold:0.12,max_bounces:4,caustics:false,denoise:true,fast_denoise:true,half_resolution_guides:true,custom:false}))}
     }
     let source=Draft(Product::new("hero"));let mut service=StudioService::default();
     for ticks in [0,1] {

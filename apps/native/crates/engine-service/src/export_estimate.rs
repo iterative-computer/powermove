@@ -597,6 +597,7 @@ impl Calibration {
                 denoise: true,
                 fast_denoise: name == "draft",
                 half_resolution_guides: half,
+                custom: false,
             },
         );
         if self.probe.is_none() {

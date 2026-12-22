@@ -42,6 +42,7 @@ import {
   keptBefore,
   SIGN_IN_TITLE,
   providerName,
+  mentionAt,
   slashCopy,
   str,
   suggestions,
@@ -328,7 +329,7 @@ export function AttachmentTile({
                   ...quiet,
                   color: t("colors.text"),
                   whiteSpace: "nowrap",
-                  textOverflow: "middle",
+                  textOverflow: "ellipsis",
                   flexGrow: 1,
                   ...shrink,
                 }}
@@ -1026,6 +1027,10 @@ export type Menu = (request: {
    * `chooser`: one of the pill's own menus (the model picker, or with
    * `menu: "effort"` the reasoning menu). */
   picker?: "model" | "access" | "add" | "chooser" | "threads";
+  /** Asked for by typing in the composer, which gets the keyboard back.
+   * `names`: the window lists what the project holds (layers, compositions,
+   * media) and answers with a name. */
+  typed?: "commands" | "names";
   /** Which of the pill's menus a `chooser` request opens. */
   menu?: "effort";
   /** The model picker's usage monitor (Aero's credits, plan, reset day). */
@@ -4770,9 +4775,41 @@ function Composer({
   // for it (the window's searchable menu); closing it unchosen leaves the
   // draft as typed.
   const composerNode = useRef<number | null>(null);
+  const seen = useRef(s.draft.text);
+  /** Writes in the draft for the person, the caret after what was written. */
+  const put = (text: string, base: string, caret = text.length) =>
+    send({
+      type: "draft",
+      text,
+      selection: [caret, caret],
+      base,
+      put: true,
+      ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
+    });
+  // "@" at the start of a word names something in the project: the menu
+  // lists it, and the name chosen goes after the "@".
+  const mention = (before: string, text: string) => {
+    // The first letter after a send, or after words put here, follows the
+    // draft the host has.
+    const at = Math.max(mentionAt(before, text), mentionAt(s.draft.text, text));
+    if (at < 0 || !menu || composerNode.current === null) return;
+    void menu({
+      anchor: composerNode.current,
+      typed: "names",
+      placeholder: "Search layers and media",
+      options: [],
+    }).then((name) => {
+      if (typeof name !== "string") return;
+      const until = at + 1 + name.length + 1;
+      put(`${text.slice(0, at + 1)}${name} ${text.slice(at + 1).trimStart()}`, text, until);
+    });
+  };
   const edit = (event: SurfaceEvent) => {
+    composerNode.current = Number(event.currentTarget);
     const text = event.value;
     if (optimistic !== undefined || event.composing || typeof text !== "string") return;
+    const before = seen.current;
+    seen.current = text;
     if (event.type === "change" && text === s.draft.text) return;
     const composerEpoch = event.composerEpoch ?? s.draft.sent;
     send({
@@ -4782,6 +4819,7 @@ function Composer({
       base: s.draft.text,
       ...(composerEpoch === undefined ? {} : { composerEpoch }),
     });
+    mention(before, text);
   };
   const focused = useRef(false);
   const opened = useRef<string | null>(null);
@@ -4797,6 +4835,7 @@ function Composer({
     opened.current = slashDraft;
     void menu({
       anchor: composerNode.current,
+      typed: "commands",
       placeholder: "Search commands",
       options: s.slash.choices.map((c) => {
         const copy = n.slashCopy[c.id] ?? slashCopy(c.id, c.value, s);
@@ -4993,12 +5032,13 @@ function Composer({
         multiline
         id="agent-composer-text"
         label="Message Powermove agent"
-        title="Return to send · Shift-Return for a new line · / for shortcuts"
+        title="Return to send · Shift-Return for a new line · @ for layers and media · / for shortcuts"
         value={s.draft.text}
         disabled={fieldDisabled}
         metadata={{
           placeholder,
           submitOnReturn: true,
+          ...(s.draft.put ? { hostValue: s.draft.put, hostCaret: s.draft.selection[1] } : {}),
           ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
           ...(optimistic === undefined ? {} : { composerSending: optimistic }),
           attachmentProject: s.projectId,
@@ -5008,7 +5048,6 @@ function Composer({
         tabIndex={0}
         onInput={(event) => {
           edit(event);
-          composerNode.current = Number(event.currentTarget);
           if (!focused.current) {
             focused.current = true;
             send({ type: "focus", focused: true });
@@ -5023,13 +5062,7 @@ function Composer({
             const said = messages(s).findLast((m) => m.role === "user" && str(m.value.text).trim());
             const text = said && str(said.value.text);
             if (text && !hasDraft && !s.queue?.length && optimistic === undefined)
-              send({
-                type: "draft",
-                text,
-                selection: [text.length, text.length],
-                base: s.draft.text,
-                ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
-              });
+              put(text, s.draft.text);
           } else if (working && event.metaKey && event.key === "." && !event.repeat) {
             if (!s.stopping) stop();
           } else if (

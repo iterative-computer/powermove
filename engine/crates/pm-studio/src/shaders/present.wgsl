@@ -23,9 +23,10 @@ fn fs(@builtin(position) frag: vec4f) -> @location(0) vec4f {
   let i = y * Q.dims.x + x;
   let c = display[i];
   let id = u32(gbuf[i].z + 0.5);
+  if (id == 0u && (Q.dims.w & 2u) == 0u) { return vec4f(0.0); }
   if (Q.dims.z != 0u && id != Q.dims.z) {
     // Another layer's object; the void only for the layer that owns the backdrop.
-    if (id != 0u || (Q.dims.w & 2u) == 0u) { return vec4f(0.0); }
+    if (id != 0u) { return vec4f(0.0); }
   }
   return c;
 }

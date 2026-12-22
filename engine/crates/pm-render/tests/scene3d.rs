@@ -976,6 +976,49 @@ fn studio_uses_the_whole_mesh_and_object_material_despite_persisted_slots() {
     assert!(checked > 0);
 }
 
+#[test]
+fn studio_recomposes_the_void_and_updates_a_moving_camera() {
+    use pm_render::scene3d::studio::StudioPass;
+
+    let gpu = pm_gpu::Gpu::new("Studio layer reuse").expect("a Metal device");
+    let c = fixture()
+        .iter()
+        .find(|c| text(obj(c).get("id")) == Some("primitives".into()))
+        .map(|c| case(c, Path::new("/nonexistent")))
+        .unwrap();
+    let (mut scene, object, depth) = c
+        .outputs
+        .iter()
+        .find_map(|(plan, _)| match &plan.kind {
+            Render3d::Layer { object, depth_set, .. } => {
+                Some(((*plan.scene).clone(), *object, depth_set))
+            }
+            _ => None,
+        })
+        .unwrap();
+    scene.width = 128;
+    scene.height = 96;
+    scene.background = Some([0.1, 0.5, 0.8]);
+    let render = |pass: &mut StudioPass, view: &pm_render::scene3d::model::Scene3d, backdrop| {
+        let mut pool = pm_gpu::TargetPool::new();
+        let target = pass
+            .render_layer(&gpu.device, &gpu.queue, &mut pool, view, object, depth, backdrop)
+            .unwrap();
+        pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &target.texture).unwrap()
+    };
+    let mut pass = StudioPass::with_samples(4);
+    let alpha = render(&mut pass, &scene, false);
+    let opaque = render(&mut pass, &scene, true);
+    assert_ne!(alpha, opaque);
+    assert_eq!(opaque, render(&mut StudioPass::with_samples(4), &scene, true));
+    assert_eq!(alpha, render(&mut pass, &scene, false));
+    assert_eq!(alpha, render(&mut pass, &scene, false));
+    scene.camera.world[12] += 0.5;
+    let moved = render(&mut pass, &scene, false);
+    assert_ne!(alpha, moved);
+    assert_eq!(moved, render(&mut StudioPass::with_samples(4), &scene, false));
+}
+
 /// Studio (pm-studio, path traced) renders the same object layers: each
 /// layer covers its own object's silhouette (within a few percent of the
 /// rasterizer's) and nothing of the others, and shades it differently.
