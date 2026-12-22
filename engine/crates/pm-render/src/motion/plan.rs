@@ -15,6 +15,35 @@ fn full(width: u32, height: u32) -> [f64; 6] {
     [f64::from(width), 0.0, 0.0, f64::from(height), 0.0, 0.0]
 }
 
+/// When every shutter sample of a blurred layer produces an identical draw
+/// (stationary transform and identical content), restore its full `alpha` so
+/// the layer draws directly without allocating an accumulation target.
+fn restore_full_alpha(content: &mut Content, sample_alpha: f64, alpha: f64) -> bool {
+    match content {
+        Content::Placed(p) => restore_full_alpha(&mut p.content, sample_alpha, alpha),
+        Content::Texture {
+            source, alpha: a, ..
+        } => {
+            if matches!(source, Source::Object3d(_)) || (*a - sample_alpha).abs() > 1e-12 {
+                return false;
+            }
+            *a = alpha;
+            true
+        }
+        Content::Solid(s) => {
+            if sample_alpha <= 1e-12 {
+                return false;
+            }
+            let scale = alpha / sample_alpha;
+            for c in &mut s.color {
+                *c *= scale;
+            }
+            true
+        }
+        Content::Composite(_) => false,
+    }
+}
+
 /// The accumulation target of one blurred layer: transparent, in the
 /// parent's pixel space.
 fn accumulation(
@@ -90,6 +119,13 @@ pub(crate) fn blur_layer<'d>(
     result?;
     if draws.is_empty() {
         return Ok(None);
+    }
+    if draws.len() == n as usize
+        && n > 1
+        && draws[1..].iter().all(|d| d == &draws[0])
+        && restore_full_alpha(&mut draws[0].content, sample_alpha, alpha)
+    {
+        return Ok(Some(draws.swap_remove(0)));
     }
     Ok(Some(Draw {
         layer: js::layer_id(layer),

@@ -561,11 +561,13 @@ const MODELS: &[&str] = &[
     "claude-fable-5-2",
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-opus-4-8",
     "claude-opus-4-7",
     "claude-opus-4-6",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-sonnet-4-6",
@@ -766,6 +768,8 @@ mod tests {
     fn model_ids_outside_the_allowlist_read_custom() {
         assert_eq!(model_id(Some("gpt-6.2-sol")), "gpt-6.2-sol");
         assert_eq!(model_id(Some("Claude-Opus-5-5")), "claude-opus-5-5");
+        assert_eq!(model_id(Some("claude-opus-5-6")), "claude-opus-5-6");
+        assert_eq!(model_id(Some("claude-sonnet-5-6")), "claude-sonnet-5-6");
         for private in [
             "name@example.com",
             "projects/private-model",

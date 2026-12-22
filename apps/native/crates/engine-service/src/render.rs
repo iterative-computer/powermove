@@ -630,6 +630,7 @@ pub struct Engine {
     renderer: Renderer,
     metal: metal::Device,
     queue: metal::CommandQueue,
+    gpu_free: Arc<std::sync::atomic::AtomicU64>,
     pipeline: metal::RenderPipelineState,
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
@@ -822,6 +823,10 @@ pub struct Submission {
     pub drawable: Option<metal::MetalDrawable>,
     pub trace: Arc<std::sync::Mutex<Trace>>,
     pub command: metal::CommandBuffer,
+    /// The engine's queue.
+    queue: metal::CommandQueue,
+    /// When the queue's last completed frame left the GPU (seconds, bits).
+    gpu_free: Arc<std::sync::atomic::AtomicU64>,
     pub surface: Arc<ExportedSurface>,
     pub readback: Option<metal::Buffer>,
     /// Tests: the presented picture of a capture whose readback skipped the
@@ -1454,6 +1459,7 @@ impl Engine {
         renderer.set_program_cache_dir(shader_cache.clone());
         Ok(Self {
             mastering: Default::default(),
+            gpu_free: Default::default(),
             // Use the producer's actual queue. Metal tracks the shared source
             // texture between producer and consumer command buffers. No CPU
             // completion wait or cross-queue race is needed (§3.3 / N8).
@@ -2959,6 +2965,8 @@ impl Engine {
             drawable,
             trace,
             command,
+            queue: self.queue.clone(),
+            gpu_free: self.gpu_free.clone(),
             surface,
             readback,
             #[cfg(test)]
@@ -3467,6 +3475,28 @@ impl Submission {
             objc2_quartz_core::CATransaction::flush();
         });
     }
+    /// The render's own GPU time, from an empty command buffer between it and
+    /// the present pass: the queue completes them in order. (The present
+    /// pass's start says too little, as its vertex work starts while the
+    /// render's last pixels are drawn; its end too much, as it can wait for
+    /// the display to let go of the drawable.)
+    fn time_render(&self) {
+        if self.trace.lock().unwrap().render_submitted == 0. {
+            return;
+        }
+        let marker = self.queue.new_command_buffer();
+        let (trace, gpu_free) = (self.trace.clone(), self.gpu_free.clone());
+        marker.add_completed_handler(
+            &block::ConcreteBlock::new(move |_: &metal::CommandBufferRef| {
+                let done = now();
+                let free = f64::from_bits(gpu_free.load(std::sync::atomic::Ordering::Acquire));
+                let mut t = trace.lock().unwrap();
+                t.render_gpu_ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
+            })
+            .copy(),
+        );
+        marker.commit();
+    }
     fn submit_inner(
         &self,
         due: Option<f64>,
@@ -3474,6 +3504,7 @@ impl Submission {
         synced: bool,
     ) {
         let synced = synced && self.drawable.is_some();
+        self.time_render();
         if let Some(drawable) = &self.drawable {
             presents_with_transaction(drawable, synced);
             self.trace.lock().unwrap().present_requested = now();
@@ -3512,6 +3543,7 @@ impl Submission {
         );
         let t = self.trace.clone();
         let lease = self.surface.clone();
+        let gpu_free = self.gpu_free.clone();
         #[cfg(test)]
         let before_completed = self.before_completed.clone();
         self.command.add_completed_handler(
@@ -3528,6 +3560,7 @@ impl Submission {
                 let mut t = t.lock().unwrap();
                 t.gpu_start = gpu_time(b, true);
                 t.gpu_done = gpu_time(b, false);
+                gpu_free.store(t.gpu_done.to_bits(), std::sync::atomic::Ordering::Release);
                 t.completed = now();
                 t.gpu_ok = b.status() == metal::MTLCommandBufferStatus::Completed;
                 drop(t);

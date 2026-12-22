@@ -221,6 +221,14 @@ impl Controller {
                     crate::provider_keys::open(kind, window, Some(accounts), cx)
                 }
             }
+            // The code Claude's sign-in page showed (Settings, the Agent panel).
+            "signInCode.claude" => {
+                let accounts = self.builtins.runtime.as_ref().and_then(|r| r.agent_accounts());
+                if let Some(accounts) = accounts {
+                    let window = self.account_window(cx);
+                    crate::provider_keys::open_code(window, accounts, cx)
+                }
+            }
             // Settings › Transcription › Cloud: the key sheet, and forgetting the key.
             "providerKey.elevenlabs" => {
                 let window = self.account_window(cx);

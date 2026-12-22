@@ -253,6 +253,8 @@ pub enum Effect {
     /// Sign in to an agent's provider, as Settings › Providers does (the
     /// provider's own sign-in, in the browser).
     Connect(pm_agents::Provider),
+    /// Take the code that sign-in's page showed.
+    EnterCode,
     /// Checkout for Aero's plan (this id), in the browser.
     Subscribe(String),
     /// The account step: email a code to this address (the sign-in sheet's
@@ -862,6 +864,14 @@ impl Flow {
             }
         }
     }
+    /// An agent's button: its sign-in, or, with that out in the browser, the
+    /// code its page showed.
+    fn connect_or_enter_code(&self, provider: pm_agents::Provider) -> Effect {
+        match self.accounts.get(provider.name()) {
+            Some(line) if line == IN_BROWSER => Effect::EnterCode,
+            _ => Effect::Connect(provider),
+        }
+    }
     /// The account step's own actions; `None` for the step's ordinary ones
     /// (Back from the email, Not now).
     fn sign_in_action(&mut self, id: &str) -> Option<Vec<Effect>> {
@@ -1086,7 +1096,7 @@ impl Flow {
                             return vec![];
                         }
                     };
-                    return vec![Effect::Connect(provider)];
+                    return vec![self.connect_or_enter_code(provider)];
                 }
                 // A model's Connect (its row, or the primary while the
                 // chosen one can't run): picks it, then its provider's
@@ -1106,7 +1116,7 @@ impl Flow {
                             return vec![];
                         }
                     };
-                    return vec![Effect::Connect(provider)];
+                    return vec![self.connect_or_enter_code(provider)];
                 }
                 // Buy Aerolite beside Powermove Cloud: Checkout for the plan
                 // offered (it comes back here, on that plan, Cloud chosen);
@@ -1586,6 +1596,15 @@ pub(crate) fn step_frame(
     // An agent's row: Connect, or what its sign-in says.
     let agent = |id: &str, label: &str, detail: &str, mark: &str, account: &str| {
         let status = accounts.get(account).cloned();
+        // Out in the browser, its line under the name leaves the row's end
+        // to the button that takes the code its page may show.
+        if status.as_deref() == Some(IN_BROWSER) {
+            return Choice {
+                mark: Some(mark.into()),
+                pill: Some("Enter Code…".into()),
+                ..row(id, label, IN_BROWSER)
+            };
+        }
         Choice {
             mark: Some(mark.into()),
             pill: status.is_none().then(|| "Connect".into()),
@@ -1838,6 +1857,8 @@ pub(crate) fn step_frame(
     }
 }
 
+/// A sign-in out in the browser that takes the code its page may show.
+pub(crate) const IN_BROWSER: &str = "Finish in your browser.";
 /// What an agent's row says in place of its Connect button, as Settings ›
 /// Providers says it: `None` while it is not connected.
 fn account_line(status: &pm_agents::account::Status) -> Option<String> {
@@ -1862,6 +1883,7 @@ fn account_line(status: &pm_agents::account::Status) -> Option<String> {
                 Download::Failed(_) => status.detail.clone(),
             }
         }
+        State::Connecting if status.code.is_some() => Some(IN_BROWSER.into()),
         State::Connecting => Some("Signing in…".into()),
         State::Checking => Some("Checking…".into()),
         State::Disconnected | State::Unavailable => None,
@@ -2333,6 +2355,24 @@ impl Driver {
         });
         accounts.connect(provider);
     }
+    /// The code Claude's page showed, over the steps.
+    fn enter_code(&self, cx: &mut gpui::App) {
+        let Some(accounts) = self.accounts.borrow().clone() else {
+            return;
+        };
+        let gate = self.window.borrow().clone();
+        let window = match gate {
+            Some(GateWindow::Welcome(h)) => h
+                .update(cx, |_, window, _| pm_shell::appkit::ns_window(window))
+                .ok()
+                .flatten(),
+            Some(GateWindow::Stage(stage)) => stage.ns_window(cx),
+            None => None,
+        };
+        if let Some(window) = window {
+            crate::provider_keys::open_code(window, accounts, cx);
+        }
+    }
     fn begin(self, rx: async_channel::Receiver<Message>, cx: &mut gpui::App) {
         let effects = self.flow.borrow_mut().start();
         // The account step shows who is signed in to Powermove: the stored
@@ -2485,6 +2525,7 @@ impl Driver {
         for effect in effects {
             match effect {
                 Effect::Connect(provider) => self.connect(provider),
+                Effect::EnterCode => self.enter_code(cx),
                 Effect::Subscribe(plan) => crate::cloud::subscribe(plan, cx),
                 Effect::SendCode(email) => {
                     let tx = self.tx.clone();
@@ -3092,6 +3133,40 @@ mod step_frame_tests {
             assert_eq!(choice.status.is_some(), connected, "{}", choice.id);
         }
         assert_eq!(frame.choices[0].status.as_deref(), Some("ana@example.com"));
+    }
+
+    /// A sign-in out in the browser takes the code its page may show, from
+    /// the same button, on the agent step and on the interface request's.
+    #[test]
+    fn a_sign_in_in_the_browser_offers_to_enter_its_code() {
+        let waiting = std::collections::BTreeMap::from([("claude".to_owned(), IN_BROWSER.to_owned())]);
+        let frame = step_frame(Onboard::Agent, &Choices::default(), &waiting, None, None);
+        let claude = frame.choices.iter().find(|c| c.id == "claude").unwrap();
+        assert_eq!(claude.pill.as_deref(), Some("Enter Code…"));
+        assert_eq!(claude.detail.as_deref(), Some(IN_BROWSER));
+        assert_eq!(claude.status, None);
+        let mut choices = Choices::default();
+        choices.mash.model = Some("claude:claude-opus-5-5".into());
+        let frame = step_frame(Onboard::Mashup, &choices, &waiting, None, None);
+        assert_eq!(frame.buttons[0].id, "pill:claude:claude-opus-5-5");
+        assert_eq!(frame.buttons[0].label, "Enter Code…");
+
+        let mut flow = Flow::new(Plan {
+            config: None,
+            original: None,
+            profile: PathBuf::from("/tmp/pm-unused"),
+            launch: Launch::Fresh,
+            onboard: true,
+            speech_places: None,
+        });
+        flow.start();
+        for action in ["begin", "continue", "not_now"] {
+            flow.action(action);
+        }
+        let press = |flow: &mut Flow| flow.action("pill:claude");
+        assert!(matches!(press(&mut flow)[..], [Effect::Connect(pm_agents::Provider::Claude)]));
+        flow.message(Message::Account(pm_agents::Provider::Claude, Some(IN_BROWSER.into())));
+        assert!(matches!(press(&mut flow)[..], [Effect::EnterCode]));
     }
 
     /// Pressing Connect on one provider must not publish the other untouched

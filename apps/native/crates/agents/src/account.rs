@@ -25,6 +25,13 @@ const MODELS: Duration = Duration::from_secs(30);
 const LOGIN: Duration = Duration::from_secs(600);
 /// How long Claude Code may take to hand over its sign-in page.
 const LOGIN_START: Duration = Duration::from_secs(60);
+/// How long Claude Code may take to check a code before it can be entered again.
+const CODE_CHECK: Duration = Duration::from_secs(30);
+/// A refusal Claude Code is still running after is one it lets the person
+/// correct; one it exits on ends the sign-in.
+const CODE_REFUSED: Duration = Duration::from_millis(400);
+/// The longest thing taken for a code (Claude's are under 200 characters).
+const CODE_LIMIT: usize = 4096;
 const BROWSER_OPENED: &str = "Finish signing in in your browser.";
 const BROWSER_FAILED: &str = "Your browser didn’t open. Open the sign-in page from here.";
 const DETAIL_LIMIT: usize = 500;
@@ -56,6 +63,10 @@ pub struct Status {
     /// The provider's sign-in page while a sign-in waits for the browser,
     /// so the person can open it (again) from Powermove.
     pub sign_in_url: Option<String>,
+    /// The waiting sign-in takes the code its page may show instead of coming
+    /// back to Powermove (`submit_sign_in_code`), and where that stands.
+    /// Never the code itself.
+    pub code: Option<CodeEntry>,
     /// Signed in with the person's own CLI login, shared (auth import).
     pub shared: bool,
     /// Signed out here while the person's own CLI is signed in: Powermove
@@ -72,6 +83,7 @@ impl Status {
             api_key: false,
             download: None,
             sign_in_url: None,
+            code: None,
             shared: false,
             importable: false,
         }
@@ -88,6 +100,16 @@ impl Status {
             ..Self::of(State::Connecting, Some(detail))
         }
     }
+}
+/// Where a waiting sign-in's code stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeEntry {
+    /// A code can be entered.
+    Ready,
+    /// The provider is checking the one entered.
+    Checking,
+    /// It wasn't taken, and why: another can be entered.
+    Refused(String),
 }
 /// Where a runtime's download stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +185,8 @@ struct Slot {
     /// What runs when the current worker finishes. A sign-out outranks a sign-in.
     next: Option<Job>,
     cancel: Arc<AtomicBool>,
+    /// The code entered for the waiting sign-in, until its worker takes it.
+    code: Option<String>,
     /// The worker is fetching this build's runtime after an older one
     /// answered: anything the person asks for comes first.
     upgrading: bool,
@@ -252,6 +276,7 @@ impl Accounts {
             running: None,
             next: None,
             cancel: Arc::default(),
+            code: None,
             upgrading: false,
             import_checked: None,
             shared_print: None,
@@ -506,6 +531,32 @@ impl Accounts {
             .ok_or("No sign-in is waiting for the browser.")?;
         (self.open)(&url)
     }
+    /// Gives the waiting sign-in the code its page showed. It is handed to the
+    /// provider's own sign-in and kept nowhere; `Status::code` says how it went.
+    pub fn submit_sign_in_code(&self, provider: Provider, code: &str) -> Result<(), String> {
+        // A code copied across lines is still that code.
+        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        if code.is_empty() {
+            return Err("Paste the code from your browser.".into());
+        }
+        if code.len() > CODE_LIMIT || code.chars().any(char::is_control) {
+            return Err("That doesn’t look like a sign-in code.".into());
+        }
+        {
+            let mut slots = self.slots.lock().unwrap();
+            let slot = slots
+                .get_mut(provider.name())
+                .filter(|slot| slot.status.code.is_some())
+                .ok_or("No sign-in is waiting for a code.")?;
+            if slot.status.code == Some(CodeEntry::Checking) {
+                return Ok(());
+            }
+            slot.code = Some(code);
+            slot.status.code = Some(CodeEntry::Checking);
+        }
+        self.bump();
+        Ok(())
+    }
     /// Stops waiting logins. Workers exit on their own.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -542,6 +593,7 @@ impl Accounts {
             slot.worker = true;
             slot.running = Some(job);
             slot.cancel = Arc::default();
+            slot.code = None;
             slot.cancel.clone()
         };
         if matches!(job, Job::Connect | Job::ConnectKey | Job::Reauth | Job::Import) {
@@ -1140,7 +1192,9 @@ impl Accounts {
     /// Claude Code's own browser sign-in, its page handed to Powermove: the
     /// runtime gives `BROWSER` the page (its loopback listener waits for the
     /// browser to come back) and Powermove opens it, or offers it when the
-    /// browser doesn't open. `Some(why)` when it didn't finish.
+    /// browser doesn't open. The page may show a code instead of coming back:
+    /// the runtime reads that from its input (`submit_sign_in_code`).
+    /// `Some(why)` when it didn't finish.
     fn claude_login(
         &self,
         binary: &Path,
@@ -1155,11 +1209,13 @@ impl Accounts {
             .args(["auth", "login", "--claudeai"])
             .env_clear()
             .envs(&vars)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Claude Code could not be started: {e}"))?;
+        // Open for as long as it waits: the code goes in here.
+        let mut stdin = child.stdin.take();
         let stdout = lines(child.stdout.take());
         let stderr = lines(child.stderr.take());
         let stop = |child: &mut std::process::Child, why: &str| {
@@ -1175,6 +1231,12 @@ impl Accounts {
         let mut page: Option<String> = None;
         let mut opening: Option<Instant> = None;
         let mut said = false;
+        // The code entered last (so no line that repeats it is shown), since
+        // when it is being checked, and what Claude Code says as it runs.
+        let mut entered: Option<String> = None;
+        let mut checking: Option<Instant> = None;
+        let mut refused: Option<Instant> = None;
+        let mut errors: Vec<String> = vec![];
         let code = loop {
             let exited = match child.try_wait() {
                 Ok(exited) => exited,
@@ -1194,7 +1256,7 @@ impl Accounts {
                     return stop(&mut child, "Claude Code gave an unexpected sign-in page.");
                 };
                 let line = if (self.open)(&url).is_ok() { BROWSER_OPENED } else { BROWSER_FAILED };
-                self.publish(Provider::Claude, Status::waiting_on(&url, line));
+                self.waiting_for_browser(Some(&url), line);
                 page = Some(url);
             }
             if opening.is_none() && stdout.try_iter().any(|line| line.starts_with("Opening browser")) {
@@ -1204,10 +1266,38 @@ impl Accounts {
                 if opening.is_some_and(|at| at.elapsed() > Duration::from_secs(5)) {
                     // A Claude Code that opens the browser itself: its page
                     // is out of reach, the browser's return still counts.
-                    self.publish(Provider::Claude, Status::of(State::Connecting, Some(BROWSER_OPENED.into())));
+                    self.waiting_for_browser(None, BROWSER_OPENED);
                     said = true;
                 } else if started.elapsed() > LOGIN_START {
                     return stop(&mut child, "Claude Code didn’t start its sign-in. Try again.");
+                }
+            }
+            if let Some(code) = self.take_code(Provider::Claude) {
+                let sent = stdin.as_mut().is_some_and(|input| {
+                    input.write_all(format!("{code}\n").as_bytes()).and_then(|()| input.flush()).is_ok()
+                });
+                errors.clear();
+                refused = None;
+                entered = Some(code);
+                checking = sent.then(Instant::now);
+                if !sent {
+                    self.code_refused("Claude Code couldn’t take that code. Try again.");
+                }
+            }
+            let heard = errors.len();
+            errors.extend(stderr.try_iter());
+            if let Some(since) = checking {
+                if errors.len() > heard && refused.is_none() {
+                    refused = Some(Instant::now());
+                }
+                // Still running after saying what's wrong: it takes another.
+                if refused.is_some_and(|at| at.elapsed() > CODE_REFUSED) {
+                    let why = login_reason(&errors, entered.as_deref());
+                    self.code_refused(why.as_deref().unwrap_or("That code wasn’t accepted. Try again."));
+                    (checking, refused) = (None, None);
+                } else if since.elapsed() > CODE_CHECK {
+                    self.code_refused("Claude hasn’t answered yet. Try again, or finish in your browser.");
+                    checking = None;
                 }
             }
             if started.elapsed() > LOGIN {
@@ -1218,25 +1308,57 @@ impl Accounts {
         if code == Some(0) {
             return Ok(None);
         }
-        // Claude Code's own reason, never a line that carries its sign-in
-        // page or any part of one.
-        let secret = |line: &str| {
-            ["://", "state=", "code=", "code_challenge", "token", "oauth"]
-                .iter()
-                .any(|part| line.to_lowercase().contains(part))
-        };
-        let reason = stderr
-            .recv_timeout(Duration::from_secs(1))
-            .into_iter()
-            .chain(stderr.try_iter())
-            .filter(|line| !line.trim().is_empty() && !secret(line))
-            .last()
-            .map(|line| line.trim().chars().take(200).collect::<String>());
+        if let Ok(line) = stderr.recv_timeout(Duration::from_secs(1)) {
+            errors.push(line);
+            errors.extend(stderr.try_iter());
+        }
+        let reason = login_reason(&errors, entered.as_deref());
         Ok(Some(match reason {
             Some(reason) => format!("Claude sign-in didn’t finish: {}", reason.trim()),
             None => "Claude sign-in didn’t finish. Try again.".into(),
         }))
     }
+    /// Claude's sign-in waits on the browser, or on the code its page shows.
+    /// A code already entered stays entered when the page comes late.
+    fn waiting_for_browser(&self, url: Option<&str>, line: &str) {
+        let mut status = match url {
+            Some(url) => Status::waiting_on(url, line),
+            None => Status::of(State::Connecting, Some(line.to_owned())),
+        };
+        status.code = Some(self.status(Provider::Claude).code.unwrap_or(CodeEntry::Ready));
+        self.publish(Provider::Claude, status);
+    }
+    fn take_code(&self, provider: Provider) -> Option<String> {
+        self.slots.lock().unwrap().get_mut(provider.name())?.code.take()
+    }
+    /// The code wasn't taken, and the sign-in still waits.
+    fn code_refused(&self, why: &str) {
+        if let Some(slot) = self.slots.lock().unwrap().get_mut(Provider::Claude.name())
+            && slot.status.code.is_some()
+        {
+            slot.status.code = Some(CodeEntry::Refused(why.to_owned()));
+        }
+        self.bump();
+    }
+}
+/// Claude Code's own reason, never a line that carries its sign-in page or
+/// any part of one, or of the code `entered`.
+fn login_reason(errors: &[String], entered: Option<&str>) -> Option<String> {
+    let parts: Vec<&str> = entered
+        .into_iter()
+        .flat_map(|code| code.split('#').chain([code]))
+        .filter(|part| part.len() > 3)
+        .collect();
+    let secret = |line: &str| {
+        ["://", "state=", "code=", "code_challenge", "token", "oauth"]
+            .iter()
+            .any(|part| line.to_lowercase().contains(part))
+            || parts.iter().any(|part| line.contains(part))
+    };
+    errors.iter().rfind(|line| !line.trim().is_empty() && !secret(line)).map(|line| {
+        let line = line.trim();
+        line.strip_prefix("Couldn't log in: ").unwrap_or(line).chars().take(200).collect()
+    })
 }
 /// Where Claude Code hands its sign-in page: a private folder holding the
 /// `BROWSER` it runs (a script that only writes the page down) and the page.
@@ -2697,7 +2819,22 @@ case "$*" in
     echo "If the browser didn't open, visit:"
     echo "https://claude.ai/oauth/authorize?manual"
     printf 'Paste code here if prompted > '
-    while [ ! -f "$CLAUDE_CONFIG_DIR/browser-returned" ]; do sleep 0.05; done
+    # A background reader never holds up the browser's return.
+    exec 3<&0
+    (while IFS= read -r code <&3; do
+        case "$code" in
+        good*'#'*) : > "$CLAUDE_CONFIG_DIR/browser-returned"; exit ;;
+        *'#'*) : > "$CLAUDE_CONFIG_DIR/code-refused"; exit ;;
+        *) echo "That doesn't look like the full code. Copy all of it, including the # in the middle." >&2 ;;
+        esac
+    done) &
+    while [ ! -f "$CLAUDE_CONFIG_DIR/browser-returned" ]; do
+        if [ -f "$CLAUDE_CONFIG_DIR/code-refused" ]; then
+            echo "Couldn't log in: That code wasn't accepted. Sign in again to get a new code." >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
     echo '{}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
     exit 0 ;;
 esac
@@ -2746,6 +2883,63 @@ exit 2
         // The page's hand-off folder is gone with the sign-in.
         let calls = std::fs::read_to_string(home.join("calls")).unwrap();
         assert_eq!(calls.matches("auth login --claudeai").count(), 1, "{calls}");
+    }
+    /// The page may show a code instead of coming back: entered in Powermove,
+    /// it signs in. An incomplete one says so and can be entered again.
+    #[test]
+    fn a_code_from_claudes_page_signs_in() {
+        let profile = Profile::new("account-claude-code");
+        let (accounts, _, _home) = login_claude(&profile, &[]);
+        assert!(accounts.submit_sign_in_code(Provider::Claude, "good#state").is_err());
+        accounts.connect(Provider::Claude);
+        let waiting = until(&accounts, Provider::Claude, "waiting on the browser", |s| s.sign_in_url.is_some());
+        assert_eq!(waiting.code, Some(CodeEntry::Ready));
+        assert!(accounts.submit_sign_in_code(Provider::Claude, " \n ").is_err());
+        accounts.submit_sign_in_code(Provider::Claude, "goodhalf").unwrap();
+        assert_eq!(accounts.status(Provider::Claude).code, Some(CodeEntry::Checking));
+        let refused = until(&accounts, Provider::Claude, "an incomplete code", |s| {
+            matches!(s.code, Some(CodeEntry::Refused(_)))
+        });
+        assert_eq!(refused.state, State::Connecting);
+        assert_eq!(refused.sign_in_url, waiting.sign_in_url);
+        let Some(CodeEntry::Refused(why)) = refused.code else { unreachable!() };
+        assert!(why.starts_with("That doesn't look like the full code."), "{why}");
+        // Copied with a line break and spaces around it.
+        accounts.submit_sign_in_code(Provider::Claude, "  good-code\n#state-1 \n").unwrap();
+        let status = until(&accounts, Provider::Claude, "signed in", |s| s.state == State::Connected);
+        assert_eq!(status.email.as_deref(), Some("person@example.com"));
+        assert_eq!(status.code, None);
+        assert!(accounts.submit_sign_in_code(Provider::Claude, "good#state").is_err());
+    }
+    /// A code Claude refuses ends that sign-in with Claude's own reason, and
+    /// a new sign-in takes a new code.
+    #[test]
+    fn a_refused_code_ends_the_sign_in_and_says_why() {
+        let profile = Profile::new("account-claude-code-refused");
+        let (accounts, _, home) = login_claude(&profile, &[]);
+        accounts.connect(Provider::Claude);
+        until(&accounts, Provider::Claude, "waiting on the browser", |s| s.code.is_some());
+        accounts.submit_sign_in_code(Provider::Claude, "expired-code#state-1").unwrap();
+        let status = until(&accounts, Provider::Claude, "refused", |s| s.state == State::Disconnected);
+        let detail = status.detail.unwrap();
+        assert_eq!(
+            detail,
+            "Claude sign-in didn’t finish: That code wasn't accepted. Sign in again to get a new code."
+        );
+        assert_eq!(status.code, None);
+        std::fs::remove_file(home.join("code-refused")).unwrap();
+        accounts.connect(Provider::Claude);
+        until(&accounts, Provider::Claude, "waiting again", |s| s.code == Some(CodeEntry::Ready));
+        accounts.submit_sign_in_code(Provider::Claude, "good#state").unwrap();
+        until(&accounts, Provider::Claude, "signed in", |s| s.state == State::Connected);
+    }
+    /// A line that repeats the code, or any part of the page, is never shown.
+    #[test]
+    fn a_sign_ins_reason_never_repeats_its_code() {
+        let errors = ["Couldn't log in: Expired.", "bad code abcd1234", "state st4te9 is old", "see https://x"]
+            .map(str::to_owned);
+        assert_eq!(login_reason(&errors, Some("abcd1234#st4te9")).as_deref(), Some("Expired."));
+        assert_eq!(login_reason(&errors[1..2], Some("abcd1234#st4te9")), None);
     }
     /// Cancel stops the sign-in and signs nobody out: a person still signed
     /// in (Sign In Again after a run said it expired) stays signed in.

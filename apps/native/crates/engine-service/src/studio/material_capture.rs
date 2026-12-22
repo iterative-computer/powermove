@@ -217,12 +217,91 @@ fn has_expression(value: &Value) -> bool {
         _ => false,
     }
 }
+
+/// Built-in effects whose fragment shaders do not read `u_time`, `u_frame`,
+/// or temporal history, so a layer with only these effects (and no external
+/// layer inputs) changes only where [`collect_dynamic_spans`] says so.
+/// An extension's own version of one ([`replaced_effects`]) may read them.
+fn is_time_independent_builtin_fx(ty: &str) -> bool {
+    matches!(
+        ty,
+        "applyColorLut"
+            | "arithmetic"
+            | "blackWhite"
+            | "blend"
+            | "blur"
+            | "brightnessContrast"
+            | "calculations"
+            | "channelCombiner"
+            | "channelMixer"
+            | "chroma"
+            | "color"
+            | "colorBalanceHLS"
+            | "colorProfileConverter"
+            | "compoundBlur"
+            | "displacementMap"
+            | "duotone"
+            | "exposure"
+            | "findEdges"
+            | "glow"
+            | "gradient"
+            | "hdrCompander"
+            | "invert"
+            | "levels"
+            | "levelsIndividual"
+            | "motionblurDir"
+            | "pixelate"
+            | "posterize"
+            | "setChannels"
+            | "setMatte"
+            | "shadow"
+            | "sharpen"
+            | "shiftChannels"
+            | "solidComposite"
+            | "stroke"
+            | "texturize"
+            | "threshold"
+            | "tint"
+            | "tritone"
+            | "unsharpMask"
+            | "vignette"
+    )
+}
+
+/// Effects an extension defines, also under a built-in one's id.
+fn replaced_effects(definitions: &pm_protocol::definitions::DefinitionSetSnapshot) -> HashSet<String> {
+    use pm_protocol::definitions::{DefinitionKind, DefinitionOrigin};
+    definitions
+        .definitions
+        .iter()
+        .filter(|d| d.kind == DefinitionKind::Effect && d.origin != DefinitionOrigin::BuiltIn)
+        .map(|d| d.id.as_str().to_string())
+        .collect()
+}
+
+fn static_fx_list(fx: Option<&Vec<Value>>, replaced: &HashSet<String>) -> bool {
+    let Some(list) = fx else {
+        return true;
+    };
+    list.iter().all(|effect| {
+        if effect["on"] == false {
+            return true;
+        }
+        let no_inputs = effect["inputs"].as_object().is_none_or(serde_json::Map::is_empty);
+        let known_static = effect["type"]
+            .as_str()
+            .is_some_and(|ty| is_time_independent_builtin_fx(ty) && !replaced.contains(ty));
+        no_inputs && known_static
+    })
+}
+
 struct Planner<'a> {
     document: &'a pm_model::Document,
     receiver_comp: &'a str,
     receiver: &'a str,
     visiting: HashSet<(String, Option<String>)>,
     two_dimensional: bool,
+    replaced_effects: HashSet<String>,
 }
 impl Planner<'_> {
     fn build(&mut self, composition: &str, root: Option<&str>) -> Result<Plan, String> {
@@ -360,7 +439,7 @@ impl Planner<'_> {
                 )
                 && layer["transitionIn"].is_null()
                 && layer["transitionOut"].is_null()
-                && layer["fx"].as_array().is_none_or(Vec::is_empty)
+                && static_fx_list(layer["fx"].as_array(), &self.replaced_effects)
                 && layer["d"]["animators"].as_array().is_none_or(Vec::is_empty);
             edges.extend([from - 1e-6, from + duration - 1e-6]);
             if let Some(asset) = layer["d"]["asset"].as_str() {
@@ -580,6 +659,10 @@ impl DocumentSource {
                 .is_some()
         });
         let mut frames = HashMap::new();
+        let mut frame_dedup: HashMap<
+            (String, Option<String>, i64, u32, String, String),
+            Option<Frame>,
+        > = HashMap::new();
         for (owner, source) in refs {
             let receiver_layer = receiver
                 .layers()
@@ -618,6 +701,7 @@ impl DocumentSource {
                             receiver: &owner,
                             visiting: HashSet::new(),
                             two_dimensional: false,
+                            replaced_effects: replaced_effects(&self.capture_definitions),
                         };
                         let composition = source["compositionId"]
                             .as_str()
@@ -659,21 +743,16 @@ impl DocumentSource {
                         .min((target.duration() * fps).ceil().max(1.) - 1.))
                         / fps
                 };
-                let mut key = plan.key.clone();
-                if playback {
-                    // Retimed receivers can use different frames of one
-                    // source. A queued preview belongs to its own receiver.
-                    key.push_str(&format!(":receiver:{owner}"));
-                }
+                let mut base_key = plan.key.clone();
                 if plan.expressions {
-                    key.push_str(&format!(":revision:{}", self.snapshot.revision));
+                    base_key.push_str(&format!(":revision:{}", self.snapshot.revision));
                 }
                 for asset in &plan.files {
-                    key.push_str(asset);
+                    base_key.push_str(asset);
                     if let Some(path) = self.media.paths.get(asset) {
-                        key.push_str(&path.to_string_lossy());
+                        base_key.push_str(&path.to_string_lossy());
                         if let Ok(metadata) = std::fs::metadata(path) {
-                            key.push_str(&format!(
+                            base_key.push_str(&format!(
                                 ":{}:{:?}",
                                 metadata.len(),
                                 metadata.modified().ok()
@@ -689,17 +768,34 @@ impl DocumentSource {
                     return Ok(None);
                 }
                 let size = if playback { 512 } else { 1024 };
+                let at_ticks = (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64;
+                let frame_key = plan.clock.key(&self.snapshot.document, at)?;
+                let dedup_key = (
+                    plan.composition.clone(),
+                    plan.layer.clone(),
+                    at_ticks,
+                    size,
+                    base_key.clone(),
+                    frame_key.clone(),
+                );
+                if let Some(cached) = frame_dedup.get(&dedup_key) {
+                    return Ok(cached.clone());
+                }
+                let mut key = base_key;
+                if playback {
+                    // Retimed receivers can use different frames of one
+                    // source. A queued preview belongs to its own receiver.
+                    key.push_str(&format!(":receiver:{owner}"));
+                }
                 let capture = pm_render::MaterialCaptureRequest {
                     composition: plan.composition.clone(),
                     layer: plan.layer.clone(),
-                    time: pm_protocol::common::Ticks::new(
-                        (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64,
-                    )
-                    .map_err(|e| format!("{e:?}"))?,
+                    time: pm_protocol::common::Ticks::new(at_ticks)
+                        .map_err(|e| format!("{e:?}"))?,
                     width: size,
                     height: size,
                     source_key: key,
-                    frame_key: plan.clock.key(&self.snapshot.document, at)?,
+                    frame_key,
                     cache_bytes: 64 * 1024 * 1024,
                     final_output: matches!(tier, Tier::Final { .. }),
                 };
@@ -721,15 +817,19 @@ impl DocumentSource {
                 match result {
                     Ok(Some(frame)) => {
                         let key = frame.key.clone();
-                        if let Some(frame) = previous.filter(|frame| frame.key == key) {
-                            return Ok(Some(frame));
-                        }
-                        let pixels = if playback {
-                            Arc::new(expand_playback_map(&frame.pixels, size as usize))
-                        } else {
-                            frame.pixels.clone()
-                        };
-                        Ok(Some(Frame { key, pixels }))
+                        let resolved =
+                            if let Some(frame) = previous.filter(|frame| frame.key == key) {
+                                frame
+                            } else {
+                                let pixels = if playback {
+                                    Arc::new(expand_playback_map(&frame.pixels, size as usize))
+                                } else {
+                                    frame.pixels.clone()
+                                };
+                                Frame { key, pixels }
+                            };
+                        frame_dedup.insert(dedup_key, Some(resolved.clone()));
+                        Ok(Some(resolved))
                     }
                     Ok(None) | Err(pm_render::RenderError::MediaPending) => {
                         Ok(previous.filter(|_| playback))
