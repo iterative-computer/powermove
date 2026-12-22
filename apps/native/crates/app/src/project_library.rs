@@ -1785,7 +1785,7 @@ impl ProjectLibrary {
                 // No picture: while its poster is on its way, a faint
                 // picture glyph (never a bare grey page); once none could
                 // be drawn, say so.
-                None => page.bg(rgb(c.panel)).child(
+                None => page.bg(rgb(c.fill)).child(
                     div()
                         .text_role(t, Text::Caption)
                         .text_color(ink(c.text, tr.faint))

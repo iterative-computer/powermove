@@ -473,6 +473,7 @@ const ROLES: &[(&str, &str)] = &[
     ("metrics.symbol_toolbar", "SF Symbol size in toolbar items"),
     ("metrics.symbol_panel", "SF Symbol size in panel headers"),
     ("metrics.symbol_inline", "SF Symbol size inside rows"),
+    ("metrics.status_workspace_symbol", "Compact chevron in the status strip"),
     (
         "metrics.symbol_action",
         "SF Symbol size of a surface's one primary action glyph",
@@ -1153,10 +1154,17 @@ fn neutrals_are_one_ink_over_a_ground() {
         assert!(steps.windows(2).all(|w| w[0] > w[1]), "{steps:?}");
         assert!(steps[3] >= 2., "faint still reads as text");
     }
-    // Dark is warm stone, light is cool paper: the identity v1 established.
-    let hue = |scheme| pm_design::color::to_oklch(Colors::of(scheme).panel).2;
-    assert!((30. ..90.).contains(&hue(Scheme::Dark)));
-    assert!((250. ..300.).contains(&hue(Scheme::Light)));
+    // Dark is deep stone, light is cool paper: the identity v1 established.
+    let panel = |scheme| pm_design::color::to_oklch(Colors::of(scheme).panel);
+    assert!((250. ..300.).contains(&panel(Scheme::Light).2));
+    let dark = Colors::of(Scheme::Dark);
+    for ground in [dark.window, dark.panel, dark.panel_secondary, dark.viewer, dark.floating] {
+        let (_, _, hue) = pm_design::color::to_oklch(ground);
+        assert!((30. ..90.).contains(&hue), "#{ground:06x} left the stone hue ({hue:.0})");
+    }
+    // A panel is one small step above the window: seen, never a jump.
+    let step = panel(Scheme::Dark).0 - pm_design::color::to_oklch(dark.window).0;
+    assert!((0.03..0.05).contains(&step), "{step:.3}");
     assert_eq!(pm_design::color::oklch(1., 0., 0.), 0xffffff);
     assert_eq!(pm_design::color::oklch(0., 0., 0.), 0x000000);
 }
