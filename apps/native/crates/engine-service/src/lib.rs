@@ -2434,6 +2434,9 @@ struct Runtime {
     /// compositor delay the picture cannot avoid. Media time is chosen for
     /// requested + this lag, so a frame lands when its audio plays.
     lag: present::PresentLag,
+    late: present::Lateness,
+    /// When the last playing frame was asked for: the next is for later.
+    asked: f64,
     /// Most recent known vsync (host s) and refresh interval.
     grid: Option<(f64, f64)>,
     /// Refreshes ahead of the target at which a playing frame is encoded.
@@ -2706,6 +2709,7 @@ fn draw_ahead(
         engine.shown(&submission.surface);
         r.last = Some((stamp, turn.time));
         r.next = turn.due + r.interval;
+        r.asked = turn.plan.requested;
         let spec = spec_at(&turn);
         flights.push_back(Flight {
             studio_epoch: None,
@@ -2802,12 +2806,13 @@ fn draw_one_ahead(
 /// presentedTime). Pick the picture for that instant, and for forward play
 /// show each frame from the vsync nearest its onset, so picture onsets
 /// straddle their audio instead of trailing it. The request itself never
-/// depends on the estimate (see `present`).
+/// depends on the estimate (see `present`). A frame still to be drawn is one
+/// that can be `ready` by then.
 fn playing_picture(
     r: &Runtime,
     sample: &pm_protocol::clock::ClockSample,
     due: f64,
-    now: f64,
+    ready: f64,
     legacy: bool,
 ) -> (present::Plan, Ticks) {
     let interval = r.interval;
@@ -2817,7 +2822,7 @@ fn playing_picture(
             shown: due,
         }
     } else {
-        present::plan(due, interval, &r.lag, now)
+        present::plan(due, interval, &r.lag, ready)
     };
     let at = |s: f64| {
         let host = (s.max(0.) * 1e6) as u64;
@@ -3798,6 +3803,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     };
                     r.auto.record_still(cost, r.interval * 1000., f.spec.scale);
                 }
+                if t.gpu_ok && f.spec.moment == Moment::Playing {
+                    // Not its wait for a drawable: that is for earlier frames
+                    // to show, which this puts off.
+                    let waited = t.drawable_acquired - t.drawable_asked;
+                    r.late.record(t.completed - t.worker_start - waited);
+                }
                 // A playing frame drawn here (not read from either cache).
                 if f.studio_epoch.is_none()
                     && t.gpu_ok
@@ -4321,6 +4332,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     interval: 1. / 60.,
                     next: now,
                     lag: present::PresentLag::default(),
+                    late: present::Lateness::default(),
+                    asked: 0.,
                     grid: None,
                     last: None,
                     represented: None,
@@ -4496,6 +4509,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 Some(due)
             } else {
+                r.late = present::Lateness::default();
+                r.asked = 0.;
                 None
             };
             let playing = r.transport.clock.is_playing();
@@ -4649,7 +4664,15 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             }
             let mut turns = Vec::new();
             let (plan, time) = if turn {
-                let plan = due.map(|due| playing_picture(r, &sample, due, now, legacy));
+                let plan = due.map(|due| {
+                    let on_time = playing_picture(r, &sample, due, now.max(r.asked), legacy);
+                    if r.last == Some((v.stamp, on_time.1))
+                        || r.ready.scale(v.stamp, on_time.1).is_some()
+                    {
+                        return on_time;
+                    }
+                    playing_picture(r, &sample, due, r.late.ready(now).max(r.asked), legacy)
+                });
                 let (plan, time) = plan.map_or_else(
                     // Paused under the skimmer: its time, not the playhead's.
                     || (None, frame_at(r, v.skim.unwrap_or(sample.media_time))),
@@ -4666,6 +4689,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     v.status.held_frames += 1;
                     continue;
                 }
+                r.asked = plan.map_or(0., |p| p.requested);
                 (plan, time)
             } else {
                 let unfinished = flights.iter().filter(|f| !f.gpu_done).count() + drawing.len();
@@ -4685,7 +4709,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 let refreshes = ((depth + 1) as f64 * (frame / interval).max(1.)).ceil() as u32;
                 for k in 0..refreshes {
                     let due = due.unwrap_or(now) + f64::from(k) * interval;
-                    let (plan, time) = playing_picture(r, &sample, due, now, legacy);
+                    let (plan, time) = playing_picture(r, &sample, due, now.max(r.asked), legacy);
                     if r.last != Some((v.stamp, time)) && !coming.contains(&time) {
                         coming.push(time);
                         // Those ready show meanwhile. A host that draws the

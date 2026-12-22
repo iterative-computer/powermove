@@ -51,6 +51,35 @@ impl PresentLag {
     }
 }
 
+/// What the last playing frames took from start to end: their work, and the
+/// ones before them on the GPU.
+#[derive(Debug, Default)]
+pub(crate) struct Lateness {
+    took: [f64; 3],
+    frames: usize,
+}
+impl Lateness {
+    pub fn record(&mut self, seconds: f64) {
+        self.took[self.frames % self.took.len()] = seconds;
+        self.frames += 1;
+    }
+    /// When a frame started now can be ready. A machine that keeps up is ready
+    /// before its refresh and nothing changes; one that does not draws the
+    /// picture of the time it will finish at, not one whose sound has passed.
+    /// The median of three: one stall is not the pace.
+    pub fn ready(&self, now: f64) -> f64 {
+        if self.frames < self.took.len() {
+            return now;
+        }
+        let mut took = self.took;
+        took.sort_by(f64::total_cmp);
+        now + took[1].clamp(0., MOST_AHEAD_S)
+    }
+}
+/// A picture is chosen at most this far ahead: after a pause the ones on their
+/// way still show before the one it stopped on.
+const MOST_AHEAD_S: f64 = 0.25;
+
 /// When to ask for a playing frame, and when it is expected on glass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Plan {
@@ -60,18 +89,19 @@ pub(crate) struct Plan {
     pub shown: f64,
 }
 /// Half a refresh before the target vsync, moved to a later refresh only if
-/// that is already due (eligibility would otherwise become the commit time).
+/// that is already due when the frame is `ready` at the earliest (eligibility
+/// would otherwise become the commit time).
 /// The compositor cannot latch the frame for an earlier vsync, and a request
 /// exactly on the predicted grid line no longer slips a refresh when the real
-/// vsync is a hair early. Only the target, the interval and `now` enter: never
+/// vsync is a hair early. Only the target, the interval and `ready` enter: never
 /// the estimate and never a `presentedTime` phase. (Anchoring to the last
 /// `presentedTime` was tried: at 60 Hz this ProMotion panel shows a frame a
 /// near-constant time after its request rather than on a fixed grid, so the
 /// glass phase fed back into the next request and random-walked.)
-pub(crate) fn plan(target: f64, interval: f64, lag: &PresentLag, now: f64) -> Plan {
+pub(crate) fn plan(target: f64, interval: f64, lag: &PresentLag, ready: f64) -> Plan {
     let mut requested = target - interval / 2.;
-    if requested < now + 0.001 {
-        requested += ((now + 0.001 - requested) / interval).ceil() * interval;
+    if requested < ready + 0.001 {
+        requested += ((ready + 0.001 - requested) / interval).ceil() * interval;
     }
     Plan {
         requested,
@@ -358,6 +388,29 @@ mod tests {
         let b = plan(10., i, &lag, 9.98);
         assert_eq!(a.requested, b.requested);
         assert!(b.shown > a.shown);
+    }
+
+    /// Frames that take longer than their lead are asked for when they will be
+    /// ready; one stall among quick frames, or a start, moves nothing.
+    #[test]
+    fn a_late_machine_draws_the_picture_of_when_it_finishes() {
+        let mut late = Lateness::default();
+        late.record(0.1);
+        late.record(0.1);
+        assert_eq!(late.ready(5.), 5., "a start");
+        late.record(0.1);
+        assert_eq!(late.ready(5.), 5.1);
+        let i = 1. / 120.;
+        let p = plan(5.04, i, &PresentLag::default(), late.ready(5.));
+        assert!(p.requested >= 5.101 && p.requested < 5.101 + i);
+        late.record(0.01);
+        late.record(0.01);
+        late.record(2.);
+        assert_eq!(late.ready(5.), 5.01, "a stall");
+        let quick = plan(5.04, i, &PresentLag::default(), late.ready(5.));
+        assert_eq!(quick, plan(5.04, i, &PresentLag::default(), 5.));
+        late.record(2.);
+        assert_eq!(late.ready(5.), 5. + MOST_AHEAD_S);
     }
 
     #[test]
