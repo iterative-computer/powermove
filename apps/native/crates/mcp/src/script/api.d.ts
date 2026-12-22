@@ -208,12 +208,6 @@ declare namespace pm {
     function setAgentControls(id: LayerId, controls: readonly AgentControl[]): Promise<void>;
     /** Scale offsets, durations and local keys. 2 doubles the duration. Media must have constant speed and no time remapping. */
     function stretchAgentGroup(id: LayerId, factor: number): Promise<void>;
-    /** @deprecated Use agentGroup. */
-    const smartGroup: typeof agentGroup;
-    /** @deprecated Use setAgentControls. */
-    const setSmartControls: typeof setAgentControls;
-    /** @deprecated Use stretchAgentGroup. */
-    const stretchSmartGroup: typeof stretchAgentGroup;
     function ungroup(groups: readonly LayerId[]): Promise<void>;
     /** Move layers into a group (null: out of their group), keeping their pose at the playhead. */
     function moveToGroup(ids: readonly LayerId[], group: LayerId | null): Promise<void>;

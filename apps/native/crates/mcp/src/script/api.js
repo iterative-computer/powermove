@@ -8510,10 +8510,6 @@
         },
         setAgentControls: async (id, controls) => void (await one({ type: "set_smart_controls", target: id, controls })),
         stretchAgentGroup: async (id, factor) => void (await one({ type: "stretch_smart_group", target: id, factor })),
-        // Older scripts use the original names. Both APIs share the document format.
-        smartGroup: (...args) => pm.layers.agentGroup(...args),
-        setSmartControls: (...args) => pm.layers.setAgentControls(...args),
-        stretchSmartGroup: (...args) => pm.layers.stretchAgentGroup(...args),
         ungroup: async (groups) => void (await one({ type: "ungroup_layers", targets: [...groups] })),
         moveToGroup: async (ids, group) => void (await one({ type: "move_to_group", targets: [...ids], group })),
         reorder: async (id, index) => void (await one({ type: "reorder_layer", target: id, index })),
@@ -10050,7 +10046,6 @@
   const ARGS = {
     "layers.get": ["ids:layers"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
     "layers.agentGroup": ["ids:layerList"], "layers.setAgentControls": ["id:layer"], "layers.stretchAgentGroup": ["id:layer"],
-    "layers.smartGroup": ["ids:layerList"], "layers.setSmartControls": ["id:layer"], "layers.stretchSmartGroup": ["id:layer"],
     "layers.group": ["ids:layerList"], "layers.ungroup": ["groups:layerList"], "layers.moveToGroup": ["ids:layerList", "group:layer?"],
     "layers.reorder": ["id:layer"], "layers.reframe": ["clip:layer"], "layers.select": ["ids:layerList"],
     "timeline.split": ["clip:layer"], "timeline.cut": ["clip:layerOrRanges"], "timeline.trim": ["clip:layer"], "timeline.slip": ["clip:layer"],

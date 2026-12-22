@@ -48,13 +48,4 @@ test("agents create, inspect and revise an Agent Group by stable layer id", asyn
     { type: "set_smart_controls", target: "g", controls: [] },
     { type: "stretch_smart_group", target: "g", factor: 1.5 },
   ]);
-
-  await layers.smartGroup(["a"], "Headline", controls);
-  await layers.setSmartControls(group, controls);
-  await layers.stretchSmartGroup(group, 2);
-  assert.deepEqual(commands.slice(3), [
-    { type: "group_layers", targets: ["a"], name: "Headline", smartControls: controls },
-    { type: "set_smart_controls", target: "g", controls },
-    { type: "stretch_smart_group", target: "g", factor: 2 },
-  ]);
 });
