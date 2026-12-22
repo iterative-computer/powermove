@@ -38,19 +38,22 @@ pub fn catalog() -> &'static Value {
                 .expect("existing media tool");
             *tool = replacement.clone();
         }
-        // Project memory is shared by every harness and keeps facts too
-        // (what footage shows, names, brand values).
-        let memory: Value =
-            serde_json::from_str(include_str!("../fixtures/memory-native-catalog.json"))
-                .expect("native memory catalog");
-        for replacement in memory["tools"].as_array().unwrap() {
-            let tool = value["tools"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|t| t["name"] == replacement["name"])
-                .expect("existing memory tool");
-            *tool = replacement.clone();
+        // The frozen catalog predates the retirement of agent project notes.
+        let tools = value["tools"].as_array_mut().unwrap();
+        tools.retain(|tool| tool["name"] != "project_memory");
+        for tool in tools {
+            let description = tool["description"].as_str().unwrap_or_default();
+            let guidance = match tool["name"].as_str() {
+                Some("get_project_state") => description.trim_start_matches(
+                    "Honor the project memory index (goal, rules, open items and latest decisions); use project_memory for details. ",
+                ).to_owned(),
+                Some("edit_layer_strips") => description.replace(
+                    "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
+                    "To unlock a layer, first send a state patch containing only locked: false.",
+                ),
+                _ => continue,
+            };
+            tool["description"] = json!(guidance);
         }
         // Native authoring guidance extends the frozen compatibility catalog.
         let viewer_handles: Value =
@@ -80,10 +83,16 @@ pub fn catalog() -> &'static Value {
                     "description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."
                 });
             }
+            if tool["name"] == "get_project_state" {
+                tool["inputSchema"]["properties"]["comments"] = serde_json::json!({
+                    "type":"boolean",
+                    "description":"Also return commentThreads: every comment thread of the project, open and resolved, with its messages."
+                });
+            }
             if tool["name"] == "apply_commands" {
                 let description = tool["description"].as_str().unwrap();
                 tool["description"] = Value::String(format!(
-                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one (set_composition's name is the project's); delete_composition {{target, fallback?}} removes one with the pre-comp layers that use it (never the last): pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
+                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one (set_composition's name is the project's); delete_composition {{target, fallback?}} removes one with the pre-comp layers that use it (never the last): pass its id as compositionId to edit or export it. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
                 ));
             }
             if tool["name"] == "sample_media_frames" {
@@ -240,6 +249,9 @@ pub fn catalog() -> &'static Value {
             }
         }
         transition_fields(&mut value);
+        value["commandFields"]["group_layers"] = serde_json::json!(["type", "targets", "name", "smartControls"]);
+        value["commandFields"]["set_smart_controls"] = serde_json::json!(["type", "target", "controls"]);
+        value["commandFields"]["stretch_smart_group"] = serde_json::json!(["type", "target", "factor"]);
         // A double-click for computer_use_panel (open, apply), as a person's.
         if let Some(tools) = value["tools"].as_array_mut()
             && let Some(tool) = tools.iter_mut().find(|t| t["name"] == "computer_use_panel")
@@ -258,9 +270,15 @@ pub fn catalog() -> &'static Value {
                 "{text}\n\npanelId \"toolbar\" clicks the window's native top-bar buttons (toolbar items, segmented toggles): action \"click\", one point in window points as capture_panel(\"toolbar\") shows them."
             ));
         }
+        // The frozen catalog predates the removal of composition markers.
+        let fields = value["commandFields"].as_object_mut().unwrap();
+        fields.remove("add_marker");
+        fields.remove("remove_marker");
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
         value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "targets", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch", "sourceIn", "newId", "start", "end", "close", "track", "lanes"]);
         value["commandFields"]["set_media_ext"] = serde_json::json!(["type", "asset", "ext"]);
+        value["commandFields"]["reply_comment"] = serde_json::json!(["type", "comment", "text"]);
+        value["commandFields"]["set_comment_status"] = serde_json::json!(["type", "comment", "status"]);
         value["commandFields"]["edit_mask"] = serde_json::json!(["type", "target", "action", "maskId", "shape", "index", "time", "patch"]);
         // A reparent keeps the layer's pose at `time` (w263: pm parents
         // at the layer's start, not wherever the playhead is).
@@ -371,7 +389,6 @@ pub fn composition_names() -> Vec<String> {
         "start_session",
         "finish_session",
         "rollback_changes",
-        "project_memory",
         "select_layers",
         "apply_commands",
         "edit_layer_strips",
@@ -561,7 +578,6 @@ fn expected(s: &Value) -> String {
 /// Tools with concrete bodies/adapters. HOST_BACKED tools need an injected
 /// native worker capabilities; without them they still fail explicitly.
 pub const IMPLEMENTED: &[&str] = &[
-    "project_memory",
     "list_projects",
     "create_project",
     "open_project",
@@ -641,9 +657,6 @@ pub fn backing(name: &str) -> &'static str {
         | "media_waveform"
         | "transcribe_media" => "engine-service/media jobs",
         "validate_effect" => "native effect registration checks and pm-glsl compilation",
-        "project_memory" => {
-            "kernel non-revision durable memory metadata admission and application actor binding"
-        }
         "get_panel_layout" => "pm-kernel saved workspace and winning panel registrations",
         "set_panel_layout" => {
             "workspace editing state and external workspace Undo/Redo continuation host"

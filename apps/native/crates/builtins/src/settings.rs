@@ -148,6 +148,11 @@ impl Backend {
                 row["secondaryAction"] = json!(open);
                 row["secondaryActionLabel"] = json!("Open Sign-In Page");
             }
+            // The page may show a code instead of coming back here.
+            if status.code.is_some() {
+                row["codeAction"] = json!("providers.claude.enter-code");
+                row["codeActionLabel"] = json!("Enter Code…");
+            }
             row
         };
         let mut rows = self.powermove_provider_rows(&row, &action);
@@ -727,12 +732,6 @@ impl Backend {
             "binding":fields["project.masteringPeak"],"disabled":!hdr}),
         );
         rows.extend(self.export_default_rows(root, comp)?);
-        let memory = self.fields(&json!(["memory.enabled"]))?;
-        rows.push(json!({"id":"memory.enabled","section":"project","group":"Project Memory",
-            "label":"Use Project Memory","control":"switch", "disabled":false,
-            "value":root.get("memoryEnabled").map(pm_model::Node::to_value) != Some(pm_model::Value::Bool(false)),
-            "detail":"Agents read these notes before they edit, and add to them as they work. Turning it off keeps the notes but hides them from agents.",
-            "binding":memory["memory.enabled"]}));
         rows.extend(media);
         Ok(rows)
     }
@@ -875,7 +874,7 @@ impl Backend {
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == action["id"]))
             .is_some_and(|row| {
-                (row["action"] == action["action"] || row["secondaryAction"] == action["action"])
+                ["action", "secondaryAction", "codeAction"].iter().any(|k| row[*k] == action["action"])
                     && row["disabled"] != true
                     && row["busy"] != true
             });
@@ -892,7 +891,7 @@ impl Backend {
             && match seen.and_then(target) {
                 Some(then) => {
                     let offers = |row: &Value| {
-                        row["action"] == action["action"] || row["secondary"] == action["action"]
+                        ["action", "secondary", "code"].iter().any(|k| row[*k] == action["action"])
                     };
                     offers(&then)
                         && now.is_some_and(|now| offers(&now) && now["target"] == then["target"])
@@ -949,26 +948,6 @@ impl Backend {
         }
         let shortcuts = |op: &str, value: &Value| json!({"name": "shortcuts", "args": [{"op": op, "value": value}]});
         match action["type"].as_str() {
-            Some("row") if action["id"] == "memory.forget" => {
-                let id = action["action"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && id.len() <= 120)
-                    .ok_or("Missing project note to forget")?;
-                let p = self.published().ok_or("No open project")?;
-                let root = p.snapshot.root().ok_or("Project closed")?;
-                Ok(NativeCommand::Kernel(
-                    Request::new(
-                        self.caller,
-                        pm_kernel::MemoryCall::Mutate {
-                            expected: root.get("memory").map(pm_model::Node::to_value),
-                            operation: pm_model::memory::Operation::Remove { id: id.into() },
-                            now: crate::agent_host::now_ms() as f64,
-                            id: Default::default(),
-                        },
-                    )
-                    .with_document(p.snapshot.doc_id),
-                ))
-            }
             Some("write") if action["id"] == "shortcuts.preset" => {
                 let options = &self.native.facts["shortcuts"]["presets"];
                 if !options
@@ -1093,6 +1072,18 @@ impl Backend {
                     .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            Some("write") if action["id"] == crate::part_organizer::SETTING => {
+                let choice = action["value"].as_str()
+                    .filter(|value| crate::part_organizer::valid_choice(value))
+                    .ok_or("Choose a model for organizing 3D parts")?;
+                Ok(NativeCommand::State(pm_kernel::state::StateTransaction {
+                    expected_revision: Some(self.kernel.state().revision),
+                    ops: vec![pm_kernel::state::StateOp::Setting {
+                        key: crate::part_organizer::SETTING.into(),
+                        value: Some(pm_model::Value::String(choice.into())),
+                    }],
+                }))
+            }
             Some("write") if action["id"] == "speech.onImport" => {
                 let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
                 let on = action["value"]
@@ -1172,23 +1163,6 @@ impl Backend {
             }
             Some("write") => {
                 let value = &action["value"];
-                if action["id"] == "memory.enabled" {
-                    let enabled = value
-                        .as_bool()
-                        .ok_or("Project memory access must be on or off")?;
-                    let p = self.published().ok_or("No open project")?;
-                    let root = p.snapshot.root().ok_or("Project closed")?;
-                    return Ok(NativeCommand::Kernel(
-                        Request::new(
-                            self.caller,
-                            pm_kernel::MemoryCall::SetEnabled {
-                                expected: root.get("memoryEnabled").map(pm_model::Node::to_value),
-                                enabled,
-                            },
-                        )
-                        .with_document(p.snapshot.doc_id),
-                    ));
-                }
                 let mut patch = CompPatch::default();
                 match action["id"].as_str() {
                     Some("project.name") => {
@@ -1411,6 +1385,10 @@ impl Backend {
                     "providers.claude.cancel" => accounts.cancel(Provider::Claude),
                     "providers.openai.open-sign-in" => accounts.open_sign_in(Provider::Chatgpt)?,
                     "providers.claude.open-sign-in" => accounts.open_sign_in(Provider::Claude)?,
+                    // The app's native sheet takes the code.
+                    "providers.claude.enter-code" => {
+                        self.native.platform.push(("command".into(), json!({"name": "signInCode.claude"})));
+                    }
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {
@@ -1444,6 +1422,46 @@ impl Backend {
                 self.native.platform.push((
                     "command".into(),
                     json!({"name": format!("extensionReload.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // History (its versions, read by the app when the page opens)
+            // and Restore… (the app asks first) are the app's.
+            Some("extension.history") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionHistory.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // Allow… (it waits on the person's OK): the app asks first.
+            Some("extension.allow") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionAllow.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("extension.restore") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                let version = action["version"]
+                    .as_str()
+                    .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or("Extension version")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionRestore.{version}.{id}")}),
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }

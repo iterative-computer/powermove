@@ -371,6 +371,12 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
+    /// The agent overwrites the showing toast offers to undo, and that toast:
+    /// another one lands in the same toast while it is still up.
+    agent_overwrites: (
+        Option<Entity<crate::action_toast::ToastView>>,
+        Vec<pm_mcp::overwrite::Overwrite>,
+    ),
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -466,6 +472,9 @@ pub struct Controller {
         Option<crate::media_import::ExtensionImport>,
     )>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Extension imports done, each answered with its asset once the media
+    /// catalog holds it (`answer_cataloged_imports`).
+    pub(crate) import_answers: Vec<(u64, String)>,
     /// Settings › Shortcuts: the row whose next key is being taken, the
     /// state revision and keymap value this window's keys follow, and the
     /// page as last built (`stamp` changes with it).
@@ -852,11 +861,11 @@ impl pm_shell::integration::Integration for Bridge {
             .owns_panel(&self.native_panel_id(id, cx))
     }
     fn panel_focused(&self, id: &str, focused: bool, cx: &mut App) {
-        if focused && id != "agent" {
-            let v = self.0.read(cx);
-            if let Some(runtime) = &v.builtins.runtime {
-                runtime.set_agent_focus(serde_json::json!({"panelId":id,"projectId":v.session.as_ref().map(|s| &s.project),"windowId":v.window_key}));
-            }
+        if focused
+            && id != "agent"
+            && let Some(runtime) = &self.0.read(cx).builtins.runtime
+        {
+            runtime.set_agent_panel(id);
         }
         if id != "timeline" {
             return;
@@ -1229,6 +1238,7 @@ impl Controller {
             (v.guides, "viewer.guides"),
             (v.rulers, "viewer.rulers"),
             (v.grid, "viewer.grid"),
+            (crate::comments::shown(), "viewer.comments"),
         ] {
             if shown {
                 on.insert(command.to_owned());
@@ -1903,6 +1913,7 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
+            agent_overwrites: (None, Vec::new()),
             path: None,
             recent: vec![],
             frame_facts: Default::default(),
@@ -1957,6 +1968,7 @@ impl Controller {
             close_after_save: None,
             imports: Default::default(),
             importing: None,
+            import_answers: Vec::new(),
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
@@ -2331,6 +2343,11 @@ impl Controller {
         let _span = crate::diag::span("refresh");
         let Some(session) = &self.session else {
             self.linked_sync = Default::default();
+            // A Settings window this window owns lists what the profile now
+            // says, whichever window (the Store, another project) changed it.
+            if force_panels && self.builtins.settings_chrome.is_some() {
+                self.update_builtins(cx);
+            }
             cx.notify();
             return;
         };
@@ -2578,8 +2595,16 @@ impl Controller {
         self.builtins.natives.published.replace(Some(p.clone()));
         let shape = (self.duration(), self.work_area());
         if let Some(previous) = &self.published {
+            // A project arriving (opening, or another project's publication
+            // before this one) brings its agent-made panels in built: only
+            // an edit to them while it shows plays the dot build (owner,
+            // 2026-12-20: the dither on opening a project is annoying).
+            let arriving = self.opening
+                || self.settling.is_some()
+                || previous.snapshot.doc_id != p.snapshot.doc_id;
+            let before = if arriving { &p.workspace } else { &previous.workspace };
             self.workspace_json
-                .follow(&mut self.panel_builds, &previous.workspace, &p.workspace);
+                .follow(&mut self.panel_builds, before, &p.workspace);
         }
         let selection_changed = previous
             .as_ref()
@@ -2668,6 +2693,9 @@ impl Controller {
         }
         if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));
+        }
+        if !view_only {
+            self.refresh_comments(cx);
         }
         if !view_only {
             self.update_disabled();
@@ -3180,6 +3208,59 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         self.run_layer_plan_with_svg(plan, revision, None, cx);
+    }
+
+    /// Tells the person a held agent write replaced values they changed while
+    /// it waited, with Undo to put theirs back.
+    fn show_overwrite_toast(
+        &mut self,
+        project: String,
+        overwrites: Vec<pm_mcp::overwrite::Overwrite>,
+        cx: &mut Context<Self>,
+    ) {
+        let (shown, all) = &mut self.agent_overwrites;
+        let still_up = shown.as_ref().is_some_and(|toast| {
+            self.action_toast.as_ref() == Some(toast) && toast.read(cx).live()
+        });
+        if !still_up {
+            all.clear();
+        }
+        all.extend(overwrites);
+        let all = all.clone();
+        let message = pm_mcp::overwrite::Overwrite::message(&all);
+        let kernel = self.kernel.clone();
+        let toast = cx.new(|cx| {
+            crate::action_toast::ToastView::new(
+                message,
+                move |cx| {
+                    let Some(publication) = kernel.published(&project) else {
+                        return;
+                    };
+                    let ops = pm_mcp::overwrite::Overwrite::restore(&all, &publication.snapshot);
+                    if ops.is_empty() {
+                        return;
+                    }
+                    let request = pm_kernel::Request::new(
+                        pm_kernel::Caller::native(),
+                        pm_kernel::Call::Transact {
+                            label: Some("Undo Agent Change".into()),
+                            body: pm_kernel::WriteBody::Ops(ops),
+                            expected_revision: Some(publication.revision()),
+                        },
+                    )
+                    .with_document(publication.snapshot.doc_id);
+                    let pending = kernel.call(&project, request);
+                    cx.spawn(async move |_| {
+                        let _ = pending.await;
+                    })
+                    .detach();
+                },
+                cx,
+            )
+        });
+        self.agent_overwrites.0 = Some(toast.clone());
+        self.action_toast = Some(toast);
+        cx.notify();
     }
 
     pub(crate) fn run_layer_plan_with_svg(
@@ -4481,7 +4562,6 @@ impl Controller {
         self.composition_views.clear();
         self.rows.clear();
         self.keyframes = 0;
-        self.end_region_pick();
         self.session = Some(session);
         self.poster_once_open(cx);
         self.media_refresh.reset();
@@ -4674,6 +4754,14 @@ impl Controller {
                 if let Some(timeline) = &self.builtins.timeline {
                     timeline.update(cx, |t, cx| t.agent_presence(events, cx));
                 }
+            }
+            let mut overwrites = self.mcp.take_overwrites(&session.project);
+            // One from before the project was reopened has nothing to undo.
+            let open = self.kernel.published(&session.project);
+            overwrites.retain(|o| open.as_ref().is_some_and(|p| p.snapshot.doc_id == o.document));
+            if !overwrites.is_empty() {
+                let project = session.project.clone();
+                self.show_overwrite_toast(project, overwrites, cx);
             }
         }
         if self.opening || self.close_pending {
@@ -5270,7 +5358,7 @@ impl Controller {
             return true;
         }
         if let Some(id) = cmd.name.strip_prefix("dismissAgentPicker:").and_then(|id| id.parse().ok()) {
-            self.dismiss_agent_picker(id);
+            self.dismiss_agent_picker(id, cx);
             return true;
         }
         if let Some(id) = cmd.name.strip_prefix("dismissFontPicker:").and_then(|id| id.parse().ok()) {
@@ -5278,7 +5366,7 @@ impl Controller {
             return true;
         }
         if let Some(index) = cmd.name.strip_prefix("agentPick:") {
-            self.agent_picked(index);
+            self.agent_picked(index, cx);
             return true;
         }
         if let Some(index) = cmd.name.strip_prefix("agentPickDelete:") {
@@ -5328,27 +5416,31 @@ impl Controller {
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {
-                let Some(id) = cmd
+                let ids: Vec<String> = cmd
                     .args
                     .first()
                     .and_then(|v| v.as_array())
-                    .and_then(|v| v.first())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                // The layer clicked, or (a caller that names none) the first.
+                let Some(layer) = cmd
+                    .args
+                    .get(1)
                     .and_then(|v| v.as_str())
+                    .or_else(|| ids.first().map(String::as_str))
                 else {
                     return false;
                 };
                 let Some(published) = self.published.as_ref() else {
                     return false;
                 };
-                let rows = crate::layer_commands::layer_menu(published, id, self.time(), crate::layer_commands::can_paste());
-                let items = rows
-                    .iter()
-                    .find(|row| row["label"] == "Parent")
-                    .and_then(|row| row["children"].as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let items = crate::layer_commands::link_menu(published, layer, &ids);
+                if items.is_empty() {
+                    return false;
+                }
                 let choices = items.clone();
-                let ids = cmd.args.first().cloned().unwrap_or_default();
                 let host = self.host.clone();
                 crate::v4_native::menu(
                     window,
@@ -5438,6 +5530,10 @@ impl Controller {
             }
             self.host.borrow().set_shape_variant(&self.shape_variant);
         }
+        if cmd.name.starts_with("comment.") {
+            let id = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned);
+            return self.comment_command(&cmd.name, id, cx);
+        }
         if cmd.name.starts_with("tool") && cmd.name.len() > 4 {
             if self.tool != cmd.name {
                 crate::telemetry::tool_selected(&cmd.name);
@@ -5453,6 +5549,10 @@ impl Controller {
             // The vector tools show the selection's paths.
             if let Some(gizmos) = self.builtins.gizmos.clone() {
                 gizmos.update(cx, |g, cx| g.refresh(cx));
+            }
+            // The Comment tool shows every open thread.
+            if let Some(comments) = self.builtins.comments.clone() {
+                cx.defer(move |cx| comments.update(cx, |c, cx| c.tool_changed(cx)));
             }
             self.sync_tool_state_to_ui(cx);
             return false;
@@ -5555,6 +5655,11 @@ impl Controller {
             }
         }
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
+            return true;
+        }
+        // Escape with no comment open puts the Comment tool down.
+        if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.tool == "toolComment" {
+            self.host.borrow().send_command("toolSelect", vec![]);
             return true;
         }
         // View ▸ 3D ▸ Frame and the viewer bar's Frame: Free View fits the
@@ -6776,7 +6881,6 @@ pub(crate) fn close_tab_target(page: bool, project: bool, tabs: bool, editors: u
 impl Drop for Controller {
     fn drop(&mut self) {
         crate::diag::EDITORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        self.end_region_pick();
         if let Some(v) = &self.viewer {
             v.retire();
         }

@@ -263,3 +263,167 @@ pub fn open(
     })
     .detach();
 }
+
+const CODE_NOTE: &str = "If your browser shows a code, copy all of it and paste it here.";
+/// Room kept under the field for what Claude Code may say about a code.
+const CODE_NOTE_ROOM: &str = "That doesn’t look like the full code. Copy all of it, including the # in the middle.";
+/// A sign-in its code ended, in the sheet's room: Claude Code's first
+/// sentence, and what to do (Settings keeps the rest).
+fn code_ended(detail: &str) -> String {
+    let why = detail.split_once("finish: ").map_or(detail, |(_, why)| why);
+    let first = why.split(". ").next().unwrap_or(why).trim_end_matches('.');
+    format!("{first}. Sign in again to get a new code.")
+}
+
+#[derive(Default)]
+struct CodeSheet(Option<OpenSheet>);
+impl Global for CodeSheet {}
+
+/// Opens "Enter Your Claude Code" for the sign-in waiting on the browser. It
+/// stays up while Claude checks the code, says what was wrong with one, and
+/// closes once signed in, however that happened (the browser may come back
+/// on its own meanwhile).
+pub fn open_code(
+    window: Retained<NSWindow>,
+    accounts: Arc<pm_agents::account::Accounts>,
+    cx: &mut App,
+) {
+    use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
+    use pm_agents::{
+        Provider,
+        account::{CodeEntry, State},
+    };
+    if cx.try_global::<CodeSheet>().is_some_and(|s| s.0.is_some())
+        || accounts.status(Provider::Claude).code.is_none()
+    {
+        return;
+    }
+    let mut code = Field::new("code", "Code", NativePiece::TextField, vec![String::new()]);
+    code.secure = true;
+    code.placeholder = Some("Paste the code");
+    code.description = Some(CODE_NOTE_ROOM.into());
+    let mut surface = Surface::sheet(
+        DialogId("sign-in-code".into()),
+        WindowId("settings".into()),
+        "Enter the Code from Claude",
+        vec![code],
+        "Sign In",
+    );
+    surface.buttons = vec![Button::cancel(false), Button::action("Sign In")];
+    let tokens = pm_shell::tokens();
+    let (muted, danger) = (tokens.colors.muted, tokens.colors.danger);
+    let open = OpenSheet::present(from_surface(&surface, &tokens), &window, Some("code"));
+    open.describe("code", CODE_NOTE, muted);
+    open.enable("apply", false);
+    let actions = open.actions.clone();
+    cx.set_global(CodeSheet(Some(open)));
+    // What the sheet shows follows the sign-in, not the button.
+    let follow = accounts.clone();
+    let submitted = std::rc::Rc::new(std::cell::Cell::new(false));
+    let sent = submitted.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut shown = Some(CodeEntry::Ready);
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let status = follow.status(Provider::Claude);
+            // Between the code and who it signed in, Powermove asks who.
+            if status.state == State::Checking {
+                continue;
+            }
+            let done = cx.update(|cx| {
+                let sheet = cx.global_mut::<CodeSheet>();
+                let Some(open) = &sheet.0 else { return true };
+                match &status.code {
+                    Some(code) => {
+                        if shown.as_ref() != Some(code) {
+                            match code {
+                                CodeEntry::Ready => {}
+                                CodeEntry::Checking => {
+                                    open.describe("code", "Checking the code…", muted);
+                                    open.enable("apply", false);
+                                }
+                                CodeEntry::Refused(why) => {
+                                    open.describe("code", why, danger);
+                                    open.enable("apply", !open.text("code").trim().is_empty());
+                                }
+                            }
+                            shown = Some(code.clone());
+                        }
+                        false
+                    }
+                    // The code ended the sign-in: say why here, where it was
+                    // entered. Any other end (signed in, cancelled) closes.
+                    None => {
+                        let refused = sent.get() && status.state != State::Connected;
+                        if let (true, Some(why)) = (refused, &status.detail) {
+                            open.describe("code", &code_ended(why), danger);
+                            open.enable("apply", false);
+                        } else if let Some(open) = sheet.0.take() {
+                            open.close();
+                        }
+                        true
+                    }
+                }
+            });
+            if done {
+                break;
+            }
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Ok(action) = actions.recv().await {
+            let done = cx.update(|cx| {
+                let sheet = cx.global_mut::<CodeSheet>();
+                let Some(open) = &sheet.0 else { return true };
+                match action.as_str() {
+                    "changed:code" => {
+                        let takes = matches!(
+                            accounts.status(Provider::Claude).code,
+                            Some(CodeEntry::Ready | CodeEntry::Refused(_))
+                        );
+                        open.enable("apply", takes && !open.text("code").trim().is_empty());
+                        false
+                    }
+                    "apply" => {
+                        match accounts.submit_sign_in_code(Provider::Claude, &open.text("code")) {
+                            Ok(()) => submitted.set(true),
+                            Err(why) => open.describe("code", &why, danger),
+                        }
+                        false
+                    }
+                    "cancel" => {
+                        if let Some(open) = sheet.0.take() {
+                            open.close();
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if done {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_code_that_ended_the_sign_in_reads_short_in_the_sheet() {
+        assert_eq!(
+            super::code_ended(
+                "Claude sign-in didn’t finish: That code wasn't accepted. It may be incomplete, expired, already used, or from an earlier sign-in attempt. Sign in again to get a new code."
+            ),
+            "That code wasn't accepted. Sign in again to get a new code."
+        );
+        assert_eq!(
+            super::code_ended("Claude sign-in timed out. Try again."),
+            "Claude sign-in timed out. Sign in again to get a new code."
+        );
+    }
+}

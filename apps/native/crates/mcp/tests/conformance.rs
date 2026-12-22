@@ -107,8 +107,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
                 "content":{"shape":"rect","w":600,"h":140}},
             {"type":"add_layer","id":"title","name":"Title text","layerType":"text","duration":5,
                 "content":{"text":"Opening title"}},
-            {"type":"group_layers","targets":["plate","title"],"name":"Headline"},
-            {"type":"add_marker","time":0,"name":"Title appears"}
+            {"type":"group_layers","targets":["plate","title"],"name":"Headline"}
         ]}),
     );
     tool("finish_session", json!({"commit":true}));
@@ -131,7 +130,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
         assert_eq!(layer["type"], kind);
         assert_eq!(layer["group"], group["id"]);
     }
-    assert_eq!(state["markers"][0]["name"], "Title appears");
+    assert!(state.get("markers").is_none());
     tool("finish_session", json!({"commit":true}));
 }
 
@@ -188,7 +187,7 @@ fn all_schemas_equal_executed_tag_source() {
         "{}",
         String::from_utf8_lossy(&current.stderr)
     );
-    assert_eq!(catalog::tools().len(), 68);
+    assert_eq!(catalog::tools().len(), 67);
     assert_eq!(
         catalog::legacy_catalog()["tools"].as_array().unwrap().len(),
         67
@@ -310,6 +309,9 @@ fn source_bodies_match_state_and_timeline_pages() {
             // a read names the open composition.
             assert_eq!(actual["composition"]["id"], project["compId"]);
             assert_eq!(actual["composition"]["name"], project["compName"]);
+            // The legacy reference still returns the retired agent notes index.
+            assert!(actual.get("memory").is_none());
+            expected.as_object_mut().unwrap().remove("memory");
             expected["composition"]["id"] = project["compId"].clone();
             expected["composition"]["name"] = project["compName"].clone();
             let operations = expected["availableOperations"].as_array_mut().unwrap();
@@ -1063,8 +1065,6 @@ fn legacy_command_result_bodies_match_tag_source() {
     let commands = json!([
         {"type":"set_layer","target":"L-a","patch":{"visible":false,"name":"Renamed fixture"}},
         {"type":"set_composition","patch":{"name":"Renamed composition","width":1280}},
-        {"type":"add_marker","id":"marker-fixture","time":1.25,"name":"Cue"},
-        {"type":"remove_marker","index":0},
         {"type":"create_section","section":{"id":"section-fixture","layers":[]}},
         {"type":"update_section","sectionId":"section-fixture","layers":[{"id":"Saved-layer","type":"solid"}],"at":1000,"version":{"id":"SV-fixture"}}
     ]);
@@ -1366,7 +1366,7 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
             .is_err()
     );
     for result in [
-        s.call("project_memory", json!({"action":"read"})),
+        s.call("get_project_state", json!({})),
         s.call("finish_session", json!({"commit":true})),
     ] {
         assert_eq!(result["isError"], true);
@@ -1433,21 +1433,21 @@ fn served_catalog_output_is_pinned_for_every_client_kind() {
         "app_permits": app_permits,
         "inspection_permits": insp_permits,
     });
+    let hash = |value: Vec<u8>| pm_model::hash::sha256_hex(&value);
+    // Together, so one run shows every value a catalog change moves.
     assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(catalog::catalog()).unwrap()),
-        "7d57ba4bd4d1999f6ac99a8afc1309763ab484ea140986e89ee9b38a5f0a0169"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&catalog::served_tools()).unwrap()),
-        "3597c81c21701f99c4023ad62a72a9384e43871b01bb39ae7273fae9b8d527f7"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&agent_list).unwrap()),
-        "682ac42bd6a3de6d65f036b747f620e2c90dd598a0a3efb3a9e5f628e3a5b5c0"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&bundle).unwrap()),
-        "deba29e0dbe5388ff9648886bec2fc6eaea694fda19a9cbcc27ae3e6e4e2b392"
+        [
+            hash(serde_json::to_vec(catalog::catalog()).unwrap()),
+            hash(serde_json::to_vec(&catalog::served_tools()).unwrap()),
+            hash(serde_json::to_vec(&agent_list).unwrap()),
+            hash(serde_json::to_vec(&bundle).unwrap()),
+        ],
+        [
+            "dc4d465f519ffa9f4b754ad43e52d1af8d8b5d30d3b8990ffb9c8137756f7fd3",
+            "725b1d7263468db9eb8e18a983c2f6ab5f08f99d2e6273a43a325c8b73b509b2",
+            "75b916907ec46f31f31c36863bd602d0ed70346e50eb2ab3c45040af4df655d4",
+            "297f3273d64c8a8663168921e110761a27bb1e39d7178fb4f618584a999359ce",
+        ]
     );
 }
 

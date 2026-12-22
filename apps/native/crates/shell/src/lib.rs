@@ -67,7 +67,6 @@ pub mod glass_bar;
 pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]
-pub mod region_pick;
 #[cfg(target_os = "macos")]
 pub mod window_capture;
 pub mod settings_window;
@@ -111,7 +110,7 @@ pub use macos::{capture_app, smoke};
 #[doc(hidden)]
 pub use native::{
     ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
-    probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
+    glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 #[cfg(target_os = "macos")]
 pub use native::{
@@ -119,7 +118,7 @@ pub use native::{
     live_window_ids, opens_in_place, project_menu_entries,
     ADD, Command, ExportActivity, FlowchartRow, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
     check_view3d, document_subtitle, flush_typing, history_titles, popover_frame, request_close, resize_from_top,
-    send_menu_command, system_accent, viewer_slot, viewer_window, window_backdrop,
+    send_menu_command, system_accent, viewer_slot, viewer_window, window_backdrop, settings_family_chrome,
     zoom_limit,
 };
 

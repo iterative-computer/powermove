@@ -82,6 +82,10 @@ impl Settings {
 pub struct Session {
     pub draft: Draft,
     pub(crate) composer_epoch: u64,
+    /// Rises each time words are put in the draft for the person (a menu's
+    /// choice, their last message, an agent's prompt): an open composer
+    /// takes them even while it is being typed in.
+    pub(crate) draft_put: u64,
     queued_messages: VecDeque<String>,
     /// The queued message whose words are in the composer for an edit: it
     /// keeps its place in the queue and holds the queue until it is saved.
@@ -217,6 +221,7 @@ impl Session {
         let mut s = Self {
             draft: restored_draft,
             composer_epoch: 0,
+            draft_put: 0,
             queued_messages,
             editing: None,
             conversation,
@@ -370,7 +375,12 @@ impl Session {
                 Some(json!({
                     "id": id,
                     "text": row.value["text"].as_str().unwrap_or_default(),
-                    "attachments": row.value["attachments"].as_array().map_or(0, Vec::len),
+                    "attachments": row.value["attachments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(crate::v4::attachment_card)
+                        .collect::<Vec<_>>(),
                     "editing": self.editing.as_deref() == Some(id.as_str()),
                 }))
             })
@@ -597,8 +607,6 @@ pub enum EffectKind {
 pub enum SettingsPage {
     Providers,
     Account,
-    /// Settings › Project, at the project's memory notes.
-    Memory,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellAction {
@@ -785,8 +793,8 @@ impl Panel {
         s.slash.changed();
         Ok(&mut s.draft)
     }
-    /// Replaces a thread's composer draft from the host (without sending) and
-    /// advances `composer_epoch` so the open composer view adopts the new text.
+    /// Replaces a thread's composer draft from the host (without sending); the
+    /// open composer view adopts the new text.
     pub fn set_draft_text(&mut self, id: &str, text: &str, now: u64) -> Result<()> {
         let s = self
             .sessions
@@ -798,6 +806,7 @@ impl Panel {
         s.slash.changed();
         s.draft.set_text(text, now)?;
         s.composer_epoch += 1;
+        s.draft_put += 1;
         Ok(())
     }
     pub(crate) fn session_mut(&mut self, id: &str) -> Result<&mut Session> {
@@ -2862,7 +2871,7 @@ impl Panel {
     pub fn inspect(&self, thread: &str) -> Result<Value> {
         let s = self.session(thread)?;
         Ok(
-            json!({"projectId":self.project,"threadId":thread,"phase":format!("{:?}",s.phase).to_lowercase(),"runId":s.run.as_ref().map(|r|&r.id),"messageCount":s.conversation.len(),"liveRowCount":s.trace.rows.len(),"backgroundRuns":self.background_runs(),"sendable":s.draft.sendable(),"composerDisabled":s.composer_disabled(),"applying":s.applying,"archiving":s.archiving,"stopError":s.stop_error,"saveError":self.save_error,"attachments":s.draft.attachments().map(|a|json!({"id":a.id(),"name":a.name(),"type":a.record()["type"],"payloadAvailable":a.payload_available(),"thumbnail":a.record()["thumbnail"],"duration":a.record()["duration"],"screenPick":a.record()["screenPick"],"caption":a.record()["caption"]})).collect::<Vec<_>>()}),
+            json!({"projectId":self.project,"threadId":thread,"phase":format!("{:?}",s.phase).to_lowercase(),"runId":s.run.as_ref().map(|r|&r.id),"messageCount":s.conversation.len(),"liveRowCount":s.trace.rows.len(),"backgroundRuns":self.background_runs(),"sendable":s.draft.sendable(),"composerDisabled":s.composer_disabled(),"applying":s.applying,"archiving":s.archiving,"stopError":s.stop_error,"saveError":self.save_error,"attachments":s.draft.attachments().map(|a|json!({"id":a.id(),"name":a.name(),"type":a.record()["type"],"payloadAvailable":a.payload_available(),"thumbnail":a.record()["thumbnail"],"duration":a.record()["duration"],"screenPick":a.record()["screenPick"],"caption":a.record()["caption"],"width":a.record()["width"],"height":a.record()["height"]})).collect::<Vec<_>>()}),
         )
     }
     /// Source: spatial.ts:710–727, threads.ts:100–108. An old asynchronous title

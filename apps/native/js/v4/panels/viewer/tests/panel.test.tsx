@@ -49,6 +49,7 @@ const canvas = (selected = "2 layers") => [
   `Group "Viewer" = "Launch Film, 54 percent, Half resolution, ${selected} selected"`,
   'GenericContainer "Extension overlays"',
   'GenericContainer "Transform gizmos"',
+  'GenericContainer "Comments"',
 ];
 
 test("a docked composition: time, transport, the three pop-ups, then the picture", () => {

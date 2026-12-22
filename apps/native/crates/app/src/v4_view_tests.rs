@@ -249,6 +249,41 @@ fn press_drag_release_stays_on_the_captured_node_outside_its_bounds(cx: &mut Tes
     assert_eq!(log[1].2.buttons, Some(1));
     assert_eq!(log[2].2.buttons, Some(0));
 }
+/// A Project panel item released on a file target reaches it only where the
+/// target asks for media (`dropMedia`), and says that is what it is.
+#[gpui::test]
+fn a_project_item_drops_only_on_a_target_that_takes_media(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":100,"height":80}}), &[]);
+    for (id, name, media) in [(2, "files", false), (3, "media", true)] {
+        ops.extend(node_ops(
+            id,
+            1,
+            "div",
+            json!({"id":name,"data-pm-drop":"files","metadata":{"dropMedia":media},"style":{"width":60,"height":20}}),
+            &["drop"],
+        ));
+    }
+    let (view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    for target in ["files", "media"] {
+        let at = bounds(&mut vcx, target).center();
+        vcx.update(|_, cx| {
+            let drag = crate::v4_view::PanelDrag::of(pm_builtins::PROJECT_PANEL, "clip.mov", None);
+            let image = cx.new(|_| drag.clone());
+            cx.start_drag(gpui::AnyDrag::new(drag, image));
+        });
+        vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    let log = view.update(&mut vcx, |v, _| std::mem::take(&mut v.log));
+    let drops: Vec<_> = log.iter().filter(|(_, event, _)| event == "drop").collect();
+    assert_eq!(drops.len(), 1, "{log:?}");
+    assert_eq!(drops[0].0, 3);
+    assert_eq!(drops[0].2.drag.as_ref().unwrap().types, ["app.powermove.media"]);
+}
 /// A reloaded extension or a swapped fork reuses node ids under a new
 /// generation: nothing bound to the old tree (here a pointer capture) carries over.
 #[gpui::test]
@@ -1731,6 +1766,46 @@ fn a_side_panel_taller_than_its_body_gives_the_body_something_to_scroll(cx: &mut
         }
     }
 }
+/// An extension's panel docked in a side column is as tall as its content,
+/// as a built-in's is, so the dock's body scrolls to its last button: its
+/// inset never shrinks to the slot it was first given.
+#[gpui::test]
+fn a_docked_extension_panel_gives_its_body_something_to_scroll(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"display":"flex","flexDirection":"column"}}), &[]);
+    ops.extend(node_ops(2, 1, "div", json!({"style":{"height":300,"flexShrink":0}}), &[]));
+    ops.extend(node_ops(3, 1, "div", json!({"style":{"height":20,"flexShrink":0}}), &[]));
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let first = synthetic(&rig, ops);
+    let scroll = gpui::ScrollHandle::new();
+    let handle = scroll.clone();
+    let (_, mut vcx) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| {
+            let mut v = SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx);
+            v.grows = true;
+            v.inset_body = true;
+            v
+        });
+        ScrollingBody {
+            view,
+            scroll: handle,
+        }
+    });
+    vcx.simulate_resize(size(px(400.), px(300.)));
+    for _ in 0..3 {
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+    }
+    vcx.run_until_parked();
+    let inset = tokens().metrics.inset;
+    let reach = f32::from(scroll.max_offset().y);
+    assert!(
+        reach >= 320. + inset - 60. - 0.5,
+        "the body reaches the last row: {reach}"
+    );
+}
 /// S3: a real panel and its real V8 worker under the production gate.
 #[gpui::test]
 fn playback_never_reaches_a_panel_between_its_start_and_end(cx: &mut TestAppContext) {
@@ -2704,6 +2779,50 @@ fn a_header_alone_in_its_row_takes_the_rows_width(cx: &mut TestAppContext) {
     let pop = bounds(&mut vcx, "pop");
     assert!(pop.right() > px(590.), "the trailing pop-up stands at the row's end: {pop:?}");
 }
+/// Beside a stack's tabs a header is as wide as its tools: the shell reads
+/// that width to know whether they fit there.
+#[gpui::test]
+fn a_header_beside_tabs_is_as_wide_as_its_tools(cx: &mut TestAppContext) {
+    struct Row(
+        Entity<crate::v4_view::HeaderView>,
+        #[allow(dead_code)] Entity<SurfaceView>,
+        std::rc::Rc<std::cell::Cell<f32>>,
+    );
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let width = self.2.clone();
+            let header = div().flex().flex_none().h_full().child(self.0.clone());
+            let tools = div().flex_none().child(div().flex_none().h(px(38.)).flex().child(header));
+            div().w(px(600.)).h(px(40.)).flex().child(div().flex_1()).child(
+                tools.on_children_prepainted(move |tools, _, _| {
+                    width.set(f32::from(tools[0].size.width));
+                }),
+            )
+        }
+    }
+    let rig = rig("assets", 1);
+    let first = publication(&rig);
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let width = std::rc::Rc::new(std::cell::Cell::new(0.));
+    let measured = width.clone();
+    let (_row, mut vcx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx));
+        let header = cx.new(|cx| {
+            let mut header = crate::v4_view::HeaderView::new(view.clone(), cx);
+            header.set_tabbed(true, cx);
+            header
+        });
+        Row(header, view, measured)
+    });
+    vcx.simulate_resize(size(px(800.), px(200.)));
+    vcx.run_until_parked();
+    // The tools stand flush with both ends of the width the dock measures.
+    let first = bounds(&mut vcx, "media:view");
+    assert_eq!(first.origin.x, px(600. - width.get()));
+    assert!(width.get() > 90., "{}", width.get());
+}
+
 /// A side panel whose content grows or shrinks after it is shown (a grade
 /// block added in the Colour panel, a section expanded or collapsed): what a
 /// wheel reaches follows the content. The panel had been taller once (its
@@ -3929,6 +4048,8 @@ fn a_retheme_while_a_tree_compiles_shows_that_tree(cx: &mut TestAppContext) {
 struct Body {
     child: Entity<SurfaceView>,
     handle: gpui::ScrollHandle,
+    /// The panel's height: 400 scrolls the body (100 high), 100 fits it.
+    height: f32,
 }
 impl Render for Body {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3944,7 +4065,7 @@ impl Render for Body {
                 .child(
                     self.child
                         .clone()
-                        .cached(StyleRefinement::default().w(px(100.)).h(px(400.))),
+                        .cached(StyleRefinement::default().w(px(100.)).h(px(self.height))),
                 ),
         )
     }
@@ -3994,6 +4115,7 @@ fn a_panel_in_a_scrolling_body_draws_rows_past_its_view_only_while_scrolled(
         let body = cx.new(|_| Body {
             child,
             handle: Default::default(),
+            height: 400.,
         });
         BodyHolder { body }
     });
@@ -4014,12 +4136,14 @@ fn a_panel_in_a_scrolling_body_draws_rows_past_its_view_only_while_scrolled(
         vcx.run_until_parked();
     };
     let rendered = renders(&vcx);
+    // PM-710: only a panel that left rows out has more to build.
+    let left_out = view.read_with(&vcx, |v, _| v.culls());
     wheel(&mut vcx, -20.);
     assert!(layered(&vcx));
     assert_eq!(
         renders(&vcx),
-        rendered + 1,
-        "the first step draws past each edge"
+        rendered + usize::from(left_out),
+        "the first step draws past each edge, when rows were left out"
     );
     // The rows it brought in are measured over the next frames.
     for _ in 0..4 {
@@ -4042,12 +4166,282 @@ fn a_panel_in_a_scrolling_body_draws_rows_past_its_view_only_while_scrolled(
     view.update(&mut vcx, |_, cx| cx.notify());
     vcx.run_until_parked();
     assert!(!layered(&vcx));
-    // Scrolling again, then the pointer moves on: at rest at once.
+    // Scrolling again, then the pointer moves on: at rest at once (the
+    // listener comes with the draw past each edge), else at the rest.
     wheel(&mut vcx, 20.);
     assert!(layered(&vcx));
     vcx.simulate_mouse_move(point(px(60.), px(40.)), None, Modifiers::none());
     vcx.run_until_parked();
+    if !left_out {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        vcx.run_until_parked();
+    }
     assert!(!layered(&vcx), "a pointer move ends the scroll");
+}
+
+/// PM-710 review: a panel that left rows out draws them on its body's first
+/// wheel step (for the body's layer to record them), then replays.
+#[gpui::test]
+fn a_panel_that_left_rows_out_builds_them_on_the_first_wheel_step(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    // A header over the panel's own scroller: a wheel over the header moves
+    // only the body around the panel.
+    let column = json!({"display":"flex","flexDirection":"column","width":100});
+    let mut ops = node_ops(1, 0, "div", json!({ "style": column }), &[]);
+    ops.extend(node_ops(
+        2,
+        1,
+        "div",
+        json!({"id": "header", "style":{"width":100,"height":50,"flexShrink":0}}),
+        &[],
+    ));
+    let list =
+        json!({"display":"flex","flexDirection":"column","width":100,"height":350,"flexShrink":0});
+    ops.extend(node_ops(3, 1, "scroll", json!({ "style": list }), &[]));
+    for i in 0..40u64 {
+        ops.extend(node_ops(
+            4 + i,
+            3,
+            "div",
+            json!({"id": format!("row-{i}"), "style":{"width":100,"height":20,"flexShrink":0}}),
+            &[],
+        ));
+    }
+    let mut surface = synthetic(&rig, ops);
+    surface.panel = "inspector".into();
+    let runtime = rig.runtime.clone();
+    cx.executor().allow_parking();
+    let (root, vcx) = cx.add_window_view(|window, cx| {
+        let child = cx
+            .new(|cx| SurfaceView::new(runtime, surface, tokens(), Default::default(), window, cx));
+        let body = cx.new(|_| Body {
+            child,
+            handle: Default::default(),
+            height: 400.,
+        });
+        BodyHolder { body }
+    });
+    let mut vcx = vcx.clone();
+    vcx.run_until_parked();
+    let body = root.read_with(&vcx, |r, _| r.body.clone());
+    let view = body.read_with(&vcx, |b, _| b.child.clone());
+    // Laid out once, the panel culls on its next draw. Not more draws: a
+    // layer recorded three times in a row with no step rests (draws plainly).
+    for _ in 0..2 {
+        view.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+    }
+    let left_out = view.read_with(&vcx, |v, _| v.rows_left_out());
+    assert!(left_out > 0, "rows far below are left out");
+    let renders = |vcx: &VisualTestContext| view.read_with(vcx, |v, _| v.renders);
+    let rendered = renders(&vcx);
+    let list = view.read_with(&vcx, |v, _| v.scroll_offsets());
+    vcx.simulate_event(ScrollWheelEvent {
+        position: point(px(50.), px(20.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-10.))),
+        ..Default::default()
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(&vcx, |v, _| v.scroll_offsets()),
+        list,
+        "the body scrolled, not the panel's list"
+    );
+    assert!(
+        renders(&vcx) > rendered,
+        "the first step builds the rows past each edge"
+    );
+    assert!(
+        view.read_with(&vcx, |v, _| v.rows_left_out()) < left_out,
+        "rows it had left out are built again"
+    );
+}
+
+/// PM-732: a panel whose own list takes the wheel (Properties) knows it is
+/// being scrolled, so the list replays its steps as a layer; a hover the
+/// rows move under the still pointer draws the panel once, on the step that
+/// crosses a row, with no wash animating after it. The list stopped the
+/// wheel before the panel saw it, and each step drew Properties three times.
+#[gpui::test]
+fn a_panel_scrolled_by_its_own_list_replays_the_steps(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let column = json!({"display":"flex","flexDirection":"column","width":100});
+    let mut ops = node_ops(1, 0, "div", json!({ "style": column }), &[]);
+    let list =
+        json!({"display":"flex","flexDirection":"column","width":100,"height":90,"flexShrink":0});
+    ops.extend(node_ops(2, 1, "scroll", json!({ "style": list }), &[]));
+    // Rows that wash under the pointer (buttons) and hover groups.
+    for i in 0..40u64 {
+        let (kind, props, events): (_, _, &[&str]) = if i % 2 == 0 {
+            (
+                "button",
+                json!({"id": format!("row-{i}"), "role": "button",
+                "style":{"width":100,"height":20,"flexShrink":0}}),
+                &["click"],
+            )
+        } else {
+            (
+                "div",
+                json!({"id": format!("row-{i}"), "metadata": {"hoverGroup": true},
+                "style":{"width":100,"height":20,"flexShrink":0}}),
+                &[],
+            )
+        };
+        ops.extend(node_ops(3 + i, 2, kind, props, events));
+    }
+    let mut surface = synthetic(&rig, ops);
+    surface.panel = "inspector".into();
+    let runtime = rig.runtime.clone();
+    cx.executor().allow_parking();
+    let (root, vcx) = cx.add_window_view(|window, cx| {
+        let child = cx
+            .new(|cx| SurfaceView::new(runtime, surface, tokens(), Default::default(), window, cx));
+        // As Properties: the panel fits its body and scrolls in its list.
+        let body = cx.new(|_| Body {
+            child,
+            handle: Default::default(),
+            height: 100.,
+        });
+        BodyHolder { body }
+    });
+    let mut vcx = vcx.clone();
+    vcx.run_until_parked();
+    let body = root.read_with(&vcx, |r, _| r.body.clone());
+    let view = body.read_with(&vcx, |b, _| b.child.clone());
+    for _ in 0..2 {
+        view.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+    }
+    let at = point(px(50.), px(50.));
+    vcx.simulate_mouse_move(at, None, Modifiers::none());
+    vcx.run_until_parked();
+    // The wash under the pointer springs in (on the wall clock) and the rows
+    // are measured, a few a frame: frames until both rest.
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(16));
+        vcx.simulate_frame();
+    }
+    let renders = |vcx: &VisualTestContext| view.read_with(vcx, |v, _| v.renders);
+    let list = |vcx: &VisualTestContext| view.read_with(vcx, |v, _| v.scroll_offsets());
+    let wheel = |vcx: &mut VisualTestContext| {
+        vcx.simulate_event(ScrollWheelEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-5.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        for _ in 0..3 {
+            vcx.simulate_frame();
+        }
+    };
+    wheel(&mut vcx);
+    assert!(list(&vcx) > 0., "the panel's list took the step");
+    assert!(
+        view.read_with(&vcx, |v, _| v.scrolling()),
+        "the panel knows it is scrolled"
+    );
+    let hovered = |vcx: &VisualTestContext| view.read_with(vcx, |v, _| v.hovered_row_for_test());
+    let mut crossings = 0;
+    for step in 1..9 {
+        let (before, row, rendered) = (list(&vcx), hovered(&vcx), renders(&vcx));
+        wheel(&mut vcx);
+        assert!(list(&vcx) > before, "step {step} moved the list");
+        let crossed = hovered(&vcx) != row;
+        crossings += usize::from(crossed);
+        assert_eq!(
+            renders(&vcx),
+            rendered + usize::from(crossed),
+            "step {step}: replayed, or one draw where the hover crossed a row"
+        );
+    }
+    assert!(crossings >= 1, "the steps crossed a row");
+}
+
+/// PM-732 review, PM-710 on screen: a scroll moves the hover with the rows
+/// at once: one notch puts the next row under the still
+/// pointer, and once the steps rest (no input) the panel draws again with
+/// that row hovered. It kept the row the notch left until something else
+/// drew the panel.
+#[gpui::test]
+fn a_scroll_moves_the_hover_with_the_rows_at_once(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let column = json!({"display":"flex","flexDirection":"column","width":100});
+    let mut ops = node_ops(1, 0, "div", json!({ "style": column }), &[]);
+    let list =
+        json!({"display":"flex","flexDirection":"column","width":100,"height":90,"flexShrink":0});
+    ops.extend(node_ops(2, 1, "scroll", json!({ "style": list }), &[]));
+    for i in 0..40u64 {
+        ops.extend(node_ops(
+            3 + i,
+            2,
+            "div",
+            json!({"id": format!("row-{i}"), "metadata": {"hoverGroup": true},
+                "style":{"width":100,"height":20,"flexShrink":0}}),
+            &[],
+        ));
+    }
+    let mut surface = synthetic(&rig, ops);
+    surface.panel = "inspector".into();
+    let runtime = rig.runtime.clone();
+    cx.executor().allow_parking();
+    let (root, vcx) = cx.add_window_view(|window, cx| {
+        let child = cx
+            .new(|cx| SurfaceView::new(runtime, surface, tokens(), Default::default(), window, cx));
+        let body = cx.new(|_| Body {
+            child,
+            handle: Default::default(),
+            height: 100.,
+        });
+        BodyHolder { body }
+    });
+    let mut vcx = vcx.clone();
+    vcx.run_until_parked();
+    let body = root.read_with(&vcx, |r, _| r.body.clone());
+    let view = body.read_with(&vcx, |b, _| b.child.clone());
+    for _ in 0..2 {
+        view.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+    }
+    let at = point(px(50.), px(50.));
+    vcx.simulate_mouse_move(at, None, Modifiers::none());
+    vcx.run_until_parked();
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(16));
+        vcx.simulate_frame();
+    }
+    let hovered = |vcx: &VisualTestContext| view.read_with(vcx, |v, _| v.hovered_row_for_test());
+    assert_eq!(
+        hovered(&vcx).as_deref(),
+        Some("row-2"),
+        "the row under the pointer"
+    );
+    // One notch: the next row comes under the still pointer.
+    vcx.simulate_event(ScrollWheelEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+        ..Default::default()
+    });
+    vcx.run_until_parked();
+    vcx.simulate_frame();
+    assert!(view.read_with(&vcx, |v, _| v.scrolling()));
+    assert_eq!(
+        hovered(&vcx).as_deref(),
+        Some("row-3"),
+        "the row the notch moved under the pointer is hovered at once"
+    );
+    // No input: the steps rest, the hover where it is.
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    vcx.run_until_parked();
+    assert!(
+        !view.read_with(&vcx, |v, _| v.scrolling()),
+        "the scroll ended"
+    );
+    assert_eq!(hovered(&vcx).as_deref(), Some("row-3"));
 }
 
 /// PM-732: a list in a scroller of its own panel (`scrollOwner: "parent"`,
@@ -4234,6 +4628,45 @@ fn panel_layout_inputs_follow_the_published_tree() {
     assert!(after.native_subtrees.is_empty());
 }
 
+/// Hand run 2: `<text>Marked {count} clips</text>` arrives as one text node
+/// per piece. They draw as one run (not a line each), 0 included; a text
+/// holding anything but words keeps its children.
+#[test]
+fn words_around_a_value_are_one_run() {
+    let piece = |id: u64, parent: u64, words: &str| {
+        let mut ops = node_ops(id, parent, "text", json!({}), &[]);
+        ops.push(Op::SetText {
+            id,
+            text: words.into(),
+        });
+        ops
+    };
+    let mut ops = node_ops(1, 0, "div", json!({}), &[]);
+    ops.extend(node_ops(2, 1, "text", json!({"id":"marked"}), &[]));
+    ops.extend(piece(3, 2, "Marked "));
+    ops.extend(piece(4, 2, "0"));
+    ops.extend(piece(5, 2, " clips"));
+    ops.extend(node_ops(6, 1, "text", json!({"id":"mixed"}), &[]));
+    ops.extend(piece(7, 6, "Deleted "));
+    ops.extend(node_ops(8, 6, "div", json!({}), &[]));
+    let mut surface = Surface::default();
+    surface
+        .apply(Commit {
+            base_revision: 0,
+            ops,
+        })
+        .unwrap();
+    let table = crate::v4_compile::TokenTable::with_controls(tokens(), Default::default());
+    let prepared =
+        crate::v4_compile::Prepared::new_for_panel(Arc::new(surface), "inspector", &table);
+    let marked = prepared.node(2).unwrap();
+    assert_eq!(marked.text.as_deref(), Some("Marked 0 clips"));
+    assert!(marked.children.is_empty());
+    let mixed = prepared.node(6).unwrap();
+    assert_eq!(mixed.text, None);
+    assert_eq!(mixed.children, vec![7, 8]);
+}
+
 /// Where each text block of a transcript starts in its message's quoted text:
 /// controls hold no quotable words, `quoteText` stands for the drawn words,
 /// and a message inside a message is part of both.
@@ -4317,6 +4750,69 @@ fn quoted_blocks_are_placed_once_for_the_whole_tree() {
     assert!(other.quotes.block(2).is_none());
 }
 
+/// A time in a reply is pressed as a link is: the playhead is sent there,
+/// and words around it stay words to select.
+#[gpui::test]
+fn a_time_in_a_reply_sends_the_playhead_there(cx: &mut TestAppContext) {
+    let rig = rig("agent", 1);
+    let mut publication = publication(&rig);
+    let mut ops = node_ops(
+        1,
+        0,
+        "div",
+        json!({"id":"quote-source-reply","metadata":{"quoteSource":"thread:reply"}}),
+        &["select"],
+    );
+    ops.extend(node_ops(
+        2,
+        1,
+        "div",
+        json!({"id":"said","style":{"width":400},"metadata":{"quoteText":"0:12 is the cut",
+            "runs":[{"t":"0:12","at":true,"href":"timeline:0:12"},{"t":" is the cut"}]}}),
+        &[],
+    ));
+    // Another message beside it: a press belongs to the one it began on.
+    ops.extend(node_ops(
+        3,
+        0,
+        "div",
+        json!({"id":"quote-source-asked","metadata":{"quoteSource":"thread:asked"}}),
+        &["select"],
+    ));
+    ops.extend(node_ops(
+        4,
+        3,
+        "div",
+        json!({"metadata":{"quoteText":"Which cut?","runs":[{"t":"Which cut?","b":true}]}}),
+        &[],
+    ));
+    let mut surface = Surface::default();
+    surface.apply(Commit { base_revision: 0, ops }).unwrap();
+    publication.surface = Arc::new(surface);
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        SurfaceView::new(runtime, publication, tokens(), Default::default(), window, cx)
+    });
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let seen = sent.clone();
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, go: &crate::v4_view::GoTo, _| {
+            seen.borrow_mut().push(go.0.clone());
+        })
+    });
+    cx.simulate_resize(size(px(500.), px(300.)));
+    cx.run_until_parked();
+    let said = bounds(cx, "said");
+    let y = said.origin.y + said.size.height / 2.;
+    cx.simulate_click(point(said.origin.x + px(60.), y), Default::default());
+    cx.run_until_parked();
+    assert!(sent.borrow().is_empty(), "the words beside it");
+    cx.simulate_click(point(said.origin.x + px(8.), y), Default::default());
+    cx.run_until_parked();
+    assert_eq!(*sent.borrow(), ["0:12"]);
+}
+
 /// Each block used to walk the whole message on every redraw. Exercise
 /// real frames and leave a wide margin for slower debug builds.
 #[gpui::test]
@@ -4361,4 +4857,97 @@ fn a_long_reply_is_not_walked_again_for_every_block(cx: &mut TestAppContext) {
     });
     println!("a {BLOCKS}-block reply draws in {frame:?}");
     assert!(frame < Duration::from_secs(1), "a frame took {frame:?}");
+}
+
+#[gpui::test]
+fn in_place_publication_requests_no_extra_settle_frames(cx: &mut TestAppContext) {
+    let rig = rig("inspector", 1);
+    let make = |text: &str, generation: u64| {
+        let mut ops = node_ops(
+            1,
+            0,
+            "div",
+            json!({"style":{"display":"flex","flexDirection":"column"}}),
+            &[],
+        );
+        ops.extend(node_ops(2, 1, "text", json!({}), &[]));
+        ops.push(Op::SetText {
+            id: 2,
+            text: text.into(),
+        });
+        let mut pub_ = synthetic(&rig, ops);
+        pub_.generation = generation;
+        pub_
+    };
+    let (view, mut vcx) = window(cx, &rig, make("initial", 1), Default::default());
+    vcx.run_until_parked();
+    for _ in 0..8 {
+        if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+            break;
+        }
+        vcx.run_until_parked();
+    }
+    // In-place update with identical generation and no control/field changes
+    // must draw once and schedule zero extra settle animation frames.
+    let before_renders = view.read_with(&vcx, |v, _| v.renders);
+    view.update(&mut vcx, |v, cx| v.publish(make("updated", 1), cx));
+    settle(&mut vcx, |vcx| {
+        view.read_with(vcx, |v, _| !v.compiling())
+    });
+    vcx.run_until_parked();
+    assert!(view.read_with(&vcx, |v, _| v.renders) > before_renders);
+    assert_eq!(
+        vcx.update(|w, cx| w.simulate_next_frame(cx)),
+        0,
+        "in-place value publication must not request redundant settle frames"
+    );
+
+    // A realm generation restart still schedules settle frames.
+    view.update(&mut vcx, |v, cx| v.publish(make("restarted", 2), cx));
+    settle(&mut vcx, |vcx| {
+        view.read_with(vcx, |v, _| !v.compiling())
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|w, cx| w.simulate_next_frame(cx)) > 0,
+        "generation change must schedule a settle frame"
+    );
+}
+
+/// An extension's panel taller than the dock gives it scrolls inside its
+/// inset, so its last rows (a button under a long status line) are reached,
+/// never cut off.
+#[gpui::test]
+fn an_extension_panel_taller_than_its_dock_scrolls(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"display":"flex","flexDirection":"column"}}), &[]);
+    ops.extend(node_ops(2, 1, "div", json!({"style":{"height":500,"flexShrink":0}}), &[]));
+    ops.extend(node_ops(3, 1, "div", json!({"style":{"height":20,"flexShrink":0}}), &[]));
+    let first = synthetic(&rig, ops);
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let (_view, mut vcx) = cx.add_window_view(|window, cx| {
+        let mut v = SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx);
+        v.inset_body = true;
+        v
+    });
+    vcx.simulate_resize(size(px(300.), px(200.)));
+    vcx.run_until_parked();
+    let body = bounds(&mut vcx, "v4-extension-body");
+    assert!(body.bottom() <= px(200.), "the body stays in the panel: {body:?}");
+    let last = bounds(&mut vcx, "n3");
+    assert!(last.top() > body.bottom(), "the last row starts below the panel");
+    for _ in 0..4 {
+        vcx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    let last = bounds(&mut vcx, "n3");
+    assert!(last.bottom() <= body.bottom(), "wheeled to the end, it shows: {last:?} {body:?}");
 }

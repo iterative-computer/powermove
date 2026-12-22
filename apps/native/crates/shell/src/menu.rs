@@ -191,6 +191,7 @@ pub fn tools() -> Vec<Item> {
         ("Bend", "toolBend"),
         ("Cut Path", "toolCut"),
         ("Text", "toolText"),
+        ("Comment", "toolComment"),
     ]
     .iter()
     .map(|(l, c)| Item::registered(&keymap, l, c, json!([])))
@@ -633,7 +634,6 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 sep(),
                 r_args("Nudge Keyframes Earlier", "nudgeKeyframes", json!([-1])),
                 r_args("Nudge Keyframes Later", "nudgeKeyframes", json!([1])),
-                r("Add Marker", "timeline.addMarker"),
                 sep(),
                 r("Zoom In Timeline", "timeline.zoomIn"),
                 r("Zoom Out Timeline", "timeline.zoomOut"),
@@ -789,6 +789,7 @@ pub fn extras() -> Vec<(&'static str, Item)> {
         view("Toggle Viewer Snapping", "viewer.snapping"),
         view("Show Safe Areas", "viewer.safeAreas"),
         view("Show Guides", "viewer.guides"),
+        view("Show Comments", "viewer.comments"),
         view("Show RGB", "viewer.showRGB"),
         view("Show Red Channel", "viewer.showRed"),
         view("Show Green Channel", "viewer.showGreen"),

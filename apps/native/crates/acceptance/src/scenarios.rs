@@ -288,20 +288,6 @@ pub fn unavailable() -> Check {
         }
         let args = pending_arguments(&spec["inputSchema"])?;
         pm_mcp::catalog::validate(name, &args).map_err(|e| format!("{name}: {e}"))?;
-        if name == "project_memory" {
-            let before = f.document()?;
-            assert_eq!(f.call(name, args)?, json!({"memory":[],"total":0}));
-            // Reading is available; actor-owned writes are still an explicit blocker.
-            assert_eq!(f.document()?, before);
-            let error = tool_error(
-                &mut f.session,
-                name,
-                json!({"operation":"add","kind":"goal","text":"Synthetic goal"}),
-            )?;
-            assert_eq!(error["code"], "not_available_in_this_build");
-            assert_eq!(f.document()?, before);
-            continue;
-        }
         let error = tool_error(&mut f.session, name, args)?;
         assert_eq!(
             error["code"], "not_available_in_this_build",
@@ -370,19 +356,6 @@ pub fn work() -> Check {
     f.edit(json!([{"type":"set_composition","patch":{"workArea":[1.0,4.0]}}]))?;
     assert_eq!(f.document()?["work"], json!([1, 4]));
     f.verify_saved()?;
-    Ok(())
-}
-pub fn markers() -> Check {
-    let mut f = Fixture::new()?;
-    f.edit(json!([{"type":"add_marker","time":1.0,"name":"Synthetic beat"}]))?;
-    let marker = f.document()?["markers"][0].clone();
-    assert_eq!(marker["t"], 1);
-    assert!(marker["id"].is_string());
-    f.verify_saved()?;
-    f.edit(json!([{"type":"remove_marker","index":0}]))?;
-    assert_eq!(f.document()?["markers"], json!([]));
-    f.call("rollback_changes", json!({}))?;
-    assert_eq!(f.document()?["markers"], json!([]));
     Ok(())
 }
 pub fn strips() -> Check {

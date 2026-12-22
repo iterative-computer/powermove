@@ -175,7 +175,7 @@ pub fn compatibility(api: Option<u32>) -> Compatibility {
     match api {
         None => Compatibility::Unavailable,
         Some(1..=3) => Compatibility::SupportedLegacy,
-        Some(4) => Compatibility::NativeV4,
+        Some(crate::store::EXTENSION_API) => Compatibility::NativeV4,
         Some(0) => Compatibility::InvalidVersion,
         Some(_) => Compatibility::NewerHostRequired,
     }
@@ -378,6 +378,31 @@ pub fn permission_lines(permissions: &[String]) -> Vec<(&'static str, bool)> {
         })
         .collect()
 }
+/// Items as a sentence lists them: "a", "a and b", "a, b and c".
+pub fn access_list(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((only, _)) => only.clone(),
+        None => String::new(),
+    }
+}
+/// What a permission lets an extension do, to follow "It wants to".
+pub fn access_sentence(permission: &str) -> String {
+    match permission {
+        "full-access" => "use full access to Powermove".to_owned(),
+        "project:write" => "edit your project".to_owned(),
+        "assets" => "import files".to_owned(),
+        "network" => "use the internet".to_owned(),
+        "clipboard" => "use the clipboard".to_owned(),
+        _ => format!("use the {permission} permission"),
+    }
+}
+/// An extension whose files ask for access (permission names) the person
+/// hasn't allowed waits for them: "Waiting for your OK to use the clipboard".
+pub fn waiting_text(asks: &[String]) -> String {
+    let sentences: Vec<String> = asks.iter().map(|p| access_sentence(p)).collect();
+    format!("Waiting for your OK to {}", access_list(&sentences))
+}
 /// What the extension adds, as a person would say it (v1.2.0 `includesText`).
 pub fn includes_text(contributes: &[String]) -> String {
     contributes
@@ -571,6 +596,8 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub id: String,
+    /// The git commit the release is, which its fetched files must come from.
+    pub commit: Option<String>,
     pub version: String,
     pub published_at: String,
     pub notes: Option<String>,
@@ -655,6 +682,10 @@ impl Detail {
                 .filter_map(|r| {
                     Some(Release {
                         id: r.get("id")?.as_str()?.to_owned(),
+                        commit: r
+                            .get("commitSha")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         version: r.get("version")?.as_str()?.to_owned(),
                         published_at: r
                             .get("publishedAt")

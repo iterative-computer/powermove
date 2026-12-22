@@ -20,11 +20,22 @@ pub(super) enum Skeleton {
     Detail,
 }
 
+/// A part of the listing's page whose content changes in place.
+#[derive(Clone, Copy)]
+pub(super) enum Swap {
+    /// The table under its developer row: facts, or the release's files.
+    Rows,
+    /// The card under the table: About, or an open file.
+    Card,
+}
+
 pub(super) struct StoreMotion {
     page: Animated<2>,
     fade: Animated,
     agent_sidebar: Animated,
     placeholder: Option<Skeleton>,
+    rows: Animated,
+    card: Animated,
     phase: f32,
     clock: Clock,
 }
@@ -36,6 +47,8 @@ impl Default for StoreMotion {
             fade: Animated::unit(1.),
             agent_sidebar: Animated::unit(0.),
             placeholder: None,
+            rows: Animated::unit(1.),
+            card: Animated::unit(1.),
             phase: 0.,
             clock: Clock::default(),
         }
@@ -70,6 +83,33 @@ impl StoreMotion {
         }
     }
 
+    /// New content in a part of the page settles in, as loaded content does.
+    pub fn swap(&mut self, part: Swap, t: &Tokens) {
+        let duration = if t.accessibility.reduce_motion {
+            t.motion.reduced
+        } else {
+            SETTLE_SECONDS
+        };
+        let value = self.swapped(part);
+        value.snap([0.]);
+        value.to(1., Spring::settling(duration));
+    }
+
+    pub fn swap_opacity(&self, part: Swap) -> f32 {
+        match part {
+            Swap::Rows => self.rows.get(),
+            Swap::Card => self.card.get(),
+        }
+        .clamp(0., 1.)
+    }
+
+    fn swapped(&mut self, part: Swap) -> &mut Animated {
+        match part {
+            Swap::Rows => &mut self.rows,
+            Swap::Card => &mut self.card,
+        }
+    }
+
     pub fn frame(&mut self, loading: Option<Skeleton>, t: &Tokens, window: &mut Window) {
         let dt = self.clock.tick(Instant::now());
         let reduced = t.accessibility.reduce_motion;
@@ -80,6 +120,8 @@ impl StoreMotion {
         }
         let mut moving = self.page.step(dt);
         moving |= self.agent_sidebar.step(dt);
+        moving |= self.rows.step(dt);
+        moving |= self.card.step(dt);
         if let Some(kind) = loading {
             if self.placeholder != Some(kind) {
                 self.phase = 0.;

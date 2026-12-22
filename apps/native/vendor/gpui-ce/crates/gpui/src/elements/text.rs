@@ -1,6 +1,6 @@
 use crate::{
-    ActiveTooltip, AnyView, App, AppContext, Bounds, DispatchPhase, Element, ElementId,
-    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
+    ActiveTooltip, AnyView, App, AppContext, Bounds, ContentMask, DispatchPhase, Edges, Element,
+    ElementId, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
     LayoutId, LineLayout, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParagraphDirection, Pixels,
     Point, ShapedText, ShapedTextLayout, SharedString, Size, TextAlign, TextLayoutOptions,
     TextOverflow, TextRangeExt, TextRun, TextStyle, TextTransform, TooltipId, UnicodeBidi,
@@ -629,6 +629,7 @@ struct TextLayoutInner {
     document: Option<ShapedText>,
     line_height: Pixels,
     truncate_width: Option<Pixels>,
+    fade: Option<Pixels>,
     options: TextLayoutOptions,
     size: Size<Pixels>,
     bounds: Option<Bounds<Pixels>>,
@@ -790,6 +791,7 @@ impl TextLayoutTruncation {
             TextOverflow::Truncate(affix) => (affix, TruncateFrom::End),
             TextOverflow::TruncateStart(affix) => (affix, TruncateFrom::Start),
             TextOverflow::TruncateMiddle(affix) => (affix, TruncateFrom::Middle),
+            TextOverflow::Fade(_) => (crate::styled::ELLIPSIS, TruncateFrom::End),
         };
 
         Self {
@@ -831,13 +833,13 @@ impl TextLayout {
         available_space: Size<crate::AvailableSpace>,
     ) -> TextLayoutTruncation {
         match text_style.text_overflow.clone() {
-            Some(text_overflow) => {
+            Some(text_overflow) if text_style.fade().is_none() => {
                 // Overflow is checked against each visual row's available width.
                 let width = Self::evaluate_alignment_width(known_dimensions, available_space);
 
                 TextLayoutTruncation::overflow_width(text_overflow, width)
             }
-            None => TextLayoutTruncation {
+            _ => TextLayoutTruncation {
                 width: None,
                 affix: SharedString::default(),
                 source: TruncateFrom::End,
@@ -983,9 +985,14 @@ impl TextLayout {
                     .shape_text_with_options(text, font_size, &runs, options)
                     .log_err();
 
-                let size = document
+                let mut size = document
                     .as_ref()
                     .map_or_else(Size::default, |document| document.size(line_height));
+                // A line that fades takes the room it has, like one cut to it.
+                let fade = text_style.fade();
+                if let (Some(_), Some(room)) = (fade, options.alignment_width) {
+                    size.width = size.width.min(room);
+                }
 
                 let len = document
                     .as_ref()
@@ -1001,6 +1008,7 @@ impl TextLayout {
                         len,
                         line_height,
                         truncate_width,
+                        fade,
                         options,
                         size,
                         bounds: None,
@@ -1051,26 +1059,40 @@ impl TextLayout {
 
         let line_height = element_state.line_height;
         if let Some(document) = &element_state.document {
-            document
-                .paint_background(
-                    bounds.origin,
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .log_err();
-            document
-                .paint(
-                    bounds.origin,
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .log_err();
+            // Half a point of rounding is not text running past its room.
+            let fade = element_state
+                .fade
+                .filter(|_| document.size(line_height).width > bounds.size.width + px(0.5))
+                .map(|depth| ContentMask {
+                    bounds,
+                    fade_out: Edges {
+                        right: depth.min(bounds.size.width / 2.),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            window.with_content_mask(fade, |window| {
+                document
+                    .paint_background(
+                        bounds.origin,
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .log_err();
+                document
+                    .paint(
+                        bounds.origin,
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .log_err();
+            });
         }
     }
 

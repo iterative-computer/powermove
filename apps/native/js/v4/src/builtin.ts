@@ -981,6 +981,11 @@ export interface Timeline {
     showTypeBadges?: boolean;
     toolbarDensity?: "compact" | "normal" | "comfortable";
     surfaceOrder?: "normal" | "reversed";
+    /**
+     * Beat and bar lines through the tracks, in seconds (at most 4000 of
+     * each). `null` withdraws this extension's grid.
+     */
+    beatGrid?: { beats?: number[]; downbeats?: number[] } | null;
   }): void;
   paint(painter: (clips: Json[]) => Record<string, unknown[]>): () => void;
 }

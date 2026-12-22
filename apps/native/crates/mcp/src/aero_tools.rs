@@ -242,7 +242,6 @@ impl Tools {
         )?;
         Ok(json!({
             "composition": state["composition"].take(),
-            "selection": state["selection"].take(),
             "layers": state["layers"].take(),
             "layerCount": state["layerCount"].take(),
         }))
@@ -258,6 +257,7 @@ impl Tools {
         input: &str,
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Value> {
+        self.session.follow_the_person();
         let mut input = parse(tool, input)?;
         if tool == "look"
             && matches!(
@@ -290,7 +290,7 @@ impl Tools {
     /// revision its data belongs to. Only reads: anything else is refused.
     pub fn script_read(&mut self, name: &str, args: Value) -> Result<Value> {
         match script_route(name) {
-            Some(("project", op)) if op != "memory" => self.run(
+            Some(("project", op)) => self.run(
                 "project",
                 Input {
                     op,
@@ -347,14 +347,6 @@ impl Tools {
     }
 
     fn project(&mut self, op: &str, args: &Value) -> Result<Value> {
-        if op == "memory"
-            && args["operation"].as_str().unwrap_or("list") != "list"
-            && self.access == pm_agents::Access::Editor
-        {
-            return Err(Error::invalid(
-                "This tool is outside this run's Access. Ask the user to change Access and start a new turn.",
-            ));
-        }
         let backing = route("project", op)?;
         // A view reads the document in several steps while the editor may
         // write. Its data belongs to a revision only when the revision is
@@ -1280,7 +1272,6 @@ pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
     ("project", "media", "list_media"),
     ("project", "check", "check_project"),
     ("project", "scene", "get_3d_scene"),
-    ("project", "memory", "project_memory"),
     ("project", "commands", "list_commands"),
     ("edit", "commands", "apply_commands"),
     ("edit", "strips", "edit_layer_strips"),
@@ -2146,12 +2137,8 @@ mod tests {
             .undo(&fixture.project, pm_kernel::Origin::Interface, 7)
             .unwrap();
         assert_eq!(name(&fixture.host), "Keep");
-        // Every `pm` call that type-checks is reachable from Aero (e.g.
-        // pm.project.memory), while a name pm doesn't have is a type error
-        // and nothing runs.
-        let mem_script = json!({"op":"run","args":{"script":"return await pm.project.memory()"}});
-        let mem = tools.call("script", &mem_script.to_string(), &mut |_| false).unwrap();
-        assert_eq!(mem["ok"], true, "{mem}");
+        let retired = json!({"op":"run","args":{"script":"return await pm.project.memory()"}});
+        assert!(tools.call("script", &retired.to_string(), &mut |_| false).is_err());
         let blocked = json!({"op":"run","args":{"script":"await pm.export_video({})"}});
         let error = tools
             .call("script", &blocked.to_string(), &mut |_| false)
@@ -2187,7 +2174,7 @@ mod tests {
         );
         assert_eq!(script_route("apply_commands"), Some(("edit", "commands")));
         assert_eq!(script_route("edit_video"), Some(("edit", "video")));
-        assert_eq!(script_route("project_memory"), Some(("project", "memory")));
+        assert_eq!(script_route("project_memory"), None);
         assert_eq!(script_route("import_media"), Some(("edit", "import_asset")));
         assert_eq!(script_route("manage_media"), Some(("edit", "manage_media")));
         assert_eq!(

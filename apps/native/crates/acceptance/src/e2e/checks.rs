@@ -454,21 +454,6 @@ pub fn keyframe_drag_values() -> Check {
     }
     Ok(())
 }
-pub fn markers_persist() -> Check {
-    let mut f = Fixture::new()?;
-    f.edit(json!([{"type":"add_marker","time":1.5,"name":"Cue α"},{"type":"add_marker","time":3,"name":"End"}]))?;
-    commit(&mut f)?;
-    let before = f.document()?["markers"].clone();
-    assert_eq!(before[0]["t"], 1.5);
-    assert_eq!(before[0]["name"], "Cue α");
-    let mut saved = store(&mut f)?;
-    assert_eq!(document(&saved)["markers"], before);
-    saved.undo().map_err(|e| e.to_string())?;
-    assert_eq!(document(&saved)["markers"], json!([]));
-    saved.redo().map_err(|e| e.to_string())?;
-    assert_eq!(document(&saved)["markers"], before);
-    Ok(())
-}
 fn live_drag(cancel: bool) -> Check {
     let a = ActorFixture::new();
     a.edit(vec![
@@ -841,22 +826,6 @@ pub fn pending_tools_are_explicit() -> Check {
             continue;
         }
         let args = crate::scenarios::pending_arguments(&spec["inputSchema"])?;
-        if name == "project_memory" {
-            assert_eq!(f.call(name, args)?, json!({"memory":[],"total":0}));
-            let error = tool_error(
-                &mut f.session,
-                name,
-                json!({
-                    "operation":"add", "kind":"goal", "text":"Synthetic durable goal"
-                }),
-            )?;
-            assert_eq!(error["code"], "not_available_in_this_build");
-            assert_eq!(
-                error["backing"],
-                "kernel durable project-memory metadata admission without edit revision/Undo; preserve memory across rollback"
-            );
-            continue;
-        }
         let error = tool_error(&mut f.session, name, args)?;
         assert_eq!(error["code"], "not_available_in_this_build");
         assert_eq!(error["backing"], pm_mcp::catalog::backing(name));

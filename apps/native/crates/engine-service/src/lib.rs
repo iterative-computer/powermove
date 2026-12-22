@@ -379,7 +379,7 @@ impl std::fmt::Debug for Picture {
     }
 }
 /// Maximum width stored in a retained settled [`Picture`]. Every consumer
-/// (`poster`, `region_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
+/// (`poster`, `comment_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
 /// storing compact 8-bit sRGB instead of the raw full-res `Rgba16Float`
 /// `IOSurface` drops retained memory from 16–66 MB to 2–3.7 MB.
 const PICTURE_MAX_STORED_WIDTH: usize = 1280;
@@ -2173,6 +2173,9 @@ impl EngineService {
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("pm-engine-service".into())
+            // The engine's state passes through the stack by value here. An
+            // unoptimised build needs more than the usual 2 MB for that.
+            .stack_size(8 << 20)
             .spawn(move || {
                 // The frames this thread draws are what the person is looking
                 // at: it runs at the UI's class. At the default class a busy
@@ -3116,8 +3119,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     // tick, picture for the target vsync, unaligned audio start).
     let legacy = std::env::var("PM_ENGINE_PRESENT").as_deref() == Ok("legacy");
     let mut cursor = 0;
-    // Traced viewers: when the last retired frame's present pass left the GPU.
-    let mut gpu_free = 0f64;
     let mut last_was_surface_query = false;
     let (mut rebuilt_at, mut backoff) = (None::<std::time::Instant>, Duration::ZERO);
     // The settled picture being drawn off this thread, if one is.
@@ -3366,14 +3367,20 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     r.auto.record_still(cost, r.interval * 1000., f.spec.scale);
                 }
                 // A playing frame drawn here (not read from either cache).
-                if f.studio_epoch.is_none() && t.gpu_ok && !t.cache_hit && t.disk != 2 && f.spec.moment == Moment::Playing {
-                    let cost = (t.completed - t.worker_start) * 1000.;
-                    // The GPU's own work: from the render's submission to the
-                    // present pass (any wait for the frame before is in it).
-                    let gpu = ((t.gpu_start - t.render_submitted) * 1000.).max(0.);
+                if f.studio_epoch.is_none()
+                    && t.gpu_ok
+                    && !t.cache_hit
+                    && t.disk != 2
+                    && f.spec.moment == Moment::Playing
+                {
+                    // Its waits are not work: for a drawable (the display's
+                    // pace) and, on the GPU, for the frame before.
+                    let cpu = t.commit - t.worker_start - (t.drawable_acquired - t.drawable_asked);
                     r.auto.record_play(
-                        cost,
-                        gpu,
+                        policy::PlayCost {
+                            cpu_ms: cpu * 1000.,
+                            gpu_ms: t.render_gpu_ms,
+                        },
                         r.content_frame * 1000.,
                         f.spec.scale,
                         t.completed,
@@ -3412,12 +3419,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         "bumps":bumps_snapshot(),"present_requested":t.present_requested,"render_start":t.render_start,"render_submitted":t.render_submitted,"render_cpu_ms":t.render_cpu_ms,"work":serde_json::from_str::<serde_json::Value>(&t.work.to_json()).unwrap_or_default(),"drawable_asked":t.drawable_asked,"drawable_acquired":t.drawable_acquired,
                         "encode_end":t.encode_end,"scheduled":t.scheduled,"gpu_start":t.gpu_start,"gpu_done":t.gpu_done,"callback":t.display_callback,"target":t.target,"requested":t.requested,"predicted":t.predicted,
                         "images_over":t.images_over});
-                    // The render's own GPU time: from when the GPU was free
-                    // for it (its submission, or the frame before leaving
-                    // the GPU: one queue, in order) to the present pass.
-                    let render_gpu_ms = (t.render_submitted > 0. && t.gpu_start > 0.)
-                        .then(|| (t.gpu_start - t.render_submitted.max(gpu_free)) * 1e3);
-                    gpu_free = gpu_free.max(t.gpu_done);
                     let r = runtime.get(&f.id);
                     if let (Some(row), serde_json::Value::Object(more)) = (
                         row.as_object_mut(),
@@ -3426,7 +3427,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             "stand_ins": f.submission.stand_ins, "late_layers": f.late_layers,
                             "source_stand_ins": t.source_stand_ins,
                             "skipped_targets": v.status.skipped_targets, "held_frames": v.status.held_frames,
-                            "render_gpu_ms": render_gpu_ms,
+                            "render_gpu_ms": (t.render_submitted > 0.).then_some(t.render_gpu_ms),
                             "render_size": f.spec.render_size(),
                             "drawable_size": [f.submission.width, f.submission.height],
                             "picture": traced_picture

@@ -6,7 +6,7 @@ pub const SCENE: &str = "powermove.3d.scene";
 pub const OBJECT: &str = "powermove.3d.object";
 pub const LIGHT: &str = "powermove.3d.light";
 pub const CAMERA: &str = "powermove.3d.camera";
-pub const MAX_DOCUMENT: usize = 8_000_000;
+pub const MAX_DOCUMENT: usize = 128_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Object,
@@ -512,7 +512,7 @@ pub fn source(v: &Value) -> Result<usize> {
     }
     if let Some(m) = v.get("mesh") {
         strict(v, &["mesh"])?;
-        strict(m, &["positions", "indices", "normals", "uvs"])?;
+        strict(m, &["positions", "indices", "normals", "uvs", "colors"])?;
         let a = m["positions"]
             .as_array()
             .filter(|a| a.len() >= 9 && a.len() <= 300000 && a.len() % 3 == 0)
@@ -534,6 +534,7 @@ pub fn source(v: &Value) -> Result<usize> {
         }
         for (key, len, lo, hi) in [
             ("normals", a.len(), -1., 1.),
+            ("colors", a.len(), 0., 1.),
             ("uvs", count * 2, -100000., 100000.),
         ] {
             if let Some(v) = m.get(key) {
@@ -805,16 +806,21 @@ pub fn parse_scene(mut v: Value) -> Result<Value> {
     Ok(v)
 }
 pub fn plain(v: &Value) -> Result<()> {
-    if serde_json::to_vec(v)
-        .map_err(|e| Error(e.to_string()))?
-        .len()
-        > MAX_DOCUMENT
-    {
-        return fail("3D document exceeds the 8 MB geometry budget");
-    }
-    fn walk(v: &Value, depth: usize) -> Result<()> {
+    fn walk(v: &Value, depth: usize, bytes: &mut usize) -> Result<()> {
         if depth > 32 {
             return fail("3D edit is too deeply nested");
+        }
+        let add = match v {
+            Value::Null => 4,
+            Value::Bool(b) => if *b { 4 } else { 5 },
+            Value::Number(_) => 16,
+            Value::String(s) => s.len().saturating_add(2),
+            Value::Array(a) => a.len().saturating_add(2),
+            Value::Object(m) => m.len().saturating_mul(4).saturating_add(2),
+        };
+        *bytes = bytes.saturating_add(add);
+        if *bytes > MAX_DOCUMENT {
+            return fail("3D document exceeds the 128 MB geometry budget");
         }
         match v {
             Value::Object(m) => {
@@ -822,19 +828,24 @@ pub fn plain(v: &Value) -> Result<()> {
                     if ["__proto__", "prototype", "constructor"].contains(&k.as_str()) {
                         return fail("Unsafe 3D field");
                     }
-                    walk(v, depth + 1)?;
+                    *bytes = bytes.saturating_add(k.len());
+                    if *bytes > MAX_DOCUMENT {
+                        return fail("3D document exceeds the 128 MB geometry budget");
+                    }
+                    walk(v, depth + 1, bytes)?;
                 }
             }
             Value::Array(a) => {
                 for v in a {
-                    walk(v, depth + 1)?;
+                    walk(v, depth + 1, bytes)?;
                 }
             }
             _ => {}
         }
         Ok(())
     }
-    walk(v, 0)
+    let mut bytes = 0usize;
+    walk(v, 0, &mut bytes)
 }
 pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
     plain(&raw)?;

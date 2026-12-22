@@ -2609,7 +2609,7 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
 }
 
 #[test]
-fn forgetting_a_project_note_is_a_user_metadata_edit_even_with_memory_off() {
+fn legacy_project_notes_are_neither_published_nor_editable_in_settings() {
     let dir = tempfile::tempdir().unwrap();
     let actor = KernelActor::spawn(KernelConfig {
         journal_root: Some(dir.path().join("journals")),
@@ -2629,140 +2629,16 @@ fn forgetting_a_project_note_is_a_user_metadata_edit_even_with_memory_off() {
     };
     let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
     let before = backend.settings_snapshot().unwrap();
-    assert_eq!(before["memory"]["forget"], true);
-    assert_eq!(before["memory"]["enabled"], false);
-    let p = kernel.published("P").unwrap();
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({
-        "revision":before["revision"],"action":{"type":"row","id":"memory.forget","action":"remove"}
-    })).unwrap() else { panic!("metadata request") };
-    assert_eq!(request.expected_document, Some(p.snapshot.doc_id));
-    assert_eq!(request.caller.origin, pm_kernel::Origin::Interface);
-    let ack = kernel.call_blocking("P", request).unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { total: 1, .. }),
-        "{ack:?}"
-    );
-    let after = backend.settings_snapshot().unwrap();
-    assert_eq!(after["memory"]["enabled"], false);
-    assert_eq!(after["memory"]["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(after["memory"]["entries"][0]["id"], "keep");
-    assert_eq!(kernel.published("P").unwrap().revision(), p.revision());
-}
-
-#[test]
-fn memory_settings_follow_durable_metadata_without_history_or_edited_changes() {
-    let dir = tempfile::tempdir().unwrap();
-    let actor = KernelActor::spawn(KernelConfig {
-        journal_root: Some(dir.path().join("journals")),
-        ..Default::default()
-    });
-    let kernel = actor.handle();
-    let project=pm_model::json::parse(r#"{"id":"P","name":"Synthetic","w":320,"h":180,"fps":30,"dur":2,"layers":[],"assets":{},"comps":{},"future":"\ud800"}"#).unwrap();
-    kernel
-        .open("P", OpenSource::Untitled(project))
-        .wait()
-        .unwrap()
-        .unwrap();
-    let identity = pm_surface::host_api::Identity {
-        realm: "settings-memory".into(),
-        generation: 1,
-        project: "P".into(),
-    };
-    let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
-    let initial = backend.settings_snapshot().unwrap();
-    let before = kernel.published("P").unwrap();
-    let ack = kernel
-        .call(
-            "P",
-            Request::new(
-                Caller::realm(7, 1, pm_kernel::Origin::Mcp),
-                pm_kernel::MemoryCall::Mutate {
-                    expected: None,
-                    operation: pm_model::memory::Operation::Add {
-                        kind: "decision".into(),
-                        text: "Synthetic intent".into(),
-                        why: Some("Synthetic reason".into()),
-                        resolved: true,
-                    },
-                    now: 1000.,
-                    id: "note".into(),
-                },
-            )
-            .with_document(before.snapshot.doc_id),
-        )
-        .wait()
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    let noted = backend.settings_snapshot().unwrap();
-    assert!(noted["revision"].as_u64().unwrap() > initial["revision"].as_u64().unwrap());
-    assert_eq!(noted["memory"]["entries"][0]["text"], "Synthetic intent");
-    assert_eq!(noted["memory"]["entries"][0]["why"], "Synthetic reason");
-    assert_eq!(noted["memory"]["entries"][0]["resolved"], true);
-    assert!(backend.native_command("panel.settings", &json!({"revision":initial["revision"],"action":{"type":"write","id":"memory.enabled","value":false}})).is_err());
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({"revision":noted["revision"],"action":{"type":"write","id":"memory.enabled","value":false}})).unwrap() else { panic!("metadata request") };
-    assert_eq!(request.expected_document, Some(before.snapshot.doc_id));
-    let ack = kernel.call("P", request).wait().unwrap().unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    assert!(ack.notice.is_none(), "{ack:?}");
-    let disabled = backend.settings_snapshot().unwrap();
-    assert_eq!(disabled["memory"]["enabled"], false);
-    assert_eq!(disabled["memory"]["entries"], noted["memory"]["entries"]);
-    let after = kernel.published("P").unwrap();
-    assert_eq!(after.revision(), before.revision());
-    assert_eq!(after.history.entries, before.history.entries);
-    assert_eq!(after.dirty, before.dirty);
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({"revision":disabled["revision"],"action":{"type":"write","id":"memory.enabled","value":true}})).unwrap() else { panic!("metadata request") };
-    let ack = kernel.call("P", request).wait().unwrap().unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    assert!(
-        kernel
-            .published("P")
-            .unwrap()
-            .snapshot
-            .root()
-            .unwrap()
-            .get("memoryEnabled")
-            .is_none()
-    );
-    let mut panels = Builtins::new(kernel.clone(), "P", || {}).unwrap();
-    finish(panels.mount("settings").unwrap());
-    finish(panels.show("settings").unwrap());
-    // Settings' AppKit sidebar selects the page through the panel model.
-    panels.take_publications();
-    finish(panels.panel_act("settings", &json!({"select":"memory"})).unwrap());
-    let publication = panels.take_publications().pop().unwrap();
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text == "Synthetic intent")
-    );
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text == "Synthetic reason")
-    );
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text.contains("Resolved"))
-    );
-    assert!(panels.take_errors().is_empty());
+    assert!(before.get("memory").is_none());
+    assert!(before["rows"].as_array().unwrap().iter().all(|r| r["id"] != "memory.enabled"));
+    for action in [
+        json!({"type":"row","id":"memory.forget","action":"remove"}),
+        json!({"type":"write","id":"memory.enabled","value":true}),
+    ] {
+        assert!(backend.native_command("panel.settings", &json!({
+            "revision":before["revision"],"action":action
+        })).is_err());
+    }
     actor.shutdown();
 }
 
@@ -3892,6 +3768,40 @@ fn timeline_chrome_contributions_stack_per_extension_and_never_reach_the_workspa
     chrome_when(&actor, shown, |c| {
         c["timeline"].is_null() && c.get("timelineSurfaceOrder").is_none()
     });
+    panels.close();
+    actor.shutdown();
+}
+/// An extension's beat grid reaches the timeline's model as a script's does
+/// (#324), and `beatGrid: null` takes it away.
+#[test]
+fn an_extensions_beat_grid_reaches_the_timeline_model_and_null_removes_it() {
+    let actor = actor();
+    let panels = Arc::new(Builtins::new(actor.handle(), "synthetic", || {}).unwrap());
+    let graph = graph_of(
+        "export function activate({ timeline, commands }) {
+            timeline.chrome({ beatGrid: { beats: [0, 0.5, 1, 1.5], downbeats: [0] } });
+            commands.register({ id: 'clear', title: 'Clear' }, () => timeline.chrome({ beatGrid: null }));
+        }
+        export const view = () => jsx('text', { children: 'Beats' });",
+    );
+    finish(panels.mount_extension("beats", &graph, None).unwrap());
+    let shown = Some(&*panels);
+    chrome_when(&actor, shown, |c| c["timeline"]["beatGrid"].is_object());
+    let mut client =
+        pm_panel_timeline::TimelineClient::new(actor.handle(), "synthetic", Caller::native()).unwrap();
+    // The stored workspace has no grid; the window's view shows it.
+    assert!(client.model.chrome.beats.is_empty());
+    let window = panels.clone();
+    client.set_view(Arc::new(move |p| window.timeline_published(p)));
+    client.sync().unwrap();
+    assert_eq!(client.model.chrome.beats, [0, 500, 1000, 1500]);
+    assert_eq!(client.model.chrome.downbeats, [0]);
+    assert!(client.model.follows_publication(&client.published().unwrap()));
+    finish(panels.run_command("beats", "clear", &[]).unwrap());
+    // Null withdraws the grid: nothing is left in the window's chrome.
+    chrome_when(&actor, shown, |c| c["timeline"].get("beatGrid").is_none());
+    client.sync().unwrap();
+    assert!(client.model.chrome.beats.is_empty() && client.model.chrome.downbeats.is_empty());
     panels.close();
     actor.shutdown();
 }
@@ -5796,6 +5706,18 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
                     )
                     .unwrap(),
                 }),
+                // A Store install that failed before its window ever ran it.
+                pm_kernel::state::StateOp::Extension(pm_kernel::state::ExtensionEntry {
+                    id: "com.example.store".into(),
+                    installed: true,
+                    enabled: true,
+                    version: "1.0.0".into(),
+                    source: pm_model::json::parse(
+                        r#"{"hostRecord":{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Uncaught Error: ctx.fs is not available\\\")\")"}},
+                            "storeHostV1":{"active":{"manifest":{"name":"Store Glow","description":"Glows on cue.","contributes":["keybindings","palette"]}}}}"#,
+                    )
+                    .unwrap(),
+                }),
             ],
         })
         .wait()
@@ -5827,6 +5749,16 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
     );
     assert_eq!(listed("com.example.glow")["canArchive"], true);
     assert_eq!(listed("builtin.panel")["canArchive"], false);
+    // Its admitted name, friendly kinds and one plain sentence: never the id
+    // or the runtime's wrapper.
+    let store = listed("com.example.store");
+    assert_eq!(store["name"], "Store Glow");
+    assert_eq!(store["includes"], json!(["Shortcuts", "Command palette"]));
+    assert_eq!(store["attentionError"], "ctx.fs is not available.");
+    // Its row shows the Store's picture of it and what its release says it does.
+    assert_eq!(store["store"], true);
+    assert_eq!(store["about"], "Glows on cue.");
+    assert_eq!(listed("com.example.glow")["store"], false);
     // Its folder can't be reached (an unmounted volume): listed, and said so.
     assert_eq!(
         listed("com.example.away")["about"],
@@ -5855,6 +5787,49 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
         let (_, platform) = perform(json!({"type":kind,"id":"builtin.panel"}));
         assert!(platform.is_empty());
     }
+    // History: the page asks the app for the versions; Restore… names one.
+    let version = "a".repeat(40);
+    for (action, command) in [
+        (
+            json!({"type":"extension.history","id":"com.example.glow"}),
+            "extensionHistory.com.example.glow".to_owned(),
+        ),
+        (
+            json!({"type":"extension.restore","id":"com.example.glow","version":version}),
+            format!("extensionRestore.{version}.com.example.glow"),
+        ),
+    ] {
+        let (ok, platform) = perform(action);
+        assert!(ok);
+        assert_eq!(platform, [("command".to_owned(), json!({ "name": command }))]);
+    }
+    for bad in ["../x", "a.b", ""] {
+        let (ok, platform) =
+            perform(json!({"type":"extension.restore","id":"com.example.glow","version":bad}));
+        assert!(!ok && platform.is_empty());
+    }
+    // The versions the app read show on that extension only, in a newer
+    // publication (the page keeps only newer ones).
+    backend.sync().unwrap();
+    let before = backend.native.settings_sequence;
+    std::sync::Arc::make_mut(&mut backend.native.facts)["extensionHistory"] = json!({
+        "id": "com.example.glow",
+        "versions": [{"id": version, "summary": "Edited on this Mac"}],
+    });
+    backend.sync().unwrap();
+    assert!(backend.native.settings_sequence > before);
+    let publication = backend.settings_snapshot().unwrap();
+    let history = |id: &str| {
+        publication["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap()["history"]
+            .clone()
+    };
+    assert_eq!(history("com.example.glow")[0]["summary"], "Edited on this Mac");
+    assert_eq!(history("builtin.panel"), Value::Null);
 }
 
 /// The Color panel, mounted as the app mounts it: it lists the layer's grade
@@ -6519,6 +6494,7 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     select_layer(&kernel, "model");
 
     let mut presenter = properties::Properties::default();
+    presenter.part_profile = Some(dir.path().into());
     presenter.originals.insert("a1".into(), file);
     let inspector = || {
         pm_panel_inspector::Inspector::new(
@@ -6565,6 +6541,7 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
         item,
         json!({
             "v":"0","label":name,"parent":null,"depth":0,"children":0,"visible":true,"edited":false,
+            "alias":item["alias"],"raw":item["raw"],"material":item["material"],"swatch":item["swatch"],"group":"",
         })
     );
     send(&mut presenter, select(json!("0")), 0.);
@@ -6572,6 +6549,12 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     assert_eq!(parts(&p)["parts"]["active"], "0");
     assert_eq!(parts(&p)["parts"]["activeName"], name);
+    assert_eq!(parts(&p)["parts"]["editableLabels"], true);
+    assert!(presenter.intent(&mut inspector(), native,
+        &json!({"type":"set-value","row":"3d.organize.0.label","value":"Display"}), 0.).unwrap().is_none());
+    let renamed = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    assert_eq!(parts(&renamed)["parts"]["items"][0]["alias"], "Display");
+    assert_eq!(parts(&renamed)["parts"]["items"][0]["label"], name);
     assert_eq!(parts(&p)["parts"]["activeEdited"], false);
     assert_eq!(parts(&p)["rows"].as_array().unwrap().len(), 3);
     let position = row(&p, "3d.part.0.position");
@@ -9254,4 +9237,730 @@ fn panel_header_regions_are_keyed_and_generation_scoped() {
     assert_eq!(panels.panel_header_plans(restored).len(), 2);
     panels.retire("panel-header");
     assert!(panels.panel_header_plans(restored).is_empty());
+}
+
+#[test]
+fn part_organizer_setting_round_trips_without_touching_the_agent_model() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
+    let row = |p: &Value| p["rows"].as_array().unwrap().iter()
+        .find(|r| r["id"] == "modelPartOrganizer").unwrap().clone();
+    let before = backend.settings_snapshot().unwrap();
+    assert_eq!(row(&before)["value"], "auto");
+    assert!(row(&before)["binding"].is_string());
+    let options = row(&before)["options"].clone();
+    assert!(options.as_array().unwrap().iter().any(|v|
+        v["v"] == "aero-sol" && v["label"] == "GPT Sol · Aero"
+    ));
+    let write = |value: &str| json!({"revision":before["revision"],"action":{
+        "type":"write","id":"modelPartOrganizer","value":value
+    }});
+    assert!(backend.settings_action(&write("arbitrary")).is_err());
+    let models::NativeCommand::State(tx) = backend.settings_action(&write("aero-sol")).unwrap()
+        else { panic!("Expected profile setting") };
+    kernel.state_transaction(tx).wait().unwrap().unwrap();
+    assert_eq!(row(&backend.settings_snapshot().unwrap())["value"], "aero-sol");
+}
+/// Opening a project never spends an organizing request on the models it
+/// already has, linked files the document only names included.
+#[test]
+fn models_a_project_opens_with_are_not_new_imports() {
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let document = json!({"id":"linked","name":"Linked","compId":"c","w":640,"h":360,"fps":30,"dur":10,
+        "bg":"#000000","comps":{},"layers":[],
+        "assets":{"model":{"id":"model","kind":"model","name":"phone.glb","sourcePath":"/models/phone.glb"}}});
+    let document = pm_model::json::parse(&document.to_string()).unwrap();
+    actor.handle().open("linked", pm_kernel::OpenSource::Untitled(document)).wait().unwrap().unwrap();
+    let panels = Builtins::new(actor.handle(), "linked", || {}).unwrap();
+    assert!(panels.known_assets.shared().contains("model"));
+    panels.close();
+    actor.shutdown();
+}
+/// The same source draws the same surface tree whether it runs here or in a
+/// confined helper: only where the JavaScript runs differs.
+#[test]
+fn a_confined_store_extension_commits_the_same_surface_tree_as_a_local_one() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    panels.confine_store(|_| Some(Arc::new(|_: &str| Ok(())) as StoreAdmission));
+    let graph = |confined: bool| {
+        json!({
+            "confined": confined,
+            "sources": {
+                "powermove:bundle": "export * from './index.tsx';",
+                "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
+                    import { Section } from 'powermove/ui';
+                    export function view() {
+                        return jsx(Section, { title: 'Tally', children: [
+                            jsx('text', { id: 'tally:count', children: 'Tallied 0' }),
+                            jsx('button', { id: 'tally:add', role: 'button', label: 'Tally',
+                                onClick: () => {}, children: 'Tally' }),
+                            jsx('div', { style: { display: 'flex', gap: 8, padding: 12 },
+                                children: jsx('text', { children: 'Clicked 0 times' }) }),
+                        ] });
+                    }"
+            },
+            "edges": {
+                "powermove:bundle": {"./index.tsx":"index.tsx"},
+                "index.tsx": {
+                    "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                    "powermove/ui":"runtime:powermove/ui"
+                }
+            }
+        })
+    };
+    let drawn = |panels: &mut Builtins, confined: bool| {
+        finish(
+            panels
+                .mount_extension("tally", &graph(confined), None)
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let publication = loop {
+            if let Some(found) = panels
+                .take_publications()
+                .into_iter()
+                .rev()
+                .find(|p| p.panel == "tally" && !p.surface.nodes().is_empty())
+            {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        };
+        panels.unmount_extension("tally");
+        publication.surface.nodes().clone()
+    };
+    let local = drawn(&mut panels, false);
+    let confined = drawn(&mut panels, true);
+    assert!(
+        local
+            .values()
+            .any(|n| n.props.get("control") == Some(&json!("section")))
+    );
+    assert_eq!(local, confined);
+    panels.close();
+    actor.shutdown();
+}
+
+/// A Store v4 extension: its module graph runs in the confined helper and its
+/// surface is drawn from the same publications as any panel's.
+#[test]
+fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let graph = json!({
+        "confined": true,
+        "sources": {
+            "powermove:bundle": "export * from './index.tsx';",
+            "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
+                import { useState } from 'powermove/hooks';
+                let ctx;
+                export function activate(c) {
+                    ctx = c;
+                    c.commands.register({ id: 'reset', title: 'Reset Tally' }, () => {});
+                }
+                export function view() {
+                    const [count, setCount] = useState(0);
+                    const [note, setNote] = useState('');
+                    const home = () => ctx.fs.homeDir().then(setNote, e => setNote(String(e.message ?? e)));
+                    return jsx('div', { children: [
+                        jsx('text', { children: 'Tallied ' + count }),
+                        jsx('button', { id: 'tally', onClick: () => setCount(count + 1), children: 'Tally' }),
+                        jsx('button', { id: 'home', onClick: home, children: 'Home' }),
+                        jsx('text', { children: note }),
+                    ] });
+                }"
+        },
+        "edges": {
+            "powermove:bundle": {"./index.tsx":"index.tsx"},
+            "index.tsx": {
+                "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                "powermove/hooks":"runtime:powermove/hooks"
+            }
+        }
+    });
+    // Without grants a Store graph does not mount.
+    assert!(panels.mount_extension("tally", &graph, None).is_err());
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let heard = asked.clone();
+    panels.confine_store(move |id| {
+        let heard = heard.clone();
+        (id == "tally").then(|| -> StoreAdmission {
+            Arc::new(move |member: &str| {
+                heard.lock().unwrap().push(member.into());
+                match member.strip_prefix("platform.enqueue/ext.") {
+                    Some(name) if name.starts_with("fs.") => {
+                        Err(Error::Host(format!("{name} needs full access")))
+                    }
+                    _ => Ok(()),
+                }
+            })
+        })
+    });
+    finish(panels.mount_extension("tally", &graph, None).unwrap());
+    let text = |publication: &Publication| -> Vec<String> {
+        let surface = &publication.surface;
+        surface.nodes().values().map(|node| node.text.clone()).collect()
+    };
+    let until = |panels: &mut Builtins, wanted: &str| -> Publication {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(found) = panels
+                .take_publications()
+                .into_iter()
+                .rev()
+                .find(|p| p.panel == "tally" && text(p).iter().any(|t| t.contains(wanted)))
+            {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "{wanted}: {:?}", panels.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = until(&mut panels, "Tallied 0");
+    let (_, commands) = panels.commands_since(0).unwrap();
+    assert_eq!(commands, [json!({"panel":"tally","id":"reset","title":"Reset Tally","key":null})]);
+    let node = |publication: &Publication, id: &str| {
+        publication
+            .surface
+            .nodes()
+            .values()
+            .find(|node| node.props.get("id") == Some(&json!(id)))
+            .unwrap()
+            .id
+    };
+    let click = |panels: &Builtins, publication: &Publication, id: &str| {
+        finish(
+            panels
+                .event(
+                    "tally",
+                    publication.generation,
+                    publication.surface.revision(),
+                    node(publication, id),
+                    "click",
+                    EventDetail::default(),
+                )
+                .unwrap(),
+        );
+    };
+    click(&panels, &first, "tally");
+    let counted = until(&mut panels, "Tallied 1");
+    click(&panels, &counted, "home");
+    // The refusal reads as an in-process one does, across the helper.
+    let refused = until(&mut panels, "fs.homeDir needs full access");
+    // The panel shows the reason, never the host's error chain.
+    assert!(text(&refused).contains(&"fs.homeDir needs full access.".to_owned()));
+    assert!(!text(&refused).iter().any(|t| t.contains("Host(")));
+    let asked = asked.lock().unwrap();
+    assert!(asked.contains(&"commands.set".to_owned()), "{asked:?}");
+    assert!(
+        asked.contains(&"platform.enqueue/ext.fs.homeDir".to_owned()),
+        "{asked:?}"
+    );
+    drop(asked);
+    panels.unmount_extension("tally");
+    panels.close();
+    actor.shutdown();
+}
+
+/// String-literal match arms at `indent` spaces in `body`: the routes a
+/// dispatcher names (`"a" | "b" =>`, `"c" if …`, continued `| "d"` lines).
+fn match_arms(body: &str, indent: usize) -> Vec<String> {
+    let mut arms = vec![];
+    for line in body.lines() {
+        let Some(rest) = line.strip_prefix(&" ".repeat(indent)) else {
+            continue;
+        };
+        let mut rest = rest.strip_prefix('|').map_or(rest, str::trim_start);
+        while let Some(quoted) = rest.strip_prefix('"') {
+            let Some((arm, after)) = quoted.split_once('"') else {
+                break;
+            };
+            arms.push(arm.to_owned());
+            match after.trim_start().strip_prefix('|') {
+                Some(next) => rest = next.trim_start(),
+                None => break,
+            }
+        }
+    }
+    arms
+}
+fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let from = source
+        .find(start)
+        .unwrap_or_else(|| panic!("{start} moved"));
+    let to = from
+        + source[from..]
+            .find(end)
+            .unwrap_or_else(|| panic!("{end} moved"));
+    &source[from..to]
+}
+
+/// The app's platform dispatcher (`app/src/builtins.rs`) and everything it
+/// hands on to, by route. A route is either on the confined allowlist
+/// (`v4-permissions.json` `ops`) or here: a new route fails this test until
+/// someone decides which.
+const REFUSED_PLATFORM: &[&str] = &[
+    "agent.attach",
+    "agent.attachInput",
+    "agent.blur",
+    "agent.changes",
+    "agent.close",
+    "agent.consent",
+    "agent.copy",
+    "agent.cut",
+    "agent.delete",
+    "agent.media",
+    "agent.open",
+    "agent.pin",
+    "agent.previewAttachment",
+    "agent.settings",
+    "agent.subscribe",
+    "agent.visual",
+    "agentMenu",
+    "announce",
+    "chrome.statusBar.action",
+    "command",
+    "contextMenu",
+    "effectMenu",
+    "focus",
+    "fontMenu",
+    "partMenu",
+    "partPick",
+    "media.settings",
+    "storage.settings",
+    "timeline.effect",
+    "viewer.action",
+    "project.effect",
+    "project.menu",
+    "project.view",
+    "export.begin",
+    "export.cancel",
+    "export.destination.choose",
+    "export.dismiss",
+    "export.estimate",
+    "export.queue.action",
+    "export.queue.add",
+    "export.queue.finder",
+    "export.queue.list",
+    "export.queue.render",
+    "export.retry",
+    "export.reveal",
+    "export.showInFinder",
+    "export.without",
+    "settings.close",
+    "settings.present",
+    "settings.project",
+    "settings.reveal",
+    "settings.scroll",
+    "settings.sidebar",
+    "settings.title",
+    "ext.chrome.get",
+    "ext.chrome.panelHeaders",
+    "ext.chrome.panelHeaders.clear",
+    "ext.chrome.panelHeaders.get",
+    "ext.chrome.panelHeaders.set",
+    "ext.chrome.statusBar",
+    "ext.chrome.statusBar.get",
+    "ext.chrome.statusBar.set",
+    "ext.chrome.strings.clear",
+    "ext.chrome.strings.get",
+    "ext.chrome.strings.set",
+    "ext.chrome.timeline.get",
+    "ext.chrome.timeline.set",
+    "ext.chrome.toolbar",
+    "ext.chrome.toolbar.get",
+    "ext.chrome.toolbar.set",
+    "ext.controls.get",
+    "ext.controls.inventory",
+    "ext.controls.mount",
+    "ext.controls.preset",
+    "ext.controls.reset",
+    "ext.controls.set",
+    "ext.controls.setMany",
+    "ext.controls.unmount",
+    "ext.keymap.bind",
+    "ext.keymap.conflicts",
+    "ext.keymap.get",
+    "ext.keymap.presets",
+    "ext.keymap.set",
+    "ext.keymap.setPreset",
+    "ext.keymap.unbind",
+    "ext.layout.close",
+    "ext.layout.collapse",
+    "ext.layout.dockFloating",
+    "ext.layout.get",
+    "ext.layout.maximize",
+    "ext.layout.movePanel",
+    "ext.layout.open",
+    "ext.layout.popout",
+    "ext.layout.set",
+    "ext.layout.setSizes",
+    "ext.layout.tabWith",
+    "ext.panels.listRegistered",
+    "ext.panels.replace",
+    "ext.panels.restore",
+    "ext.panels.slots",
+    "ext.theme.applyCss",
+    "ext.theme.get",
+    "ext.theme.patch",
+    "ext.theme.reset",
+    "ext.theme.schema",
+    "ext.theme.setMode",
+    "ext.tools.getDefaults",
+    "ext.tools.getState",
+    "ext.tools.set",
+    "ext.tools.setDefaults",
+    "ext.tools.setTool",
+    "ext.workspace.activate",
+    "ext.workspace.applyPreset",
+    "ext.workspace.create",
+    "ext.workspace.delete",
+    "ext.workspace.duplicate",
+    "ext.workspace.export",
+    "ext.workspace.exportJson",
+    "ext.workspace.get",
+    "ext.workspace.import",
+    "ext.workspace.importJson",
+    "ext.workspace.list",
+    "ext.workspace.rename",
+    "ext.workspace.reset",
+    "ext.workspace.update",
+];
+/// The two queues, gated by what they queue (`host.enqueue/<type>`,
+/// `platform.enqueue/<operation>`), never by their own name.
+const QUEUES: &[&str] = &["host.enqueue", "platform.enqueue"];
+/// The broker's own engine ops no Store extension makes.
+const REFUSED_ENGINE: &[&str] = &[
+    "agent.snapshot",
+    "chrome.panelHeader.commit",
+    "chrome.panelHeaders",
+    "chrome.statusBar",
+    "easing.state",
+    "effects.bindings",
+    "effects.registry",
+    "effects.target",
+    "export.destinationObserve",
+    "export.observe",
+    "export.queueObserve",
+    "inspector.snapshot",
+    "platform.activatePanel",
+    "platform.announce",
+    "platform.contextMenu",
+    "platform.effectMenu",
+    "platform.focus",
+    "presets.action",
+    "presets.list",
+    "project.layout",
+    "settings.snapshot",
+    "timeline.easing.library",
+    "timeline.frame",
+    "tokens.row",
+];
+
+/// Every route in the app's platform dispatcher and every op of the broker,
+/// called through `runtime.engine` from a real confined Store extension with
+/// no grants: only the allowlisted ops that need none reach the app.
+#[test]
+fn a_confined_extension_without_grants_reaches_only_allowlisted_routes() {
+    use pm_store_host::v4::{Requirement, allowlist};
+    use std::collections::BTreeSet;
+    let app = include_str!("../../app/src/builtins.rs");
+    let mut routes: BTreeSet<String> = match_arms(
+        between(
+            app,
+            "pub fn builtin_platform(",
+            r#"_ => Err(format!("Native service unavailable"#,
+        ),
+        16,
+    )
+    .into_iter()
+    .chain(match_arms(
+        between(app, "fn handle_control_plane_ext_request(", "\n    }\n"),
+        12,
+    ))
+    .chain(match_arms(
+        between(
+            include_str!("../../app/src/ext_capabilities.rs"),
+            "pub fn run_worker_op(",
+            "\n}\n",
+        ),
+        8,
+    ))
+    .collect();
+    // What the control plane executes, behind `is_control_plane_ext_op`.
+    let control = include_str!("../../shell/src/control_plane.rs");
+    let families: Vec<&str> = between(app, "fn is_control_plane_ext_op(", "\n}\n")
+        .split("starts_with(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"').map(|(family, _)| family))
+        .collect();
+    assert!(families.contains(&"ext.keymap."), "{families:?}");
+    for arm in match_arms(between(control, "    pub fn execute(", "\n    }\n"), 12) {
+        let route = format!("ext.{arm}");
+        if families.iter().any(|family| route.starts_with(family)) {
+            routes.insert(route);
+        }
+    }
+    assert!(
+        routes.len() > 150 && routes.contains("ext.keymap.set"),
+        "{routes:?}"
+    );
+    let engine: BTreeSet<String> = match_arms(
+        between(
+            include_str!("lib.rs"),
+            r#"            "tokens.row" => Ok(json!("#,
+            r#"_ => Err(Error::Invalid("unknown built-in host operation"))"#,
+        ),
+        12,
+    )
+    .into_iter()
+    .chain(["identity".into(), "extension.activationFailed".into()])
+    .collect();
+
+    // Classified: on the allowlist, or refused by name above.
+    let allowed: BTreeMap<String, Requirement> = allowlist()
+        .map(|(op, needs)| (op.to_owned(), needs))
+        .collect();
+    let queued = |route: &str| format!("platform.enqueue/{route}");
+    let unclassified: Vec<_> = routes
+        .iter()
+        .filter(|r| !allowed.contains_key(&queued(r)) && !REFUSED_PLATFORM.contains(&r.as_str()))
+        .chain(engine.iter().filter(|op| {
+            !allowed.contains_key(*op)
+                && !REFUSED_ENGINE.contains(&op.as_str())
+                && !QUEUES.contains(&op.as_str())
+        }))
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "new routes: add each to v4-permissions.json `ops` or to REFUSED_PLATFORM/REFUSED_ENGINE: {unclassified:?}"
+    );
+    for refused in REFUSED_PLATFORM {
+        assert!(routes.contains(*refused), "{refused} is no longer a route");
+        assert!(
+            !allowed.contains_key(&queued(refused)),
+            "{refused} is allowlisted too"
+        );
+    }
+    for refused in REFUSED_ENGINE {
+        assert!(engine.contains(*refused), "{refused} is no longer an op");
+        assert!(
+            !allowed.contains_key(*refused),
+            "{refused} is allowlisted too"
+        );
+    }
+    for op in allowed.keys() {
+        let route = op.strip_prefix("platform.enqueue/");
+        assert!(
+            route.is_some_and(|r| routes.contains(r))
+                || op.starts_with("host.enqueue/")
+                || engine.contains(op)
+                || op == "fetch",
+            "{op} is allowlisted but nothing serves it"
+        );
+    }
+
+    // Then each, through the real helper, with no grants. A family's unknown
+    // name probes its prefix route too.
+    let probes: Vec<String> = routes
+        .iter()
+        .cloned()
+        .chain(
+            [
+                "fs",
+                "storage",
+                "net",
+                "shell",
+                "tools",
+                "workspace",
+                "layout",
+                "theme",
+                "chrome",
+                "keymap",
+                "panels",
+                "controls",
+            ]
+            .map(|family| format!("ext.{family}.probe")),
+        )
+        .collect();
+    let engine_probes: Vec<&String> = engine
+        .iter()
+        .filter(|op| !allowed.contains_key(*op) && !QUEUES.contains(&op.as_str()))
+        .collect();
+    let actor = actor();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    panels.confine_store(|_| {
+        Some(
+            Arc::new(|op: &str| match pm_store_host::v4::requirement(op) {
+                Some(Requirement::None) => Ok(()),
+                _ => Err(Error::Host(format!("gate refused {op}"))),
+            }) as StoreAdmission,
+        )
+    });
+    let source = format!(
+        "import {{ jsx }} from 'powermove/jsx-runtime';
+        const reached = [];
+        const refused = e => String(e?.message ?? e).startsWith('Gate refused');
+        for (const operation of {routes}) {{
+            try {{ runtime.engine('platform.enqueue', {{ operation, input: {{}} }}); reached.push('platform.enqueue/' + operation); }}
+            catch (e) {{ if (!refused(e)) reached.push('platform.enqueue/' + operation); }}
+        }}
+        for (const op of {engine}) {{
+            try {{ runtime.engine(op, {{}}); reached.push(op); }}
+            catch (e) {{ if (!refused(e)) reached.push(op); }}
+        }}
+        export function view() {{ return jsx('text', {{ children: 'reached ' + JSON.stringify(reached) }}); }}",
+        routes = json!(probes),
+        engine = json!(engine_probes),
+    );
+    let graph = json!({
+        "confined": true,
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {
+            "powermove:bundle": {"./index.tsx":"index.tsx"},
+            "index.tsx": {"powermove/jsx-runtime":"runtime:powermove/jsx-runtime"}
+        }
+    });
+    finish(panels.mount_extension("probe", &graph, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let reached: Vec<String> = loop {
+        let text = panels.take_publications().into_iter().rev().find_map(|p| {
+            p.surface
+                .nodes()
+                .values()
+                .find_map(|node| node.text.strip_prefix("reached ").map(str::to_owned))
+        });
+        if let Some(text) = text {
+            break serde_json::from_str(&text).unwrap();
+        }
+        assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+        thread::sleep(Duration::from_millis(5));
+    };
+    let expected: Vec<String> = probes
+        .iter()
+        .map(|route| queued(route))
+        .filter(|op| allowed.get(op) == Some(&Requirement::None))
+        .collect();
+    assert_eq!(reached, expected);
+    let arrived: Vec<String> = panels
+        .take_platform_requests()
+        .into_iter()
+        .map(|request| queued(&request.operation))
+        .collect();
+    assert_eq!(arrived, expected);
+    panels.unmount_extension("probe");
+    panels.close();
+    actor.shutdown();
+}
+
+/// The web's `fetch()` in a v4 extension: a local one's goes out as asked;
+/// a Store one's needs `network` and is asked for public hosts only.
+#[test]
+fn web_fetch_works_locally_and_confined_under_network() {
+    struct Answered(Option<Result<FetchResponse>>);
+    impl pm_runtime_v8::HostRequest for Answered {
+        fn poll(&mut self) -> Option<Result<FetchResponse>> {
+            self.0.take()
+        }
+        fn cancel(&mut self) {}
+    }
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let heard = asked.clone();
+    panels.set_fetch(move |request, confined, _| {
+        heard.lock().unwrap().push((request.url.clone(), confined));
+        Ok(Box::new(Answered(Some(Ok(FetchResponse {
+            status: 200,
+            url: request.url,
+            headers: vec![],
+            body: b"pong".to_vec(),
+        })))))
+    });
+    let network = Arc::new(Mutex::new(true));
+    let granted = network.clone();
+    panels.confine_store(move |_| {
+        let granted = granted.clone();
+        Some(Arc::new(
+            move |op: &str| match op == "fetch" && !*granted.lock().unwrap() {
+                true => Err(Error::Host("fetch needs the network permission".into())),
+                false => Ok(()),
+            },
+        ) as StoreAdmission)
+    });
+    let graph = |confined: bool| {
+        json!({
+            "confined": confined,
+            "sources": {
+                "powermove:bundle": "export * from './index.tsx';",
+                "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
+                    import { useState, useEffect } from 'powermove/hooks';
+                    export function view() {
+                        const [note, setNote] = useState('waiting');
+                        useEffect(() => {
+                            fetch('https://example.com/ping').then(r => r.text())
+                                .then(t => setNote('fetched ' + t), e => setNote('failed ' + String(e.message ?? e)));
+                        }, []);
+                        return jsx('text', { children: note });
+                    }"
+            },
+            "edges": {
+                "powermove:bundle": {"./index.tsx":"index.tsx"},
+                "index.tsx": {
+                    "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                    "powermove/hooks":"runtime:powermove/hooks"
+                }
+            }
+        })
+    };
+    let note = |panels: &mut Builtins, confined: bool| -> String {
+        finish(
+            panels
+                .mount_extension("pinger", &graph(confined), None)
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let note = loop {
+            let found = panels.take_publications().into_iter().rev().find_map(|p| {
+                p.surface
+                    .nodes()
+                    .values()
+                    .map(|node| node.text.clone())
+                    .find(|text| text.starts_with("fetched") || text.starts_with("failed"))
+            });
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        };
+        panels.unmount_extension("pinger");
+        note
+    };
+    assert_eq!(note(&mut panels, false), "fetched pong");
+    assert_eq!(note(&mut panels, true), "fetched pong");
+    *network.lock().unwrap() = false;
+    let refused = note(&mut panels, true);
+    // The page sees the reason as a sentence, not the host's error chain.
+    assert!(
+        refused.ends_with("Fetch needs the network permission."),
+        "{refused}"
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            ("https://example.com/ping".to_owned(), false),
+            ("https://example.com/ping".to_owned(), true)
+        ]
+    );
+    panels.close();
+    actor.shutdown();
 }

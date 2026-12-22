@@ -19,7 +19,7 @@ use crate::model::{self, LayerLoc, str_of};
 
 /// A fresh id with the old app's prefix and shape (`PM.uid`: the prefix and
 /// seven base-36 characters): `L` layers, `k` keyframes, `K` masks, `C`
-/// compositions, `marker` markers, `fx` effects.
+/// compositions, `fx` effects.
 pub fn new_id(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -247,6 +247,32 @@ impl<'a> Cx<'a> {
                 crate::queries::QueryError::NeedsFonts.to_string(),
             )),
             None => Ok(Box::new(crate::text_host::NoFonts)),
+        }
+    }
+
+    /// The geometry host for bounds that can meet 3D objects. Commands hold no
+    /// model assets, so imported models stand in as their recorded boxes.
+    pub fn group_host(&self) -> super::groups::GroupHost {
+        let mut host = super::groups::GroupHost(Default::default());
+        let Some(assets) = self.root().get("assets") else {
+            return host;
+        };
+        for (id, _) in pm_eval::node::entries(assets) {
+            let id = id.to_string_lossy();
+            if let Some(corners) = crate::queries::model_box(self.root(), &id) {
+                host.0.boxes.insert(id, corners);
+            }
+        }
+        host
+    }
+
+    /// What measures `layer` in its own space: a 3D object's bounds are where
+    /// it shows in the frame, so only a group can enclose one.
+    pub fn bounds_host(&self, layer: &Node) -> Box<dyn pm_eval::bounds::LayerHost> {
+        if layer.get("type").and_then(model::str_of) == Some("group") {
+            Box::new(self.group_host())
+        } else {
+            Box::new(pm_eval::bounds::NoHost)
         }
     }
 

@@ -10,5 +10,5 @@ export default function activate(api: PowermoveAPI) {
     },
   });
   api.keybindings.bind({ key: 'alt+shift+e', command: `${api.id}.apply` });
-  api.panels.register({ id: `${api.id}.panel`, title: 'Ease lab', icon: 'puzzle', size: 280, component: Panel });
+  api.panels.register({ id: `${api.id}.panel`, title: 'Ease Lab', icon: 'puzzle', size: 280, component: Panel });
 }

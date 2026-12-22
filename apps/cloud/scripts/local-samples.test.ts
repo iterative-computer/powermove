@@ -74,8 +74,10 @@ test('publishes four public Mara listings, skips repeats, then offers Glass Tint
       const expectedListing = sampleListings[listing.slug]!;
       expect(listing).toMatchObject({ handle: 'mara', name: expectedListing.name, tagline: expectedListing.tagline, category: expectedListing.category, licence: 'MIT' });
     }
-    expect(listingRows.find((row) => row.slug === 'ease-lab')?.permissions).toEqual(['project:write']);
-    expect(listingRows.find((row) => row.slug === 'colour-match')?.permissions).toEqual(['network']);
+    // A listing shows the permissions of the release it offers.
+    const permissions = async (slug: string) => ((await data.db.select().from(releases)).find((row) => (row.manifest as ExtensionManifest).id === slug)?.manifest as ExtensionManifest).permissions;
+    expect(await permissions('ease-lab')).toEqual(['project:write']);
+    expect(await permissions('colour-match')).toEqual(['network']);
 
     const update = await publishLocalSamples({ ...options, update: true });
     expect(update.find((plan) => plan.version === '1.1.0')).toMatchObject({ coordinate: 'mara/glass-tint', status: 'published' });

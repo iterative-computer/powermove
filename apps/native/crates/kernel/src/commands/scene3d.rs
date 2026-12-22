@@ -167,7 +167,7 @@ fn guard(cx: &Cx<'_>, id: &str, path: &str) -> Result<(), CommandError> {
 }
 
 fn guard_intent(cx: &Cx<'_>, id: &str, path: &str, layer: &Value) -> Result<(), CommandError> {
-    if cx.origin().is_generated()
+    if cx.origin().preserves_hand_edits(false)
         && (properties::locked_intent(layer, path) || properties::locked_intent(layer, "3d"))
     {
         return Err(CommandError::PreservedHandEdit {
@@ -184,7 +184,7 @@ fn set_data(cx: &mut Cx<'_>, id: &str, data: Value) -> Result<(), CommandError> 
     let role =
         schema::role(&json).ok_or_else(|| invalid("Choose a model, light or camera layer"))?;
     // Whole-content replacement may not overwrite any preserved content channel.
-    if cx.origin().is_generated()
+    if cx.origin().preserves_hand_edits(false)
         && l.get("locked_intent")
             .and_then(Value::as_object)
             .is_some_and(|m| {
@@ -344,7 +344,7 @@ fn apply(
                 let before=layer.clone();
                 let content=values::obj(&mut layer).get_mut("d").ok_or_else(||invalid("Missing layer content"))?;
                 values::obj(content).insert("extrusion",pm_scene3d::to_model(&data));
-                if cx.origin().is_generated() {
+                if cx.origin().preserves_hand_edits(false) {
                     for (name,path) in all(&before) {
                         if properties::locked_intent(&before,&name) && channels::get(&before,&path)!=channels::get(&layer,&path) {
                             return Err(CommandError::PreservedHandEdit {layer_id:id.clone(),channel:name});
@@ -370,7 +370,7 @@ fn apply(
                         .ok_or_else(|| invalid("Missing 3D content"))?,
                 )
                 .insert("data", pm_scene3d::to_model(&data));
-                if cx.origin().is_generated() {
+                if cx.origin().preserves_hand_edits(false) {
                     for (name, path) in all(&before) {
                         if properties::locked_intent(&before, &name)
                             && channels::get(&before, &path) != channels::get(&layer, &path)
@@ -425,11 +425,7 @@ fn apply(
                     let p = channels::materialize(&mut layer, &path)
                         .ok_or_else(|| invalid(format!("Unknown 3D channel: {path}")))?;
                     let mut value = pm_scene3d::to_model(&value);
-                    let keyed = !super::track::keys_of(&value).is_empty()
-                        || channels::get(&layer, &p).is_some_and(|old| !super::track::keys_of(old).is_empty());
-                    if !properties::agent_keyframe(cx, keyed) {
-                        guard_intent(cx, &id, &path, &layer)?;
-                    }
+                    guard_intent(cx, &id, &path, &layer)?;
                     if let Some(expr) = value
                         .get("expr")
                         .and_then(Value::as_str)
@@ -1487,6 +1483,147 @@ pub fn resolve_scene(
 ) -> Result<pm_scene3d::service::ResolvedScene, CommandError> {
     resolve_scene_with_camera(snapshot, comp, time, None)
 }
+/// A Studio object's definition and data without its inline mesh, and that
+/// mesh. An invalid mesh stays in place, so the scene reports it as usual.
+fn split_mesh(
+    content: &pm_model::Node,
+) -> Option<(pm_model::Map, pm_scene3d::service::SharedMesh)> {
+    use pm_scene3d::service::SharedMesh;
+    type Fields = pm_model::json::ObjectMap<pm_model::Node>;
+    // Each mesh node is checked and hashed once, however often other parts
+    // of the composition change. The weak key does not retain the project.
+    type Known = std::collections::HashMap<
+        usize,
+        (std::sync::Weak<Fields>, std::sync::Arc<str>, usize),
+    >;
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<Known>> = std::sync::OnceLock::new();
+    let except = |fields: &Fields, skip: &[&str]| -> pm_model::Map {
+        fields
+            .iter()
+            .filter(|(key, _)| !skip.iter().any(|skip| key.as_bytes() == skip.as_bytes()))
+            .map(|(key, value)| (key.clone(), value.to_value()))
+            .collect()
+    };
+    let pm_model::NodeKind::Object(data) = content.get("data")?.kind() else {
+        return None;
+    };
+    let pm_model::NodeKind::Object(object) = content.get("data")?.get("object")?.kind() else {
+        return None;
+    };
+    let source = content.get("data")?.get("object")?.get("source")?;
+    source.get("mesh")?;
+    let pm_model::NodeKind::Object(fields) = source.kind() else {
+        return None;
+    };
+    let known = || {
+        KNOWN
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    let address = std::sync::Arc::as_ptr(fields) as usize;
+    let weak = std::sync::Arc::downgrade(fields);
+    let found = known()
+        .get(&address)
+        .filter(|(node, ..)| node.ptr_eq(&weak))
+        .map(|(_, key, vertices)| (key.clone(), *vertices));
+    let (key, vertices) = match found {
+        Some(found) => found,
+        None => {
+            let value = pm_scene3d::from_model(&source.to_value()).ok()?;
+            let (key, vertices) = SharedMesh::identify(&value).ok()?;
+            let mut known = known();
+            known.retain(|_, (node, ..)| node.strong_count() != 0);
+            known.insert(address, (weak, key.clone(), vertices));
+            (key, vertices)
+        }
+    };
+    // A model's recipe describes the mesh taken out here; frames do not read it.
+    let mut object = except(object, &["source", "modeling"]);
+    object.insert("source", pm_scene3d::to_model(&SharedMesh::stand_in()));
+    let mut data = except(data, &["object"]);
+    data.insert("object", Value::Object(object));
+    let mut fields = pm_scene3d::node_fields(content, &["definition"]);
+    fields.insert("data", Value::Object(data));
+    Some((fields, SharedMesh { key, vertices, source: source.clone() }))
+}
+
+/// What the 3D scene reads of one layer, as normalized JSON.
+struct ProjectedLayer {
+    id: Option<String>,
+    value: serde_json::Value,
+    mesh: Option<pm_scene3d::service::SharedMesh>,
+}
+impl ProjectedLayer {
+    /// `None` when the layer plays no part in the 3D scene. Converting and
+    /// checking a layer takes far longer than copying the result, so that
+    /// happens once per stored layer, however often others change.
+    fn of(layer: &pm_model::Node) -> Result<Option<std::sync::Arc<Self>>, CommandError> {
+        static KNOWN: std::sync::OnceLock<pm_scene3d::NodeMemo<ProjectedLayer>> =
+            std::sync::OnceLock::new();
+        let content = layer.get("d");
+        let studio = content.and_then(pm_scene3d::role_from_content).is_some();
+        let extrusion = content.and_then(|d| d.get("extrusion"));
+        let null = pm_eval::node::is_str(layer.get("type"), "null")
+            && layer.get("threeD").and_then(crate::model::bool_of) == Some(true);
+        if !studio && extrusion.is_none() && !null {
+            return Ok(None);
+        }
+        KNOWN
+            .get_or_init(Default::default)
+            .get_or_try(layer, || Self::read(layer, studio))
+            .map(Some)
+    }
+
+    fn read(layer: &pm_model::Node, studio: bool) -> Result<Self, CommandError> {
+        let content = layer.get("d");
+        let id = layer.get("id").and_then(crate::model::str_of).map(str::to_owned);
+        let mut fields = pm_scene3d::node_fields(layer, &["id", "type", "threeD", "name"]);
+        let mut data = pm_model::Map::new();
+        let mut mesh = None;
+        if studio {
+            for (key, value) in pm_scene3d::node_fields(layer, &["from", "dur", "p", "parent"]) {
+                fields.insert(key, value);
+            }
+            let content = content.expect("Studio definition");
+            data = match id.as_ref().and_then(|_| split_mesh(content)) {
+                Some((data, inline)) => {
+                    mesh = Some(inline);
+                    data
+                }
+                None => pm_scene3d::node_fields(content, &["definition", "data"]),
+            };
+            if let Some(masks) = pm_eval::node::array(layer.get("masks")) {
+                fields.insert(
+                    "masks",
+                    Value::Array(
+                        masks
+                            .iter()
+                            .map(|mask| Value::Object(pm_scene3d::node_fields(mask, &["id", "on"])))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        if let Some(extrusion) = content.and_then(|d| d.get("extrusion")) {
+            data.insert("extrusion", extrusion.to_value());
+        }
+        if !data.is_empty() {
+            fields.insert("d", Value::Object(data));
+        }
+        let mut value = pm_scene3d::from_model(&Value::Object(fields)).map_err(invalid)?;
+        if let Some(role) = pm_scene3d::schema::role(&value)
+            && let Some(raw_data) = value.get("d").and_then(|d| d.get("data")).cloned()
+            && let Ok(normalized) = pm_scene3d::schema::layer_data(role, raw_data)
+            && let Some(d_obj) = value.get_mut("d").and_then(serde_json::Value::as_object_mut)
+        {
+            d_obj.insert("data".into(), normalized);
+            d_obj.insert("_pm_normalized".into(), serde_json::Value::Bool(true));
+        }
+        Ok(Self { id, value, mesh })
+    }
+}
+
 /// A transient viewer camera selection; authored data and history are untouched.
 pub fn resolve_scene_with_camera(
     snapshot: &crate::Snapshot,
@@ -1749,6 +1886,7 @@ pub fn resolve_scene_with_evaluator(
         std::sync::Arc<serde_json::Value>,
         std::sync::Arc<std::collections::HashMap<String, usize>>,
         std::sync::Arc<Channels>,
+        std::sync::Arc<pm_scene3d::service::SharedMeshes>,
     );
     // A new document can reuse both the old node address and its revision.
     // The weak key tracks the immutable composition without retaining the project.
@@ -1760,7 +1898,7 @@ pub fn resolve_scene_with_evaluator(
         return Err(invalid("Invalid composition"));
     };
     let cache_key = (std::sync::Arc::downgrade(fields), c_node.rev());
-    let (c, layer_indices, channels) = {
+    let (c, layer_indices, channels, meshes) = {
         let mut cache = PROJECTED_CACHE
             .get_or_init(|| std::sync::Mutex::new(Vec::new()))
             .lock()
@@ -1778,73 +1916,24 @@ pub fn resolve_scene_with_evaluator(
             let source_layers = composition_layers(c_node)?;
             let mut pending_ids = std::collections::HashSet::new();
             let mut layers = Vec::new();
+            let mut meshes = pm_scene3d::service::SharedMeshes::new();
             for layer in source_layers {
-                let content = layer.get("d");
-                let studio = content.and_then(pm_scene3d::role_from_content).is_some();
-                let extrusion = content.and_then(|d| d.get("extrusion"));
-                let null = pm_eval::node::is_str(layer.get("type"), "null")
-                    && layer.get("threeD").and_then(crate::model::bool_of) == Some(true);
-                if !studio && extrusion.is_none() && !null {
+                let Some(shown) = ProjectedLayer::of(layer)? else {
                     continue;
-                }
-                if let Some(id) = layer.get("id").and_then(crate::model::str_of) {
-                    pending_ids.insert(id);
-                }
-                let mut fields = pm_scene3d::node_fields(layer, &["id", "type", "threeD", "name"]);
-                let mut data = pm_model::Map::new();
-                if studio {
-                    for (key, value) in
-                        pm_scene3d::node_fields(layer, &["from", "dur", "p", "parent"])
-                    {
-                        fields.insert(key, value);
-                    }
-                    data = pm_scene3d::node_fields(
-                        content.expect("Studio definition"),
-                        &["definition", "data"],
-                    );
-                    if let Some(masks) = pm_eval::node::array(layer.get("masks")) {
-                        fields.insert(
-                            "masks",
-                            Value::Array(
-                                masks
-                                    .iter()
-                                    .map(|mask| {
-                                        Value::Object(pm_scene3d::node_fields(mask, &["id", "on"]))
-                                    })
-                                    .collect(),
-                            ),
-                        );
+                };
+                if let Some(id) = &shown.id {
+                    pending_ids.insert(id.clone());
+                    if let Some(mesh) = &shown.mesh {
+                        meshes.insert(id.clone(), mesh.clone());
                     }
                 }
-                if let Some(extrusion) = extrusion {
-                    data.insert("extrusion", extrusion.to_value());
-                }
-                if !data.is_empty() {
-                    fields.insert("d", Value::Object(data));
-                }
-                layers.push(Value::Object(fields));
+                layers.push(shown.value.clone());
             }
-            let mut evaluated = pm_scene3d::node_fields(c_node, &["studioQuality"]);
-            evaluated.insert("layers", Value::Array(layers));
-            let mut projected_val =
-                pm_scene3d::from_model(&Value::Object(evaluated)).map_err(invalid)?;
-            if let Some(proj_layers) = projected_val
-                .get_mut("layers")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for layer in proj_layers {
-                    if let Some(role) = pm_scene3d::schema::role(layer)
-                        && let Some(raw_data) = layer.get("d").and_then(|d| d.get("data")).cloned()
-                        && let Ok(normalized) = pm_scene3d::schema::layer_data(role, raw_data)
-                        && let Some(d_obj) = layer
-                            .get_mut("d")
-                            .and_then(serde_json::Value::as_object_mut)
-                    {
-                        d_obj.insert("data".into(), normalized);
-                        d_obj.insert("_pm_normalized".into(), serde_json::Value::Bool(true));
-                    }
-                }
-            }
+            let mut projected_val = pm_scene3d::from_model(&Value::Object(
+                pm_scene3d::node_fields(c_node, &["studioQuality"]),
+            ))
+            .map_err(invalid)?;
+            projected_val["layers"] = serde_json::Value::Array(layers);
             let projected = std::sync::Arc::new(projected_val);
             let mut indices = std::collections::HashMap::with_capacity(pending_ids.len());
             for (index, layer) in source_layers.iter().enumerate() {
@@ -1866,7 +1955,7 @@ pub fn resolve_scene_with_evaluator(
                 cache.remove(0);
             }
             let channels = std::sync::Arc::new(Channels::default());
-            let scene = (projected, indices, channels);
+            let scene = (projected, indices, channels, std::sync::Arc::new(meshes));
             cache.push((cache_key, scene.clone()));
             scene
         }
@@ -1894,8 +1983,9 @@ pub fn resolve_scene_with_evaluator(
         scope.memoize_transforms();
         scope
     });
-    pm_scene3d::service::resolve(
+    pm_scene3d::service::resolve_shared(
         &c,
+        &meshes,
         time,
         &mut Evaluator {
             document: &snapshot.document,

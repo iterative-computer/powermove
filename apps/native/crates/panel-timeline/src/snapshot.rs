@@ -114,6 +114,7 @@ pub struct Transition {
 #[derive(Clone, Debug, Default)]
 struct LayerChannels {
     channels: Vec<Channel>,
+    static_content: OnceLock<Vec<Channel>>,
     path_groups: HashMap<String, String>,
     mask_path_ids: HashMap<String, String>,
 }
@@ -147,6 +148,7 @@ pub struct Layer {
     /// Its media's playback rate (`d.speed`, 1 when absent).
     pub speed: f64,
     pub collapsed: bool,
+    pub smart_group: bool,
     pub group_collapsed: bool,
     pub preferred_track: usize,
     pub scale_linked: bool,
@@ -194,6 +196,49 @@ impl Layer {
     fn channels_data(&self) -> &LayerChannels {
         self.channels_data
             .get_or_init(|| Box::new(collect_layer_channels(&self.raw_node)))
+    }
+
+    pub(crate) fn controls(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        array(self.raw_node.get("smartControls"))
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    as_str(item.get("layer")?)?,
+                    as_str(item.get("path")?)?,
+                    as_str(item.get("label")?)?,
+                ))
+            })
+    }
+
+    // Text, color and other content fields are scalars until the first key.
+    // Keep them out of the ordinary channel list and materialize only on demand.
+    fn static_content(&self, path: &str) -> Option<&Channel> {
+        let content = self.raw_node.get("d")?;
+        let NodeKind::Object(fields) = content.kind() else {
+            return None;
+        };
+        self.channels_data()
+            .static_content
+            .get_or_init(|| {
+                fields
+                    .iter()
+                    .filter_map(|(field, value)| {
+                        matches!(
+                            value.kind(),
+                            NodeKind::Number(_) | NodeKind::String(_) | NodeKind::Bool(_)
+                        )
+                        .then(|| Channel {
+                            path: format!("c.{}", field.to_string_lossy()),
+                            value: value.clone(),
+                            expression: None,
+                            keys: vec![],
+                            labels: None,
+                        })
+                    })
+                    .collect()
+            })
+            .iter()
+            .find(|c| c.path == path)
     }
 
     pub fn channels(&self) -> &[Channel] {
@@ -266,12 +311,6 @@ impl Layer {
     }
 }
 #[derive(Clone, Debug)]
-pub struct Marker {
-    pub id: Option<String>,
-    pub time: f64,
-    pub name: JsString,
-}
-#[derive(Clone, Debug)]
 pub struct TimelineIndex {
     pub doc_id: u64,
     pub revision: u64,
@@ -281,7 +320,6 @@ pub struct TimelineIndex {
     pub duration: f64,
     pub work: [f64; 2],
     pub layers: Vec<Arc<Layer>>,
-    pub markers: Vec<Marker>,
     by_id: Arc<HashMap<String, usize>>,
     source_ordinals: Arc<Vec<usize>>,
     hierarchy: Arc<Hierarchy>,
@@ -410,7 +448,6 @@ impl Default for TimelineIndex {
             duration: 0.,
             work: [0., 0.],
             layers: Vec::new(),
-            markers: Vec::new(),
             by_id: Default::default(),
             source_ordinals: Default::default(),
             hierarchy: Default::default(),
@@ -558,18 +595,6 @@ impl TimelineIndex {
         }
         result.shy_layers = result.layers.iter().any(|layer| layer.shy);
         result.index_keys(self);
-        if let Some(NodeKind::Array(markers)) = comp.get("markers").map(Node::kind) {
-            result.markers = markers
-                .iter()
-                .filter_map(|m| {
-                    Some(Marker {
-                        id: string(m.get("id")),
-                        time: number(m.get("t"))?,
-                        name: js_string(m.get("name")).unwrap_or_default(),
-                    })
-                })
-                .collect();
-        }
         result
     }
 
@@ -862,6 +887,7 @@ impl TimelineIndex {
                     layer.get("collapsed").map(Node::kind),
                     Some(NodeKind::Bool(false))
                 ),
+            smart_group: layer.get("smartControls").is_some(),
             group_collapsed: !matches!(
                 layer.get("collapsed").map(Node::kind),
                 Some(NodeKind::Bool(false))
@@ -921,7 +947,25 @@ impl TimelineIndex {
         None
     }
     pub fn channel(&self, layer: &str, channel: &str) -> Option<&Channel> {
-        self.layer(layer)?.channel(channel)
+        let child = self.layer(layer)?;
+        child.channel(channel).or_else(|| {
+            if !channel.starts_with("c.") {
+                return None;
+            }
+            self.ancestors(child).find(|group| {
+                group.smart_group
+                    && group
+                        .controls()
+                        .any(|(id, path, _)| id == layer && path == channel)
+            })?;
+            child.static_content(channel)
+        })
+    }
+
+    pub(crate) fn ancestors<'a>(&'a self, child: &'a Layer) -> impl Iterator<Item = &'a Layer> {
+        std::iter::successors(Some(child), |layer| self.layer(layer.group.as_deref()?))
+            .skip(1)
+            .take(self.layers.len())
     }
     /// The key `id` on layer `layer` (key ids may repeat across layers).
     pub fn key_on(&self, layer: &str, id: &str) -> Option<(&Layer, &Channel, &Key)> {
@@ -968,10 +1012,9 @@ impl TimelineIndex {
         Some((layer, channel, key))
     }
     /// The nearest razor target can be found with a binary search. Equal
-    /// distances prefer the playhead, then markers, then the original stack.
+    /// distances prefer the playhead, then the original stack.
     pub(crate) fn split_targets(&self) -> &[(f64, usize)] {
         self.split_targets.get_or_init(|| {
-            let markers = self.markers.iter().map(|marker| marker.time);
             let layers = self.layers.iter().flat_map(|layer| {
                 let keys = layer
                     .channels()
@@ -981,8 +1024,7 @@ impl TimelineIndex {
                     .into_iter()
                     .chain(keys)
             });
-            let mut targets: Vec<_> = markers
-                .chain(layers)
+            let mut targets: Vec<_> = layers
                 .enumerate()
                 .filter(|(_, time)| time.is_finite())
                 .map(|(i, time)| (time, i + 1))
@@ -993,11 +1035,6 @@ impl TimelineIndex {
         })
     }
 
-    pub fn marker_at(&self, time: f64) -> Option<&Marker> {
-        self.markers
-            .iter()
-            .find(|m| (m.time - time).abs() < 0.5 / self.fps)
-    }
     /// The latest time the timeline shows: the composition's end, or a
     /// layer or the work area running past it.
     pub fn maximum_time(&self) -> f64 {
@@ -1416,6 +1453,7 @@ fn collect_layer_channels(layer: &Node) -> LayerChannels {
     channels.shrink_to_fit();
     LayerChannels {
         channels,
+        static_content: OnceLock::new(),
         path_groups,
         mask_path_ids,
     }

@@ -108,9 +108,7 @@ impl StudioResourceCache {
                 inner.resources.remove(pos);
             }
             inner.resources.push((stamp, resource));
-            while inner.resources.len() > 32 {
-                inner.resources.remove(0);
-            }
+            trim_oldest(&mut inner.resources, 32, |((_, bytes, _), _)| *bytes as usize);
         }
     }
     fn retain_warmed(&self, meshes: Vec<Arc<Mesh>>, images: Vec<Arc<Vec<u8>>>) {
@@ -120,19 +118,44 @@ impl StudioResourceCache {
                     inner.meshes.push(mesh);
                 }
             }
-            while inner.meshes.len() > 512 {
-                inner.meshes.remove(0);
-            }
+            trim_oldest(&mut inner.meshes, 512, |mesh| mesh_bytes(mesh));
             for img in images {
                 if !inner.images.iter().any(|i| Arc::ptr_eq(i, &img)) {
                     inner.images.push(img);
                 }
             }
-            while inner.images.len() > 256 {
-                inner.images.remove(0);
-            }
+            trim_oldest(&mut inner.images, 256, |image| image.len());
         }
     }
+}
+
+/// Most bytes each list of a [`StudioResourceCache`] keeps alive.
+const SHARED_CACHE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Drop the oldest entries over `count` or [`SHARED_CACHE_BYTES`]. The newest
+/// always stays, so one large model is not read again for every edit.
+fn trim_oldest<T>(entries: &mut Vec<T>, count: usize, bytes: impl Fn(&T) -> usize) {
+    let mut kept = 0;
+    let first = entries
+        .iter()
+        .rev()
+        .take(count)
+        .position(|entry| {
+            let before = kept;
+            kept += bytes(entry);
+            before > 0 && kept > SHARED_CACHE_BYTES
+        })
+        .unwrap_or(entries.len().min(count));
+    entries.drain(..entries.len() - first);
+}
+
+fn mesh_bytes(mesh: &Mesh) -> usize {
+    std::mem::size_of_val(&*mesh.positions)
+        + std::mem::size_of_val(&*mesh.normals)
+        + std::mem::size_of_val(&*mesh.uvs)
+        + std::mem::size_of_val(&*mesh.indices)
+        + std::mem::size_of_val(&*mesh.colors)
+        + std::mem::size_of_val(&*mesh.triangle_materials)
 }
 
 /// Keep the last four environment maps, within 32 MB.
@@ -634,15 +657,21 @@ impl DocumentSource {
     }
     fn mesh(&self, source: &Value) -> Result<Arc<Mesh>, String> {
         let key = serde_json::to_string(source).map_err(|e| e.to_string())?;
-        self.cached_mesh(key, || {
-            let value = pm_scene3d::to_model(source);
-            let pm_model::Value::Object(map) = value else {
-                return Err("Invalid Studio source".into());
-            };
-            Ok(convert_mesh(
-                &pm_render::scene3d::model::source_of(&map)?.geometry(),
-            ))
-        })
+        self.cached_mesh(key, || source_mesh(pm_scene3d::to_model(source)))
+    }
+    /// The mesh of a resolved object. An inline mesh is found by the key its
+    /// document node already has, without reading its vertices again.
+    fn object_mesh(
+        &self,
+        r: &pm_scene3d::service::ResolvedScene,
+        object: &Value,
+    ) -> Result<Arc<Mesh>, String> {
+        match object["id"].as_str().and_then(|id| r.meshes.get(id)) {
+            Some(shared) => {
+                self.cached_mesh(shared.key.to_string(), || source_mesh(shared.source.to_value()))
+            }
+            None => self.mesh(&object["source"]),
+        }
     }
     fn prewarm_imported_meshes(&self, parts: &[pm_scene3d::render::Part]) -> Result<(), String> {
         let animated = parts.iter().any(|part| part.deformed);
@@ -822,6 +851,28 @@ impl DocumentSource {
         }
         Ok(mesh)
     }
+}
+fn source_mesh(source: pm_model::Value) -> Result<Mesh, String> {
+    let pm_model::Value::Object(map) = source else {
+        return Err("Invalid Studio source".into());
+    };
+    let mut mesh = convert_mesh(&pm_render::scene3d::model::source_of(&map)?.geometry());
+    // Linear RGB is part of the immutable source and shares its cache lifetime.
+    if let Some(pm_model::Value::Object(inline)) = map.get("mesh")
+        && let Some(pm_model::Value::Array(rgb)) = inline.get("colors")
+    {
+        if rgb.len() != mesh.positions.len() * 3 {
+            return Err("Expected one RGB triple per Studio vertex".into());
+        }
+        let component = |v: &pm_model::Value| match v {
+            pm_model::Value::Number(c) if (0.0..=1.0).contains(c) => Ok(*c as f32),
+            _ => Err("Invalid Studio vertex color"),
+        };
+        for c in rgb.chunks_exact(3) {
+            mesh.colors.push(v3(component(&c[0])?, component(&c[1])?, component(&c[2])?));
+        }
+    }
+    Ok(mesh)
 }
 impl pm_studio3d_engine::compositor::Source for DocumentSource {
     fn is_offline_export(&self) -> bool {
@@ -1568,7 +1619,7 @@ impl SceneSource for DocumentSource {
                     materials.push(gpu);
                     instances.push(MeshInstance {
                         layer: id.into(),
-                        mesh: self.mesh(&object["source"])?,
+                        mesh: self.object_mesh(&r, object)?,
                         material: materials.len() - 1,
                         material_palette: None,
                         attributes: None,
@@ -2076,6 +2127,42 @@ mod immutable_mesh_cache_tests {
     }
 
     #[test]
+    fn inline_meshes_keep_their_geometry_when_shared_by_the_frame() {
+        use serde_json::json;
+
+        let mut comp = json!({"id":"test","w":640,"h":360,"fps":30,"dur":3,"layers":[]});
+        let source = json!({"mesh":{
+            "positions":[0,0,0,1,0,0,0,1,0], "indices":[0,1,2],
+            "colors":[1,0,0,0,0.5,0,0,0,1]
+        }});
+        let mut layers = vec![];
+        for id in ["leaf", "twin"] {
+            layers.push(pm_scene3d::service::new_layer(
+                &comp, id, id, pm_scene3d::schema::Role::Object,
+                json!({"object":{"source":source}}), json!({}), true, None, 0.,
+            ).unwrap());
+        }
+        comp["layers"] = json!(layers);
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&json!({
+            "id":"project", "compId":"test", "comps":{"test":comp}
+        }))).snapshot().document;
+        let request = SceneRequest {
+            composition: "test".into(), revision: doc.revision(), ticks: 0, width: 640, height: 360,
+        };
+        let document = DocumentSource::new(doc, Default::default());
+        let input = document.scene(&request).unwrap();
+        let meshes: Vec<_> = input.instances.iter().map(|i| &i.mesh).collect();
+        assert_eq!(meshes.len(), 2);
+        assert!(Arc::ptr_eq(meshes[0], meshes[1]), "equal meshes are built once");
+        // Exactly what the whole JSON source builds.
+        let direct = document.mesh(&source).unwrap();
+        assert_eq!(meshes[0].positions, direct.positions);
+        assert_eq!(meshes[0].normals, direct.normals);
+        assert_eq!(meshes[0].colors, vec![v3(1., 0., 0.), v3(0., 0.5, 0.), v3(0., 0., 1.)]);
+        assert_eq!(meshes[0].colors, direct.colors);
+    }
+
+    #[test]
     fn unavailable_live_video_keeps_the_receiving_model() {
         use pm_studio3d_engine::compositor::Source;
         use serde_json::json;
@@ -2224,6 +2311,30 @@ mod immutable_mesh_cache_tests {
         let retired = Arc::downgrade(&parts[0].geometry);
         drop(parts);
         assert!(retired.upgrade().is_none(), "aliases must release retired source data");
+    }
+
+    #[test]
+    fn shared_models_are_held_within_a_byte_budget() {
+        let cache = StudioResourceCache::default();
+        let model = Arc::new(pm_scene3d::render::Resource::new(
+            pm_scene3d::import::load("a.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3").unwrap(),
+        ));
+        let stamp = |i: u32, bytes| (std::path::PathBuf::from(format!("{i}.glb")), bytes, None);
+        const LARGE: u64 = 200 * 1024 * 1024;
+        for i in 0..32 {
+            cache.put_resource(stamp(i, LARGE), model.clone());
+        }
+        let held = |cache: &StudioResourceCache| -> u64 {
+            cache.inner.lock().unwrap().resources.iter().map(|((_, bytes, _), _)| bytes).sum()
+        };
+        assert!(held(&cache) <= SHARED_CACHE_BYTES as u64, "{} bytes held", held(&cache));
+        assert!(cache.get_resource(&stamp(31, LARGE)).is_some());
+        assert!(cache.get_resource(&stamp(30, LARGE)).is_some());
+        // A model over the budget on its own is still kept while it is in use.
+        let huge = stamp(99, SHARED_CACHE_BYTES as u64 + 1);
+        cache.put_resource(huge.clone(), model);
+        assert!(cache.get_resource(&huge).is_some());
+        assert_eq!(cache.inner.lock().unwrap().resources.len(), 1);
     }
 
     #[test]

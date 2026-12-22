@@ -1,8 +1,9 @@
 import { basename } from 'node:path';
 import { encodeCommit, encodeLoose, hashObject } from '@powermove/registry/git';
-import { parseManifest, type ExtensionManifest } from '@powermove/registry/manifest';
+import type { ExtensionManifest } from '@powermove/registry/manifest';
 import { walkDir } from '@powermove/registry/node';
-import { scanFiles } from '@powermove/registry/scan';
+import { checkRelease } from '@powermove/registry/rules';
+import { PERMISSIONS_API_VERSION, scanCapabilities, scanFiles, undeclaredCapabilities, undeclaredCapabilitiesText } from '@powermove/registry/scan';
 import { snapshot, type SnapshotInput } from '@powermove/registry/snapshot';
 import type { Snapshot } from '@powermove/registry/snapshot';
 
@@ -46,27 +47,44 @@ export function builtinCategory(manifest: ExtensionManifest): Category {
   return 'tools';
 }
 
-function parseExtension(input: SnapshotInput[], dir: string): ExtensionManifest {
-  const file = input.find(item => item.path === 'manifest.json');
-  if (!file) throw new Error(`${dir}: manifest.json is missing`);
-  let raw: unknown;
-  try { raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(file.bytes)); }
-  catch { throw new Error(`${dir}: manifest.json is invalid JSON or UTF-8`); }
-  const parsed = parseManifest(raw);
-  if (!parsed.ok) throw new Error(`${dir}: ${parsed.error}`);
-  return parsed.manifest;
-}
-
-function scanExtension(input: SnapshotInput[], coordinate: string): void {
+function textFiles(input: SnapshotInput[]): { path: string; text: string }[] {
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  const textFiles = input.flatMap(file => {
+  return input.flatMap(file => {
     try { return [{ path: file.path, text: decoder.decode(file.bytes) }]; }
     catch { return []; }
   });
-  const findings = scanFiles(textFiles);
+}
+
+/** The release the Store takes, or why not: the rules native admission shares, the secret scan and the declared permissions. */
+function checkExtension(input: SnapshotInput[], dir: string): ExtensionManifest {
+  const checked = checkRelease(input);
+  if (!checked.ok) throw new Error(`${dir}: ${checked.detail}`);
+  const files = textFiles(input);
+  const findings = scanFiles(files);
   if (findings.blocked.length || findings.waived.length) {
-    throw new Error(`${coordinate}: secret scan found ${[...findings.blocked, ...findings.waived].map(f => `${f.path}:${f.line} (${f.kind})`).join(', ')}`);
+    throw new Error(`${dir}: secret scan found ${[...findings.blocked, ...findings.waived].map(f => `${f.path}:${f.line} (${f.kind})`).join(', ')}`);
   }
+  const undeclared = undeclaredCapabilities(files, checked.manifest);
+  if (undeclared.length) throw new Error(`${dir}: ${undeclaredCapabilitiesText(undeclared, checked.manifest.apiVersion)}`);
+  return checked.manifest;
+}
+
+/**
+ * A built-in written before manifest permissions (apiVersion 1 and 2, the v1 app's built-ins) as the Store takes it: apiVersion 3, declaring
+ * the permissions its code uses. The Store keeps refusing undeclared use; the app granted these built-ins everything, so declaring what
+ * they use grants nothing new. Other manifests, and every other file, are left as they are.
+ */
+export function migrateLegacyBuiltin(input: SnapshotInput[]): SnapshotInput[] {
+  const file = input.find(item => item.path === 'manifest.json');
+  if (!file) return input;
+  let raw: Record<string, unknown>;
+  try { raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(file.bytes)); }
+  catch { return input; }
+  if (typeof raw?.apiVersion !== 'number' || raw.apiVersion >= PERMISSIONS_API_VERSION) return input;
+  const permissions = [...new Set(scanCapabilities(textFiles(input), PERMISSIONS_API_VERSION).map(finding => finding.capability))];
+  const manifest = { ...raw, apiVersion: PERMISSIONS_API_VERSION, ...(permissions.length ? { permissions } : {}) };
+  const bytes = new TextEncoder().encode(`${JSON.stringify(manifest, null, 2)}\n`);
+  return input.map(item => item === file ? { ...item, bytes } : item);
 }
 
 async function api(fetcher: Fetch, url: string, token: string, init: RequestInit = {}): Promise<Response> {
@@ -112,12 +130,11 @@ export async function publishExtensions(options: PublishExtensionsOptions): Prom
   const plans: BuiltinPlan[] = [];
   for (const dir of dirs) {
     const input = await readDir(dir);
-    const manifest = parseExtension(input, dir);
+    const manifest = checkExtension(input, dir);
     const coordinate = `${options.handle}/${manifest.id}`;
     const folder = basename(dir);
     if (folder !== manifest.id && folder !== `${manifest.id}@${manifest.version}`)
       throw new Error(`${dir}: manifest id/version ${manifest.id}@${manifest.version} does not match the directory name`);
-    scanExtension(input, coordinate);
     const snap = await snapshot(input);
     const listing = typeof options.listing === 'function' ? options.listing(manifest, dir) : options.listing;
     const finalListing = listing ?? { name: manifest.name, tagline: manifest.description ?? manifest.name, category: builtinCategory(manifest), licence: 'MIT' };
@@ -164,8 +181,10 @@ export async function publishExtensions(options: PublishExtensionsOptions): Prom
 }
 
 export function publishBuiltins(options: PublishBuiltinsOptions): Promise<BuiltinPlan[]> {
+  const readDir = options.readDir ?? walkDir;
   return publishExtensions({
     ...options,
+    readDir: async (dir) => migrateLegacyBuiltin(await readDir(dir)),
     handle: 'powermove',
     notes: options.notes ?? `Powermove ${options.appVersion}`,
     listing: (manifest) => ({

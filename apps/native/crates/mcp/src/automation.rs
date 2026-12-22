@@ -206,6 +206,8 @@ pub type AgentGrants = Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Syn
 pub type AgentWorkspace = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 /// The project a grant token's run was started from (none for an app thread).
 pub type AgentProjects = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Where the person was as they last told a grant token's run something.
+pub type AgentAsked = Arc<dyn Fn(&str) -> Option<pm_agents::launch::Asked> + Send + Sync>;
 pub trait SurfaceHook: Send + Sync {
     fn call(&self, tool: &str, project: Option<&str>, args: &Value) -> Result<Value>;
 }
@@ -299,6 +301,7 @@ pub struct Automation {
     pub agent_grants: Option<AgentGrants>,
     pub agent_workspace: Option<AgentWorkspace>,
     pub agent_projects: Option<AgentProjects>,
+    pub agent_asked: Option<AgentAsked>,
     pub media_registry: Option<Arc<dyn crate::media::MediaRegistry>>,
     pub media_importer: Option<Arc<dyn crate::services::MediaImporter>>,
     pub speech: Option<Arc<dyn crate::services::Speech>>,
@@ -376,6 +379,7 @@ impl Automation {
             agent_grants: None,
             agent_workspace: None,
             agent_projects: None,
+            agent_asked: None,
             media_registry: None,
             media_importer: None,
             speech: None,
@@ -681,33 +685,6 @@ impl Automation {
         }
         Ok(identity)
     }
-    pub fn project_memory(
-        &mut self,
-        id: &str,
-        args: &Value,
-        writer: u32,
-    ) -> Result<pm_model::Value> {
-        let view = self.view(id)?;
-        let document = view.document;
-        let prepared = crate::memory_admission::prepare(
-            view.snapshot
-                .root()
-                .ok_or_else(|| Error::invalid("Missing document"))?,
-            args,
-        )?;
-        match prepared {
-            crate::memory_admission::Prepared::Read(value) => Ok(value),
-            crate::memory_admission::Prepared::Write(call) => {
-                let ack = self.call(
-                    id,
-                    Request::new(Caller::realm(writer, 1, Origin::Mcp), call)
-                        .with_document(document),
-                )?;
-                crate::memory_admission::result(ack)
-            }
-        }
-    }
-
     pub fn read_document(&self, id: &str) -> Result<Value> {
         document_json(&self.view(id)?.snapshot)
     }
@@ -1234,7 +1211,7 @@ impl Automation {
                 .ok_or_else(|| Error::invalid("output must be sdr, pq or hlg"))?,
         };
         let peak = args["masteringPeak"].as_f64().unwrap_or(1000.0);
-        let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{},"markers":[]});
+        let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{}});
         pm_kernel::model::set_new_project_output(&mut value, output, peak)
             .map_err(Error::invalid)?;
         if let Some(host) = self.app() {

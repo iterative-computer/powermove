@@ -329,20 +329,13 @@ mod tests {
         fs::write(mine.join("SKILL.md"), guide).unwrap();
         let question = "What is on the timeline?";
         let pinned = pin_in(Some(&profile), &format!("/dialogue-pass {question}")).unwrap();
-        let memory = "\n\nPROJECT MEMORY (kept)\n- Quiet introduction";
         let prefix = "THREAD CONTEXT\nEarlier";
         let prompt = format!("{prefix}\n\nUSER REQUEST\n{pinned}");
-        let sent = crate::context::with_memory(&prompt, memory);
-        let brief = crate::continuation_guard::user_brief(&sent);
+        let brief = crate::continuation_guard::user_brief(&prompt);
         assert_eq!(brief, question);
         assert!(crate::continuation_guard::is_pure_question_prompt(brief));
-        assert_eq!(sent, format!("{prefix}{memory}\n\nUSER REQUEST\n{pinned}"));
-        assert!(sent.contains(guide));
+        assert!(prompt.contains(guide));
         assert_eq!(crate::continuation_guard::user_brief(&pinned), question);
-        assert_eq!(
-            crate::context::with_memory(&pinned, memory),
-            format!("{pinned}{memory}")
-        );
         fs::remove_dir_all(profile).unwrap();
     }
 

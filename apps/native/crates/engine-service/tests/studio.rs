@@ -3079,6 +3079,112 @@ fn material_capture_preserves_source_masks_effects_and_child_visibility() {
 }
 
 #[test]
+fn material_capture_deduplicates_same_frame_receivers_and_caches_static_fx() {
+    use pm_studio3d_engine::compositor::Source;
+    use studio::SceneSource;
+    let mut project = captured_project(json!({"layerId":"art"}));
+    let layers = project["comps"]["test"]["layers"].as_array_mut().unwrap();
+    let index = layers.iter().position(|l| l["id"] == "terrain").unwrap();
+    layers[index]["d"]["data"]["object"]["materialOptions"]["p"]["acceptsLights"] = json!(true);
+    layers[index]["d"]["data"]["object"]["material"] =
+        json!({"screen":"screen","p":{"color":"#FFFFFF"}});
+    let mut second = layers[index].clone();
+    second["id"] = json!("second");
+    layers.push(second);
+    let mut bg = source_art("bg", "solid", None, "#204080");
+    bg["fx"] = json!([{"id":"grad","type":"gradient","on":true,"p":{}}]);
+    project["comps"]["screen"] = json!({
+        "id":"screen","w":32,"h":32,"fps":30,"dur":2,
+        "backgroundFill":{"type":"none"},"layers":[bg]
+    });
+    let doc = project_document(&project);
+    let mut renderer = Renderer::headless().unwrap();
+    let req = studio::SceneRequest {
+        composition: "test".into(),
+        revision: doc.revision(),
+        ticks: pm_protocol::common::TICKS_PER_SECOND / 4,
+        width: 64,
+        height: 64,
+    };
+    let source = studio::DocumentSource::new(doc, Default::default());
+    source
+        .prepare_materials(&mut renderer, &req, studio::Tier::QualityLive)
+        .unwrap();
+    let input = source.scene(&req).unwrap();
+    assert!(source.layer_failures(&req).unwrap().is_empty());
+    assert_eq!(input.maps.as_ref().unwrap().layers.len(), 1);
+    assert_eq!(
+        renderer.material_capture_stats().captures,
+        1,
+        "identical same-frame receiver captures must deduplicate"
+    );
+    let next = studio::SceneRequest {
+        ticks: pm_protocol::common::TICKS_PER_SECOND / 2,
+        ..req
+    };
+    source
+        .prepare_materials(&mut renderer, &next, studio::Tier::QualityLive)
+        .unwrap();
+    assert_eq!(
+        renderer.material_capture_stats().captures,
+        1,
+        "static time-independent built-in fx must keep Clock::fixed caching"
+    );
+}
+
+/// An extension may replace a built-in effect. Its shader can read the time
+/// whatever its id says, so what it draws is captured again for every frame.
+#[test]
+fn material_capture_redraws_a_replaced_builtin_effect_every_frame() {
+    use pm_protocol::definitions::{DefinitionKind, DefinitionOrigin};
+    use pm_studio3d_engine::compositor::Source;
+    use studio::SceneSource;
+    let mut project = captured_project(json!({"layerId":"art"}));
+    let paint = project["comps"]["test"]["layers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|l| l["id"] == "paint")
+        .unwrap();
+    paint["fx"] = json!([{"id":"grad","type":"gradient","on":true,"p":{}}]);
+    let doc = project_document(&project);
+    let mut renderer = Renderer::headless().unwrap();
+    renderer.set_document_effects(&doc, &[]).unwrap();
+    let mut fork = renderer
+        .definitions()
+        .definitions
+        .into_iter()
+        .find(|d| d.kind == DefinitionKind::Effect && d.id.as_str() == "gradient")
+        .unwrap();
+    fork.origin = DefinitionOrigin::Fork;
+    let glsl = fork.glsl.as_mut().unwrap();
+    glsl.source = "#version 300 es\nprecision highp float;\nin vec2 v_st;\nuniform sampler2D u_tex;\nuniform float u_time;\nout vec4 o;\nvoid main(){ o = vec4(u_time, 0., 0., 1.) * texture(u_tex, v_st).a; }".into();
+    glsl.body_utf8_len = glsl.source.len() as u32;
+    glsl.body_utf16_len = glsl.source.len() as u32;
+    renderer.set_document_effects(&doc, &[fork]).unwrap();
+    let source = studio::DocumentSource::new(doc.clone(), Default::default())
+        .with_capture_definitions(renderer.definitions());
+    let mut red = |ticks| {
+        let request = studio::SceneRequest {
+            composition: "test".into(),
+            revision: doc.revision(),
+            ticks,
+            width: 64,
+            height: 64,
+        };
+        source
+            .prepare_materials(&mut renderer, &request, studio::Tier::QualityLive)
+            .unwrap();
+        let input = source.scene(&request).unwrap();
+        assert!(source.layer_failures(&request).unwrap().is_empty());
+        let pixels = &input.maps.as_ref().unwrap().layers[0];
+        pixels[pixels.len() / 2]
+    };
+    let second = pm_protocol::common::TICKS_PER_SECOND;
+    assert_ne!(red(second / 4), red(second * 3 / 4));
+}
+
+#[test]
 fn studio_view_cameras_select_named_layers_and_all_six_orthographic_axes() {
     use studio::{Axis, SceneSource, ViewCamera};
     let original = document(false, 100.);

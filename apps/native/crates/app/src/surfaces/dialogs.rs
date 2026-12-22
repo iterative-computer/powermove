@@ -46,6 +46,8 @@ pub struct WindowId(pub String);
 pub enum NativePiece {
     Sheet,
     TextField,
+    /// Several lines of prose (an About): a sheet-wide editor under its title.
+    TextArea,
     NumberField,
     PopUpButton,
     Radio,

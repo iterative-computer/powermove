@@ -694,3 +694,29 @@ fn token_spacing_and_binary_visibility_keep_literal_visual_values_rejected() {
         assert!(validate_panel(&s,&tokens(),&Layout::new()).iter().any(|d|d.code == "nonTokenValue"));
     }
 }
+#[test]
+fn a_bare_button_is_the_kit_push_button_and_a_styled_one_is_its_own() {
+    let mut s = Surface::default();
+    let mut ops = vec![];
+    for (id, patch) in [
+        (1, json!({})),
+        (2, json!({"style": {"padding": {"token": "metrics.gap"}}})),
+        (3, json!({"class": "pill"})),
+        (4, json!({"metadata": {"glassItem": {"title": "Keep Waiting"}}})),
+        (5, json!({"control": "back-title", "label": "Back"})),
+    ] {
+        ops.push(Op::Create { id, r#type: "button".into() });
+        ops.push(Op::SetProps { id, patch: props(patch) });
+        ops.push(Op::InsertBefore { parent: 0, id, before: None });
+    }
+    ops.push(Op::Create { id: 6, r#type: "text".into() });
+    ops.push(Op::SetText { id: 6, text: "Check".into() });
+    ops.push(Op::InsertBefore { parent: 1, id: 6, before: None });
+    s.apply(Commit { base_revision: 0, ops }).unwrap();
+    let of = |id| Component::of(s.node(id).unwrap());
+    assert_eq!(of(1), Some(Component::PushButton));
+    assert_eq!(accessible_label(&s, s.node(1).unwrap()), "Check");
+    for id in 2..=5 {
+        assert_eq!(of(id), None, "button {id} draws itself");
+    }
+}

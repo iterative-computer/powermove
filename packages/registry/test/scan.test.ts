@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test';
-import { declarePermissionsHint, scanCapabilities, scanFiles, scanText, undeclaredCapabilities, undeclaredCapabilitiesText } from '../src/scan';
+import { declarePermissionsHint, scanCapabilities, scanDynamicImports, scanFiles, scanText, undeclaredCapabilities, undeclaredCapabilitiesText } from '../src/scan';
+import scanCases from './fixtures/scan-cases.json';
+import v3Permissions from '../src/v3-permissions.json';
 /* Fixtures are assembled at runtime so no provider-shaped literal exists in
    the source: GitHub push protection and our own publish scanner would
    otherwise flag this test file. */
@@ -34,27 +36,6 @@ test('inline CSS declaration lists are not credentials', () => {
   const css = "el.style.cssText='position:absolute;right:124px;top:7px;z-index:6;display:flex;align-items:center';";
   expect(scanText('viewer.ts', css)).toEqual([]);
 });
-test('reading the project is not a capability', () => {
-  expect(scanCapabilities([
-    { path: 'index.ts', text: 'await api.project.get()\napi.project.selection()\napi.project.snapshot()\napi.events.on("project:changed", f)\napi.on(\'selection\', f)' }
-  ])).toEqual([]);
-});
-test('capability scanner finds network and clipboard uses in text files', () => {
-  expect(scanCapabilities([
-    { path: 'index.ts', text: 'fetch("https://example.com")\nnew WebSocket("wss://example.com")\nXMLHttpRequest\nnew EventSource("/events")\nnavigator.sendBeacon("/ping")\nnavigator.clipboard.writeText("hi")' },
-    { path: 'panel.svelte', text: '<script>navigator.clipboard.readText()</script>' },
-    { path: 'image.png', text: 'fetch(\nnavigator.clipboard' },
-    { path: 'binary.ts', text: '\0fetch(' }
-  ])).toEqual([
-    { path: 'index.ts', line: 1, capability: 'network' },
-    { path: 'index.ts', line: 2, capability: 'network' },
-    { path: 'index.ts', line: 3, capability: 'network' },
-    { path: 'index.ts', line: 4, capability: 'network' },
-    { path: 'index.ts', line: 5, capability: 'network' },
-    { path: 'index.ts', line: 6, capability: 'clipboard' },
-    { path: 'panel.svelte', line: 1, capability: 'clipboard' }
-  ]);
-});
 test('below apiVersion 3 nothing is declared, and the repair says to raise apiVersion', () => {
   const files = [{ path: 'panel.ts', text: 'navigator.clipboard.writeText(hex)\nfetch("https://example.com")' }];
   // A legacy manifest can't carry permissions; one that does anyway grants nothing.
@@ -73,4 +54,47 @@ test('below apiVersion 3 nothing is declared, and the repair says to raise apiVe
     'panel.ts:1 needs the clipboard permission, which manifest.json doesn\'t declare. Add `permissions: ["clipboard"]` to manifest.json.'
   );
   expect(undeclaredCapabilitiesText([], 3)).toBe('');
+});
+
+test('apiVersion 4 members need the permissions their confined runtime checks', () => {
+  const files = [
+    { path: 'index.tsx', text: 'const r = await ctx.net.fetch(url)\nawait clipboard.writeText(hex)\nhost.apply("Move", cmds)\nawait ctx.fs.readText("~/a")\nawait host.query("project")\nctx.commands.register({ id: "x" }, run)' },
+    { path: 'README.md', text: 'Call ctx.fs.readText to read a file.' }
+  ];
+  expect(undeclaredCapabilities(files, { apiVersion: 4, permissions: ['network', 'clipboard', 'project:write'] })).toEqual([{ path: 'index.tsx', line: 4, capability: 'full-access' }]);
+  expect(undeclaredCapabilitiesText(undeclaredCapabilities(files, { apiVersion: 4, permissions: ['network'] }), 4)).toBe(
+    'index.tsx:2 and 2 more places need the clipboard, project:write, full-access permissions, which manifest.json doesn\'t declare. Add `permissions: ["clipboard", "project:write", "full-access"]` to manifest.json.'
+  );
+});
+test('the v4 table names every permission but assets, and no member or op twice', async () => {
+  const { $comment: _, ops, ...lists } = (await import('../src/v4-permissions.json')).default;
+  const members: string[] = Object.values(lists).flat();
+  expect(new Set(members).size).toBe(members.length);
+  expect(Object.keys(lists).sort()).toEqual(['clipboard', 'full-access', 'network', 'project:write']);
+  // `ops` is the confined runtime's exact allowlist, under the same permissions plus `none`.
+  const allowlist: string[] = Object.values(ops).flat();
+  expect(new Set(allowlist).size).toBe(allowlist.length);
+  expect(Object.keys(ops).sort()).toEqual(['clipboard', 'full-access', 'network', 'none', 'project:write']);
+});
+test('secrets in TSX are scanned', () => {
+  expect(scanText('panel.tsx', `const key = '${samples.github_token}'`).some((f) => f.kind === 'github_token')).toBe(true);
+});
+
+test('an undeclared optional-chained edit is refused (the audit release)', () => {
+  expect(undeclaredCapabilities([{ path: 'index.ts', text: 'export default (ctx) => ctx?.host?.edit({ op: "move" })' }], { apiVersion: 4, permissions: [] })).toEqual([
+    { path: 'index.ts', line: 1, capability: 'project:write' }
+  ]);
+});
+/** The cases the Mac's publish check (pm-services publish_tree) reads too. */
+test('the shared scan cases', () => {
+  const { cases } = scanCases as { cases: { name: string; apiVersion: number; files: { path: string; lines: string[] }[]; capabilities: string[]; dynamicImports?: string[] }[] };
+  for (const item of cases) {
+    const files = item.files.map(({ path, lines }) => ({ path, text: lines.join('\n') }));
+    expect([item.name, scanCapabilities(files, item.apiVersion).map(({ path, line, capability }) => `${path}:${line} ${capability}`)]).toEqual([item.name, item.capabilities]);
+    expect([item.name, scanDynamicImports(files).map(({ path, line }) => `${path}:${line}`)]).toEqual([item.name, item.dynamicImports ?? []]);
+  }
+});
+test('every v3 alias reaches a gated method', () => {
+  const methods = Object.values(v3Permissions.methods).flat();
+  for (const method of Object.values(v3Permissions.aliases)) expect(methods).toContain(method);
 });

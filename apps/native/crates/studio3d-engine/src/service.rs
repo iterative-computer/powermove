@@ -353,6 +353,11 @@ pub trait FastRenderer: Send {
     }
 }
 
+/// Playing frames after which the scaler kept ready for the paused picture
+/// goes: it holds as much memory as the one in use, and pausing builds it
+/// again in about a tenth of a second.
+const SPARE_FRAMES: u32 = 60;
+
 /// Synchronous worker API. A native engine host must queue calls onto its
 /// worker; UI callbacks must never invoke/join these operations.
 #[derive(Default)]
@@ -367,6 +372,8 @@ pub struct StudioService {
     last_preview_camera: Option<ShotCamera>,
     last_trace_size: Option<(u32, u32)>,
     held_frame: Option<HeldFrame>,
+    /// Playing frames since the last still or gesture, for [`SPARE_FRAMES`].
+    played: u32,
     geometry_identity: Option<GeometryIdentity>,
     photon_layer_worlds: Vec<Option<[f64; 16]>>,
     resource_start: usize,
@@ -555,6 +562,12 @@ impl StudioService {
             && source.preview_cancelled(&request)
         {
             return Err(pm_studio::SUPERSEDED.into());
+        }
+        self.played = if tier == Tier::QualityPlayback { self.played.saturating_add(1) } else { 0 };
+        if self.played > SPARE_FRAMES
+            && let Some(renderer) = &mut self.renderer
+        {
+            renderer.release_spare_scaler();
         }
         let mut quality = if matches!(tier, Tier::Final { .. }) {
             source
@@ -824,8 +837,10 @@ impl StudioService {
         if instant_cycles && !combined_all && outputs.len() != 1 {
             // A video frame can also hand over its background separately,
             // e.g. when text or an adjustment layer sits between it and the
-            // models. Cities keep the several times faster temporal path.
+            // models. Cities keep the several times faster temporal path, and
+            // an adaptive frame has no void mask to split it by.
             instant_cycles = source.is_video_sequence()
+                && !strict_sampling
                 && failures.is_empty()
                 && !heavy
                 && owns_only_background(&outputs, extracted.layers.len())
@@ -2215,6 +2230,10 @@ impl StudioService {
 
     pub fn allocated_gpu_bytes(&self) -> Option<u64> {
         self.renderer.as_ref().and_then(Renderer::allocated_gpu_bytes)
+    }
+
+    pub fn holds_spare_scaler(&self) -> bool {
+        self.renderer.as_ref().is_some_and(Renderer::holds_spare_scaler)
     }
 
     pub fn geometry_uploads(&self) -> u64 {

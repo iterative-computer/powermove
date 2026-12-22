@@ -251,12 +251,7 @@ impl GizmoSurface {
                 point(a.x.min(b.x), a.y.min(b.y)),
                 point(a.x.max(b.x), a.y.max(b.y)),
             );
-            window.paint_quad(
-                PaintQuad::new(bounds)
-                    .background(accent.opacity(tokens.ink.tint))
-                    .border_color(accent)
-                    .border_widths(1.),
-            );
+            pm_shell::kit::selection_box(window, bounds, tokens);
         }
     }
 

@@ -13,6 +13,7 @@ use pm_kernel::{Caller, Request};
 
 #[derive(Clone, Debug)]
 struct Entry {
+    published_control: bool,
     bindings: Vec<Binding>,
     selection: std::sync::Arc<[String]>,
     document: u64,
@@ -22,6 +23,7 @@ pub struct V4Adapter {
     next: u64,
     entries: HashMap<String, Entry>,
     selection: Option<(u64, std::sync::Arc<[String]>)>,
+    position_scrub: Option<(u64, String, EditSession)>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum V4Action {
@@ -74,6 +76,7 @@ impl V4Adapter {
         self.entries.insert(
             handle.clone(),
             Entry {
+                published_control: false,
                 bindings,
                 selection,
                 document: model.published.snapshot.doc_id,
@@ -81,6 +84,17 @@ impl V4Adapter {
         );
         Ok(handle)
     }
+    /// A child binding is valid only while its publication and ancestry still exist.
+    pub fn register_control(
+        &mut self,
+        model: &Inspector,
+        binding: Binding,
+    ) -> Result<String, InspectorError> {
+        let handle = self.register(model, vec![binding])?;
+        self.entries.get_mut(&handle).unwrap().published_control = true;
+        Ok(handle)
+    }
+
     /// The layers `handle` was made for (it never follows a new selection).
     pub fn selection(&self, handle: &str) -> Option<std::sync::Arc<[String]>> {
         self.entries.get(handle).map(|e| e.selection.clone())
@@ -89,6 +103,7 @@ impl V4Adapter {
         self.entries.remove(handle);
     }
     pub fn retire(&mut self) {
+        self.position_scrub = None;
         self.entries.clear();
         self.selection = None;
     }
@@ -101,6 +116,21 @@ impl V4Adapter {
             || entry.document != model.published.snapshot.doc_id
         {
             return Err(InspectorError::InvalidInput);
+        }
+        if entry.published_control {
+            let group = model.primary().ok_or(InspectorError::InvalidInput)?;
+            let property = entry.bindings[0]
+                .property_id()
+                .ok_or(InspectorError::InvalidInput)?;
+            let items = crate::view::node_array(model.layer_node(group)?.get("smartControls"));
+            if !model.inside_group(&property.layer, group)
+                || !items.iter().any(|c| {
+                    crate::view::node_text(c, "layer") == property.layer
+                        && crate::view::node_text(c, "path") == property.path
+                })
+            {
+                return Err(InspectorError::InvalidInput);
+            }
         }
         Ok(entry)
     }
@@ -147,6 +177,56 @@ impl V4Adapter {
     ) -> Result<Request, InspectorError> {
         let bindings = self.entry(model, handle)?.bindings.clone();
         model.set_many(caller, &bindings, values, time)
+    }
+    /// Native gesture steps replace the previous preview. Reuse the original
+    /// values even after the panel has published a preview back to the model.
+    pub fn scrub_position(
+        &mut self,
+        model: &mut Inspector,
+        caller: Caller,
+        handle: &str,
+        gesture: u64,
+        value: f64,
+        time: f64,
+    ) -> Result<Option<Request>, InspectorError> {
+        if model.selected_layers().len() < 2 {
+            return Ok(None);
+        }
+        if let Some((active, origin, _)) = &self.position_scrub
+            && *active == gesture
+            && origin != handle
+        {
+            return Err(InspectorError::InvalidInput);
+        }
+        let entry = self.entry(model, handle)?;
+        let [binding @ Binding::Property(id)] = entry.bindings.as_slice() else {
+            return Ok(None);
+        };
+        if !matches!(id.path.as_str(), "position.x" | "position.y" | "position.z")
+            || !entry.selection.contains(&id.layer)
+        {
+            return Ok(None);
+        }
+        if self
+            .position_scrub
+            .as_ref()
+            .is_none_or(|(active, ..)| *active != gesture)
+        {
+            let session = model.capture_position_scrub(binding, time)?;
+            self.position_scrub = Some((gesture, handle.into(), session));
+        }
+        let (_, _, session) = self.position_scrub.as_mut().unwrap();
+        let commands = model.session_commands(session, &[value.into()], true)?;
+        model.transaction(caller, commands).map(Some)
+    }
+    pub fn finish_scrub(&mut self, gesture: u64) {
+        if self
+            .position_scrub
+            .as_ref()
+            .is_some_and(|(active, ..)| *active == gesture)
+        {
+            self.position_scrub = None;
+        }
     }
     pub fn begin(
         &self,

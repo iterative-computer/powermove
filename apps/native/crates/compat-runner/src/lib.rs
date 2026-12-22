@@ -13,11 +13,13 @@ use std::{
 pub mod adapter;
 pub mod compile;
 pub mod discovery;
+pub mod ext_write;
 pub mod files;
 pub mod host;
 mod image;
 pub mod manifest;
 pub mod net;
+pub mod provenance;
 mod recorder;
 mod store_dispatch;
 pub mod store_host;
@@ -521,8 +523,8 @@ mod tests {
     fn native_kernel_publication_exposes_the_legacy_open_composition() {
         let runner = runner();
         assert_eq!(runner.json("PM.proj").unwrap(), initial()["document"]);
-        let result=runner.json("(()=>{__compat.realm.history.do('Synthetic marker',()=>PM.proj.markers.push({id:'synthetic-marker',t:0,name:'Synthetic'}));const count=PM.proj.markers.length;PM.hist.undo();return [count,PM.proj.markers.length,PM.proj.w,PM.proj.compId]})()").unwrap();
-        assert_eq!(result, json!([1, 0, 320, "synthetic-comp"]));
+        let result=runner.json("(()=>{__compat.realm.history.do('Synthetic work area',()=>PM.proj.work[1]=1);const end=PM.proj.work[1];PM.hist.undo();return [end,PM.proj.work[1],PM.proj.w,PM.proj.compId]})()").unwrap();
+        assert_eq!(result, json!([1, 2, 320, "synthetic-comp"]));
     }
     #[test]
     fn missing_kernel_method_is_acknowledged_without_poisoning_the_channel() {

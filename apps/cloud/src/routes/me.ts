@@ -4,7 +4,8 @@ import { ApiError, Me, type MeDto } from '@powermove/registry/wire';
 import { and, eq, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { user } from '../db/auth-schema';
-import { extensions, installs, publishers, releases, repos, userSettings } from '../db/schema';
+import { extensions, installs, publishers, userSettings } from '../db/schema';
+import { apiOf, listingQuery, onlyNewer } from './store';
 import { isReserved } from '../handles';
 import { lineageFor, toListing } from '../dto';
 import { canViewDetail } from '../lifecycle';
@@ -133,17 +134,13 @@ export const me = new Hono<Env>()
     return c.body(null, 204);
   })
   .get('/repos', async (c) => {
-    const s = requireSession(c);
-    const rows = await c.var.data.db.select({ repo: repos, extension: extensions, owner: publishers, latest: releases })
-      .from(repos).innerJoin(publishers, eq(repos.ownerId, publishers.id)).innerJoin(
-        extensions,
-        eq(extensions.repoId, repos.id),
-      ).leftJoin(releases, eq(extensions.latestReleaseId, releases.id)).where(eq(publishers.userId, s.userId));
-    return c.json({
-      items: await Promise.all(
-        rows.filter((row) => canViewDetail(row.repo, { publisherId: row.owner.id, admin: false }) === 'ok').map(async (
-          row,
-        ) => toListing(row.repo, row.extension, row.owner, row.latest, await lineageFor(c.var.data.db, row.repo))),
-      ),
-    });
+    const s = requireSession(c), db = c.var.data.db, api = apiOf(c);
+    const rows = await listingQuery(db, api).where(eq(publishers.userId, s.userId));
+    const items = [];
+    for (const row of rows) {
+      if (canViewDetail(row.repo, { publisherId: row.owner.id, admin: false }) === 'ok' && !await onlyNewer(db, row.repo.id, api)) {
+        items.push(toListing(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo)));
+      }
+    }
+    return c.json({ items });
   });

@@ -838,7 +838,8 @@ fn engine_call(
     blocked.enter();
     let text = call(&*engine, &generation, budget.clone());
     blocked.exit();
-    let text = text.map_err(|e| e.to_string())?;
+    // What the extension sees: the reason, never the host's error chain.
+    let text = text.map_err(|e| crate::plain_error(&e.to_string()))?;
     budget.check().map_err(|e| e.to_string())?;
     if text.len() > budget.max_response_bytes {
         return Err("Engine response quota".into());

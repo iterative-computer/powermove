@@ -671,194 +671,199 @@ fn live_app_named_mcp_save_is_in_place_and_stale_document_saves_are_refused() {
 }
 
 #[test]
-fn app_memory_uses_durable_metadata_and_survives_agent_rollback_and_reopen() {
+fn live_mcp_script_replaces_media_even_when_the_working_file_cannot_be_saved() {
     let f = Fixture::new();
-    let before = f.host.kernel.published("test").unwrap();
-    let mut c = f.connection();
-    start(&mut c);
-    let added = c.dispatch("project_memory", &json!({"operation":"add", "kind":"decision", "text":"Synthetic intent", "why":"Synthetic reason"})).unwrap();
-    let noted = f.host.kernel.published("test").unwrap();
-    assert_eq!(noted.revision(), before.revision());
-    assert_eq!(noted.history.entries, before.history.entries);
-    assert_eq!(noted.dirty, before.dirty);
-    assert!(noted.metadata_revision > before.metadata_revision);
-    assert_eq!(added["entry"]["author"], "agent");
-    add(&mut c, "temporary");
-    c.dispatch("project_memory", &json!({"operation":"update", "id":added["entry"]["id"], "text":"Retained intent", "resolved":true})).unwrap();
-    c.dispatch("rollback_changes", &json!({})).unwrap();
-    let listed = c
-        .dispatch("project_memory", &json!({"operation":"list"}))
-        .unwrap();
-    assert_eq!(listed["memory"][0]["text"], "Retained intent");
-    assert_eq!(layers(&f), 0);
-    c.dispatch("finish_session", &json!({"commit":true}))
-        .unwrap();
-    let session = f.host.current().unwrap();
-    f.host.shell(ShellCall::Close(session)).unwrap();
-    f.host.bind_window(0, None);
-    f.host
-        .open(
-            "test".into(),
-            SessionSource::Library {
-                profile: f.host.profile.clone(),
-                project: "test".into(),
-            },
-        )
-        .unwrap();
-    let mut reopened = f.connection();
-    start(&mut reopened);
-    assert_eq!(
-        reopened
-            .dispatch("project_memory", &json!({"operation":"list"}))
-            .unwrap()["memory"],
-        listed["memory"]
-    );
-}
-
-#[test]
-fn app_agent_inputs_hide_disabled_active_and_retired_notes_without_deleting_them() {
-    let f = Fixture::new();
-    let mut c = f.connection();
-    start(&mut c);
-    let first = c
-        .dispatch(
-            "project_memory",
-            &json!({"operation":"add","kind":"decision","text":"Synthetic retired intent"}),
-        )
-        .unwrap();
-    c.dispatch(
-        "project_memory",
-        &json!({"operation":"remove","id":first["entry"]["id"]}),
-    )
-    .unwrap();
-    c.dispatch(
-        "project_memory",
-        &json!({"operation":"add","kind":"goal","text":"Synthetic active intent"}),
-    )
-    .unwrap();
-    c.dispatch("finish_session", &json!({"commit":true}))
-        .unwrap();
-    let before = f.host.kernel.published("test").unwrap();
-    let ack = f
-        .host
-        .kernel
-        .call_blocking(
-            "test",
-            Request::new(
-                Caller::native(),
-                pm_kernel::MemoryCall::SetEnabled {
-                    expected: None,
-                    enabled: false,
-                },
-            )
-            .with_document(before.snapshot.doc_id),
-        )
-        .unwrap();
-    assert!(matches!(ack.reply, Reply::Memory { .. }), "{ack:?}");
-    let mut next = f.connection();
-    let started = next
-        .dispatch(
-            "start_session",
-            &json!({"prompt":"Synthetic disabled notes"}),
-        )
-        .unwrap();
-    let input: Value = serde_json::from_slice(
-        &std::fs::read(
-            PathBuf::from(started["workspace"].as_str().unwrap())
-                .join("inputs/powermove-project.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(input.get("memory").is_none());
-    assert!(input.get("nativeMemoryArchive").is_none());
-    assert_eq!(
-        next.dispatch("project_memory", &json!({"operation":"list"}))
-            .unwrap_err()
-            .message,
-        pm_mcp::memory::DISABLED
-    );
-    assert_eq!(
-        next.dispatch("get_project_state", &json!({"indexOnly":true}))
-            .unwrap()["memory"],
-        json!({"enabled":false})
-    );
-    let after = f.host.kernel.published("test").unwrap();
-    assert_eq!(
-        after.snapshot.root().unwrap().get("memory"),
-        before.snapshot.root().unwrap().get("memory")
-    );
-    assert_eq!(
-        after.snapshot.root().unwrap().get("nativeMemoryArchive"),
-        before.snapshot.root().unwrap().get("nativeMemoryArchive")
-    );
-    assert_eq!(after.revision(), before.revision());
-}
-
-#[test]
-fn app_memory_wire_keeps_split_utf16_emoji_through_reads_and_updates() {
-    let f = Fixture::new();
-    let mut c = f.connection();
-    start(&mut c);
-    let decode = |wire: Value| {
-        let wire: Value = serde_json::from_str(&wire.to_string()).unwrap();
-        assert_eq!(wire["isError"], false, "{wire}");
-        pm_model::json::parse(wire["content"][0]["text"].as_str().unwrap()).unwrap()
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let image = |name: &str, red| {
+        let path = f._root.path().join(name);
+        let bytes = crate::mcp_services::png(&[red, 40, 60, 255], 1, 1).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
     };
-    let published = f.host.kernel.published("test").unwrap();
-    let ack = f
-        .host
-        .kernel
-        .call_blocking(
-            "test",
-            Request::new(
-                Caller::native(),
-                pm_kernel::MemoryCall::Mutate {
-                    expected: None,
-                    operation: pm_model::memory::Operation::Add {
-                        kind: "decision".into(),
-                        text: format!("{}😀", "x".repeat(599)).as_str().into(),
-                        why: None,
-                        resolved: false,
-                    },
-                    now: 1000.,
-                    id: "utf16-note".into(),
-                },
-            )
-            .with_document(published.snapshot.doc_id),
-        )
+    let (first, old) = image("first.png", 20);
+    let (next, new) = image("next.png", 200);
+    let mut setup = f.connection();
+    start(&mut setup);
+    let imported = setup
+        .dispatch("import_media", &json!({"path":first}))
         .unwrap();
-    assert!(matches!(ack.reply, Reply::Memory { .. }), "{ack:?}");
-    let added = decode(
-        c.invoke("project_memory", json!({"operation":"list"}))
-            .unwrap(),
+    let asset = imported["assetId"].as_str().unwrap();
+    setup
+        .dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let path = f._root.path().join("working.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+    std::fs::remove_file(first).unwrap();
+    let incoming = f._root.path().join("incoming.pmv");
+    std::fs::write(&incoming, b"outside version").unwrap();
+    std::fs::rename(incoming, &path).unwrap();
+    let published = || f.host.kernel.published("test").unwrap();
+    assert!(!published().dirty);
+    let doc = published().snapshot.doc_id;
+    f.add_ui();
+    let before = document(&published())["name"].clone();
+    assert!(before.as_str().unwrap().starts_with("UI rename"));
+
+    let mut c = f.connection();
+    start(&mut c);
+    let script = format!(
+        "const [item] = await pm.media.list(); await pm.media.replace(item.id, {});",
+        json!(next)
     );
-    let entry = &added.get("memory").unwrap().as_array().unwrap()[0];
-    let text = entry.get("text").unwrap().as_js_string().unwrap();
-    assert_eq!(text.utf16_units().count(), 600);
-    assert_eq!(text.utf16_units().last(), Some(0xd83d));
-    let id = entry.get("id").unwrap().as_str().unwrap();
-    let updated = decode(
-        c.invoke(
-            "project_memory",
-            json!({"operation":"update","id":id,"resolved":true}),
-        )
-        .unwrap(),
-    );
-    assert_eq!(updated.get("entry").unwrap().get("text"), entry.get("text"));
-    let listed = decode(
-        c.invoke("project_memory", json!({"operation":"list"}))
-            .unwrap(),
-    );
-    assert_eq!(
-        listed.get("memory").unwrap().as_array().unwrap()[0],
-        *updated.get("entry").unwrap()
-    );
-    assert_eq!(
-        f.host.kernel.published("test").unwrap().revision(),
-        published.revision()
-    );
+    let reply = c.invoke("run_script", json!({"script":script})).unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert!(c.dispatch("save_project", &json!({})).is_err());
+    c.dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let check = |name: &str, expected: &[u8]| {
+        let current = published();
+        assert_eq!(current.snapshot.doc_id, doc);
+        assert_eq!(document(&current)["name"], before);
+        assert!(current.dirty);
+        let dest = f._root.path().join(name);
+        current.media.get(asset).unwrap().copy_to(&dest).unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), expected);
+    };
+    check("edited", &new);
+    f.ui(HistoryCall::Undo);
+    check("undone", &old);
+    f.ui(HistoryCall::Redo);
+    check("redone", &new);
+    let copy = f._root.path().join("copy.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(copy.clone()))
+        .unwrap();
+    assert!(!published().dirty);
+    assert!(pm_kernel::open_project(&copy, Default::default()).is_ok());
+    assert_eq!(std::fs::read(path).unwrap(), b"outside version");
 }
+
+/// Save two replacements of one model in separate MCP sessions. On the
+/// second save, simulate a sync client's metadata write during the check
+/// of the previous version, with its size, mtime and bytes unchanged.
+#[cfg(target_os = "macos")]
+#[test]
+fn successive_model_replacements_do_not_report_a_sync_metadata_update_as_another_version() {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let model_path = |n| {
+        let file = f._root.path().join(format!("model-{n}.obj"));
+        std::fs::write(&file, format!("v 0 0 0\nv {n} 0 0\nv 0 1 0\nf 1 2 3\n")).unwrap();
+        file
+    };
+    let mut setup = f.connection();
+    start(&mut setup);
+    let imported = setup
+        .dispatch("import_media", &json!({"path":model_path(1)}))
+        .unwrap();
+    let asset = imported["assetId"].as_str().unwrap();
+    setup
+        .dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let path = f._root.path().join("working.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+
+    for n in [2, 3] {
+        let mut c = f.connection();
+        start(&mut c);
+        let next = model_path(n);
+        let script = format!(
+            "const [item] = await pm.media.list(); await pm.media.replace(item.id, {});",
+            json!(next)
+        );
+        let reply = c.invoke("run_script", json!({"script":script})).unwrap();
+        assert_eq!(reply["isError"], false, "{reply}");
+        c.dispatch("finish_session", &json!({"commit":true}))
+            .unwrap();
+
+        let prior = path.metadata().unwrap();
+        let touched = Arc::new(AtomicBool::new(false));
+        let did_touch = touched.clone();
+        let _guard = pm_kernel::project_io::watch_whole_reads(
+            f._root.path(),
+            Arc::new(move |file| {
+                if n != 3
+                    || !matches!(
+                        file.extension().and_then(|e| e.to_str()),
+                        Some("tmp" | "aside")
+                    )
+                    || !file.metadata().is_ok_and(|m| m.ino() == prior.ino())
+                    || did_touch.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+                let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+                // SAFETY: both names are NUL-terminated and the value is one byte.
+                let rc = unsafe {
+                    libc::setxattr(
+                        name.as_ptr(),
+                        c"com.powermove.test-sync".as_ptr(),
+                        b"1".as_ptr().cast(),
+                        1,
+                        0,
+                        0,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_eq!(
+                    file.metadata().unwrap().modified().unwrap(),
+                    prior.modified().unwrap()
+                );
+            }),
+        );
+        let kernel = &f.host.kernel;
+        let plan = kernel
+            .prepare_save(f.host.current().unwrap(), None)
+            .wait()
+            .unwrap()
+            .unwrap();
+        let saved = kernel.finish_save(plan.run()).wait().unwrap().unwrap();
+        assert_eq!(touched.load(Ordering::SeqCst), n == 3);
+        assert!(
+            matches!(
+                saved,
+                ShellReply::Saved {
+                    displaced: None,
+                    recovery_copy: None,
+                    ..
+                }
+            ),
+            "{saved:?}"
+        );
+        let opened = pm_kernel::open_project(&path, Default::default()).unwrap();
+        let copy = f._root.path().join(format!("saved-{n}.obj"));
+        opened
+            .file
+            .media
+            .get(asset)
+            .unwrap()
+            .copy_to(&copy)
+            .unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), std::fs::read(next).unwrap());
+    }
+}
+
+#[test]
+fn retired_project_notes_are_unavailable_to_app_agents() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    start(&mut c);
+    for operation in ["list", "add", "update", "remove"] {
+        assert!(c.dispatch("project_memory", &json!({"operation":operation})).is_err());
+    }
+}
+
 #[test]
 fn a_recovery_choice_in_the_window_is_named_and_library_reads_still_run() {
     let f = Fixture::new();

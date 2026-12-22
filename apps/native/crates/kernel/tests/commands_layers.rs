@@ -282,7 +282,7 @@ fn set_layer_refusals_have_the_old_messages() {
         Origin::Interface,
     );
     assert_eq!(e.to_string(), "Parenting would create a cycle");
-    // Humans may unlock; agents may not.
+    // Agents can explicitly unlock a layer.
     let unlock = patch(
         "locked",
         LayerPatch {
@@ -291,10 +291,10 @@ fn set_layer_refusals_have_the_old_messages() {
         },
     );
     assert!(matches!(
-        refused(&mut s, unlock.clone(), Origin::Agent),
+        refused(&mut s, unlock.clone(), Origin::Extension),
         CommandError::Locked { .. }
     ));
-    run(&mut s, unlock);
+    s.execute(unlock.into(), Origin::Agent).unwrap();
     assert_eq!(get(&layer(&s, "locked"), &["lock"]), &Value::Bool(false));
 }
 
@@ -2585,4 +2585,180 @@ fn a_mods_ext_data_rides_with_the_media() {
     s.undo().unwrap();
     assert_eq!(get(&ext(&s).unwrap(), &["fcp", "favorite"]).as_bool(), Some(true), "undoable");
     assert!(matches!(refused(&mut s, set("nope", r#"{"fcp": {}}"#), Origin::Interface), CommandError::Invalid(_)));
+}
+
+#[test]
+fn smart_group_controls_follow_copies_and_animation_stretches_atomically() {
+    let mut s = store();
+    let smart = |controls: &str| GroupCommand::Smart {
+        members: Some(vec!["top".into(), "box".into()]),
+        group_id: "smart".into(),
+        name: Some("Callout".into()),
+        controls: parse(controls).unwrap(),
+        time: 0.0,
+    };
+    refused(
+        &mut s,
+        smart(r#"[{"layer":"clip","path":"opacity","label":"Other"}]"#),
+        Origin::Mcp,
+    );
+    assert!(!ids(&s).contains(&"smart".to_owned()));
+    run(
+        &mut s,
+        smart(
+            r#"[{"layer":"box","path":"c.color","label":"Accent"},{"layer":"top","path":"opacity","label":"Fade"}]"#,
+        ),
+    );
+    assert_eq!(get(&layer(&s, "smart"), &["collapsed"]), &Value::Bool(true));
+    run(
+        &mut s,
+        GroupCommand::Stretch {
+            group_id: "smart".into(),
+            factor: 0.5,
+        },
+    );
+    assert_eq!(
+        num(&layer(&s, "top"), &["p", "opacity", "kf", "0", "t"]),
+        1.
+    );
+    assert_eq!(num(&layer(&s, "box"), &["from"]), 0.5);
+    assert_eq!(num(&layer(&s, "smart"), &["dur"]), 5.);
+    s.undo().unwrap();
+    assert_eq!(num(&layer(&s, "box"), &["from"]), 1.);
+    run(
+        &mut s,
+        LayerCommand::Duplicate {
+            layer_ids: vec!["smart".into()],
+            new_ids: vec!["copy".into()],
+        },
+    );
+    let copy = layer(&s, "copy");
+    let child = get(&copy, &["smartControls", "0", "layer"])
+        .as_str()
+        .unwrap();
+    assert_ne!(child, "box");
+    assert_eq!(get(&layer(&s, child), &["group"]).as_str(), Some("copy"));
+    assert_eq!(
+        get(&layer(&s, "smart"), &["smartControls", "0", "layer"]).as_str(),
+        Some("box")
+    );
+    run(
+        &mut s,
+        LayerCommand::Delete {
+            layer_ids: vec!["box".into()],
+        },
+    );
+    assert_eq!(
+        get(&layer(&s, "smart"), &["smartControls"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    s.undo().unwrap();
+    assert_eq!(
+        get(&layer(&s, "smart"), &["smartControls"])
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn smart_group_stretch_preserves_source_range_and_refuses_animated_speed() {
+    let group = || GroupCommand::Smart {
+        members: Some(vec!["clip".into(), "sound".into()]),
+        group_id: "av".into(),
+        name: Some("Demo".into()),
+        controls: Value::Array(vec![]),
+        time: 0.,
+    };
+    let stretch = || GroupCommand::Stretch {
+        group_id: "av".into(),
+        factor: 1.5,
+    };
+    let mut s = store();
+    run(&mut s, group());
+    run(&mut s, stretch());
+    let clip = layer(&s, "clip");
+    assert_eq!(num(&clip, &["from"]), 3.);
+    assert_eq!(num(&clip, &["dur"]), 6.);
+    assert_eq!(num(&clip, &["d", "trim"]), 1.);
+    assert_eq!(num(&clip, &["d", "speed"]), 1. / 1.5);
+    assert_eq!(num(&layer(&s, "sound"), &["d", "speed"]), 1. / 1.5);
+    let mut s = store_with(|project| {
+        let clip = &mut project
+            .as_object_mut()
+            .unwrap()
+            .get_mut("layers")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()[2];
+        clip.as_object_mut()
+            .unwrap()
+            .get_mut("d")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "speed",
+                parse(r#"{"v":1,"kf":[{"t":0,"v":1,"i":"ks"}]}"#).unwrap(),
+            );
+    });
+    run(&mut s, group());
+    refused(&mut s, stretch(), Origin::Interface);
+    assert_eq!(num(&layer(&s, "av"), &["dur"]), 6.);
+}
+
+#[test]
+fn agent_group_stretch_keeps_path_and_vertex_motion_in_sync() {
+    let mut s = store_with(|project| {
+        let top = &mut project
+            .as_object_mut()
+            .unwrap()
+            .get_mut("layers")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()[0];
+        top.as_object_mut()
+            .unwrap()
+            .get_mut("d")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "paths",
+                parse(
+                    r#"[{"id":"line","p":{"trimEnd":{"v":0,"kf":[
+                {"i":"trim","t":2,"v":30,"inEase":{"speed":12},"outEase":{"speed":-4}}]}},
+                "vertices":[{"id":"v1","p":{"y":{"v":0,"kf":[{"i":"vert","t":3,"v":5}]}}}]}]"#,
+                )
+                .unwrap(),
+            );
+    });
+    run(
+        &mut s,
+        GroupCommand::Smart {
+            members: Some(vec!["top".into()]),
+            group_id: "art".into(),
+            name: Some("Line".into()),
+            controls: Value::Array(vec![]),
+            time: 0.,
+        },
+    );
+    run(
+        &mut s,
+        GroupCommand::Stretch {
+            group_id: "art".into(),
+            factor: 0.5,
+        },
+    );
+    let top = layer(&s, "top");
+    let path = get(&top, &["d", "paths", "0"]);
+    let trim = get(path, &["p", "trimEnd", "kf", "0"]);
+    assert_eq!(num(trim, &["t"]), 1.);
+    assert_eq!(num(trim, &["inEase", "speed"]), 24.);
+    assert_eq!(num(trim, &["outEase", "speed"]), -8.);
+    assert_eq!(num(path, &["vertices", "0", "p", "y", "kf", "0", "t"]), 1.5);
 }

@@ -158,15 +158,31 @@ pub(crate) struct Active {
     /// A private `transport.seek` set `time`: it no longer follows the
     /// user's playhead (external sessions otherwise track it per call).
     own_time: bool,
+    /// The person's last message, whose playhead and selection these are.
+    pub(crate) asked: Option<pm_agents::launch::Asked>,
     default_comp: Option<String>,
     focus_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
     known_layers: std::collections::HashSet<String>,
-    owned_scopes: Vec<Vec<pm_model::patch::PathPart>>,
-    observed_revision: u64,
-    steer_epoch: u64,
 }
 impl Active {
+    /// "Here" and "this" mean where the person was as they sent their
+    /// message, not where playback has got to since: the run's time and
+    /// selection start there, and move there again when they direct it.
+    fn follow(&mut self, host: &Automation, token: Option<&str>) {
+        let Some(asked) = token.and_then(|token| (host.agent_asked.as_ref()?)(token)) else {
+            return;
+        };
+        if self.project.as_deref() != Some(&asked.project)
+            || self.asked.as_ref().map(|a| a.message) == Some(asked.message)
+        {
+            return;
+        }
+        self.time = asked.time;
+        self.own_time = false;
+        self.focus = asked.selection.clone();
+        self.asked = Some(asked);
+    }
     fn editor_permits(&self, name: &str) -> bool {
         if self.internal {
             catalog::composition_names().iter().any(|tool| tool == name)
@@ -463,6 +479,20 @@ impl McpSession {
     pub fn set_client(&mut self, name: &str, version: &str) {
         self.client = Some((name.to_owned(), version.to_owned()));
     }
+    /// The name this session's comments are signed with: the provider of a run
+    /// Powermove launched, else what the client calls itself.
+    fn comment_name(&self) -> String {
+        if self.agent_token.as_deref().and_then(pm_agents::launch::grants::provider).is_some() {
+            return agent_name(self.agent_token.as_deref()).to_owned();
+        }
+        let name = self.client.as_ref().map_or("", |(name, _)| name.trim());
+        match name.to_ascii_lowercase() {
+            n if n.contains("claude") => "Claude".into(),
+            n if n.contains("codex") => "Codex".into(),
+            n if n.is_empty() => "Agent".into(),
+            _ => name.chars().take(40).collect(),
+        }
+    }
     /// Who watches through this session (`pm.watch`): a run Powermove
     /// launched by its provider and model, else the client by its name. GPT
     /// through Codex reads single frames; Claude, Aero and clients Powermove
@@ -526,15 +556,20 @@ impl McpSession {
         );
         result
     }
+    /// Reads where the person was as they sent their last message, before a
+    /// call and never inside a script: its own time stays where it put it.
+    pub(crate) fn follow_the_person(&mut self) {
+        if let Some(active) = &mut self.active
+            && self.agent_token.is_some()
+            && let Ok(host) = self.host.lock()
+        {
+            active.follow(&host, self.agent_token.as_deref());
+        }
+    }
     fn call_tool(&mut self, name: &str, args: Value) -> Value {
+        self.follow_the_person();
         if name == crate::script::TOOL {
             return self.call_script(&args);
-        }
-        if name == "project_memory" && self.pending.is_none() {
-            return match self.project_memory(&args) {
-                Ok(value) => crate::success_model(&value),
-                Err(error) => failure(error),
-            };
         }
         match self.dispatch(name, &args) {
             Ok(v) if name == "render_effect_lab" && v.is_array() => crate::effect_lab::result(v),
@@ -562,43 +597,6 @@ impl McpSession {
             }),
             Err(e) => failure(e),
         }
-    }
-    /// No schema admission, as on main: the session and memory switch refuse
-    /// first, and a JavaScript slice's lone surrogate is kept (tests/wave4.rs,
-    /// tests/main_memory.rs).
-    fn project_memory(&mut self, args: &Value) -> Result<pm_model::Value> {
-        self.check_agent_grant()?;
-        if self.closed {
-            return Err(Error::invalid("This MCP connection is closed."));
-        }
-        self.retire_replaced_document()?;
-        if self.active.is_none() && self.agent_token.is_some() {
-            self.auto_start_agent_session()?;
-        }
-        let session = self
-            .active
-            .as_ref()
-            .ok_or_else(|| Error::invalid("Call start_session before using Powermove tools."))?;
-        if session.access == "editor" && !session.editor_permits("project_memory") {
-            return Err(Error::invalid(
-                "This connection can only inspect the project.",
-            ));
-        }
-        if session.context == "app"
-            && session.project.is_none()
-            && !catalog::permits("app", "project_memory")
-        {
-            return Err(Error::invalid(
-                "This agent has no project attached. Open a project to use composition tools.",
-            ));
-        }
-        let id = session
-            .project
-            .as_deref()
-            .ok_or_else(|| Error::invalid("This tool requires an attached project."))?;
-        let mut host = Automation::fenced(&self.host, session.document)?;
-        assert_project(session, &host, id)?;
-        host.project_memory(id, args, self.writer)
     }
     fn run_revoked(&self) -> bool {
         self.agent_token.as_deref().is_some_and(|token| {
@@ -763,7 +761,8 @@ impl McpSession {
                 None
             };
             let mode = commands::EditMode::parse(args)?;
-            let cleaned = commands::prepare_edits(args, mode)?;
+            let mut cleaned = commands::prepare_edits(args, mode)?;
+            commands::sign_comments(&mut cleaned, &self.comment_name());
             let needs_definitions = cleaned.iter().filter_map(|c| c.as_ref().ok()).any(|c| {
                 matches!(c["type"].as_str(), Some("add_effect" | "set_transition"))
             });
@@ -1096,8 +1095,6 @@ impl McpSession {
         tx.changed |= changed;
         tx.interleaved |= ack.folded.is_some();
         session.baseline = ack.revision;
-        session.observed_revision = ack.revision;
-        observe_foreign(session, &host, &id);
         if let Some(owner) = &session.owner {
             let interleaved = session.transaction.as_ref().is_some_and(|tx| tx.interleaved);
             host.completion_edit(owner, revision, ack.revision, interleaved);
@@ -1114,11 +1111,6 @@ impl McpSession {
         }
         if self.script_frames.lock().unwrap().staging.is_some() {
             self.flush_script_staging(None)?;
-        }
-        if name == "project_memory" {
-            return self
-                .project_memory(args)
-                .and_then(crate::memory_admission::unicode);
         }
         if self.closed {
             return Err(Error::invalid("This MCP connection is closed."));
@@ -1754,7 +1746,9 @@ impl McpSession {
         };
         let command_edits = if name == "apply_commands" {
             let mode = commands::EditMode::parse(args)?;
-            Some((mode, commands::prepare_edits(args, mode)?))
+            let mut edits = commands::prepare_edits(args, mode)?;
+            commands::sign_comments(&mut edits, &self.comment_name());
+            Some((mode, edits))
         } else {
             if name != "select_layers" {
                 catalog::validate(name, args)?;
@@ -2555,7 +2549,6 @@ impl McpSession {
                 tx.changed |= changed;
                 // Folded foreign gestures retain their own normal undo entry.
                 tx.interleaved |= ack.folded.is_some();
-                observe_foreign(session, &host, &id);
                 if let Some(owner) = &session.owner {
                     let interleaved = session.transaction.as_ref().is_some_and(|tx| tx.interleaved);
                     host.completion_edit(owner, revision, ack.revision, interleaved);
@@ -2908,7 +2901,6 @@ impl McpSession {
         {
             host.agent_turn(id, self.writer, true)?;
         }
-        let steer_epoch = project.as_deref().map_or(0, crate::coedit::steer_epoch);
         self.panel_lease = Some(crate::panel_lease::Lease::new());
         // pm.state carries over from this project's earlier sessions in the
         // same agent run (an external client's turns are one run each per
@@ -2940,15 +2932,16 @@ impl McpSession {
             panel_actions: false,
             time,
             own_time: false,
+            asked: None,
             default_comp: default_comp.clone(),
             focus_comp: default_comp,
             comp_focus: Default::default(),
             known_layers,
-            owned_scopes: Vec::new(),
-            observed_revision: baseline,
-            steer_epoch,
             focus,
         });
+        if let Some(active) = &mut self.active {
+            active.follow(&host, self.agent_token.as_deref());
+        }
         Ok(result)
     }
     pub fn finish(&mut self, commit: bool) -> Result<Value> {
@@ -3233,15 +3226,13 @@ fn attach(
         .collect();
     active.document = Some(view.document);
     active.baseline = baseline;
-    active.observed_revision = baseline;
     active.time = host.playhead(id);
     active.own_time = false;
+    active.asked = None;
     active.focus = view.selection.layers().to_vec();
     active.focus_comp = default_comp.clone();
     active.default_comp = default_comp;
     active.comp_focus.clear();
-    active.owned_scopes.clear();
-    active.steer_epoch = crate::coedit::steer_epoch(id);
     if agent {
         host.agent_turn(id, writer, true)?;
     }
@@ -3256,80 +3247,7 @@ fn assert_project(session: &Active, host: &Automation, id: &str) -> Result<()> {
     }
     Ok(())
 }
-fn observe_foreign(session: &mut Active, host: &Automation, id: &str) {
-    let Some(app) = host.coedit_host() else {
-        return;
-    };
-    let Some(publication) = app.kernel.published(id) else {
-        return;
-    };
-    // An open gesture is provisional. Its immutable starting revision is the
-    // committed frontier, even when another composition commits meanwhile.
-    let frontier = publication
-        .entry_before
-        .as_ref()
-        .map_or(publication.revision(), |before| before.revision);
-    let mut human_paths = Vec::new();
-    let mut gesture_paths: Vec<Vec<pm_model::patch::PathPart>> = Vec::new();
-    let mut entry_id = None;
-    for change in publication
-        .changes
-        .iter()
-        .filter(|c| c.revision > session.observed_revision && c.revision <= frontier)
-    {
-        match &change.cause {
-            pm_kernel::ChangeCause::Write {
-                origin: Origin::Interface,
-                entry: Some(entry),
-                ..
-            } => {
-                if entry_id != Some(*entry) {
-                    human_paths.append(&mut gesture_paths);
-                    entry_id = Some(*entry);
-                }
-                gesture_paths.extend(change.ops.iter().map(|o| o.path().to_vec()));
-            }
-            pm_kernel::ChangeCause::GestureStep { .. } => {
-                gesture_paths.extend(change.ops.iter().map(|o| o.path().to_vec()));
-            }
-            pm_kernel::ChangeCause::Revert { .. }
-            | pm_kernel::ChangeCause::GestureCancel { .. } => {
-                // Cancel erases only provisional ownership, never an earlier
-                // committed edit to that same path.
-                gesture_paths.retain(|path| {
-                    !change
-                        .ops
-                        .iter()
-                        .any(|op| path.starts_with(op.path()) || op.path().starts_with(path))
-                });
-            }
-            pm_kernel::ChangeCause::Write {
-                origin: Origin::Interface,
-                ..
-            }
-            | pm_kernel::ChangeCause::Edit {
-                origin: Origin::Interface,
-                ..
-            }
-            | pm_kernel::ChangeCause::Restore {
-                origin: Origin::Interface,
-                ..
-            }
-            | pm_kernel::ChangeCause::Undo { .. }
-            | pm_kernel::ChangeCause::Redo { .. } => {
-                human_paths.append(&mut gesture_paths);
-                entry_id = None;
-                human_paths.extend(change.ops.iter().map(|o| o.path().to_vec()));
-            }
-            _ => {}
-        }
-    }
-    human_paths.append(&mut gesture_paths);
-    session.owned_scopes.extend(human_paths);
-    session.observed_revision = frontier;
-}
 fn refresh(session: &mut Active, host: &mut Automation, id: &str, writer: u32) -> Result<()> {
-    observe_foreign(session, host, id);
     let revision = host.revision(id)?;
     session.baseline = revision;
     if let Some(tx) = &mut session.transaction

@@ -67,6 +67,45 @@ pub fn tools_geometry(mtm: MainThreadMarker) -> ToolsGeometry {
     geometry
 }
 
+/// How far above the glass bar's middle its label's capitals, its symbol
+/// buttons and its titled buttons' capitals centre (main thread only); draws
+/// the bar's contents to `capture` when given.
+pub fn glass_bar_centring(mtm: MainThreadMarker, capture: Option<&std::path::Path>) -> [f64; 3] {
+    use crate::glass_bar::{Capsule, Item};
+    let target = NSObject::new();
+    let items = [
+        Item::Symbol("chevron.left", "Previous Change"),
+        Item::Symbol("chevron.right", "Next Change"),
+        Item::Text("Keep All"),
+        Item::Text("Undo All"),
+    ];
+    let bar = Capsule::new(&items, "probe", crate::scale(), &target, sel!(description), mtm);
+    let (_, height) = bar.set_lines("Agent changed 6 things · 11 s removed", "", None, f64::MAX);
+    let row = bar.controls.frame().origin.y;
+    let capitals = |view: &NSView, font: &NSFont, y: f64| {
+        y + view.alignmentRectInsets().bottom + view.lastBaselineOffsetFromBottom() + font.capHeight() / 2.
+            - height / 2.
+    };
+    let label = &bar.label;
+    let symbol = bar.button(0).expect("symbol button");
+    let drawn = symbol.alignmentRectForFrame(symbol.frame());
+    let title = bar.button(2).expect("titled button");
+    if let Some(path) = capture {
+        let body = unsafe { bar.controls.superview() }.expect("the capsule's body");
+        let rep = body.bitmapImageRepForCachingDisplayInRect(body.bounds()).expect("a bitmap");
+        body.cacheDisplayInRect_toBitmapImageRep(body.bounds(), &rep);
+        let png = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())
+        };
+        std::fs::write(path, png.expect("a PNG").to_vec()).expect("write the capture");
+    }
+    [
+        capitals(label, &label.font().expect("a font"), label.frame().origin.y),
+        row + drawn.origin.y + drawn.size.height / 2. - height / 2.,
+        capitals(&title, &title.font().expect("a font"), row + title.frame().origin.y),
+    ]
+}
+
 /// Probe snapshot produced by [`probe_toolbar_with_controls`] for verifying
 /// flat/square replacement, capsule reset, custom component mounts, and Settings
 /// protection on the real unified `NSToolbar`.

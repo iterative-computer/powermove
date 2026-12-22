@@ -1076,6 +1076,55 @@ define_class!(
 struct LineState {
     spacing: std::cell::Cell<f64>,
     children: std::cell::RefCell<Vec<(Retained<NSView>, f64)>>,
+    /// The child that takes what the line has left (a filter field).
+    fill: std::cell::Cell<Option<usize>>,
+}
+
+/// The least width of a filter field with no placeholder (`placeholder_least`):
+/// a line narrower than its fields' least cuts its last child, as any line does.
+const FILTER_LEAST: f64 = 110.;
+
+/// Where a line puts its children, from the leading edge at their own widths.
+/// A `fill` child takes the width left over, so the last child ends on the
+/// trailing edge (a filter field runs the card's width, a pop-up beside it
+/// flush with the card). A line too narrow for them all cuts its last child.
+fn line_frames(sizes: &[NSSize], fill: Option<usize>, bounds: NSSize, spacing: f64) -> Vec<NSRect> {
+    let gaps = spacing * sizes.len().saturating_sub(1) as f64;
+    let total: f64 = sizes.iter().map(|s| s.width).sum::<f64>() + gaps;
+    let mut widths: Vec<f64> = sizes.iter().map(|s| s.width).collect();
+    let slack = bounds.width - total;
+    if slack > 0.
+        && let Some(w) = fill.and_then(|i| widths.get_mut(i))
+    {
+        *w += slack;
+    } else if slack < 0.
+        && let Some(w) = widths.last_mut()
+    {
+        *w = (*w + slack).max(0.);
+    }
+    let mut x = 0.;
+    sizes
+        .iter()
+        .zip(widths)
+        .map(|(size, w)| {
+            let h = size.height.min(bounds.height);
+            let y = ((bounds.height - h) / 2.).round();
+            let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+            x += w + spacing;
+            frame
+        })
+        .collect()
+}
+
+/// A search field's least width: its placeholder, the search and clear
+/// buttons either side of it, and their insets.
+fn placeholder_least(placeholder: &str, font: &NSFont) -> f64 {
+    let attrs = objc2_foundation::NSDictionary::<NSString, objc2::runtime::AnyObject>::from_slices(
+        &[unsafe { NSFontAttributeName }],
+        &[font.as_ref()],
+    );
+    let text = unsafe { NSString::from_str(placeholder).sizeWithAttributes(Some(&attrs)) };
+    (text.width + 56.).ceil().max(FILTER_LEAST)
 }
 
 fn measure_leaf(view: &NSView, min_width: f64) -> NSSize {
@@ -1149,25 +1198,18 @@ define_class!(
             if children.is_empty() {
                 return;
             }
-            let bounds = self.bounds();
-            let spacing = self.ivars().spacing.get();
             let sizes: Vec<NSSize> = children
                 .iter()
                 .map(|(c, min_w)| measure_leaf(c, *min_w))
                 .collect();
-            let total_gaps = spacing * children.len().saturating_sub(1) as f64;
-            let total_w: f64 = sizes.iter().map(|s| s.width).sum::<f64>() + total_gaps;
-            let excess = (total_w - bounds.size.width).max(0.);
-            let mut x = 0.;
-            for (i, ((child, _), size)) in children.iter().zip(&sizes).enumerate() {
-                let mut w = size.width;
-                if excess > 0. && i + 1 == children.len() {
-                    w = (w - excess).max(0.);
-                }
-                let h = size.height.min(bounds.size.height);
-                let y = ((bounds.size.height - h) / 2.).round();
-                child.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)));
-                x += w + spacing;
+            let frames = line_frames(
+                &sizes,
+                self.ivars().fill.get(),
+                self.bounds().size,
+                self.ivars().spacing.get(),
+            );
+            for ((child, _), frame) in children.iter().zip(frames) {
+                child.setFrame(child.frameForAlignmentRect(frame));
             }
         }
     }
@@ -1185,6 +1227,7 @@ impl HorizontalLine {
                 super(SettingsLine::alloc(mtm).set_ivars(LineState {
                     spacing: std::cell::Cell::new(spacing),
                     children: std::cell::RefCell::new(Vec::new()),
+                    fill: std::cell::Cell::new(None),
                 })),
                 init
             ]
@@ -1196,7 +1239,10 @@ impl HorizontalLine {
         }
     }
 
-    fn set(&mut self, views: Vec<(Retained<NSView>, f64)>) {
+    fn set(&mut self, views: Vec<(Retained<NSView>, f64)>, fill: Option<usize>) {
+        if self.view.ivars().fill.replace(fill) != fill {
+            self.view.setNeedsLayout(true);
+        }
         if self.children.len() == views.len()
             && self
                 .children
@@ -1707,27 +1753,60 @@ fn extension_badge_colors(category: &str) -> (u32, u32) {
     }
 }
 
+/// A Store extension's tile: the Store's own generated picture for it
+/// (`store_window::art` of its id), a diagonal ramp of two hues.
+fn store_art_tile(mtm: objc2::MainThreadMarker, seed: &str, radius: f64) -> Retained<NSView> {
+    let (from, to) = crate::store_window::art(seed);
+    let stop = |rgb: u32| -> Retained<objc2::runtime::AnyObject> {
+        let color = native_color(rgb).CGColor();
+        unsafe { Retained::retain((&*color as *const _ as *mut objc2::runtime::AnyObject).cast()) }
+            .unwrap()
+    };
+    let gradient = objc2_quartz_core::CAGradientLayer::new();
+    unsafe { gradient.setColors(Some(&NSArray::from_retained_slice(&[stop(from), stop(to)]))) };
+    // 135°, as the Store draws it: top left to bottom right.
+    gradient.setStartPoint(NSPoint::new(0., 1.));
+    gradient.setEndPoint(NSPoint::new(1., 0.));
+    gradient.setCornerRadius(radius);
+    gradient.setMasksToBounds(true);
+    let view = NSView::new(mtm);
+    view.setLayer(Some(&gradient));
+    view.setWantsLayer(true);
+    view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view
+}
+
 fn extension_badge_container(
     mtm: objc2::MainThreadMarker,
     letter: &str,
     category: &str,
     hero: bool,
+    art: Option<&str>,
     body: &NSView,
     inset: f64,
 ) -> Retained<NSView> {
     let (bg, fg) = extension_badge_colors(category);
     let side = if hero { 32. } else { agent_app_icons::size() };
+    // A mark's corner is the lit tiles' (6 of 22 points), as the tiles of
+    // the kinds above it and the Agents page's marks.
     let radius = if hero {
         pm_shell::scale()
             .radius
             .nested(st().group_radius, st().row_inset) as f64
     } else {
-        4.
+        side * 6. / 22.
     };
     let gap = pm_shell::scale().settings.app_icon_gap as f64;
 
     let container = NSView::new(mtm);
     container.setTranslatesAutoresizingMaskIntoConstraints(false);
+    if let Some(seed) = art {
+        let tile = store_art_tile(mtm, seed, radius);
+        container.addSubview(&tile);
+        container.addSubview(body);
+        constraints(&tile_constraints(&tile, &container, body, side, gap, inset));
+        return container;
+    }
 
     let tile = NSBox::new(mtm);
     tile.setBoxType(NSBoxType::Custom);
@@ -1763,6 +1842,21 @@ fn extension_badge_container(
         label
             .centerYAnchor()
             .constraintEqualToAnchor(&content.centerYAnchor()),
+    ]);
+    constraints(&tile_constraints(&tile, &container, body, side, gap, inset));
+    container
+}
+
+/// A badge's tile at the row's leading inset, its text after it.
+fn tile_constraints(
+    tile: &NSView,
+    container: &NSView,
+    body: &NSView,
+    side: f64,
+    gap: f64,
+    inset: f64,
+) -> [Retained<NSLayoutConstraint>; 8] {
+    [
         tile.leadingAnchor()
             .constraintEqualToAnchor_constant(&container.leadingAnchor(), inset),
         tile.widthAnchor().constraintEqualToConstant(side),
@@ -1777,8 +1871,7 @@ fn extension_badge_container(
             .constraintEqualToAnchor(&container.topAnchor()),
         body.bottomAnchor()
             .constraintEqualToAnchor(&container.bottomAnchor()),
-    ]);
-    container
+    ]
 }
 
 struct FastRowState {
@@ -1874,10 +1967,12 @@ define_class!(
                 } else {
                     actual_lead_w
                 };
-                l.setFrame(NSRect::new(
+                // By its alignment rect, as AutoLayout places a row's title:
+                // a label's text starts on the inset, as the other rows'.
+                l.setFrame(l.frameForAlignmentRect(NSRect::new(
                     NSPoint::new(inset, y),
                     NSSize::new(lw, lh),
-                ));
+                )));
             }
 
             let excess = (total_trail - trail_budget).max(0.);
@@ -1890,7 +1985,10 @@ define_class!(
                 let th = ts.height.min(h);
                 let y = ((h - th) / 2.).round();
                 right -= tw;
-                t.setFrame(NSRect::new(NSPoint::new(right, y), NSSize::new(tw, th)));
+                t.setFrame(t.frameForAlignmentRect(NSRect::new(
+                    NSPoint::new(right, y),
+                    NSSize::new(tw, th),
+                )));
                 right -= gap;
             }
         }
@@ -2216,6 +2314,8 @@ struct IconCopyRow {
     title_line: Option<(Pile, Retained<NSView>)>,
     leading_container: Retained<NSView>,
     app_copy: Pile,
+    /// The line runs the row's width, so its controls sit at the trailing edge.
+    line_fills: bool,
 }
 
 impl IconCopyRow {
@@ -2251,10 +2351,10 @@ impl Row {
     fn new(
         mtm: objc2::MainThreadMarker,
         agent_app: Option<&str>,
-        extension_badge: Option<(&str, &str, bool)>,
+        extension_badge: Option<(&str, &str, bool, Option<&str>)>,
         app_icon: agent_app_icons::AppIcon,
     ) -> Self {
-        let (padding, gap, line_height) = if let Some((_, _, hero)) = extension_badge {
+        let (padding, gap, line_height) = if let Some((_, _, hero, _)) = extension_badge {
             let space = pm_shell::scale().space;
             if hero {
                 (row_inset(), space.md as f64, 32.)
@@ -2287,8 +2387,8 @@ impl Row {
             .heightAnchor()
             .constraintGreaterThanOrEqualToConstant(line_height)
             .setActive(true);
-        let leading_container = if let Some((letter, category, hero)) = extension_badge {
-            extension_badge_container(mtm, letter, category, hero, &body.stack, row_inset())
+        let leading_container = if let Some((letter, category, hero, art)) = extension_badge {
+            extension_badge_container(mtm, letter, category, hero, art, &body.stack, row_inset())
         } else {
             agent_app_icons::LeadingIcon::new(
                 mtm,
@@ -2305,6 +2405,7 @@ impl Row {
             title_line: None,
             leading_container,
             app_copy: Pile::new(mtm, false, space().hair as f64, 0., 0.),
+            line_fills: false,
         })
     }
 
@@ -2349,6 +2450,12 @@ impl Row {
                 row.app_copy.set(&views);
                 let mut views = vec![Retained::into_super(row.app_copy.stack.clone())];
                 for view in &trailing {
+                    // The controls' holder hugs them too: stretched, it kept
+                    // them at its leading edge, against the name.
+                    view.setContentHuggingPriority_forOrientation(
+                        NSLayoutPriorityDefaultHigh,
+                        NSLayoutConstraintOrientation::Horizontal,
+                    );
                     if let Some(stack) = view.downcast_ref::<NSStackView>() {
                         for control in stack.arrangedSubviews().iter() {
                             control.setContentHuggingPriority_forOrientation(
@@ -2356,14 +2463,11 @@ impl Row {
                                 NSLayoutConstraintOrientation::Horizontal,
                             );
                         }
-                    } else if view.downcast_ref::<SettingsLine>().is_some() {
-                        for control in view.subviews().iter() {
-                            control.setContentHuggingPriority_forOrientation(
-                                NSLayoutPriorityDefaultHigh,
-                                NSLayoutConstraintOrientation::Horizontal,
-                            );
-                        }
                     } else {
+                        // A line (a switch beside its chevron) keeps its own
+                        // width too, so the copy takes the slack and the line
+                        // stays on the trailing edge: it lays its children
+                        // out from its leading edge.
                         view.setContentHuggingPriority_forOrientation(
                             NSLayoutPriorityDefaultHigh,
                             NSLayoutConstraintOrientation::Horizontal,
@@ -2374,6 +2478,22 @@ impl Row {
                 row.line.set(&views);
                 row.body
                     .set(&[Retained::into_super(row.line.stack.clone())]);
+                if !row.line_fills {
+                    // The copy takes the room between; the controls end the row.
+                    row.app_copy.stack.setContentHuggingPriority_forOrientation(
+                        NSLayoutPriorityDefaultLow - 1.,
+                        NSLayoutConstraintOrientation::Horizontal,
+                    );
+                    row.line
+                        .stack
+                        .trailingAnchor()
+                        .constraintEqualToAnchor_constant(
+                            &row.body.stack.trailingAnchor(),
+                            -row.body.stack.edgeInsets().right,
+                        )
+                        .setActive(true);
+                    row.line_fills = true;
+                }
             }
         }
     }
@@ -2540,9 +2660,26 @@ struct DisclosureRow {
     attention: Retained<NSTextField>,
     count: Retained<NSTextField>,
     chevron: Retained<NSImageView>,
+    chevron_width: Retained<NSLayoutConstraint>,
     control: FormControl,
     symbol: String,
     expanded: Option<bool>,
+}
+
+/// The lit tile standing for a kind of extension, by the symbol the page
+/// names it with.
+fn kind_tile(symbol: &str) -> &'static str {
+    match symbol {
+        "rectangle.split.2x1" => "window",
+        "wand.and.stars" => "effects",
+        "paintpalette" => "appearance",
+        "square.3.layers.3d" => "layers",
+        "film" => "media",
+        "hammer" => "tools",
+        "arrow.triangle.branch" => "forks",
+        "slider.horizontal.3" => "mods",
+        _ => "extensions",
+    }
 }
 
 impl DisclosureRow {
@@ -2556,21 +2693,16 @@ impl DisclosureRow {
 
         let line = Pile::new(mtm, true, space().md as f64, row_inset(), row_padding());
 
-        let icon_tile = SettingsCard::new(mtm, 4.);
+        // The sidebar's lit tile at a mark's size and gap, as the rows under
+        // it: its title starts where theirs do.
         let icon = NSImageView::new(mtm);
         icon.setTranslatesAutoresizingMaskIntoConstraints(false);
-        icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-        icon_tile.addSubview(&icon);
+        icon.setImageScaling(NSImageScaling::ScaleNone);
+        icon.setAccessibilityElement(false);
+        let side = agent_app_icons::size();
         constraints(&[
-            icon_tile.widthAnchor().constraintEqualToConstant(20.),
-            icon_tile.heightAnchor().constraintEqualToConstant(20.),
-            icon.widthAnchor().constraintEqualToConstant(11.),
-            icon.heightAnchor().constraintEqualToConstant(11.),
-            icon.centerXAnchor()
-                .constraintEqualToAnchor(&icon_tile.centerXAnchor()),
-            icon.centerYAnchor()
-                .constraintEqualToAnchor(&icon_tile.centerYAnchor()),
+            icon.widthAnchor().constraintEqualToConstant(side),
+            icon.heightAnchor().constraintEqualToConstant(side),
         ]);
 
         let title = NSTextField::labelWithString(&NSString::from_str(""), mtm);
@@ -2590,27 +2722,30 @@ impl DisclosureRow {
         count.setFont(Some(&font(text_size().xs, regular())));
         count.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
+        // As wide as its glyph, as a row's details chevron (`detailChevron`)
+        // is: the two end on the trailing edge, in one column.
         let chevron = NSImageView::new(mtm);
         chevron.setTranslatesAutoresizingMaskIntoConstraints(false);
-        chevron.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        chevron.setImageScaling(NSImageScaling::ScaleNone);
         chevron.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        let chevron_width = chevron
+            .widthAnchor()
+            .constraintEqualToConstant(text_size().xs as f64);
         constraints(&[
-            chevron
-                .widthAnchor()
-                .constraintEqualToConstant(text_size().xs as f64),
-            chevron
-                .heightAnchor()
-                .constraintEqualToConstant(text_size().xs as f64),
+            chevron_width.clone(),
+            chevron.heightAnchor().constraintEqualToConstant(20.),
         ]);
 
         line.set(&[
-            Retained::into_super(icon_tile),
+            (icon.as_ref() as &NSView).retain(),
             (title.as_ref() as &NSView).retain(),
             flexible_space(mtm),
             (attention.as_ref() as &NSView).retain(),
             (count.as_ref() as &NSView).retain(),
             (chevron.as_ref() as &NSView).retain(),
         ]);
+        line.stack
+            .setCustomSpacing_afterView(pm_shell::scale().settings.app_icon_gap as f64, &icon);
 
         let hit = control.view();
         hit.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -2652,6 +2787,7 @@ impl DisclosureRow {
             attention,
             count,
             chevron,
+            chevron_width,
             control,
             symbol: String::new(),
             expanded: None,
@@ -2692,11 +2828,8 @@ impl DisclosureRow {
         let symbol = meta["symbol"].as_str().unwrap_or("puzzlepiece.extension");
         if self.symbol != symbol {
             self.symbol = symbol.to_owned();
-            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str(symbol),
-                None,
-            );
-            self.icon.setImage(image.as_deref());
+            self.icon
+                .setImage(agent_app_icons::tile(kind_tile(symbol)).as_deref());
         }
 
         let expanded = meta["expanded"].as_bool().unwrap_or(false);
@@ -2712,14 +2845,18 @@ impl DisclosureRow {
                 None,
             )
             .and_then(|img| {
+                // The rows' details chevron's own (`detailChevron`).
                 img.imageWithSymbolConfiguration(
                     &NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
-                        text_size().xs as f64,
+                        11.,
                         unsafe { NSFontWeightSemibold },
-                        NSImageSymbolScale::Medium,
+                        NSImageSymbolScale::Small,
                     ),
                 )
             });
+            if let Some(image) = &image {
+                self.chevron_width.setConstant(image.size().width.ceil());
+            }
             self.chevron.setImage(image.as_deref());
         }
 
@@ -2951,22 +3088,30 @@ impl Render<'_, '_> {
                 }
             }
             Widget::Line(line) => {
-                let items: Vec<(Retained<NSView>, f64)> = node
-                    .children
-                    .iter()
-                    .filter_map(|&cid| {
-                        let min_w = self
-                            .surface
-                            .node(cid)
-                            .is_some_and(|n| {
-                                matches!(self::layout(n), "shortcutButton" | "shortcutRecorder")
-                            })
-                            .then(|| st().value_least as f64)
-                            .unwrap_or(0.);
-                        self.node(cid).map(|view| (view, min_w))
-                    })
-                    .collect();
-                line.set(items);
+                let mut fill = None;
+                let mut items: Vec<(Retained<NSView>, f64)> = Vec::new();
+                for &cid in &node.children {
+                    let child = self.surface.node(cid);
+                    let kind = child.map(self::layout).unwrap_or("");
+                    let Some(view) = self.node(cid) else { continue };
+                    let min_w = match kind {
+                        "shortcutButton" | "shortcutRecorder" => st().value_least as f64,
+                        // Its whole placeholder beside the search and clear
+                        // buttons; it takes what the line has left over that.
+                        "filterField" => child
+                            .and_then(|n| metadata(n)["placeholder"].as_str())
+                            .zip(view.downcast_ref::<NSTextField>().and_then(|f| f.font()))
+                            .map_or(FILTER_LEAST, |(placeholder, font)| {
+                                placeholder_least(placeholder, &font)
+                            }),
+                        _ => 0.,
+                    };
+                    if kind == "filterField" {
+                        fill = Some(items.len());
+                    }
+                    items.push((view, min_w));
+                }
+                line.set(items, fill);
             }
             Widget::DisclosureRow(row) => row.update(node, self.surface),
             Widget::Virtual(list) => list.update(node, self.surface, self.children(&node.children)),
@@ -2976,6 +3121,7 @@ impl Render<'_, '_> {
                 let mut trailing = Vec::new();
                 let mut wrap = false;
                 for child in node.children.iter().filter_map(|id| self.surface.node(*id)) {
+                    let picker = picker_in(self.surface, child);
                     match self::layout(child) {
                         "copy" => {
                             wrap = wrap_title(child).is_some();
@@ -3004,8 +3150,11 @@ impl Render<'_, '_> {
                                 title => title,
                             };
                         }
-                        // A visual picker runs the card's width under the title.
-                        _ if has_picker(self.surface, child) => footers.extend(self.node(child.id)),
+                        // A visual picker runs the card's width under the
+                        // title, out of the holder a trailing control has.
+                        _ if picker.is_some() => {
+                            footers.extend(picker.and_then(|id| self.node(id)))
+                        }
                         "nameButton" => leading = self.node(child.id),
                         "error" | "meter" | "chart" | "secondary" => {
                             footers.extend(self.node(child.id))
@@ -3314,6 +3463,7 @@ impl Render<'_, '_> {
                         letter,
                         meta["extensionCategory"].as_str().unwrap_or(""),
                         meta["extensionHero"].as_bool().unwrap_or(false),
+                        meta["extensionArt"].as_str(),
                     )
                 });
                 Widget::Row(Row::new(
@@ -3464,6 +3614,8 @@ impl Render<'_, '_> {
             button.setBordered(false);
             button.setAlignment(NSTextAlignment::Left);
             button.setRefusesFirstResponder(true);
+            // A name, not a dimmed control: the row's title in label ink.
+            button.setContentTintColor(Some(&NSColor::labelColor()));
         }
         if layout(node) == "detailChevron"
             && let Some(button) = view.downcast_ref::<NSButton>()
@@ -3490,15 +3642,8 @@ impl Render<'_, '_> {
                 button.heightAnchor().constraintEqualToConstant(20.),
             ]);
         }
-        if layout(node) == "filterField" {
-            view.widthAnchor()
-                .constraintGreaterThanOrEqualToConstant(110.)
-                .setActive(true);
-            view.setContentHuggingPriority_forOrientation(
-                NSLayoutPriorityDefaultLow - 1.,
-                NSLayoutConstraintOrientation::Horizontal,
-            );
-        } else if matches!(kind, Kind::Search | Kind::Slider) {
+        // A filter field's width is its line's (`line_frames`).
+        if layout(node) != "filterField" && matches!(kind, Kind::Search | Kind::Slider) {
             view.widthAnchor()
                 .constraintEqualToConstant(st().filter_width as f64)
                 .setActive(true);
@@ -3961,14 +4106,15 @@ impl Controller {
     }
 }
 
-/// Whether `node` (a row's trailing part) holds a visual picker.
-fn has_picker(surface: &Surface, node: &Node) -> bool {
-    metadata(node)["picker"].is_string()
-        || node
-            .children
-            .iter()
-            .filter_map(|id| surface.node(*id))
-            .any(|child| has_picker(surface, child))
+/// The visual picker in `node` (a row's trailing part).
+fn picker_in(surface: &Surface, node: &Node) -> Option<pm_surface::Id> {
+    if metadata(node)["picker"].is_string() {
+        return Some(node.id);
+    }
+    node.children
+        .iter()
+        .filter_map(|id| surface.node(*id))
+        .find_map(|child| picker_in(surface, child))
 }
 
 define_class!(
@@ -4069,7 +4215,7 @@ impl HelpButton {
 
 /// ⓘ: a borderless button with the system's info symbol (AppKit draws it in
 /// a real control) that shows the row's explanation.
-fn help_button(mtm: objc2::MainThreadMarker, help: &str) -> Retained<NSButton> {
+pub(crate) fn help_button(mtm: objc2::MainThreadMarker, help: &str) -> Retained<NSButton> {
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str("info.circle"),
         Some(&NSString::from_str("More Info")),
@@ -4261,10 +4407,9 @@ impl Render<'_, '_> {
         let stack = NSStackView::new(mtm);
         stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
         stack.setAlignment(NSLayoutAttribute::Top);
-        // Every picker is one left-aligned grid: options in columns of one
-        // width (`settings.picker_column`), `space.lg` apart, the room left
-        // over after the last.
-        stack.setDistribution(NSStackViewDistribution::Fill);
+        // The options share the row's width in equal columns, each picture
+        // centred in its own: as much air on the left as on the right.
+        stack.setDistribution(NSStackViewDistribution::FillEqually);
         stack.setSpacing(space().lg as f64);
         stack.setEdgeInsets(NSEdgeInsets {
             top: space().sm as f64,
@@ -4304,15 +4449,10 @@ impl Render<'_, '_> {
             button.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioButtonRole }));
             button.setAccessibilityLabel(Some(&NSString::from_str(&name)));
             stack.addArrangedSubview(&button);
-            button
-                .widthAnchor()
-                .constraintEqualToConstant(st().picker_column as f64)
-                .setActive(true);
             buttons.push(button);
             options.push(option.to_owned());
             names.push(name);
         }
-        stack.addArrangedSubview(&flexible_space(mtm));
         if let Some(cx) = self.cx.as_deref_mut() {
             forward(rx, cx);
         }
@@ -4328,5 +4468,58 @@ impl Render<'_, '_> {
         let (_, value, _) = control_value(self.surface, node, Some(Component::SegmentedControl));
         picker.update(value.as_u64().map(|v| v as usize), disabled(node));
         Widget::Picker(picker)
+    }
+}
+
+/// A filter field fits its whole placeholder: "Search mods & extensions"
+/// was cut to "Search mods" at the old fixed least width.
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_search_field_fits_its_placeholder() {
+    let font = NSFont::systemFontOfSize(NSFont::systemFontSize());
+    let long = placeholder_least("Search mods & extensions", &font);
+    assert!(long > 180., "{long}");
+    assert!(long > placeholder_least("Search", &font));
+    assert_eq!(placeholder_least("", &font), FILTER_LEAST);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FILTER_LEAST, line_frames};
+    use objc2_foundation::NSSize;
+
+    /// Settings › Mods & Extensions: the search runs the card's width (its
+    /// line is pinned to the page column, as the cards are), and the Type
+    /// pop-up beside it ends flush with the card's trailing edge.
+    #[test]
+    fn a_settings_filter_field_runs_the_card_width() {
+        let card = 560.;
+        let (field, popup, gap) = (NSSize::new(FILTER_LEAST, 22.), NSSize::new(112., 20.), 8.);
+        let alone = line_frames(&[field], Some(0), NSSize::new(card, 22.), gap);
+        assert_eq!((alone[0].origin.x, alone[0].size.width), (0., card));
+
+        let both = line_frames(&[field, popup], Some(0), NSSize::new(card, 22.), gap);
+        assert_eq!(both[0].origin.x, 0.);
+        assert_eq!(both[0].size.width, card - gap - popup.width);
+        assert_eq!(both[1].origin.x + both[1].size.width, card);
+        assert_eq!(both[1].size.width, popup.width);
+        // Each centred on the line.
+        assert_eq!((both[0].origin.y, both[1].origin.y), (0., 1.));
+
+        // Narrower than both at their least: the field keeps its least and
+        // the pop-up, last, gives way; it never runs past the card.
+        let narrow = line_frames(&[field, popup], Some(0), NSSize::new(200., 22.), gap);
+        assert_eq!(narrow[0].size.width, FILTER_LEAST);
+        assert_eq!(narrow[1].origin.x + narrow[1].size.width, 200.);
+    }
+
+    /// A line without a filter keeps its children at their own widths from
+    /// the leading edge (a button beside its size).
+    #[test]
+    fn a_settings_line_without_a_filter_keeps_its_widths() {
+        let sizes = [NSSize::new(60., 16.), NSSize::new(90., 22.)];
+        let frames = line_frames(&sizes, None, NSSize::new(400., 22.), 8.);
+        assert_eq!((frames[0].origin.x, frames[0].size.width), (0., 60.));
+        assert_eq!((frames[1].origin.x, frames[1].size.width), (68., 90.));
     }
 }

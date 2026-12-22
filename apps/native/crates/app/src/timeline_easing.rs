@@ -609,9 +609,11 @@ impl Editor {
         let mut nearest = None;
         let mut best = reach as f64;
         for (index, span) in self.spans.iter().enumerate() {
-            let Some((ends, curve, true)) = self.geometry(index) else {
+            if !self.editable(index) {
                 continue;
-            };
+            }
+            let ends = span.ends;
+            let curve = span.curve;
             for side in 0..2 {
                 if !span.selected[side] {
                     continue;
@@ -625,7 +627,13 @@ impl Editor {
                         continue;
                     }
                     let distance = (layout.graph.to_point(at) - position).magnitude();
-                    if distance < best {
+                    // Prefer the chosen reference when linked tracks overlap.
+                    if distance < best
+                        || (self.mode == Mode::Together
+                            && distance == best
+                            && index == self.active
+                            && nearest.is_some())
+                    {
                         best = distance;
                         nearest = Some((index, side, target));
                     }
@@ -673,24 +681,30 @@ impl Editor {
                 }
                 let i = drag.side * 2;
                 let (x, y) = g.to_value(position);
+                let dx = (x - sx) * fine;
+                let dy = (y - sy) * fine;
+                if !group.is_empty() {
+                    // Snap in the grabbed segment's own coordinates. On a
+                    // falling segment the signed height reverses the drag.
+                    let [a, b] = span.ends;
+                    let width = b.0 - a.0;
+                    let height = b.1 - a.1;
+                    let u = (original[i] - a.0) / width;
+                    let v = (original[i + 1] - a.1) / height;
+                    let dy = dy.clamp(g.min - original[i + 1], g.max - original[i + 1]);
+                    let (x, y) = ease::place(
+                        (u + dx / width, v + dy / height),
+                        (-ease::OVERSHOOT, ease::OVERSHOOT),
+                        modifiers.shift,
+                    );
+                    modes::move_group(&mut self.spans, group, drag.side, x - u, y - v);
+                    return;
+                }
                 let (x, y) = ease::place(
-                    (
-                        original[i] + (x - sx) * fine,
-                        original[i + 1] + (y - sy) * fine,
-                    ),
+                    (original[i] + dx, original[i + 1] + dy),
                     (g.min, g.max),
                     modifiers.shift,
                 );
-                if !group.is_empty() {
-                    modes::move_group(
-                        &mut self.spans,
-                        group,
-                        drag.side,
-                        x - original[i],
-                        y - original[i + 1],
-                    );
-                    return;
-                }
                 span.curve[i] = x.clamp(span.ends[0].0, span.ends[1].0);
                 span.curve[i + 1] = y;
             }
@@ -710,7 +724,7 @@ impl TimelineSurface {
         let x = editor.hover_x?;
         let graph = self.quick_ease.layout.as_ref()?.graph;
         let fraction = graph.to_value(point(x, graph.area.center().y)).0;
-        let (start, duration) = editor.axis();
+        let (start, duration) = editor.time_axis;
         // The grid has some space beyond the outer keys for retiming.
         let [first, last] = self.easing_range()?;
         Some((start + fraction * duration).clamp(first, last))
@@ -734,7 +748,7 @@ impl TimelineSurface {
         }
         let popup = q.popup.as_ref()?.bounds;
         let graph = q.layout.as_ref()?.graph;
-        let (start, duration) = editor.axis();
+        let (start, duration) = editor.time_axis;
         let shown = if playing { Some(seconds) } else { hover };
         let line = shown
             .map(|time| (time - start) / duration)
@@ -920,14 +934,11 @@ impl TimelineSurface {
             if let Some((span, side, target)) =
                 editor.hit(layout, e.position, self.tokens.metrics.hit / 2.)
             {
-                let Some((_, original, _)) = editor.geometry(span) else {
-                    return true;
-                };
                 editor.active = span;
                 let action = match target {
                     Target::Handle => Action::Handle {
                         motion: crate::infinite_drag::HandleMotion::begin(e.position),
-                        original,
+                        original: editor.spans[span].curve,
                         group: if editor.mode == Mode::Together {
                             editor.group()
                         } else {
@@ -1037,7 +1048,7 @@ impl TimelineSurface {
             || self.model.graph_display != GraphDisplay::DopeSheet
             || !matches!(self.gesture, Gesture::Idle)
             || self.tool.get() != EditTool::Selection
-            || !self.review.is_empty()
+            || self.change_card_open()
             || self.media_over.is_some()
             || self.effect_over.is_some()
         {
@@ -1081,6 +1092,14 @@ impl TimelineSurface {
             )
             .into_any_element(),
         )
+    }
+
+    /// An agent's change is opened on the timeline: its card stands over the
+    /// property lanes (and a cut folds them open). Changes merely waiting for
+    /// Keep All or Undo All leave the lanes free.
+    fn change_card_open(&self) -> bool {
+        self.looking.open.is_some()
+            || self.review_mark.as_ref().is_some_and(|l| self.review.mark(l).is_some())
     }
 
     fn refresh_playhead(&self, cx: &mut Context<Self>) {
@@ -1245,10 +1264,11 @@ impl TimelineSurface {
                 // Always draw the focused curve above the dimmed context.
                 for foreground in [false, true] {
                     for (index, span) in editor.spans.iter().enumerate() {
-                        let Some((ends, curve, editable)) = editor.geometry(index) else {
-                            continue;
+                        let highlighted = match editor.mode {
+                            Mode::Focus => editor.editable(index),
+                            Mode::Together => index == editor.active,
                         };
-                        if editable != foreground {
+                        if highlighted != foreground {
                             continue;
                         }
                         let held = editor
@@ -1260,12 +1280,16 @@ impl TimelineSurface {
                             .map(|d| d.side);
                         ease::paint_segment(
                             layout.graph,
-                            ends,
-                            (!span.hold).then_some(curve),
-                            if editable { span.selected } else { [false; 2] },
+                            span.ends,
+                            (!span.hold).then_some(span.curve),
+                            if editor.editable(index) {
+                                span.selected
+                            } else {
+                                [false; 2]
+                            },
                             ease::Look {
                                 held,
-                                disabled: !editable,
+                                disabled: !highlighted,
                                 ..Default::default()
                             },
                             t,
@@ -1284,10 +1308,7 @@ impl TimelineSurface {
                 }
                 .map(|(n, i)| &editor.spans[n].keys[i]);
                 for (index, span) in editor.spans.iter().enumerate() {
-                    let Some((_, _, true)) = editor.geometry(index) else {
-                        continue;
-                    };
-                    if span.source.is_none() {
+                    if !editor.editable(index) || span.source.is_none() {
                         continue;
                     }
                     for i in 0..2 {
@@ -1348,6 +1369,12 @@ impl TimelineSurface {
 
     pub(crate) fn easing_button(&self) -> Option<Bounds<Pixels>> {
         self.quick_ease.button.as_ref().map(|b| b.bounds)
+    }
+
+    /// The change bar's step to `layer`: its card stands over its lanes.
+    pub(crate) fn show_change(&mut self, layer: Option<&str>, cx: &mut Context<Self>) {
+        self.review_mark = layer.map(str::to_owned);
+        cx.notify();
     }
 
     pub(crate) fn easing_graph(&self) -> Option<(ease::Graph, ease::Curve)> {

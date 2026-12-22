@@ -872,9 +872,73 @@ pub trait WorldEvaluator: Evaluator {
     fn parent(&mut self, layer: &Value, time: f64) -> Result<[f64; 16]>;
     fn opacity(&mut self, layer: &Value, time: f64) -> Result<f64>;
 }
+/// A model's inline mesh, kept out of the scene JSON that is copied, checked
+/// and evaluated for every frame. The document node is immutable and shared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedMesh {
+    /// Identifies the mesh by content, for geometry caches.
+    pub key: std::sync::Arc<str>,
+    pub vertices: usize,
+    pub source: pm_model::Node,
+}
+/// Shared meshes by layer ID.
+pub type SharedMeshes = std::collections::BTreeMap<String, SharedMesh>;
+impl SharedMesh {
+    /// Validates and identifies an inline mesh source once.
+    pub fn identify(source: &Value) -> Result<(std::sync::Arc<str>, usize)> {
+        use sha2::{Digest, Sha256};
+        struct Hasher(Sha256);
+        impl std::io::Write for Hasher {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        schema::plain(source)?;
+        let vertices = schema::source(source)?;
+        let mut writer = std::io::BufWriter::with_capacity(1 << 16, Hasher(Sha256::new()));
+        serde_json::to_writer(&mut writer, source).map_err(|e| Error(e.to_string()))?;
+        let hash = writer.into_inner().map_err(|e| Error(e.to_string()))?.0.finalize();
+        Ok((format!("mesh:{hash:x}").into(), vertices))
+    }
+    /// Holds the mesh's place while a scene is evaluated. It has no vertices
+    /// of its own; `resolve_shared` counts the shared ones.
+    pub fn stand_in() -> Value {
+        json!({"assetId":"shared-mesh"})
+    }
+}
+// `parse_scene`'s own budget and message.
+const MAX_VERTICES: usize = 500_000;
+const VERTEX_ERROR: &str = "3D scene exceeds the geometry budget";
+/// The scene's vertex budget, including the meshes `parse_scene` did not see.
+fn check_shared_vertices(objects: &[Value], meshes: &SharedMeshes) -> Result<()> {
+    let mut total = 0usize;
+    for o in objects {
+        total += if let Some(mesh) = o["id"].as_str().and_then(|id| meshes.get(id)) {
+            mesh.vertices
+        } else if o.get("terrain").is_some() {
+            let r = o["terrain"]["p"]["resolution"]["v"].as_f64().unwrap_or(64.).round() as usize;
+            (r + 1) * (r + 1)
+        } else if ["world", "fog", "scatter"].iter().any(|k| o.get(k).is_some()) {
+            0
+        } else {
+            schema::source(&o["source"])?
+        };
+    }
+    if total > MAX_VERTICES {
+        return fail(VERTEX_ERROR);
+    }
+    Ok(())
+}
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ResolvedScene {
     pub scene: Value,
+    /// Meshes whose `source` in `scene` is only `{"mesh":{"shared":key}}`.
+    #[serde(skip)]
+    pub meshes: std::sync::Arc<SharedMeshes>,
     pub model_worlds: std::collections::BTreeMap<String, [f64; 16]>,
     pub light_worlds: std::collections::BTreeMap<String, [f64; 16]>,
     pub null_worlds: std::collections::BTreeMap<String, [f64; 16]>,
@@ -896,10 +960,30 @@ impl ResolvedScene {
     }
 }
 pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<ResolvedScene> {
+    resolve_shared(comp, &Default::default(), time, ev)
+}
+/// [`resolve`] for a composition whose `meshes` hold [`SharedMesh::stand_in`].
+pub fn resolve_shared(
+    comp: &Value,
+    meshes: &std::sync::Arc<SharedMeshes>,
+    time: f64,
+    ev: &mut impl WorldEvaluator,
+) -> Result<ResolvedScene> {
     use pm_geom3d::gltf::math;
-    let scene = composition(comp, time, ev)?;
+    let mut scene = composition(comp, time, ev)?;
+    if !meshes.is_empty()
+        && let Some(objects) = scene["objects"].as_array_mut()
+    {
+        check_shared_vertices(objects, meshes)?;
+        for o in objects {
+            if let Some(mesh) = o["id"].as_str().and_then(|id| meshes.get(id)) {
+                o["source"] = json!({"mesh":{"shared":&*mesh.key}});
+            }
+        }
+    }
     let mut result = ResolvedScene {
         scene,
+        meshes: meshes.clone(),
         model_worlds: Default::default(),
         light_worlds: Default::default(),
         null_worlds: Default::default(),

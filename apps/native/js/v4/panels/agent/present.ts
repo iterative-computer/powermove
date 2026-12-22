@@ -209,7 +209,6 @@ const isScriptTool = (toolName: unknown) =>
  * the host reads its source (`scriptIntent`), since the row never carries it. */
 function runningScript(intent: unknown): string {
   if (intent === "watch") return "Watching footage";
-  if (intent === "note") return "Keeping a note";
   return "Working in the project";
 }
 /** Powermove's own tool, by its own name: Codex and Aero name it bare,
@@ -370,9 +369,6 @@ const searchesWeb = (toolName: unknown) =>
 export function workSummary(
   steps: Obj[],
   failures = true,
-  /** A Remembered row under the reply lists the notes kept: the summary
-   * leaves them to it and says only what it doesn't (a note dropped). */
-  remembered = false,
 ): string {
   const counts = new Map<string, number>();
   const files = new Set<string>();
@@ -383,20 +379,13 @@ export function workSummary(
   const scriptEdits: string[] = [];
   // Scripts that only looked, in their own words ("Check clip 3 of 12").
   const looks: string[] = [];
-  // Each note's net change over the turn: kept, then dropped again, is
-  // nothing; changed without being kept here is an update.
-  const notes = new Map<string, { added: boolean; updated: boolean; removed: boolean }>();
   for (let i = 0; i < steps.length; i++) {
     const v = steps[i]!;
     if (v.kind !== "tool") continue;
     if (v.status === "error" && !recovered.has(i)) failed++;
     const family = toolFamily(v.toolName);
     const composition = COMPOSITION_EDITS.test(short(v.toolName));
-    // What the call did, when its reply said (`trace::effects`): a script
-    // that changed nothing but its notes kept notes, watched footage or only
-    // looked, and a memory call names the note it kept or dropped.
     const effects = callEffects(v);
-    const memory = Array.isArray(effects.memory) ? effects.memory.map(obj) : [];
     // A script that failed before it changed anything did nothing but fail.
     if (v.status === "error" && isScriptTool(v.toolName) && untouched(v)) {
       untouchedFailures++;
@@ -406,30 +395,17 @@ export function workSummary(
     const own = str(v.detail).trim();
     if (
       v.status !== "error" && isScriptTool(v.toolName) && effects.changed === true &&
-      !memory.length && own && !looksLikeScript(own)
+      own && !looksLikeScript(own)
     ) {
       if (!scriptEdits.length) counts.set("script edits", 0);
       scriptEdits.push(own);
       continue;
     }
-    const quiet =
-      v.status !== "error" &&
-      (isScriptTool(v.toolName)
-        ? effects.changed === false || onlyNotes(effects, memory)
-        : memory.length > 0);
-    if (quiet)
-      for (const m of memory) {
-        const id = str(m.id);
-        const note = notes.get(id) ?? { added: false, updated: false, removed: false };
-        if (m.operation === "remove") note.removed = true;
-        else if (m.operation === "update") note.updated = true;
-        else note.added = true;
-        notes.set(id, note);
-      }
+    const quiet = v.status !== "error" && isScriptTool(v.toolName) && effects.changed === false;
     const watched =
       Array.isArray(effects.trace) &&
       effects.trace.some((s) => obj(s).op === "script.watch" && obj(s).ok !== false);
-    const said = [...(memory.length ? ["memory"] : []), ...(watched ? ["watched footage"] : [])];
+    const said = watched ? ["watched footage"] : [];
     // A look the script named says what it looked at, not "inspected".
     if (quiet && !said.length && isScriptTool(v.toolName) && own && !looksLikeScript(own)) {
       if (!looks.length) counts.set("looks", 0);
@@ -485,25 +461,6 @@ export function workSummary(
           : layers.size === 1
             ? "edited 1 layer"
             : `edited ${layers.size} layers`;
-      case "memory": {
-        const net = [...notes.values()];
-        const kept = net.filter((m) => m.added && !m.removed).length;
-        const updated = net.filter((m) => !m.added && m.updated && !m.removed).length;
-        const dropped = net.filter((m) => !m.added && m.removed).length;
-        const count = (k: number, one: string, verb: string) =>
-          k === 0 ? "" : k === 1 ? one : `${verb} ${k} notes`;
-        return [
-          ...(remembered
-            ? []
-            : [
-                count(kept, "kept a note", "kept"),
-                count(updated, "updated a note", "updated"),
-              ]),
-          count(dropped, "dropped a note", "dropped"),
-        ]
-          .filter(Boolean)
-          .join(" · ");
-      }
       case "web":
         return many("searched the web", `searched the web ${n} times`);
       case "search":
@@ -565,28 +522,15 @@ function untouched(step: Obj): boolean {
  * before reads its own reply. */
 function callEffects(step: Obj): Obj {
   const effects = obj(step.effects);
-  if (Array.isArray(effects.trace) || Array.isArray(effects.memory)) return effects;
+  if (Array.isArray(effects.trace)) return effects;
   const own = ownTool(step.toolName);
   const reply = own === "run_script" || own === "script" ? replyObject(str(step.output)) : undefined;
   if (!reply || !Array.isArray(reply.trace)) return effects;
   const calls = reply.trace.map(obj);
   return {
     ...reply,
-    memory: calls.filter((call) => call.ok !== false && call.memory).map((call) => obj(call.memory)),
     count: num(reply.count) ?? calls.length,
   };
-}
-/** Calls that keep notes or only look: project memory lives in the
- * project, so a script that only kept notes says it changed it. */
-const NOTES_OR_READS = /^(project_memory\.|script\.watch$|(get|list|read|probe|sample|check)_)/;
-function onlyNotes(effects: Obj, memory: Obj[]): boolean {
-  const calls = Array.isArray(effects.trace) ? effects.trace.map(obj) : [];
-  return (
-    memory.length > 0 &&
-    calls.length > 0 &&
-    calls.length >= (num(effects.count) ?? calls.length) &&
-    calls.every((call) => call.ok === false || NOTES_OR_READS.test(str(call.op) || str(call.tool)))
-  );
 }
 /**
  * What a turn that ended in an error left in the project: the edits it made
@@ -1105,10 +1049,9 @@ export type Entry =
       said: Message[];
       /** The person stopped it. */
       stopped?: boolean;
-    }
-  | { kind: "working"; key: string; label: string }
-  /** What a finished turn kept in project memory, under its reply. */
-  | { kind: "kept"; key: string; notes: string[]; ids: string[] };
+      /** The turn still runs: the directions in it the agent hasn't answered. */
+      live?: { unanswered: Set<string> };
+    };
 
 // These messages were saved as errors by earlier desktop versions.
 const stopPlaceholders = new Set([
@@ -1223,58 +1166,6 @@ export function messages(s: Snapshot): Message[] {
   }
   return out;
 }
-const MEMORY_KINDS = new Set(["goal", "constraint", "fact", "decision", "rejected", "feedback", "open"]);
-/**
- * The notes a turn kept in project memory, in order, by note id: what each
- * script or memory call committed (its `effects`, read from the whole
- * reply), so a note changed later reads as it ended and one dropped again
- * isn't listed. A row saved before calls said so reads its output instead:
- * a script's trace ("Remember: …") or a direct call's entry.
- */
-export function rememberedNotes(steps: Obj[]): string[] {
-  return [...new Set(keptMemory(steps).values())];
-}
-/** The ids of the notes a turn kept, for Settings to mark
- * (`openSettings.keptNotes`); a note read from an old row's output has none. */
-export function rememberedNoteIds(steps: Obj[]): string[] {
-  return [...keptMemory(steps).keys()].filter((id) => !id.startsWith("text:"));
-}
-function keptMemory(steps: Obj[]): Map<string, string> {
-  const notes = new Map<string, string>();
-  for (const step of steps) {
-    if (step.kind !== "tool") continue;
-    const effects = obj(step.effects);
-    if (Array.isArray(effects.memory)) {
-      for (const change of effects.memory.map(obj)) {
-        const id = str(change.id);
-        const text = str(change.text).trim();
-        if (change.operation === "remove") notes.delete(id);
-        else if (id && text) notes.set(id, text);
-      }
-      continue;
-    }
-    // A row saved before calls said what they did reads its own output, if
-    // the call was Powermove's.
-    const own = ownTool(step.toolName);
-    if (!own) continue;
-    const output = str(step.output);
-    if (own === "run_script" || own === "script") {
-      for (const call of scriptTrace(output)?.steps ?? [])
-        if (call.ok && /^project_memory\.(add|update)$/.test(call.op) && call.label.startsWith("Remember: ")) {
-          const text = call.label.slice("Remember: ".length);
-          notes.set(`text:${text}`, text);
-        }
-      continue;
-    }
-    if (own !== "project_memory" && own !== "project") continue;
-    const reply = replyObject(output);
-    const entry = obj(reply?.entry);
-    const text = str(entry.text).trim();
-    if (reply?.ok === true && MEMORY_KINDS.has(str(entry.kind)) && text)
-      notes.set(str(entry.id) || `text:${text}`, text);
-  }
-  return notes;
-}
 const isPrompt = (m: Message) => m.role === "user" && !m.steering;
 /** A turn has one reply: the message its run settled on (`reply`, in as
  * many rows as it streamed in), or else its last message, what the agent
@@ -1362,9 +1253,94 @@ function fold(
     ...(durations.length ? { durationMs: Math.max(...durations) } : {}),
   };
 }
+const liveWork = (key: string, s: Snapshot, items: Message[], unanswered: Set<string>): Entry => ({
+  kind: "work",
+  key,
+  label: s.elapsedMs === null ? "Working" : `Working for ${workDuration(s.elapsedMs)}`,
+  summary: workSummary(items.flatMap((m) => m.steps.map((row) => row.value as Obj))),
+  items,
+  said: items.filter((m) => m.role === "user"),
+  live: { unanswered },
+});
+/** The words of a finished turn's reply, whole, as Copy takes them. */
+export function replyText(list: Entry[]): string {
+  return list
+    .flatMap((e) => (e.kind === "message" && e.message.role !== "user" ? [e.message] : []))
+    .flatMap((m) =>
+      m.role === "assistant"
+        ? m.value.error === true || m.value.stopped === true ? [] : [str(m.value.text)]
+        : m.steps.filter((row) => row.value.kind === "text").map((row) => str(row.value.text)))
+    .filter((text) => text.trim() !== "")
+    .join("\n\n");
+}
+/** A long message folds to its first lines (null: it is short enough whole). */
+export function foldedMessage(text: string): string | null {
+  const wide = 44; // characters on a line of a docked panel's bubble
+  const lines = (part: string) => Math.max(1, Math.ceil(part.length / wide));
+  const total = text.split("\n").reduce((sum, part) => sum + lines(part), 0);
+  if (total <= 12) return null;
+  const kept: string[] = [];
+  let room = 8;
+  for (const part of text.split("\n")) {
+    if (lines(part) > room) {
+      if (room > 0) kept.push(part.slice(0, room * wide).replace(/\s+\S*$/, ""));
+      break;
+    }
+    kept.push(part);
+    room -= lines(part);
+  }
+  return kept.join("\n").trimEnd();
+}
+/** One thing a running turn shows: a message whole, or one row of its trace
+ * (`only`: which of a run of tool calls; `aside`: words the agent has worked on
+ * since). */
+export type Latest =
+  | { kind: "message"; message: Message }
+  | { kind: "row"; message: Message; row: Activity; only?: Set<number>; aside?: boolean };
+/** How many of a running turn's latest steps stand in view. */
+export const LATEST_STEPS = 4;
 /**
- * A finished turn reads prompt → "Worked for 2m 30s" → answer; the work it
- * did folds behind that row. The running turn stays open with its timer.
+ * What a running turn shows while its work is folded: its latest steps, a
+ * window that rolls on in place, so a long turn never grows down the panel.
+ * What the person said, asked for or must act on always stays; the step in
+ * flight is the live line's.
+ */
+export function latestWork(items: Message[], keep = LATEST_STEPS): Latest[] {
+  const out: Latest[] = [];
+  let left = keep;
+  for (const message of [...items].reverse()) {
+    if (message.role !== "trace") {
+      out.push({ kind: "message", message });
+      continue;
+    }
+    let aside = false;
+    for (const row of activity(message.steps).reverse()) {
+      if (row.kind === "tools") {
+        aside = true;
+        const only = new Set<number>();
+        for (let i = row.details.length - 1; i >= 0; i--) {
+          const d = row.details[i]!;
+          if (d.status === "running" && !d.task) continue;
+          if (d.needsModel || (d.task && d.status === "running")) only.add(i);
+          else if (left > 0) {
+            only.add(i);
+            left--;
+          }
+        }
+        if (only.size) out.push({ kind: "row", message, row, only });
+      } else if (row.kind === "question") out.push({ kind: "row", message, row });
+      else if (left > 0) {
+        out.push({ kind: "row", message, row, aside });
+        left--;
+      }
+    }
+  }
+  return out.reverse();
+}
+/**
+ * A turn reads prompt → "Worked for 2m 30s" → answer; the work it did folds
+ * behind that row. The running turn has the same row in the same place,
+ * counting ("Working for 12s").
  */
 export function entries(s: Snapshot, list = messages(s)): Entry[] {
   // Queued messages wait above the composer (`s.queue`), not in the thread.
@@ -1389,24 +1365,23 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     });
   let i = 0;
   while (i < list.length && !isPrompt(list[i]!)) plain(list[i++]!);
-  let lastPrompt = -1;
   while (i < list.length) {
     const start = i;
     let end = start + 1;
     while (end < list.length && !isPrompt(list[end]!)) end++;
     i = end;
-    lastPrompt = out.length;
     plain(list[start]!);
     const body = list.slice(start + 1, end);
-    const live = running && end === list.length;
-    const grouped = live ? null : fold(body);
+    if (running && end === list.length) {
+      out.push(liveWork(`work-${list[start]!.key}`, s, body, unanswered));
+      continue;
+    }
+    const grouped = fold(body);
     if (!grouped) {
       body.forEach(plain);
       continue;
     }
     const work = grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj));
-    const notes = rememberedNotes(work);
-    const ids = rememberedNoteIds(work);
     out.push({
       kind: "work",
       key: `work-${list[start]!.key}`,
@@ -1417,22 +1392,15 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
         : grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
-      summary: workSummary(work, true, notes.length > 0),
+      summary: workSummary(work),
       items: grouped.work,
       said: grouped.work.filter((m) => m.role === "user"),
       ...(grouped.stopped ? { stopped: true } : {}),
     });
     grouped.reply.forEach(plain);
-    if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes, ids });
   }
-  if (running) {
-    const label = s.stopping
-      ? "Stopping…"
-      : `Working for ${workDuration(s.elapsedMs ?? 0)}`;
-    // The timer sits under the request it answers, above the work.
-    const at = lastPrompt >= 0 ? lastPrompt + 1 : out.length;
-    out.splice(at, 0, { kind: "working", key: "working", label });
-  }
+  if (running && !out.some((e) => e.kind === "work" && e.live))
+    out.push(liveWork("work-live", s, [], unanswered));
   return out;
 }
 
@@ -1472,6 +1440,8 @@ function unwrap(raw: string): string {
 /** Built-in names for the models Powermove offers, by id without its
  *  `pm/<provider>/` prefix. */
 const KNOWN_MODELS: Record<string, string> = {
+  "claude-opus-5-6": "Claude Opus 5.6",
+  "claude-sonnet-5-6": "Claude Sonnet 5.6",
   "claude-opus-5-5": "Claude Opus 5.5",
   "claude-sonnet-5-5": "Claude Sonnet 5.5",
   "claude-haiku-5-5": "Claude Haiku 5.5",
@@ -1642,6 +1612,8 @@ export interface Run {
   i?: true;
   c?: true;
   a?: true;
+  /** A moment of the composition: pressed, the playhead goes there. */
+  at?: true;
 }
 export type Block =
   | { kind: "p"; runs: Run[] }
@@ -1871,6 +1843,24 @@ function imageBaseName(path: string): string {
 }
 
 /** Inline emphasis, code and links as styled runs; no markup is executed. */
+/** "0:12", "1:02:03", "0:06.5" or "00:00:12:05"; not a clock time ("3:20 pm"). */
+const TIMECODE =
+  /(?<![\w:./])(?:\d{1,2}:){1,3}[0-5]\d(?:\.\d{1,3})?(?![\w:]|\.\d|\s?[ap]\.?m\b)/gi;
+/** Shapes a frame comes in, which read as times but never are. */
+const RATIOS = new Set(["9:16", "10:16", "9:21", "16:10"]);
+function moments(text: string): Run[] {
+  const runs: Run[] = [];
+  let from = 0;
+  for (const m of text.matchAll(TIMECODE)) {
+    if (RATIOS.has(m[0])) continue;
+    if (m.index > from) runs.push({ t: text.slice(from, m.index) });
+    runs.push({ t: m[0], at: true, href: `timeline:${m[0]}` });
+    from = m.index + m[0].length;
+  }
+  if (from < text.length) runs.push({ t: text.slice(from) });
+  return runs;
+}
+
 export function inline(
   text: string,
   refs?: ReadonlyMap<string, string>,
@@ -1909,6 +1899,7 @@ export function inline(
       last.t += run.t;
     else runs.push(run);
   };
+  const say = (t: string) => (allowLinks ? moments(t).forEach(push) : push({ t }));
   const pattern =
     /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<![\w*])\*([^*\s][^*]*?)\*(?!\w)|(?<![\w_])_([^_\s][^_]*?)_(?![\w])|<((?:https?:\/\/|mailto:|file:\/\/)[^>\s]+)>|(?<![\w/])(https?:\/\/[^\s<>]+)|\[/g;
   let at = 0;
@@ -1920,7 +1911,7 @@ export function inline(
       if (!allowLinks) continue;
       const link = scanMarkdownLink(text, start, refs);
       if (!link) continue;
-      push({ t: text.slice(at, start) });
+      say(text.slice(at, start));
       const href = normalizeLinkDest(link.dest);
       if (href) {
         for (const r of inline(link.label, refs, false)) {
@@ -1933,8 +1924,12 @@ export function inline(
       pattern.lastIndex = at;
       continue;
     }
-    push({ t: text.slice(at, start) });
-    if (m[2] !== undefined) push({ t: m[2], c: true });
+    say(text.slice(at, start));
+    if (m[2] !== undefined) {
+      // A time set in code is still a time.
+      const time = allowLinks ? moments(m[2]) : [];
+      push(time.length === 1 && time[0]!.at ? time[0]! : { t: m[2], c: true });
+    }
     else if (m[3] !== undefined || m[4] !== undefined)
       for (const r of inline(m[3] ?? m[4]!, refs, allowLinks)) push({ ...r, b: true });
     else if (m[5] !== undefined || m[6] !== undefined)
@@ -1961,7 +1956,7 @@ export function inline(
     }
     at = start + m[0].length;
   }
-  push({ t: text.slice(at) });
+  say(text.slice(at));
   return runs;
 }
 export function markdown(source: string): Block[] {
@@ -2254,6 +2249,14 @@ export function suggestions(
         ];
 }
 /** The shortcuts menu's rows (the model lists which apply). */
+/** Where an "@" just typed starts a word (`before`: the draft until then),
+ * or -1. One inside a word, as in an address, names nothing. */
+export function mentionAt(before: string, text: string): number {
+  if (text.length !== before.length + 1) return -1;
+  let at = 0;
+  while (at < before.length && before[at] === text[at]) at++;
+  return text[at] === "@" && (at === 0 || /[\s(“"]/.test(text[at - 1]!)) ? at : -1;
+}
 export function slashCopy(
   id: string,
   value: string | null,

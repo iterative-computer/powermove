@@ -1,14 +1,18 @@
 import { Hono } from 'hono';
-import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
-import { ApiError, Category, Store } from '@powermove/registry/wire';
-import { decodeLoose, hashObject } from '@powermove/registry/git';
+import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, lte, or, sql } from 'drizzle-orm';
+import { ApiError, Category, clientApi, Store } from '@powermove/registry/wire';
+import { EXTENSION_API_VERSION } from '@powermove/registry/manifest';
+import { base64url } from '../base64url';
+import { clientIp, enforce } from '../abuse';
+import { decodeLoose, hashObject, hexToBytes, sha256Hex } from '@powermove/registry/git';
 import { diffTrees } from '@powermove/registry/diff';
-import { normalizePath, SnapshotError } from '@powermove/registry/snapshot';
-import { REGISTRY_LIMITS } from '@powermove/registry/limits';
+import { normalizePath, SnapshotError, treesOf } from '@powermove/registry/snapshot';
+import { readTarGz } from '@powermove/registry/tar';
+import { REGISTRY_LIMITS, STORED_OBJECT_BYTES } from '@powermove/registry/limits';
 import type { Context } from 'hono';
 import type { Env } from '../env';
 import type { Db } from '../db/client';
-import { extensions, featured, publishers, releases, repos } from '../db/schema';
+import { extensions, featured, objects, publishers, refs, releaseObjects, releases, repos } from '../db/schema';
 import { lineageFor, toDetail, toListing, toRelease } from '../dto';
 import { canBrowse, canReadFiles, canViewDetail, updateOffered, type Viewer } from '../lifecycle';
 type Repo = typeof repos.$inferSelect;
@@ -44,25 +48,49 @@ async function viewer(c: Context<Env>): Promise<Viewer> {
   ).limit(1);
   return { publisherId: publisher?.id ?? null, admin: false };
 }
-function listingQuery(db: Db) {
+/** Listings with `latest` the newest release an app running `api` can install (null: none). */
+export function listingQuery(db: Db, api: number) {
   return db.select({ repo: repos, extension: extensions, owner: publishers, latest: releases })
     .from(repos).innerJoin(extensions, eq(extensions.repoId, repos.id))
     .innerJoin(publishers, eq(publishers.id, repos.ownerId))
-    .leftJoin(releases, eq(releases.id, extensions.latestReleaseId));
+    .leftJoin(releases, compatibleLatest(api));
+}
+/** The newest release that is not yanked and needs no newer extension API than `api`. */
+function compatibleLatest(api: number) {
+  return sql`${releases.id} = (
+    select r.id from releases r where r.repo_id = ${repos.id} and r.yanked_at is null and r.api_version <= ${api}
+    order by r.published_at desc, r.id desc limit 1
+  )`;
+}
+/** True when a repo has releases but none an app running `api` can run: it is hidden from that app. */
+export async function onlyNewer(db: Db, repoId: string, api: number) {
+  const [row] = await db.select({
+    newer: sql<boolean>`bool_and(${releases.apiVersion} > ${api})`,
+  }).from(releases).where(eq(releases.repoId, repoId));
+  return row?.newer === true;
 }
 async function listing(db: Db, row: ListingRow) {
   return toListing(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo));
 }
-function browseFilter(v: Viewer) {
+/** Listings an app is offered: public, and with a release it can run (`listingQuery`'s `latest`). */
+function browseFilter() {
   return and(
     eq(repos.visibility, 'public'),
     eq(repos.moderation, 'none'),
     sql`${repos.tombstonedAt} is null`,
-    isNotNull(extensions.latestReleaseId),
+    isNotNull(releases.id),
   );
 }
+/** The app's extension API (`api` query, `clientApi`); an app that sends none predates apiVersion 4. */
+export function apiOf(c: Context<Env>) {
+  const api = clientApi(c.req.query('api'));
+  if (api === null) {
+    throw new ApiError({ error: 'bad_request', detail: 'invalid api' });
+  }
+  return api;
+}
 function encodeCursor(value: string | number, id: string) {
-  return btoa(JSON.stringify([value, id])).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return base64url(new TextEncoder().encode(JSON.stringify([value, id])));
 }
 function decodeCursor(raw: string, sort: 'new' | 'installs' | 'name'): [
   string | number,
@@ -72,7 +100,11 @@ function decodeCursor(raw: string, sort: 'new' | 'installs' | 'name'): [
     if (!/^[A-Za-z0-9_-]+$/.test(raw)) {
       throw bad();
     }
-    const parsed: unknown = JSON.parse(atob(raw.replace(/-/g, '+').replace(/_/g, '/')));
+    const parsed: unknown = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(
+        Uint8Array.from(atob(raw.replace(/-/g, '+').replace(/_/g, '/')), (char) => char.charCodeAt(0)),
+      ),
+    );
     if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[1] !== 'string' || !uuid.test(parsed[1])) {
       throw bad();
     }
@@ -87,65 +119,215 @@ function decodeCursor(raw: string, sort: 'new' | 'installs' | 'name'): [
     throw bad();
   }
 }
-async function coordinate(db: Db, handle: string, slug: string, v: Viewer) {
-  const [row] = await db.select({ repo: repos, extension: extensions, owner: publishers, latest: releases })
-    .from(repos).innerJoin(publishers, eq(publishers.id, repos.ownerId))
-    .innerJoin(extensions, eq(extensions.repoId, repos.id))
-    .leftJoin(releases, eq(releases.id, extensions.latestReleaseId))
-    .where(and(eq(publishers.handle, handle), eq(repos.slug, slug))).limit(1);
+async function coordinate(db: Db, handle: string, slug: string, v: Viewer, api: number = EXTENSION_API_VERSION) {
+  const [row] = await listingQuery(db, api).where(and(eq(publishers.handle, handle), eq(repos.slug, slug))).limit(1);
   if (!row) {
     throw missing();
   }
   decision(canViewDetail(row.repo, v));
   return row;
 }
-async function releaseById(db: Db, id: string, v: Viewer) {
+/** A release read directly, by id or version: one that needs a newer extension API than the app's `api` is not there for it. */
+async function releaseById(db: Db, id: string, v: Viewer, api: number) {
   const [row] = await db.select({ repo: repos, release: releases, owner: publishers })
     .from(releases).innerJoin(repos, eq(repos.id, releases.repoId))
     .innerJoin(publishers, eq(publishers.id, repos.ownerId)).where(eq(releases.id, id)).limit(1);
-  if (!row) {
+  if (!row || row.release.apiVersion > api) {
     throw missing();
   }
   decision(canReadFiles(row.repo, row.release, v));
   return row;
 }
-async function coordinateRelease(db: Db, handle: string, slug: string, version: string, v: Viewer) {
+async function coordinateRelease(db: Db, handle: string, slug: string, version: string, v: Viewer, api: number) {
   const row = await coordinate(db, handle, slug, v);
   const [release] = await db.select().from(releases).where(
     and(eq(releases.repoId, row.repo.id), eq(releases.version, version)),
   ).limit(1);
-  if (!release) {
+  if (!release || release.apiVersion > api) {
     throw missing();
   }
   decision(canReadFiles(row.repo, release, v));
   return { ...row, release };
 }
+/**
+ * Bytes named by their hash (`etag`) behind a mutable decision (moderation, a yank): every use is revalidated, so a
+ * withdrawal holds at once, and a revalidation that still may read them is a 304 without the body.
+ */
+function immutableBytes(c: Context<Env>, etag: string, ownerOnly: boolean, headers: Record<string, string>, body: () => BodyInit | Promise<BodyInit>) {
+  if (ownerOnly) {
+    return (async () => new Response(await body(), { headers: { ...headers, 'Cache-Control': 'private, no-store' } }))();
+  }
+  const cache = { 'Cache-Control': 'public, no-cache', 'ETag': `"${etag}"` };
+  if (c.req.header('If-None-Match')?.split(',').some((tag) => tag.trim().replace(/^W\//, '') === cache.ETag)) {
+    return Promise.resolve(new Response(null, { status: 304, headers: cache }));
+  }
+  return (async () => new Response(await body(), { headers: { ...headers, ...cache } }))();
+}
 function tree(release: Release) {
   return { treeSha: release.treeSha, files: release.files };
 }
 async function tar(c: Context<Env>, release: Release, slug: string, ownerOnly: boolean) {
+  return immutableBytes(c, release.tarSha256, ownerOnly, {
+    'Content-Type': 'application/gzip',
+    'X-Tar-Sha256': release.tarSha256,
+    'X-Tree-Sha': release.treeSha,
+    'Content-Disposition': `attachment; filename="${slug}-${release.version}.tar.gz"`,
+  }, async () => {
+    const object = await c.env.TARS.get(release.tarKey);
+    if (!object) {
+      throw new ApiError({ error: 'internal' });
+    }
+    return object.body;
+  });
+}
+/** A release's files from its archive, checked against the archive hash the release records: for releases stored before their git objects were. */
+async function archived(c: Context<Env>, release: Release) {
   const object = await c.env.TARS.get(release.tarKey);
-  if (!object) {
-    throw new ApiError({ error: 'internal' });
+  const bytes = object && new Uint8Array(await object.arrayBuffer());
+  if (!bytes || await sha256Hex(bytes) !== release.tarSha256) {
+    throw broken();
   }
-  return new Response(object.body, {
-    headers: {
-      'Content-Type': 'application/gzip',
-      'X-Tar-Sha256': release.tarSha256,
-      'X-Tree-Sha': release.treeSha,
-      'Cache-Control': ownerOnly ? 'private, no-store' : 'public, max-age=300',
-      ...(!ownerOnly ? { 'ETag': `"${release.tarSha256}"` } : {}),
-      'Content-Disposition': `attachment; filename="${slug}-${release.version}.tar.gz"`,
+  return readTarGz(bytes);
+}
+// Publish walks at most files * 2 + 1 tree entries under the root tree, plus the commit.
+const maxObjects = REGISTRY_LIMITS.files * 2 + 3;
+// The tree budget plus trees, the commit and deflate overhead.
+const maxStoredTotal = REGISTRY_LIMITS.treeBytes + 1024 * 1024;
+const broken = () => new ApiError({ error: 'internal' });
+/**
+ * Commit, then trees, then blobs, by sha: the release's whole object closure (its commit, every tree the file
+ * inventory makes, every blob), which its `release_objects` rows must hold, as GC counts only those reachable. A
+ * release whose rows don't (one stored before its objects were, or with a reference lost) has no objects to serve:
+ * `not_found`, which sends the app to the release's archive, checked by its own hash. `scripts/release-closure.ts`
+ * finds and repairs such releases.
+ */
+async function releaseShas(c: Context<Env>, release: Release) {
+  const rows = await c.var.data.db.select({ sha: releaseObjects.sha, type: objects.type }).from(releaseObjects)
+    .leftJoin(objects, eq(objects.sha, releaseObjects.sha)).where(eq(releaseObjects.releaseId, release.id))
+    .orderBy(sql`case ${objects.type} when 'commit' then 0 when 'tree' then 1 else 2 end`, asc(releaseObjects.sha));
+  const types = new Map(rows.map((row) => [row.sha, row.type]));
+  const { treeSha, trees } = await treesOf(release.files);
+  const expected = [[release.commitSha, 'commit'], ...trees.map((tree) => [tree.sha, 'tree']), ...release.files.map((file) => [file.sha, 'blob'])];
+  if (treeSha !== release.treeSha || expected.some(([sha, type]) => types.get(sha!) !== type)) {
+    if (rows.length) {
+      console.error(`release ${release.id}: release_objects miss part of its closure`);
+    }
+    throw missing();
+  }
+  return rows.map((row) => row.sha);
+}
+// Small objects are read this many at a time, whole, ahead of their turn: one after another, a release of many small
+// files took a round trip each. Larger ones are streamed when their turn comes, so memory stays bounded.
+const AHEAD = 6, SMALL_OBJECT = 256 * 1024;
+interface StoredObject {
+  sha: string;
+  size: number;
+}
+async function* frames(bucket: R2Bucket, stored: StoredObject[]) {
+  const gone = (sha: string) => new Error(`object ${sha} disappeared`);
+  const ahead = new Map<string, Promise<Uint8Array>>();
+  for (const [i, { sha, size }] of stored.entries()) {
+    for (const next of stored.slice(i, i + AHEAD)) {
+      if (next.size <= SMALL_OBJECT && !ahead.has(next.sha)) {
+        const read = bucket.get(`objects/${next.sha}`).then(async (object) => {
+          if (!object) {
+            throw gone(next.sha);
+          }
+          return new Uint8Array(await object.arrayBuffer());
+        });
+        // Reported when its turn comes; the stream may end before it does.
+        read.catch(() => undefined);
+        ahead.set(next.sha, read);
+      }
+    }
+    const small = ahead.get(sha);
+    if (small) {
+      const bytes = await small;
+      ahead.delete(sha);
+      if (bytes.byteLength !== size) {
+        throw new Error(`object ${sha} is ${bytes.byteLength} bytes, not ${size}`);
+      }
+      const frame = new Uint8Array(24 + size);
+      frame.set(hexToBytes(sha));
+      new DataView(frame.buffer).setUint32(20, size);
+      frame.set(bytes, 24);
+      yield frame;
+      continue;
+    }
+    const object = await bucket.get(`objects/${sha}`);
+    if (!object) {
+      throw gone(sha);
+    }
+    const header = new Uint8Array(24);
+    header.set(hexToBytes(sha));
+    new DataView(header.buffer).setUint32(20, object.size);
+    yield header;
+    const reader = object.body.getReader();
+    let read = 0;
+    try {
+      for (let next = await reader.read(); !next.done; next = await reader.read()) {
+        const chunk: Uint8Array = next.value;
+        read += chunk.byteLength;
+        yield chunk;
+      }
+    } finally {
+      // No-op after the body ends; releases the R2 body when the client goes away mid-object.
+      await reader.cancel().catch(() => undefined);
+    }
+    if (read !== object.size) {
+      throw new Error(`object ${sha} is ${read} bytes, not ${object.size}`);
+    }
+  }
+}
+async function objectStream(c: Context<Env>, release: Release, ownerOnly: boolean) {
+  const shas = await releaseShas(c, release);
+  if (shas.length > maxObjects) {
+    throw broken();
+  }
+  return immutableBytes(c, release.commitSha, ownerOnly, {
+    'Content-Type': 'application/x-powermove-objects',
+    'X-Commit-Sha': release.commitSha,
+    'X-Tree-Sha': release.treeSha,
+  }, async () => {
+    // Check every object before the 200: a failure mid-stream can only cut the body short.
+    let total = 0;
+    const stored: StoredObject[] = [];
+    for (let i = 0; i < shas.length; i += 8) {
+      const batch = shas.slice(i, i + 8);
+      const heads = await Promise.all(batch.map((sha) => c.env.OBJECTS.head(`objects/${sha}`)));
+      for (const [at, head] of heads.entries()) {
+        if (!head || head.size > STORED_OBJECT_BYTES || (total += head.size) > maxStoredTotal) {
+          throw broken();
+        }
+        stored.push({ sha: batch[at]!, size: head.size });
+      }
+    }
+    return stream(c.env.OBJECTS, stored);
+  });
+}
+function stream(bucket: R2Bucket, stored: StoredObject[]) {
+  const source = frames(bucket, stored);
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await source.next();
+      if (next.done) {
+        controller.close();
+      } else {
+        controller.enqueue(next.value);
+      }
+    },
+    async cancel() {
+      await source.return(undefined);
     },
   });
 }
-async function file(c: Context<Env>, release: Release, ownerOnly: boolean) {
+/** `requested` is the route's path parameter, already URL-decoded. */
+async function file(c: Context<Env>, release: Release, requested: string, ownerOnly: boolean) {
   let path: string;
   try {
-    const raw = new URL(c.req.url).pathname.split('/file/').slice(1).join('/file/');
-    path = normalizePath(decodeURIComponent(raw));
+    path = normalizePath(requested);
   } catch (e) {
-    if (e instanceof SnapshotError || e instanceof URIError) {
+    if (e instanceof SnapshotError) {
       throw bad();
     }
     throw e;
@@ -157,32 +339,38 @@ async function file(c: Context<Env>, release: Release, ownerOnly: boolean) {
   if (entry.size > REGISTRY_LIMITS.fileBytes) {
     throw new ApiError({ error: 'too_large', limit: 'file_too_large' });
   }
-  const object = await c.env.OBJECTS.get(`objects/${entry.sha}`);
-  if (!object) {
-    throw new ApiError({ error: 'internal' });
-  }
-  const decoded = await decodeLoose(new Uint8Array(await object.arrayBuffer()), REGISTRY_LIMITS.fileBytes + 64);
-  if (
-    decoded.type !== 'blob' || decoded.body.length !== entry.size ||
-    await hashObject('blob', decoded.body) !== entry.sha
-  ) {
-    throw new ApiError({ error: 'internal' });
-  }
-  return new Response(new Uint8Array(decoded.body).buffer, {
-    headers: {
-      'Content-Type': 'text/plain; charset=utf-8',
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': 'sandbox',
-      'Cache-Control': ownerOnly ? 'private, no-store' : 'public, max-age=300',
-      ...(!ownerOnly ? { 'ETag': `"${entry.sha}"` } : {}),
-    },
+  return immutableBytes(c, entry.sha, ownerOnly, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': 'sandbox',
+  }, async () => {
+    // A release stored before its git objects were reads the file from its archive.
+    const object = await c.env.OBJECTS.get(`objects/${entry.sha}`);
+    const body = object
+      ? await decodeLoose(new Uint8Array(await object.arrayBuffer()), REGISTRY_LIMITS.fileBytes + 64).then((d) => d.type === 'blob' ? d.body : null)
+      : (await archived(c, release)).find((f) => f.path === path)?.bytes;
+    if (!body || body.length !== entry.size || await hashObject('blob', body) !== entry.sha) {
+      throw new ApiError({ error: 'internal' });
+    }
+    return new Uint8Array(body).buffer;
   });
 }
 export const storeRoutes = new Hono<Env>()
+  // One `api` parser for every Store route: no route, direct reads included, serves an app a release that needs a
+  // newer extension API than it sends. Metadata (JSON) changes with every publish, yank and moderation decision: it is
+  // revalidated on every use, and kept by no cache when read signed in (the owner's head, hidden repos).
+  .use('*', async (c, next) => {
+    apiOf(c);
+    await next();
+    if (!c.res.headers.has('Cache-Control')) {
+      c.res.headers.set('Cache-Control', c.var.session ? 'private, no-store' : 'no-cache');
+    }
+    c.res.headers.append('Vary', 'Authorization, Cookie');
+  })
   .get('/browse', async (c) => {
     const db = c.var.data.db, v = await viewer(c);
     // Browse still loads the catalog; a later windowed section query can cap this at the database.
-    const base = await listingQuery(db).where(browseFilter(v));
+    const base = await listingQuery(db, apiOf(c)).where(browseFilter());
     const available = new Map(
       base.filter((row) => canBrowse(row.repo, v) && row.latest).map((row) => [row.repo.id, row]),
     );
@@ -254,8 +442,8 @@ export const storeRoutes = new Hono<Env>()
         ilike(extensions.handle, `${escaped}%`),
       )
       : undefined;
-    const rows = await listingQuery(db).where(
-      and(browseFilter(v), query.category ? eq(extensions.category, query.category) : undefined, search, keyset),
+    const rows = await listingQuery(db, apiOf(c)).where(
+      and(browseFilter(), query.category ? eq(extensions.category, query.category) : undefined, search, keyset),
     )
       .orderBy(sort === 'name' ? asc(extensions.name) : desc(column), sort === 'name' ? asc(repos.id) : desc(repos.id))
       .limit(limit + 1);
@@ -275,54 +463,72 @@ export const storeRoutes = new Hono<Env>()
   })
   .get('/x/:handle/:slug', async (c) => {
     const { handle, slug } = Store.Detail.Req.shape.params.parse(c.req.param());
-    const db = c.var.data.db, row = await coordinate(db, handle, slug, await viewer(c));
-    const releaseRows = await db.select().from(releases).where(eq(releases.repoId, row.repo.id)).orderBy(
+    const db = c.var.data.db, api = apiOf(c), v = await viewer(c), row = await coordinate(db, handle, slug, v, api);
+    // The owner publishes the next release on this page: it lists every release, withdrawn ones and ones newer than
+    // `api` included, so the next version goes above all of them, with the head it must name as its parent.
+    const owner = v.publisherId === row.repo.ownerId;
+    if (!owner && await onlyNewer(db, row.repo.id, api)) {
+      throw missing();
+    }
+    const releaseRows = await db.select().from(releases).where(
+      and(eq(releases.repoId, row.repo.id), owner ? undefined : lte(releases.apiVersion, api)),
+    ).orderBy(
       desc(releases.publishedAt),
       desc(releases.id),
     );
-    return c.json(
-      toDetail(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo), releaseRows),
-    );
+    const detail = toDetail(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo), releaseRows);
+    if (owner) {
+      const [main] = await db.select({ sha: refs.sha }).from(refs).where(and(eq(refs.repoId, row.repo.id), eq(refs.name, 'main')))
+        .limit(1);
+      return c.json({ ...detail, head: main?.sha });
+    }
+    return c.json(detail);
   })
   .get('/x/:handle/:slug/r/:version', async (c) => {
     const p = Store.Release.Req.shape.params.parse(c.req.param());
     return c.json(
-      toRelease((await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c))).release),
+      toRelease((await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c), apiOf(c))).release),
     );
   })
   .get('/x/:handle/:slug/r/:version/tree', async (c) => {
     const p = Store.Tree.Req.shape.params.parse(c.req.param());
-    return c.json(tree((await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c))).release));
+    return c.json(tree((await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c), apiOf(c))).release));
   })
   .get('/x/:handle/:slug/r/:version/tar', async (c) => {
     const p = Store.Tar.Req.shape.params.parse(c.req.param());
-    const row = await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c));
+    const row = await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c), apiOf(c));
     return tar(c, row.release, p.slug, row.repo.moderation === 'hidden');
   })
-  .get('/x/:handle/:slug/r/:version/file/*', async (c) => {
-    const raw = new URL(c.req.url).pathname.split('/file/').slice(1).join('/file/');
-    const p = Store.File.Req.shape.params.parse({ ...c.req.param(), path: raw });
-    const row = await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c));
-    return file(c, row.release, row.repo.moderation === 'hidden');
+  .get('/x/:handle/:slug/r/:version/file/:path{.+}', async (c) => {
+    const p = Store.File.Req.shape.params.parse(c.req.param());
+    const row = await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c), apiOf(c));
+    return file(c, row.release, p.path, row.repo.moderation === 'hidden');
   })
   .get('/releases/:releaseId', async (c) => {
     const { releaseId } = Store.ReleaseById.Req.shape.params.parse(c.req.param());
-    const row = await releaseById(c.var.data.db, releaseId, await viewer(c));
+    const row = await releaseById(c.var.data.db, releaseId, await viewer(c), apiOf(c));
     return c.json({ ...toRelease(row.release), handle: row.owner.handle, slug: row.repo.slug });
   })
   .get('/releases/:releaseId/tree', async (c) => {
     const { releaseId } = Store.TreeById.Req.shape.params.parse(c.req.param());
-    return c.json(tree((await releaseById(c.var.data.db, releaseId, await viewer(c))).release));
+    return c.json(tree((await releaseById(c.var.data.db, releaseId, await viewer(c), apiOf(c))).release));
   })
   .get('/releases/:releaseId/tar', async (c) => {
     const { releaseId } = Store.TarById.Req.shape.params.parse(c.req.param());
-    const row = await releaseById(c.var.data.db, releaseId, await viewer(c));
+    const row = await releaseById(c.var.data.db, releaseId, await viewer(c), apiOf(c));
     return tar(c, row.release, row.repo.slug, row.repo.moderation === 'hidden');
+  })
+  .get('/releases/:releaseId/objects', async (c) => {
+    const { releaseId } = Store.ObjectsById.Req.shape.params.parse(c.req.param());
+    await enforce(c, 'objects_ip', clientIp(c));
+    const row = await releaseById(c.var.data.db, releaseId, await viewer(c), apiOf(c));
+    return objectStream(c, row.release, row.repo.moderation === 'hidden');
   })
   .get('/compare', async (c) => {
     const { base, head } = Store.Compare.Req.shape.query.parse(c.req.query());
     const v = await viewer(c), db = c.var.data.db;
-    const [a, b] = await Promise.all([releaseById(db, base, v), releaseById(db, head, v)]);
+    const api = apiOf(c);
+    const [a, b] = await Promise.all([releaseById(db, base, v, api), releaseById(db, head, v, api)]);
     return c.json({ baseReleaseId: base, headReleaseId: head, ...diffTrees(a.release.files, b.release.files) });
   })
   .post('/versions', async (c) => {
@@ -330,8 +536,8 @@ export const storeRoutes = new Hono<Env>()
     if (!items.length) {
       return c.json({ items: [] });
     }
-    const db = c.var.data.db, v = await viewer(c);
-    const rows = await listingQuery(db).where(inArray(repos.id, [...new Set(items.map((item) => item.repoId))]));
+    const db = c.var.data.db, v = await viewer(c), api = apiOf(c);
+    const rows = await listingQuery(db, api).where(inArray(repos.id, [...new Set(items.map((item) => item.repoId))]));
     const byRepo = new Map(rows.map((row) => [row.repo.id, row]));
     const current = await db.select({ id: releases.id, repoId: releases.repoId, yankedAt: releases.yankedAt }).from(
       releases,

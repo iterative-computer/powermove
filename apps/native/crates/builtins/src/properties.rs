@@ -10,6 +10,7 @@ use pm_panel_inspector::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod vector;
+mod smart_groups;
 #[cfg(test)]
 mod text_weight_tests;
 
@@ -55,6 +56,9 @@ pub struct Properties {
     slots: BTreeMap<String, Vec<Value>>,
     model_parts: BTreeMap<String, Vec<pm_scene3d::geometry::ModelPart>>,
     part_names: BTreeMap<String, String>,
+    pub(crate) part_profile: Option<std::path::PathBuf>,
+    part_layouts: BTreeMap<String, crate::part_organizer::Presentation>,
+    part_asset: Option<String>,
     /// The model part a viewer double-click requested, tracked by request
     /// number so each request expands its section once.
     part_request: u64,
@@ -260,14 +264,22 @@ impl Properties {
         let handle = if let Some(handle) = self.handles.get(id) {
             handle.clone()
         } else {
-            let handle = self
-                .adapter
-                .register(model, vec![binding])
-                .map_err(|e| e.to_string())?;
+            let handle = if id.starts_with("smart:") {
+                self.adapter.register_control(model, binding)
+            } else {
+                self.adapter.register(model, vec![binding])
+            }.map_err(|e| e.to_string())?;
             self.handles.insert(id.into(), handle.clone());
             handle
         };
         Ok(json!({"handle":handle,"channels":[id]}))
+    }
+    pub(crate) fn replace_originals(&mut self, originals: &BTreeMap<String, std::path::PathBuf>) {
+        let keep = |id: &String| originals.contains_key(id) && originals.get(id) == self.originals.get(id);
+        self.model_parts.retain(|id, _| keep(id));
+        self.part_layouts.retain(|id, _| keep(id));
+        self.slots.retain(|id, _| keep(id));
+        self.originals.clone_from(originals);
     }
     /// The viewer's `focusPart` fact: a new request opens that slot's section.
     pub fn focus_part(&mut self, fact: &Value) {
@@ -306,6 +318,7 @@ impl Properties {
             self.key = format!("properties:{}:{}", model.document_id(), self.sequence);
         }
         self.part_names.clear();
+        self.part_asset = None;
         self.vector_defaults.clear();
         let target = if let Some(id) = model.primary() {
             let layer = model.layer_node(id).map_err(|e| e.to_string())?;
@@ -1487,6 +1500,7 @@ impl Properties {
                 sections.push(section);
             }
         }
+        self.smart_groups(model, time, &mut target, &mut sections)?;
         self.labels = sections
             .iter()
             .flat_map(|section| {
@@ -1811,6 +1825,8 @@ impl Properties {
                 let name = path.file_name()?.to_str()?;
                 let bytes = std::fs::read(path).ok()?;
                 let source = pm_scene3d::import::load(name, &bytes).ok()?;
+                self.part_layouts.insert(asset.to_owned(),
+                    crate::part_organizer::Presentation::new(self.part_profile.as_deref(), &bytes));
                 Some(pm_scene3d::geometry::model_parts(&source))
             });
             if let Some(parts) = parts {
@@ -1843,6 +1859,11 @@ impl Properties {
         let selected = active
             .as_deref()
             .and_then(|key| parts.iter().find(|part| part.key == key));
+        self.part_asset = Some(asset.into());
+        let layout = self.part_layouts.entry(asset.into()).or_default();
+        layout.refresh(&parts);
+        let editable = layout.editable();
+        let can_undo = layout.can_undo();
         let saved = &object["parts"];
         let defaults =
             pm_scene3d::schema::properties("part", None).map_err(|error| error.to_string())?;
@@ -1858,6 +1879,7 @@ impl Properties {
         let items: Vec<Value> = parts
             .iter()
             .map(|part| {
+                let presentation = layout.labels.get(&part.key);
                 let channel = &saved[&part.key]["p"]["visible"];
                 let visibility = if channel["kf"]
                     .as_array()
@@ -1879,6 +1901,8 @@ impl Properties {
                 };
                 json!({
                     "v":part.key, "label":part.name, "parent":part.parent, "depth":part.depth,
+                    "alias":presentation.map(|(_,label)|label), "group":presentation.map(|(group,_)|group),
+                    "raw":part.raw_name, "material":part.material_name, "swatch":part.swatch,
                     "children":children.get(part.key.as_str()).copied().unwrap_or(0),
                     "visible":visibility.or_else(|| channel["v"].as_bool()).unwrap_or(true),
                     "edited":pm_scene3d::part_material::edited(&saved[&part.key], &defaults),
@@ -1902,6 +1926,7 @@ impl Properties {
             "parts":{
                 "layer":layer, "active":selected.map(|p| &p.key), "activeName":selected.map(|p| &p.name),
                 "activeEdited":selected.is_some_and(|p| pm_scene3d::part_material::edited(&saved[&p.key], &defaults)),
+                "editableLabels":editable, "canUndoLabels":can_undo,
                 "items":items,
             },
             "rows":rows,
@@ -3673,6 +3698,27 @@ impl Properties {
             .any(|field| self.handles.get(field).is_some_and(|h| h == handle))
     }
 
+    pub fn scrub(
+        &mut self,
+        model: &mut Inspector,
+        caller: Caller,
+        handle: &str,
+        gesture: u64,
+        value: pm_model::Value,
+        time: f64,
+    ) -> Result<Request, String> {
+        if let Some(number) = value.as_f64()
+            && let Some(request) = self.adapter
+                .scrub_position(model, caller, handle, gesture, number, time)
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(request);
+        }
+        self.write(model, caller, handle, value, time)
+    }
+    pub fn finish_scrub(&mut self, gesture: u64) {
+        self.adapter.finish_scrub(gesture);
+    }
     pub fn write(
         &self,
         model: &mut Inspector,
@@ -3995,6 +4041,9 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Option<Request>, String> {
+        if intent["type"] == "row-action" && intent["action"] == "toggle-smart-control" {
+            return self.toggle_control(model, caller, intent, time).map(Some);
+        }
         if intent["type"] == "stagger-curve" {
             return self.stagger_curve(model, caller, intent, time);
         }
@@ -4394,6 +4443,20 @@ impl Properties {
             );
             return Ok(None);
         }
+        if intent["type"] == "set-value"
+            && let Some((key, field)) = row.strip_prefix("3d.organize.").and_then(|p| p.split_once('.'))
+        {
+            let layer = self.parts_layer(model)?;
+            if !pm_panel_studio3d::properties::active_part(&model.published().selection)
+                .is_some_and(|(id, selected)| id == layer && selected == key)
+            {
+                return Err("Choose the selected part".into());
+            }
+            let layout = self.part_asset.as_ref().and_then(|id| self.part_layouts.get_mut(id))
+                .ok_or("Choose a model")?;
+            layout.edit(key, field, &intent["value"])?;
+            return Ok(None);
+        }
         if intent["type"] == "set-value" && row == "3d.part.select" {
             let layer = self.parts_layer(model)?;
             let key = match intent.get("value") {
@@ -4739,7 +4802,20 @@ impl Properties {
         // back to the layer's first animated property, often Opacity).
         let keyed = matches!(action, V4Action::Diamond | V4Action::AddKey);
         let result = self.adapter.action(model, caller, handle, action, time);
-        if keyed
+        if keyed && result.is_ok() && row.starts_with("smart:") {
+            // Focus the actual child channel without selecting or expanding it.
+            if let Some(target) = self
+                .adapter
+                .targets(model, handle)
+                .map_err(|e| e.to_string())?
+                .first()
+            {
+                self.commands.push((
+                    "timeline.focusGraph".into(),
+                    vec![json!(target.layer), json!(target.path)],
+                ));
+            }
+        } else if keyed
             && result.is_ok()
             && let Some(layer) = model.primary()
         {

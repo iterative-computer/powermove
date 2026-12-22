@@ -2960,6 +2960,49 @@ fn a_timeline_strip_keeps_its_open_hand_cursor_after_a_click(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn staggering_layers_keeps_the_pressed_clip_selected(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let first = s.at(0, 1.);
+    let second = s.at(1, 2.);
+    let command = Modifiers {
+        platform: true,
+        ..Modifiers::none()
+    };
+    let stagger = Modifiers {
+        alt: true,
+        ..command
+    };
+    s.vcx.simulate_click(first, Modifiers::none());
+    s.idle(cx);
+    s.vcx.simulate_click(second, command);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l0", "l1"]);
+    let anchor = s.start_of("l0");
+    let before = s.start_of("l1");
+
+    s.vcx
+        .simulate_mouse_down(second, MouseButton::Left, stagger);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l0", "l1"]);
+    let to = second + point(px(60.), px(0.));
+    s.vcx.simulate_mouse_move(to, MouseButton::Left, stagger);
+    s.idle(cx);
+    s.vcx.simulate_mouse_up(to, MouseButton::Left, stagger);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l0", "l1"]);
+    assert_eq!(s.start_of("l0"), anchor);
+    assert!(s.start_of("l1") > before);
+
+    // Releasing before the drag threshold must also keep the group intact.
+    s.vcx.simulate_click(first, stagger);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l0", "l1"]);
+    s.vcx.simulate_click(first, command);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l1"]);
+}
+
+#[gpui::test]
 fn dragging_a_clip_moves_it_through_the_kernel_and_undo_restores_it(cx: &mut TestAppContext) {
     let mut s = stage(cx, 3);
     let before = s.start_of("l1");
@@ -3556,7 +3599,8 @@ fn right_click_runs_a_native_menu_action_on_the_kernel(cx: &mut TestAppContext) 
     let origin = s.origin();
     let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
     let at = origin + point(px(column + 90.), px(tokens().metrics.ruler / 2.));
-    *s.recorder.choice.borrow_mut() = Some("marker.add".into());
+    *s.recorder.time.borrow_mut() = 2.;
+    *s.recorder.choice.borrow_mut() = Some("work.start".into());
     s.vcx.simulate_event(MouseDownEvent {
         button: MouseButton::Right,
         position: at,
@@ -3571,18 +3615,18 @@ fn right_click_runs_a_native_menu_action_on_the_kernel(cx: &mut TestAppContext) 
         click_count: 1,
     });
     s.idle(cx);
-    let markers = |s: &Stage| {
+    let work_start = |s: &Stage| {
         s.surface
-            .read_with(&s.vcx, |t, _| t.model().index.markers.len())
+            .read_with(&s.vcx, |t, _| t.model().index.work[0])
     };
-    assert_eq!(markers(&s), 1);
+    assert_eq!(work_start(&s), 2.);
     assert!(
         s.recorder.menus.borrow()[0]
             .iter()
-            .any(|i| i["label"] == "Add Marker Here")
+            .any(|i| i["label"] == "Set Work Area Start")
     );
     s.undo(cx);
-    assert_eq!(markers(&s), 0);
+    assert_eq!(work_start(&s), 0.);
 }
 /// P from the keymap reveals Position under each selected layer, in both the
 /// native track rows and the outline beside them.
@@ -4450,6 +4494,87 @@ fn parent_pick_links_the_target_row_and_undo_restores_it(cx: &mut TestAppContext
     assert_eq!(parent(&s, "l0"), None);
 }
 
+fn pick_parent(s: &mut Stage, child: &str, from: Point<Pixels>, to: Point<Pixels>, cx: &mut TestAppContext) {
+    s.surface
+        .update(&mut s.vcx, |t, cx| t.press_parent(child.into(), from, cx));
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    s.vcx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+}
+fn parents_of(s: &Stage, ids: &[&str]) -> Vec<Option<String>> {
+    s.surface.read_with(&s.vcx, |t, _| {
+        ids.iter()
+            .map(|id| t.model().index.layer(id).unwrap().parent.clone())
+            .collect()
+    })
+}
+
+/// Select All, then a link dragged onto the null: the null is one of the
+/// selected layers, and the rest follow it.
+#[gpui::test]
+fn parent_pick_onto_a_selected_layer_links_the_rest_of_the_selection(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 3);
+    s.surface.update(&mut s.vcx, |t, cx| t.select_all(cx));
+    s.idle(cx);
+    assert_eq!(
+        s.surface
+            .read_with(&s.vcx, |t, _| t.model().selection.layers().len()),
+        3
+    );
+    let (null, link) = (s.at(0, 0.5), s.at(2, 1.5));
+    pick_parent(&mut s, "l2", link, null, cx);
+    assert_eq!(
+        parents_of(&s, &["l0", "l1", "l2"]),
+        [None, Some("l0".into()), Some("l0".into())]
+    );
+    assert!(s.recorder.reports.borrow().is_empty());
+    // One drop, one Undo.
+    s.undo(cx);
+    assert_eq!(parents_of(&s, &["l0", "l1", "l2"]), [None, None, None]);
+}
+
+/// A drop that can't link says why, rather than leaving the layers unlinked
+/// without a word; a drop back on its own row just ends the pick.
+#[gpui::test]
+fn parent_pick_says_why_a_layer_cannot_be_the_parent(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let (first, second) = (s.at(0, 0.5), s.at(1, 1.));
+    pick_parent(&mut s, "l0", first, second, cx);
+    assert_eq!(parents_of(&s, &["l0"]), [Some("l1".into())]);
+    pick_parent(&mut s, "l1", second, first, cx);
+    assert_eq!(parents_of(&s, &["l1"]), [None]);
+    assert_eq!(
+        *s.recorder.reports.borrow(),
+        ["A layer can't be linked to its own group or to a layer that follows it."]
+    );
+    let away = s.at(1, 1.6);
+    pick_parent(&mut s, "l1", second, away, cx);
+    assert_eq!(s.recorder.reports.borrow().len(), 1);
+}
+
+/// A click on a link (no drag) asks for the menu with the layers it links
+/// and the one that was clicked.
+#[gpui::test]
+fn clicking_a_link_asks_for_the_menu_of_the_clicked_layer(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    s.surface.update(&mut s.vcx, |t, cx| t.select_all(cx));
+    s.idle(cx);
+    let at = s.at(1, 1.);
+    s.surface
+        .update(&mut s.vcx, |t, cx| t.press_parent("l1".into(), at, cx));
+    s.vcx
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let runs = s.recorder.runs.borrow();
+    let (name, args) = runs.last().unwrap();
+    assert_eq!(name, "timeline.parentMenu");
+    assert_eq!(args[1], "l1");
+    assert_eq!(args[0].as_array().unwrap().len(), 2);
+}
+
 #[gpui::test]
 fn clicking_an_axis_value_opens_its_editor_without_an_edit(cx: &mut TestAppContext) {
     let mut s = stage_project(cx, axis_project());
@@ -5092,125 +5217,6 @@ fn a_hold_key_draws_as_a_square(cx: &mut TestAppContext) {
     s.idle(cx);
     assert!(shapes(&s).contains(&"square"), "{:?}", shapes(&s));
 }
-/// v1's marker tooltip: its name, its time and how to remove it.
-#[gpui::test]
-fn a_marker_shows_its_name_and_time_in_a_tooltip(cx: &mut TestAppContext) {
-    let mut s = stage(cx, 1);
-    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
-    let at = s.origin() + point(px(column + 90.), px(tokens().metrics.ruler / 2.));
-    *s.recorder.choice.borrow_mut() = Some("marker.add".into());
-    s.vcx.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: at,
-        modifiers: Modifiers::none(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    s.idle(cx);
-    let marker = op_center(&mut s, "marker:");
-    s.vcx.simulate_mouse_move(marker, None, Modifiers::none());
-    s.idle(cx);
-    let tip = s.surface.read_with(&s.vcx, |t, _| t.marker_tip_for_test(marker));
-    let tip = tip.expect("a tooltip over the marker");
-    assert!(tip.contains(" · 00:00:00:") && tip.ends_with(" · Right-click to remove"), "{tip}");
-}
-
-#[gpui::test]
-fn dragging_a_placed_marker_moves_it_and_undo_restores_it(cx: &mut TestAppContext) {
-    let mut s = stage(cx, 1);
-    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
-    let at = s.origin() + point(px(column + 90.), px(tokens().metrics.ruler / 2.));
-    *s.recorder.choice.borrow_mut() = Some("marker.add".into());
-    s.vcx.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: at,
-        modifiers: Modifiers::none(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    s.idle(cx);
-    let marker_time = |s: &Stage| {
-        s.surface
-            .read_with(&s.vcx, |t, _| t.model().index.markers[0].time)
-    };
-    let before = marker_time(&s);
-    assert!(before > 0.2, "marker placed away from playhead: {before}");
-
-    // Hovering a placed marker away from the playhead offers OpenHand.
-    let marker = op_center(&mut s, "marker:");
-    s.vcx.simulate_mouse_move(marker, None, Modifiers::none());
-    s.idle(cx);
-    assert_eq!(
-        s.surface.read_with(&s.vcx, |t, _| t.cursor_style()),
-        gpui::CursorStyle::OpenHand
-    );
-
-    // Dragging the marker moves it without moving the playhead.
-    let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
-    s.drag(cx, marker, marker + point(px(80.), px(0.)), Modifiers::none());
-    let moved = marker_time(&s);
-    assert!(
-        (moved - (before + 80. / pps)).abs() <= 1. / 30. + 1e-6,
-        "marker moved to {moved}, expected ~{}",
-        before + 80. / pps
-    );
-    assert_eq!(*s.recorder.time.borrow(), 0.);
-    assert!(s.recorder.seeks.borrow().is_empty());
-
-    // Undo restores the original marker time.
-    s.undo(cx);
-    assert!((marker_time(&s) - before).abs() < 1e-6);
-
-    // Clicking the marker without dragging seeks the playhead to it.
-    let marker = op_center(&mut s, "marker:");
-    s.vcx.simulate_click(marker, Modifiers::none());
-    s.idle(cx);
-    assert!((*s.recorder.time.borrow() - before).abs() < 1e-6);
-    assert!((marker_time(&s) - before).abs() < 1e-6);
-}
-
-#[gpui::test]
-fn playhead_takes_priority_over_a_marker_at_the_same_position(cx: &mut TestAppContext) {
-    let mut s = stage(cx, 1);
-    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
-    let at = s.origin() + point(px(column + 90.), px(tokens().metrics.ruler / 2.));
-    *s.recorder.choice.borrow_mut() = Some("marker.add".into());
-    s.vcx.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: at,
-        modifiers: Modifiers::none(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    s.idle(cx);
-    let marker_time = |s: &Stage| {
-        s.surface
-            .read_with(&s.vcx, |t, _| t.model().index.markers[0].time)
-    };
-    let placed = marker_time(&s);
-    *s.recorder.time.borrow_mut() = placed;
-
-    // When the playhead sits on the marker, hovering shows the ruler scrub cursor.
-    let marker = op_center(&mut s, "marker:");
-    s.vcx.simulate_mouse_move(marker, None, Modifiers::none());
-    s.idle(cx);
-    assert_eq!(
-        s.surface.read_with(&s.vcx, |t, _| t.cursor_style()),
-        gpui::CursorStyle::ResizeLeftRight
-    );
-
-    // Dragging from the marker/playhead moves the playhead and leaves the marker put.
-    let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
-    s.drag(cx, marker, marker + point(px(80.), px(0.)), Modifiers::none());
-    let playhead_after = *s.recorder.time.borrow();
-    assert!(
-        (playhead_after - (placed + 80. / pps)).abs() <= 1. / 30. + 1e-6,
-        "playhead moved to {playhead_after}, expected ~{}",
-        placed + 80. / pps
-    );
-    assert!((marker_time(&s) - placed).abs() < 1e-6);
-}
-
 /// The ruler menu's "Switch to Track Timeline" and the Layers | Tracks
 /// control drive one state: the published view (the header's control and the
 /// layer column draw from it) follows the menu both ways.
@@ -5228,7 +5234,7 @@ fn the_ruler_menus_mode_switch_reaches_the_published_view(cx: &mut TestAppContex
     for (action, want) in [("mode.tracks", "tracks"), ("mode.layers", "layers")] {
         s.surface.update(&mut s.vcx, |t, cx| {
             t.choose_menu(
-                pm_panel_timeline::Context::Ruler { time: 0. },
+                pm_panel_timeline::Context::Ruler,
                 action,
                 cx,
             )
@@ -6693,6 +6699,42 @@ fn quick_easing_opens_on_hover_and_commits_one_edit(cx: &mut TestAppContext) {
     );
 }
 
+/// An agent's changes wait for review until Keep All or Undo All: the keys it
+/// made are eased meanwhile. Only an open change card takes the lanes.
+#[gpui::test]
+fn quick_easing_works_while_an_agents_changes_wait_for_review(cx: &mut TestAppContext) {
+    use pm_panel_timeline::changes::{Mark, Review, Treatment};
+    let mut s = stage(cx, 2);
+    keyed(&mut s, cx, &[0.5, 0.8, 1., 1.2, 1.7]);
+    let review = Review {
+        marks: vec![Mark {
+            layer: "l0".into(),
+            treatment: Treatment::Changed,
+            lines: vec!["Opacity".into()],
+        }],
+        ..Default::default()
+    };
+    s.surface.update(&mut s.vcx, |t, cx| t.set_review(std::sync::Arc::new(review), Default::default(), cx));
+    s.idle(cx);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    let start = point(s.at(0, 1.45).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    let shown = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_button());
+    let button = shown(&s).expect("the button shows beside the agent's keys");
+    s.vcx.simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(310));
+    s.idle(cx);
+    assert!(s.surface.read_with(&s.vcx, |t, _| t.easing_graph().is_some()), "hover opens it");
+    // The bar's › opens the layer's change card over its lanes.
+    s.surface.update(&mut s.vcx, |t, cx| t.show_change(Some("l0"), cx));
+    s.idle(cx);
+    assert!(shown(&s).is_none(), "the open card keeps its place");
+    s.surface.update(&mut s.vcx, |t, cx| t.show_change(None, cx));
+    s.idle(cx);
+    assert!(shown(&s).is_some(), "it is back once the card closes");
+}
+
 #[gpui::test]
 fn quick_easing_plays_in_place_and_tracks_composition_time(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);
@@ -7012,4 +7054,104 @@ fn quick_easing_pair_stops_at_neighbour_and_escape_cancels(cx: &mut TestAppConte
         s.surface
             .read_with(&s.vcx, |t, _| t.easing_graph().is_none())
     );
+}
+
+/// An extension's beat grid draws through the tracks (#324): the panel reads
+/// the window's `timeline.chrome`, follows it on a wake that brings no
+/// publication, and the grid leaves when the extension withdraws it (null)
+/// or unloads.
+#[gpui::test]
+fn an_extensions_beat_grid_draws_through_the_tracks_and_leaves_with_it(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    fn done(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                result.expect("the extension ran");
+                return;
+            }
+            assert!(Instant::now() < deadline, "the extension did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    /// What a wake does (`drain_builtins`), then the grid the scene draws.
+    fn drawn(s: &mut Stage, cx: &mut TestAppContext) -> (Vec<f64>, Vec<f64>) {
+        s.surface.update(&mut s.vcx, |t, cx| t.follow_chrome(cx));
+        s.idle(cx);
+        s.surface.read_with(&s.vcx, |t, _| {
+            let scene = t.scene().unwrap();
+            (scene.beats.clone(), scene.downbeats.clone())
+        })
+    }
+    fn until(s: &mut Stage, cx: &mut TestAppContext, want: (Vec<f64>, Vec<f64>)) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = drawn(s, cx);
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the timeline drew {got:?}, not {want:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut s = stage(cx, 2);
+    assert_eq!(drawn(&mut s, cx), (vec![], vec![]));
+    let source = "export function activate({ timeline, commands }) {
+        timeline.chrome({ beatGrid: { beats: [0, 0.5, 1], downbeats: [0] } });
+        commands.register({ id: 'show', title: 'Show' }, () => timeline.chrome({ beatGrid: { beats: [2], downbeats: [] } }));
+        commands.register({ id: 'clear', title: 'Clear' }, () => timeline.chrome({ beatGrid: null }));
+    }";
+    let graph = serde_json::json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    /// The window's chrome shows a grid (or none), before the timeline does.
+    fn chrome_has_grid(s: &Stage, shown: bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while s
+            .rig
+            .runtime
+            .timeline_published(s.rig.kernel.published(PROJECT).unwrap())
+            .workspace
+            .get("chrome")
+            .and_then(|c| c.get("timeline"))
+            .and_then(|t| t.get("beatGrid"))
+            .is_some()
+            != shown
+        {
+            assert!(Instant::now() < deadline, "the window's chrome never changed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let runtime = s.rig.runtime.clone();
+    done(runtime.mount_extension("beats", &graph, None).unwrap());
+    chrome_has_grid(&s, true);
+    // Wakes before the scene installs ask for it once: the first starts a
+    // sync, the rest queue nothing behind it.
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.follow_chrome(cx);
+        t.follow_chrome(cx);
+        t.follow_chrome(cx);
+        assert_eq!(t.queued_jobs(), 0);
+    });
+    until(&mut s, cx, (vec![0., 0.5, 1.], vec![0.]));
+    done(runtime.run_command("beats", "clear", &[]).unwrap());
+    until(&mut s, cx, (vec![], vec![]));
+    // A grid comes and goes while the sync that read it is in flight: the
+    // timeline already shows none, but one more sync follows, so the
+    // withdrawn grid can't install and stay.
+    done(runtime.run_command("beats", "show", &[]).unwrap());
+    chrome_has_grid(&s, true);
+    s.surface.update(&mut s.vcx, |t, cx| t.follow_chrome(cx));
+    done(runtime.run_command("beats", "clear", &[]).unwrap());
+    chrome_has_grid(&s, false);
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.follow_chrome(cx);
+        assert_eq!(t.queued_jobs(), 1);
+    });
+    until(&mut s, cx, (vec![], vec![]));
+    done(runtime.run_command("beats", "show", &[]).unwrap());
+    until(&mut s, cx, (vec![2.], vec![]));
+    runtime.unmount_extension("beats");
+    until(&mut s, cx, (vec![], vec![]));
 }

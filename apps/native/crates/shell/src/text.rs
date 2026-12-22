@@ -452,6 +452,28 @@ impl TextField {
         }
         self.set_value(value, cx);
     }
+    /// Whether `revision` marks a value the host set since the last one here.
+    pub fn host_set(&self, revision: u64) -> bool {
+        revision > self.host_value
+    }
+    /// Words put in the composer for the person (`metadata.hostValue`): they
+    /// replace the draft mid-edit, with the caret (UTF-16) after what was put.
+    pub fn put_in_composer(
+        &mut self,
+        value: &str,
+        epoch: u64,
+        revision: u64,
+        caret: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_epoch = Some(epoch);
+        self.submitted = None;
+        self.composer_optimistic = false;
+        self.set_value_from_host(value, revision, cx);
+        if let Some(caret) = caret {
+            self.slot.set_selection(caret, caret);
+        }
+    }
     /// Desired height for a `TextKind::Composer` field, growing with wrapped
     /// lines up to `max_lines` before scrolling internally.
     pub fn composer_height_capped(&self, window: &mut Window, max_lines: f32) -> f32 {

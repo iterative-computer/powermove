@@ -19,6 +19,15 @@ fn pattern_segments(holes: usize) -> usize {
     (4096 / holes.max(1)).clamp(12, 32) / 4 * 4
 }
 
+/// Scripts come from agents and extensions, so a component that calls itself,
+/// or loops inside loops, must end in an error, not a full stack or a hang.
+const MAX_DEPTH: usize = 48;
+const MAX_STEPS: usize = 200_000;
+/// Instances one placement, and parts one scene, may ask for.
+const MAX_PARTS: usize = 8_192;
+/// More holes than this cannot fit one part's triangle budget.
+const MAX_HOLES: usize = 16_384;
+
 /// Tiny flat map (zero BTreeMap monomorphization bloat, faster for <256 items!).
 #[derive(Clone)]
 struct SmallMap<K, V>(Vec<(K, V)>);
@@ -337,6 +346,8 @@ struct Eval<'a> {
     auto_id: usize,
     full_self_check: bool,
     col_cursor: Option<f64>,
+    depth: usize,
+    steps: usize,
 }
 
 impl<'a> Eval<'a> {
@@ -363,7 +374,29 @@ impl<'a> Eval<'a> {
             auto_id: 0,
             full_self_check,
             col_cursor: None,
+            depth: 0,
+            steps: 0,
         }
+    }
+
+    /// Run one nested construct, bounded so nesting cannot exhaust the stack.
+    #[inline(always)]
+    fn nested<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth == MAX_DEPTH {
+            return Err("script nests too deeply (does a def call itself?)");
+        }
+        self.depth += 1;
+        let out = run(self);
+        self.depth -= 1;
+        out
+    }
+
+    fn step(&mut self) -> Result<()> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err("script runs too many statements");
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -436,7 +469,8 @@ impl<'a> Eval<'a> {
             if self.pos >= end_pos || matches!(self.peek(), Tok::Eof | Tok::RBrace) {
                 break;
             }
-            self.exec_stmt(parent_tf, parent_mat, prefix)?;
+            self.step()?;
+            self.nested(|ev| ev.exec_stmt(parent_tf, parent_mat, prefix))?;
             while matches!(self.peek(), Tok::Newline | Tok::Semi) && self.pos < end_pos {
                 self.bump();
             }
@@ -596,6 +630,7 @@ impl<'a> Eval<'a> {
                     if decl.is_block {
                         self.run_block(decl.body_end, comp_tf, eff_mat, &pfx)?;
                     } else {
+                        self.step()?;
                         self.exec_solid_stmt(Some(pfx), comp_tf, eff_mat)?;
                     }
                 }
@@ -766,12 +801,13 @@ impl<'a> Eval<'a> {
         let body_end = self.pos - 1;
         let after_loop = self.pos;
 
-        let end_ex = if inclusive { end + 1 } else { end };
-        if end_ex - start > 1024 {
+        let end_ex = if inclusive { end.saturating_add(1) } else { end };
+        if end_ex.saturating_sub(start) > 1024 {
             return Err("for loop exceeds 1024 iterations");
         }
         let prev_val = self.vars.get(&var).copied();
         for k in start..end_ex {
+            self.step()?;
             self.vars.insert(var, k as f64);
             self.pos = body_start;
             let mut pfx = String::from(prefix);
@@ -1054,6 +1090,9 @@ impl<'a> Eval<'a> {
             }
         }
         let inst_tfs = self.expand_instance_transforms(&mods, cached.local_aabb)?;
+        if self.parts.len() + inst_tfs.len() > MAX_PARTS {
+            return Err("scene has more than 8192 parts");
+        }
         for (ii, local_tf) in inst_tfs.iter().enumerate() {
             let world_tf = parent_tf.compose(*local_tf);
             let world_aabb = cached.local_aabb.transformed(world_tf);
@@ -1211,6 +1250,14 @@ impl<'a> Eval<'a> {
     }
 
     fn expand_instance_transforms(&self, m: &PlacementMods, local_aabb: Aabb) -> Result<Vec<Transform>> {
+        // Each modifier is clamped on its own; together they still multiply.
+        let count = m.repeat.map_or(1, |r| r.0)
+            * m.grid.map_or(1, |g| g.0 * g.1)
+            * m.radial.map_or(1, |r| r.0)
+            * [m.mirror_x, m.mirror_y, m.mirror_z].iter().map(|&on| 1 + on as usize).product::<usize>();
+        if count > MAX_PARTS {
+            return Err("placement makes more than 8192 instances");
+        }
         let mut base = Transform { pos: m.pos, rot: m.rot, scale: m.scale };
         if local_aabb.min.x.is_finite() {
             let rot_bb = local_aabb.transformed(Transform { pos: V3::ZERO, rot: m.rot, scale: m.scale });
@@ -1519,7 +1566,7 @@ impl<'a> Eval<'a> {
                         generate::slot_2d(a[0], a[1], if n > 2 { fround(a[2]) as usize } else { 8 })?
                     }
                     "fillet" | "F" => {
-                        let pts = self.parse_profile_expr(closed_default)?;
+                        let pts = self.nested(|ev| ev.parse_profile_expr(closed_default))?;
                         self.expect(Tok::Comma)?;
                         let n = self.parse_nums_rparen(&mut a)?;
                         generate::fillet_profile(&pts, a[0], if n > 1 { fround(a[1]) as usize } else { 4 }, closed_default)
@@ -1536,7 +1583,7 @@ impl<'a> Eval<'a> {
         if matches!(self.peek(), Tok::Ident("spline" | "SP")) {
             self.bump();
             self.expect(Tok::LParen)?;
-            let pts = self.parse_path3_expr()?;
+            let pts = self.nested(Self::parse_path3_expr)?;
             let seg = if self.peek() == Tok::Comma {
                 self.bump();
                 fround(self.parse_num_expr()?) as usize
@@ -1627,6 +1674,9 @@ impl<'a> Eval<'a> {
                 }
                 self.expect(Tok::RParen)?;
                 let base_c = generate::circle_2d(r, seg.clamp(6, 32));
+                if nx.saturating_mul(ny) > MAX_HOLES {
+                    return Err("too many holes in one pattern");
+                }
                 let ox = cx - (nx as f64 - 1.0) * dx * 0.5;
                 let oy = cy - (ny as f64 - 1.0) * dy * 0.5;
                 for iy in 0..ny {
@@ -1671,6 +1721,9 @@ impl<'a> Eval<'a> {
                 }
                 self.expect(Tok::RParen)?;
                 let base_c = generate::circle_2d(r, seg.clamp(6, 32));
+                if n > MAX_HOLES {
+                    return Err("too many holes in one pattern");
+                }
                 for i in 0..n {
                     let a = a0.to_radians() + TAU * (i as f64) / (n.max(1) as f64);
                     let hx = cx + ring_r * fcos(a);
@@ -1734,7 +1787,7 @@ impl<'a> Eval<'a> {
         let base = self.parse_unary()?;
         if self.peek() == Tok::Caret {
             self.bump();
-            let exp = self.parse_power()?;
+            let exp = self.nested(Self::parse_power)?;
             Ok(fpow(base, exp))
         } else {
             Ok(base)
@@ -1743,8 +1796,8 @@ impl<'a> Eval<'a> {
 
     fn parse_unary(&mut self) -> Result<f64> {
         match self.peek() {
-            Tok::Minus => { self.bump(); Ok(-self.parse_unary()?) }
-            Tok::Plus => { self.bump(); self.parse_unary() }
+            Tok::Minus => { self.bump(); Ok(-self.nested(Self::parse_unary)?) }
+            Tok::Plus => { self.bump(); self.nested(Self::parse_unary) }
             _ => self.parse_primary(),
         }
     }
@@ -1753,7 +1806,7 @@ impl<'a> Eval<'a> {
         match self.bump() {
             Tok::Num(v) => Ok(v),
             Tok::LParen => {
-                let v = self.parse_num_expr()?;
+                let v = self.nested(Self::parse_num_expr)?;
                 self.expect(Tok::RParen)?;
                 Ok(v)
             }
@@ -1761,7 +1814,7 @@ impl<'a> Eval<'a> {
                 if self.peek() == Tok::LParen {
                     self.bump();
                     let mut a = [0.0f64; 8];
-                    self.parse_nums_rparen(&mut a)?;
+                    self.nested(|ev| ev.parse_nums_rparen(&mut a))?;
                     let (a0, a1) = (a[0], a[1]);
                     match name {
                         "sin" => Ok(fsin(a0.to_radians())),
