@@ -3952,11 +3952,6 @@ fn measure_tab_text(text: &str, size: f32, weight: FontWeight, window: &Window) 
         .shape_line(text.to_string().into(), px(size), &[run]);
     f32::from(line.width).ceil()
 }
-// The docked trigger has a label, a chevron and two insets. Round up for the
-// native text layout.
-fn agent_header_width(label: f32, m: &pm_design::Metrics) -> f32 {
-    label.ceil() + m.symbol_inline + 4. * m.pill_inset
-}
 
 /// Room for a header's tabs: its width less the tools, the ⌄ menu when the
 /// tabs overflow, and the restore button of a maximised panel.
@@ -5912,15 +5907,7 @@ impl Editor {
                         .get(&id)
                         .copied()
                         .unwrap_or_else(|| {
-                            if id == "agent" {
-                                let label = measure_tab_text(
-                                    "Threads",
-                                    t.typography.body,
-                                    FontWeight::NORMAL,
-                                    w,
-                                );
-                                agent_header_width(label, &m)
-                            } else if id == "assets" {
+                            if id == "assets" {
                                 // Two view segments, Search, Add, and the header insets.
                                 4. * m.hit + 2. * (m.inset + m.pill_inset)
                             } else {
