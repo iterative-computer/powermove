@@ -146,7 +146,10 @@ impl pm_shell::integration::Integration for Dock {
             .entry(id.into())
             .or_default()
             .clone();
-        view.update(cx, |v, _| v.scrolls_in(&handle));
+        view.update(cx, |v, _| {
+            v.scrolls_in(&handle);
+            v.placed_at(rect.y);
+        });
         // As `Controller::builtin_panel` draws a side panel: its body view, a
         // scroll layer (`PanelBody`), and its scroll thumb (`PanelThumb`).
         let panel_body = crate::builtins::PanelBody::around(id, &view, &handle, body, cx)
@@ -177,7 +180,7 @@ impl pm_shell::integration::Integration for Dock {
                 .on_scroll_wheel(move |_, _, cx| {
                     scrolled.update(cx, |thumb, cx| thumb.scrolled(cx));
                 })
-                .child(panel_body.cached(StyleRefinement::default().size_full()))
+                .child(crate::builtins::PanelBody::shown(&panel_body))
                 .child(keep)
                 .child(thumb)
                 .into_any_element(),
