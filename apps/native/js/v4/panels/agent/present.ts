@@ -2249,6 +2249,14 @@ export function suggestions(
         ];
 }
 /** The shortcuts menu's rows (the model lists which apply). */
+/** Where an "@" just typed starts a word (`before`: the draft until then),
+ * or -1. One inside a word, as in an address, names nothing. */
+export function mentionAt(before: string, text: string): number {
+  if (text.length !== before.length + 1) return -1;
+  let at = 0;
+  while (at < before.length && before[at] === text[at]) at++;
+  return text[at] === "@" && (at === 0 || /[\s(“"]/.test(text[at - 1]!)) ? at : -1;
+}
 export function slashCopy(
   id: string,
   value: string | null,

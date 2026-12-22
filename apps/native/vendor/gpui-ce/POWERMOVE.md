@@ -286,6 +286,9 @@ has been made. No measurements from a locked or occluded session certify pacing.
   follows. GPUI keeps presenting the last scene for a second after fast
   input; such a `draw` staged nothing, and placing slots from it hid every
   hosted control and field until the next paint.
+- **A line that fades:** `Styled::text_fade` (`TextOverflow::Fade`) keeps one
+  unwrapped line whole and fades its last points where its room ends, through
+  the content mask's edge fade. Text that wraps ends in an ellipsis instead.
 
 ### Snapshot view transitions
 

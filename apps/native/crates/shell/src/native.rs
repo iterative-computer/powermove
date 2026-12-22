@@ -14118,7 +14118,10 @@ impl Popup {
             f64::from(popup_shape(&self.tokens, self.surface).radius),
         );
         if (card.height - height).abs() > 0.5 {
-            if self.composer != Some(ComposerPicker::Model) {
+            // Standing above its control, it stays on it as its rows change.
+            let above = self.composer.is_none()
+                && self.anchor.is_some_and(|a| frame.origin.y + pad >= a.origin.y + a.size.height);
+            if self.composer != Some(ComposerPicker::Model) && !above {
                 frame.origin.y += card.height - height;
             }
             frame.size.height = height + 2. * pad;

@@ -2346,6 +2346,12 @@ impl SurfaceView {
                 .get("metadata")
                 .and_then(|m| m.get("hostValue"))
                 .and_then(Value::as_u64);
+            let host_caret = node
+                .props
+                .get("metadata")
+                .and_then(|m| m.get("hostCaret"))
+                .and_then(Value::as_u64)
+                .map(|at| at as usize);
             let input_in_flight = self.in_flight_inputs.get(&id).copied().unwrap_or(0) > 0;
             field.update(cx, |f, cx| {
                 f.set_tokens(tokens);
@@ -2357,6 +2363,13 @@ impl SurfaceView {
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
                     .is_some_and(|epoch| f.composer_epoch().is_some_and(|prev| prev < epoch));
+                if let (Some(epoch), Some(revision), None) = (composer_epoch, host, composer_sending)
+                    && f.host_set(revision)
+                {
+                    f.put_in_composer(&value, epoch, revision, host_caret, cx);
+                    return;
+                }
+                let host = host.filter(|_| composer_epoch.is_none());
                 if input_in_flight && composer_sending.is_none() && host.is_none() && !epoch_advanced {
                     return;
                 }
@@ -2419,6 +2432,9 @@ impl SurfaceView {
             field.set_unit(unit);
             field.set_stepper(stepper);
             if let Some(epoch) = composer_epoch {
+                // It opens on the draft, whoever wrote it.
+                let put = meta.and_then(|m| m.get("hostValue")).and_then(Value::as_u64);
+                field.put_in_composer(&value, epoch, put.unwrap_or(0), None, cx);
                 field.set_composer_value(&value, epoch, composer_sending, cx);
             }
             field
@@ -3510,6 +3526,10 @@ impl SurfaceView {
     /// Where an anchor node was last drawn (window points).
     pub fn anchor_bounds(&self, id: Id) -> Option<Bounds<Pixels>> {
         self.anchors.borrow().get(&id).copied()
+    }
+    /// The same, of the node the panel gave `semantic` as its id.
+    pub fn semantic_bounds(&self, semantic: &str) -> Option<Bounds<Pixels>> {
+        self.anchor_bounds(*self.prepared.semantics.get(semantic)?)
     }
     /// The display-link readout follows its painted button. If the header
     /// clips that slot, hide the layer too so it cannot cover other controls.
