@@ -206,6 +206,17 @@ fn line_column(source: &str, offset: u32) -> String {
 /// Runtime imports of one JavaScript module, in the order the graph must load
 /// them. Type-only imports were already removed by `strip_typescript`.
 pub fn module_imports(source: &str) -> Result<Vec<String>> {
+    Ok(module_links(source)?.imports)
+}
+
+/// Static links in the compiled JavaScript, after erasing type-only exports.
+pub struct ModuleLinks {
+    pub imports: Vec<String>,
+    pub exports: Vec<String>,
+    pub star_exports: Vec<String>,
+}
+
+pub fn module_links(source: &str) -> Result<ModuleLinks> {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
@@ -237,7 +248,14 @@ pub fn module_imports(source: &str) -> Result<Vec<String>> {
             imports.push(name.to_owned());
         }
     }
-    Ok(imports)
+    let record = &parsed.module_record;
+    Ok(ModuleLinks {
+        imports,
+        exports: record.exported_bindings.keys().map(|name| name.as_str().to_owned()).collect(),
+        star_exports: record.star_export_entries.iter()
+            .filter_map(|entry| entry.module_request.as_ref().map(|r| r.name.as_str().to_owned()))
+            .collect(),
+    })
 }
 
 /// TypeScript to ES2022 module text, with the native parser. No source executes.

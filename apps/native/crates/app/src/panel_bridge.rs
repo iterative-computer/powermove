@@ -4728,7 +4728,7 @@ fn capture_interface_app(ctrl: &Controller, cx: &mut Context<Controller>) -> Int
     registered_extension_panels.extend(state.registries.get("panels").into_iter().flatten().map(|entry| entry.id.clone()));
     if let Some(host) = &ctrl.extensions.host {
         host.read_records(|records| {
-            for record in records.filter(|r| r["surface"] == true && r["enabled"] == true) {
+            for record in records.filter(|r| r["surface"] == true && r["hasPanel"] == true && r["enabled"] == true) {
                 if let Some(id) = record["id"].as_str() {
                     registered_extension_panels.insert(id.to_owned());
                 }

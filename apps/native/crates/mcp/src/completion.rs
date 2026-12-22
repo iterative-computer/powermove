@@ -366,13 +366,8 @@ impl Automation {
                                 ) {
                                     Ok(workspace) => {
                                         workspace_evidence = workspace.clone();
-                                        // Preserve real health/errors in the provider's review input.
-                                        if workspace["errors"]
-                                            .as_array()
-                                            .is_some_and(|e| !e.is_empty())
-                                        {
-                                            errors.push(workspace["errors"].clone());
-                                        }
+                                        // The workspace log spans projects and previous builds.
+                                        // Check the current health of this run's publications.
                                         if workspace["extensions"]
                                             .as_array()
                                             .is_none_or(|items| items.is_empty())

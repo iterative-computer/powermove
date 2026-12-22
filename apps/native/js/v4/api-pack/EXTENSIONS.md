@@ -99,7 +99,8 @@ the shader authoring contract. The Effects browser panel's fork id is `fxbrowser
   (Svelte panels, effects, transitions, layer types, commands, keybindings,
   menus, themes, status items). They load and publish the same way. Use them
   for legacy effects, or register the same EffectDefinition with
-  `effects.register(definition)` in v4 `mount({ effects })`. Registration
+  `effects.register(definition)` in v4 `activate({ effects })`. Export `view` or
+  `mount` only when the extension also needs a dockable panel. Registration
   returns a disposer and parameters use the native keyframe controls.
   Effect definitions can declare `viewerHandles` for points, lines, angles,
   radii and rectangles. See **Viewer handles** in `v3/EXTENSIONS.md` for

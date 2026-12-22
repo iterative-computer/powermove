@@ -3,7 +3,7 @@
 //! so nothing here reimplements scope hoisting. Source text never executes here.
 use crate::manifest;
 use pm_runtime_v8::{
-    RuntimePool, SvelteCompiler, SvelteUnit, module_imports, strip_typescript, wait_until,
+    RuntimePool, SvelteCompiler, SvelteUnit, module_links, strip_typescript, wait_until,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -55,16 +55,18 @@ pub struct ModuleGraph {
     /// Module id to `specifier -> module id`. Runtime targets are `runtime:<name>`.
     pub edges: BTreeMap<String, BTreeMap<String, String>>,
     pub hash: String,
+    pub has_panel: bool,
 }
 impl ModuleGraph {
     pub fn to_json(&self) -> Value {
-        json!({"sources":self.sources,"edges":self.edges,"hash":self.hash})
+        json!({"sources":self.sources,"edges":self.edges,"hash":self.hash,"hasPanel":self.has_panel})
     }
     fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
             sources: serde_json::from_value(value["sources"].clone()).ok()?,
             edges: serde_json::from_value(value["edges"].clone()).ok()?,
             hash: value["hash"].as_str()?.to_owned(),
+            has_panel: value["hasPanel"].as_bool()?,
         })
     }
 }
@@ -168,8 +170,29 @@ struct Sources<'a> {
     seen: BTreeMap<PathBuf, String>,
     bytes: usize,
     graph: ModuleGraph,
+    panel_exports: BTreeSet<String>,
+    star_exports: BTreeMap<String, Vec<String>>,
 }
 impl Sources<'_> {
+    // Only the entry namespace can expose a panel. An imported helper may
+    // have its own view without re-exporting it. Follow export * cycles once.
+    fn exports_panel(&self) -> bool {
+        let mut pending = vec![BUNDLE];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if self.panel_exports.contains(id) {
+                return true;
+            }
+            for specifier in self.star_exports.get(id).into_iter().flatten() {
+                pending.push(&self.graph.edges[id][specifier]);
+            }
+        }
+        false
+    }
+
     fn resolve(&self, specifier: &str, directory: &Path) -> Result<PathBuf, String> {
         if Path::new(specifier).is_absolute() {
             return Err(format!("Absolute imports are not allowed: {specifier}"));
@@ -289,10 +312,16 @@ impl Sources<'_> {
         Ok(id)
     }
     fn link(&mut self, id: &str, code: String, directory: &Path) -> Result<(), String> {
-        let imports = module_imports(&code).map_err(|e| e.to_string())?;
+        let links = module_links(&code).map_err(|e| e.to_string())?;
+        if self.surface {
+            if links.exports.iter().any(|name| matches!(name.as_str(), "view" | "mount")) {
+                self.panel_exports.insert(id.to_owned());
+            }
+            self.star_exports.insert(id.to_owned(), links.star_exports);
+        }
         self.graph.sources.insert(id.to_owned(), code);
         let mut edges = BTreeMap::new();
-        for specifier in imports {
+        for specifier in links.imports {
             let target = if specifier == STYLES {
                 self.graph
                     .sources
@@ -399,7 +428,10 @@ pub fn compile(
         svelte,
         seen: BTreeMap::new(),
         bytes: 0,
+        panel_exports: BTreeSet::new(),
+        star_exports: BTreeMap::new(),
         graph: ModuleGraph {
+            has_panel: false,
             sources: BTreeMap::new(),
             edges: BTreeMap::new(),
             hash,
@@ -416,6 +448,7 @@ pub fn compile(
     sources
         .link(BUNDLE, bundle, &root)
         .map_err(|e| if id.is_empty() { e } else { truncate(e) })?;
+    sources.graph.has_panel = surface && sources.exports_panel();
     let total: usize = sources.graph.sources.values().map(String::len).sum();
     if total > manifest::BUNDLE_BYTES {
         return Err(format!(

@@ -256,7 +256,7 @@ impl pm_mcp::SurfaceHook for Health {
         }
         assert_eq!(tool, "get_workspace_state");
         Ok(
-            json!({"errors":[],"extensionPanels":[{"extensionId":"fixture-panel","panelId":"contributed-panel"}],"extensions":[{"id":"fixture-panel","enabled":true,"health":{"state":if self.0 {"ok"} else {"activation-error"}}}]}),
+            json!({"errors":[{"source":"Unrelated extension","message":"Geometry budget exceeded"}],"extensionPanels":[{"extensionId":"fixture-panel","panelId":"contributed-panel"}],"extensions":[{"id":"fixture-panel","enabled":true,"health":{"state":if self.0 {"ok"} else {"activation-error"}}}]}),
         )
     }
 }
@@ -296,7 +296,8 @@ fn extension_results_check_live_health_and_restore_the_published_change_set() {
         .completion_action("verify", &id, "run", &json!({}))
         .unwrap();
     assert_eq!(failed["changed"], true);
-    assert!(!failed["errors"].as_array().unwrap().is_empty());
+    assert_eq!(failed["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(failed["errors"][0]["id"], "fixture-panel");
     h.surfaces = Some(Arc::new(Health(true)));
     let ready = h
         .completion_action("verify", &id, "run", &json!({}))

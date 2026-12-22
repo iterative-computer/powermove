@@ -2626,8 +2626,7 @@ impl Owner {
                         } else if !replaces.is_empty() {
                             contributes.push("panels".to_owned());
                         } else if is_surface {
-                            let entry = record["manifest"]["entry"].as_str().unwrap_or("");
-                            if entry.ends_with(".tsx") || entry.ends_with(".jsx") {
+                            if record["hasPanel"] == true {
                                 contributes.push("panels".to_owned());
                             } else {
                                 contributes.push("commands".to_owned());
@@ -2839,6 +2838,9 @@ impl Owner {
             graph.as_ref().map(|g| g.to_json()).map_err(Clone::clone),
         );
         let surface = record["manifest"]["apiVersion"].as_u64() >= Some(4);
+        if surface {
+            record["hasPanel"] = record["graph"]["hasPanel"].clone();
+        }
         // The kernel's record follows the files that run (a version restored
         // from History, edits made here) before anything reads its grants.
         if record["trust"] == "store"
@@ -5703,6 +5705,31 @@ mod tests {
         });
     }
     #[test]
+    fn v4_entry_exports_determine_panel_ownership_even_for_tsx_effects() {
+        let root = tempfile::tempdir().unwrap();
+        for (id, entry) in [
+            ("synthetic-effect", "import { view } from './helper'; export function activate(api) { api.effects.register(view()); }"),
+            ("synthetic-mixed", "export function activate() {} export * from './helper';"),
+            ("synthetic-alias", "export { view as mount } from './helper';"),
+        ] {
+            let dir = root.path().join("extensions").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("manifest.json"),
+                json!({"id":id,"name":id,"version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string()
+            ).unwrap();
+            fs::write(dir.join("index.tsx"), entry).unwrap();
+            fs::write(dir.join("helper.ts"), "export const view = () => null;").unwrap();
+        }
+        let fixture = Fixture::start(root);
+        fixture.until("activation", |host| host.is_ready());
+        let surfaces = fixture.host.surfaces();
+        assert_eq!(surfaces.len(), 3);
+        for surface in &surfaces {
+            assert_eq!(surface["hasPanel"], surface["id"] != "synthetic-effect", "{surface}");
+        }
+    }
+
+    #[test]
     fn a_v4_extension_compiles_as_a_surface_and_stays_out_of_the_trusted_realm() {
         let root = tempfile::tempdir().unwrap();
         let extensions = root.path().join("extensions");
@@ -5761,6 +5788,7 @@ mod tests {
         let surfaces = fixture.host.surfaces();
         let ids: Vec<_> = surfaces.iter().map(|s| s["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["synthetic-v4", "synthetic-v4-store"]);
+        assert!(surfaces.iter().all(|surface| surface["hasPanel"] == true));
         assert_eq!(surfaces[0]["graph"].get("confined"), None);
         assert_eq!(surfaces[1]["graph"]["confined"], true);
         let admission = fixture.host.store_admission();

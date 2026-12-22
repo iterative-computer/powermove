@@ -794,6 +794,32 @@ fn an_agent_adds_every_effect_by_its_first_pinned_id() {
 }
 
 #[test]
+fn activation_only_effect_registers_without_a_panel() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sample-effect");
+    let manifest = write(
+        &dir,
+        json!({"id":"sample-effect","name":"Sample","version":"1.0.0","apiVersion":4,"entry":"index.tsx"}),
+        &[("index.tsx", r#"
+            export function activate({ effects, hot }) {
+                const unregister = effects.register({
+                    id: "sample.tint", label: "Tint", group: "Test", params: [],
+                    frag: "o = src(v_uv);"
+                });
+                hot.dispose(unregister);
+            }
+        "#)],
+    );
+    let runner = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
+    let graph = runner.compile(&dir, "index.tsx", 4).unwrap();
+    assert!(!graph.has_panel);
+    drop(runner);
+    let effects = effect_definitions(&dir, &manifest).unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].id.as_str(), "sample.tint");
+}
+
+#[test]
 fn pm555_publishing_checks_compat_and_v4_effect_shaders() {
     use pm_mcp::{Automation, McpSession};
     use std::sync::{Arc, Mutex};

@@ -924,6 +924,7 @@ impl pm_shell::integration::Integration for Bridge {
             host.read_records(|records| {
                 for surface in records.filter(|record| {
                     record["surface"] == true
+                        && record["hasPanel"] == true
                         && record["enabled"] == true
                         && record["health"]["state"] == "ok"
                         && crate::extension_authoring::replaced_panel(&record["manifest"]).is_none()
