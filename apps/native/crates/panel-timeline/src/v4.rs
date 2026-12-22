@@ -295,7 +295,12 @@ pub async fn dispatch(
                     vec![
                         pm_kernel::SelectionCall::Batch(vec![
                             pm_kernel::SelectionCall::Layers {
-                                ids: vec![layer_id],
+                                ids: vec![
+                                    client
+                                        .model
+                                        .control_row(&layer_id, &channel)
+                                        .map_or(layer_id, |(group, _)| group.clone()),
+                                ],
                                 add: m.command() || m.shift,
                             },
                             pm_kernel::SelectionCall::Channel(Some(channel)),
@@ -766,6 +771,7 @@ pub fn project_window(
                         "canOpen": model.layer_disclosable(id),
                         "layer": id,
                         "layerKind": crate::render::display_kind(&layer.kind, definition),
+                        "smartGroup": layer.smart_group,
                         "labelColor": crate::render::Label::for_layer(&layer.kind, definition).name(),
                         "storedLabelColor": layer.label_color,
                         "labelColorMode": model.chrome.label_color_mode,
@@ -1160,6 +1166,10 @@ fn frame_facts(
 fn focus_property(client: &mut TimelineClient, layer: &str, path: &str) -> Vec<pm_kernel::Call> {
     client.model.graph_focus = Some((layer.into(), path.into()));
     let mut calls: Vec<pm_kernel::Call> = vec![];
+    let layer = client
+        .model
+        .control_row(layer, path)
+        .map_or(layer, |(group, _)| group.as_str());
     if !client.model.selection.contains(layer) {
         calls.push(
             pm_kernel::SelectionCall::Layers {

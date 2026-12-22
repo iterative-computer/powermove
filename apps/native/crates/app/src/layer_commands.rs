@@ -540,6 +540,11 @@ impl CopiedLayers {
                 for layer in layers {
                     remap_sources(layer, &asset_ids, &comp_ids);
                     remap_fields(layer, &["id", "group", "parent", "matteSource"], &layer_ids);
+                    if let Some(controls) = layer.as_object_mut().and_then(|l| l.get_mut("smartControls")).and_then(Value::as_array_mut) {
+                        for item in controls {
+                            remap_fields(item, &["layer"], &layer_ids);
+                        }
+                    }
                     if let Some(effects) = layer.as_object_mut().and_then(|layer| layer.get_mut("fx")).and_then(Value::as_array_mut) {
                         for effect in effects {
                             if let Some(inputs) = effect.as_object_mut().and_then(|effect| effect.get_mut("inputs")).and_then(Value::as_object_mut) {
@@ -1078,6 +1083,28 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
         plain("Duplicate", "duplicate"),
         plain("Group Layers", "groupLayers"),
     ]);
+    if facts.selected.len() == 1 && target.kind == "group" {
+        if layer(published, pressed).is_some_and(|l| l.get("smartControls").is_some()) {
+            rows.push(submenu(
+                "Stretch Agent Group",
+                [0.5, 0.75, 1.25, 1.5, 2.0]
+                    .into_iter()
+                    .map(|factor| {
+                        row(
+                            &format!("{}% duration", factor * 100.),
+                            "stretchSmartGroup",
+                            json!([factor]),
+                            editable,
+                        )
+                    })
+                    .collect(),
+            ));
+        } else {
+            rows.push(plain("Convert to Agent Group", "smartGroup"));
+        }
+    } else {
+        rows.push(plain("Create Agent Group", "smartGroup"));
+    }
     if facts.selected.iter().any(|l| l.kind == "group") {
         rows.push(plain("Ungroup Layers", "ungroupLayers"));
     }
@@ -1240,7 +1267,9 @@ pub fn layer_menu_choice(
     ))
 }
 /// Commands [`command_plan`] answers.
-pub const PLANNED: [&str; 60] = [
+pub const PLANNED: [&str; 62] = [
+    "smartGroup",
+    "stretchSmartGroup",
     "addEdgeFade",
     "editTransition",
     "addTransition",
@@ -1914,6 +1943,46 @@ pub fn command_plan(
                         LayerCommand::Duplicate {
                             layer_ids: selected,
                             new_ids,
+                        }
+                        .into(),
+                    ],
+                )
+            })
+        }
+        "stretchSmartGroup" if selected.len() == 1 => Some(plain(
+            "Stretch Agent Group",
+            vec![
+                GroupCommand::Stretch {
+                    group_id: selected[0].clone(),
+                    factor: args.first()?.as_f64()?,
+                }
+                .into(),
+            ],
+        )),
+        "smartGroup" if any => {
+            let convert = selected.len() == 1
+                && layers
+                    .iter()
+                    .any(|l| l.id == selected[0] && l.kind == "group");
+            let group_id = if convert {
+                selected[0].clone()
+            } else {
+                new_id("L")
+            };
+            if convert && layer(published, &group_id)?.get("smartControls").is_some() {
+                return None;
+            }
+            Some(Plan {
+                select: Some(vec![group_id.clone()]),
+                ..plain(
+                    "Create Agent Group",
+                    vec![
+                        GroupCommand::Smart {
+                            group_id,
+                            members: (!convert).then_some(selected),
+                            name: None,
+                            controls: Value::Array(vec![]),
+                            time,
                         }
                         .into(),
                     ],

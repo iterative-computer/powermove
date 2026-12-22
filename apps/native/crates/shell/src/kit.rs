@@ -55,6 +55,13 @@ pub fn dismiss_menu_on_press(
 pub fn ink(rgb: u32, alpha: f32) -> Rgba {
     rgba((rgb << 8) | (alpha.clamp(0., 1.) * 255.).round() as u32)
 }
+/// A selection box: the opposite of the app's ground (white on dark, black on
+/// light), with a hairline of that ground around it so it reads on anything.
+pub fn selection_box(window: &mut Window, area: Bounds<Pixels>, t: &Tokens) {
+    let line = |area: Bounds<Pixels>, color| PaintQuad::new(area).border_widths(1f32).border_color(color);
+    window.paint_quad(line(area.dilate(px(1.)), ink(t.colors.floating, 0.7)));
+    window.paint_quad(line(area, rgb(t.colors.text)).background(ink(t.colors.text, 0.06)));
+}
 /// A stable key for a control's animated state.
 pub fn key(name: &str) -> u64 {
     use std::hash::{Hash, Hasher};

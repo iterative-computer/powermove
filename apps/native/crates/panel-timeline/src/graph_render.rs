@@ -1596,11 +1596,11 @@ impl Graph {
             {
                 return Err(Error::InvalidGeometry);
             }
-            let mut fill = Op::new("graph-selection-fill", "rect", rect, c.accent);
-            fill.opacity = 0.12;
+            let mut fill = Op::new("graph-selection-fill", "rect", rect, c.text);
+            fill.opacity = 0.06;
             fill.clip = Some(body);
             ops.push(fill);
-            let mut op = Op::new("graph-selection", "ring", rect, c.accent);
+            let mut op = Op::new("graph-selection", "ring", rect, c.text);
             op.stroke = 1.;
             op.detail = json!({"dash":[3.,3.]});
             op.clip = Some(body);
@@ -1615,7 +1615,7 @@ impl Graph {
                     format!("graph-transform-handle:{i}"),
                     "rect",
                     Rect::new(x.round() - 3., y.round() - 3., 6., 6.),
-                    c.accent,
+                    c.text,
                 );
                 op.clip = Some(body);
                 ops.push(op);

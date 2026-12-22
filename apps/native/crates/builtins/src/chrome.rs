@@ -42,7 +42,9 @@ impl Contributions {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Fields from `timeline_patch` an extension's generation set; true when
-    /// what shows changed.
+    /// what shows changed. A null field withdraws this extension's value, so
+    /// whatever was underneath (another extension's, or the workspace's own)
+    /// shows again.
     pub(crate) fn set(&self, panel: &str, generation: u64, patch: &Value) -> bool {
         let mut state = self.state();
         let before = state.fields.clone();
@@ -53,9 +55,15 @@ impl Contributions {
                 fields.push("timelineSurfaceOrder".into());
             }
             for field in fields {
-                let owners = state.fields.entry(field).or_default();
+                let owners = state.fields.entry(field.clone()).or_default();
                 owners.retain(|(p, _, _)| p != panel);
-                owners.push((panel.into(), generation, value.clone()));
+                if value.is_null() {
+                    if owners.is_empty() {
+                        state.fields.remove(&field);
+                    }
+                } else {
+                    owners.push((panel.into(), generation, value.clone()));
+                }
             }
         }
         let changed = state.fields != before;
@@ -77,6 +85,10 @@ impl Contributions {
         changed |= state.fields.len() != before;
         state.revision += u64::from(changed);
         changed
+    }
+    /// Moves whenever what shows changes.
+    pub(crate) fn revision(&self) -> u64 {
+        self.state().revision
     }
     /// Owners of live timeline chrome, including contributions underneath
     /// another owner (these can become visible when that owner unloads).
@@ -192,6 +204,26 @@ mod tests {
         assert_eq!(c.chrome()["timeline"]["rowHeight"], 40);
         c.forget("a", None);
         assert!(c.state().fields.is_empty());
+    }
+    /// `beatGrid: null` withdraws only that extension's grid: the grid
+    /// under it (another extension's, then the stored one) shows again.
+    #[test]
+    fn a_null_field_withdraws_that_owners_value() {
+        let c = Contributions::default();
+        let stored = parse(json!({"chrome":{"timeline":{"beatGrid":{"beats":[1],"downbeats":[]}}}}));
+        let grid = |beats: &[f64]| json!({"beatGrid":{"beats":beats,"downbeats":[]}});
+        // Null from an extension that set nothing changes nothing.
+        assert!(!c.set("b", 1, &json!({"beatGrid":null})));
+        assert_eq!(wire(&c.effective(&stored)), wire(&stored));
+        c.set("a", 1, &grid(&[2.]));
+        c.set("b", 1, &json!({"rowHeight":30,"beatGrid":{"beats":[3.],"downbeats":[]}}));
+        assert_eq!(c.chrome()["timeline"]["beatGrid"]["beats"], json!([3.]));
+        assert!(c.set("b", 1, &json!({"beatGrid":null})));
+        assert_eq!(c.chrome()["timeline"]["beatGrid"]["beats"], json!([2.]));
+        assert_eq!(c.chrome()["timeline"]["rowHeight"], 30, "only that field");
+        assert!(c.set("a", 1, &json!({"beatGrid":null})));
+        assert_eq!(wire(&c.effective(&stored))["chrome"]["timeline"]["beatGrid"]["beats"], json!([1]));
+        assert!(!c.state().fields.contains_key("timeline.beatGrid"));
     }
     #[test]
     fn the_stored_workspace_is_never_written() {

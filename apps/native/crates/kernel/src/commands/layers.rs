@@ -1788,6 +1788,7 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
                 })?;
             }
         }
+        super::groups::prune_controls(cx, comp.as_deref())?;
     }
     Ok(())
 }
@@ -1992,6 +1993,7 @@ fn paste(
     let mut pasted = Vec::with_capacity(clipboard.len());
     for (source, id) in clipboard.iter().zip(new_ids) {
         let mut clone = clone_layer(source, id, &layers);
+        super::groups::remap_controls(&mut clone, |target| mapped(Some(target)));
         let from = values::num(source, "from").unwrap_or(0.0) + offset;
         let parent = values::text(source, "parent").filter(|p| !p.is_empty());
         let group = values::text(source, "group").filter(|g| !g.is_empty());
@@ -2135,7 +2137,8 @@ pub(crate) fn move_into_group(
     let roots = roots.to_vec();
     cx.kernel(comp, |edit| {
         pm_edit::groups::move_to_group(edit, &roots, target, time)
-    })
+    })?;
+    super::groups::prune_controls(cx, comp)
 }
 
 /// `orderLayers(PM, mode)`.

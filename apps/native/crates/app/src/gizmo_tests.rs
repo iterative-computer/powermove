@@ -1,5 +1,6 @@
 //! Viewer gizmos: real pointer input through the mounted viewer panel into kernel
 //! gestures. The scene is real; the engine overlay is observed at its entry point.
+use crate::comments::CommentsSurface;
 use crate::gizmo::{GizmoSurface, Host, Navigate, Tool, ViewFrame, text::TextInput};
 use crate::v4_view::{Natives, SurfaceView};
 use crate::v4_view_tests::{
@@ -7,7 +8,7 @@ use crate::v4_view_tests::{
 };
 use gpui::{
     App, AppContext, Bounds, CursorStyle, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
+    MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px, size,
 };
 use gpui_macos::native_text::TextEvent;
 use pm_engine_service::OverlayLine;
@@ -62,6 +63,12 @@ struct Recorder {
     lock: crate::gizmo_layer::Lock,
     /// Focused group changes requested by double-clicking a group or empty canvas.
     focused_groups: RefCell<Vec<Option<String>>>,
+    /// The comments over the viewer, which the Comment tool writes in.
+    comments: RefCell<Option<Entity<CommentsSurface>>>,
+    seeks: RefCell<Vec<f64>>,
+    /// Where comments keep their files, and what each posted hands over.
+    folder: RefCell<Option<std::path::PathBuf>>,
+    posted: RefCell<Vec<crate::comment_attach::Posted>>,
 }
 /// The canvas editor without AppKit: typing is an event, as from NSTextView.
 #[derive(Default)]
@@ -149,6 +156,15 @@ impl TextInput for FakeInput {
 }
 struct Recording(Rc<Recorder>);
 impl Host for Recording {
+    fn still(&self, _: f64, _: &App) -> Option<crate::gizmo::Still> {
+        Some(std::sync::Arc::new(|| Some(image::RgbaImage::from_pixel(320, 180, image::Rgba([0, 0, 0, 255])))))
+    }
+    fn comment_folder(&self, id: &str, _: &App) -> Option<std::path::PathBuf> {
+        Some(self.0.folder.borrow().as_ref()?.join(id))
+    }
+    fn comment_posted(&self, posted: crate::comment_attach::Posted, _: &mut App) {
+        self.0.posted.borrow_mut().push(posted);
+    }
     fn focus_canvas(&self, _: &mut gpui::Window, _: &mut App) {
         self.0.canvas_focuses.set(self.0.canvas_focuses.get() + 1);
     }
@@ -220,6 +236,18 @@ impl Host for Recording {
     fn report(&self, message: String, _: &mut App) {
         self.0.reports.borrow_mut().push(message);
     }
+    fn comment_area(&self, area: Option<[f64; 4]>, cx: &mut App) {
+        let comments = self.0.comments.borrow().clone().unwrap();
+        cx.defer(move |cx| comments.update(cx, |c, cx| c.mark(area, cx)));
+    }
+    fn comment(&self, area: [f64; 4], cx: &mut App) {
+        let comments = self.0.comments.borrow().clone().unwrap();
+        cx.defer(move |cx| comments.update(cx, |c, cx| c.begin(area, cx)));
+    }
+    fn vector_seek(&self, at: f64, _: &mut App) {
+        self.0.seeks.borrow_mut().push(at);
+        self.0.time.set(Some(at));
+    }
     fn command(&self, name: &str, _: &mut App) {
         self.0.commands.borrow_mut().push(name.into());
     }
@@ -287,6 +315,7 @@ impl Host for Recording {
 struct Stage {
     rig: Rig,
     surface: Entity<GizmoSurface>,
+    comments: Entity<CommentsSurface>,
     recorder: Rc<Recorder>,
     vcx: VisualTestContext,
     _view: Entity<SurfaceView>,
@@ -409,15 +438,23 @@ fn unposed(cx: &mut TestAppContext, project: &str) -> Stage {
     let recorder = Rc::new(Recorder::default());
     let host = Rc::new(Recording(recorder.clone()));
     let kernel = rig.kernel.clone();
-    let surface = cx.new(|_| GizmoSurface::new(kernel, PROJECT.into(), tokens(), host));
+    let surface = cx.new(|_| GizmoSurface::new(kernel, PROJECT.into(), tokens(), host.clone()));
     natives
         .views
         .borrow_mut()
         .insert("viewer.gizmos".into(), surface.clone().into());
+    let kernel = rig.kernel.clone();
+    let comments = cx.new(|_| CommentsSurface::new(kernel, PROJECT.into(), tokens(), host));
+    natives
+        .views
+        .borrow_mut()
+        .insert("viewer.comments".into(), comments.clone().into());
+    *recorder.comments.borrow_mut() = Some(comments.clone());
     let (view, vcx) = window(cx, &rig, first, natives);
     Stage {
         rig,
         surface,
+        comments,
         recorder,
         vcx,
         _view: view,
@@ -5361,4 +5398,280 @@ fn vector_edit_points_marquee_publishes_selection_and_empty_click_exits(cx: &mut
         s.recorder.commands.borrow().last().map(String::as_str),
         Some("toolSelect")
     );
+}
+
+/// Submits the card's words and waits for the thread they make.
+fn comment(s: &mut Stage, cx: &mut TestAppContext, text: &str, threads: usize) {
+    s.comments.update(&mut s.vcx, |c, cx| c.submit(text, cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| {
+        comments.read_with(cx, |c, _| c.idle() && c.threads().len() == threads)
+    });
+    s.vcx.run_until_parked();
+}
+#[gpui::test]
+fn the_comment_tool_marks_an_area_or_a_point_and_its_pin_opens_the_thread(cx: &mut TestAppContext) {
+    let mut s = stage_on(cx, &project_of("solid"));
+    let before = s.pose().corners;
+    s.recorder.tool.set(Some(Tool::Comment));
+    // An area over the square: pinned to it. Nothing under the tool moves.
+    let from = s.point_of([before[0][0] + 10., before[0][1] + 10.]);
+    s.drag(cx, from, point(px(60.), px(40.)), Modifiers::none());
+    assert!(s.comments.read_with(&s.vcx, |c, _| c.drafting()));
+    assert!(pm_shell::typing::expecting(), "letters typed at once are the comment's");
+    assert_eq!(s.pose().corners, before);
+    comment(&mut s, cx, "Make this bigger", 1);
+    let first = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].clone());
+    assert_eq!(first.area, [before[0][0] + 10., before[0][1] + 10., 60., 40.]);
+    assert_eq!(first.layer.as_deref(), Some("l0"));
+    assert_eq!(first.messages[0].text, "Make this bigger");
+    assert!(!first.resolved && !first.messages[0].agent);
+    // The square moves, and the pin with it.
+    s.recorder.tool.set(Some(Tool::Select));
+    let center = s.point_of([(before[0][0] + before[2][0]) / 2., (before[0][1] + before[2][1]) / 2.]);
+    s.drag(cx, center + point(px(20.), px(20.)), point(px(30.), px(0.)), Modifiers::command());
+    let moved = s.pose().corners[0][0] - before[0][0];
+    assert!(moved > 1., "{moved}");
+    s.comments.update(&mut s.vcx, |c, cx| c.refresh(cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle()));
+    let follows = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].area);
+    assert!((follows[0] - first.area[0] - moved).abs() < 1e-6, "{follows:?} by {moved}");
+    // A click on empty canvas marks a point there.
+    s.recorder.tool.set(Some(Tool::Comment));
+    s.recorder.time.set(Some(3.));
+    click(&mut s, cx, [600., 340.], Modifiers::none(), 1);
+    comment(&mut s, cx, "Add a caption", 2);
+    let second = s.comments.read_with(&s.vcx, |c, _| c.threads()[1].clone());
+    assert_eq!((second.area, second.time, second.layer.as_deref()), ([600., 340., 0., 0.], 3., None));
+    // The first one's pin goes back to its moment and opens it.
+    s.vcx.run_until_parked();
+    let id: &'static str = Box::leak(format!("comment.pin.{}", first.id).into_boxed_str());
+    let pin = bounds(&mut s.vcx, id).center();
+    s.vcx.simulate_click(pin, Modifiers::none());
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle()));
+    assert_eq!(s.comments.read_with(&s.vcx, |c, _| c.opened().map(str::to_owned)), Some(first.id.clone()));
+    assert_eq!(s.recorder.seeks.borrow().last(), Some(&first.time));
+    // Answered there, then resolved: its pin goes, the thread stays.
+    s.comments.update(&mut s.vcx, |c, cx| c.submit("130% is enough", cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.threads()[0].messages.len() == 2));
+    s.comments.update(&mut s.vcx, |c, cx| c.resolve(first.id.clone(), true, cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.threads()[0].resolved));
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds(id).is_none());
+    s.undo(cx);
+    s.comments.update(&mut s.vcx, |c, cx| c.refresh(cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && !c.threads()[0].resolved));
+}
+#[gpui::test]
+fn a_canceled_or_empty_comment_writes_nothing(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    s.recorder.tool.set(Some(Tool::Comment));
+    let revision = |s: &Stage| s.rig.kernel.published(PROJECT).unwrap().revision();
+    let before = revision(&s);
+    click(&mut s, cx, [20., 20.], Modifiers::none(), 1);
+    assert!(s.comments.read_with(&s.vcx, |c, _| c.drafting()));
+    s.comments.update(&mut s.vcx, |c, cx| c.submit("   ", cx));
+    assert!(s.comments.update(&mut s.vcx, |c, cx| c.close(cx)));
+    assert!(!s.comments.read_with(&s.vcx, |c, _| c.drafting()));
+    s.vcx.run_until_parked();
+    assert_eq!(revision(&s), before);
+}
+/// The marked area shows while it is dragged out and stays while the comment
+/// is written.
+#[gpui::test]
+fn a_comments_area_shows_as_it_is_dragged_and_while_it_is_written(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    s.recorder.tool.set(Some(Tool::Comment));
+    let (from, by) = (s.point_of([100., 100.]), point(px(80.), px(50.)));
+    s.vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    s.vcx.simulate_mouse_move(from + point(px(20.), px(20.)), MouseButton::Left, Modifiers::none());
+    s.vcx.simulate_mouse_move(from + by, MouseButton::Left, Modifiers::none());
+    s.vcx.run_until_parked();
+    let dragged = bounds(&mut s.vcx, "comment.area");
+    assert_eq!((dragged.origin, dragged.size), (from, size(px(80.), px(50.))));
+    s.vcx.simulate_mouse_up(from + by, MouseButton::Left, Modifiers::none());
+    s.vcx.run_until_parked();
+    assert!(s.comments.read_with(&s.vcx, |c, _| c.drafting()));
+    assert_eq!(bounds(&mut s.vcx, "comment.area"), dragged);
+}
+/// An empty comment goes with a click away or with its tool; one with
+/// something in it stays.
+#[gpui::test]
+fn an_empty_comment_closes_with_a_click_away_or_its_tool(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let drafting = |s: &Stage| s.comments.read_with(&s.vcx, |c, _| c.drafting());
+    let _kept = drop_comment(&mut s, cx);
+    click(&mut s, cx, [60., 300.], Modifiers::none(), 1);
+    s.vcx.run_until_parked();
+    assert!(!drafting(&s), "a click away");
+    let _kept = drop_comment(&mut s, cx);
+    assert!(drafting(&s));
+    s.recorder.tool.set(Some(Tool::Select));
+    s.comments.update(&mut s.vcx, |c, cx| c.tool_changed(cx));
+    assert!(!drafting(&s), "another tool");
+    let _kept = drop_comment(&mut s, cx);
+    let from = s.point_of([100., 100.]);
+    s.drag(cx, from, point(px(80.), px(0.)), Modifiers::none());
+    click(&mut s, cx, [60., 300.], Modifiers::none(), 1);
+    s.comments.update(&mut s.vcx, |c, cx| c.tool_changed(cx));
+    assert!(drafting(&s), "drawn on, it stays");
+}
+/// Drops a comment at `[300, 200]` with somewhere to keep its files.
+fn drop_comment(s: &mut Stage, cx: &mut TestAppContext) -> tempfile::TempDir {
+    let kept = tempfile::tempdir().unwrap();
+    *s.recorder.folder.borrow_mut() = Some(kept.path().to_owned());
+    s.recorder.tool.set(Some(Tool::Comment));
+    click(s, cx, [300., 200.], Modifiers::none(), 1);
+    s.vcx.run_until_parked();
+    kept
+}
+fn folders(kept: &tempfile::TempDir) -> usize {
+    std::fs::read_dir(kept.path()).unwrap().count()
+}
+#[gpui::test]
+fn a_dropped_comment_is_drawn_on_and_goes_to_the_agent_with_its_frame(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let kept = drop_comment(&mut s, cx);
+    // Nothing yet to say: nothing is written.
+    s.comments.update(&mut s.vcx, |c, cx| c.submit("  ", cx));
+    assert!(s.comments.read_with(&s.vcx, |c, _| c.drafting()));
+    // A drag on the picture draws; a click there loses nothing.
+    let from = s.point_of([100., 100.]);
+    s.drag(cx, from, point(px(80.), px(0.)), Modifiers::none());
+    s.vcx.run_until_parked();
+    click(&mut s, cx, [60., 300.], Modifiers::none(), 1);
+    s.vcx.run_until_parked();
+    let notes = kept.path().join("notes.txt");
+    std::fs::write(&notes, "Match the brand red").unwrap();
+    s.comments.update(&mut s.vcx, |c, cx| c.attach(vec![notes], cx));
+    settle(cx, |_| true);
+    s.vcx.run_until_parked();
+    comment(&mut s, cx, "", 1);
+    let thread = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].clone());
+    assert_eq!(thread.area, [300., 200., 0., 0.]);
+    assert_eq!(thread.messages[0].text, "See my drawing.");
+    assert_eq!(thread.ink.len(), 1);
+    let (first, last) = (thread.ink[0][0], *thread.ink[0].last().unwrap());
+    assert_eq!((first, last), ([100., 100.], [180., 100.]));
+    let names: Vec<_> = thread.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Annotated frame.png", "notes.txt"]);
+    assert!(thread.files.iter().all(|f| std::path::Path::new(&f.path).is_file()));
+    // The line is in the frame, at the frame's own size.
+    let frame = image::open(&thread.files[0].path).unwrap().into_rgba8();
+    assert_eq!(frame.dimensions(), (320, 180));
+    let red = frame.get_pixel(70, 50).0;
+    assert!(red[0] > 200 && red[2] < 120, "{red:?}");
+    let posted = s.recorder.posted.borrow();
+    assert_eq!(posted.len(), 1);
+    assert_eq!((posted[0].id.as_str(), posted[0].drawn, posted[0].files.len()), (thread.id.as_str(), true, 1));
+}
+/// Another composition opened while a comment is written: its card waits with
+/// the first one, and it is posted there.
+#[gpui::test]
+fn a_comment_stays_with_the_composition_it_was_started_in(cx: &mut TestAppContext) {
+    let two = project().replace(
+        r#""comps":{}"#,
+        r##""comps":{"c2":{"id":"c2","name":"Inner","w":640,"h":360,"fps":30,"dur":2,"bg":"#000000","layers":[]}}"##,
+    );
+    let mut s = stage_on(cx, &two);
+    let first = s.rig.kernel.published(PROJECT).unwrap().snapshot.open_comp();
+    let _kept = drop_comment(&mut s, cx);
+    assert!(s.vcx.debug_bounds("comment.card").is_some());
+    let document = s.rig.kernel.published(PROJECT).unwrap().snapshot.doc_id;
+    let open = Call::OpenComposition { comp_id: "c2".into(), document };
+    s.rig.kernel.call(PROJECT, Request::new(Caller::native(), open)).wait().unwrap().unwrap();
+    assert_ne!(s.rig.kernel.published(PROJECT).unwrap().snapshot.open_comp(), first);
+    s.comments.update(&mut s.vcx, |_, cx| cx.notify());
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.card").is_none(), "not over the other composition");
+    // Posted as the other one opened.
+    s.comments.update(&mut s.vcx, |c, cx| c.submit("Too dark", cx));
+    // Written off the main thread.
+    let kernel = s.rig.kernel.clone();
+    settle(cx, move |_| {
+        kernel.published(PROJECT).unwrap().snapshot.root().unwrap().get("comments").is_some()
+    });
+    let published = s.rig.kernel.published(PROJECT).unwrap();
+    let threads = published.snapshot.root().unwrap().get("comments").unwrap().to_value();
+    let comp = threads.as_array().unwrap()[0].get("comp").and_then(|c| c.as_str().map(str::to_owned));
+    assert_eq!(comp, first);
+}
+#[gpui::test]
+fn a_comment_given_up_leaves_no_files(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let kept = drop_comment(&mut s, cx);
+    let logo = tempfile::tempdir().unwrap();
+    let path = logo.path().join("logo.png");
+    std::fs::write(&path, b"png").unwrap();
+    s.comments.update(&mut s.vcx, |c, cx| c.attach(vec![path.clone()], cx));
+    settle(cx, |_| true);
+    s.vcx.run_until_parked();
+    assert_eq!(folders(&kept), 1);
+    // Escape asks first; here there is nobody to ask, which is a yes.
+    assert!(s.comments.update(&mut s.vcx, |c, cx| c.close(cx)));
+    s.vcx.run_until_parked();
+    assert!(!s.comments.read_with(&s.vcx, |c, _| c.drafting()));
+    assert_eq!(folders(&kept), 0);
+    assert!(path.is_file(), "the person's own file stays");
+    assert!(s.recorder.posted.borrow().is_empty());
+}
+/// The whole recording without a microphone or a window: a drawn camera and
+/// a silent voice.
+#[gpui::test]
+fn a_recording_over_the_viewer_goes_with_its_comment(cx: &mut TestAppContext) {
+    use crate::comment_recording::{Recorder as Take, Shot};
+    let Some((ffmpeg, _)) = crate::pro_media::ffmpeg() else {
+        eprintln!("no FFmpeg here: skipped");
+        return;
+    };
+    let mut s = stage(cx);
+    let _kept = drop_comment(&mut s, cx);
+    let parts = tempfile::tempdir().unwrap();
+    let made = std::process::Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "s16le", "-ar", "44100", "-ac", "1", "-t", "3", "-i", "/dev/zero", "-c:a", "aac"])
+        .arg(parts.path().join("voice.m4a"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let area = pm_shell::window_capture::Area { x: 0., y: 0., w: 320., h: 180. };
+    let take = Take::film(ffmpeg, Shot { window: 0, area }, parts, None, |s| {
+        Some(image::RgbaImage::from_pixel(s.area.w as u32, s.area.h as u32, image::Rgba([9, 90, 200, 255])))
+    })
+    .unwrap();
+    s.comments.update(&mut s.vcx, |c, cx| c.roll(take, None, cx));
+    s.vcx.run_until_parked();
+    // A click plays; a drag draws in the recording, not on the comment.
+    click(&mut s, cx, [200., 200.], Modifiers::none(), 1);
+    assert_eq!(s.recorder.commands.borrow().last().map(String::as_str), Some("play"));
+    let from = s.point_of([100., 100.]);
+    s.drag(cx, from, point(px(60.), px(0.)), Modifiers::none());
+    s.vcx.run_until_parked();
+    let drawn = |s: &Stage| s.comments.read_with(&s.vcx, |c, _| c.recording().map(|r| r.2));
+    assert_eq!(drawn(&s), Some(true));
+    // The playhead moves on: the drawing goes.
+    s.recorder.time.set(Some(2.));
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    cx.background_executor.advance_clock(std::time::Duration::from_millis(70));
+    s.vcx.run_until_parked();
+    assert_eq!(drawn(&s), Some(false));
+    // Escape ends it and keeps it.
+    assert!(s.comments.update(&mut s.vcx, |c, cx| c.close(cx)));
+    s.vcx.run_until_parked();
+    assert_eq!(drawn(&s), None);
+    assert_eq!(s.recorder.seeks.borrow().last(), Some(&0.5), "back to the comment's moment");
+    s.recorder.time.set(Some(0.5));
+    comment(&mut s, cx, "", 1);
+    let thread = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].clone());
+    assert_eq!(thread.messages[0].text, "Apply the changes in my recording.");
+    assert!(thread.ink.is_empty());
+    let movie = &thread.files[0];
+    assert_eq!((movie.name.as_str(), movie.mime.as_str()), ("Recording.mp4", "video/mp4"));
+    let note = movie.note.as_deref().unwrap();
+    assert!(note.contains("→0.500") && note.contains("Ink ") && note.contains("→2.000"), "{note}");
+    assert!(pm_media::probe::probe(std::path::Path::new(&movie.path)).unwrap().probe.duration_us.unwrap() > 300_000);
 }
