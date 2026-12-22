@@ -125,6 +125,8 @@ pub(crate) struct PanelThumb {
     look: ThumbLook,
     scrolled_at: Option<std::time::Instant>,
     hides: Option<gpui::Task<()>>,
+    /// The panel's offset the thumb was last drawn for.
+    at: gpui::Pixels,
 }
 /// What a thumb takes from the panel's tokens.
 #[derive(Clone, Copy)]
@@ -162,16 +164,25 @@ impl PanelThumb {
             look,
             scrolled_at: None,
             hides: None,
+            at: px(0.),
         });
         thumbs.insert(id.into(), thumb.clone());
         thumb
     }
     /// The panel scrolled now: the thumb follows, and goes once it stops.
     pub(crate) fn scrolled(&mut self, cx: &mut Context<Self>) {
+        // Nothing to scroll shows no thumb.
+        if self.handle.max_offset().y <= px(0.5) {
+            return;
+        }
         // On the executor's clock, which the hold's timer runs on (a test's
         // fake clock included).
         self.scrolled_at = Some(cx.background_executor().now());
-        cx.notify();
+        // A flick goes on for a while once the panel is at its end: the
+        // thumb that shows is already right.
+        if self.hides.is_none() || self.handle.offset().y != self.at {
+            cx.notify();
+        }
         if self.hides.is_some() {
             return;
         }
@@ -201,6 +212,7 @@ impl PanelThumb {
 }
 impl Render for PanelThumb {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.at = self.handle.offset().y;
         let thumb = div().absolute();
         let max = f32::from(self.handle.max_offset().y);
         let shown = !self.left(cx).is_zero() || !cx.should_auto_hide_scrollbars();
