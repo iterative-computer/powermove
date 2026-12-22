@@ -329,7 +329,7 @@ export function AttachmentTile({
                   ...quiet,
                   color: t("colors.text"),
                   whiteSpace: "nowrap",
-                  textOverflow: "middle",
+                  textOverflow: "ellipsis",
                   flexGrow: 1,
                   ...shrink,
                 }}
