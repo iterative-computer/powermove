@@ -72,12 +72,12 @@ fn material_capture_batch_keeps_sibling_stills_until_batch_ends() {
 
     renderer.begin_material_capture_batch();
     renderer
-        .source_rgba8(&a, Ticks::new(0).unwrap(), Size::new(64, 64), SourceFit::Contain, None, false)
+        .source_rgba8_export(&a, Ticks::new(0).unwrap(), Size::new(64, 64), SourceFit::Contain, None, false)
         .unwrap();
     let one = renderer.image_cache_bytes();
     assert!(one > 0);
     renderer
-        .source_rgba8(&b, Ticks::new(0).unwrap(), Size::new(64, 64), SourceFit::Contain, None, false)
+        .source_rgba8_export(&b, Ticks::new(0).unwrap(), Size::new(64, 64), SourceFit::Contain, None, false)
         .unwrap();
     let two = renderer.image_cache_bytes();
     assert_eq!(
@@ -95,7 +95,7 @@ fn material_capture_batch_keeps_sibling_stills_until_batch_ends() {
     // Next batch using only `c` evicts `a` and `b` when the batch ends.
     renderer.begin_material_capture_batch();
     renderer
-        .source_rgba8(&c, Ticks::new(0).unwrap(), Size::new(64, 64), SourceFit::Contain, None, false)
+        .source_rgba8_export(&c, Ticks::new(0).unwrap(), Size::new(64, 64), SourceFit::Contain, None, false)
         .unwrap();
     renderer.end_material_capture_batch();
     assert_eq!(
