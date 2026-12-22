@@ -96,6 +96,13 @@ premultiplied source-over.
 - 3D layers render at the full output size and are drawn as screen-space
   quads; their pass does not shrink to a region yet.
 
+**What cannot show is not drawn.** A pass draws from the last of its layers
+that replaces every pixel of the target: an opaque solid, still or video at
+full opacity, unrotated, with its edges on the target's edges or at least a
+pixel past them. The layers beneath it and the background are skipped.
+Videos beneath a video like that keep decoding, so that they are there when
+they show, but their frames are not converted (`tests/hidden_layers.rs`).
+
 ## Image classes
 
 Level 1 reads a compatibility bitmap before filtering; level 2 reads native

@@ -1441,8 +1441,14 @@ struct FrameKey {
     preview: Option<(u32, u32)>,
 }
 
+struct Still {
+    target: Target,
+    opaque: bool,
+}
+
 struct ConvertedFrame {
     target: Target,
+    opaque: bool,
     revision: u64,
     entry_epoch: u64,
 }
@@ -1519,7 +1525,7 @@ pub struct MediaCache {
     /// are submitted, so their storage can be overwritten on this queue.
     free_frames: Vec<Target>,
     importer: Option<DecodeImporter>,
-    images: BTreeMap<ImageKey, Target>,
+    images: BTreeMap<ImageKey, Still>,
     image_seen: BTreeMap<ImageKey, u64>,
     image_budget: u64,
     applied_video_lease: Option<MediaLease>,
@@ -1535,6 +1541,9 @@ pub struct MediaCache {
     /// Video frames converted at the view's resolution.
     pub(crate) preview_video: bool,
     pub(crate) draw_density: Option<(u32, u32)>,
+    /// The next video is under a picture that hides it: its frames keep
+    /// decoding, so that it is there when it shows, and are not converted.
+    pub(crate) hidden: bool,
     /// Stills decoded ahead of the playhead ([`Self::prepare_image`]).
     stills: stills::StillPrefetch,
     /// Recent still requests: the two-second look-ahead has time to reach
@@ -1631,6 +1640,7 @@ impl MediaCache {
             preview_media: false,
             preview_video: false,
             draw_density: None,
+            hidden: false,
             stills: Default::default(),
             still_prepared_at: None,
             sources: BTreeMap::new(),
@@ -1907,7 +1917,13 @@ impl MediaCache {
                 || k.hdr_light != key.hdr_light
         });
         self.image_seen.insert(key.clone(), self.frame_epoch);
-        self.images.insert(key, target.clone());
+        self.images.insert(
+            key,
+            Still {
+                target: target.clone(),
+                opaque: read.color.alpha == AlphaMode::Opaque,
+            },
+        );
         // While the frame draws, the frame before's stills stay: it draws
         // its newest still first (the top layer), and pushing them out here
         // decoded again the ones it reads next. Those it did not read again
@@ -1920,15 +1936,18 @@ impl MediaCache {
     }
 
     fn cached_image(&self, key: &ImageKey) -> Option<(&ImageKey, &Target)> {
-        self.images.get_key_value(key).or_else(|| {
-            key.edge?;
-            let full = key.with_edge(None);
-            self.images.get_key_value(&full).or_else(|| {
-                self.images
-                    .range(key..=&key.with_edge(Some(u32::MAX)))
-                    .next()
+        self.images
+            .get_key_value(key)
+            .or_else(|| {
+                key.edge?;
+                let full = key.with_edge(None);
+                self.images.get_key_value(&full).or_else(|| {
+                    self.images
+                        .range(key..=&key.with_edge(Some(u32::MAX)))
+                        .next()
+                })
             })
-        })
+            .map(|(key, still)| (key, &still.target))
     }
 
     /// A converted picture of the same file read the same way as `key`, at
@@ -1949,7 +1968,7 @@ impl MediaCache {
                     k.edge.unwrap_or(u32::MAX),
                 )
             })
-            .map(|(_, t)| t.clone())
+            .map(|(_, still)| still.target.clone())
     }
 
     /// A still of the frame about to be drawn whose decode an earlier frame
@@ -2362,6 +2381,9 @@ impl MediaCache {
         if let Some(target) = self.cached_video_frame(&key) {
             return Ok(Some(target));
         }
+        if self.hidden {
+            return Ok(None);
+        }
         pm_perf::bump(pm_perf::Counter::MediaCacheMisses);
         let color = video_color(
             v,
@@ -2516,6 +2538,7 @@ impl MediaCache {
             key,
             ConvertedFrame {
                 target: target.clone(),
+                opaque: color.alpha == AlphaMode::Opaque,
                 revision: self.next_texture_revision,
                 entry_epoch: self.frame_epoch,
             },
@@ -2578,7 +2601,9 @@ impl MediaCache {
 
     /// Whether a still kept here is in `texture`.
     pub(crate) fn holds_image(&self, texture: &wgpu::Texture) -> bool {
-        self.images.values().any(|image| image.texture == *texture)
+        self.images
+            .values()
+            .any(|still| still.target.texture == *texture)
     }
 
     /// Drops the stills read whole (not at a view's size). A viewer's
@@ -2666,7 +2691,7 @@ impl MediaCache {
     }
 
     pub fn image_bytes(&self) -> u64 {
-        self.images.values().map(Target::bytes).sum()
+        self.images.values().map(|still| still.target.bytes()).sum()
     }
 
     pub fn frame_bytes(&self) -> u64 {
@@ -2693,10 +2718,22 @@ impl MediaCache {
         self.bytes = self
             .images
             .values()
+            .map(|still| &still.target)
             .chain(self.frames.values().map(|frame| &frame.target))
             .chain(&self.free_frames)
             .map(Target::bytes)
             .sum();
+    }
+
+    /// Whether every texel of a converted frame or still is opaque.
+    pub(crate) fn opaque(&self, texture: &wgpu::Texture) -> bool {
+        self.frames
+            .values()
+            .any(|frame| frame.opaque && frame.target.texture == *texture)
+            || self
+                .images
+                .values()
+                .any(|image| image.opaque && image.target.texture == *texture)
     }
 
     /// The converted texels change only on a cache miss, including when a
@@ -3058,7 +3095,7 @@ impl MediaCache {
             .iter()
             .filter(|(_, at)| **at == epoch)
             .filter_map(|(key, _)| self.images.get(key))
-            .map(Target::bytes)
+            .map(|still| still.target.bytes())
             .sum();
         let budget = self.effective_image_budget();
         self.image_over = (current > budget).then_some((current, budget));
