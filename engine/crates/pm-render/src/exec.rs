@@ -1346,11 +1346,12 @@ impl Exec<'_> {
     }
 
     /// Motion-blur samples (`crate::motion`) accumulated additively
-    /// (`drawSample(true)`: `ONE, ONE`) into a cleared target, one pass per
-    /// sample: each sample's sources (nested compositions, group passes)
-    /// go back to the pool once its pass is recorded, so a blurred precomp
-    /// holds one sample's targets at a time, as today's `free(sample)`. Only
-    /// a composition that a later sample draws unchanged stays until then.
+    /// (`drawSample(true)`: `ONE, ONE`) into a cleared target, in a pass for
+    /// every sample that renders targets of its own (nested compositions,
+    /// group passes) and those after it that do not: its targets go back to
+    /// the pool once that pass is recorded, so a blurred precomp holds one
+    /// sample's at a time, as today's `free(sample)`. Only a composition that
+    /// a later sample draws unchanged stays until then.
     pub fn render_accumulation(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1387,24 +1388,35 @@ impl Exec<'_> {
         }
         let outer_comps = self.comps.len();
         let mut held: Vec<Target> = Vec::new();
-        for (i, draw) in plan.draws.iter().enumerate() {
+        let mut start = 0;
+        while start < plan.draws.len() {
+            // A frame drawn in slices gives way between samples.
+            let more = plan.draws[start + 1..]
+                .iter()
+                .take_while(|d| self.effects.slices.is_none() && self.draws_what_is_there(d))
+                .count();
+            let last_drawn = start + more;
             let mark = self.taken.len();
             self.render_draws(
                 encoder,
                 plan,
-                std::slice::from_ref(draw),
+                &plan.draws[start..=last_drawn],
                 region,
                 target,
                 PassBlend::Additive,
-                i == 0,
+                start == 0,
             );
+            start = last_drawn + 1;
             // A composition a later sample draws again keeps its target;
             // the pool hands out all the others again, so they are no longer
             // there to share.
             let mut at = 0;
             self.comps.retain(|c| {
                 at += 1;
-                at <= outer_comps || last_use.get(&c.first).is_some_and(|last| *last > i)
+                at <= outer_comps
+                    || last_use
+                        .get(&c.first)
+                        .is_some_and(|last| *last > last_drawn)
             });
             held.extend(self.taken.drain(mark..));
             let (kept, done): (Vec<_>, Vec<_>) = held.drain(..).partition(|t| {
@@ -1422,6 +1434,30 @@ impl Exec<'_> {
                     self.pool.give(t);
                 }
             }
+        }
+    }
+
+    /// Whether a motion-blur sample renders no target of its own: its source
+    /// is in a cache, or an earlier sample's composition.
+    fn draws_what_is_there(&self, sample: &Draw) -> bool {
+        let content = match &sample.content {
+            Content::Placed(placed) => &placed.content,
+            content => content,
+        };
+        match content {
+            Content::Solid(_) => true,
+            Content::Texture { source, .. } => match source {
+                Source::Image { .. }
+                | Source::Video { .. }
+                | Source::Vector(_)
+                | Source::Text(_) => true,
+                Source::Comp(comp) => {
+                    let address = plan_address(comp);
+                    self.twins.iter().any(|(later, _)| *later == address)
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 
