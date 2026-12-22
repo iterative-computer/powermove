@@ -12,8 +12,7 @@
 struct Refine {
   dims: vec4u,      // width, height, regular and fine-detail budgets
   unused: vec4f,
-  limits: vec4f,    // doubt times structure: where to start, where to add
-                    // most, then the same two for the samples of fine detail
+  limits: vec4f,    // doubt times structure: where to start, where to add most
 }
 @group(0) @binding(0) var<uniform> Q: Refine;
 // The filter's output, free until it runs: a row per block, then one per tile.
@@ -58,7 +57,6 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
   // Include four pixels around this tile. Cover both sides of a
   // material boundary and the interior of small curved highlights.
   var details = 0.;
-  var surrounding = 0.;
   var block: array<vec2f, 64>;
   for (var b = 0; b < SPAN * SPAN; b++) {
     let p = clamp(vec2i(tile.xy) * 2 - 3 + vec2i(b % SPAN, b / SPAN), vec2i(0), size - 1);
@@ -66,8 +64,6 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
     block[b] = sample.xy;
     if (b % SPAN >= 2 && b % SPAN <= 5 && b / SPAN >= 2 && b / SPAN <= 5) {
       details += sample.z;
-    } else {
-      surrounding += sample.z;
     }
   }
   var doubt = 0.;
@@ -87,16 +83,9 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
   let most = f32(Q.dims.z);
   var extra = 0.;
   if (need > Q.limits.x) { extra = min(8. * ceil(saturate((need - Q.limits.x) / (Q.limits.y - Q.limits.x)) * most / 8. + 1e-3), most); }
-  // Isolated detail is hard to denoise. Let it approach the sample
-  // ceiling even when averaged tile contrast misses it. Estimate density
-  // in the surrounding 768 pixels, so a tiny cluster of curved surfaces
-  // doesn't get the lower budget intended for large fields of detail.
-  // Nor does detail that is hardly in doubt, or hardly shows, like an edge
-  // out of focus: more samples there cost time and change nothing.
-  if (details > 0. && doubt > 0.) {
-    let sets = mix(2., 7., smoothstep(Q.limits.z, Q.limits.w, need) * (1. - smoothstep(96., 192., surrounding)));
-    extra = max(extra, min(f32(Q.dims.w), 16. * round(sets)));
-  }
+  // Isolated detail is hard to denoise, and averaged tile contrast misses
+  // it. Two sets settle it: more only cost time without showing.
+  if (details > 0. && doubt > 0.) { extra = max(extra, f32(Q.dims.w)); }
   let id = tile.y * tiles().x + tile.x;
   scratch[blocks().x * blocks().y + id] = vec4f(extra, 0., 0., 0.);
   if (extra > 0.) { ebuf[list() + 1u + atomicAdd(&args.count, 1u)] = vec4f(f32(id), 0., 0., 0.); }

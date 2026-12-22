@@ -1986,9 +1986,9 @@ impl Renderer {
         let params = AdaptivePrepare {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
-            dims: [w, h, 16, self.detail_samples.saturating_sub(16) / 16 * 16],
+            dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 16).min(32)],
             backdrop: [0.; 4],
-            exposure: [0.004, 0.006, 0.0005, 0.0012],
+            exposure: [0.004, 0.006, 0., 0.],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
         let output = zc.output.as_ref().unwrap();
