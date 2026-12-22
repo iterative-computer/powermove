@@ -45,6 +45,8 @@ const LARGEST: u64 = 20 * 1024 * 1024;
 const POINTS: usize = pm_kernel::commands::comments::INK_MAX / 2;
 /// A press that moved less than this (points) is a click.
 const SLOP: f32 = 3.;
+/// What another comment would take away is still being written.
+const UNFINISHED: &str = "Add or close the comment you are writing first.";
 /// How often a recording looks at the playhead, the view and the microphone.
 const TICK: Duration = Duration::from_millis(66);
 
@@ -293,7 +295,9 @@ fn bring(paths: Vec<PathBuf>, folder: &Path, room: usize) -> Result<Vec<CommentF
         std::fs::create_dir_all(folder).map_err(unreadable)?;
         let stem = from.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tail = from.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let free = |n: &String| !folder.join(n).exists();
+        // The annotated frame and the recording are written beside these.
+        let own = |n: &String| [FRAME, RECORDING].iter().any(|own| n.eq_ignore_ascii_case(own));
+        let free = |n: &String| !own(n) && !folder.join(n).exists();
         let kept = std::iter::once(name.clone())
             .chain((2..).map(|i| format!("{stem} {i}{tail}")))
             .find(free)
@@ -314,6 +318,9 @@ fn bring(paths: Vec<PathBuf>, folder: &Path, room: usize) -> Result<Vec<CommentF
 #[derive(Clone)]
 struct Draft {
     id: String,
+    /// The composition it was started in: the comment stays there when
+    /// another one is opened meanwhile.
+    comp: Option<String>,
     area: [f64; 4],
     time: f64,
     /// The composition's size in pixels.
@@ -560,10 +567,22 @@ impl CommentsSurface {
     /// The Comment tool marked `area` (its size zero for a click): the card
     /// opens beside it. A comment already being written moves there.
     pub fn begin(&mut self, area: [f64; 4], cx: &mut Context<Self>) {
+        if self.open.is_some() && self.typed(cx) {
+            self.host.report(UNFINISHED.into(), cx);
+            return;
+        }
         self.open = None;
-        let time = self.host.time(cx);
+        let (time, comp) = (self.host.time(cx), self.open_comp());
         if let Some(draft) = &mut self.draft {
             draft.area = area;
+            if draft.comp != comp {
+                // Marked in another composition: what was drawn on the first
+                // one's frame goes with it.
+                draft.comp = comp;
+                draft.size = self.host.frame(self.bounds.get(), cx).map_or([0.; 2], |f| f.size);
+                draft.ink.clear();
+                draft.still = None;
+            }
             self.move_to(time);
         } else {
             let id = pm_kernel::new_id("comment");
@@ -571,6 +590,7 @@ impl CommentsSurface {
             self.draft = Some(Draft {
                 folder: self.host.comment_folder(&id, cx).map(Folder::new),
                 id,
+                comp,
                 area,
                 time,
                 size,
@@ -598,9 +618,19 @@ impl CommentsSurface {
             draft.still = None;
         }
     }
+    fn open_comp(&self) -> Option<String> {
+        self.kernel.published(&self.project).and_then(|p| p.snapshot.open_comp())
+    }
+    /// The comment being written is about the composition on screen.
+    fn draft_here(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.comp == self.open_comp())
+    }
     /// Keeps the frame the comment is about, once the viewer has settled on
     /// it.
     fn hold_still(&mut self, cx: &mut Context<Self>) {
+        if !self.draft_here() {
+            return;
+        }
         if let Some(draft) = &mut self.draft
             && draft.still.is_none()
             && (self.host.time(cx) - draft.time).abs() < 0.02
@@ -610,11 +640,19 @@ impl CommentsSurface {
     }
     /// Shows a thread: its pin's click, or its row in the list.
     pub fn show(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.film.is_some() || self.busy.is_some() || self.draft.as_ref().is_some_and(Draft::worked) {
-            self.host.report("Add or close the comment you are writing first.".into(), cx);
+        let elsewhere = self.open.as_ref() != Some(&id);
+        if self.film.is_some()
+            || self.busy.is_some()
+            || self.draft.as_ref().is_some_and(Draft::worked)
+            || elsewhere && self.typed(cx)
+        {
+            self.host.report(UNFINISHED.into(), cx);
             return;
         }
         self.draft = None;
+        if elsewhere {
+            self.field = None;
+        }
         self.open = Some(id);
         self.seek = true;
         self.host.pause(cx);
@@ -787,7 +825,7 @@ impl CommentsSurface {
         let Some(draft) = &self.draft else { return };
         let Some(folder) = draft.folder.clone() else { return };
         let (id, time) = (draft.id.clone(), draft.time);
-        let write = film.recorder.finish(folder.path.join("Recording.mp4"));
+        let write = film.recorder.finish(folder.path.join(RECORDING));
         self.busy = Some("Saving the recording…");
         pm_shell::typing::expect();
         cx.spawn(async move |this, cx| {
@@ -802,7 +840,7 @@ impl CommentsSurface {
                 match (taken, s.draft.as_mut().filter(|d| d.id == id)) {
                     (Ok(take), Some(draft)) => {
                         let file = CommentFile {
-                            name: "Recording.mp4".into(),
+                            name: RECORDING.into(),
                             mime: "video/mp4".into(),
                             path: take.path.to_string_lossy().into_owned(),
                             note: Some(format!(
@@ -974,7 +1012,11 @@ impl CommentsSurface {
             let (kept, words, accent) = (draft.clone(), text.clone(), self.tokens.colors.accent);
             self.write(
                 move |p| {
-                    let (layer, anchor) = pinned_to(p, draft.area, draft.time);
+                    let (layer, anchor) = if p.snapshot.open_comp() == draft.comp {
+                        pinned_to(p, draft.area, draft.time)
+                    } else {
+                        (None, None)
+                    };
                     let still = frame_of(&draft, accent);
                     let mut files = draft.files.clone();
                     files.extend(draft.take.iter().map(|(file, _)| file.clone()));
@@ -999,7 +1041,7 @@ impl CommentsSurface {
                     let command = CommentCommand::Add(Box::new(NewComment {
                         id: draft.id,
                         message_id: pm_kernel::new_id("message"),
-                        comp: p.snapshot.open_comp(),
+                        comp: draft.comp,
                         time: draft.time,
                         area: draft.area,
                         layer,
@@ -1226,7 +1268,6 @@ impl CommentsSurface {
             .top(px(at[1] - PIN))
             .size(px(PIN))
             .occlude()
-            .cursor_pointer()
             .rounded_tl(r)
             .rounded_tr(r)
             .rounded_br(r)
@@ -1250,7 +1291,6 @@ impl CommentsSurface {
                 if s.open.as_ref() == Some(&id) {
                     s.close(cx);
                 } else {
-                    s.field = None;
                     s.show(id.clone(), cx);
                 }
             }))
@@ -1466,7 +1506,6 @@ impl CommentsSurface {
                     .items_center()
                     .gap(px(t.space.sm))
                     .px(px(t.space.sm))
-                    .cursor_pointer()
                     .role(Role::Button)
                     .aria_label(format!("Preview {label}"))
                     .child(kit.symbol(symbol, t.metrics.symbol_inline, Weight::Regular, t.colors.secondary))
@@ -1621,6 +1660,8 @@ impl CommentsSurface {
 
 /// The annotated frame's name among a comment's files.
 const FRAME: &str = "Annotated frame.png";
+/// And the recording's.
+const RECORDING: &str = "Recording.mp4";
 /// Writes the frame `draft` is about, marked up; `None` when the viewer
 /// never settled on it. Blocking.
 fn frame_of(draft: &Draft, accent: u32) -> Option<PathBuf> {
@@ -1719,7 +1760,8 @@ impl Render for CommentsSurface {
         }
         // The picture is the paper while a comment is written: over the other
         // pins, under the card.
-        if self.draft.is_some() {
+        let here = self.draft_here();
+        if here {
             layers.push(
                 div()
                     .id("comment-paper")
@@ -1744,7 +1786,7 @@ impl Render for CommentsSurface {
         let near = |at: f64| (at - time).abs() < 0.02;
         let mut ink: Vec<&Stroke> = match (&self.film, &self.draft) {
             (Some(film), _) => film.ink.iter().collect(),
-            (None, Some(draft)) if near(draft.time) => draft.ink.iter().collect(),
+            (None, Some(draft)) if here && near(draft.time) => draft.ink.iter().collect(),
             (None, Some(_)) => vec![],
             (None, None) => threads
                 .iter()
@@ -1784,7 +1826,7 @@ impl Render for CommentsSurface {
             );
             return root.children(layers);
         }
-        if let Some(draft) = &self.draft {
+        if let Some(draft) = self.draft.as_ref().filter(|_| here) {
             let area = to(draft.area);
             if area[2] > 0. && area[3] > 0. {
                 // Under the pins and the lines drawn.
@@ -1808,7 +1850,8 @@ impl Render for CommentsSurface {
         } else if let Some(area) = self.marking {
             layers.extend(self.spotlight(to(area), view));
         }
-        let card = self.card(view, to, window, cx);
+        // A comment begun in another composition waits there with its words.
+        let card = if self.draft.is_none() || here { self.card(view, to, window, cx) } else { None };
         self.carded = card.is_some();
         root.children(layers).children(card)
     }
@@ -1847,6 +1890,13 @@ mod tests {
         assert!(files.iter().all(|f| f.mime == "image/png" && std::path::Path::new(&f.path).starts_with(&folder)));
         std::fs::remove_file(&logo).unwrap();
         assert_eq!(std::fs::read(&files[0].path).unwrap(), b"one");
+        // The names the comment writes itself are never an attachment's.
+        for name in ["Annotated frame.png", "recording.mp4"] {
+            let file = from.path().join(name);
+            std::fs::write(&file, b"mine").unwrap();
+            let kept = bring(vec![file], &folder, 5).unwrap();
+            assert!(!kept[0].name.eq_ignore_ascii_case(name), "{}", kept[0].name);
+        }
         assert!(bring(vec![logo.clone()], &folder, 5).unwrap_err().contains("logo.png"));
         assert!(bring(vec![logo.clone(), logo], &folder, 1).unwrap_err().contains("at most"));
     }

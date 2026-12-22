@@ -5511,6 +5511,32 @@ fn a_dropped_comment_is_drawn_on_and_goes_to_the_agent_with_its_frame(cx: &mut T
     assert_eq!(posted.len(), 1);
     assert_eq!((posted[0].id.as_str(), posted[0].drawn, posted[0].files.len()), (thread.id.as_str(), true, 1));
 }
+/// Another composition opened while a comment is written: its card waits with
+/// the first one, and it is posted there.
+#[gpui::test]
+fn a_comment_stays_with_the_composition_it_was_started_in(cx: &mut TestAppContext) {
+    let two = project().replace(
+        r#""comps":{}"#,
+        r##""comps":{"c2":{"id":"c2","name":"Inner","w":640,"h":360,"fps":30,"dur":2,"bg":"#000000","layers":[]}}"##,
+    );
+    let mut s = stage_on(cx, &two);
+    let first = s.rig.kernel.published(PROJECT).unwrap().snapshot.open_comp();
+    let _kept = drop_comment(&mut s, cx);
+    assert!(s.vcx.debug_bounds("comment.card").is_some());
+    let document = s.rig.kernel.published(PROJECT).unwrap().snapshot.doc_id;
+    let open = Call::OpenComposition { comp_id: "c2".into(), document };
+    s.rig.kernel.call(PROJECT, Request::new(Caller::native(), open)).wait().unwrap().unwrap();
+    assert_ne!(s.rig.kernel.published(PROJECT).unwrap().snapshot.open_comp(), first);
+    s.comments.update(&mut s.vcx, |_, cx| cx.notify());
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.card").is_none(), "not over the other composition");
+    // Posted as the other one opened.
+    comment(&mut s, cx, "Too dark", 0);
+    let published = s.rig.kernel.published(PROJECT).unwrap();
+    let threads = published.snapshot.root().unwrap().get("comments").unwrap().to_value();
+    let comp = threads.as_array().unwrap()[0].get("comp").and_then(|c| c.as_str().map(str::to_owned));
+    assert_eq!(comp, first);
+}
 #[gpui::test]
 fn a_comment_given_up_leaves_no_files(cx: &mut TestAppContext) {
     let mut s = stage(cx);

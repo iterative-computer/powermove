@@ -194,22 +194,13 @@ export function CommentsList({
           >
             <text
               style={{
+                flexGrow: 1,
                 color: token("colors.text"),
                 fontSize: token("typography.label"),
                 fontWeight: token("typography.semibold_weight"),
               }}
             >
               Comments
-            </text>
-            <text
-              style={{
-                flexGrow: 1,
-                color: token("colors.muted"),
-                fontSize: token("typography.label"),
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              {String(open.length)}
             </text>
             <ToolbarItem
               id="comments:agent"
@@ -235,7 +226,7 @@ export function CommentsList({
       {resolved.length > 0 ? (
         <DisclosureGroup
           id="comments:resolved"
-          label={`Resolved ${resolved.length}`}
+          label="Resolved"
           open={unfolded ?? open.length === 0}
           onChange={setUnfolded}
         >
