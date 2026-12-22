@@ -1231,7 +1231,8 @@ impl Evaluator {
 
     /// [`Self::resolve_content`] for drawing: a shape's editable `paths` are
     /// left out (a shape draws them from their path channels; copying them
-    /// was a deep copy of every vertex on every frame).
+    /// was a deep copy of every vertex on every frame). So is the `data` of a
+    /// 3D scene layer, which the 3D pass reads from the document.
     pub fn resolve_drawn_content(
         &mut self,
         cx: &Comp<'_>,
@@ -1253,7 +1254,13 @@ impl Evaluator {
         let ty = node::to_js_string(node::member(Some(layer), "type"));
         let fields = address::content_fields(ty.as_bytes());
         let is_text = ty.as_bytes() == b"text";
-        let skip_paths = drawn && ty.as_bytes() == b"shape";
+        let skipped: Option<&[u8]> = if drawn && ty.as_bytes() == b"shape" {
+            Some(b"paths")
+        } else if drawn && crate::parenting::Role3d::of(layer).is_some() {
+            Some(b"data")
+        } else {
+            None
+        };
         if let Got::Node(d) = &d
             && !node::is_nullish(Some(d))
         {
@@ -1261,7 +1268,7 @@ impl Evaluator {
                 && !map.keys().any(|k| node::array_index(k.as_bytes()).is_some())
             {
                 for (key, value) in map.iter() {
-                    if skip_paths && key.as_bytes() == b"paths" {
+                    if skipped == Some(key.as_bytes()) {
                         continue;
                     }
                     let declared = fields.iter().any(|f| f.as_bytes() == key.as_bytes())
@@ -1277,7 +1284,7 @@ impl Evaluator {
             } else {
                 let sources = node::entries(d);
                 for (key, value) in &sources {
-                    if skip_paths && key.as_bytes() == b"paths" {
+                    if skipped == Some(key.as_bytes()) {
                         continue;
                     }
                     let declared = fields.iter().any(|f| f.as_bytes() == key.as_bytes())

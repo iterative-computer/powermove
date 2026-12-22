@@ -1615,6 +1615,14 @@ function Gate({
                 send(local ? { type: "openSettings" } : { type: "connect" })
               }
             />
+            {waiting && n.signInCode && (
+              <UI.PushButton
+                id="agent-connect-enter-code"
+                style={cardControl}
+                label="Enter Code…"
+                onClick={() => send({ type: "enterSignInCode" })}
+              />
+            )}
             {waiting && n.signInPage && (
               <UI.PushButton
                 id="agent-connect-open-page"
@@ -4604,6 +4612,9 @@ function Composer({
             ? { kind: "action", label: "Sign In to Powermove…", value: "providers:" }
             : { kind: "action", label: "Connect a provider…", value: "providers:" },
       );
+      // Its page may show a code instead of coming back to Powermove.
+      if (waiting && n.signInCode)
+        options.push({ kind: "action", label: "Enter Code…", value: "signInCode:" });
       return { options };
     }
     const shown = harnessModel(s, n);
@@ -4707,6 +4718,9 @@ function Composer({
       } else if (kind === "signInPage") {
         setOpenPicker(null);
         send({ type: "openSignInPage" });
+      } else if (kind === "signInCode") {
+        setOpenPicker(null);
+        send({ type: "enterSignInCode" });
       } else if (kind === "provider") {
         if (value === now.settings.provider) return modelMenu(anchor, true);
         awaiting.current = { anchor, provider: value, epoch };
