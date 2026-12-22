@@ -279,6 +279,54 @@ fn levels2_keeps_zero(step: &EffectStep) -> bool {
             .is_some_and(|(white, black)| white - black >= 1e-6)
 }
 
+/// The levels of its source (`u_tex`) a pass samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceLevels {
+    /// Only the source as drawn: no reduced copies.
+    Full,
+    /// Only the step's own reduced level (`u_sampleLod`).
+    Reduced,
+    /// Any level.
+    Any,
+}
+
+/// What each pass of `step` samples. A source that is not reviewed may read
+/// any level; the reviewed blurs read one, chosen by the parameters alone.
+pub(super) fn source_levels(
+    step: &EffectStep,
+    definition: &DefinitionSnapshot,
+    pass: u8,
+) -> SourceLevels {
+    if step.spatial.is_none_or(|s| s.lod == 0) {
+        return SourceLevels::Full;
+    }
+    let v = |key: &str| value(step, key).filter(|v| v.is_finite());
+    match kind_of(definition) {
+        // Passthrough below sigma = .01, and along an axis that is off.
+        Some(Kind::Blur2) => {
+            let off = match v("dimensions") {
+                Some(0.) => None,
+                Some(1.) => Some(1),
+                Some(2.) => Some(0),
+                _ => return SourceLevels::Any,
+            };
+            if off == Some(pass) {
+                SourceLevels::Full
+            } else if v("amount").is_some_and(|a| step.density.iter().all(|d| a * 0.5 * d > 0.1)) {
+                SourceLevels::Reduced
+            } else {
+                SourceLevels::Any
+            }
+        }
+        // Pass 0 shifts the source's alpha at level zero.
+        Some(Kind::Shadow2) if pass == 0 => SourceLevels::Full,
+        Some(Kind::Shadow2) if v("softness").is_some_and(|s| s * 0.5 > 0.1) => {
+            SourceLevels::Reduced
+        }
+        _ => SourceLevels::Any,
+    }
+}
+
 /// Whether every parameter is finite (a non-finite value can turn a zero
 /// into NaN: `0 × ∞`).
 fn finite(step: &EffectStep) -> bool {
@@ -860,6 +908,69 @@ pub(crate) mod tests {
             .into_iter()
             .find(|d| d.id.as_str() == id)
             .unwrap()
+    }
+
+    #[test]
+    fn a_pass_gets_only_the_levels_it_samples() {
+        use SourceLevels::{Any, Full, Reduced};
+        let main = |id: &str| {
+            crate::effects::versions::builtin_snapshot()
+                .definitions
+                .into_iter()
+                .find(|d| d.id.as_str() == id)
+                .unwrap()
+        };
+        let levels = |id: &str, params: &[(&str, f64)], lod: u32, density: [f64; 2]| {
+            let def = main(id);
+            let mut step = step(&def);
+            step.density = density;
+            step.spatial = Some(crate::effects::plan::Spatial { lod, grid: None });
+            step.params = params
+                .iter()
+                .map(|&(key, v)| crate::effects::plan::Param {
+                    key: key.into(),
+                    color: false,
+                    value: Binding::Float(v),
+                })
+                .collect();
+            [0, 1, 2].map(|pass| source_levels(&step, &def, pass))
+        };
+        let blur = |amount: f64, dimensions: f64| [("amount", amount), ("dimensions", dimensions)];
+        assert_eq!(levels("blur", &blur(60., 0.), 0, [1.; 2]), [Full; 3]);
+        assert_eq!(levels("blur", &blur(60., 0.), 2, [1.; 2]), [Reduced; 3]);
+        // Horizontal only, then vertical only: the other pass is a copy.
+        assert_eq!(
+            levels("blur", &blur(60., 1.), 2, [1.; 2])[..2],
+            [Reduced, Full]
+        );
+        assert_eq!(
+            levels("blur", &blur(60., 2.), 2, [1.; 2])[..2],
+            [Full, Reduced]
+        );
+        // Values no menu sets, a blur too small along one axis, and one that
+        // is negative keep every level.
+        assert_eq!(levels("blur", &blur(60., 0.5), 2, [1.; 2]), [Any; 3]);
+        assert_eq!(levels("blur", &blur(60., 0.), 2, [1., 1e-4]), [Any; 3]);
+        assert_eq!(levels("blur", &blur(-60., 0.), 2, [1.; 2]), [Any; 3]);
+        assert_eq!(levels("blur", &blur(f64::NAN, 0.), 2, [1.; 2]), [Any; 3]);
+        assert_eq!(
+            levels("shadow", &[("softness", 90.)], 2, [1.; 2]),
+            [Full, Reduced, Reduced]
+        );
+        assert_eq!(
+            levels("shadow", &[("softness", -90.)], 2, [1.; 2]),
+            [Full, Any, Any]
+        );
+        assert_eq!(
+            levels("unsharpMask", &[("radius", 90.)], 2, [1.; 2]),
+            [Any; 3]
+        );
+        // The same shader with one byte added is not the reviewed one.
+        let mut def = main("blur");
+        def.glsl.as_mut().unwrap().source.push('\n');
+        let mut own = step(&def);
+        own.spatial = Some(crate::effects::plan::Spatial { lod: 2, grid: None });
+        assert_eq!(source_levels(&own, &def, 0), Any);
     }
 
     /// `dot-matrix-resolve` as its definition snapshot holds it.

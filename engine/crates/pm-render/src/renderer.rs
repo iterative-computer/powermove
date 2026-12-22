@@ -2746,6 +2746,7 @@ impl Renderer {
                 (pending, held),
             )
         };
+        self.effects.reduced = None;
         let (pending, held) = pending;
         if let Some(timer) = timer {
             self.effects.watchdog.finish(&mut encoder, timer);

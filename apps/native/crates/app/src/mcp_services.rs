@@ -2126,7 +2126,7 @@ fn first_png(directory: &Path) -> AnyResult<Vec<u8>> {
         frames.first().context("Render produced no frame")?,
     )?)
 }
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }

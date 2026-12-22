@@ -44,7 +44,7 @@
       "name": "codex-tools",
       "surface": "codex",
       "file": "providers/codex-tools.json",
-      "sha256": "9cd0a362642f08dab8bfc2e560c46bae27a71ef469ad7fa2f2569fdc0db6549e"
+      "sha256": "598df8d31e3fda0d4c96e30305e4d51b82e80b6c1ab0960d94954c7e6027f1c8"
     },
     {
       "name": "codex-retry",

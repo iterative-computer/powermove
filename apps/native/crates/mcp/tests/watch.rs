@@ -1007,12 +1007,14 @@ fn a_watch_ends_when_its_run_stops_while_it_waits_for_words() {
     /// made; the run ends at its first call.
     struct Slow {
         ended: Arc<AtomicBool>,
+        ended_at: Mutex<Option<Instant>>,
         asked: Mutex<Vec<Value>>,
     }
     impl Speech for Slow {
         fn transcribe(&self, _: &FrozenProject, args: &Value) -> Result<Value> {
             self.asked.lock().unwrap().push(args.clone());
             self.ended.store(true, Ordering::Release);
+            self.ended_at.lock().unwrap().get_or_insert_with(Instant::now);
             std::thread::sleep(Duration::from_millis(args["_waitMs"].as_u64().unwrap_or(0).min(30_000)));
             Ok(json!({"status":"transcribing","progress":0.1}))
         }
@@ -1023,7 +1025,7 @@ fn a_watch_ends_when_its_run_stops_while_it_waits_for_words() {
     let f = Fixture::new(None);
     grant(&f, &f.root.join("thread"), "project");
     let ended = Arc::new(AtomicBool::new(false));
-    let speech = Arc::new(Slow { ended: ended.clone(), asked: Mutex::default() });
+    let speech = Arc::new(Slow { ended: ended.clone(), ended_at: Mutex::default(), asked: Mutex::default() });
     {
         let mut host = f.host.lock().unwrap();
         host.speech = Some(speech.clone());
@@ -1034,13 +1036,15 @@ fn a_watch_ends_when_its_run_stops_while_it_waits_for_words() {
     s.set_agent_run("synthetic-grant");
     s.set_client(CLAUDE.0, CLAUDE.1);
     ok(s.call("start_session", json!({"prompt":"Synthetic watch"})));
-    let began = Instant::now();
     let out = s.call("run_script", json!({"script": "return await pm.watch(\"talk\" as MediaId, { end: 10 });"}));
+    // Timed from the run's end: compiling and starting the script is not the
+    // watch's wait.
+    let waited = speech.ended_at.lock().unwrap().expect("the watch asked for words").elapsed();
     let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(reply["ok"], false, "{reply}");
     let asked = speech.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1, "nothing is asked after the run ended: {asked:?}");
-    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
 }
 
 /// What the count of a thread's conversation says it heard (seconds).

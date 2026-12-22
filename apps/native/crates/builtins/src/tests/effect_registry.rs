@@ -422,7 +422,7 @@ fn effects_panel_add_button_applies_to_the_selected_layer() {
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("fxbrowser").unwrap());
     let row = |panels: &Builtins, text: &str| {
-        let publication = panels.take_publications().pop().unwrap();
+        let publication = publication(panels, |p| has(p, "label", text));
         let id = publication
             .surface
             .nodes()
