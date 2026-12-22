@@ -1091,7 +1091,7 @@ struct Shared {
     ahead_hold: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The ready frames shown while another was drawn ahead.
     #[cfg(test)]
-    shown_ready: Mutex<Vec<Ticks>>,
+    shown_ready: Mutex<Vec<(Stamp, Ticks)>>,
     /// Test hook: runs on the settling thread before the next settled
     /// picture prepares anything (an original that takes long to decode).
     #[cfg(test)]
@@ -2625,7 +2625,7 @@ fn show_ready(
         }
         submission.submit_notifying(Some(turn.plan.requested), Some(waker(shared)));
         #[cfg(test)]
-        shared.shown_ready.lock().unwrap().push(turn.time);
+        shared.shown_ready.lock().unwrap().push((stamp, turn.time));
         drop(state);
         flying.push((submission.trace.clone(), submission.drawable.is_some()));
         shown.push((turn, submission));
@@ -8181,6 +8181,95 @@ mod worker_tests {
         stop.join().unwrap();
     }
 
+    /// Holds the worker before the next frame it draws ahead, while others are
+    /// ready, until the sender returned is used.
+    fn hold_ahead(service: &EngineService, v: &Viewer) -> std::sync::mpsc::Sender<()> {
+        wait_for(v, "frames shown from ahead", |s| {
+            s.frame.as_ref().is_some_and(|f| {
+                f.moment == Moment::Playing && f.cache_hit && Some(f.stamp) == v.stamp()
+            })
+        });
+        let (entered, began) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel::<()>();
+        *service.shared.ahead_hold.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        began.recv_timeout(Duration::from_secs(10)).unwrap();
+        release
+    }
+
+    /// A seek while playing drops the frames drawn ahead at once, wherever it
+    /// goes: also to one of them, and while the worker is held by the next.
+    #[test]
+    fn a_seek_while_playing_shows_none_of_the_frames_ready_before_it() {
+        use pm_protocol::clock::SeekMode;
+        let service = EngineService::start(pm_gpu::Gpu::new("seek-ready").unwrap()).unwrap();
+        let v = shapes_viewer(&service, None);
+        wait_for(&v, "the first picture", |s| s.frame.is_some());
+        v.command(TransportCommand::Play {
+            rate: pm_protocol::common::PlaybackRate::NORMAL,
+        })
+        .unwrap();
+        let ready = || service.shared.shown_ready.lock().unwrap().clone();
+        let drawn = || service.shared.drawn.lock().unwrap().clone();
+        let frame = seconds(1. / 30.).get();
+        for mode in [SeekMode::Exact, SeekMode::Scrub] {
+            for to in ["forward", "queued", "backward"] {
+                let release = hold_ahead(&service, &v);
+                let held = ready().len();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while ready().len() == held {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{mode:?} {to}: none ready"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let last = ready().last().unwrap().1.get();
+                let time = Ticks::new(match to {
+                    "forward" => seconds(1.5).get(),
+                    "queued" => last + 2 * frame,
+                    _ => seconds(0.3).get(),
+                })
+                .unwrap();
+                v.command(TransportCommand::Seek { time, mode }).unwrap();
+                let at = std::time::Instant::now();
+                let (stamp, before) = (v.stamp().unwrap(), (ready().len(), drawn().len()));
+                // The turns of those that were ready pass.
+                std::thread::sleep(Duration::from_millis(150));
+                assert_eq!(
+                    ready().len(),
+                    before.0,
+                    "{mode:?} {to}: shown after the seek"
+                );
+                release.send(()).unwrap();
+                let shown = || {
+                    let mut shown = ready().split_off(before.0);
+                    shown.extend(drawn().split_off(before.1).iter().map(|d| (d.0, d.1)));
+                    shown
+                };
+                while shown().len() < 6 {
+                    assert!(
+                        at.elapsed() < Duration::from_secs(10),
+                        "{mode:?} {to}: {:?}",
+                        shown()
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // A late picture is chosen at most a quarter second ahead.
+                let most = time.get() + seconds(at.elapsed().as_secs_f64() + 0.3).get();
+                for (of, t) in shown() {
+                    assert_eq!(of, stamp, "{mode:?} {to}");
+                    assert!(
+                        (time.get()..=most).contains(&t.get()),
+                        "{mode:?} {to} to {time:?}: {t:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The frames ready show at their turns while the worker is held by one
     /// that takes long, and none shows once the viewer took a command.
     #[test]
@@ -8193,22 +8282,7 @@ mod worker_tests {
         })
         .unwrap();
         let shown = || service.shared.shown_ready.lock().unwrap().clone();
-        // Holds the worker before the next frame it draws ahead.
-        let hold = || {
-            wait_for(&v, "frames shown from ahead", |s| {
-                s.frame
-                    .as_ref()
-                    .is_some_and(|f| f.moment == Moment::Playing && f.cache_hit)
-            });
-            let (entered, began) = std::sync::mpsc::channel();
-            let (release, resume) = std::sync::mpsc::channel::<()>();
-            *service.shared.ahead_hold.lock().unwrap() = Some(Box::new(move || {
-                entered.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(10)).unwrap();
-            }));
-            began.recv_timeout(Duration::from_secs(10)).unwrap();
-            release
-        };
+        let hold = || hold_ahead(&service, &v);
         let release = hold();
         let before = shown().len();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -8216,7 +8290,7 @@ mod worker_tests {
             assert!(std::time::Instant::now() < deadline, "{:?}", shown());
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(shown().is_sorted(), "in order: {:?}", shown());
+        assert!(shown().is_sorted_by_key(|s| s.1), "in order: {:?}", shown());
         release.send(()).unwrap();
         let release = hold();
         v.command(TransportCommand::Pause).unwrap();
