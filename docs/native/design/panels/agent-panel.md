@@ -56,6 +56,10 @@ capsule. Never more than one of ring/dot visible: attention wins.
 
 ## 3. Anatomy
 
+The popover's window, below, has the thread's name and actions in its header.
+Docked, that row is the panel's own first row, under the dock's tabs: a
+thread's name never takes width from the tabs.
+
 ```
 ┌ Agent ─────────── [Thread ⌄] [✎] [📌] ┐  header m.header
 │                                        │

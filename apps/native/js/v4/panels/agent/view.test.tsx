@@ -229,6 +229,21 @@ test("the model's name never gives way in the docked composer's one row; effort,
   root.dispose();
 });
 
+test("docked, the thread's name stays out of the dock's tab row; the popover keeps it in its header", async () => {
+  const { root } = mount();
+  for (const presentation of ["docked", "popover"] as const) {
+    const p = fixture();
+    p.native.presentation = presentation;
+    await root.render(<AgentView publication={p} menu={async () => null} send={() => {}} />);
+    const header = byId(root, "agent-header");
+    expect(header.props["data-pm-slot"]).toBe(presentation === "popover" ? "header" : undefined);
+    expect(byId(root, "agent-panel").children[0]).toBe(header.id);
+    expect(byId(root, "agent-threads")).toBeDefined();
+    expect(byId(root, "agent-new")).toBeDefined();
+  }
+  root.dispose();
+});
+
 test("the composer is one surface: the draft sits on it with no inset field, its corner concentric with the panel or popover", async () => {
   const { root } = mount();
   for (const presentation of ["docked", "popover"] as const) {

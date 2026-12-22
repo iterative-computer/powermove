@@ -1018,7 +1018,7 @@ function Trigger({
   open,
   tone = "colors.secondary",
   fixed,
-  compact = false,
+  inset = "metrics.gap",
 }: {
   id: string;
   label: string;
@@ -1028,7 +1028,8 @@ function Trigger({
   tone?: string;
   /** A short label (an effort) keeps its width; the model's name gives way. */
   fixed?: boolean;
-  compact?: boolean;
+  /** The words' distance from the pill's edge. */
+  inset?: string;
 }) {
   return (
     <UI.ToolbarItem
@@ -1043,8 +1044,8 @@ function Trigger({
         ...row,
         ...(fixed ? { flexShrink: 0 } : shrink),
         gap: t("metrics.pill_inset"),
-        paddingLeft: t(compact ? "metrics.pill_inset" : "metrics.gap"),
-        paddingRight: t(compact ? "metrics.pill_inset" : "metrics.gap"),
+        paddingLeft: t(inset),
+        paddingRight: t(inset),
         borderRadius: t("metrics.inner_radius"),
         color: t(tone),
       }}
@@ -1265,22 +1266,22 @@ function Header({
   // Switching while a change is applied would leave it half done.
   const blocked = s.composerDisabled;
   return (
-    // The header slot: the popover draws it on its own ground; docked, it
-    // shares the dock's tab row.
+    // The popover shows it as the window's header. Docked, it is the panel's
+    // own first row: a thread's name in the dock's tab row takes its width
+    // from the tabs.
     <div
       id="agent-header"
-      data-pm-slot="header"
+      {...(popover ? { "data-pm-slot": "header" } : {})}
       role="group"
       label="Agent threads"
       style={{
         ...row,
         flexShrink: 0,
         gap: t("metrics.pill_inset"),
-        height: t("metrics.header"),
-        ...(popover ? {
-          paddingLeft: t("metrics.gap"),
-          paddingRight: t("metrics.gap"),
-        } : {}),
+        height: t(popover ? "metrics.header" : "metrics.control"),
+        // Docked, the name starts where the messages' words do.
+        paddingLeft: t(popover ? "metrics.gap" : "metrics.text_padding"),
+        paddingRight: t(popover ? "metrics.gap" : "metrics.text_padding"),
       }}
     >
       <Trigger
@@ -1290,10 +1291,9 @@ function Header({
             ? "Finish applying the current change to switch threads"
             : `Switch thread, ${title}`
         }
-        // The trigger names the thread it shows; docked, the tab keeps the
-        // panel's name beside it.
+        // The trigger names the thread it shows.
         text={title}
-        compact={!popover}
+        inset={popover ? "metrics.gap" : "metrics.text_padding"}
         tone={popover ? "colors.text" : "colors.secondary"}
         disabled={!menu || blocked}
         open={(anchor) => {

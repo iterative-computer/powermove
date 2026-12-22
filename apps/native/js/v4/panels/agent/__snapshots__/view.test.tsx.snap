@@ -36722,7 +36722,6 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "listeners": {},
       "parent": 1,
       "props": {
-        "data-pm-slot": "header",
         "id": "agent-header",
         "label": "Agent threads",
         "role": "group",
@@ -36735,7 +36734,13 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
             "token": "metrics.pill_inset",
           },
           "height": {
-            "token": "metrics.header",
+            "token": "metrics.control",
+          },
+          "paddingLeft": {
+            "token": "metrics.text_padding",
+          },
+          "paddingRight": {
+            "token": "metrics.text_padding",
           },
         },
       },
@@ -37039,10 +37044,10 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
           "overflow": "hidden",
           "paddingLeft": {
-            "token": "metrics.pill_inset",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.pill_inset",
+            "token": "metrics.text_padding",
           },
           "symbolSize": {
             "token": "metrics.symbol_toolbar",
@@ -38061,7 +38066,6 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
     "setProps",
     "setProps",
     "setProps",
-    "setProps",
     "create",
     "setProps",
     "setProps",
@@ -38742,7 +38746,6 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
       "listeners": {},
       "parent": 1,
       "props": {
-        "data-pm-slot": "header",
         "id": "agent-header",
         "label": "Agent threads",
         "role": "group",
@@ -38755,7 +38758,13 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
             "token": "metrics.pill_inset",
           },
           "height": {
-            "token": "metrics.header",
+            "token": "metrics.control",
+          },
+          "paddingLeft": {
+            "token": "metrics.text_padding",
+          },
+          "paddingRight": {
+            "token": "metrics.text_padding",
           },
         },
       },
@@ -39059,10 +39068,10 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           },
           "overflow": "hidden",
           "paddingLeft": {
-            "token": "metrics.pill_inset",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.pill_inset",
+            "token": "metrics.text_padding",
           },
           "symbolSize": {
             "token": "metrics.symbol_toolbar",
@@ -40219,7 +40228,6 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
     "setProps",
     "setProps",
     "create",
-    "setProps",
     "setProps",
     "setProps",
     "setProps",
@@ -50099,7 +50107,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "listeners": {},
       "parent": 1,
       "props": {
-        "data-pm-slot": "header",
         "id": "agent-header",
         "label": "Agent threads",
         "role": "group",
@@ -50112,7 +50119,13 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
             "token": "metrics.pill_inset",
           },
           "height": {
-            "token": "metrics.header",
+            "token": "metrics.control",
+          },
+          "paddingLeft": {
+            "token": "metrics.text_padding",
+          },
+          "paddingRight": {
+            "token": "metrics.text_padding",
           },
         },
       },
@@ -50438,10 +50451,10 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           },
           "overflow": "hidden",
           "paddingLeft": {
-            "token": "metrics.pill_inset",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.pill_inset",
+            "token": "metrics.text_padding",
           },
           "symbolSize": {
             "token": "metrics.symbol_toolbar",
@@ -52723,7 +52736,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "setProps",
     "create",
-    "setProps",
     "setProps",
     "setProps",
     "setProps",
