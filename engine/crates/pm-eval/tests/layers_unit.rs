@@ -648,3 +648,35 @@ fn scene_camera_aims_through_the_parent_space() {
         .unwrap();
     assert_eq!(lights.len(), 1, "no light layer: the studio sun");
 }
+
+#[test]
+fn drawing_and_ordering_leave_inline_meshes_in_the_document() {
+    let object = r#"{"id":"model","name":"Leaf","type":"extension","from":0,"dur":10,"on":true,"threeD":true,"p":{},"d":{"definition":"powermove.3d.object","w":7,"data":{"object":{"source":{"mesh":{"positions":[0,0,0,1,0,0,0,1,0]}},"castShadow":false,"material":{"p":{}}}}}}"#;
+    let d = doc(&project(&[object.into()]));
+    let comp = Comp::resolve(&d, "C").unwrap();
+    let mut ev = Evaluator::new();
+    let mut scope = Scope::open(&mut ev, &comp);
+    let object = |scene: Value| {
+        let Value::Object(scene) = scene else { panic!("scene") };
+        let Some(Value::Array(objects)) = scene.get("objects") else { panic!("objects") };
+        let Value::Object(first) = &objects[0] else { panic!("object") };
+        first.clone()
+    };
+    let full = object(scope.composition_scene(0.0).unwrap().scene);
+    let mut placed = object(scope.composition_placement(0.0).unwrap().scene);
+    let Some(Value::Object(source)) = full.get("source") else { panic!("source") };
+    assert!(source.get("mesh").is_some());
+    assert_eq!(placed.get("source"), Some(&parse(r#"{"primitive":"box"}"#).unwrap()));
+    // Everything but the geometry is the same scene.
+    placed.insert("source", Value::Object(source.clone()));
+    assert_eq!(placed, full);
+
+    let layer = &scope.layers()[0];
+    let data = JsString::from("data");
+    let read = scope.ev.resolve_content(&comp, layer, 0.0).unwrap();
+    assert!(read.contains_key(&data));
+    let mut drawn = scope.ev.resolve_drawn_content(&comp, layer, 0.0).unwrap();
+    assert!(!drawn.contains_key(&data));
+    drawn.insert(data.clone(), read[&data].clone());
+    assert_eq!(drawn, read);
+}

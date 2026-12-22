@@ -515,15 +515,21 @@ impl DocumentSource {
     }
     fn mesh(&self, source: &Value) -> Result<Arc<Mesh>, String> {
         let key = serde_json::to_string(source).map_err(|e| e.to_string())?;
-        self.cached_mesh(key, || {
-            let value = pm_scene3d::to_model(source);
-            let pm_model::Value::Object(map) = value else {
-                return Err("Invalid Studio source".into());
-            };
-            Ok(convert_mesh(
-                &pm_render::scene3d::model::source_of(&map)?.geometry(),
-            ))
-        })
+        self.cached_mesh(key, || source_mesh(pm_scene3d::to_model(source)))
+    }
+    /// The mesh of a resolved object. An inline mesh is found by the key its
+    /// document node already has, without reading its vertices again.
+    fn object_mesh(
+        &self,
+        r: &pm_scene3d::service::ResolvedScene,
+        object: &Value,
+    ) -> Result<Arc<Mesh>, String> {
+        match object["id"].as_str().and_then(|id| r.meshes.get(id)) {
+            Some(shared) => {
+                self.cached_mesh(shared.key.to_string(), || source_mesh(shared.source.to_value()))
+            }
+            None => self.mesh(&object["source"]),
+        }
     }
     fn imported_mesh(&self, geometry: &Arc<pm_scene3d::render::Geometry>) -> Result<Arc<Mesh>, String> {
         let key = Arc::as_ptr(geometry) as usize;
@@ -577,6 +583,12 @@ impl DocumentSource {
         meshes.insert(key, mesh.clone());
         Ok(mesh)
     }
+}
+fn source_mesh(source: pm_model::Value) -> Result<Mesh, String> {
+    let pm_model::Value::Object(map) = source else {
+        return Err("Invalid Studio source".into());
+    };
+    Ok(convert_mesh(&pm_render::scene3d::model::source_of(&map)?.geometry()))
 }
 impl pm_studio3d_engine::compositor::Source for DocumentSource {
     fn final_render_scale(&self,_request:&SceneRequest)->Result<f32,String>{Ok(self.export_render_scale)}
@@ -1159,7 +1171,7 @@ impl SceneSource for DocumentSource {
                     materials.push(gpu);
                     instances.push(MeshInstance {
                         layer: id.into(),
-                        mesh: self.mesh(&object["source"])?,
+                        mesh: self.object_mesh(&r, object)?,
                         material: materials.len() - 1,
                         material_palette: None,
                         attributes: None,
@@ -1483,6 +1495,41 @@ fn imported_material(m: &pm_scene3d::render::gltf::Material) -> Material {
 #[cfg(test)]
 mod immutable_mesh_cache_tests {
     use super::*;
+
+    #[test]
+    fn inline_meshes_keep_their_geometry_when_shared_by_the_frame() {
+        use pm_studio3d_engine::compositor::Source;
+        use serde_json::json;
+
+        let mut comp = json!({"id":"test","w":640,"h":360,"fps":30,"dur":3,"layers":[]});
+        let source = json!({"mesh":{
+            "positions":[0,0,0,1,0,0,0,1,0], "indices":[0,1,2]
+        }});
+        let mut layers = vec![];
+        for id in ["leaf", "twin"] {
+            layers.push(pm_scene3d::service::new_layer(
+                &comp, id, id, pm_scene3d::schema::Role::Object,
+                json!({"object":{"source":source}}), json!({}), true, None, 0.,
+            ).unwrap());
+        }
+        comp["layers"] = json!(layers);
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&json!({
+            "id":"project", "compId":"test", "comps":{"test":comp}
+        }))).snapshot().document;
+        let request = SceneRequest {
+            composition: "test".into(), revision: doc.revision(), ticks: 0, width: 640, height: 360,
+        };
+        let document = DocumentSource::new(doc, Default::default());
+        let input = document.scene(&request).unwrap();
+        let meshes: Vec<_> = input.instances.iter().map(|i| &i.mesh).collect();
+        assert_eq!(meshes.len(), 2);
+        assert!(Arc::ptr_eq(meshes[0], meshes[1]), "equal meshes are built once");
+        // Exactly what the whole JSON source builds.
+        let direct = document.mesh(&source).unwrap();
+        assert_eq!(meshes[0].positions, direct.positions);
+        assert_eq!(meshes[0].normals, direct.normals);
+    }
+
     #[test]
     fn unavailable_live_video_keeps_the_receiving_model() {
         use pm_studio3d_engine::compositor::Source;
