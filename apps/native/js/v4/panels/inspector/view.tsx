@@ -1121,14 +1121,6 @@ function PartsTree({
                 >
                   {part.label}
                 </text>
-                <text
-                  style={{
-                    color: token("colors.muted"),
-                    fontSize: token("typography.label"),
-                  }}
-                >
-                  {String(part.children)}
-                </text>
               </TreeItem>
             );
           }

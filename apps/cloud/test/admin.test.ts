@@ -114,7 +114,7 @@ test('search, moderation by an admin, and the log actor is the admin user id', (
     expect((await moderate('unhide')).status).toBe(200);
     expect((await app.request('/v1/store/x/alice/demo', {}, env)).status).toBe(200);
     expect((await moderate('remove')).status).toBe(200);
-    expect((await moderate('unhide')).status).toBe(400);
+    expect((await moderate('unhide')).status).toBe(410);
     expect(Admin.Extensions.Res.parse(await get('/v1/admin/extensions')).items[0]!.moderation).toBe('removed');
     expect(Admin.Extension.Res.parse(await get(`/v1/admin/extensions/${repoId}`))).toMatchObject({ repoId, slug: 'demo', moderation: 'removed' });
 

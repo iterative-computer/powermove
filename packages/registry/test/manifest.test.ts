@@ -10,11 +10,17 @@ describe('manifest frozen errors', () => {
     ['name', { ...valid, name: '' }, 'invalid "name"'],
     ['version', { ...valid, version: '1.2' }, 'invalid "version" (x.y.z)'],
     ['apiVersion', { ...valid, apiVersion: 0 }, 'invalid "apiVersion"'],
-    ['newer apiVersion', { ...valid, apiVersion: 4 }, `apiVersion 4 is newer than this app (${EXTENSION_API_VERSION})`],
+    ['newer apiVersion', { ...valid, apiVersion: 5 }, `apiVersion 5 is newer than this app (${EXTENSION_API_VERSION})`],
+    ['tsx entry below apiVersion 4', { ...valid, apiVersion: 3, entry: 'index.tsx' }, 'invalid "entry" path'],
+    ['jsx entry', { ...valid, apiVersion: 4, entry: 'index.jsx' }, 'invalid "entry" path'],
     ['description', { ...valid, description: 'x'.repeat(401) }, 'invalid "description"'],
     ['entry value', { ...valid, entry: '' }, 'invalid "entry"'],
     ['entry path', { ...valid, entry: '../index.ts' }, 'invalid "entry" path'],
     ['contributes', { ...valid, contributes: ['other'] }, 'invalid "contributes"'],
+    ['contributes nested', { ...valid, apiVersion: 4, contributes: [['slots']] }, 'invalid "contributes"'],
+    ['contributes non-string', { ...valid, contributes: [{ toString: () => 'panels' }] }, 'invalid "contributes"'],
+    ['surface contribution below apiVersion 4', { ...valid, apiVersion: 3, contributes: ['panels', 'slots'] }, '"contributes": "slots" requires apiVersion 4'],
+    ['toolbar below apiVersion 4', { ...valid, contributes: ['toolbar'] }, '"contributes": "toolbar" requires apiVersion 4'],
     ['replaces', { ...valid, replaces: ['Bad'] }, 'invalid "replaces"'],
     ['dependsOn', { ...valid, dependsOn: ['Bad'] }, 'invalid "dependsOn"'],
     ['self reference', { ...valid, dependsOn: ['my-extension'] }, 'extension cannot reference itself'],
@@ -24,6 +30,12 @@ describe('manifest frozen errors', () => {
     ['author', { ...valid, author: 'alien' }, 'invalid "author"']
   ];
   for (const [name, input, error] of cases) test(name, () => expect(parseManifest(input)).toEqual({ ok: false, error }));
+});
+test('apiVersion 4: the native surface API with a TSX entry and its contributions', () => {
+  expect(bad({ apiVersion: 4, entry: 'index.tsx', contributes: ['panels', 'toolbar', 'tools', 'slots'], permissions: ['network'] })).toMatchObject({
+    ok: true, manifest: { apiVersion: 4, entry: 'index.tsx', contributes: ['panels', 'toolbar', 'tools', 'slots'], permissions: ['network'] }
+  });
+  expect(bad({ apiVersion: 4, entry: 'src/panel.ts' }).ok).toBe(true);
 });
 test('standalone agent source', () => {
   const source = readFileSync(new URL('../src/manifest.ts', import.meta.url), 'utf8');

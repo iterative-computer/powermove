@@ -381,6 +381,41 @@ export function mount(env: BuiltinEnv) {
 State survives a hot-reload publish through `hot` (`hot.dispose` / `hot.data`), and
 persists across restarts through `storage`.
 
+### Permissions, the Store and confinement
+
+An extension you make or copy into your profile runs in the app with full
+freedom: every API above, nothing to declare.
+
+An extension installed from the Store runs confined. Its code runs in a
+separate sandboxed process, and each call it makes is checked against the
+`permissions` in its manifest (`"permissions": ["network"]`), which the person
+allows when they install it. When you publish, the Store reads your code and
+tells you which permissions to declare.
+
+- No permission: drawing, `commands`, `themes`, `menus`, `toolbar`,
+  `statusBar`, `panelHeader`, `menuBar`, `tools`, `slots`, `overlays`,
+  `timeline`, `events`, `effects`, `transitions`, `layers`, `storage`,
+  `messages`, `viewer`, the workspace's panel calls (`openPanel`,
+  `closePanel`, `focusPanel`, `togglePanel`, `getLayout`, `notify`,
+  `setTool` for the app's tools and your own), and `host` queries,
+  subscriptions, waveforms and settings.
+- `network`: `net.fetch` and the web's `fetch()`, to public HTTPS hosts only:
+  never `http:`, this Mac, its local network or a link-local address, checked
+  again at every redirect. A response stops at 16 MiB.
+- `clipboard`: `clipboard.readText`, `clipboard.writeText`.
+- `project:write`: undoable edits (`host.edit`, `host.apply`, gestures,
+  `host.select`), `workspace.setLayout`, and `workspace.runCommand` for the
+  app's editing commands (undo, redo, split, duplicate, delete, trims,
+  nudges, keyframes, new layers, selection, arrange) and your own
+  commands. Any other command, another extension's included, needs full
+  access.
+- `full-access`: `fs`, `shell`, `dialogs` and `media.importFiles`. A Store
+  extension that declares it does not run confined: it waits until the
+  person trusts it, then runs like a local one.
+
+Anything else is refused. A Store extension also makes at most 480 surface
+commits and 120 messages a second, and keeps settings values up to 256 KB.
+
 Imports: relative files inside the extension folder, plus `preact`,
 `preact/hooks`, `powermove/hooks`, `powermove/ui` (controls: `Row`, `Section`,
 `NumField`, `SliderField`, `SelectField`, `ToggleField`, `Segmented`, `Menu`,

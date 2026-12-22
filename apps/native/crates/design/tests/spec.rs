@@ -57,7 +57,6 @@ const ROLES: &[(&str, &str)] = &[
     ("settings.picker_ring", "A picker selection ring's width"),
     ("settings.picker_radius", "A picker tile's corner"),
     ("settings.picker_window_radius", "A picker's mini window corner"),
-    ("settings.picker_column", "A picker option's column: every picker is one left-aligned grid"),
     ("settings.credits_meter", "Settings › Account credits meter thickness"),
     ("settings.credits_chart", "Settings › Account daily credits chart height"),
     ("settings.credits_bar", "A day's bar width in the daily credits chart, at most"),
@@ -68,7 +67,6 @@ const ROLES: &[(&str, &str)] = &[
     ("settings.app_icon", "Settings › Agents app mark side"),
     ("settings.app_icon_gap", "Space after a Settings › Agents app mark"),
     ("settings.dark_veil", "Dark Settings sidebar veil over the system material"),
-    ("settings.hover_opacity", "A hovered sidebar row's wash relative to the selection"),
     ("settings.header_weight", "Settings page header weight"),
     ("settings.heading_weight", "Settings group heading and chosen picker label weight"),
     ("settings.group_weight", "Settings sidebar group name weight"),
@@ -146,11 +144,15 @@ const ROLES: &[(&str, &str)] = &[
     ("welcome.field_radius", "The welcome well's and cells' corner"),
     (
         "metrics.agent_attachment",
-        "Square draft attachment thumbnail edge",
+        "A row of the files a reply names",
+    ),
+    (
+        "metrics.agent_preview",
+        "An attachment preview's height, in the composer and beside others in a message",
     ),
     (
         "metrics.agent_attachment_sent",
-        "Square sent attachment thumbnail edge",
+        "The poster of a file a reply names",
     ),
     (
         "colors.timeline_selected",
@@ -475,6 +477,7 @@ const ROLES: &[(&str, &str)] = &[
     ("metrics.symbol_toolbar", "SF Symbol size in toolbar items"),
     ("metrics.symbol_panel", "SF Symbol size in panel headers"),
     ("metrics.symbol_inline", "SF Symbol size inside rows"),
+    ("metrics.status_workspace_symbol", "Compact chevron in the status strip"),
     (
         "metrics.symbol_action",
         "SF Symbol size of a surface's one primary action glyph",
@@ -1155,10 +1158,17 @@ fn neutrals_are_one_ink_over_a_ground() {
         assert!(steps.windows(2).all(|w| w[0] > w[1]), "{steps:?}");
         assert!(steps[3] >= 2., "faint still reads as text");
     }
-    // Dark is warm stone, light is cool paper: the identity v1 established.
-    let hue = |scheme| pm_design::color::to_oklch(Colors::of(scheme).panel).2;
-    assert!((30. ..90.).contains(&hue(Scheme::Dark)));
-    assert!((250. ..300.).contains(&hue(Scheme::Light)));
+    // Dark is deep stone, light is cool paper: the identity v1 established.
+    let panel = |scheme| pm_design::color::to_oklch(Colors::of(scheme).panel);
+    assert!((250. ..300.).contains(&panel(Scheme::Light).2));
+    let dark = Colors::of(Scheme::Dark);
+    for ground in [dark.window, dark.panel, dark.panel_secondary, dark.viewer, dark.floating] {
+        let (_, _, hue) = pm_design::color::to_oklch(ground);
+        assert!((30. ..90.).contains(&hue), "#{ground:06x} left the stone hue ({hue:.0})");
+    }
+    // A panel is one small step above the window: seen, never a jump.
+    let step = panel(Scheme::Dark).0 - pm_design::color::to_oklch(dark.window).0;
+    assert!((0.03..0.05).contains(&step), "{step:.3}");
     assert_eq!(pm_design::color::oklch(1., 0., 0.), 0xffffff);
     assert_eq!(pm_design::color::oklch(0., 0., 0.), 0x000000);
 }

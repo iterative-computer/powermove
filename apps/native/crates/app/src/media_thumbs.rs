@@ -71,8 +71,24 @@ fn agent_cached_file(root: &Path, key: &str) -> Option<PathBuf> {
     (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| root.join(format!("{digest}.png")))
 }
-/// Square, aspect-fill attachment pictures. Project tiles keep their own 16:9 recipe.
-const ATTACHMENT_THUMB_EDGE: usize = 112; // 56pt at 2x.
+/// An attachment's preview keeps its media's shape inside a square this many
+/// pixels a side.
+const PREVIEW_EDGE: u32 = 480;
+
+/// What a preview was made from, for how it is drawn.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PreviewOf {
+    Picture,
+    Video,
+    Audio,
+}
+/// A preview in the attachment cache: its key, file and size in pixels.
+pub struct Preview {
+    pub key: String,
+    pub file: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Reply posters use the same cache as composer attachments, off the UI thread.
 pub(crate) fn reply_preview(path: &Path, video: bool) -> serde_json::Value {
@@ -90,11 +106,10 @@ pub(crate) fn reply_preview(path: &Path, video: bool) -> serde_json::Value {
     {
         facts = json!({"width":width,"height":height});
     }
-    if let Some((key, file)) =
-        make_attachment(&path, video, ffmpeg.as_ref().map(|(p, _)| p.as_path()))
-    {
-        register(&key, file);
-        facts["thumbnail"] = key.into();
+    let of = if video { PreviewOf::Video } else { PreviewOf::Picture };
+    if let Some(preview) = make_attachment(&path, of, ffmpeg.as_ref().map(|(p, _)| p.as_path())) {
+        register(&preview.key, preview.file);
+        facts["thumbnail"] = preview.key.into();
     }
     facts
 }
@@ -117,14 +132,9 @@ fn reply_dimensions(path: &Path, probe: &Path) -> Option<(u64, u64)> {
     Some(if rotation % 180 != 0 { (h, w) } else { (w, h) })
 }
 
-pub fn make_attachment(
-    path: &Path,
-    video: bool,
-    ffmpeg: Option<&Path>,
-) -> Option<(String, PathBuf)> {
-    const EDGE: usize = ATTACHMENT_THUMB_EDGE;
+pub fn make_attachment(path: &Path, of: PreviewOf, ffmpeg: Option<&Path>) -> Option<Preview> {
     let meta = std::fs::metadata(path).ok()?;
-    let mut hash = blake3::Hasher::new_derive_key("powermove attachment thumbnail 1");
+    let mut hash = blake3::Hasher::new_derive_key("powermove attachment preview 2");
     hash.update(path.as_os_str().as_encoded_bytes());
     hash.update(&meta.len().to_le_bytes());
     hash.update(
@@ -136,120 +146,120 @@ pub fn make_attachment(
             .as_nanos()
             .to_le_bytes(),
     );
-    let digest = hash.finalize().to_hex()[..32].to_owned();
-    let key = format!("agent-thumb/{digest}");
-    let root = agent_cache()?;
-    let file = agent_cached_file(&root, &key)?;
-    if file.is_file() {
-        return Some((key, file));
-    }
-    let rgba = if video {
-        let out = std::process::Command::new(ffmpeg?)
-            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
-            .arg(path)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                &format!(
-                    "scale={EDGE}:{EDGE}:force_original_aspect_ratio=increase,crop={EDGE}:{EDGE}"
-                ),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "pipe:1",
-            ])
-            .output()
-            .ok()?;
-        if !out.status.success() || out.stdout.len() != EDGE * EDGE * 4 {
-            return None;
-        }
-        out.stdout
-    } else if let Some((w, h, rgba)) = svg_rgba(path, (EDGE * 2) as u32) {
-        let side = w.min(h);
-        let (ox, oy) = ((w - side) / 2, (h - side) / 2);
-        let mut cropped = Vec::with_capacity(EDGE * EDGE * 4);
-        for y in 0..EDGE {
-            for x in 0..EDGE {
-                let at = ((oy + y * side / EDGE) * w + ox + x * side / EDGE) * 4;
-                cropped.extend_from_slice(&rgba[at..at + 4]);
+    let key = format!("agent-thumb/{}", &hash.finalize().to_hex()[..32]);
+    cached_preview(key, || match of {
+        PreviewOf::Video => video_preview(path, ffmpeg?),
+        PreviewOf::Audio => audio_preview(path),
+        PreviewOf::Picture => {
+            if let Some((w, h, rgba)) = svg_rgba(path, PREVIEW_EDGE) {
+                return image::RgbaImage::from_raw(w as u32, h as u32, rgba);
             }
+            let pool = pm_media::pool::FramePool::new(0);
+            let still = pm_media::image::imageio::read_preview(path, &pool, PREVIEW_EDGE).ok()?;
+            let (w, h) = (still.frame.format.width, still.frame.format.height);
+            let rgba = pm_media::image::imageio::rgba_unit(&still.frame)
+                .ok()?
+                .iter()
+                .map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
+                .collect();
+            image::RgbaImage::from_raw(w as u32, h as u32, rgba)
         }
-        cropped
-    } else {
-        let pool = pm_media::pool::FramePool::new(0);
-        let still = pm_media::image::imageio::read_preview(path, &pool, (EDGE * 4) as u32).ok()?;
-        let (w, h) = (still.frame.format.width, still.frame.format.height);
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let unit = pm_media::image::imageio::rgba_unit(&still.frame).ok()?;
-        let side = w.min(h);
-        let (ox, oy) = ((w - side) / 2, (h - side) / 2);
-        let mut rgba = Vec::with_capacity(EDGE * EDGE * 4);
-        for y in 0..EDGE {
-            for x in 0..EDGE {
-                let at = ((oy + y * side / EDGE) * w + ox + x * side / EDGE) * 4;
-                rgba.extend(
-                    unit[at..at + 4]
-                        .iter()
-                        .map(|v| (v.clamp(0., 1.) * 255.).round() as u8),
-                );
-            }
-        }
-        rgba
-    };
-    save_attachment_thumbnail(&root, &file, &rgba)?;
-    Some((key, file))
+    })
 }
 
 /// Captures already have pixels. Build their preview without staging or decoding
 /// another copy of the full image.
-pub(crate) fn capture_thumbnail(
-    png: &[u8],
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-) -> Option<String> {
-    const EDGE: usize = ATTACHMENT_THUMB_EDGE;
-    let digest = blake3::hash(png).to_hex();
-    let key = format!("agent-thumb/{}", &digest[..32]);
+pub(crate) fn capture_preview(png: &[u8], pixels: &image::RgbaImage) -> Option<Preview> {
+    let key = format!("agent-thumb/{}", &blake3::hash(png).to_hex()[..32]);
+    let preview = cached_preview(key, || {
+        let scale = (f64::from(PREVIEW_EDGE) / f64::from(pixels.width().max(pixels.height()))).min(1.);
+        let side = |length: u32| ((f64::from(length) * scale).round() as u32).max(1);
+        Some(image::imageops::resize(
+            pixels,
+            side(pixels.width()),
+            side(pixels.height()),
+            image::imageops::FilterType::Triangle,
+        ))
+    })?;
+    register(&preview.key, preview.file.clone());
+    Some(preview)
+}
+
+/// The preview kept under `key`, or `make`'s picture kept there now.
+fn cached_preview(key: String, make: impl FnOnce() -> Option<image::RgbaImage>) -> Option<Preview> {
     let root = agent_cache()?;
     let file = agent_cached_file(&root, &key)?;
-    if !file.is_file() {
-        let (width, height) = (width as usize, height as usize);
-        let side = width.min(height);
-        let (ox, oy) = ((width - side) / 2, (height - side) / 2);
-        let mut rgba = Vec::with_capacity(EDGE * EDGE * 4);
-        for y in 0..EDGE {
-            for x in 0..EDGE {
-                let at = ((oy + y * side / EDGE) * width + ox + x * side / EDGE) * 4;
-                rgba.extend_from_slice(&pixels[at..at + 4]);
+    let (width, height) = match image::image_dimensions(&file) {
+        Ok(size) => size,
+        Err(_) => {
+            let picture = make()?;
+            std::fs::create_dir_all(&root).ok()?;
+            let staged = tempfile::NamedTempFile::new_in(&root).ok()?;
+            write_png_sized(staged.path(), &picture, picture.width(), picture.height())?;
+            staged.persist(&file).ok()?;
+            picture.dimensions()
+        }
+    };
+    Some(Preview { key, file, width, height })
+}
+
+/// The most telling of a video's first frames: many open on black.
+fn video_preview(path: &Path, ffmpeg: &Path) -> Option<image::RgbaImage> {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf"])
+        .arg(format!(
+            "thumbnail=24,scale={PREVIEW_EDGE}:{PREVIEW_EDGE}:force_original_aspect_ratio=decrease"
+        ))
+        .args(["-c:v", "png", "-f", "image2pipe", "pipe:1"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png).ok()?.to_rgba8())
+}
+
+/// A sound's waveform, mirrored about its middle, on nothing.
+fn audio_preview(path: &Path) -> Option<image::RgbaImage> {
+    const BARS: usize = 48;
+    const PITCH: u32 = 8;
+    const BAR: u32 = 5;
+    const TALL: u32 = 96;
+    let (envelope, _) = pm_audio::waveform::clip_envelope(
+        path,
+        &[None],
+        pm_media::clip::ClipTiming::Presentation,
+        100.,
+    )
+    .ok()?;
+    if envelope.is_empty() {
+        return None;
+    }
+    let ink = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()).colors.success;
+    let ink = image::Rgba([(ink >> 16) as u8, (ink >> 8) as u8, ink as u8, 255]);
+    let level = |bar: usize| {
+        let from = bar * envelope.len() / BARS;
+        let to = ((bar + 1) * envelope.len() / BARS).clamp(from + 1, envelope.len().max(from + 1));
+        let part = &envelope[from.min(envelope.len() - 1)..to.min(envelope.len())];
+        part.iter().sum::<f32>() / part.len().max(1) as f32
+    };
+    // Against its own loudest bar: a quiet recording still shows its shape.
+    let loudest = (0..BARS).map(level).fold(0.01, f32::max);
+    let mut picture = image::RgbaImage::new(BARS as u32 * PITCH - (PITCH - BAR), TALL);
+    for bar in 0..BARS {
+        let height = ((level(bar) / loudest * TALL as f32) as u32).clamp(BAR, TALL);
+        let top = (TALL - height) / 2;
+        for y in top..top + height {
+            for x in 0..BAR {
+                picture.put_pixel(bar as u32 * PITCH + x, y, ink);
             }
         }
-        save_attachment_thumbnail(&root, &file, &rgba)?;
     }
-    register(&key, file);
-    Some(key)
+    Some(picture)
 }
 
-fn save_attachment_thumbnail(root: &Path, file: &Path, rgba: &[u8]) -> Option<()> {
-    const EDGE: usize = ATTACHMENT_THUMB_EDGE;
-    std::fs::create_dir_all(root).ok()?;
-    let staged = tempfile::NamedTempFile::new_in(&root).ok()?;
-    let writer = std::io::BufWriter::new(staged.reopen().ok()?);
-    let mut encoder = png::Encoder::new(writer, EDGE as u32, EDGE as u32);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(rgba).ok()?;
-    writer.finish().ok()?;
-    staged.persist(file).ok()?;
-    Some(())
-}
-
-/// The cached picture behind a key the panel drew (`thumb/<digest>`).
 /// A picture the host made elsewhere (Settings' project poster) under `key`.
 pub fn register(key: &str, path: PathBuf) {
     if let Ok(mut keys) = registry().lock() {

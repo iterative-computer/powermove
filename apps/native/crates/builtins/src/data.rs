@@ -1498,6 +1498,8 @@ fn media_stamp(facts: &Value) -> u64 {
     // Settings › Project's header: the poster, the path, the open projects.
     facts["settingsHeader"].to_string().hash(&mut hash);
     facts["settingsKeptNotes"].to_string().hash(&mut hash);
+    // Settings › Extensions: the History an extension's page asked for.
+    facts["extensionHistory"].to_string().hash(&mut hash);
     hash.finish()
 }
 

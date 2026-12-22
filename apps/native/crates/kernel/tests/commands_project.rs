@@ -1,4 +1,4 @@
-//! Effects, transitions, compositions, markers, content, masks and paths,
+//! Effects, transitions, compositions, content, masks and paths,
 //! text, media, library and nudges against the old app's semantics.
 
 use pm_kernel::commands::comps::{CompPatch, NewComp};
@@ -10,7 +10,7 @@ use pm_kernel::commands::masks::{MaskPatch, MaskShape};
 use pm_kernel::commands::properties::SetProperty;
 use pm_kernel::{
     Command, CommandError, CompCommand, ContentCommand, DocumentStore, EffectCommand,
-    LibraryCommand, MarkerCommand, MaskCommand, MediaCommand, Origin, PropertyCommand, TextCommand,
+    LibraryCommand, MaskCommand, MediaCommand, Origin, PropertyCommand, TextCommand,
     TransactionError, TransformCommand,
 };
 use pm_model::Map;
@@ -21,7 +21,6 @@ const PROJECT: &str = r##"{
   "w": 200, "h": 100, "fps": 30, "dur": 10, "bg": "#000000", "work": [0, 10],
   "assets": {"a1": {"id": "a1", "kind": "video", "name": "clip.mov", "dur": 8},
              "a2": {"id": "a2", "kind": "video", "name": "other.mov", "dur": 4}},
-  "markers": [{"id": "m1", "t": 5, "name": "Five"}],
   "layers": [
     {"id": "box", "type": "shape", "name": "Box", "from": 0, "dur": 10, "on": true,
      "d": {"shape": "rect", "color": "#ff0000", "w": 40, "h": 40, "radius": 0,
@@ -593,7 +592,7 @@ fn create_duplicate_rename_and_delete_compositions() {
 }
 
 #[test]
-fn scene_parameters_and_markers() {
+fn scene_parameters() {
     let mut s = store();
     run(
         &mut s,
@@ -611,63 +610,6 @@ fn scene_parameters_and_markers() {
     assert_eq!(get(&p, &["label"]).as_str(), Some("speed"));
     assert_eq!(get(&p, &["control"]).as_str(), Some("num"));
     assert_eq!(num(&p, &["value"]), 2.0);
-
-    run(
-        &mut s,
-        MarkerCommand::Add {
-            comp: None,
-            id: "m2".into(),
-            time: 20.0,
-            name: None,
-        },
-    );
-    run(
-        &mut s,
-        MarkerCommand::Add {
-            comp: None,
-            id: "m3".into(),
-            time: 1.0,
-            name: Some("One".into()),
-        },
-    );
-    let ms = get(&root(&s), &["comps", "C1", "markers"]).clone();
-    let names: Vec<&str> = ms
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m.get("name").unwrap().as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        ["One", "Five", "M2"],
-        "sorted; clamped to the end; numbered"
-    );
-    assert_eq!(num(&ms, &["2", "t"]), 10.0);
-    run(
-        &mut s,
-        MarkerCommand::Remove {
-            comp: None,
-            index: 0,
-        },
-    );
-    run(
-        &mut s,
-        MarkerCommand::Move {
-            comp: None,
-            id: "m2".into(),
-            time: 2.0,
-        },
-    );
-    let ms = get(&root(&s), &["comps", "C1", "markers"]).clone();
-    assert_eq!(get(&ms, &["0", "id"]).as_str(), Some("m2"));
-    let e = refused(
-        &mut s,
-        MarkerCommand::Remove {
-            comp: None,
-            index: 9,
-        },
-    );
-    assert_eq!(e.to_string(), "Marker not found");
 }
 
 

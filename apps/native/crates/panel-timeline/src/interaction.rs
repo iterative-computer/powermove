@@ -7,7 +7,7 @@ use pm_kernel::commands::{
     properties::SetProperty,
 };
 use pm_kernel::{
-    Call, Command, CompCommand, HistoryCall, KeyframeCommand, LayerCommand, MarkerCommand,
+    Call, Command, CompCommand, HistoryCall, KeyframeCommand, LayerCommand,
     PropertyCommand, SelectionCall, TimingCommand, WriteBody, new_id,
 };
 use pm_model::Value;
@@ -291,7 +291,7 @@ impl TimelineModel {
                 .adjacent_key(if id.ends_with("prev") { -1 } else { 1 }, time, None)
                 .map_or_else(Plan::default, Plan::seek),
             // The stops After Effects counts as visible: the composition's
-            // ends, the work area's, markers, layer ends and keyframes.
+            // ends, the work area's, layer ends and keyframes.
             // Edges are the composition's ends, layer ends and keyframes;
             // selected events are the selected layers' ends and keyframes.
             "prevVisibleEvent" | "nextVisibleEvent" | "prevEdge" | "nextEdge"
@@ -300,7 +300,6 @@ impl TimelineModel {
                 let mut events = if selected { vec![] } else { vec![0., duration] };
                 if id.ends_with("VisibleEvent") {
                     events.extend(self.index.work);
-                    events.extend(self.index.markers.iter().map(|m| m.time));
                 }
                 for l in &self.index.layers {
                     if selected && !layers.contains(&l.id) {
@@ -685,7 +684,6 @@ impl TimelineModel {
                 ],
                 ..Plan::default()
             },
-            "timeline.addMarker" => self.add_marker(time)?,
             // Toggle Hold Keyframe (After Effects): hold every selected key,
             // or release them when all of them hold.
             "timeline.toggleHold" => {
@@ -711,17 +709,6 @@ impl TimelineModel {
                 Plan::default()
             }
             "timeline.toggleLink" => self.toggle_link(time)?,
-            "timeline.removeMarker" => {
-                if let Some(marker) = self.index.marker_at(time) {
-                    let id = marker
-                        .id
-                        .clone()
-                        .ok_or(ModelError::MissingHost("legacy marker without id"))?;
-                    edit(MarkerCommand::RemoveById { comp: None, id }.into())
-                } else {
-                    Plan::default()
-                }
-            }
             "timeline.revealAll" | "toggleLayerStrips" => {
                 self.reveal_property(
                     if id == "toggleLayerStrips" { 'm' } else { '*' },
@@ -954,25 +941,6 @@ impl TimelineModel {
                         .is_some_and(|n| n.to_value().as_str() == Some("hold"))
             })
         })
-    }
-    pub fn add_marker(&self, time: f64) -> Result<Plan, ModelError> {
-        finite(time)?;
-        let time = frame(time, self.index.fps).clamp(0., self.index.duration);
-        if self.index.marker_at(time).is_some() {
-            return Ok(Plan::default());
-        }
-        Ok(Plan::edit(
-            vec![
-                MarkerCommand::Add {
-                    comp: None,
-                    id: new_id("M"),
-                    time,
-                    name: None,
-                }
-                .into(),
-            ],
-            self.index.revision,
-        ))
     }
     /// Context menu identity is resolved from the current publication, never a cached index.
     pub fn context_keys(&self, hit: &[String]) -> Vec<String> {
@@ -1338,10 +1306,6 @@ pub enum DragKind {
     WorkIn,
     WorkOut,
     WorkMove,
-    /// A placed composition marker dragged along the ruler.
-    Marker {
-        id: String,
-    },
     /// An audio clip's level line: `start` is the gain's place on the fader
     /// law (0 floor, 1 top) when the drag began; the sample's `value_delta`
     /// moves it (a share of the clip's height).
@@ -1632,13 +1596,6 @@ impl Drag {
                     return Err(ModelError::UnknownId(layer.clone()));
                 }
             }
-            DragKind::Marker { id } => {
-                index
-                    .markers
-                    .iter()
-                    .find(|m| m.id.as_deref() == Some(id.as_str()))
-                    .ok_or_else(|| ModelError::UnknownId(id.clone()))?;
-            }
             _ => {}
         }
         let mut anchors = Vec::new();
@@ -1714,20 +1671,9 @@ impl Drag {
                     });
                 }
             }
-            DragKind::Marker { id } => {
-                let marker = index
-                    .markers
-                    .iter()
-                    .find(|m| m.id.as_deref() == Some(id.as_str()))
-                    .unwrap();
-                anchors.push(Anchor {
-                    time: marker.time,
-                    edge: None,
-                });
-            }
             _ => {}
         }
-        // Clips, their edges and markers snap by default in both modes (the
+        // Clips and their edges snap by default in both modes (the
         // magnet: View ▸ Timeline Snapping); Shift inverts it for the moment.
         // Keys keep After Effects' Shift-to-snap.
         let magnet = matches!(
@@ -1736,7 +1682,6 @@ impl Drag {
                 | DragKind::DuplicateLayers { .. }
                 | DragKind::TrimIn { .. }
                 | DragKind::TrimOut { .. }
-                | DragKind::Marker { .. }
         );
         let track_snap = magnet.then_some(!model.track_snap_disabled);
         // Tracks keep clips from starting before 0:00; Layers (After Effects)
@@ -1928,7 +1873,6 @@ impl Drag {
                 _ => "Edit Properties".into(),
             },
             DragKind::WorkMove => "Move Work Area".into(),
-            DragKind::Marker { .. } => "Move Marker".into(),
             // The Mixer names an audio layer's level edit the same.
             DragKind::Gain { .. } => "Gain".into(),
             DragKind::Transition { .. } => "Transition Duration".into(),
@@ -1961,12 +1905,6 @@ impl Drag {
                     })
                     .then_some(target)
             }
-            DragKind::Marker { id } => index
-                .markers
-                .iter()
-                .find(|m| m.id.as_deref() == Some(id.as_str()))
-                .filter(|m| (m.time - target).abs() < 1e-9)
-                .map(|_| target),
             _ => Some(target),
         }
     }
@@ -1988,7 +1926,6 @@ impl Drag {
                 &self.start,
                 self.moving_layers(),
                 self.moving_keys(),
-                self.moving_marker(),
                 is_key,
             ));
         }
@@ -2702,27 +2639,6 @@ impl Drag {
                     .into(),
                 );
             }
-            DragKind::Marker { id } => {
-                let marker = self
-                    .start
-                    .markers
-                    .iter()
-                    .find(|m| m.id.as_deref() == Some(id.as_str()))
-                    .ok_or_else(|| ModelError::UnknownId(id.clone()))?;
-                let time = if self.snap.lock.is_some() {
-                    (marker.time + delta).clamp(0., self.start.duration)
-                } else {
-                    frame(marker.time + delta, self.start.fps).clamp(0., self.start.duration)
-                };
-                out.push(
-                    MarkerCommand::Move {
-                        comp: None,
-                        id: id.clone(),
-                        time,
-                    }
-                    .into(),
-                );
-            }
             DragKind::Gain { layer, start } => {
                 let at = (start + sample.value_delta).clamp(0., 1.);
                 let gain = crate::level::db_gain(crate::level::fader_db(at));
@@ -2786,12 +2702,6 @@ impl Drag {
             | DragKind::StretchKeys { ids, .. }
             | DragKind::TransformKeys { ids, .. } => ids,
             _ => &[],
-        }
-    }
-    fn moving_marker(&self) -> Option<&str> {
-        match &self.kind {
-            DragKind::Marker { id } => Some(id.as_str()),
-            _ => None,
         }
     }
 }
@@ -2858,20 +2768,12 @@ fn snap_targets(
     index: &TimelineIndex,
     moving_layers: &[String],
     moving_keys: &[String],
-    moving_marker: Option<&str>,
     keys: bool,
 ) -> Vec<Target> {
     let mut out: Vec<_> = [0., index.duration, index.work[0], index.work[1]]
         .into_iter()
         .map(Target::at)
         .collect();
-    out.extend(
-        index
-            .markers
-            .iter()
-            .filter(|m| moving_marker.is_none() || m.id.as_deref() != moving_marker)
-            .map(|m| Target::at(m.time)),
-    );
     for l in &index.layers {
         if moving_layers.contains(&l.id) {
             continue;
@@ -2972,8 +2874,7 @@ impl MenuItem {
 }
 #[derive(Clone, Debug)]
 pub enum Context {
-    Ruler { time: f64 },
-    Marker { id: String },
+    Ruler,
     Keys { ids: Vec<String> },
     Track { layer: String, channel: String },
     Layer { id: String },
@@ -3010,22 +2911,6 @@ impl TimelineModel {
             );
         };
         match context {
-            Context::Marker { id } => add(
-                "marker.remove",
-                self.index.markers.iter().any(|m| m.id.as_ref() == Some(id)),
-                false,
-            ),
-            Context::Ruler { time } => {
-                add(
-                    "marker.add",
-                    self.index
-                        .marker_at(frame(*time, self.index.fps).clamp(0., self.index.duration))
-                        .is_none(),
-                    false,
-                );
-                add(MenuItem::SEPARATOR, false, false);
-                work_and_mode(&mut add);
-            }
             Context::Keys { ids } => {
                 let keys = self.context_keys(ids);
                 let editable = !keys.is_empty()
@@ -3125,7 +3010,7 @@ impl TimelineModel {
                     self.graph_display == GraphDisplay::Combined,
                 );
             }
-            Context::Empty => work_and_mode(&mut add),
+            Context::Ruler | Context::Empty => work_and_mode(&mut add),
         }
         items
     }
@@ -3149,24 +3034,6 @@ impl TimelineModel {
             Vec::new()
         };
         Ok(match action {
-            "marker.add" => self.add_marker(if let Context::Ruler { time } = context {
-                *time
-            } else {
-                time
-            })?,
-            "marker.remove" => {
-                if let Context::Marker { id } = context {
-                    edit(
-                        MarkerCommand::RemoveById {
-                            comp: None,
-                            id: id.clone(),
-                        }
-                        .into(),
-                    )
-                } else {
-                    return Err(ModelError::InvalidGesture);
-                }
-            }
             "work.start" => edit(
                 CompCommand::SetWorkArea {
                     comp: None,
@@ -3334,7 +3201,6 @@ pub fn last_frame(from: f64, duration: f64, fps: f64) -> f64 {
 pub fn playhead_targets(index: &TimelineIndex) -> Vec<f64> {
     let mut times = vec![0., last_frame(0., index.duration, index.fps)];
     times.extend(index.work.iter().map(|t| frame(*t, index.fps)));
-    times.extend(index.markers.iter().map(|m| frame(m.time, index.fps)));
     for l in &index.layers {
         if l.duration <= 0. {
             continue;
@@ -3356,8 +3222,6 @@ pub fn playhead_targets(index: &TimelineIndex) -> Vec<f64> {
 /// Menu row titles, shared by every surface that shows the model's menus.
 pub fn menu_label(id: &str) -> &'static str {
     match id {
-        "marker.add" => "Add Marker Here",
-        "marker.remove" => "Remove Marker",
         "work.start" => "Set Work Area Start",
         "work.end" => "Set Work Area End",
         "work.reset" => "Reset Work Area",
@@ -3443,7 +3307,7 @@ impl TimelineModel {
         }
         Ok(plan)
     }
-    /// Snap to actual cut boundaries, keys, markers and the stationary playhead.
+    /// Snap to actual cut boundaries, keys and the stationary playhead.
     pub fn split_time(&self, raw: f64, playhead: f64, radius: f64) -> f64 {
         let rounded = frame(raw, self.index.fps);
         if self.track_snap_disabled {

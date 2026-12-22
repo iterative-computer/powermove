@@ -15,7 +15,8 @@ export function toListing(repo: Repo, extension: Extension, owner: Owner, latest
     name: extension.name, tagline: extension.tagline, category: extension.category as ListingDto['category'],
     iconUrl: extension.iconKey ? `/v1/store/icons/${extension.iconKey}` : null, visibility: repo.visibility,
     latest: latest ? { id: latest.id, version: latest.version, publishedAt: latest.publishedAt.toISOString(), apiVersion: latest.apiVersion, sizeBytes: latest.sizeBytes, yankedAt: latest.yankedAt?.toISOString() ?? null } : null,
-    permissions: extension.permissions,
+    // What installing `latest` grants: that release's own, not another release's.
+    permissions: latest?.permissions ?? [],
     installCount: extension.installCount, forkCount: extension.forkCount, licence: extension.licence, forkedFrom: lineage,
     createdAt: repo.createdAt.toISOString(), updatedAt: repo.updatedAt.toISOString()
   } satisfies ListingDto;

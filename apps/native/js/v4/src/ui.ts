@@ -3,7 +3,7 @@ import { h, type ComponentChildren } from "preact";
 import { useContext, useId, useState } from "preact/hooks";
 import type { SurfaceProps } from "./jsx-runtime";
 import { Label } from "./label";
-import { SegmentedControl } from "./components/index";
+import { SegmentedControl, token } from "./components/index";
 import { ColourWell } from "./components";
 import type { Json, SurfaceEvent } from "./protocol";
 // The v1-3 control math, frozen at the tagged revision: v4 fields parse and
@@ -119,11 +119,47 @@ export function Section(
   props: SurfaceProps & { title: string; action?: ComponentChildren },
 ) {
   const { title, action, children, ...rest } = props;
+  // A quiet section header (the kit's group heading) over its content, the
+  // action trailing on the header's row.
   return h(
     "div",
-    { ...rest, control: "section", role: "group", label: title },
-    h("text", null, title),
-    action,
+    {
+      ...rest,
+      control: "section",
+      role: "group",
+      label: title,
+      style: {
+        display: "flex",
+        flexDirection: "column",
+        gap: token("metrics.gap"),
+        ...rest.style,
+      },
+    },
+    h(
+      "div",
+      {
+        style: {
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: token("metrics.gap"),
+        },
+      },
+      h(
+        "text",
+        {
+          role: "heading",
+          style: {
+            color: token("colors.secondary"),
+            fontSize: token("typography.label"),
+            fontWeight: token("typography.medium_weight"),
+          },
+        },
+        title,
+      ),
+      action,
+    ),
     children,
   );
 }

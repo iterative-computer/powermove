@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "confined.rs"]
+mod confined;
+pub use confined::Confinement;
+
 pub(crate) struct Completion<T> {
     value: Option<Result<T>>,
     waker: Option<Waker>,
@@ -1528,7 +1532,7 @@ impl Live {
                     reserved,
                 }),
                 Err(error) => {
-                    completed.push(json!([id,{"error":error.to_string()}]));
+                    completed.push(json!([id,{"error":crate::plain_error(&error.to_string())}]));
                     retired += 1;
                     released += reserved;
                 }
@@ -1547,7 +1551,7 @@ impl Live {
                         json!({"status":response.status,"url":response.url,"headers":response.headers,"body":request.id})
                     },
                     Ok(_)=>{request.cancel.cancel();request.job.cancel();json!({"error":"Host response quota"})},
-                    Err(error)=>json!({"error":error.to_string()})
+                    Err(error)=>json!({"error":crate::plain_error(&error.to_string())})
                 };completed.push(json!([request.id,data]));false
             }else{true}
         });

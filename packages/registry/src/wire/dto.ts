@@ -29,7 +29,8 @@ export const ReleaseDto = z.object({
   notes: z.string().nullable(), publishedAt: IsoDate, yankedAt: IsoDate.nullable(), basedOnReleaseId: Uuid.nullable(), manifest: ManifestSummaryDto
 });
 export type ReleaseDto = z.infer<typeof ReleaseDto>;
-export const ExtensionDetailDto = ListingDto.extend({ about: z.string().nullable(), releases: z.array(ReleaseDto), moderation: Moderation });
+/** `head`, to the repo's owner only: the commit `main` points at, the parent of its next release (a yank leaves it in place). */
+export const ExtensionDetailDto = ListingDto.extend({ about: z.string().nullable(), releases: z.array(ReleaseDto), moderation: Moderation, head: Sha1.optional() });
 export type ExtensionDetailDto = z.infer<typeof ExtensionDetailDto>;
 export const TreeFileDto = z.object({ path: z.string(), sha: Sha1, size: z.number().int().nonnegative() });
 export type TreeFileDto = z.infer<typeof TreeFileDto>;

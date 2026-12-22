@@ -371,7 +371,7 @@ impl Kit {
     }
 
     /// A non-focusing message using the same surface as an action toast.
-    pub(crate) fn message_toast(
+    pub fn message_toast(
         &self,
         id: &'static str,
         message: impl Into<SharedString>,
@@ -383,11 +383,12 @@ impl Kit {
             .flex()
             .items_center()
             .gap(px(t.space.lg))
-            .p(px(t.space.md))
+            .px(px(t.space.xl))
+            .py(px(t.space.md))
             .bg(rgb(t.colors.floating))
             .text_color(rgb(t.colors.text))
             .text_role(t, Text::Label)
-            .corner(t, t.radius.lg)
+            .corner(t, t.radius.xl)
             .elevated(t, Elevation::Menu)
             .aria_label(message.clone())
             .child(message)

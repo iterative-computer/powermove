@@ -141,6 +141,24 @@ text hit-testing are external host responsibilities.
 | Keep legacy DOM selectors as bounded protocol data, with no native selector interpretation. | N3/N6: preserve intent until the v4 control-id mapping is specified; never infer a workspace edit. |
 | No replacement consumers removed and no shared files edited. | Prune rule, ownership constraint, N4/N6. |
 
+## Where the panel departs from v1.2.0
+
+- A message carries the person's words and what they attached, nothing else. The
+  playhead, selection and panel at the moment of sending are kept with the run
+  (`Asked`), and the agent reads them when it wants to: `pm.project.state()`,
+  `pm.context().asked`.
+- An attachment is drawn as a picture of itself, in its own shape: an image, a
+  clip's frame with its length, a sound's waveform, a PDF's first page. Only a
+  file with no picture shows its name. The same previews stand in the composer,
+  the sent message and the queue (`v4::attachment_card`).
+- Video and sound over 20 MB are attached by path (`sourcePath`) and read where
+  they are. Items dragged from the Project panel name their asset
+  (`promptNote`), so the agent does not import them again.
+- A running turn shows its latest four steps under one line with its time; a
+  finished one folds to that line. A sent message moves to the top and its
+  answer fills the room beneath it.
+- Up in an empty composer brings back the last message sent.
+
 ## Tests
 
 `cargo test -p pm-panel-agentpanel` in `apps/native`.

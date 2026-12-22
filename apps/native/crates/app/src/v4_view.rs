@@ -500,9 +500,9 @@ struct Follow {
     hold: Value,
     anchor_start: bool,
     compact: Option<bool>,
-    /// `metadata.scrollReportWidth`: the scroller's width last reported, in
-    /// whole 10 pt steps, so a panel can fit its controls to its real width.
-    width: Option<u32>,
+    /// `metadata.scrollReportSize`: the scroller's size last reported, in
+    /// whole 10 pt steps, so a panel can fit its content to its real size.
+    size: Option<(u32, u32)>,
     away: bool,
     at_top: bool,
     at_bottom: bool,
@@ -683,6 +683,9 @@ pub struct SurfaceView {
     /// whose height (`natural`) sizes the body's content, so the body has
     /// something to scroll. The viewer and the timeline fit their slot.
     pub(crate) grows: bool,
+    /// An extension's panel: its content sits the panel's inset in from
+    /// the edges, as the built-in panels lay theirs out.
+    pub(crate) inset_body: bool,
     fit: Cell<f32>,
     natural: Rc<Cell<f32>>,
     column_natural: Rc<Cell<f32>>,
@@ -918,6 +921,7 @@ impl SurfaceView {
             header_hidden: false,
             hidden: BTreeSet::new(),
             grows: false,
+            inset_body: false,
             fit: Cell::new(0.),
             natural: Rc::new(Cell::new(0.)),
             column_natural: Rc::new(Cell::new(0.)),
@@ -2041,10 +2045,9 @@ impl SurfaceView {
                     v.popup_width(popup_width, popup_minimum);
                 }
             });
-            if matches!(kind, crate::v4_control::Kind::Push)
-                && let Some(label) = node.props.get("label").and_then(Value::as_str)
-            {
-                control.update(cx, |v, cx| v.retitle(label, cx));
+            if matches!(kind, crate::v4_control::Kind::Push) {
+                let label = pm_surface::kit::accessible_label(&self.publication.surface, node);
+                control.update(cx, |v, cx| v.retitle(&label, cx));
             }
             let options = match &segmented {
                 Some((options, _, _)) => options.clone(),
@@ -2069,11 +2072,13 @@ impl SurfaceView {
             }
             return;
         }
-        let label = node
-            .props
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        // A push button without a `label` is titled with its text.
+        let label = if matches!(kind, crate::v4_control::Kind::Push) {
+            pm_surface::kit::accessible_label(&self.publication.surface, node)
+        } else {
+            node.props.get("label").and_then(Value::as_str).unwrap_or("").to_owned()
+        };
+        let label = label.as_str();
         let placeholder = node
             .props
             .get("metadata")
@@ -2539,7 +2544,10 @@ impl SurfaceView {
                         }
                         // Escape in a composer reaches its panel as the key
                         // (the Agent's shortcuts menu, then its popover).
-                        TextEvent::Key(key @ ("escape" | "backspace")) => {
+                        // Up in an empty one brings the last message back.
+                        TextEvent::Key(key @ ("escape" | "backspace" | "up"))
+                            if !(number && *key == "up") =>
+                        {
                             if this
                                 .publication
                                 .surface
@@ -2547,7 +2555,14 @@ impl SurfaceView {
                                 .is_some_and(|n| n.listeners.contains_key("keydown"))
                             {
                                 let detail = EventDetail {
-                                    key: Some(if *key == "escape" { "Escape" } else { key }.into()),
+                                    key: Some(
+                                        match *key {
+                                            "escape" => "Escape",
+                                            "up" => "ArrowUp",
+                                            key => key,
+                                        }
+                                        .into(),
+                                    ),
                                     ..Default::default()
                                 };
                                 this.send(id, "keydown", detail, cx);
@@ -5727,21 +5742,22 @@ impl SurfaceView {
                     |_, _, _, _| {},
                 ).absolute().inset_0());
             }
-            if metadata.is_some_and(|m| m["scrollReportWidth"] == true) {
+            if metadata.is_some_and(|m| m["scrollReportSize"] == true) {
                 let view = cx.entity().downgrade();
-                let known = self.follow.borrow().get(&id).and_then(|f| f.width);
+                let known = self.follow.borrow().get(&id).and_then(|f| f.size);
                 element = element.child(canvas(
                     move |bounds, _, cx| {
-                        let width = (f32::from(bounds.size.width) / 10.).floor().max(0.) as u32 * 10;
-                        if known != Some(width) {
+                        let step = |side: Pixels| (f32::from(side) / 10.).floor().max(0.) as u32 * 10;
+                        let size = (step(bounds.size.width), step(bounds.size.height));
+                        if known != Some(size) {
                             let view = view.clone();
                             cx.defer(move |cx| {
                                 let _ = view.update(cx, |v, cx| {
                                     let previous = v.follow.borrow_mut().entry(id).or_default()
-                                        .width.replace(width);
-                                    if previous != Some(width) {
+                                        .size.replace(size);
+                                    if previous != Some(size) {
                                         v.send(id, "scroll", EventDetail {
-                                            value: Some(json!({ "width": width })),
+                                            value: Some(json!({ "width": size.0, "height": size.1 })),
                                             ..Default::default()
                                         }, cx);
                                     }
@@ -6739,7 +6755,17 @@ impl SurfaceView {
             let target = rgb(self.table.tokens.colors.selected_fill);
             let panel = self.publication.panel.clone();
             let own = move |drag: &PanelDrag| drag.panel == panel;
-            let own_over = own.clone();
+            // `metadata.dropMedia`: it takes the Project panel's items too.
+            let media = self
+                .publication
+                .surface
+                .node(id)
+                .and_then(|n| n.props.get("metadata"))
+                .is_some_and(|m| m["dropMedia"] == true);
+            let takes = move |drag: &PanelDrag| {
+                own(drag) || media && drag.panel == pm_builtins::PROJECT_PANEL
+            };
+            let own_over = takes.clone();
             let vector_target = node.semantic.as_ref().is_some_and(|s| s.starts_with("vector-animator:"));
             let stack_target = vector_target || node
                 .semantic
@@ -6810,7 +6836,7 @@ impl SurfaceView {
                     }
                 })
                 .on_drop(cx.listener(move |v, drag: &PanelDrag, window, cx| {
-                    if !own(drag) {
+                    if !takes(drag) {
                         return;
                     }
                     cx.stop_propagation();
@@ -6827,6 +6853,11 @@ impl SurfaceView {
                     let detail = EventDetail {
                         y,
                         alt_key: Some(window.modifiers().alt),
+                        drag: media.then(|| DragData {
+                            types: vec![MEDIA_ITEMS.into()],
+                            data: Default::default(),
+                            effect: DragEffect::Copy,
+                        }),
                         ..Default::default()
                     };
                     v.send(id, "dragover", detail.clone(), cx);
@@ -7917,6 +7948,9 @@ impl SurfaceView {
         }
     }
 }
+/// The drag type of the Project panel's items over a `dropMedia` target. What
+/// they are stays with that panel (`Runtime::project_dropped`).
+const MEDIA_ITEMS: &str = "app.powermove.media";
 /// A file drop as the panel's JS reads it (`public.file-url`, as on AppKit).
 fn file_drop(paths: &[std::path::PathBuf], alt: bool) -> EventDetail {
     const FILES: &str = "public.file-url";
@@ -8076,7 +8110,30 @@ impl Render for SurfaceView {
             .text_color(rgb(t.colors.text))
             .text_size(px(t.typography.body))
             .font_family(pm_design::TEXT_FONT)
-            .child(self.element(0, window, cx, self.prepared.header))
+            .child({
+                let body = self.element(0, window, cx, self.prepared.header);
+                if self.inset_body {
+                    // Taller than the dock gives it, it scrolls rather than
+                    // cutting its last rows off.
+                    let inset = px(self.table.tokens.metrics.inset);
+                    div()
+                        .id("v4-extension-body")
+                        .debug_selector(|| "v4-extension-body".into())
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .when(!self.grows, |d| d.flex_1().min_h(px(0.)))
+                        .overflow_y_scroll()
+                        .px(inset)
+                        .pb(inset)
+                        // Its own height, at least the panel's: never shrunk
+                        // to fit, so what is taller overflows into the scroll.
+                        .child(div().flex().flex_col().flex_none().min_h_full().child(body))
+                        .into_any_element()
+                } else {
+                    body
+                }
+            })
             .child(Self::tracking(cx, self.origin.clone()))
             .children(self.colour.as_ref().map(|(id, picker, _)| {
                 let bounds = self.anchors.borrow().get(id).copied().unwrap_or_default();
@@ -9023,7 +9080,9 @@ impl SurfaceView {
         let tokens = &self.table.tokens;
         let minimum = tokens.agent_panel_minimum_height();
         if self.prepared.semantics.contains_key("agent-composer") {
-            minimum.max(self.agent_composer_height.get() + tokens.metrics.header + tokens.metrics.text_padding)
+            // Docked, the thread's row stands under the dock's tab row.
+            let row = if self.has_header() { 0. } else { tokens.metrics.control };
+            minimum.max(self.agent_composer_height.get() + tokens.metrics.header + row + tokens.metrics.text_padding)
         } else {
             minimum
         }

@@ -630,7 +630,6 @@ fn e10_layered_composition_and_project_check() -> Result<(), String> {
         await pm.properties.set(badge, "opacity", 90);
         await pm.effects.add(badge, "blur", { amount: 4 });
         const title = await pm.text.add("Layered Title", { start: 0, duration: 10, size: 48 });
-        await pm.markers.add(2.0, "TitleIn");
         const check = await pm.project.check();
         return { badge, title, check };
         "#,

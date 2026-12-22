@@ -20,3 +20,5 @@ export async function uploadTree(data:Data,env:CloudflareBindings,actor:Awaited<
   return {snap,commitSha,parts};
 }
 export function publishRequest(data:Data,env:CloudflareBindings,actor:Awaited<ReturnType<typeof publisher>>,slug:string,commitSha:string,options:Record<string,unknown>={},beforeCommit?:()=>Promise<void>){return createApp({data:()=>data,beforeCommit}).request(`/v1/repos/${actor.publisher.handle}/${slug}/releases`,{method:'PUT',headers:{...actor.headers,'Content-Type':'application/json'},body:JSON.stringify({version:'1.0.0',commitSha,listing:{name:'Demo',tagline:'Example',category:'tools'},waivers:[],...options})},env);}
+/** An apiVersion 4 surface extension: a TSX entry and the given source. */
+export function v4Files(slug='panel',version='1.0.0',source='export default {}\n',permissions?:ExtensionPermission[]):SnapshotInput[]{return [{path:'manifest.json',bytes:enc.encode(JSON.stringify({id:slug,name:'Panel',version,apiVersion:4,entry:'index.tsx',description:'A v4 extension',contributes:['panels'],...(permissions?{permissions}:{})}))},{path:'index.tsx',bytes:enc.encode(source)}];}

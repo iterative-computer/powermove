@@ -65,4 +65,24 @@ describe('git objects', () => {
     expect(() => encodeCommit({ ...commit, author: { ...identity, name: 'Bad\nName' } })).toThrow(GitCodecError);
     expect(() => parseCommit(enc.encode(`tree ${sha}\nunknown value\n\nmessage`))).toThrow(GitCodecError);
   });
+
+  test('loose headers are exact: no BOM, whitespace or leading zeros', async () => {
+    const deflate = async (text: string) => {
+      const stream = new CompressionStream('deflate');
+      const writer = stream.writable.getWriter();
+      await writer.write(enc.encode(text));
+      await writer.close();
+      return new Uint8Array(await new Response(stream.readable).arrayBuffer());
+    };
+    expect((await decodeLoose(await deflate('blob 2\0hi'), 64)).type).toBe('blob');
+    for (const bad of ['\ufeffblob 2\0hi', 'blob  2\0hi', ' blob 2\0hi', 'blob 02\0hi', 'blob 2 \0hi', 'blob\t2\0hi', 'blob 2\n\0hi']) {
+      await expect(decodeLoose(await deflate(bad), 64)).rejects.toMatchObject({ code: 'bad_header' });
+    }
+  });
+
+  test('an inflate meter counts bytes of objects that fail too', async () => {
+    const meter = { bytes: 0 };
+    await expect(decodeLoose(await encodeLoose('blob', new Uint8Array(1000)), 100, meter)).rejects.toMatchObject({ code: 'too_large' });
+    expect(meter.bytes).toBeGreaterThan(100);
+  });
 });

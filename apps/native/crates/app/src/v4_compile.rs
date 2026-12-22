@@ -1337,6 +1337,24 @@ fn compile(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| SharedString::from(s.to_owned()));
+    // Words written around values (`Marked {count} clips`) arrive as one
+    // text node per piece: a text whose pieces are all plain words is one
+    // run, drawn as React draws it, never a line per piece.
+    let run: Option<String> = (node.r#type == "text" && !node.children.is_empty())
+        .then(|| {
+            node.children
+                .iter()
+                .map(|child| {
+                    surface
+                        .node(*child)
+                        .filter(|c| c.r#type == "text" && c.props.is_empty() && c.children.is_empty())
+                        .map(|c| c.text.as_str())
+                })
+                .collect::<Option<Vec<&str>>>()
+        })
+        .flatten()
+        .map(|pieces| format!("{}{}", node.text, pieces.concat()));
+    let words = run.as_deref().unwrap_or(&node.text);
     let symbol_leads = node.r#type == "text"
         && symbol.is_some()
         && (!node.text.is_empty() || !node.children.is_empty());
@@ -1549,7 +1567,11 @@ fn compile(
             .and_then(|w| Some((w.first()?.as_u64()? as usize, w.get(1)?.as_u64()? as usize))),
         id: node.id,
         parent: node.parent,
-        children: node.children.clone(),
+        children: if run.is_some() {
+            Vec::new()
+        } else {
+            node.children.clone()
+        },
         component,
         style: compiled.sheet,
         hidden,
@@ -1569,12 +1591,12 @@ fn compile(
             .and_then(|edge| table.color(&serde_json::json!({ "token": edge }))),
         scroll_x: compiled.scroll_x,
         semantic: header_id.map(|s| SharedString::from(s.to_owned())),
-        text: if !node.text.is_empty() {
+        text: if !words.is_empty() {
             // The mod's words (`pm.chrome.strings`); a conversation keeps its own.
             Some(if spec.keep_words {
-                node.text.clone().into()
+                words.to_owned().into()
             } else {
-                pm_shell::strings::apply(&node.text).into_owned().into()
+                pm_shell::strings::apply(words).into_owned().into()
             })
         } else if component == Some(Component::PopUpButton) {
             popup_title(node)
@@ -2070,6 +2092,9 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "minWidth" => e = with(e, len, |e, v| e.min_w(Length::from(v))),
             "maxHeight" => e = with(e, len, |e, v| e.max_h(Length::from(v))),
             "maxWidth" => e = with(e, len, |e, v| e.max_w(Length::from(v))),
+            "aspectRatio" => {
+                e.style().aspect_ratio = n.filter(|n| n.is_finite() && *n > 0.);
+            }
             "flexGrow" => {
                 if let Some(n) = n.filter(|n| *n > 0.) {
                     // Spare room in proportion to the factor (a Changes

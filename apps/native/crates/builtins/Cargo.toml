@@ -46,6 +46,9 @@ pm-audio = { path = "../../../../engine/crates/pm-audio" }
 pm-media = { path = "../../../../engine/crates/pm-media" }
 roxmltree = "0.21"
 
+[dev-dependencies]
+pm-store-host = { path = "../store-host" }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 
 [[test]]

@@ -1,9 +1,9 @@
 //! A panel the run built or fixed: it opens, and every control the prompt
 //! names is exercised by its own probe (select, seek, click, type) and has
 //! the effect it should. Each probe's effect is judged against the state just
-//! before its steps (project, markers, playhead and frames), so whatever the
+//! before its steps (project, playhead and frames), so whatever the
 //! run or an earlier probe left behind cannot stand in for what this control
-//! does. Rows pair what belongs together (a marker and its time, a layer and
+//! does. Rows pair what belongs together (a layer and its start time, a layer and
 //! its note): a row must show its own pair, not a neighbour's. The runner
 //! executes the probes through the host's panel tools; this grader only reads
 //! what was observed.

@@ -623,7 +623,6 @@ impl WelcomeView {
                                     .text_color(rgb(c.text))
                                     .hover_style(|s| s.bg(rgba(alpha(c.text, ink().wash))))
                             })
-                            .cursor_pointer()
                             .child(lead)
                             .child(chip.label)
                             .on_click(cx.listener(move |v, _, _, cx| v.act(&act, cx)))
@@ -989,7 +988,6 @@ impl WelcomeView {
                     .aria_label(label.clone())
                     .aria_selected(active)
                     .tab_index(0)
-                    .cursor_pointer()
                     .min_w(px(72.))
                     .h(px(26.))
                     .px(px(14.))
@@ -1574,7 +1572,7 @@ impl WelcomeView {
                 .when(open == Some(id), |d| d.bg(rgba(alpha(c.text, ink().well))))
                 .hover_style(|s| s.bg(rgba(alpha(c.text, ink().well))))
                 .when(!sent, |d| {
-                    d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                    d.on_click(cx.listener(move |v, _, _, cx| {
                         v.composer_menu =
                             if v.composer_menu == Some(id) { None } else { Some(id) };
                         cx.notify();
@@ -1670,8 +1668,7 @@ impl WelcomeView {
                 window,
             ))
             .when(ready, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(|v, _, _, cx| v.act("send", cx)))
+                d.on_click(cx.listener(|v, _, _, cx| v.act("send", cx)))
             });
         let add = div()
             .flex_none()
@@ -1740,7 +1737,6 @@ impl WelcomeView {
                         .flex()
                         .items_center()
                         .hover_style(|s| s.bg(rgba(alpha(c.text, ink().well))))
-                        .cursor_pointer()
                         .children(mark)
                         .child(
                             div()
@@ -2072,7 +2068,6 @@ impl WelcomeView {
             .border(px(0.5))
             .border_color(hsla(0., 0., 1., 0.18))
             .hover_style(|s| s.bg(rgba(alpha(c.panel, 0.96))))
-            .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()

@@ -1,0 +1,23 @@
+{
+  "$comment": "apiVersion 3 (and older) Store API calls that need a permission. `methods` are the native methods the compat runtime gates, by the permission each needs: pm-compat-runner `store_method_policy` registers them from here. Extension code reaches each method by the member of the same name (`ctx.project.apply` is `project.apply`) or by an alias store-api.js routes to it (`transport.play` reaches `project.play`); `fetch` is the global fetch the sandbox forwards. The Store's publish scan (`scan.ts`) reads the members and aliases.",
+  "methods": {
+    "project:write": [
+      "project.apply",
+      "project.select",
+      "project.setTime",
+      "project.play",
+      "project.pause",
+      "project.undo",
+      "project.redo",
+      "transport.step"
+    ],
+    "network": ["fetch"],
+    "clipboard": ["ui.copy"]
+  },
+  "aliases": {
+    "transport.setTime": "project.setTime",
+    "transport.play": "project.play",
+    "transport.pause": "project.pause",
+    "transport.toggle": "project.play"
+  }
+}

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Category, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
+import { Category, ClientApi, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
 import { CompareDto, ExtensionDetailDto, InstallDto, ListingDto, MeDto, PublisherDto, ReleaseDto, SessionDto, TreeDto } from './dto';
 
 const Empty = z.object({});
@@ -8,6 +8,7 @@ const NoContent = z.void();
 const Coordinate = z.object({ handle: Handle, slug: Slug });
 const ReleaseCoordinate = Coordinate.extend({ version: Version });
 const ReleaseId = z.object({ releaseId: Uuid });
+const Api = z.object({ api: ClientApi });
 function Req<P extends z.ZodType = typeof Empty, Q extends z.ZodType = typeof Empty, B extends z.ZodType = typeof Empty>(params?: P, query?: Q, body?: B) {
   return z.object({ params: (params ?? Empty) as P, query: (query ?? Empty) as Q, body: (body ?? Empty) as B });
 }
@@ -35,16 +36,16 @@ export const Me = {
   SetHandle: { Req: Req(Empty, Empty, z.object({ handle: Handle })), Res: z.object({ publisher: PublisherDto }) },
   Settings: { Req: Req(Empty, Empty, z.object({ rememberInstalls: z.boolean().optional() })), Res: z.object({ settings: z.object({ rememberInstalls: z.boolean() }) }) },
   Delete: { Req: Req(), Res: NoContent },
-  Repos: { Req: Req(), Res: repoList }
+  Repos: { Req: Req(Empty, Api), Res: repoList }
 } as const;
 export const Objects = {
   Missing: { Req: Req(Empty, Empty, z.object({ shas: z.array(Sha1).max(1000), repoId: Uuid.optional(), originReleaseId: Uuid.optional(), basedOnReleaseId: Uuid.optional() })), Res: z.object({ missing: z.array(Sha1) }) },
   Upload: { Req: Req(Empty, Empty, z.instanceof(FormData)), Res: z.object({ stored: z.array(Sha1), present: z.array(Sha1), rejected: z.array(z.object({ sha: Sha1, code: z.enum(['hash_mismatch', 'bad_object', 'too_large', 'object_conflict']) })) }) }
 } as const;
 export const Store = {
-  Browse: { Req: Req(), Res: z.object({ sections: z.array(z.object({ id: z.union([z.enum(['featured', 'picks', 'new']), Category]), title: z.string(), items: z.array(ListingDto) })) }) },
-  Extensions: { Req: Req(Empty, z.object({ category: Category.optional(), q: z.string().optional(), sort: z.enum(['new', 'installs', 'name']).optional(), cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(50).optional() })), Res: z.object({ items: z.array(ListingDto), nextCursor: z.string().nullable() }) },
-  Detail: { Req: Req(Coordinate), Res: ExtensionDetailDto },
+  Browse: { Req: Req(Empty, Api), Res: z.object({ sections: z.array(z.object({ id: z.union([z.enum(['featured', 'picks', 'new']), Category]), title: z.string(), items: z.array(ListingDto) })) }) },
+  Extensions: { Req: Req(Empty, Api.extend({ category: Category.optional(), q: z.string().optional(), sort: z.enum(['new', 'installs', 'name']).optional(), cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(50).optional() })), Res: z.object({ items: z.array(ListingDto), nextCursor: z.string().nullable() }) },
+  Detail: { Req: Req(Coordinate, Api), Res: ExtensionDetailDto },
   Release: { Req: Req(ReleaseCoordinate), Res: ReleaseDto },
   Tree: { Req: Req(ReleaseCoordinate), Res: TreeDto },
   Tar: { Req: Req(ReleaseCoordinate), Res: z.instanceof(Uint8Array) },
@@ -52,15 +53,28 @@ export const Store = {
   ReleaseById: { Req: Req(ReleaseId), Res: releaseWithCoordinate },
   TreeById: { Req: Req(ReleaseId), Res: TreeDto },
   TarById: { Req: Req(ReleaseId), Res: z.instanceof(Uint8Array) },
+  /**
+   * Every git object of a release, `application/x-powermove-objects`: one frame per object, a 20-byte raw SHA-1,
+   * a u32 big-endian length, then that many bytes of the loose object as stored (zlib of "type size\0body").
+   * The commit comes first, then trees, then blobs. Headers: `X-Commit-Sha`, `X-Tree-Sha`.
+   */
+  ObjectsById: { Req: Req(ReleaseId), Res: z.instanceof(Uint8Array) },
   Compare: { Req: Req(Empty, z.object({ base: Uuid, head: Uuid })), Res: CompareDto },
-  Versions: { Req: Req(Empty, Empty, z.object({ items: z.array(z.object({ repoId: Uuid, releaseId: Uuid })).max(200) })), Res: z.object({ items: z.array(z.object({ repoId: Uuid, state: z.enum(['ok', 'hidden', 'removed', 'tombstoned']), ownerPublisherId: Uuid.nullable(), current: z.object({ yanked: z.boolean() }), latest: z.object({ releaseId: Uuid, version: Version, treeSha: Sha1, tarSha256: z.string().regex(/^[a-f0-9]{64}$/), apiVersion: z.number().int().positive() }).nullable(), handle: Handle.nullable(), slug: Slug.nullable() })) }) },
+  Versions: { Req: Req(Empty, Api, z.object({ items: z.array(z.object({ repoId: Uuid, releaseId: Uuid })).max(200) })), Res: z.object({ items: z.array(z.object({ repoId: Uuid, state: z.enum(['ok', 'hidden', 'removed', 'tombstoned']), ownerPublisherId: Uuid.nullable(), current: z.object({ yanked: z.boolean() }), latest: z.object({ releaseId: Uuid, version: Version, treeSha: Sha1, tarSha256: z.string().regex(/^[a-f0-9]{64}$/), apiVersion: z.number().int().positive() }).nullable(), handle: Handle.nullable(), slug: Slug.nullable() })) }) },
   Icon: { Req: Req(z.object({ key: z.string() })), Res: z.instanceof(Uint8Array) },
   Report: { Req: Req(Coordinate, Empty, z.object({ reason: z.string().max(1000) })), Res: NoContent }
 } as const;
+/**
+ * What an install report did: `changed` when it added the account's install (Add) or removed it (Delete), false when it
+ * moved the install to another release, the account doesn't remember installs, or there was nothing to remove;
+ * `installCount` is then the extension's count. An app is held to its `api`: it can't add a release it can't run,
+ * nor move or remove an install of one (an install it isn't listed).
+ */
+const InstallReport = z.object({ changed: z.boolean(), installCount: z.number().int().nonnegative() });
 export const Installs = {
-  List: { Req: Req(), Res: z.object({ items: z.array(InstallDto) }) },
-  Add: { Req: Req(Empty, Empty, z.object({ repoId: Uuid, releaseId: Uuid })), Res: NoContent },
-  Delete: { Req: Req(z.object({ repoId: Uuid })), Res: NoContent }
+  List: { Req: Req(Empty, Api), Res: z.object({ items: z.array(InstallDto) }) },
+  Add: { Req: Req(Empty, Api, z.object({ repoId: Uuid, releaseId: Uuid })), Res: InstallReport },
+  Delete: { Req: Req(z.object({ repoId: Uuid }), Api), Res: InstallReport }
 } as const;
 export const Publish = {
   PutRelease: { Req: Req(Coordinate, Empty, z.object({ version: Version, commitSha: Sha1, notes: z.string().max(4000).optional(), listing: listingInput, visibility: Visibility.optional(), iconPng, originReleaseId: Uuid.optional(), basedOnReleaseId: Uuid.optional(), waivers: z.array(z.object({ path: z.string(), line: z.number().int().positive(), reason: z.string().min(3).max(200) })) })), Res: z.object({ repo: ListingDto, release: ReleaseDto }) },

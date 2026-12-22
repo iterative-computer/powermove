@@ -536,10 +536,10 @@ fn layer_navigation_uses_authored_in_and_exclusive_out() {
 #[test]
 fn visible_event_navigation_includes_strip_edges_and_real_keys() {
     let (_a, mut c) = client();
-    // The marker at 4 s is a stop, as are the work area's ends (1 s, 9 s).
+    // Legacy markers are ignored. The work area and layer edges remain stops.
     assert_eq!(
         command(&mut c, "nextVisibleEvent", 3.1),
-        vec![HostEffect::Seek(4.)]
+        vec![HostEffect::Seek(5.)]
     );
     assert_eq!(
         command(&mut c, "nextVisibleEvent", 4.),
@@ -658,7 +658,6 @@ fn unknown_agent_commands_and_ids_are_errors() {
             .is_err()
     );
     assert!(m.select_layer("gone", mods()).is_err());
-    assert!(m.add_marker(f64::NAN).is_err());
 }
 #[test]
 fn ruler_scrub_keeps_exact_subframe_time_and_is_lazy() {
@@ -679,118 +678,11 @@ fn ruler_scrub_keeps_exact_subframe_time_and_is_lazy() {
 fn scrub_shift_changes_mid_gesture_do_not_catch_already_passed_targets() {
     let m = model(fixture());
     let mut scrub = Scrub::begin(m.index, 0.).unwrap();
-    scrub.update(4.02, false, 0.1).unwrap();
-    assert_eq!(scrub.modifiers(true, 0.1).unwrap(), HostEffect::Seek(4.02));
+    scrub.update(3.02, false, 0.1).unwrap();
+    assert_eq!(scrub.modifiers(true, 0.1).unwrap(), HostEffect::Seek(3.02));
     assert!(scrub.targets_loaded());
     assert_eq!(scrub.update(5.01, true, 0.1).unwrap(), HostEffect::Seek(5.));
     assert_eq!(scrub.modifiers(false, 0.1).unwrap(), HostEffect::Seek(5.01));
-}
-#[test]
-fn marker_add_snaps_to_frame_and_refuses_duplicate_frame() {
-    let (_a, mut c) = client();
-    let p = c.model.add_marker(2.012).unwrap();
-    run(&mut c, p);
-    assert_eq!(c.model.index.markers.len(), 2);
-    let p = c.model.add_marker(2.013).unwrap();
-    assert!(p.calls.is_empty());
-    undo(&mut c);
-    assert_eq!(c.model.index.markers.len(), 1);
-}
-#[test]
-fn marker_menu_resolves_id_after_reordering() {
-    let (_a, mut c) = client();
-    let ctx = Context::Marker {
-        id: "marker".into(),
-    };
-    let p = c.model.add_marker(1.).unwrap();
-    run(&mut c, p);
-    let p = c.model.menu_action(&ctx, "marker.remove", 0.).unwrap();
-    run(&mut c, p);
-    assert!(
-        c.model
-            .index
-            .markers
-            .iter()
-            .all(|m| m.id.as_deref() != Some("marker"))
-    );
-}
-#[test]
-fn marker_drag_moves_clamps_snaps_and_supports_undo_and_cancel() {
-    let (_a, mut c) = client();
-    // Snapping off: Shift turns it on for the moment.
-    c.model.track_snap_disabled = true;
-    let marker_time = |c: &TimelineClient| {
-        c.model
-            .index
-            .markers
-            .iter()
-            .find(|m| m.id.as_deref() == Some("marker"))
-            .unwrap()
-            .time
-    };
-    assert_eq!(marker_time(&c), 4.);
-
-    // Unknown marker id is rejected.
-    assert!(block_on(c.begin_drag(DragKind::Marker { id: "missing".into() })).is_err());
-
-    // Live drag moves, clamps to [0, duration], and commits as one undo step.
-    block_on(c.begin_drag(DragKind::Marker {
-        id: "marker".into(),
-    }))
-    .unwrap();
-    for (delta, expected) in [(-10., 0.), (20., 10.), (1.5, 5.5)] {
-        block_on(c.drag(DragSample {
-            time_delta: delta,
-            ..Default::default()
-        }))
-        .unwrap();
-        assert!((marker_time(&c) - expected).abs() < 1e-6);
-    }
-    block_on(c.finish_drag(true)).unwrap();
-    assert!((marker_time(&c) - 5.5).abs() < 1e-6);
-    assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
-    undo(&mut c);
-    assert!((marker_time(&c) - 4.).abs() < 1e-6);
-
-    // Shift-snap latches on crossing the playhead and does not latch to its own start time.
-    block_on(c.begin_drag(DragKind::Marker {
-        id: "marker".into(),
-    }))
-    .unwrap();
-    block_on(c.drag(DragSample {
-        time_delta: 0.35,
-        playhead: 4.3,
-        modifiers: Modifiers {
-            shift: true,
-            ..Default::default()
-        },
-        acquire_tolerance: 0.15,
-        release_tolerance: 0.15,
-        ..Default::default()
-    }))
-    .unwrap();
-    assert!((marker_time(&c) - 4.3).abs() < 1e-6);
-    // Crossing back past its own original time (4.0) does not snap back to 4.0.
-    block_on(c.drag(DragSample {
-        time_delta: -0.05,
-        playhead: 4.3,
-        modifiers: Modifiers {
-            shift: true,
-            ..Default::default()
-        },
-        acquire_tolerance: 0.15,
-        release_tolerance: 0.15,
-        ..Default::default()
-    }))
-    .unwrap();
-    assert!(
-        (marker_time(&c) - 4.).abs() > 0.01,
-        "marker snapped to its own start time: {}",
-        marker_time(&c)
-    );
-    // Cancel restores the original time without adding an undo step.
-    block_on(c.finish_drag(false)).unwrap();
-    assert!((marker_time(&c) - 4.).abs() < 1e-6);
 }
 #[test]
 fn work_area_keeps_at_least_one_frame() {
@@ -2623,7 +2515,6 @@ fn playhead_targets_match_twenty_tag_frame_boundary_cases() {
         let map = value.as_object_mut().unwrap();
         map.insert("fps", input.get("fps").unwrap().clone());
         map.insert("work", input.get("work").unwrap().clone());
-        map.insert("markers", input.get("markers").unwrap().clone());
         let layers = input
             .get("layers")
             .unwrap()
@@ -2663,7 +2554,15 @@ fn playhead_targets_match_twenty_tag_frame_boundary_cases() {
         map.insert("layers", Value::Array(layers));
         let m = model(value);
         let actual = playhead_targets(&m.index);
-        let want = case.get("expected").unwrap().as_array().unwrap();
+        // The tagged editor also stopped on the 2.01 s marker, rounded to 2 s.
+        let want: Vec<_> = case
+            .get("expected")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v.as_f64() != Some(2.))
+            .collect();
         assert_eq!(actual.len(), want.len());
         for (a, b) in actual.iter().zip(want) {
             assert!((a - b.as_f64().unwrap()).abs() < 1e-9);
@@ -3739,7 +3638,7 @@ fn electron_snap_gesture_target_matrix_at_multiple_zooms() {
                 2.
             };
             let (acquire, release) = snap::tolerances(keys, pps);
-            for target in [0., 20., 6., 18., 12., 8., 10., 14.] {
+            for target in [0., 20., 6., 18., 8., 10., 14.] {
                 for inside in [true, false] {
                     let mut drag = Drag::begin(&m, kind.clone()).unwrap();
                     let direction = if target < anchor { -1. } else { 1. };
@@ -3882,6 +3781,7 @@ fn electron_multi_key_rigid_snap_and_modifier_release() {
             },
             acquire_tolerance: acquire,
             release_tolerance: release,
+            playhead: 4.,
             ..sample(3. - acquire / 2.)
         })
         .unwrap();
@@ -3896,6 +3796,7 @@ fn electron_multi_key_rigid_snap_and_modifier_release() {
         drag.commands(DragSample {
             acquire_tolerance: acquire,
             release_tolerance: release,
+            playhead: 4.,
             ..sample(3.)
         })
         .unwrap();
@@ -3908,11 +3809,11 @@ fn electron_scrub_has_no_attraction_before_crossing_or_beyond_pixel_radius() {
     let m = model(fixture());
     for pps in [40., 100., 400.] {
         let radius = snap::tolerances(false, pps).1;
-        let mut scrub = Scrub::begin(m.index.clone(), 3.).unwrap();
-        scrub.update(4. - 0.001, true, radius).unwrap();
+        let mut scrub = Scrub::begin(m.index.clone(), 8.).unwrap();
+        scrub.update(9. - 0.001, true, radius).unwrap();
         assert_eq!(scrub.snap_target(), None);
-        scrub.update(4. + radius + 0.001, true, radius).unwrap();
-        assert_ne!(scrub.snap_target(), Some(4.));
+        scrub.update(9. + radius + 0.001, true, radius).unwrap();
+        assert_ne!(scrub.snap_target(), Some(9.));
     }
 }
 
@@ -4096,18 +3997,14 @@ fn keyframe_menu_names_what_it_acts_on_and_checks_the_keys_ease() {
     // Only one of the two has Glide: no ease is checked.
     assert!(c.model.menu(&two).iter().all(|i| !i.checked));
 }
-/// The ruler's menu (v1 onCtx): Add Marker Here, a separator, the work
-/// area's three, a separator, then the switch naming the timeline it goes to.
 #[test]
-fn ruler_menu_groups_marker_work_area_and_the_switch() {
+fn ruler_menu_groups_work_area_and_the_switch() {
     let m = model(fixture());
-    let menu = m.menu(&Context::Ruler { time: 2. });
+    let menu = m.menu(&Context::Ruler);
     let labels: Vec<&str> = menu.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(
         labels,
         [
-            "Add Marker Here",
-            "",
             "Set Work Area Start",
             "Set Work Area End",
             "Reset Work Area",
@@ -4115,7 +4012,7 @@ fn ruler_menu_groups_marker_work_area_and_the_switch() {
             "Switch to Track Timeline",
         ]
     );
-    assert_eq!(menu[1].id, MenuItem::SEPARATOR);
+    assert_eq!(menu[3].id, MenuItem::SEPARATOR);
 }
 
 /// PM-476: the timeline's view write lands even when another write moved the
@@ -5310,10 +5207,12 @@ fn g6_split_keys_and_snapping() {
     command(&mut c, "deselect", 0.);
     assert_eq!(c.model.edit_tool, EditTool::Selection);
     assert!(resolve_key(&KeyInput { key: "c", modifiers: mods(), repeat: false, in_field: true }).is_none());
-    assert_eq!(c.model.split_time(3.97, 8., 0.05), 4.);
+    // The legacy marker at 4 s is ignored, while the layer edge at 5 s snaps.
+    assert_eq!(c.model.split_time(3.97, 8., 0.05), 119. / 30.);
+    assert_eq!(c.model.split_time(4.97, 8., 0.05), 5.);
     let mut m = c.model.clone();
     m.track_snap_disabled = true;
-    assert_eq!(m.split_time(3.97, 8., 0.05), 119. / 30.);
+    assert_eq!(m.split_time(4.97, 8., 0.05), 149. / 30.);
 }
 
 #[test]

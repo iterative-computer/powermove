@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { fileURLToPath } from "node:url";
 import { createRoot, type Commit, type SnapshotNode } from "../../src/index";
 import type { SurfaceRoot } from "../../src/renderer";
-import { SettingsPanel } from "./index";
+import { SettingsPanel, versionMeta } from "./index";
 import { fixture, extension, bindings } from "./fixtures";
 import type {
   Publication,
@@ -185,14 +185,20 @@ test("Project: the composition, the colour depth and the export defaults of the 
   );
 });
 
-const extensionsPage = (counts: [number, number, number], ...rest: string[]) =>
+// The status filter reads its names alone (the list shows what is there),
+// and only while something is installed.
+const extensionsPage = (installed: boolean, ...rest: string[]) =>
   page(
     "Mods & Extensions",
     'TextInput "Search mods & extensions" = ""',
-    'RadioGroup "Extension status"',
-    `RadioButton "All ${counts[0]}" on`,
-    `RadioButton "Enabled ${counts[1]}" off`,
-    `RadioButton "Off ${counts[2]}" off`,
+    ...(installed
+      ? [
+          'RadioGroup "Extension status"',
+          'RadioButton "All" on',
+          'RadioButton "Enabled" off',
+          'RadioButton "Off" off',
+        ]
+      : []),
     ...rest,
     'Group "Store"',
     'Group "Powermove Store"',
@@ -206,7 +212,7 @@ test.each<[NonNullable<Publication["extensionsState"]>, string[]]>([
   ["unavailable", ['Group "Extensions are unavailable in this session."']],
 ])("Extensions, %s: the Store stays below", async (extensionsState, middle) => {
   const extensions = await show("extensions", { extensionsState });
-  expect(extensions.lines).toEqual(extensionsPage([0, 0, 0], ...middle));
+  expect(extensions.lines).toEqual(extensionsPage(false, ...middle));
 });
 
 test("60,000 extensions: an open category draws the rows around the ones in view", async () => {
@@ -220,7 +226,7 @@ test("60,000 extensions: an open category draws the rows around the ones in view
   );
   expect(many.lines).toEqual(
     extensionsPage(
-      [60_000, 60_000, 0],
+      true,
       'Button "Effects, 60000 extensions"',
       '"Effects · 60000"',
       'GenericContainer "Effects"',
@@ -322,8 +328,8 @@ test("Shortcuts: a changed command, one taking a key, a menu bar key, one with n
   expect(shortcuts.lines).toEqual(
     page(
       "Shortcuts",
-      'Group "Layer"',
       'TextInput "Search Commands" = ""',
+      'Group "Layer"',
       `Button "${TRIM}"`,
       'Button "Reset"',
       ...key(TRIM, "Q"),
@@ -359,8 +365,8 @@ test("Shortcuts: a command given another's key asks before moving it", async () 
   expect(shortcuts.lines).toEqual(
     page(
       "Shortcuts",
-      'Group "Layer"',
       'TextInput "Search Commands" = ""',
+      'Group "Layer"',
       `Button "${TRIM}"`,
       ...key(TRIM, "Q"),
       ...recording(EXTEND),
@@ -520,13 +526,122 @@ test("extension row enters details, back returns without clearing search, Delete
   await render();
   await event(root, find(root, "Delete…", "push-button").id, "click");
   await Promise.resolve();
-  expect(f.actions).toEqual([{ type: "extension.archive", id: "fixture-0" }]);
+  expect(f.actions).toEqual([
+    { type: "extension.history", id: "fixture-0" },
+    { type: "extension.archive", id: "fixture-0" },
+  ]);
   await f.model.search("Fixture");
   await render();
   await event(root, find(root, "Extensions", "push-button").id, "click");
   expect(f.model.detailId).toBeUndefined();
   expect(f.model.query).toBe("Fixture");
   read(commits);
+  root.dispose();
+  f.model.dispose();
+});
+test("an extension's History lists its versions and restores an earlier one", async () => {
+  const at = Date.UTC(2026, 0, 2, 12);
+  const f = fixture({
+    extensions: [
+      {
+        ...extension(),
+        history: [
+          { id: "b".repeat(40), summary: "Edited on this Mac", author: "You", at, releases: [], current: true },
+          { id: "a".repeat(40), summary: "Installed 1.0.0 from the Store", author: "Powermove Store", at, releases: ["1.0.0"], current: false },
+          { id: "d".repeat(40), summary: "Deleted", author: "You", at, releases: [], current: false, deleted: true },
+        ],
+      },
+    ],
+  });
+  f.model.show("extensions");
+  f.model.viewExtension("fixture-0");
+  await Promise.resolve();
+  f.actions.length = 0;
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  find(root, "Edited on this Mac");
+  const restores = root
+    .inspect()
+    .nodes.filter((n) => n.props.label === "Restore…" && n.props["data-pm-component"] === "push-button");
+  expect(restores.length).toBe(1);
+  await event(root, restores[0]!.id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "extension.restore", id: "fixture-0", version: "a".repeat(40) }]);
+  // The version it is now, a deletion, or one it never had, isn't restored.
+  find(root, "Deleted");
+  for (const version of ["b".repeat(40), "c".repeat(40), "d".repeat(40)])
+    expect(await f.model.perform({ type: "extension.restore", id: "fixture-0", version })).toBe(false);
+  expect(
+    versionMeta({ author: "Powermove Store", at, releases: ["1.0.0"], current: false }, at + 86_400_000 * 3, () => 0),
+  ).toBe("Powermove Store · Jan 2, 2026 · Version 1.0.0");
+  root.dispose();
+  f.model.dispose();
+});
+test("an extension waiting on the person's OK says so and asks with Allow…", async () => {
+  const waiting = "Waiting for your OK to use the clipboard";
+  const f = fixture({ extensions: [{ ...extension(), waiting }, { ...extension(), id: "fixture-1", name: "Other" }] });
+  f.model.show("extensions");
+  f.model.viewExtension("fixture-0");
+  await Promise.resolve();
+  f.actions.length = 0;
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  find(root, "Extension status");
+  expect(JSON.stringify(root.inspect().nodes)).toContain(waiting);
+  await event(root, find(root, "Allow…", "push-button").id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "extension.allow", id: "fixture-0" }]);
+  // One that waits on nothing isn't asked.
+  expect(await f.model.perform({ type: "extension.allow", id: "fixture-1" })).toBe(false);
+  root.dispose();
+  f.model.dispose();
+});
+test("a row waiting on the person's OK reads quietly; one that couldn't start reads as an error", async () => {
+  const waiting = "Waiting for your OK to use the internet";
+  const f = fixture({
+    extensions: [
+      { ...extension(), type: "Effects", waiting },
+      { ...extension(), id: "fixture-1", name: "Broken", type: "Effects", attention: "error" as const },
+    ],
+  });
+  f.model.show();
+  f.model.select("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
+  f.model.viewport("Effects", 0, 10);
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const nodes = root.inspect().nodes;
+  // A text node's words are its child's.
+  const words = (node: any) => node.children.map((id: number) => nodes.find((n: any) => n.id === id)?.text).join("");
+  const status = (text: string) =>
+    nodes.find((node: any) => node.props?.role === "status" && words(node).includes(text)) as any;
+  expect(status(waiting).props.metadata.settingsLayout).toBe("secondary");
+  expect(status("Couldn't start").props.metadata.settingsLayout).toBe("error");
+  root.dispose();
+  f.model.dispose();
+});
+test("a Store extension's row shows the Store's picture of it and what it does, else who made it", async () => {
+  const f = fixture({
+    extensions: [
+      { ...extension(), type: "Effects", store: true, about: "Adds a note layer at the playhead.", author: "@mara" },
+      { ...extension(), id: "fixture-1", name: "Quiet", type: "Effects", store: true, about: "", author: "@mara" },
+      { ...extension(), id: "fixture-2", name: "Local", type: "Effects", author: "You", source: "Custom" },
+    ],
+  });
+  f.model.show();
+  f.model.select("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
+  f.model.viewport("Effects", 0, 10);
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const nodes = root.inspect().nodes;
+  const row = (id: string) => nodes.find((node: any) => node.props?.id === `settings.extension.${id}`) as any;
+  expect(row("fixture-0").props.metadata.extensionArt).toBe("fixture-0");
+  expect(row("fixture-2").props.metadata.extensionArt).toBeUndefined();
+  const text = JSON.stringify(nodes);
+  expect(text).toContain("Adds a note layer at the playhead.");
+  expect(text).not.toContain("@mara · Installed");
+  expect(text).toContain("You · Custom");
   root.dispose();
   f.model.dispose();
 });
@@ -683,7 +798,11 @@ test.each<[Section, Partial<Publication>, string, object]>([
   async (section, patch, label, action) => {
     const f = fixture(patch);
     f.model.show(section);
-    if (patch.extensions) f.model.viewExtension("fixture-0");
+    if (patch.extensions) {
+      f.model.viewExtension("fixture-0");
+      await Promise.resolve();
+      f.actions.length = 0;
+    }
     const { root } = recorder();
     await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
     await event(root, find(root, label, "push-button").id, "click");

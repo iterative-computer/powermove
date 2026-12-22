@@ -24,7 +24,7 @@ fn layer(id: &str, name: &str, ty: &str, from: f64, dur: f64) -> Value {
 }
 
 fn interview(layers: Vec<Value>) -> Value {
-    json!({"proj": {"id": "interview", "layers": layers, "markers": []}})
+    json!({"proj": {"id": "interview", "layers": layers}})
 }
 
 fn takes() -> Vec<Value> {
@@ -151,8 +151,7 @@ fn animated_transition_root_and_any_of_checks() {
         "kf": [{"t": 1.0, "v": 24}, {"t": 0.0, "v": 0}]}}}]);
     let mut b = layer("b", "Shot B", "image", 3.0, 3.0);
     b["transitionIn"] = json!({"type": "push.transition", "dur": 0.5, "p": {}});
-    let mut after = interview(vec![bg, layer("a", "Shot A", "image", 0.0, 3.0), b]);
-    after["proj"]["markers"] = json!([{"t": 0, "name": "Tap"}]);
+    let after = interview(vec![bg, layer("a", "Shot A", "image", 0.0, 3.0), b]);
     let a = Artifacts {
         project_after: Some(after),
         ..Default::default()
@@ -161,7 +160,7 @@ fn animated_transition_root_and_any_of_checks() {
         {"name": "blur builds", "animated": {"select": {"name": "Background plate"}, "effect": "blur", "param": "amount",
             "first": {"t": {"le": 0.15}, "v": {"le": 2}}, "last": {"t": {"between": [0.6, 1.6]}, "v": {"ge": 8}}}},
         {"name": "push on the cut", "transition": {"select": {"type": "image"}, "type": "push.transition", "dur": {"approx": 0.5, "tol": 0.05}}},
-        {"name": "marker", "root": {"path": "/markers", "expect": {"len_ge": 1}}},
+        {"name": "layers", "root": {"path": "/layers", "expect": {"len_ge": 1}}},
         {"name": "slides", "any-of": [
             {"animated": {"select": {"name": "Shot A"}, "param": "position.x"}},
             {"animated": {"select": {"name": "Background plate"}, "effect": "blur", "param": "amount"}}]}
@@ -520,17 +519,17 @@ fn panels_are_judged_on_what_the_probe_observed() {
     clip["d"] = json!({"speed": 0.5});
     let mut a = Artifacts::default();
     a.extensions.changed = vec![ChangedExtension {
-        id: "markers".into(),
+        id: "starts".into(),
         action: "created".into(),
     }];
     a.extensions.registered = vec![Registration {
         kind: "panel".into(),
-        id: "markers.panel".into(),
-        extension: "markers".into(),
+        id: "starts.panel".into(),
+        extension: "starts".into(),
         params: 0,
     }];
     a.panels = vec![PanelObservation {
-        panel: "markers.panel".into(),
+        panel: "starts.panel".into(),
         opened: true,
         probes: vec![ProbeObservation {
             text: vec!["Intro 0:00".into(), "Drop 0:02.5".into()],

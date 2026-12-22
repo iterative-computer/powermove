@@ -1558,11 +1558,11 @@
    "why": "A shaped wipe: centre and corners tell an iris from a dissolve."
   },
   {
-   "id": "panel-marker-list",
+   "id": "panel-layer-starts",
    "kind": "build-panel",
-   "prompt": "I want a panel that lists every marker with its time, and clicking one jumps the playhead there.",
+   "prompt": "I want a panel that lists every layer with its start time, and clicking one jumps the playhead there.",
    "fixture": {
-    "project": "projects/markers.pmv",
+    "project": "projects/layer-starts.pmv",
     "extensions": []
    },
    "graders": [
@@ -1612,9 +1612,14 @@
        },
        "after": [
         {
-         "name": "clicking adds no marker",
-         "markers-added": {
-          "count": 0
+         "name": "clicking leaves the text layers intact",
+         "unchanged": {
+          "select": {
+           "type": "text"
+          },
+          "ignore": [
+           "/selected"
+          ]
          }
         }
        ]
@@ -1635,9 +1640,14 @@
        },
        "after": [
         {
-         "name": "clicking adds no marker",
-         "markers-added": {
-          "count": 0
+         "name": "clicking leaves the text layers intact",
+         "unchanged": {
+          "select": {
+           "type": "text"
+          },
+          "ignore": [
+           "/selected"
+          ]
          }
         }
        ]
@@ -1658,9 +1668,14 @@
        },
        "after": [
         {
-         "name": "clicking adds no marker",
-         "markers-added": {
-          "count": 0
+         "name": "clicking leaves the text layers intact",
+         "unchanged": {
+          "select": {
+           "type": "text"
+          },
+          "ignore": [
+           "/selected"
+          ]
          }
         }
        ]
@@ -2276,7 +2291,7 @@
   {
    "id": "tool-beat-flash",
    "kind": "multi-step",
-   "prompt": "Build me a beat flash tool: a panel with a Tap button that drops a marker at the playhead and flashes the picture white for two frames right there.",
+   "prompt": "Build me a beat flash tool: a panel with a Tap button that flashes the picture white for two frames at the playhead.",
    "fixture": {
     "project": "projects/promo.pmv",
     "extensions": []
@@ -2306,16 +2321,6 @@
         }
        ],
        "after": [
-        {
-         "name": "one marker dropped at the playhead",
-         "markers-added": {
-          "count": 1,
-          "t": {
-           "approx": 2.0,
-           "tol": 0.02
-          }
-         }
-        },
         {
          "name": "the plate and title are untouched",
          "unchanged": {
@@ -2370,16 +2375,6 @@
         }
        ],
        "after": [
-        {
-         "name": "one marker dropped at the playhead",
-         "markers-added": {
-          "count": 1,
-          "t": {
-           "approx": 4.0,
-           "tol": 0.02
-          }
-         }
-        },
         {
          "name": "the plate and title are untouched",
          "unchanged": {

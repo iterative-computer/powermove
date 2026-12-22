@@ -509,7 +509,8 @@ mod tests {
 
 /// Settings comes forward on `page` (the billing return link brings
 /// Settings › Account): in the editor hosting it, else the first one.
-pub(crate) fn show_page(page: &'static str, cx: &mut App) {
+pub(crate) fn show_page(page: impl Into<String>, cx: &mut App) {
+    let page = page.into();
     let editors = crate::entry::editor_windows(cx);
     let host = HOST.with(|h| h.borrow().clone()).and_then(|w| w.upgrade());
     let Some((editor, window)) = editors

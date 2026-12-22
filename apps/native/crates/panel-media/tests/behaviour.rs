@@ -590,6 +590,9 @@ fn drag_batch_and_folder_cycle_guard() {
     assert!(p.drag.as_ref().unwrap().copy_to_timeline);
     assert!(p.can_drop(&c, Some("f1"), false));
     p.dispatch(&c, &r, Input::DragEnd).unwrap();
+    // Another panel's target may hear of the drop only now.
+    assert!(p.drag.is_none());
+    assert_eq!(p.last_drag.as_ref().unwrap().assets, ["a", "b"]);
     p.dispatch(
         &c,
         &r,
@@ -638,7 +641,7 @@ fn unavailable_and_control_drag_decline() {
             .handled
         );
     }
-    assert!(p.drag.is_none());
+    assert!(p.drag.is_none() && p.last_drag.is_none());
 }
 #[test]
 fn file_drop_depth_option_and_bin_target() {

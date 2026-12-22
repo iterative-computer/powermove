@@ -99,7 +99,6 @@
     {"command": "workOut", "keys": ["o"]},
     {"command": "gotoWorkIn", "keys": ["shift+i"]},
     {"command": "gotoWorkOut", "keys": ["shift+o"]},
-    {"command": "timeline.addMarker", "keys": ["m"]},
     {"command": "rippleTrimIn", "keys": ["alt+["]},
     {"command": "rippleTrimOut", "keys": ["alt+]"]},
     {"command": "extendEdit", "keys": ["shift+x"]},

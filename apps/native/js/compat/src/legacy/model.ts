@@ -399,7 +399,6 @@ export function installModelFactories(PM: Data): void {
     layers: [],
     comps: {}, // every other composition, referenced by precomp layers (d.comp = comp id)
     assets: {},
-    markers: [],
     work: [0, o.dur || 10],
     /* Delivery settings travel with the project: the Export dialog and the
      Settings › Project tab both read and write this. */
