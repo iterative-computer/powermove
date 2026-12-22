@@ -3845,7 +3845,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 if let Some(epoch) = f.studio_epoch {
                     if t.gpu_ok && !t.cache_hit && t.disk != 2 {
-                        r.studio_auto.completed(epoch, t.worker_start, t.completed);
+                        r.studio_auto.completed(epoch, t.render_submitted.max(t.worker_start), t.completed);
                     }
                 } else if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
                     r.studio_auto.note_busy_until(t.completed);
@@ -4598,9 +4598,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // at most one content frame, which three drawables absorb at
             // one picture per content frame but not at the refresh rate.
             let speed = sample.rate.num.unsigned_abs() as f64 / sample.rate.den.max(1) as f64;
-            let frame = v.config.rate.exact_frame_ticks().unwrap_or(1) as f64
-                / pm_protocol::common::TICKS_PER_SECOND as f64
-                / speed.max(1e-6);
+            let project_frame = v.config.rate.exact_frame_ticks().unwrap_or(1) as f64
+                / pm_protocol::common::TICKS_PER_SECOND as f64;
+            let frame = project_frame / speed.max(1e-6);
             r.content_frame = frame;
             r.ahead = if !legacy && frame >= 1.99 * interval {
                 (frame / interval + 1e-3).floor().clamp(2., MAX_LEAD_REFRESHES)
@@ -4840,7 +4840,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 && FrameSpec::exact(time, v.config.output).settles(&scene);
             let grid = (motion || opening).then(|| {
                 let output = v.config.output;
-                r.studio_auto.motion(v.stamp.doc_id, &scene.comp, (output.width, output.height))
+                r.studio_auto.motion(
+                    v.stamp.doc_id, &scene.comp, (output.width, output.height), project_frame * 1000.,
+                )
             });
             if studio_scene && !motion {
                 r.studio_auto.rest();
