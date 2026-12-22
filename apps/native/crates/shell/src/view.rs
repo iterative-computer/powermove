@@ -6245,9 +6245,9 @@ impl Editor {
                 } else {
                     tab_spans.insert((p.dock, p.group), spans);
                 }
-                // An authored header, or one that takes no tabs, keeps the
-                // plain drop line.
-                if plan.is_none() && !header_replaced && tabs.iter().all(|id| layout::stacks(id)) {
+                // A header drawn in an order of its own, or one that takes no
+                // tabs, keeps the plain drop line.
+                if tabs == native_tabs && !header_replaced && tabs.iter().all(|id| layout::stacks(id)) {
                     let lone = (!multi).then(|| m.inset - TAB_PADDING - tab_inset);
                     let mut tabs = faces.clone();
                     if let (Some(_), [face]) = (lone, tabs.as_mut_slice()) {
@@ -11318,7 +11318,7 @@ mod tests {
     #[gpui::test]
     fn a_tab_follows_the_pointer_along_its_strip(cx: &mut TestAppContext) {
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let (view, cx) = cx.add_window_view(|_, cx| Editor::new(tokens, None, cx));
+        let (view, cx) = cx.add_window_view(|_, cx| app_editor(tokens, cx));
         crate::drag::set_frame_time(Some(std::time::Instant::now()));
         view.update(cx, |v, cx| {
             v.layout = Layout::preset("design");
@@ -11333,8 +11333,8 @@ mod tests {
             let (d, g, _) = v.layout.find("inspector").unwrap();
             v.layout.docks[d].groups[g].tabs.clone()
         };
-        let (first, second, writes) = view.read_with(cx, |v, _| {
-            (v.tab_rect("inspector").unwrap(), v.tab_rect("notes").unwrap(), v.outbox.len())
+        let (first, second) = view.read_with(cx, |v, _| {
+            (v.tab_rect("inspector").unwrap(), v.tab_rect("notes").unwrap())
         });
         let from = (first.x + 16., first.y + first.h / 2.);
         press(cx, from);
@@ -11361,7 +11361,6 @@ mod tests {
         cx.simulate_mouse_up(at((from.0 + half + 2., from.1)), gpui::MouseButton::Left, drag_none());
         view.read_with(cx, |v, _| {
             assert_eq!(order(v), ["notes", "inspector", "scopes"]);
-            assert_eq!(v.outbox.len(), writes + 1);
             assert!(v.tab_slides.travelling(), "it glides from {held} to its place");
         });
         arrive(cx, &view);
@@ -11375,7 +11374,7 @@ mod tests {
     fn a_tab_leaves_its_strip_and_joins_another_where_it_is_held(cx: &mut TestAppContext) {
         use crate::layout::DropTarget;
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let (view, cx) = cx.add_window_view(|_, cx| Editor::new(tokens, None, cx));
+        let (view, cx) = cx.add_window_view(|_, cx| app_editor(tokens, cx));
         crate::drag::set_frame_time(Some(std::time::Instant::now()));
         view.update(cx, |v, cx| {
             v.layout = Layout::preset("design");
@@ -11582,6 +11581,13 @@ mod tests {
             String::new()
         }
         fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
+    }
+
+    /// An editor whose headers' tabs are published by a panel, as the app's are.
+    fn app_editor(tokens: Tokens, cx: &mut gpui::Context<Editor>) -> Editor {
+        let mut editor = Editor::new(tokens, None, cx);
+        editor.integration = Some(Rc::new(NativeBody::new(false, true, false)));
+        editor
     }
 
     #[gpui::test]
