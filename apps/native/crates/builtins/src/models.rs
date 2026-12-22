@@ -2656,6 +2656,31 @@ impl Backend {
             },
         ))
     }
+    pub(crate) fn binding_request(
+        &mut self,
+        handle: &str,
+        value: &Value,
+        gesture: Option<u64>,
+    ) -> Result<Request, String> {
+        let time = self.time();
+        self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+        if self.native.fields.contains_key(handle) {
+            return Err("Local controls must dispatch their authored change listener".into());
+        }
+        self.validate_binding_owner(handle)?;
+        if matches!(self.panel_id.as_str(), "layer-effects" | "color")
+            || (self.panel_id == "inspector" && handle.starts_with("effect-parameter:"))
+        {
+            return self.parameter_write(handle, value, time);
+        }
+        self.ensure_model()?;
+        let inspector = self.model.as_mut().ok_or("No open project")?;
+        let value = model(value)?;
+        match gesture {
+            Some(id) => self.native.properties.scrub(inspector, self.caller, handle, id, value, time),
+            None => self.native.properties.write(inspector, self.caller, handle, value, time),
+        }
+    }
     pub(crate) fn native_command(
         &mut self,
         command: &str,
@@ -2719,31 +2744,8 @@ impl Backend {
                 self.inspector_snapshot()?
             }
             "panel.binding" => {
-                self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
                 let handle = args["handle"].as_str().ok_or("binding handle")?;
-                if self.native.fields.contains_key(handle) {
-                    return Err(
-                        "Local controls must dispatch their authored change listener".into(),
-                    );
-                }
-                self.validate_binding_owner(handle)?;
-                // Effect Controls and the Color panel write effect parameters.
-                if matches!(self.panel_id.as_str(), "layer-effects" | "color")
-                    || (self.panel_id == "inspector" && handle.starts_with("effect-parameter:"))
-                {
-                    return self
-                        .parameter_write(handle, &args["value"], time)
-                        .map(NativeCommand::Kernel);
-                }
-                self.ensure_model()?;
-                let request = self.native.properties.write(
-                    self.model.as_mut().ok_or("No open project")?,
-                    self.caller,
-                    handle,
-                    model(&args["value"])?,
-                    time,
-                )?;
-                return Ok(NativeCommand::Kernel(request));
+                return self.binding_request(handle, &args["value"], None).map(NativeCommand::Kernel);
             }
             "panel.timeline" => {
                 return self.timeline_intent(args);
