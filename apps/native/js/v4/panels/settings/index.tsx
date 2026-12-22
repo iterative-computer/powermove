@@ -220,16 +220,19 @@ function RowControl({
         }}
       />
     );
-    const secondary = row.secondaryAction ? (
-      <Button
-        key={row.secondaryActionLabel}
-        label={row.secondaryActionLabel!}
-        disabled={disabled || !model.services}
-        onClick={() => {
-          void model.perform({ type: "row", id: row.id, action: row.secondaryAction! });
-        }}
-      />
-    ) : null;
+    const beside = (action?: string, label?: string) =>
+      action ? (
+        <Button
+          key={label}
+          label={label!}
+          disabled={disabled || !model.services}
+          onClick={() => {
+            void model.perform({ type: "row", id: row.id, action });
+          }}
+        />
+      ) : null;
+    const code = beside(row.codeAction, row.codeActionLabel);
+    const secondary = beside(row.secondaryAction, row.secondaryActionLabel);
     // A download's bar beside its Cancel (Settings › Providers), as a
     // speech model's under Transcription.
     if (row.progress !== undefined)
@@ -239,10 +242,11 @@ function RowControl({
           {button}
         </>
       );
-    // A sign-in waiting on the browser: its page beside Cancel.
-    if (secondary)
+    // A sign-in waiting on the browser: its code and its page beside Cancel.
+    if (code || secondary)
       return (
         <div metadata={{ settingsLayout: "line" }}>
+          {code}
           {secondary}
           {button}
         </div>

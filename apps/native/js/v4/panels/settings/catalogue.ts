@@ -114,6 +114,9 @@ export interface Row {
   /** A second button before the action (Open Sign-In Page beside Cancel). */
   secondaryAction?: string;
   secondaryActionLabel?: string;
+  /** A third, before those (Enter Code…, for a page that shows a code). */
+  codeAction?: string;
+  codeActionLabel?: string;
   /** A download under way beside its action (a runtime's first download):
    *  0–1, or null while the total is unknown or it verifies and installs. */
   progress?: number | null;

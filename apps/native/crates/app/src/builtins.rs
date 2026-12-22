@@ -3362,7 +3362,7 @@ impl Controller {
         // the full width of a box sized by it, came out with none and the
         // panel's + and menu did not show. Drawn in place instead.
         if tabbed {
-            return Some(div().flex().h_full().child(header).into_any_element());
+            return Some(div().flex().flex_none().h_full().child(header).into_any_element());
         }
         // Alone in its row: cached, drawn again only when its panel changes
         // (it observes the panel), not with every frame the window draws.

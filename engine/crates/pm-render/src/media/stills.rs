@@ -243,32 +243,37 @@ fn decode(
             blocked = wake.wait(blocked).unwrap();
         }
     }
-    // The frame's probe reads the file's facts first, once per stamp. Read
-    // whole here, the still gives them, and is not decoded twice for them.
-    // The file's facts are those of its default reading (a gain-map still
-    // as HDR); a still read for its SDR base is decoded as such.
-    let rendition = key.3.rendition;
-    let default = rendition == pm_media::image::Rendition::default();
-    let (facts, whole) = match known {
-        Some(facts) => (facts, None),
-        None => {
-            let whole = pm_media::image::read(path, pool).ok();
-            (super::still_facts_from(path, whole.as_ref()), whole)
+    // The frame's probe reads the file's facts first, once per stamp. For a
+    // large 8-bit sRGB PNG/JPEG preview, probe the header and decode only the
+    // requested thumbnail instead of decoding the full-resolution image first.
+    let decoded = if known.is_none()
+        && let Some((preview_still, edge)) = super::try_preview_first(path, pool, key.3)
+    {
+        Ok((preview_still, Some(edge)))
+    } else {
+        let rendition = key.3.rendition;
+        let default = rendition == pm_media::image::Rendition::default();
+        let (facts, whole) = match known {
+            Some(facts) => (facts, None),
+            None => {
+                let whole = pm_media::image::read(path, pool).ok();
+                (super::still_facts_from(path, whole.as_ref()), whole)
+            }
+        };
+        let whole = whole.filter(|_| default);
+        // The facts say whether the frame reads a preview of this still or the
+        // whole of it.
+        let edge = key.3.normalized(Some(&facts)).edge;
+        match (edge, whole) {
+            (Some(edge), whole) => pm_media::image::imageio::read_preview(path, pool, edge)
+                .map(|still| (still, Some(edge)))
+                .or_else(|_| match whole {
+                    Some(whole) => Ok((whole, None)),
+                    None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
+                }),
+            (None, Some(whole)) => Ok((whole, None)),
+            (None, None) => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
         }
-    };
-    let whole = whole.filter(|_| default);
-    // The facts say whether the frame reads a preview of this still or the
-    // whole of it.
-    let edge = key.3.normalized(Some(&facts)).edge;
-    let decoded = match (edge, whole) {
-        (Some(edge), whole) => pm_media::image::imageio::read_preview(path, pool, edge)
-            .map(|still| (still, Some(edge)))
-            .or_else(|_| match whole {
-                Some(whole) => Ok((whole, None)),
-                None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
-            }),
-        (None, Some(whole)) => Ok((whole, None)),
-        (None, None) => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
     };
     if estimate.is_none() {
         shared.unknown.store(false, Ordering::Release);
@@ -685,6 +690,74 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// A still first seen as a preview is described exactly as its whole
+    /// decode describes it: a later exact frame or export reads those facts.
+    #[test]
+    fn a_preview_first_still_keeps_the_facts_of_its_whole_decode() {
+        let dir = std::env::temp_dir().join(format!("pm-preview-facts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        let kinds = [
+            ("rgba", png::ColorType::Rgba, 4),
+            ("rgb", png::ColorType::Rgb, 3),
+            ("gray", png::ColorType::Grayscale, 1),
+            ("gray-alpha", png::ColorType::GrayscaleAlpha, 2),
+            ("palette", png::ColorType::Indexed, 1),
+        ];
+        for (name, color, channels) in kinds {
+            for srgb in [false, true] {
+                let path = dir.join(format!("{name}-{srgb}.png"));
+                let file = std::fs::File::create(&path).unwrap();
+                let mut encoder = png::Encoder::new(file, 300, 200);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                if color == png::ColorType::Indexed {
+                    encoder.set_palette(vec![10u8; 768]);
+                }
+                if srgb {
+                    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+                }
+                let pixels: Vec<u8> = (0..300 * 200 * channels).map(|i| (i % 251) as u8).collect();
+                encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+                paths.push(path);
+            }
+        }
+        for root in ["tests/fixtures/stills2", "tests/fixtures/video"] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(root);
+            paths.extend(std::fs::read_dir(root).unwrap().flatten().map(|f| f.path()).filter(|p| {
+                p.extension().is_some_and(|e| e == "png" || e == "jpg")
+            }));
+        }
+        // A copy in progress is unreadable, not a partial picture.
+        let jpeg = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stills2/arithmetic8.jpg");
+        for cut in [dir.join("rgba-true.png"), dir.join("rgb-false.png"), jpeg.into()] {
+            let whole = std::fs::read(&cut).unwrap();
+            let path = dir.join(format!("cut-{}", cut.file_name().unwrap().to_string_lossy()));
+            std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+            paths.push(path);
+        }
+        // What the renderer asks of a still's facts.
+        let used = |path: &Path| {
+            let facts = crate::media::still_facts(path).ok()?;
+            let reading = crate::media::probe_image(path).is_ok();
+            Some((facts.previewed(false), facts.deep, facts.color.gain_map, facts.size, reading))
+        };
+        let mut quick = 0;
+        for path in paths {
+            // A copy no other test has read: facts are kept per path.
+            let copy = dir.join(format!("copy-{}", path.file_name().unwrap().to_string_lossy()));
+            std::fs::copy(&path, &copy).unwrap();
+            let ask = StillAsk { edge: Some(4), ..StillAsk::default() };
+            if crate::media::try_preview_first(&copy, &FramePool::new(0), ask).is_none() {
+                continue;
+            }
+            quick += 1;
+            assert_eq!(used(&copy), used(&path), "{}", path.display());
+        }
+        assert!(quick >= 10, "{quick} stills took the preview path");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A still the worker decoded is the one a direct read gives; another
