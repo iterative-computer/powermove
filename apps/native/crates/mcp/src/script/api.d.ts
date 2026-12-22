@@ -202,9 +202,16 @@ declare namespace pm {
     function remove(ids: LayerId | readonly LayerId[]): Promise<void>;
     /** Create an ordinary group without published controls. For new timeline elements, prefer agentGroup. */
     function group(ids: readonly LayerId[], name?: string): Promise<LayerId>;
-    /** Default for new timeline elements. Group one or more layers as a collapsed, independently editable unit with named controls. */
+    /**
+     * Default for new timeline elements, a single layer included, unless the person asks for another structure. Groups layers as one collapsed, independently editable unit with named controls.
+     * Make one per element the person might move, retime, hide or revise independently (headline, cursor, callout, backdrop) and keep its construction layers together.
+     * When several elements play as one sequence (type a word, select it, prompt the agent), nest their groups in one Agent Group named for that sequence, so it is one timeline row; do the same for loose layers the person blocked out and asked you to finish.
+     * Keep the backdrop and unrelated scenes outside it, and never wrap the whole composition.
+     * Publish each element's most useful controls: `await pm.layers.agentGroup([title], "Headline", [{layer:title,path:"c.text",label:"Headline"}])`.
+     * Before finishing, check pm.layers.list() for the new groups and their agentControls. When revising, reuse the element's group and keep its bindings and hand edits.
+     */
     function agentGroup(ids: readonly LayerId[], name: string, controls?: readonly AgentControl[]): Promise<LayerId>;
-    /** Convert an existing group or replace its published controls. Does not change child values. */
+    /** Convert an existing group, or replace its whole list of published controls. Does not change child values. */
     function setAgentControls(id: LayerId, controls: readonly AgentControl[]): Promise<void>;
     /** Scale offsets, durations and local keys. 2 doubles the duration. Media must have constant speed and no time remapping. */
     function stretchAgentGroup(id: LayerId, factor: number): Promise<void>;
