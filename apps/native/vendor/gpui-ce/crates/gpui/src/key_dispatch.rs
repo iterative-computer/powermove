@@ -604,6 +604,15 @@ impl DispatchTree {
         &mut self.nodes[active_node_id.0]
     }
 
+    /// The views around the element that tracks this focus, innermost first.
+    pub fn focus_view_path(&self, focus: FocusId) -> impl Iterator<Item = EntityId> {
+        std::iter::successors(
+            self.focusable_node_ids.get(&focus).map(|id| self.node(*id)),
+            |node| Some(self.node(node.parent?)),
+        )
+        .filter_map(|node| node.view_id)
+    }
+
     pub fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
         self.focusable_node_ids.get(&target).copied()
     }
