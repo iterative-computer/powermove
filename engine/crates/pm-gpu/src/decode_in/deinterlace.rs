@@ -20,10 +20,6 @@ pub struct CodeSpace {
 }
 
 impl CodeSpace {
-    pub fn of(f: &PixelFormat) -> CodeSpace {
-        Self::read_as(f, f.range)
-    }
-
     /// The code space of frames normalized as `range`
     /// (`DecodeImporter::normalize_as`), so the filter runs on the codes
     /// the file holds.

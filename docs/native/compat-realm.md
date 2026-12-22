@@ -29,20 +29,18 @@ Reference: tag `v1.2.0`, commit
 
 Paths in the table are beneath `apps/desktop/src` at the frozen tag.
 
-`bun run freeze-reference` copies, verbatim, the relative-import closure of the
-public `powermove` module (`kernel/editor-helpers.ts`), the legacy runtime and
-the shared controls from commit `c7f46a05641b23944d3692c9d80f9677c7e1ef1d`
-into `src/frozen/reference`. That module's code is identical at the v1.2.0 tag;
-one copy serves extensions, the legacy runtime, the controls and the Store
+`src/frozen/reference` holds the public `powermove` module
+(`kernel/editor-helpers.ts`), the legacy runtime and the shared controls, with
+everything they import. They began as v1.2.0's source and are maintained by hand
+here; one copy serves extensions, the legacy runtime, the controls and the Store
 facades. It is available through the package `./powermove` subpath and
 `__powermove_runtime.powermove`. The embedding compiler/runtime supplies its shared
 Svelte modules through `runtimeModules`. DOM helper bodies use only bridge globals
 when called; they do not require a document at bundle load.
 
 `src/frozen/host` additionally extracts the complete public host/contribution
-registry graph and PM-backed facade factories from the pinned commit.
-`bun run freeze-host` reproduces these files using TypeScript 5.9.3 and Prettier
-3.6.2. The regression checks regeneration against the tag. App imports for
+registry graph and PM-backed facade factories from the pinned commit; it is
+maintained by hand here too. App imports for
 Svelte mounting/subscriptions, haptics and optional profiling are dependency
 injections; elapsed-time diagnostics fall back to Date.now when no performance
 clock is attached. Runtime code has no Node/Bun imports or eval. The Store
@@ -245,12 +243,9 @@ bun test tests
 bun run typecheck
 bun run format
 bun run build
-bun run replay
-bun run corpus
 ```
 
-Linux result: **173 compat tests**, **36 remote-DOM tests**, **8 trace-recorder
-tests**, and **22 unchanged Rust remote-DOM router tests** pass. Both JS packages
+Linux result: **173 compat tests**, **36 remote-DOM tests**, and **22 unchanged Rust remote-DOM router tests** pass. Both JS packages
 pass typechecking/browser builds/formatting; the requested workspace `cargo test --locked -p pm-remote-dom` also passes
 22 tests, and strict standalone router Clippy/rustfmt pass. No Rust source or
 workspace lock changes were needed. The compat production IIFE is approximately **224 kB** uncompressed.
@@ -271,7 +266,7 @@ actual native kernel leases or visual parity.
 activations with apiVersion 1, 2 and 3 manifests. The corpus exercises every
 contribution family, storage isolation, activation vars, six typed synchronous
 provider families, workspace appearance, async command visibility and menus,
-import defaults and drag payloads. `facades.test.ts` and `scripts/corpus.ts` run
+import defaults and drag payloads. `facades.test.ts` runs
 **95 call/argument/result comparisons** against facade functions loaded directly
 from the pinned tag's `kernel/install.ts`. Native operations are independent
 synthetic recording providers; 38 native-only assets/scene/extension delegates

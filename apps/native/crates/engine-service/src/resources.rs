@@ -124,15 +124,6 @@ impl ResourceFeed {
         feed.viewers.push(viewer.clone());
         Ok(viewer)
     }
-    /// The viewer draws this feed's resources from now on (one already
-    /// drawing; a new one is placed with [`crate::EngineService::viewer_fed`]).
-    pub fn attach(&self, viewer: &crate::Viewer) -> anyhow::Result<()> {
-        let mut feed = self.0.lock().unwrap();
-        feed.viewers.retain(crate::Viewer::live);
-        viewer.resources(feed.current.clone())?;
-        feed.viewers.push(viewer.clone());
-        Ok(())
-    }
     /// Every attached viewer draws `snapshot` from now on; the first refusal
     /// is returned once all have been told.
     pub fn publish(&self, snapshot: std::sync::Arc<ResourceSnapshot>) -> anyhow::Result<()> {

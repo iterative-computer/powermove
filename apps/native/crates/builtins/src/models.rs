@@ -61,6 +61,7 @@ pub(crate) struct Models {
     pub facts: std::sync::Arc<Value>,
     pub fields: BTreeMap<String, String>,
     pub platform: Vec<(String, Value)>,
+    pub typed_platform: Vec<crate::PlatformAction>,
     /// The export the viewer last measured a 3D estimate for (size, length,
     /// revision), so the sheet asks once per change.
     pub export_estimate_key: Option<String>,
@@ -195,6 +196,7 @@ impl Models {
             facts: std::sync::Arc::new(json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false})),
             fields: BTreeMap::new(),
             platform: vec![],
+            typed_platform: vec![],
             export_estimate_key: None,
             export_estimate_seen: (String::new(), 0),
             agent,
@@ -310,13 +312,15 @@ impl Backend {
             self.native.transition_registry = Some(state.registries.clone());
         }
         if self.native.properties.originals != self.native.originals {
-            self.native.properties.originals = self.native.originals.clone();
+            self.native.properties.replace_originals(&self.native.originals);
+            self.native.properties.part_profile = self.native.agent_link.environment()
+                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
         }
         let started = std::time::Instant::now();
         self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
         model.begin_readout();
-        let snapshot = self.native.properties.snapshot(model, time, playing);
+        let mut snapshot = self.native.properties.snapshot(model, time, playing)?;
         // The Studio light readout can evaluate its target on a different layer.
         self.properties_reads_time = model.reads_time()
             || model.primary()
@@ -324,7 +328,12 @@ impl Backend {
                 .and_then(pm_eval::address::layer3d_role)
                 == Some(pm_eval::address::Layer3dRole::Light);
         crate::trace(json!({"properties": "sections", "ms": crate::ms(started.elapsed())}));
-        snapshot
+        if let Some(parts) = snapshot["sections"].as_array_mut()
+            .and_then(|sections| sections.iter_mut().find_map(|section| section.get_mut("parts")))
+        {
+            parts["fields"] = self.fields(&json!(["parts.search", "parts.label", "parts.group"]))?;
+        }
+        Ok(snapshot)
     }
     pub(crate) fn timeline_frame(&mut self, request: &Value) -> Result<Value, String> {
         self.sync()?;
@@ -767,6 +776,13 @@ impl Backend {
     }
     fn project_command(&mut self, args: &Value) -> Result<NativeCommand, String> {
         let p = self.published().ok_or("closed")?;
+        let unchanged_from = self.promoted_from_revision.or_else(|| {
+            let last = self.last_publication.as_ref()?;
+            (last.revision() != p.revision()
+                && super::publication::Inputs::read(self)
+                    .is_some_and(|current| last.unchanged(&current, &self.panel_id, false)))
+            .then(|| last.revision())
+        });
         self.native.refresh_project(&p)?;
         let catalog = &self.native.project_catalog.as_ref().expect("project catalog").1;
         if std::mem::take(&mut self.native.show_missing) {
@@ -780,25 +796,27 @@ impl Backend {
                 .apply_host_filter(catalog, &self.native.media_runtime, filter)
                 .map_err(|e| format!("{e:?}"))?;
         }
+        let mut req: pm_panel_media::v4::Request =
+            serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if unchanged_from == Some(req.owner.revision)
+            && req.owner.project == catalog.stamp.project
+            && req.owner.document == catalog.stamp.document
+        {
+            req.owner.revision = catalog.stamp.revision;
+        }
         let mut reply = self
             .native
             .project
-            .request(
-                catalog,
-                &self.native.media_runtime,
-                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?,
-            )
+            .request(catalog, &self.native.media_runtime, req)
             .map_err(|e| format!("{e:?}"))?;
         if let Some(outcome) = reply.outcome.as_mut() {
             for effect in outcome.effects.drain(..) {
-                self.native.platform.push((
-                    "project.effect".into(),
-                    serde_json::to_value(pm_panel_media::HostRequest {
+                self.native
+                    .typed_platform
+                    .push(crate::PlatformAction::Project(pm_panel_media::HostRequest {
                         owner: catalog.stamp.clone(),
                         effect,
-                    })
-                    .map_err(|e| e.to_string())?,
-                ));
+                    }));
             }
             if let Some(edit) = outcome.edit.take() {
                 let prepared = catalog
@@ -911,7 +929,6 @@ impl Backend {
             if !review.is_null() {
                 snapshot["cutReview"] = review;
             }
-            snapshot["context"] = crate::agent_context::composer_context(&published);
         }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
         // What each of this thread's turns changed: its Changes card.
@@ -926,6 +943,7 @@ impl Backend {
         // stopped says why (a download that couldn't finish, say).
         let status = self.native.agent_link.accounts().map(|a| a.status(provider));
         let sign_in_page = status.as_ref().is_some_and(|s| s.sign_in_url.is_some());
+        let sign_in_code = status.as_ref().is_some_and(|s| s.code.is_some());
         let sign_in_failure = status
             .filter(|s| s.state == pm_agents::account::State::Disconnected)
             .and_then(|s| s.detail);
@@ -1000,7 +1018,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInCode":sign_in_code,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"commenting":self.native.facts["tool"]["tool"] == "comment","visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -1036,8 +1054,14 @@ impl Backend {
                         .and_then(pm_model::Value::as_str)
                         .map(str::to_owned)
                 };
+                let slot_manifest = e
+                    .source
+                    .get("storeHostV1")
+                    .and_then(|slot| slot.get("active"))
+                    .and_then(|active| active.get("manifest"));
                 let includes = host
                     .and_then(|h| h.get("contributes"))
+                    .or_else(|| slot_manifest.and_then(|manifest| manifest.get("contributes")))
                     .and_then(pm_model::Value::as_array)
                     .map(|kinds| {
                         kinds
@@ -1060,7 +1084,15 @@ impl Backend {
                 let about = if missing {
                     "Unavailable: its folder can't be reached.".to_owned()
                 } else {
-                    text("about").unwrap_or_default()
+                    // Before any window ran it, the admitted release says what it does.
+                    text("about")
+                        .or_else(|| {
+                            slot_manifest
+                                .and_then(|manifest| manifest.get("description"))
+                                .and_then(pm_model::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default()
                 };
                 let replaces = host
                     .and_then(|h| h.get("replaces"))
@@ -1079,17 +1111,32 @@ impl Backend {
                 } else {
                     extension_kind(&includes)
                 };
-                json!({"id":e.id,"name":text("name").unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
+                let name = extension_name(e);
+                let friendly: Vec<String> = includes
+                    .iter()
+                    .map(|kind| pm_services::surfaces::store::includes_text(std::slice::from_ref(kind)))
+                    .collect();
+                json!({"id":e.id,"name":name.unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
                     // A D11 Stop turns it off for this run, not in the saved choice.
-                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":includes,
+                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
                     "isFork":is_fork,"replaces":replaces,
+                    // From the Store: its row shows the Store's picture of it.
+                    "store":slot_manifest.is_some(),
                     "attention":attention,
+                    // Access its files ask for that the person hasn't
+                    // allowed, as the window that tried to start it said.
+                    "waiting":host
+                        .and_then(|h| h.get("health"))
+                        .filter(|h| h.get("state").and_then(pm_model::Value::as_str) == Some("needs-consent"))
+                        .and_then(|h| h.get("asks"))
+                        .and_then(pm_model::Value::as_array)
+                        .map(|asks| pm_services::surfaces::store::waiting_text(
+                            &asks.iter().filter_map(pm_model::Value::as_str).map(str::to_owned).collect::<Vec<_>>())),
                     "attentionError":(attention == Some("error")).then(|| host
                         .and_then(|h| h.get("health"))
                         .and_then(|h| h.get("error"))
                         .and_then(pm_model::Value::as_str)
-                        // `Host("…")`: the host's own wrapper, not the reason.
-                        .map(|e| e.strip_prefix("Host(\"").and_then(|e| e.strip_suffix("\")")).unwrap_or(e)))
+                        .map(pm_runtime_v8::plain_error))
                         .flatten(),"author":author.filter(|name| name != "agent"),
                     "shortcuts":[],"files":[],"variables":[],"canArchive":can_archive})
             })
@@ -1097,6 +1144,12 @@ impl Backend {
         // Like kinds together, in the order the page lists them, then by name.
         // Each row's switch is a local control: its lease only names it.
         let mut extensions = extensions;
+        // History, for the extension whose page asked for it.
+        let history = &self.native.facts["extensionHistory"];
+        if let Some(e) = extensions.iter_mut().find(|e| e["id"] == history["id"]) {
+            e["history"] = history["versions"].clone();
+            e["waiting"] = history["waiting"].clone();
+        }
         for e in &mut extensions {
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));
             let lease = self.fields(&json!([name]))?;
@@ -1157,6 +1210,9 @@ impl Backend {
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(timeline_rows);
             rows.extend(interface_rows);
+            let key = crate::part_organizer::SETTING;
+            let binding = self.fields(&json!([key]))?;
+            rows.push(crate::part_organizer::settings_row(&self.kernel, &self.native.agent_link, &binding[key]));
             rows.extend(shortcut_rows);
             let cache_limit = rows
                 .iter()
@@ -1192,7 +1248,7 @@ impl Backend {
             if let Some(id) = row["id"].as_str() {
                 targets.insert(
                     id.to_owned(),
-                    json!({"action":row["action"],"secondary":row["secondaryAction"],"target":target}),
+                    json!({"action":row["action"],"secondary":row["secondaryAction"],"code":row["codeAction"],"target":target}),
                 );
             }
         }
@@ -2590,6 +2646,31 @@ impl Backend {
             },
         ))
     }
+    pub(crate) fn binding_request(
+        &mut self,
+        handle: &str,
+        value: &Value,
+        gesture: Option<u64>,
+    ) -> Result<Request, String> {
+        let time = self.time();
+        self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+        if self.native.fields.contains_key(handle) {
+            return Err("Local controls must dispatch their authored change listener".into());
+        }
+        self.validate_binding_owner(handle)?;
+        if matches!(self.panel_id.as_str(), "layer-effects" | "color")
+            || (self.panel_id == "inspector" && handle.starts_with("effect-parameter:"))
+        {
+            return self.parameter_write(handle, value, time);
+        }
+        self.ensure_model()?;
+        let inspector = self.model.as_mut().ok_or("No open project")?;
+        let value = model(value)?;
+        match gesture {
+            Some(id) => self.native.properties.scrub(inspector, self.caller, handle, id, value, time),
+            None => self.native.properties.write(inspector, self.caller, handle, value, time),
+        }
+    }
     pub(crate) fn native_command(
         &mut self,
         command: &str,
@@ -2653,31 +2734,8 @@ impl Backend {
                 self.inspector_snapshot()?
             }
             "panel.binding" => {
-                self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
                 let handle = args["handle"].as_str().ok_or("binding handle")?;
-                if self.native.fields.contains_key(handle) {
-                    return Err(
-                        "Local controls must dispatch their authored change listener".into(),
-                    );
-                }
-                self.validate_binding_owner(handle)?;
-                // Effect Controls and the Color panel write effect parameters.
-                if matches!(self.panel_id.as_str(), "layer-effects" | "color")
-                    || (self.panel_id == "inspector" && handle.starts_with("effect-parameter:"))
-                {
-                    return self
-                        .parameter_write(handle, &args["value"], time)
-                        .map(NativeCommand::Kernel);
-                }
-                self.ensure_model()?;
-                let request = self.native.properties.write(
-                    self.model.as_mut().ok_or("No open project")?,
-                    self.caller,
-                    handle,
-                    model(&args["value"])?,
-                    time,
-                )?;
-                return Ok(NativeCommand::Kernel(request));
+                return self.binding_request(handle, &args["value"], None).map(NativeCommand::Kernel);
             }
             "panel.timeline" => {
                 return self.timeline_intent(args);
@@ -2691,6 +2749,9 @@ impl Backend {
                 let p = self.published().ok_or("closed")?;
                 let vm = pm_panel_viewerchrome::ViewModel::read(&p, self.kernel.state().revision)
                     .map_err(|e| e.to_string())?;
+                if self.promoted_from_revision.is_some() {
+                    self.native.viewer.advance_unchanged_revision(&vm.stamp);
+                }
                 let viewport = self.viewer_viewport(&vm)?;
                 let plan = self
                     .native
@@ -2705,38 +2766,9 @@ impl Backend {
                         return Ok(NativeCommand::Kernel(request));
                     }
                     pm_panel_viewerchrome::Effect::Host(action) => {
-                        use pm_panel_viewerchrome::{HostAction, TransportAction};
-                        let action = match action {
-                            HostAction::Transport(action) => match action {
-                                TransportAction::Seek(time) => json!({"kind":"seek","time":time}),
-                                TransportAction::Step(frames) => {
-                                    json!({"kind":"command","name":"stepFrames","args":[frames]})
-                                }
-                                TransportAction::Toggle => json!({"kind":"command","name":"play"}),
-                                TransportAction::Start => {
-                                    json!({"kind":"command","name":"gotoStart"})
-                                }
-                                TransportAction::End => json!({"kind":"command","name":"gotoEnd"}),
-                                TransportAction::WorkIn => {
-                                    json!({"kind":"command","name":"gotoWorkIn"})
-                                }
-                                TransportAction::WorkOut => {
-                                    json!({"kind":"command","name":"gotoWorkOut"})
-                                }
-                                TransportAction::Pause => json!({"kind":"pause"}),
-                            },
-                            HostAction::OpenComposition(id) => {
-                                json!({"kind":"openComposition","id":id})
-                            }
-                            HostAction::FocusGroup(id) => {
-                                json!({"kind":"focusGroup","id":id})
-                            }
-                            HostAction::Command { id, args } => {
-                                json!({"kind":"command","name":id,"args":args.iter().map(wire).collect::<Vec<_>>()})
-                            }
-                            other => json!({"kind":"unavailable","action":format!("{other:?}")}),
-                        };
-                        self.native.platform.push(("viewer.action".into(), action));
+                        self.native
+                            .typed_platform
+                            .push(crate::PlatformAction::Viewer(action));
                         Value::Null
                     }
                 }
@@ -2798,6 +2830,12 @@ impl Backend {
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
+                    if action["type"] == "enterSignInCode" {
+                        // The app's native sheet takes the code.
+                        drop(state);
+                        self.native.platform.push(("command".into(), json!({"name": "signInCode.claude"})));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
                     if action["type"] == "retryConnection" {
                         if let Some(accounts) = link.accounts() {
                             accounts.refresh(provider);
@@ -2806,19 +2844,17 @@ impl Backend {
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
-                    if action["type"] == "pickRegion" {
-                        // The window shows a crosshair over the editor; what
-                        // is selected belongs to the thread that opened it.
-                        if args["target"]["project"].as_str() != Some(state.panel.project())
-                            || args["target"]["thread"].as_str() != Some(&thread)
-                        {
-                            return Err("The attachment's thread changed.".into());
-                        }
-                        let input = json!({"project":state.panel.project(), "thread":thread});
+                    if action["type"] == "comment" {
+                        // The viewer's Comment tool, or Select once it is on.
+                        // What is posted there
+                        // comes back as this message's attachments, through
+                        // `Builtins::agent_attach_for`.
+                        let on = self.native.facts["tool"]["tool"] == "comment";
+                        let tool = if on { "toolSelect" } else { "toolComment" };
                         drop(state);
                         self.native
                             .platform
-                            .push(("agent.pickRegion".into(), input));
+                            .push(("command".into(), json!({"name":tool, "args":[]})));
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
@@ -2828,7 +2864,7 @@ impl Backend {
                         {
                             return Err("The attachment's thread changed.".into());
                         }
-                        let input = json!({"paths":action["paths"], "project":state.panel.project(), "thread":thread});
+                        let input = json!({"paths":action["paths"], "media":action["media"], "project":state.panel.project(), "thread":thread});
                         drop(state);
                         self.native
                             .platform
@@ -2878,6 +2914,14 @@ impl Backend {
                         self.native
                             .platform
                             .push(("agent.changes".into(), change.to_json()));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if action["type"] == "copy" {
+                        let text = action["text"].as_str().unwrap_or_default().to_owned();
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.copy".into(), json!({ "text": text })));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openMedia" {
@@ -3075,14 +3119,6 @@ impl Backend {
                         && let Some(text) = action["text"].as_str()
                     {
                         link.typed(&thread, text);
-                        // Aero's session looks with its own tool: nothing to take ahead.
-                        if state
-                            .panel
-                            .session(&thread)
-                            .is_ok_and(|s| s.settings.provider != pm_agents::Provider::Aero)
-                        {
-                            link.look_ahead(&self.kernel, state.panel.project(), text);
-                        }
                     }
                     if sending {
                         link.reset_rows(&thread);
@@ -3624,6 +3660,27 @@ pub(crate) fn extension_kind(contributes: &[String]) -> &'static str {
     } else {
         "Other"
     }
+}
+/// An extension's name as people see it: as its host last read it, else,
+/// before any window ran it, the one its Store release was admitted with.
+/// `None`: neither is known (its id is all there is).
+pub fn extension_name(entry: &pm_kernel::state::ExtensionEntry) -> Option<String> {
+    let text = |value: Option<&pm_model::Value>| {
+        value
+            .and_then(pm_model::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+    };
+    text(entry.source.get("hostRecord").and_then(|h| h.get("name"))).or_else(|| {
+        text(
+            entry
+                .source
+                .get("storeHostV1")
+                .and_then(|slot| slot.get("active"))
+                .and_then(|active| active.get("manifest"))
+                .and_then(|manifest| manifest.get("name")),
+        )
+    })
 }
 /// The health the extension host already publishes. Off is a separate choice.
 pub(crate) fn extension_attention(host: Option<&pm_model::Value>) -> Option<&'static str> {

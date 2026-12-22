@@ -361,10 +361,6 @@ fn require_write_permission(ctx: &mut Context<'_>, target: &Path, verb: &str) ->
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// shell (live streaming + Stop/Pause process-group kill + interact/stop)
-// ---------------------------------------------------------------------------
-
 fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<Outcome, String> {
     if ctx.access == Access::Editor {
         return Err("Shell commands are outside Editor access. Ask the user to change Access.".into());
@@ -612,10 +608,6 @@ fn wait_shell(
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// read_file, write_file, edit_file, glob_files, grep_files
-// ---------------------------------------------------------------------------
 
 fn image_mime(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -935,10 +927,6 @@ fn grep_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     }))
 }
 
-// ---------------------------------------------------------------------------
-// web_fetch & web_search (full network freedom in Project/Computer)
-// ---------------------------------------------------------------------------
-
 fn web_fetch(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     if ctx.access == Access::Editor {
         return Err("web_fetch is outside Editor access. Ask the user to change Access.".into());
@@ -1111,10 +1099,6 @@ fn extract_attr<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     Some(&text[i..i + end])
 }
 
-// ---------------------------------------------------------------------------
-// ask_user_question (interactive Agent panel question card)
-// ---------------------------------------------------------------------------
-
 fn ask_user_question(args: &Value, ctx: &mut Context<'_>) -> Result<ToolResult, String> {
     let questions = args["questions"]
         .as_array()
@@ -1165,10 +1149,6 @@ fn ask_user_question(args: &Value, ctx: &mut Context<'_>) -> Result<ToolResult, 
     let answers = (ctx.ask_user)(card)?;
     Ok(ToolResult::text(json!({"answers": answers}).to_string()))
 }
-
-// ---------------------------------------------------------------------------
-// agent (sub-agents backed by a real child Aero Runtime)
-// ---------------------------------------------------------------------------
 
 fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<ToolResult, String> {
     if ctx.subagent_depth >= 1 {
@@ -1331,10 +1311,6 @@ fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Resul
     Err(format!("Sub-agent '{agent_name}' exceeded its time limit."))
 }
 
-// ---------------------------------------------------------------------------
-// skill (discover & read project/user skills)
-// ---------------------------------------------------------------------------
-
 fn skill_dirs(workspace: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![
         workspace.join(".devin/skills"),
@@ -1407,10 +1383,6 @@ fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
         other => Err(format!("Unsupported skill action '{other}'. Use list or read.")),
     }
 }
-
-// ---------------------------------------------------------------------------
-// mcp (external user-configured MCP servers via stdio JSON-RPC)
-// ---------------------------------------------------------------------------
 
 fn run_mcp(args: &Value, access: Access, loaded: &crate::user_mcp::Loaded) -> Result<ToolResult, String> {
     if access == Access::Editor {

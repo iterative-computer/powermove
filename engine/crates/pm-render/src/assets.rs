@@ -26,20 +26,6 @@ pub trait AssetResolver: Send + Sync {
     }
 }
 
-/// Reads the record's `sourcePath` (linked media).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SourcePaths;
-
-impl AssetResolver for SourcePaths {
-    fn path(&self, _asset: &str, record: Option<&Node>) -> Option<PathBuf> {
-        let path = record?.get("sourcePath")?;
-        match path.kind() {
-            pm_model::NodeKind::String(s) => Some(PathBuf::from(s.to_string_lossy())),
-            _ => None,
-        }
-    }
-}
-
 /// A fixed map from asset id to path, with an optional fallback resolver.
 #[derive(Default)]
 pub struct MapResolver {

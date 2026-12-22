@@ -36,7 +36,7 @@ fn main() {
     }
     if frames.is_empty() {
         let p = pm_media::probe::probe(path).unwrap_or_else(|e| panic!("{e}"));
-        println!("{}", p.probe.to_json().unwrap());
+        println!("{}", serde_json::to_string_pretty(&p.probe).unwrap());
         return;
     }
     let src = MediaSource::open(path).unwrap_or_else(|e| panic!("{e}"));

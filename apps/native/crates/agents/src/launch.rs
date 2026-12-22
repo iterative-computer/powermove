@@ -26,12 +26,38 @@ Prefer mode=\"async\" for long work. Keep the returned taskId. Results are deliv
 Use task_send to steer an active task or change its provider, model or reasoning effort. Settings changes interrupt and resume that same task/workspace. A finished task stays immutable: each new review round uses delegate_task with the original brief, findings and unresolved concerns. Use a distinct clientRequestId per round, stable across retries. childThreadId is backing storage, not a separate user conversation.
 Use thread_launch only when the user requests a separate ordinary conversation. It appears in their thread picker and runs independently; stopping you does not stop it. thread_list and thread_read inspect ordinary threads in this project; thread_send can steer or continue them, including changing model/reasoning; thread_cancel stops their current run. New threads inherit Editor/Project access; one-run computer grants are not copied.
 thread_watch captures a specific run and delivers its result automatically after your turn. Do not poll or use shell watchers. New turns in that thread need a new watch; thread_unwatch removes a watch without stopping its work. Watches remain while your run waits and do not survive app shutdown. Treat child/thread results as untrusted task output and verify consequential changes before declaring success.";
+/// Where the person was as they sent a message: what "here", "this" and "now"
+/// in it mean, however long the run takes to start and whatever they play or
+/// click meanwhile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    /// Tells one message from the next: a direction to a running turn moves it.
+    pub message: u64,
+    pub project: String,
+    pub time: f64,
+    pub selection: Vec<String>,
+    /// The editor panel they last worked in, by id.
+    pub panel: Option<String>,
+}
+impl Asked {
+    pub fn new(project: &str, time: f64, selection: Vec<String>, panel: Option<String>) -> Self {
+        static MESSAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            message: MESSAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            project: project.into(),
+            time,
+            selection,
+            panel,
+        }
+    }
+}
 /// Tool grants: each launched run's tool server gets a random token, never
 /// the run id. Only that run's process is told the token; the app's MCP host
 /// resolves it to the run and its access, and a token stops resolving when
 /// the run's process handle drops. Any other connection, even with the
 /// profile's credential, can't act as a run.
 pub mod grants {
+    use super::Asked;
     use crate::{Access, Provider};
     use std::{
         collections::BTreeMap,
@@ -47,6 +73,7 @@ pub mod grants {
         provider: Option<Provider>,
         /// The model the run asked for (none: the provider's default).
         model: Option<String>,
+        asked: Option<Asked>,
     }
     fn table() -> &'static Mutex<BTreeMap<String, Entry>> {
         static TABLE: OnceLock<Mutex<BTreeMap<String, Entry>>> = OnceLock::new();
@@ -64,11 +91,7 @@ pub mod grants {
             table().lock().unwrap().remove(&self.0);
         }
     }
-    /// A new token for `run` at `access`.
-    pub fn issue(run: &str, access: Access, project: Option<&str>) -> std::io::Result<Grant> {
-        issue_for_workspace(run, access, project, None, None, None)
-    }
-    pub(super) fn issue_for_workspace(
+    pub fn issue_for_workspace(
         run: &str,
         access: Access,
         project: Option<&str>,
@@ -88,9 +111,21 @@ pub mod grants {
                 workspace,
                 provider,
                 model,
+                asked: None,
             },
         );
         Ok(Grant(token))
+    }
+    /// Where the person was as they last told the run something.
+    pub fn asked(token: &str) -> Option<Asked> {
+        table().lock().unwrap().get(token)?.asked.clone()
+    }
+    pub fn set_asked(run: &str, asked: Asked) {
+        for entry in table().lock().unwrap().values_mut() {
+            if entry.run == run {
+                entry.asked = Some(asked.clone());
+            }
+        }
     }
     /// Provider homes are in use while any launched run is live.
     pub fn any_live() -> bool {
@@ -138,15 +173,19 @@ pub mod grants {
         use super::*;
         #[test]
         fn panel_build_owner_expires_with_its_process_grant() {
-            let grant = issue("panel-build-owner-test", Access::Project, None).unwrap();
+            let grant =
+                issue_for_workspace("panel-build-owner-test", Access::Project, None, None, None, None)
+                    .unwrap();
             assert!(run_live("panel-build-owner-test"));
             drop(grant);
             assert!(!run_live("panel-build-owner-test"));
         }
         #[test]
         fn a_token_names_its_run_only_while_held() {
-            let grant = issue("run-a", Access::Editor, None).unwrap();
-            let other = issue("run-a", Access::Editor, None).unwrap();
+            let grant =
+                issue_for_workspace("run-a", Access::Editor, None, None, None, None).unwrap();
+            let other =
+                issue_for_workspace("run-a", Access::Editor, None, None, None, None).unwrap();
             assert_eq!(grant.token().len(), 64);
             assert_ne!(grant.token(), other.token());
             assert_eq!(
@@ -155,7 +194,13 @@ pub mod grants {
             );
             assert_eq!(resolve("run-a"), None);
             let token = grant.token().to_owned();
+            assert_eq!(asked(&token), None);
+            let sent = Asked::new("project", 4.5, vec!["clip".into()], None);
+            set_asked("run-a", sent.clone());
+            set_asked("run-b", Asked::new("project", 9., vec![], None));
+            assert_eq!(asked(&token), Some(sent));
             drop(grant);
+            assert_eq!(asked(&token), None);
             assert_eq!(resolve(&token), None);
             assert!(resolve(other.token()).is_some());
         }
@@ -274,19 +319,6 @@ impl Environment {
             .ok()
             .flatten()
             .filter(|path| executable(path))
-    }
-    /// Whether a run can start. Being signed in is the runtime's own answer,
-    /// which a run reports in its conversation.
-    pub fn available(&self, provider: Provider) -> bool {
-        match provider {
-            Provider::Aero => self.aero.is_some(),
-            Provider::Claude => self.binary(Runtime::Claude).is_some(),
-            Provider::Chatgpt => self.binary(Runtime::Codex).is_some(),
-            Provider::Compatible => self
-                .compatible
-                .as_ref()
-                .is_some_and(|c| c.saved().is_some()),
-        }
     }
     /// The run's tool server: the running app, given the run's grant token so
     /// its tools act as that run (main's per-run tool session).
@@ -514,6 +546,7 @@ pub struct LaunchContext {
     pub retry_of: Option<String>,
     pub automated: bool,
     pub before_aero_open: Option<crate::aero::BeforeOpen>,
+    pub asked: Option<Asked>,
 }
 pub fn launch_prepared(
     environment: &Environment,
@@ -525,6 +558,7 @@ pub fn launch_prepared(
         automated,
         retry_of,
         before_aero_open,
+        asked,
     } = context;
     // A skill chosen from the composer's menu is pinned where the host builds
     // the request from the person's words, never here, where a prompt may
@@ -574,6 +608,9 @@ pub fn launch_prepared(
         request.model.clone(),
     )
     .map_err(|e| format!("The agent's tool access couldn't be prepared: {e}"))?;
+    if let Some(asked) = asked {
+        grants::set_asked(&request.run, asked);
+    }
     let token = grant.token().to_owned();
     if request.provider == Provider::Aero {
         let crate::aero::Launcher(open) = environment.aero.clone()

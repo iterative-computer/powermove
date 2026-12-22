@@ -5,7 +5,6 @@
 //! is the tile's plus the gap (`Radii::around`, the inverse of `nested`).
 //! The stroke is centred on a line half its width beyond that edge, so the
 //! visible gap is exactly the token.
-use objc2::rc::Retained;
 use objc2_app_kit::{NSBezierPath, NSColor};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use pm_design::{Radii, Settings};
@@ -47,11 +46,6 @@ impl Ring {
     }
 }
 
-/// A token colour (0xRRGGBB) in sRGB.
-pub(super) fn srgb(rgb: u32, alpha: f64) -> Retained<NSColor> {
-    let channel = |shift: u32| ((rgb >> shift) & 255) as f64 / 255.;
-    NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
-}
 
 #[cfg(test)]
 mod tests {

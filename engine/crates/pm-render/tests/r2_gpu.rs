@@ -156,9 +156,9 @@ fn shader_cache_ignores_unused_time_and_preserves_animated_output() {
     let mut r = renderer();
     let (w, h) = (97, 51);
     let static_source =
-        "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.125, 0.5, p.y / 128.0, 1.0); }";
+        "void main() { fragColor = vec4(0.125, 0.5, gl_FragCoord.y / 128.0, 1.0); }";
     let moving_source =
-        "void mainImage(out vec4 c, in vec2 p) { c = vec4(iTime / 2.0, p.y / 128.0, 0.5, 1.0); }";
+        "void main() { fragColor = vec4(iTime / 2.0, gl_FragCoord.y / 128.0, 0.5, 1.0); }";
     let doc = document(
         w,
         h,
@@ -191,13 +191,13 @@ fn shader_cache_ignores_unused_time_and_preserves_animated_output() {
 }
 
 const ADVERSARIAL: &str = r#"
-void mainImage(out vec4 c, in vec2 p) {
-    ivec2 xy = ivec2(floor(p));
+void main() {
+    ivec2 xy = ivec2(gl_FragCoord.xy);
     float alternating = ((xy.x ^ xy.y) & 1) != 0 ? 12.0 : -0.75;
     float marker = xy == ivec2(3, 7) ? 7.0 : 0.0;
     float tiny = uintBitsToFloat(0x33800000u);
     float minusZero = uintBitsToFloat(0x80000000u);
-    c = vec4(alternating, marker, xy.y % 2 == 0 ? tiny : minusZero, 1.0);
+    fragColor = vec4(alternating, marker, xy.y % 2 == 0 ? tiny : minusZero, 1.0);
 }
 "#;
 

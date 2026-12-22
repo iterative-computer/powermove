@@ -820,42 +820,26 @@ pub fn sources(p: &Parameters) -> Result<(String, String), String> {
     ))
 }
 
-/// The parameters of today's `MeshStandardMaterial` (the 3D runtime's
-/// material for primitives) with hemisphere and directional lights, ACES
-/// Filmic, sRGB output, no shadows, no maps.
-pub fn standard_material(
-    name: &str,
-    double_sided: bool,
-    hemi_lights: u32,
-    dir_lights: u32,
-) -> Result<Parameters, String> {
-    Ok(Parameters {
-        shader_type: "MeshStandardMaterial".into(),
-        shader_name: name.into(),
-        defines: vec![("STANDARD".into(), String::new())],
-        vertex_shader: chunk("meshphysical_vert")
-            .ok_or("meshphysical_vert")?
-            .into(),
-        fragment_shader: chunk("meshphysical_frag")
-            .ok_or("meshphysical_frag")?
-            .into(),
-        tone_mapping: ToneMapping::AcesFilmic,
-        opaque: true,
-        output_srgb: true,
-        double_sided,
-        num_hemi_lights: hemi_lights,
-        num_dir_lights: dir_lights,
-        ..Parameters::default()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn standard_program_resolves_and_unrolls() {
-        let p = standard_material("Surface", true, 1, 1).unwrap();
+        let p = Parameters {
+            shader_type: "MeshStandardMaterial".into(),
+            shader_name: "Surface".into(),
+            defines: vec![("STANDARD".into(), String::new())],
+            vertex_shader: chunk("meshphysical_vert").unwrap().into(),
+            fragment_shader: chunk("meshphysical_frag").unwrap().into(),
+            tone_mapping: ToneMapping::AcesFilmic,
+            opaque: true,
+            output_srgb: true,
+            double_sided: true,
+            num_hemi_lights: 1,
+            num_dir_lights: 1,
+            ..Parameters::default()
+        };
         let (v, f) = sources(&p).unwrap();
         assert!(v.starts_with("#version 300 es\n"));
         assert!(v.contains("\n#define attribute in\n"));

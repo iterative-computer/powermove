@@ -71,10 +71,7 @@ pub mod transition_fit;
 pub mod vector;
 
 pub use comp::{Comp, CompError};
-pub use evaluator::{
-    CacheStats, Content, ErrorKey, EvalHooks, Evaluator, NoHooks, PropAddress, PropEval, PropId,
-    ValueKind, Via,
-};
+pub use evaluator::{Content, ErrorKey, EvalHooks, Evaluator, NoHooks, PropEval};
 pub use expr::{CompiledExpression, ExprContext, ExprDeps, ExprError, ExpressionEngine};
 pub use js_sem::{JsResult, JsThrow, JsValue};
 pub use scope::Scope;

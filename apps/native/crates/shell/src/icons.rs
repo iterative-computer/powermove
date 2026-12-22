@@ -86,9 +86,9 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // The Agent composer's "+": the same plus in Pierre's 1.5 px line,
         // drawn large and light beside the draft.
         "composer.add" => g(drawn!("plus-thin")),
-        // The composer's capture: a viewfinder's four corners round a dot,
-        // in the same line as its "+".
-        "composer.capture" => g(drawn!("capture")),
+        // The composer's Comment: a comment pin's own shape, in the same
+        // line as its "+".
+        "composer.comment" => g(drawn!("comment")),
         // The composer's Send and Stop, inside their circle.
         "composer.send" => turned(pierre!("Arrow"), 1),
         "composer.stop" => g(drawn!("stop")),
@@ -222,9 +222,25 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "square.dashed" => g(drawn!("dashed")),
         "lightbulb" => g(pierre!("BulbFill")),
         "square.stack.3d.up" | "square.stack.3d.down.right" => g(pierre!("Layers")),
+        // The Store: a listing's facts, its files, and its lists' controls.
+        "tag" => g(pierre!("TagFill")),
+        "arrow.down.circle" => g(pierre!("Download")),
+        "arrow.triangle.branch" => g(pierre!("Branch")),
+        "checkmark.shield" | "exclamationmark.shield" => g(pierre!("ShieldFill")),
+        "laptopcomputer" => g(pierre!("Laptop")),
+        "doc.text" => g(pierre!("FileText")),
+        "book" => g(pierre!("Book")),
+        "chevron.left.forwardslash.chevron.right" => g(pierre!("Code")),
+        "file" => g(pierre!("File")),
+        "file.code" => g(pierre!("FileCode")),
+        "file.data" => g(pierre!("Braces")),
+        "folder.open" => g(pierre!("FolderOpen")),
+        "sparkle" => g(pierre!("Sparkle")),
+        "pencil" => g(pierre!("Pencil")),
+        "line.3.horizontal.decrease" => g(pierre!("Filter")),
+        "arrow.up.arrow.down" => g(pierre!("ArrowsUpDown")),
         // Agent provider marks in the composer model picker.
         "provider.openai" => g(drawn!("provider-openai")),
-        "provider.claude" => g(drawn!("provider-claude")),
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
@@ -395,7 +411,7 @@ mod tests {
         "distribute.vertical.center",
         "plus",
         "composer.add",
-        "composer.capture",
+        "composer.comment",
         "composer.send",
         "composer.stop",
         "composer.chevron",

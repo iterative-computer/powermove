@@ -22,29 +22,44 @@ export async function claimGcCandidates(data: Data, limit = 500): Promise<string
   return rows.map(row => row.sha);
 }
 
-export async function sweepClaimed(data: Data, env: CloudflareBindings, shas: string[]): Promise<void> {
-  for (const sha of shas) {
-    const deleting = await data.tx(async tx => {
-      const [row] = await tx.select({sha:objects.sha,gcState:objects.gcState,referenced:sql<boolean>`${hasReleaseReference(sql`${objects.sha}`)}`,
-        leased:sql<boolean>`exists (select 1 from object_leases l where l.sha = ${objects.sha} and l.expires_at > now())`})
-        .from(objects).where(eq(objects.sha,sha)).for('update').limit(1);
-      if (!row) return false;
-      if (row.gcState === 'deleting') return true;
-      if (row.gcState !== 'claimed') return false;
-      if (row.referenced || row.leased) {
-        await tx.update(objects).set({gcState:'live',lastSeenAt:new Date()}).where(eq(objects.sha,sha));
-        return false;
-      }
-      await tx.update(objects).set({gcState:'deleting'}).where(eq(objects.sha,sha));
-      return true;
-    });
-    if (!deleting) continue;
+/**
+ * Moves a claimed, unreferenced, unleased object to `deleting`; `true` when it is (or already was) there. Nothing
+ * revives a `deleting` row: upload and presence refuse it and publish locks only `live` rows.
+ */
+export async function markDeleting(data: Data, sha: string): Promise<boolean> {
+  return data.tx(async tx => {
+    const [row] = await tx.select({gcState:objects.gcState,referenced:sql<boolean>`${hasReleaseReference(sql`${objects.sha}`)}`,
+      leased:sql<boolean>`exists (select 1 from object_leases l where l.sha = ${objects.sha} and l.expires_at > now())`})
+      .from(objects).where(eq(objects.sha,sha)).for('update').limit(1);
+    if (!row) return false;
+    if (row.gcState === 'deleting') return true;
+    if (row.gcState !== 'claimed') return false;
+    if (row.referenced || row.leased) {
+      await tx.update(objects).set({gcState:'live',lastSeenAt:new Date()}).where(eq(objects.sha,sha));
+      return false;
+    }
+    await tx.update(objects).set({gcState:'deleting'}).where(eq(objects.sha,sha));
+    return true;
+  });
+}
+
+/**
+ * Deletes a `deleting` object's bytes while holding its row lock, then the row. The lock binds the R2 delete to
+ * that row: an overlapping sweep that already removed it finds no row and deletes nothing, and a re-upload (a new
+ * `live` row) waits for this transaction, so its bytes always land after this delete.
+ */
+export async function deleteMarked(data: Data, env: CloudflareBindings, sha: string): Promise<void> {
+  await data.tx(async tx => {
+    const [row] = await tx.select({gcState:objects.gcState}).from(objects).where(eq(objects.sha,sha)).for('update').limit(1);
+    if (row?.gcState !== 'deleting') return;
     await env.OBJECTS.delete(`objects/${sha}`);
-    await data.tx(async tx => {
-      await tx.delete(objectLeases).where(and(eq(objectLeases.sha,sha),sql`${objectLeases.expiresAt} <= now()`));
-      await tx.delete(objects).where(and(eq(objects.sha,sha),eq(objects.gcState,'deleting')));
-    });
-  }
+    await tx.delete(objectLeases).where(and(eq(objectLeases.sha,sha),sql`${objectLeases.expiresAt} <= now()`));
+    await tx.delete(objects).where(and(eq(objects.sha,sha),eq(objects.gcState,'deleting')));
+  });
+}
+
+export async function sweepClaimed(data: Data, env: CloudflareBindings, shas: string[]): Promise<void> {
+  for (const sha of shas) if (await markDeleting(data, sha)) await deleteMarked(data, env, sha);
 }
 
 export async function runGc(data: Data, env: CloudflareBindings): Promise<void> {

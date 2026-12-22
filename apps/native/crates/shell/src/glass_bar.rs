@@ -9,6 +9,7 @@
 //! spinner or a symbol, may take a tone, and grows into a card with its
 //! buttons under its two lines when something needs the person. The system
 //! draws, tracks and focuses it; GPUI only places it (`NativeControlSlot`).
+use crate::appkit::{gpui_view, native_color};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -33,6 +34,10 @@ const INSET: f64 = 4.;
 const LEAD: f64 = 14.;
 /// A symbol button's width: the toolbar's tool segment.
 const SYMBOL_SEGMENT: f64 = 34.;
+/// How much lower a titled button stands than a symbol one: the toolbar
+/// bezel draws its title above its middle, and this centres the title's
+/// capitals in the capsule, as the label's are.
+const TITLE_DROP: f64 = 0.5;
 /// How far a line's end fades when it is longer than its room (the
 /// timeline's text fade).
 const FADE: f64 = 20.;
@@ -90,8 +95,8 @@ define_class!(
 /// floats one over its overlay.
 pub(crate) struct Capsule {
     pub(crate) root: Retained<NSView>,
-    glass: Retained<NSView>,
-    label: Retained<NSTextField>,
+    glass: Retained<NSGlassEffectView>,
+    pub(crate) label: Retained<NSTextField>,
     /// The quieter second line (hidden while empty).
     detail: Retained<NSTextField>,
     pub(crate) controls: Retained<NSView>,
@@ -195,21 +200,9 @@ impl Capsule {
         detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
         detail.setLineBreakMode(NSLineBreakMode::ByClipping);
         detail.setHidden(true);
-        let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView")
-            .is_some()
-        {
-            let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
-            let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-            v.setContentView(Some(&body));
-            Retained::into_super(v)
-        } else {
-            let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
-            v.setMaterial(NSVisualEffectMaterial::HUDWindow);
-            v.setState(NSVisualEffectState::Active);
-            v.setWantsLayer(true);
-            Retained::into_super(v)
-        };
-        let body = crate::native::contents(&glass);
+        let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+        let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        glass.setContentView(Some(&body));
         body.addSubview(&label);
         body.addSubview(&detail);
         body.addSubview(&controls);
@@ -238,7 +231,7 @@ impl Capsule {
             self.body_size,
             unsafe { NSFontWeightRegular },
         )));
-        let ink = tone.map_or_else(NSColor::labelColor, crate::native::native_color);
+        let ink = tone.map_or_else(NSColor::labelColor, native_color);
         self.label.setTextColor(Some(&ink));
         if self.lead.as_ref().map(|(l, _)| l) != Some(lead) {
             if let Some((_, view)) = self.lead.take() {
@@ -318,10 +311,7 @@ impl Capsule {
             .setAccessibilityLabel(Some(&NSString::from_str(label)));
         self.detail.setStringValue(&NSString::from_str(detail));
         self.detail.setHidden(detail.is_empty());
-        let ink = color.map_or_else(NSColor::secondaryLabelColor, |c| {
-            let f = |shift: u32| ((c >> shift) & 0xff) as f64 / 255.;
-            NSColor::colorWithSRGBRed_green_blue_alpha(f(16), f(8), f(0), 1.)
-        });
+        let ink = color.map_or_else(NSColor::secondaryLabelColor, native_color);
         self.detail.setTextColor(Some(&ink));
         self.layout(!detail.is_empty(), room)
     }
@@ -371,12 +361,7 @@ impl Capsule {
         self.root
             .setFrameSize(NSSize::new(width + 2. * MARGIN, height + 2. * MARGIN));
         self.glass.setFrame(glass);
-        if let Some(v) = self.glass.downcast_ref::<NSGlassEffectView>() {
-            v.setCornerRadius(radius);
-        } else if let Some(layer) = self.glass.layer() {
-            layer.setCornerRadius(radius);
-            layer.setMasksToBounds(true);
-        }
+        self.glass.setCornerRadius(radius);
         let body = crate::native::contents(&self.glass);
         body.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
         // The lines stand as one block, centred (a card's at its top); the
@@ -400,10 +385,21 @@ impl Capsule {
                 ));
             }
         }
+        // Beside the label the buttons centre by what they draw, not their
+        // frames: a toolbar bezel keeps more room under it than over it.
+        let mut below = 0.;
+        for view in self.controls.subviews().iter() {
+            let Some(b) = view.downcast_ref::<NSButton>() else { continue };
+            let insets = b.alignmentRectInsets();
+            below = (insets.bottom - insets.top) / 2.;
+            let symbol = b.imagePosition() == NSCellImagePosition::ImageOnly;
+            let drop = if stacked || symbol { 0. } else { TITLE_DROP };
+            b.setFrameOrigin(NSPoint::new(b.frame().origin.x, -drop));
+        }
         self.controls.setFrameOrigin(if stacked {
             NSPoint::new(width - CARD_INSET - seg.width, CARD_INSET)
         } else {
-            NSPoint::new(width - INSET - seg.width, ((height - seg.height) / 2.).round())
+            NSPoint::new(width - INSET - seg.width, (height - seg.height) / 2. - below)
         });
         (width, height)
     }
@@ -440,14 +436,7 @@ impl GlassBar {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let RawWindowHandle::AppKit(handle) =
-            HasWindowHandle::window_handle(window).unwrap().as_raw()
-        else {
-            unreachable!()
-        };
-        let gpui: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let gpui = gpui_view(window).expect("a macOS window");
         let mtm = MainThreadMarker::new().unwrap();
         let (tx, rx) = async_channel::bounded(8);
         let target: Retained<Target> = unsafe {

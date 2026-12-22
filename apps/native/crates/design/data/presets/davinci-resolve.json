@@ -1,0 +1,115 @@
+{
+  "name": "DaVinci Resolve",
+  "accent": "#E05252",
+  "theme": {
+    "mode": "dark",
+    "dark_tokens": {
+      "colors.accent": "#E05252",
+      "colors.accent_text": "#F07878",
+      "colors.field": "#19191D",
+      "colors.floating": "#2E2E34",
+      "colors.focus": "#E05252",
+      "colors.panel": "#242428",
+      "colors.panel_secondary": "#1D1D21",
+      "colors.separator": "#34343B",
+      "colors.viewer": "#141417",
+      "colors.window": "#1B1B1E",
+      "metrics.control_radius": "3",
+      "metrics.gap": "4",
+      "metrics.panel_radius": "4"
+    }
+  },
+  "controls": {
+    "style": {
+      "material": "flat",
+      "shape": "square",
+      "radius": 2,
+      "fill": "#1F1F23",
+      "hoverFill": "#2C2C32",
+      "activeFill": "#E05252",
+      "selectedFill": "#E05252",
+      "textColor": "#D0D0D6",
+      "activeTextColor": "#FFFFFF",
+      "borderColor": "#34343B",
+      "borderWidth": 1,
+      "shadow": false
+    },
+    "also": {
+      "timeline:mode": {
+        "fill": "#18181B",
+        "selectedFill": "#26262C",
+        "accent": "#E05252",
+        "variant": "underline"
+      }
+    }
+  },
+  "layout": {
+    "version": 1,
+    "workspace": "davinci-resolve",
+    "docks": [
+      {"id": "left", "size": 260, "groups": [{"tabs": ["assets", "fxbrowser"], "active": 0}]},
+      {"id": "center", "groups": [{"tabs": ["viewer"], "active": 0}]},
+      {
+        "id": "right",
+        "size": 320,
+        "groups": [
+          {"tabs": ["inspector", "color"], "active": 0},
+          {"tabs": ["scopes"], "active": 0, "size": 220}
+        ]
+      },
+      {"id": "bottom", "size": 280, "groups": [{"tabs": ["timeline"], "active": 0}]}
+    ],
+    "full_width_bottom": true
+  },
+  "headers": {
+    "assets": {"title": "Media Pool"},
+    "color": {"title": "Color"},
+    "fxbrowser": {"title": "Effects"},
+    "inspector": {"title": "Inspector"},
+    "scopes": {"title": "Scopes"},
+    "timeline": {"title": "Timeline"},
+    "viewer": {"title": "Viewer"}
+  },
+  "toolbar": {
+    "order": ["title", "tools", "add", "flexibleSpace", "agent", "export", "panelLibrary", "settings"],
+    "centered": [],
+    "style": "unifiedCompact"
+  },
+  "bindings": [
+    {"command": "play", "keys": ["space"]},
+    {"command": "shuttleBackward", "keys": ["j"]},
+    {"command": "shuttleStop", "keys": ["k"]},
+    {"command": "shuttleForward", "keys": ["l"]},
+    {"command": "prevFrame", "keys": ["left"]},
+    {"command": "nextFrame", "keys": ["right"]},
+    {"command": "prevEdge", "keys": ["up"]},
+    {"command": "nextEdge", "keys": ["down"]},
+    {"command": "workIn", "keys": ["i"]},
+    {"command": "workOut", "keys": ["o"]},
+    {"command": "gotoWorkIn", "keys": ["shift+i"]},
+    {"command": "gotoWorkOut", "keys": ["shift+o"]},
+    {"command": "rippleTrimIn", "keys": ["shift+["]},
+    {"command": "rippleTrimOut", "keys": ["shift+]"]},
+    {"command": "extendEdit", "keys": ["e"]},
+    {"command": "nudgeLayerTime", "args": [-1], "keys": [","]},
+    {"command": "nudgeLayerTime", "args": [1], "keys": ["."]},
+    {"command": "toolSelect", "keys": ["a"]},
+    {"command": "timeline.tool:split", "keys": ["b"]},
+    {"command": "timeline.tool:ripple", "keys": ["t"]},
+    {"command": "timeline.toggleSnapping", "keys": ["n"]},
+    {"command": "timeline.moveTrackUp", "keys": ["alt+up"]},
+    {"command": "timeline.moveTrackDown", "keys": ["alt+down"]},
+    {"command": "freezeFrame", "keys": ["shift+r"]},
+    {"command": "timeline.fit", "keys": ["shift+z"]},
+    {"command": "fitView", "keys": ["z"]},
+    {"command": "prevSelectedEvent", "keys": ["alt+shift+up"]},
+    {"command": "nextSelectedEvent", "keys": ["alt+shift+down"]},
+    {"command": "keyboardShortcuts", "keys": ["cmd+alt+k"]},
+    {"command": "compositionSettings", "keys": ["cmd+alt+shift+k", "ctrl+alt+k"]},
+    {"command": "timeline.toggleLink", "keys": ["cmd+alt+l"]},
+    {"command": "timeline.insertClip", "keys": ["f9"]},
+    {"command": "timeline.overwriteClip", "keys": ["f10"]},
+    {"command": "timeline.zoomIn", "keys": ["cmd+="]},
+    {"command": "timeline.zoomOut", "keys": ["cmd+-"]}
+  ]
+}

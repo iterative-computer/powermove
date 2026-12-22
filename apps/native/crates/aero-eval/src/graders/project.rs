@@ -148,13 +148,6 @@ pub enum Check {
     /// Each matching layer's value at `path` differs from before (the change
     /// happened in this step, not earlier).
     Changed { select: Selector, path: String },
-    /// Markers added since before: exactly `count`, each at a time meeting
-    /// `t`; markers that were there stay.
-    MarkersAdded {
-        count: usize,
-        #[serde(default)]
-        t: Option<Box<Expect>>,
-    },
     /// A JSON pointer from the composition root.
     Root { path: String, expect: Box<Expect> },
     /// At least one of these checks holds.
@@ -630,34 +623,6 @@ fn check(c: &Check, after: &Value, before: Option<&Value>, cx: &Context) -> Outc
                 lines.push(format!("{} {path} {} → {}", name(l), show(old), show(new)));
             }
             ok(pass, lines.join("; "))
-        }
-        Check::MarkersAdded { count, t } => {
-            let Some(before) = before else {
-                return Err("the state before this step was not collected".into());
-            };
-            let list = |p: &Value| -> Vec<Value> {
-                p.get("markers")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            let (was, now) = (list(before), list(after));
-            let lost = was.iter().filter(|m| !now.contains(m)).count();
-            let added: Vec<&Value> = now.iter().filter(|m| !was.contains(m)).collect();
-            let times_ok = t
-                .as_ref()
-                .is_none_or(|e| added.iter().all(|m| e.holds(m.get("t"))));
-            ok(
-                added.len() == *count && lost == 0 && times_ok,
-                format!(
-                    "{} markers added at {:?}, {lost} lost; expected {count}{}",
-                    added.len(),
-                    added.iter().map(|m| show(m.get("t"))).collect::<Vec<_>>(),
-                    t.as_ref()
-                        .map(|e| format!(" at {}", e.describe()))
-                        .unwrap_or_default()
-                ),
-            )
         }
         Check::Root { path, expect } => {
             let got = after.pointer(path);

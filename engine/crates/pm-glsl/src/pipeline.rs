@@ -1,5 +1,4 @@
-//! The section 11 translation pipeline (amendment 9: the naga path of
-//! spike S3, `docs/engine/spikes/S3.md`, "Pipeline as built").
+//! The section 11 translation pipeline (amendment 9: the naga path).
 //!
 //! 0. **Limits** on the author's program ([`crate::limits::check_source`]).
 //! 1. **ES validation**: glslang's GLSL ES 3.00 front end compiles and links
@@ -97,16 +96,8 @@ pub enum FailureStage {
     Metal,
     /// Submission, readback, or device recovery failed.
     Draw,
-    /// Another guarded draw owns this device generation.
-    DrawBusy,
-    /// A submitted draw did not complete before its wall deadline.
-    DrawDeadline,
     /// The GPU reported device loss.
     DeviceLost,
-    /// Retiring or recreating a failed device did not complete successfully.
-    DeviceRecovery,
-    /// This unchanged source failed earlier and requires explicit host review.
-    DrawQuarantined,
     /// A stage panicked.
     Panic,
 }
@@ -129,11 +120,7 @@ impl FailureStage {
             FailureStage::CompilerResources => "compiler-resources",
             FailureStage::Metal => "metal",
             FailureStage::Draw => "draw",
-            FailureStage::DrawBusy => "draw-busy",
-            FailureStage::DrawDeadline => "draw-deadline",
             FailureStage::DeviceLost => "device-lost",
-            FailureStage::DeviceRecovery => "device-recovery",
-            FailureStage::DrawQuarantined => "draw-quarantined",
             FailureStage::Panic => "panic",
         }
     }

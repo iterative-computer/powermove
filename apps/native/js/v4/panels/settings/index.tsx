@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import * as UI from "../../src/components";
+import { clockDate, clockTime, daysAgo, hostOffset, type Offset } from "../../src/clock";
 import type { Json, SurfaceEvent } from "../../src/protocol";
 import {
   type ExtensionType,
@@ -13,6 +14,7 @@ import {
   SettingsModel,
   type Extension,
   type ExtensionCategory,
+  type ExtensionVersion,
   type ExtensionFilter,
   type SpeechModel,
 } from "./model";
@@ -112,6 +114,7 @@ const EXPLAINED = new Set([
   "media.backgroundDelay",
   "timeline.skimming",
   "interface.reduceMotion",
+  "modelPartOrganizer",
   "speech.onImport",
   "cloud-media",
   "media.proxyCreate",
@@ -217,16 +220,19 @@ function RowControl({
         }}
       />
     );
-    const secondary = row.secondaryAction ? (
-      <Button
-        key={row.secondaryActionLabel}
-        label={row.secondaryActionLabel!}
-        disabled={disabled || !model.services}
-        onClick={() => {
-          void model.perform({ type: "row", id: row.id, action: row.secondaryAction! });
-        }}
-      />
-    ) : null;
+    const beside = (action?: string, label?: string) =>
+      action ? (
+        <Button
+          key={label}
+          label={label!}
+          disabled={disabled || !model.services}
+          onClick={() => {
+            void model.perform({ type: "row", id: row.id, action });
+          }}
+        />
+      ) : null;
+    const code = beside(row.codeAction, row.codeActionLabel);
+    const secondary = beside(row.secondaryAction, row.secondaryActionLabel);
     // A download's bar beside its Cancel (Settings › Providers), as a
     // speech model's under Transcription.
     if (row.progress !== undefined)
@@ -236,10 +242,11 @@ function RowControl({
           {button}
         </>
       );
-    // A sign-in waiting on the browser: its page beside Cancel.
-    if (secondary)
+    // A sign-in waiting on the browser: its code and its page beside Cancel.
+    if (code || secondary)
       return (
         <div metadata={{ settingsLayout: "line" }}>
+          {code}
           {secondary}
           {button}
         </div>
@@ -652,7 +659,10 @@ function ExtensionRows({
             }}
           >
             {rows.slice(...range).map((item) => {
-              const subtitle = [item.author, item.source].filter(Boolean).join(" · ");
+              // A Store extension says what it does, else who made it.
+              const subtitle = item.store
+                ? item.about || item.author || ""
+                : [item.author, item.source].filter(Boolean).join(" · ");
               const badge = item.name.trim().slice(0, 1).toUpperCase() || "E";
               return (
                 <div
@@ -664,6 +674,7 @@ function ExtensionRows({
                     settingsLayout: "row",
                     extensionBadge: badge,
                     extensionCategory: category,
+                    ...(item.store ? { extensionArt: item.id } : {}),
                   }}
                 >
                   <UI.PushButton
@@ -673,11 +684,18 @@ function ExtensionRows({
                     metadata={{ settingsLayout: "nameButton" }}
                     onClick={() => model.viewExtension(item.id)}
                   />
-                  {item.attention ? (
+                  {item.attention || item.waiting ? (
                     // The status takes the subtitle's line: the row keeps one
-                    // height and its switch stays in the trailing column.
-                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
-                      {item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item)}
+                    // height and its switch stays in the trailing column. A
+                    // wait for the person's OK is no error: it reads as the
+                    // page's status does, quiet, with Allow… on the page.
+                    <text
+                      role="status"
+                      metadata={{ settingsLayout: item.waiting ? "secondary" : "error" }}
+                      style={{ whiteSpace: "nowrap" }}
+                    >
+                      {item.waiting ??
+                        (item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item))}
                     </text>
                   ) : subtitle ? (
                     <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
@@ -747,6 +765,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               extensionBadge: detailBadge,
               extensionCategory: detail.type,
               extensionHero: true,
+              ...(detail.store ? { extensionArt: detail.id } : {}),
             }}
           >
             <RowCopy title={detail.name} detail={detailMeta || undefined} />
@@ -768,16 +787,29 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           </div>
         </Group>
         <Group title="Details">
-          <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
-            <RowCopy title="About" detail={detail.about} />
-          </div>
-          {detail.attention && (
+          {detail.about && (
+            <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
+              <RowCopy title="About" detail={detail.about} />
+            </div>
+          )}
+          {(detail.attention || detail.waiting) && (
             <div role="group" label="Extension status" metadata={{ settingsLayout: "row" }}>
               <RowCopy
                 title="Extension status"
-                detail={detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail)}
+                detail={
+                  detail.waiting ??
+                  (detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail))
+                }
               />
-              {detail.enabled && detail.attention === "error" && (
+              {detail.waiting ? (
+                <Button
+                  label="Allow…"
+                  disabled={!model.services || model.pending.has(detail.id)}
+                  onClick={() => {
+                    void model.perform({ type: "extension.allow", id: detail.id });
+                  }}
+                />
+              ) : detail.enabled && detail.attention === "error" && (
                 <Button
                   label="Reload"
                   disabled={!model.services || model.pending.has(detail.id)}
@@ -825,6 +857,35 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             </div>
           </div>
         </Group>
+        {detail.history && detail.history.length > 0 && (
+          <Group title="History">
+            {detail.history.map((version) => (
+              <div
+                key={version.id}
+                role="group"
+                label={version.summary}
+                metadata={{ settingsLayout: "row" }}
+              >
+                <RowCopy title={version.summary} detail={versionMeta(version)} />
+                {!version.current && !version.deleted && (
+                  <div metadata={{ settingsLayout: "line" }}>
+                    <Button
+                      label="Restore…"
+                      disabled={!model.services || model.pending.has(detail.id)}
+                      onClick={() => {
+                        void model.perform({
+                          type: "extension.restore",
+                          id: detail.id,
+                          version: version.id,
+                        });
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            ))}
+          </Group>
+        )}
         {detail.variables.length > 0 && (
           <Group title="Setup">
             {detail.variables.map((row) => (
@@ -901,7 +962,8 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         </div>
       ) : null}
       {/* Search on its own full-width line, the type beside it; the status
-          filter under them. "Needs attention" appears only while something does. */}
+          filter under them, quiet: the list shows what is there. "Needs Attention"
+          appears only while something does. */}
       <div metadata={{ settingsLayout: "line" }}>
         <UI.TextField
           label="Search mods & extensions"
@@ -933,24 +995,27 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           />
         ) : null}
       </div>
-      <div metadata={{ settingsLayout: "line" }}>
-        <UI.SegmentedControl
-          label="Extension status"
-          value={model.extensionFilter}
-          options={extensionFilters
-            .filter(
-              (filter) =>
-                filter !== "attention" ||
-                counts.attention > 0 ||
-                model.extensionFilter === "attention",
-            )
-            .map((filter) => ({
-              id: filter,
-              label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
-            }))}
-          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
-        />
-      </div>
+      {/* Nothing installed: nothing to filter. */}
+      {counts.all > 0 || model.extensionFilter !== "all" ? (
+        <div metadata={{ settingsLayout: "line" }}>
+          <UI.SegmentedControl
+            label="Extension status"
+            value={model.extensionFilter}
+            options={extensionFilters
+              .filter(
+                (filter) =>
+                  filter !== "attention" ||
+                  counts.attention > 0 ||
+                  model.extensionFilter === "attention",
+              )
+              .map((filter) => ({
+                id: filter,
+                label: extensionFilterLabels[filter],
+              }))}
+            onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
+          />
+        </div>
+      ) : null}
       {/* Interface Mods collapsible disclosure group (matches extension categories) */}
       {showInterfaceModsList ? (() => {
         const modsOpen = model.interfaceModsGroupOpen();
@@ -1052,6 +1117,30 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
       </Group>
     </>
   );
+}
+/** A version's quiet line: who made it and when, the release it is, and
+ * whether the extension is that version now. */
+export function versionMeta(
+  version: Pick<ExtensionVersion, "author" | "at" | "releases" | "current">,
+  now = Date.now(),
+  offset: Offset = hostOffset,
+): string {
+  return [
+    version.author,
+    versionDate(version.at, now, offset),
+    ...version.releases.map((release) => `Version ${release}`),
+    version.current ? "Current" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+/** When a version was made: today's by the time, so the latest reads apart
+ * from the rest; earlier ones by the date. */
+export function versionDate(updatedAt: unknown, now = Date.now(), offset: Offset = hostOffset): string {
+  if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return "";
+  return daysAgo(updatedAt, now, offset) === 0
+    ? `Today, ${clockTime(updatedAt, { hour: "numeric", minute: "2-digit" }, offset)}`
+    : clockDate(updatedAt, { month: "short", day: "numeric", year: "numeric" }, offset);
 }
 /** A search lists at most this many matching rows of a section, so that
  * one letter matching hundreds of commands stays one page the host takes;
@@ -1270,30 +1359,30 @@ function Shortcuts({
   );
   return (
     <>
-      {/* The first group's header carries Search Commands; it keeps one key
-       * so the field stays put (and focused) while typing changes which menu
-       * comes first, and it stays when nothing matches so the search can be
-       * cleared. */}
-      {(menus.length || !own ? menus : [null]).map((menu, i) => (
+      {/* Search Commands on its own full-width line, as Mods & Extensions'
+       * search; it stays when nothing matches so the search can be cleared. */}
+      {bindings.commandSearch ? (
+        <div metadata={{ settingsLayout: "line" }}>
+          <UI.TextField
+            label="Search Commands"
+            binding={bindings.commandSearch}
+            value={filter}
+            metadata={{ placeholder: "Search Commands", search: true, settingsLayout: "filterField" }}
+            onInput={(event) => {
+              if (typeof event.value === "string") setFilter(event.value);
+            }}
+          />
+        </div>
+      ) : null}
+      {(menus.length || !own ? menus : [null]).map((menu) => (
         <div
-          key={i === 0 ? "first" : menu!}
+          key={menu ?? "none"}
           role="group"
-          label={menu ?? "Search Commands"}
+          label={menu ?? "No Matching Commands"}
           metadata={{ settingsLayout: "group" }}
         >
           <div metadata={{ settingsLayout: "headingLine" }}>
             <text role="heading">{menu ?? "No Matching Commands"}</text>
-            {i === 0 && bindings.commandSearch ? (
-              <UI.TextField
-                label="Search Commands"
-                binding={bindings.commandSearch}
-                value={filter}
-                metadata={{ placeholder: "Search Commands", search: true }}
-                onInput={(event) => {
-                  if (typeof event.value === "string") setFilter(event.value);
-                }}
-              />
-            ) : null}
           </div>
           {menu === null ? null : (
             <UI.FormGroup label={menu}>
@@ -1533,9 +1622,3 @@ export function SettingsPanel({ model, bindings, window }: SettingsPanelProps) {
     </div>
   );
 }
-/** Mount as a v4 extension in a separate NSWindow; never dock this root. */
-export const settingsExtension = Object.freeze({
-  id: "settings",
-  apiVersion: 4,
-  component: SettingsPanel,
-});

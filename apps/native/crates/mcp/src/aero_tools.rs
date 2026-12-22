@@ -242,7 +242,6 @@ impl Tools {
         )?;
         Ok(json!({
             "composition": state["composition"].take(),
-            "selection": state["selection"].take(),
             "layers": state["layers"].take(),
             "layerCount": state["layerCount"].take(),
         }))
@@ -258,6 +257,7 @@ impl Tools {
         input: &str,
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Value> {
+        self.session.follow_the_person();
         let mut input = parse(tool, input)?;
         if tool == "look"
             && matches!(

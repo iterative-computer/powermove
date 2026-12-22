@@ -143,21 +143,8 @@ fn format_of(name: &str, ext: &str) -> Result<ExportFormat, Failure> {
 
 /// The extension a format is written with (`None`: a PNG sequence folder).
 pub fn extension_of(format: ExportFormat) -> Option<&'static str> {
-    match format {
-        ExportFormat::ProRes { .. }
-        | ExportFormat::Hevc {
-            container: Container::Mov,
-            ..
-        } => Some("mov"),
-        ExportFormat::H264
-        | ExportFormat::Hevc {
-            container: Container::Mp4,
-            ..
-        } => Some("mp4"),
-        ExportFormat::Webm { .. } => Some("webm"),
-        ExportFormat::PngStill { .. } => Some("png"),
-        ExportFormat::PngSequence { .. } => None,
-    }
+    let container = pm_export::render::container_of(format);
+    (!container.is_folder()).then(|| container.extension())
 }
 
 fn rate_of(text: &str) -> Result<FrameRate, Failure> {
@@ -169,18 +156,22 @@ fn rate_of(text: &str) -> Result<FrameRate, Failure> {
         };
     }
     // Today's export list names NTSC rates by their decimals.
-    Ok(match text {
-        "23.976" => FrameRate::new(24000, 1001),
-        "29.97" => FrameRate::new(30000, 1001),
-        "47.952" => FrameRate::new(48000, 1001),
-        "59.94" => FrameRate::new(60000, 1001),
-        "119.88" => FrameRate::new(120000, 1001),
-        "239.76" => FrameRate::new(240000, 1001),
-        other => match parse(other) {
-            Some(n) if n > 0 => FrameRate::new(n, 1),
-            _ => return Err(usage(format!("frame rate {other:?}"))),
-        },
-    })
+    use pm_time::Rate;
+    let rate = match text {
+        "23.976" => Rate::FPS_23_976,
+        "29.97" => Rate::FPS_29_97,
+        "47.952" => Rate::FPS_47_952,
+        "59.94" => Rate::FPS_59_94,
+        "119.88" => Rate::FPS_119_88,
+        "239.76" => Rate::FPS_239_76,
+        other => {
+            return match parse(other) {
+                Some(n) if n > 0 => Ok(FrameRate::new(n, 1)),
+                _ => Err(usage(format!("frame rate {other:?}"))),
+            };
+        }
+    };
+    Ok(FrameRate::new(rate.num() as u32, rate.den() as u32))
 }
 
 fn seconds_to_ticks(s: f64) -> Result<Ticks, Failure> {

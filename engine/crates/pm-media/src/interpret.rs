@@ -33,7 +33,10 @@
 //! ```
 
 use crate::interlace::FieldOverride;
-use crate::probe::color::{ColorInfo, HdrFormat, MasteringDisplay};
+use crate::probe::camera_log::CameraLog;
+use crate::probe::color::{
+    ColorInfo, HdrFormat, SequenceFrames, electron_frame_reading, frame_reading,
+};
 use crate::probe::{CleanAperture, FieldOrder, VideoProbe};
 use pm_protocol::color::{
     AlphaMode, ChromaSiting, ColorDescription, MatrixCoefficients, Primaries, Range, Transfer,
@@ -80,12 +83,48 @@ pub enum AlphaChoice {
     PremultipliedWithColor,
 }
 
+/// The asset's `videoColor` value for new native imports.
+pub const CAMERA_LOG_VIDEO_COLOR: &str = "nativeCameraLog";
+
+/// The asset's `cameraLog` member for a camera log the import detected:
+/// `{ primaries, transfer }`, in `interpret`'s names. That is camera
+/// metadata ([`ColorInfo::camera_log`]) or a QuickTime `logs` tag (Apple Log,
+/// Apple Log 2), which the probe reads into the file's own reading: a copy's
+/// standard tags can say neither.
+pub fn camera_log_record(color: &ColorInfo) -> Option<Value> {
+    let (primaries, transfer) = match color.camera_log {
+        Some(log) => (log.primaries, log.transfer),
+        None if color.tagged.source.iter().any(|s| s == "logs") => {
+            (color.interpreted.primaries, color.interpreted.transfer)
+        }
+        None => return None,
+    };
+    Some(serde_json::json!({
+        "primaries": serde_json::to_value(primaries).ok()?,
+        "transfer": serde_json::to_value(transfer).ok()?,
+    }))
+}
+
+/// Reads a `cameraLog` member ([`camera_log_record`]).
+pub fn parse_camera_log(record: &Value) -> Option<(Primaries, Transfer)> {
+    Some((
+        serde_json::from_value(record.get("primaries")?.clone()).ok()?,
+        serde_json::from_value(record.get("transfer")?.clone()).ok()?,
+    ))
+}
+
 /// The parsed `interpret` member. `None` (or `Auto`) is "as the file says".
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Interpretation {
     /// Persisted on an imported asset, outside the user's `interpret` choices.
     /// Reproduce the Electron preview's colour reading for legacy projects.
     pub electron_color: bool,
+    /// Only assets imported with the new camera-log reading use it.
+    pub auto_camera_log: bool,
+    /// The camera log the import detected, as the asset keeps it
+    /// (`cameraLog`): the reading without the original file, so a proxy or
+    /// optimized copy still reads as its original once that is offline.
+    pub saved_camera_log: Option<(Primaries, Transfer)>,
     pub primaries: Option<Primaries>,
     pub transfer: Option<Transfer>,
     pub matrix: Option<MatrixCoefficients>,
@@ -112,7 +151,7 @@ pub struct Interpretation {
     /// How an HDR or camera log source is tone mapped into an SDR project
     /// (an index of [`TONE_MAPPING`]: `pm_color::cst::TONE_MAPPING`'s, then
     /// [`REFERENCE_TONE_MAPPING`]); `None` is the source's default
-    /// ([`default_tone_mapping`]).
+    /// ([`ToneMap::automatic`]).
     pub tone_mapping: Option<u32>,
     /// Set when the frames come from a converted copy of the asset's
     /// original (a proxy or optimized media): the original's own reading,
@@ -312,64 +351,36 @@ impl Interpretation {
         (out, issues)
     }
 
-    /// The stored form (only overridden members).
-    pub fn to_json(&self) -> Value {
-        let mut m = Map::new();
-        let mut put = |k: &str, v: Value| {
-            m.insert(k.into(), v);
-        };
-        if let Some(p) = self.primaries {
-            put("primaries", serde_json::to_value(p).unwrap());
-        }
-        if let Some(t) = self.transfer {
-            put("transfer", serde_json::to_value(t).unwrap());
-        }
-        if let Some(x) = self.matrix {
-            put("matrix", serde_json::to_value(x).unwrap());
-        }
-        if let Some(r) = self.range {
-            put("range", serde_json::to_value(r).unwrap());
-        }
-        if let Some(s) = self.siting {
-            put("siting", serde_json::to_value(s).unwrap());
-        }
-        if let Some(a) = self.alpha {
-            put("alpha", serde_json::to_value(a).unwrap());
-            if a == AlphaChoice::PremultipliedWithColor {
-                let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let [r, g, b] = self.alpha_matte;
-                put(
-                    "alphaMatte",
-                    Value::String(format!("#{:02X}{:02X}{:02X}", c(r), c(g), c(b))),
-                );
-            }
-        }
-        if let Some(r) = self.frame_rate {
-            put("frameRate", serde_json::json!(r.to_f64()));
-            put("frameRateRational", serde_json::json!([r.num(), r.den()]));
-        }
-        match self.field_order {
-            FieldOverride::Auto => {}
-            FieldOverride::TopFirst => put("fieldOrder", "topFirst".into()),
-            FieldOverride::BottomFirst => put("fieldOrder", "bottomFirst".into()),
-            FieldOverride::Progressive => put("fieldOrder", "progressive".into()),
-        }
-        if let Some((n, d)) = self.pixel_aspect {
-            put("pixelAspect", serde_json::json!([n, d]));
-        }
-        if let Some(c) = self.clean_aperture {
-            put("cleanAperture", Value::Bool(c));
-        }
-        match self.gain_map {
-            Some(crate::image::Rendition::Hdr) => put("gainMap", "hdr".into()),
-            Some(crate::image::Rendition::SdrBase) => put("gainMap", "sdrBase".into()),
-            None => {}
-        }
-        Value::Object(m)
-    }
-
     pub fn is_empty(&self) -> bool {
         *self == Interpretation::default()
+    }
+
+    fn camera_log(&self, color: &ColorInfo) -> Option<CameraLog> {
+        if !self.auto_camera_log || self.electron_color {
+            return None;
+        }
+        match self.saved_camera_log {
+            Some((primaries, transfer)) => Some(CameraLog {
+                primaries,
+                transfer,
+                gamut: crate::probe::camera_log::Gamut::Named,
+                source: "camera log read at import",
+            }),
+            None => color.camera_log,
+        }
+    }
+
+    /// The asset's automatic frame reading, before manual overrides.
+    pub fn file_color(&self, color: &ColorInfo, codec: &str, sequence: bool) -> ColorDescription {
+        if self.electron_color {
+            return electron_frame_reading(color, codec, sequence);
+        }
+        let mut reading = frame_reading(color, sequence);
+        if let Some(log) = self.camera_log(color) {
+            reading.primaries = log.primaries;
+            reading.transfer = log.transfer;
+        }
+        reading
     }
 }
 
@@ -403,10 +414,14 @@ pub const APPLE_LOG_TONE_MAPPING: u32 = 7;
 /// takes in an SDR project when Interpret Footage chose none.
 pub const REFERENCE_TONE_MAPPING: u32 = 8;
 
-/// The tone mapping a video source with `transfer` takes in an SDR project
-/// when Interpret Footage chose none; `None` when it draws as it reads.
-pub fn default_tone_mapping(transfer: Transfer) -> Option<u32> {
+/// The tone mapping a source with `transfer` takes in an SDR project when
+/// Interpret Footage chose none; `None` when it draws as it reads. `still`:
+/// its pictures are stills (an image, an image sequence's frames, or the
+/// movie made of them), which keep perceptual where video takes the
+/// reference conversion.
+fn default_tone_mapping(transfer: Transfer, still: bool) -> Option<u32> {
     match transfer {
+        Transfer::Pq | Transfer::Hlg if still => Some(DEFAULT_TONE_MAPPING),
         Transfer::Pq | Transfer::Hlg => Some(REFERENCE_TONE_MAPPING),
         Transfer::SLog3 | Transfer::VLog | Transfer::LogC3 | Transfer::LogC4 => {
             Some(DEFAULT_TONE_MAPPING)
@@ -484,9 +499,12 @@ pub struct ToneMap {
     /// Peak luminance of the HDR content in cd/m² (L_HDR): 1000 for HLG;
     /// for PQ the mastering display's maximum when tagged, else 1000.
     pub peak_nits: f64,
-    /// [`TONE_MAPPING`] index: [`REFERENCE_TONE_MAPPING`] for PQ and HLG
-    /// video, [`DEFAULT_TONE_MAPPING`] (perceptual) for HDR stills and the
-    /// camera logs other than Apple's, unless Interpret Footage chose another.
+    /// The [`TONE_MAPPING`] index the source takes by itself:
+    /// [`REFERENCE_TONE_MAPPING`] for PQ and HLG video,
+    /// [`DEFAULT_TONE_MAPPING`] (perceptual) for HDR stills and the camera
+    /// logs other than Apple's.
+    pub automatic: u32,
+    /// The index in use: `automatic`, unless Interpret Footage chose another.
     pub method: u32,
 }
 
@@ -567,28 +585,46 @@ impl VideoReading {
     }
 }
 
-fn hdr_tone_map(transfer: Transfer, mastering: Option<&MasteringDisplay>) -> Option<ToneMap> {
-    match transfer {
-        Transfer::Hlg => Some(ToneMap {
-            transfer,
-            peak_nits: 1000.0,
-            method: REFERENCE_TONE_MAPPING,
-        }),
-        Transfer::Pq => Some(ToneMap {
-            transfer,
-            peak_nits: mastering
-                .and_then(|m| m.max_luminance)
-                .filter(|l| l.is_finite() && *l >= 100.0)
-                .map_or(1000.0, |l| l.min(10000.0)),
-            method: REFERENCE_TONE_MAPPING,
-        }),
-        camera if pm_color::camera_log::is_log(camera) => Some(ToneMap {
-            transfer,
-            peak_nits: camera_log_peak(camera)?,
-            method: default_tone_mapping(camera)?,
-        }),
-        _ => None,
-    }
+/// A source's tone map into an SDR project: from its signal, its content's
+/// peak (a PQ source's, when it states one), whether its pictures are stills,
+/// and the method Interpret Footage chose.
+fn tone_map(
+    transfer: Transfer,
+    peak_nits: Option<f64>,
+    still: bool,
+    interp: &Interpretation,
+) -> Option<ToneMap> {
+    let automatic = default_tone_mapping(transfer, still)?;
+    Some(ToneMap {
+        transfer,
+        peak_nits: match transfer {
+            Transfer::Pq => peak_nits.unwrap_or(1000.0),
+            Transfer::Hlg => 1000.0,
+            camera => camera_log_peak(camera)?,
+        },
+        automatic,
+        method: interp.tone_mapping.unwrap_or(automatic),
+    })
+}
+
+/// The tone map of a video source read with `transfer` in an SDR project.
+/// An image sequence's movie takes its frames' ([`SequenceFrames`]).
+pub fn video_tone_map(
+    color: &ColorInfo,
+    transfer: Transfer,
+    interp: &Interpretation,
+) -> Option<ToneMap> {
+    let stated = match color.sequence_frames {
+        Some(SequenceFrames::Light) => return None,
+        Some(SequenceFrames::Hdr { peak_nits, .. }) => Some(peak_nits),
+        _ => color
+            .mastering
+            .as_ref()
+            .and_then(|m| m.max_luminance)
+            .filter(|l| l.is_finite() && *l >= 100.0)
+            .map(|l| l.min(10000.0)),
+    };
+    tone_map(transfer, stated, color.sequence_frames.is_some(), interp)
 }
 
 /// Resolves a video source's reading: the probe's (file tags and section 9
@@ -597,8 +633,27 @@ pub fn resolve_video(v: &VideoProbe, interp: &Interpretation) -> VideoReading {
     let c: &ColorInfo = &v.color;
     let o = &c.origins;
     let auto = c.interpreted;
-    let primaries = field(auto.primaries, o.primaries.clone(), interp.primaries);
-    let transfer = field(auto.transfer, o.transfer.clone(), interp.transfer);
+    let log = interp.camera_log(c);
+    let log_origin = || {
+        log.map(|log| Origin::File {
+            source: log.source.into(),
+        })
+    };
+    // Primaries the file declares, kept by a log known by its curve alone,
+    // still come from the file's tags.
+    let log_gamut = log.filter(|log| log.primaries != auto.primaries).map(|_| ());
+    let primaries = field(
+        log.map_or(auto.primaries, |log| log.primaries),
+        log_gamut
+            .and_then(|()| log_origin())
+            .unwrap_or_else(|| o.primaries.clone()),
+        interp.primaries,
+    );
+    let transfer = field(
+        log.map_or(auto.transfer, |log| log.transfer),
+        log_origin().unwrap_or_else(|| o.transfer.clone()),
+        interp.transfer,
+    );
     let matrix = field(auto.matrix, o.matrix.clone(), interp.matrix);
     let range = field(auto.range, o.range.clone(), interp.range);
     let siting = field(auto.siting, o.siting.clone(), interp.siting);
@@ -700,10 +755,7 @@ pub fn resolve_video(v: &VideoProbe, interp: &Interpretation) -> VideoReading {
         bit_depth: auto.bit_depth,
     };
     VideoReading {
-        tone_map: hdr_tone_map(transfer.value, c.mastering.as_ref()).map(|t| ToneMap {
-            method: interp.tone_mapping.unwrap_or(t.method),
-            ..t
-        }),
+        tone_map: video_tone_map(c, transfer.value, interp),
         primaries,
         transfer,
         matrix,
@@ -731,14 +783,15 @@ pub struct StillReading {
     pub tone_map: Option<ToneMap>,
 }
 
-/// Resolves a still's reading. `primaries` and `transfer` come from the
-/// reader (ICC profile class, EXR chromaticities, PNG chunks); stills
-/// without any read as sRGB, as today.
-pub fn resolve_still(
+/// Resolves a still's reading. `primaries`, `transfer` and a PQ still's
+/// content peak come from the reader (ICC profile class, EXR
+/// chromaticities, PNG chunks); stills without any read as sRGB, as today.
+fn resolve_still(
     primaries: (Primaries, Origin),
     transfer: (Transfer, Origin),
     alpha: (AlphaMode, Origin),
     has_alpha: bool,
+    peak_nits: Option<f64>,
     interp: &Interpretation,
 ) -> StillReading {
     let alpha_over = interp.alpha.map(|a| match a {
@@ -752,16 +805,7 @@ pub fn resolve_still(
     let transfer = field(transfer.0, transfer.1, interp.transfer);
     StillReading {
         primaries: field(primaries.0, primaries.1, interp.primaries),
-        // HDR stills keep perceptual: the reference conversion is measured
-        // on video.
-        tone_map: hdr_tone_map(transfer.value, None).map(|t| ToneMap {
-            method: if t.method == REFERENCE_TONE_MAPPING {
-                DEFAULT_TONE_MAPPING
-            } else {
-                t.method
-            },
-            ..t
-        }),
+        tone_map: tone_map(transfer.value, peak_nits, true, interp),
         transfer,
         alpha: field(alpha.0, alpha.1, alpha_over.filter(|_| has_alpha)),
     }
@@ -925,19 +969,14 @@ pub fn interpret_still(
     } else {
         default("No alpha channel")
     };
-    let mut reading = resolve_still(
+    let reading = resolve_still(
         primaries,
         transfer,
         (color.alpha, alpha_origin),
         has_alpha,
+        color.mastering_peak,
         interp,
     );
-    // A PQ still's content peak is its mastering display's, as video's.
-    if let (Some(t), Some(peak)) = (reading.tone_map.as_mut(), color.mastering_peak)
-        && t.transfer == Transfer::Pq
-    {
-        t.peak_nits = peak;
-    }
     StillInterpretation { reading, colorsync }
 }
 
@@ -976,9 +1015,6 @@ mod tests {
         assert_eq!(i.pixel_aspect, Some((10, 11)));
         assert_eq!(i.clean_aperture, Some(true));
         assert_eq!(i.gain_map, Some(crate::image::Rendition::SdrBase));
-        let (back, issues) = Interpretation::from_json(&i.to_json());
-        assert!(issues.is_empty());
-        assert_eq!(back, i);
     }
 
     #[test]
@@ -988,7 +1024,6 @@ mod tests {
         }));
         assert!(issues.is_empty());
         assert!(i.is_empty());
-        assert_eq!(i.to_json(), json!({}));
         let (i, issues) = Interpretation::from_json(&Value::Null);
         assert!(issues.is_empty() && i.is_empty());
     }
@@ -1044,25 +1079,29 @@ mod tests {
     }
 
     #[test]
-    fn pq_peak_follows_mastering() {
-        let m = MasteringDisplay {
-            red: None,
-            green: None,
-            blue: None,
-            white: None,
-            min_luminance: Some(0.005),
-            max_luminance: Some(4000.0),
+    fn a_tone_map_follows_the_signal_its_peak_and_a_choice() {
+        let auto = Interpretation::default();
+        let chosen = Interpretation {
+            tone_mapping: Some(4),
+            ..Default::default()
         };
-        assert_eq!(
-            hdr_tone_map(Transfer::Pq, Some(&m)).unwrap().peak_nits,
-            4000.0
-        );
-        assert_eq!(hdr_tone_map(Transfer::Pq, None).unwrap().peak_nits, 1000.0);
-        assert_eq!(
-            hdr_tone_map(Transfer::Hlg, Some(&m)).unwrap().peak_nits,
-            1000.0
-        );
-        assert_eq!(hdr_tone_map(Transfer::DisplayE, None), None);
+        for still in [false, true] {
+            let map = |t, peak, i| tone_map(t, peak, still, i).unwrap();
+            assert_eq!(map(Transfer::Pq, Some(4000.0), &auto).peak_nits, 4000.0);
+            assert_eq!(map(Transfer::Pq, None, &auto).peak_nits, 1000.0);
+            assert_eq!(map(Transfer::Hlg, Some(4000.0), &auto).peak_nits, 1000.0);
+            assert_eq!(tone_map(Transfer::DisplayE, None, still, &chosen), None);
+            let automatic = if still {
+                DEFAULT_TONE_MAPPING
+            } else {
+                REFERENCE_TONE_MAPPING
+            };
+            for signal in [Transfer::Pq, Transfer::Hlg] {
+                let (a, c) = (map(signal, None, &auto), map(signal, None, &chosen));
+                assert_eq!((a.automatic, a.method), (automatic, automatic));
+                assert_eq!((c.automatic, c.method), (automatic, 4));
+            }
+        }
     }
 
     /// Every camera log takes a tone map in an SDR project: Apple's look
@@ -1077,7 +1116,7 @@ mod tests {
             (Transfer::LogC4, DEFAULT_TONE_MAPPING, 10000.0),
         ];
         for (transfer, method, peak) in expect {
-            let t = hdr_tone_map(transfer, None).unwrap();
+            let t = tone_map(transfer, None, false, &Interpretation::default()).unwrap();
             assert_eq!(t.method, method, "{transfer:?}");
             assert!(
                 (t.peak_nits - peak).abs() < 0.01 * peak,

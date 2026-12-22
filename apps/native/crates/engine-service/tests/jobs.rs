@@ -441,9 +441,7 @@ fn child_exports_prores_422_hevc_10_bit_and_16_bit_png() {
     ] {
         let destination = dir.path().join(name);
         let mut request = request(destination.clone(), 1);
-        let JobSpec::Export { settings, .. } = &mut request.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut request.spec;
         settings.format = format;
         settings.color = color;
         settings.alpha = alpha;
@@ -482,9 +480,7 @@ fn child_export_renders_extension_effects_from_its_resources() {
         }
     }
     request.document = document.to_string();
-    let JobSpec::Export { settings, .. } = &mut request.spec else {
-        unreachable!()
-    };
+    let JobSpec::Export { settings, .. } = &mut request.spec;
     settings.format = ExportFormat::PngStill { sixteen_bit: false };
     settings.range.end = Ticks::new(settings.range.start.get() + 1).unwrap();
     let run = |request: ExportRequest| {
@@ -591,9 +587,7 @@ fn going_without_offline_clips_never_drops_sound_the_export_would_hear() {
         let dir = tempfile::tempdir().unwrap();
         let mut request = request_for(&project, dir.path().join("talk.mov"), 1);
         request.without_offline = without_offline;
-        let JobSpec::Export { settings, .. } = &mut request.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut request.spec;
         settings.format = ExportFormat::ProRes {
             profile: pm_protocol::priority::ProResProfile::Hq,
         };
@@ -726,9 +720,7 @@ fn export_presets_keep_audio_and_sync_when_enabled() {
             let output = dir.path().join(format!("{name}.{}", format.extension()));
             let mut request = request_for(&project, output.clone(), 1);
             request.originals.insert("Avoice".into(), wav.clone());
-            let JobSpec::Export { settings, .. } = &mut request.spec else {
-                unreachable!()
-            };
+            let JobSpec::Export { settings, .. } = &mut request.spec;
             settings.color = if format.video() {
                 OutputColor::Rec709QuickTime {
                     candidate: pm_protocol::color::QuickTimeTag::Cicp1_13_1,
@@ -873,9 +865,7 @@ fn a_finished_export_says_its_sound_was_clipped_or_kept() {
             1,
         );
         request.originals.insert("Aloud".into(), wav.clone());
-        let JobSpec::Export { settings, .. } = &mut request.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut request.spec;
         settings.format = ExportFormat::ProRes {
             profile: pm_protocol::priority::ProResProfile::Hq,
         };
@@ -1029,9 +1019,7 @@ fn a_preview_still_isolates_an_invalid_extension_shader_and_deliveries_refuse_it
     let one = |document: &str, destination: std::path::PathBuf, preview| {
         let mut r = request_for(document, destination, 1);
         r.preview = preview;
-        let JobSpec::Export { settings, .. } = &mut r.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut r.spec;
         settings.format = ExportFormat::PngStill { sixteen_bit: false };
         settings.range.end = Ticks::new(settings.range.start.get() + 1).unwrap();
         r
@@ -1422,9 +1410,7 @@ fn a_damaged_file_of_an_image_sequence_stops_the_export_naming_it() {
     let destination = dir.path().join("damaged.mov");
     let mut request = request_for(&project, destination.clone(), 1);
     request.originals = media.originals.clone();
-    let JobSpec::Export { settings, .. } = &mut request.spec else {
-        unreachable!()
-    };
+    let JobSpec::Export { settings, .. } = &mut request.spec;
     settings.format = ExportFormat::ProRes {
         profile: pm_protocol::priority::ProResProfile::Hq,
     };
@@ -1464,9 +1450,7 @@ fn an_image_sequence_read_in_place_exports_its_frames_at_their_times() {
     let request = |name: &str, format: ExportFormat| {
         let mut request = request_for(&project, dir.path().join(name), 1);
         request.originals = media.originals.clone();
-        let JobSpec::Export { settings, .. } = &mut request.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut request.spec;
         settings.format = format;
         settings.color = video;
         settings.alpha = AlphaOutput::None;
@@ -1511,9 +1495,7 @@ fn prores_request(destination: std::path::PathBuf) -> ExportRequest {
 }
 /// A fifth of a second of ProRes 422 HQ.
 fn as_prores(request: &mut ExportRequest) {
-    let JobSpec::Export { settings, .. } = &mut request.spec else {
-        unreachable!()
-    };
+    let JobSpec::Export { settings, .. } = &mut request.spec;
     settings.format = ExportFormat::ProRes {
         profile: pm_protocol::priority::ProResProfile::Hq,
     };

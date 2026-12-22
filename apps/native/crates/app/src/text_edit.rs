@@ -67,7 +67,7 @@ const HIT_SLACK: f64 = 6.;
 /// Narrower Text tool drags make point text.
 const PARAGRAPH_MIN: f64 = 8.;
 
-// ── caret geometry (text-geometry.ts) ─────────────────────────────────────
+// caret geometry (text-geometry.ts)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Align {
@@ -403,7 +403,6 @@ pub fn first_line(text: &str) -> String {
     }
 }
 
-// ── session ───────────────────────────────────────────────────────────────
 
 /// The edited layer as the kernel has it, read off the main thread.
 #[derive(Clone, Debug)]
@@ -789,18 +788,14 @@ impl GizmoSurface {
     }
     /// Reads the edited layer after a write or a publication.
     pub(super) fn text_reread(&mut self, cx: &mut Context<Self>) {
-        self.text_reading += 1;
-        self.text_read_again = false;
+        let ticket = self.text_read.bump();
         let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
             return;
         };
-        let ticket = self.text_reading;
         s.reading = ticket;
-        if self.text_read_out {
-            self.text_read_again = true;
+        let Some(ticket) = self.text_read.start(()) else {
             return;
-        }
-        self.text_read_out = true;
+        };
         let (kernel, project, id, time) = (
             self.kernel.clone(),
             self.project.clone(),
@@ -813,13 +808,13 @@ impl GizmoSurface {
                 .spawn(async move { read_text(kernel.published(&project)?.as_ref(), &id, time) })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                s.text_read_out = false;
+                s.text_read.end();
                 if let (Some(pose), Some(true)) =
                     (pose, s.text.as_ref().map(|t| t.reading == ticket))
                 {
                     s.adopt_text_pose(pose, cx);
                 }
-                if s.text_read_again {
+                if s.text_read.take_pending().is_some() {
                     s.text_reread(cx);
                 }
             });
@@ -1547,14 +1542,6 @@ impl GizmoSurface {
     ) {
         self.edit_text(id, Entry::All, window, cx);
     }
-    /// Return with one text layer selected edits it (Edit ▸ Edit Text).
-    pub fn edit_selected_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.selected_text_layer() else {
-            return false;
-        };
-        self.edit_text(id, Entry::End, window, cx);
-        true
-    }
     /// The one unlocked text layer selected, which Return edits. Read from
     /// the kernel only: the controller asks this inside its own update,
     /// where the host (which reads the controller) can't be (PM-480).
@@ -1677,13 +1664,7 @@ impl TextInput for NativeInput {
     }
 }
 pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
-    else {
-        return None;
-    };
-    let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-        unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast())? };
+    let view = pm_shell::appkit::gpui_view(window)?;
     let slot = gpui_macos::native_text::NativeTextSlot::new(
         &view,
         gpui_macos::native_text::TextKind::Canvas,

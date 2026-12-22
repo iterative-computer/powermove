@@ -223,10 +223,6 @@ pub fn spoken(word: &str) -> Vec<String> {
     }
     out
 }
-/// A run of text as spoken words, in order.
-pub fn spoken_text(text: &str) -> Vec<String> {
-    text.split_whitespace().flat_map(spoken).collect()
-}
 
 #[cfg(test)]
 mod tests {
@@ -269,6 +265,12 @@ mod tests {
         assert_eq!(s("R&D"), "r and d");
         assert_eq!(s("—"), "");
         assert_eq!(s("..."), "");
-        assert_eq!(spoken_text("1 million views, 6 million"), ["one", "million", "views", "six", "million"]);
+        assert_eq!(
+            "1 million views, 6 million"
+                .split_whitespace()
+                .flat_map(spoken)
+                .collect::<Vec<_>>(),
+            ["one", "million", "views", "six", "million"]
+        );
     }
 }

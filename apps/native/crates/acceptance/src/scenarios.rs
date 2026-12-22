@@ -11,365 +11,7 @@ use std::{
 };
 
 type Check = Result<(), String>;
-pub struct Scenario {
-    pub id: &'static str,
-    pub workflow: &'static str,
-    pub title: &'static str,
-    pub run: fn() -> Check,
-}
-pub fn all() -> Vec<Scenario> {
-    vec![
-        Scenario {
-            id: "W007.mcp-utf16-ingress",
-            workflow: "W007",
-            title: "MCP must open kernel-valid authored UTF-16 without data loss",
-            run: crate::headless::utf16_ingress,
-        },
-        Scenario {
-            id: "A506",
-            workflow: "W031",
-            title: "MCP file ingress, edited packed-media save, exact embedded bytes and persisted history",
-            run: crate::headless::packed_save,
-        },
-        Scenario {
-            id: "W061.frozen-set-easing",
-            workflow: "W061",
-            title: "Frozen sequential set_property Glide retains both complete authored handles",
-            run: crate::curve_oracle::set,
-        },
-        Scenario {
-            id: "W061.frozen-replace-easing",
-            workflow: "W061",
-            title: "Frozen replace_keyframes Glide matches independent complete-curve oracle",
-            run: crate::curve_oracle::replace,
-        },
-        Scenario {
-            id: "A532",
-            workflow: "W037",
-            title: "MCP actual effect validator: frozen acceptance, exact diagnostic order and no project edits",
-            run: crate::mcp_cases::validate_effect,
-        },
-        Scenario {
-            id: "A539",
-            workflow: "W031",
-            title: "MCP evaluated structural lint, source bounds and measured audio peaks",
-            run: crate::closure_mcp::lint,
-        },
-        Scenario {
-            id: "A529",
-            workflow: "W033",
-            title: "MCP simplification scopes retain locked, expressed and nonredundant tracks",
-            run: crate::closure_mcp::simplify,
-        },
-        Scenario {
-            id: "B258",
-            workflow: "W057",
-            title: "MCP slip preserves strip and animation, enforces handles and persists Undo/Redo",
-            run: crate::closure_mcp::slip,
-        },
-        Scenario {
-            id: "A504",
-            workflow: "W033",
-            title: "All atomic strip operations, refusal and persisted history",
-            run: crate::closure_mcp::strips,
-        },
-        Scenario {
-            id: "A508",
-            workflow: "W050",
-            title: "3D scene digest against independent tagged fixtures",
-            run: crate::closure_mcp::scene,
-        },
-        Scenario {
-            id: "A513",
-            workflow: "W031",
-            title: "Media status, nested references, locks and paging",
-            run: crate::closure_mcp::list_media,
-        },
-        Scenario {
-            id: "A516",
-            workflow: "W031",
-            title: "Media folders, metadata, deletion refusal and persisted Undo/Redo",
-            run: crate::closure_mcp::manage_media,
-        },
-        Scenario {
-            id: "A530",
-            workflow: "W033",
-            title: "All nine MCP video edits, exact source timing and persisted Undo/Redo",
-            run: crate::closure_mcp::video,
-        },
-        Scenario {
-            id: "A550",
-            workflow: "W067",
-            title: "SRT/WebVTT composition-time clipping, normalization and escaping",
-            run: crate::closure_mcp::captions,
-        },
-        Scenario {
-            id: "W057.mcp-refusals",
-            workflow: "W057",
-            title: "MCP source handles and locked edits refuse atomically",
-            run: crate::closure_mcp::video_refusals,
-        },
-        Scenario {
-            id: "A494",
-            workflow: "W033",
-            title: "MCP union exposes frozen tools and implemented catalog members",
-            run: crate::mcp_cases::union,
-        },
-        Scenario {
-            id: "A503",
-            workflow: "W033",
-            title: "MCP timeline source ranges, stack order, flags, selection and paging",
-            run: crate::mcp_cases::timeline,
-        },
-        Scenario {
-            id: "A505",
-            workflow: "W033",
-            title: "MCP library list/create/open/rename/duplicate/save/trash/restore",
-            run: crate::mcp_cases::manage,
-        },
-        Scenario {
-            id: "A520",
-            workflow: "W032",
-            title: "MCP saved panel layout reads preserve project and app context",
-            run: crate::mcp_cases::layout,
-        },
-        Scenario {
-            id: "W079.shuttle",
-            workflow: "W079",
-            title: "State-dependent J/K/L and actor transport facts",
-            run: crate::pro::shuttle,
-        },
-        Scenario {
-            id: "W080.ripple-delete",
-            workflow: "W080",
-            title: "Ripple delete preserves untargeted tracks; locked refusal and persisted Undo",
-            run: crate::pro::ripple_delete,
-        },
-        Scenario {
-            id: "W080.ripple-trim",
-            workflow: "W080",
-            title: "Ripple trim exact deltas, locks and persisted Undo",
-            run: crate::pro::ripple_trim,
-        },
-        Scenario {
-            id: "W081.roll",
-            workflow: "W081",
-            title: "Roll source continuity, handles and persisted Undo",
-            run: crate::pro::roll,
-        },
-        Scenario {
-            id: "W081.slide",
-            workflow: "W081",
-            title: "Slide compensates neighbors without changing middle source",
-            run: crate::pro::slide,
-        },
-        Scenario {
-            id: "W082.source",
-            workflow: "W082",
-            title: "Three-point insert/overwrite splits preserve source, other tracks and persisted Undo",
-            run: crate::pro::source,
-        },
-        Scenario {
-            id: "W083.links",
-            workflow: "W083",
-            title: "Persistent A/V link, move, bypass, split and unlink",
-            run: crate::pro::links,
-        },
-        Scenario {
-            id: "W071.fractional-rate",
-            workflow: "W071",
-            title: "N3: an authored 29.97 composition rate must remain 29.97",
-            run: fractional_rate,
-        },
-        Scenario {
-            id: "W009.settings",
-            workflow: "W009",
-            title: "Composition size/rate/duration preserve exact settings through save",
-            run: composition_settings,
-        },
-        Scenario {
-            id: "W048.mask",
-            workflow: "W048",
-            title: "Typed mask edits retain identity, geometry, Undo and Redo",
-            run: mask,
-        },
-        Scenario {
-            id: "W049.text",
-            workflow: "W049",
-            title: "Authored Unicode and paragraph box preserve text size and scale",
-            run: text,
-        },
-        Scenario {
-            id: "W061.easing",
-            workflow: "W061",
-            title: "Authored Bézier handles persist without changing key values",
-            run: easing,
-        },
-        Scenario {
-            id: "A495",
-            workflow: "W033",
-            title: "MCP list_projects includes current and saved independent projects",
-            run: list_projects,
-        },
-        Scenario {
-            id: "A496",
-            workflow: "W033",
-            title: "MCP creates and opens an empty project without dialogs",
-            run: create_project,
-        },
-        Scenario {
-            id: "A497",
-            workflow: "W033",
-            title: "MCP reopens a saved project by ID",
-            run: open_project,
-        },
-        Scenario {
-            id: "A498",
-            workflow: "W033",
-            title: "MCP project and app sessions pin their context",
-            run: start_session,
-        },
-        Scenario {
-            id: "A501",
-            workflow: "W033",
-            title: "MCP finish commits to Undo and false restores the run baseline",
-            run: finish_session,
-        },
-        Scenario {
-            id: "A517",
-            workflow: "W030",
-            title: "MCP selects existing IDs, adds and clears selection",
-            run: select_layers,
-        },
-        Scenario {
-            id: "A531",
-            workflow: "W033",
-            title: "MCP rollback keeps earlier project work",
-            run: rollback,
-        },
-        Scenario {
-            id: "W006.library",
-            workflow: "W006",
-            title: "Rename, duplicate, trash and restore independent library projects",
-            run: library,
-        },
-        Scenario {
-            id: "W007.portable",
-            workflow: "W007",
-            title: "SaveAs then reopen PMV4 with persisted undo",
-            run: portable,
-        },
-        Scenario {
-            id: "W004.journal",
-            workflow: "W004",
-            title: "Acknowledged edits recover from the real kernel journal",
-            run: journal,
-        },
-        Scenario {
-            id: "W030.atomic",
-            workflow: "W030",
-            title: "Invalid late command leaves the whole edit batch unchanged",
-            run: atomic,
-        },
-        Scenario {
-            id: "W030.interleaved",
-            workflow: "W030",
-            title: "Stale revisions and interleaved rollback preserve foreign work",
-            run: interleaved,
-        },
-        Scenario {
-            id: "W030.lock",
-            workflow: "W030",
-            title: "Generated unlock-and-edit cannot defeat a layer lock",
-            run: locked,
-        },
-        Scenario {
-            id: "W033.disconnect",
-            workflow: "W033",
-            title: "Disconnect rolls back run edits and removes only its staging",
-            run: disconnect,
-        },
-        Scenario {
-            id: "W033.unavailable",
-            workflow: "W033",
-            title: "Pending tools return explicit errors with backing",
-            run: unavailable,
-        },
-        Scenario {
-            id: "W046.selection",
-            workflow: "W046",
-            title: "Selection is transient and preserves document revision/history",
-            run: selection_transient,
-        },
-        Scenario {
-            id: "W052.work",
-            workflow: "W052",
-            title: "Composition work bounds retain exact authored values",
-            run: work,
-        },
-        Scenario {
-            id: "W053.markers",
-            workflow: "W053",
-            title: "Marker commands persist authored ID/time and undo",
-            run: markers,
-        },
-        Scenario {
-            id: "W055.strips",
-            workflow: "W055",
-            title: "Explicit-target strip move is atomic and undoable",
-            run: strips,
-        },
-        Scenario {
-            id: "W056.split",
-            workflow: "W056",
-            title: "Typed split retains source continuity and local animation",
-            run: split,
-        },
-        Scenario {
-            id: "W057.slip",
-            workflow: "W057",
-            title: "Typed slip accepts 5+3*2 and rejects 8+3*2; undo/redo",
-            run: slip,
-        },
-        Scenario {
-            id: "W060.keys",
-            workflow: "W060",
-            title: "Keyframe IDs, authored times and values persist",
-            run: keys,
-        },
-        Scenario {
-            id: "W062.groups",
-            workflow: "W062",
-            title: "Group/ungroup maintains stable member identity",
-            run: groups,
-        },
-        Scenario {
-            id: "W063.properties",
-            workflow: "W063",
-            title: "Property batch retains f64 values across save/reopen",
-            run: properties,
-        },
-        Scenario {
-            id: "W075.history",
-            workflow: "W075",
-            title: "Actor Undo/Redo and source-edit cancellation use one writer",
-            run: actor_history,
-        },
-        Scenario {
-            id: "W076.engine-hook",
-            workflow: "W076",
-            title: "Engine double receives exact revision/time; stale request refused",
-            run: engine_hook,
-        },
-        Scenario {
-            id: "W032.surface-hook",
-            workflow: "W032",
-            title: "Surface double is inspected/driven by stable IDs",
-            run: surface_hook,
-        },
-    ]
-}
-fn list_projects() -> Check {
+pub fn list_projects() -> Check {
     let mut f = Fixture::new()?;
     let id = f.id.clone();
     f.call("finish_session", json!({"commit":true}))?;
@@ -382,7 +24,7 @@ fn list_projects() -> Check {
     assert!(rows.iter().any(|p| p["id"] == second["projectId"]));
     Ok(())
 }
-fn create_project() -> Check {
+pub fn create_project() -> Check {
     let f = Fixture::new()?;
     let doc = f.document()?;
     assert_eq!(doc["w"], 320);
@@ -396,7 +38,7 @@ fn create_project() -> Check {
     );
     Ok(())
 }
-fn open_project() -> Check {
+pub fn open_project() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-kept")?;
     f.call("finish_session", json!({"commit":true}))?;
@@ -411,7 +53,7 @@ fn open_project() -> Check {
     assert_eq!(layer(&f.document()?, "L-kept")["id"], "L-kept");
     Ok(())
 }
-fn start_session() -> Check {
+pub fn start_session() -> Check {
     let mut f = Fixture::new()?;
     assert_eq!(
         tool_error(
@@ -433,7 +75,7 @@ fn start_session() -> Check {
     assert_eq!(project["projectId"], f.id);
     Ok(())
 }
-fn finish_session() -> Check {
+pub fn finish_session() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;
     f.add("L-two")?;
@@ -456,7 +98,7 @@ fn finish_session() -> Check {
     assert_eq!(f.document()?["layers"], json!([]));
     Ok(())
 }
-fn select_layers() -> Check {
+pub fn select_layers() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;
     f.add("L-two")?;
@@ -468,7 +110,7 @@ fn select_layers() -> Check {
     assert_eq!(selected["selection"]["layers"], json!([]));
     Ok(())
 }
-fn rollback() -> Check {
+pub fn rollback() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-before")?;
     f.call("finish_session", json!({"commit":true}))?;
@@ -479,7 +121,7 @@ fn rollback() -> Check {
     assert_eq!(without_revision(f.document()?), baseline);
     Ok(())
 }
-fn library() -> Check {
+pub fn library() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-kept")?;
     f.call(
@@ -524,7 +166,7 @@ fn library() -> Check {
     );
     Ok(())
 }
-fn portable() -> Check {
+pub fn portable() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-saved")?;
     f.call("finish_session", json!({"commit":true}))?;
@@ -545,7 +187,7 @@ fn portable() -> Check {
     assert!(store.layers().is_empty());
     Ok(())
 }
-fn journal() -> Check {
+pub fn journal() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-journal")?;
     f.call("finish_session", json!({"commit":true}))?;
@@ -563,7 +205,7 @@ fn journal() -> Check {
     }
     Ok(())
 }
-fn atomic() -> Check {
+pub fn atomic() -> Check {
     let mut f = Fixture::new()?;
     let before = f.document()?;
     let r = tool_error(
@@ -575,7 +217,7 @@ fn atomic() -> Check {
     assert_eq!(f.document()?, before);
     Ok(())
 }
-fn interleaved() -> Check {
+pub fn interleaved() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-run")?;
     {
@@ -615,7 +257,7 @@ fn interleaved() -> Check {
     );
     Ok(())
 }
-fn locked() -> Check {
+pub fn locked() -> Check {
     let mut f = Fixture::new()?;
     f.edit(json!([{"type":"add_layer","id":"L-lock","layerType":"solid"},{"type":"set_layer","target":"L-lock","patch":{"locked":true}}]))?;
     let before = f.document()?;
@@ -627,7 +269,7 @@ fn locked() -> Check {
     assert_eq!(f.document()?, before);
     Ok(())
 }
-fn disconnect() -> Check {
+pub fn disconnect() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-run")?;
     let run_root = f.scratch.0.join("profile/mcp-runs");
@@ -637,7 +279,7 @@ fn disconnect() -> Check {
     assert!(std::fs::read_dir(run_root).unwrap().next().is_none());
     Ok(())
 }
-fn unavailable() -> Check {
+pub fn unavailable() -> Check {
     let mut f = Fixture::new()?;
     for spec in pm_mcp::catalog::tools() {
         let name = spec["name"].as_str().ok_or("catalog name missing")?;
@@ -695,7 +337,7 @@ pub fn pending_arguments(schema: &Value) -> Result<Value, String> {
         _ => Err(format!("add a synthetic input for schema {schema}")),
     }
 }
-fn selection_transient() -> Check {
+pub fn selection_transient() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;
     let before = f.document()?;
@@ -709,27 +351,14 @@ fn selection_transient() -> Check {
     );
     Ok(())
 }
-fn work() -> Check {
+pub fn work() -> Check {
     let mut f = Fixture::new()?;
     f.edit(json!([{"type":"set_composition","patch":{"workArea":[1.0,4.0]}}]))?;
     assert_eq!(f.document()?["work"], json!([1, 4]));
     f.verify_saved()?;
     Ok(())
 }
-fn markers() -> Check {
-    let mut f = Fixture::new()?;
-    f.edit(json!([{"type":"add_marker","time":1.0,"name":"Synthetic beat"}]))?;
-    let marker = f.document()?["markers"][0].clone();
-    assert_eq!(marker["t"], 1);
-    assert!(marker["id"].is_string());
-    f.verify_saved()?;
-    f.edit(json!([{"type":"remove_marker","index":0}]))?;
-    assert_eq!(f.document()?["markers"], json!([]));
-    f.call("rollback_changes", json!({}))?;
-    assert_eq!(f.document()?["markers"], json!([]));
-    Ok(())
-}
-fn strips() -> Check {
+pub fn strips() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;
     f.add("L-two")?;
@@ -752,7 +381,7 @@ fn strips() -> Check {
     f.verify_saved()?;
     Ok(())
 }
-fn keys() -> Check {
+pub fn keys() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;
     f.edit(json!([{"type":"replace_keyframes","target":"L-one","path":"opacity","keyframes":[{"id":"K-one","time":0.25,"value":25},{"id":"K-two","time":1.75,"value":75}]}]))?;
@@ -764,7 +393,7 @@ fn keys() -> Check {
     f.verify_saved()?;
     Ok(())
 }
-fn groups() -> Check {
+pub fn groups() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;
     f.add("L-two")?;
@@ -779,7 +408,7 @@ fn groups() -> Check {
     f.verify_saved()?;
     Ok(())
 }
-fn properties() -> Check {
+pub fn properties() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;
     let authored = 12.3456789012345;
@@ -850,7 +479,7 @@ fn actor_edit(host: &ActorAutomation, command: Command) -> Check {
     )?;
     Ok(())
 }
-fn slip() -> Check {
+pub fn slip() -> Check {
     let (_actor, host) = actor_fixture()?;
     let before = host
         .read_document("P-synthetic")
@@ -907,7 +536,7 @@ fn slip() -> Check {
     );
     Ok(())
 }
-fn split() -> Check {
+pub fn split() -> Check {
     let (_actor, host) = actor_fixture()?;
     actor_edit(
         &host,
@@ -929,7 +558,7 @@ fn split() -> Check {
     assert_eq!(layer(&doc, "L-tail")["p"]["opacity"]["kf"][1]["t"], 1);
     Ok(())
 }
-fn actor_history() -> Check {
+pub fn actor_history() -> Check {
     let (_actor, host) = actor_fixture()?;
     let before = host
         .read_document("P-synthetic")
@@ -991,7 +620,7 @@ impl EngineHook for RecordingEngine {
         Ok(json!({"testDouble":true,"revision":request.revision,"times":request.times}))
     }
 }
-fn engine_hook() -> Check {
+pub fn engine_hook() -> Check {
     let mut f = Fixture::new()?;
     let engine = Arc::new(RecordingEngine(Mutex::new(vec![])));
     f.host.lock().unwrap().engine = Some(engine.clone());
@@ -1043,7 +672,7 @@ impl SurfaceHook for RecordingSurface {
         }
     }
 }
-fn surface_hook() -> Check {
+pub fn surface_hook() -> Check {
     let f = Fixture::new()?;
     let surface = Arc::new(RecordingSurface(Mutex::new(vec![])));
     let mut host = f.host.lock().unwrap();
@@ -1072,12 +701,18 @@ fn surface_hook() -> Check {
     Ok(())
 }
 
-/// Public synthetic corpus copies; parsing and saving happen on private copies.
-pub fn corpus_copy(source: &Path, ordinal: usize) -> Check {
+/// Saved projects from every container version keep their document, history,
+/// workspace, unknown fields and media through open, Save As and reopen.
+pub fn saved_projects() -> Check {
+    for (name, bytes) in crate::fixture::PROJECTS {
+        round_trip(bytes).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+fn round_trip(bytes: &[u8]) -> Check {
     let scratch = Scratch::new().map_err(|_| "cannot create corpus scratch")?;
-    let copy = scratch
-        .copy(source, ordinal)
-        .map_err(|_| "cannot copy corpus input")?;
+    let copy = scratch.0.join("source.pmv");
+    std::fs::write(&copy, bytes).map_err(|_| "cannot write corpus input")?;
     let opened = pm_kernel::project_io::open_project(&copy, Default::default())
         .map_err(|_| "kernel rejected corpus copy")?;
     let mut store = pm_kernel::DocumentStore::open(opened);
@@ -1201,7 +836,7 @@ fn same_bytes(left: &Path, right: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn composition_settings() -> Check {
+pub fn composition_settings() -> Check {
     let mut f = Fixture::new()?;
     f.edit(json!([{"type":"set_composition","patch":{"width":2048,"height":858,"fps":24,"duration":24,"background":"#123456"}}]))?;
     let doc = f.document()?;
@@ -1213,7 +848,7 @@ fn composition_settings() -> Check {
     f.verify_saved()?;
     Ok(())
 }
-fn mask() -> Check {
+pub fn mask() -> Check {
     use pm_kernel::{
         MaskCommand,
         commands::masks::{MaskPatch, MaskShape},
@@ -1271,7 +906,7 @@ fn mask() -> Check {
     );
     Ok(())
 }
-fn text() -> Check {
+pub fn text() -> Check {
     let mut f = Fixture::new()?;
     f.edit(json!([{"type":"add_layer","id":"L-text","layerType":"text","content":{"text":"Before","size":64}},{"type":"set_content","target":"L-text","patch":{"text":"Exact café e\u{301} 😀\n第二行"}}]))?;
     f.call("finish_session", json!({"commit":true}))?;
@@ -1308,7 +943,7 @@ fn text() -> Check {
     f.verify_saved()?;
     Ok(())
 }
-fn easing() -> Check {
+pub fn easing() -> Check {
     let mut f = Fixture::new()?;
     f.add("L-one")?;
     f.edit(json!([{"type":"replace_keyframes","target":"L-one","path":"opacity","keyframes":[{"id":"K-one","time":0,"value":25},{"id":"K-two","time":2,"value":75}]},{"type":"set_easing","keyframes":["K-one"],"curve":[0.125,0.25,0.75,0.875]}]))?;
@@ -1326,7 +961,7 @@ fn easing() -> Check {
     Ok(())
 }
 
-fn fractional_rate() -> Check {
+pub fn fractional_rate() -> Check {
     let mut f = Fixture::new()?;
     f.edit(json!([{"type":"set_composition","patch":{"fps":29.97}}]))?;
     let actual = f.document()?["fps"]

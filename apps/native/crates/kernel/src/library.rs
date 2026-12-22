@@ -28,7 +28,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use pm_model::json::{Map, Value};
+use pm_model::json::Value;
 
 /// `STATIC_KEYS` at v1.2.0.
 pub const STATIC_KEYS: [&str; 42] = [
@@ -87,7 +87,7 @@ pub const STATIC_KEYS: [&str; 42] = [
 /// Download Updates Automatically. `timelineSnapping`: the timeline's magnet
 /// (View ▸ Timeline Snapping), the person's for every project.
 /// `agentUserMcpServers`: Settings › Agents › Use My MCP Servers.
-pub const NATIVE_KEYS: [&str; 12] = [
+pub const NATIVE_KEYS: [&str; 13] = [
     "keymap",
     // The extensions a studio workspace turned on (`state::switch_studio`).
     "studioExtensions",
@@ -98,6 +98,7 @@ pub const NATIVE_KEYS: [&str; 12] = [
     "starNudge",
     "autoDownloadUpdates",
     "timelineSnapping",
+    "modelPartOrganizer",
     // Who chose the look and the theme requests already acted on
     // (`pm_design::look::select`; the selected key is `activeTheme`).
     "themeRequests",
@@ -212,22 +213,6 @@ pub struct LibraryProject {
     pub workspace: Option<Value>,
     /// The slot came from the legacy `autosave` envelope.
     pub from_autosave: bool,
-}
-
-/// Counts per family (the read-only smoke test reports these only).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LibrarySummary {
-    pub files: usize,
-    pub static_keys: usize,
-    pub dynamic: std::collections::BTreeMap<String, usize>,
-    pub unregistered: usize,
-    pub quarantined: usize,
-    pub index_rows: usize,
-    pub trash_rows: usize,
-    /// Project slots not in the index, trash or archive (kept, never dropped).
-    pub orphan_slots: usize,
-    /// Index rows without a slot.
-    pub missing_slots: usize,
 }
 
 /// The profile's file store, read-only.
@@ -471,43 +456,6 @@ impl LibraryStore {
                 .filter(|w| w.as_object().is_some())
                 .cloned()
         })
-    }
-
-    /// Counts per family, index reconciliation (no values).
-    pub fn summary(&self) -> Result<LibrarySummary, LibraryError> {
-        let keys = self.keys()?;
-        let mut s = LibrarySummary {
-            files: keys.len(),
-            ..Default::default()
-        };
-        let mut slots = std::collections::BTreeSet::new();
-        for k in &keys {
-            match k {
-                StoreKey::Static(_) => s.static_keys += 1,
-                StoreKey::Dynamic { prefix, id } => {
-                    *s.dynamic.entry(prefix.clone()).or_default() += 1;
-                    if prefix == "project" {
-                        slots.insert(id.clone());
-                    }
-                }
-                StoreKey::Unregistered(_) => s.unregistered += 1,
-                StoreKey::Quarantined(_) => s.quarantined += 1,
-            }
-        }
-        let index = self.projects()?;
-        let trash = self.trash()?;
-        s.index_rows = index.len();
-        s.trash_rows = trash.len();
-        let archived = self.archived()?;
-        let listed: std::collections::BTreeSet<String> = index
-            .iter()
-            .chain(trash.iter())
-            .chain(archived.iter())
-            .map(|e| e.id.clone())
-            .collect();
-        s.orphan_slots = slots.difference(&listed).count();
-        s.missing_slots = index.iter().filter(|e| !slots.contains(&e.id)).count();
-        Ok(s)
     }
 }
 
@@ -753,6 +701,3 @@ fn child_mut<'a>(parent: &'a mut Value, part: &Value) -> Option<&'a mut Value> {
         _ => None,
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: Map) {}

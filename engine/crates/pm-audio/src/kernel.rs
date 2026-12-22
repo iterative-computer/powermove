@@ -53,7 +53,6 @@ pub const MAX_GRID_PHASES: usize = 4096;
 /// (the filter stops growing).
 pub const MAX_DECIMATION: f64 = 8.0;
 
-/// The window.
 pub const WINDOW: WindowFunction = WindowFunction::BlackmanHarris2;
 
 /// Cutoff relative to the Nyquist frequency of the lower rate.

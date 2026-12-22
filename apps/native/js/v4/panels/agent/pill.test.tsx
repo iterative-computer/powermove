@@ -1,5 +1,6 @@
 import { test, expect, setSystemTime } from "bun:test";
 import { createRoot, type Commit } from "../../src";
+import { replay } from "../../eval/native-wire";
 import { AgentView } from "./view";
 import { fixture, states, withRows } from "./fixtures";
 import { pillState, SHOW_AFTER_MS, turnPhase } from "./pill";
@@ -14,16 +15,11 @@ function mount() {
   return { root, commits };
 }
 function assertWire(commits: Commit[]) {
-  const result = Bun.spawnSync([process.env.PM_UI_KIT_WIRE!], {
-    stdin: new TextEncoder().encode(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode).toBe(0);
-  for (const line of result.stdout.toString().trim().split("\n")) {
-    const row = JSON.parse(line);
+  for (const row of replay(commits)) {
     expect(row.accepted).toBe(true);
     expect(row.diagnostics).toEqual([]);
     expect(row.wireDiagnostics).toEqual([]);
-    expect(row.accessibilityNodes).toBe(Object.keys(row.nodes).length);
+    expect(row.accessibility).toHaveLength(Object.keys(row.nodes).length);
   }
 }
 type Root = ReturnType<typeof mount>["root"];
@@ -31,6 +27,8 @@ const pill = (root: Root) => root.inspect().nodes.find((n) => n.props.id === "ag
 const glass = (root: Root) => (pill(root)?.props.metadata as any)?.glassPill;
 const line = (root: Root) => root.inspect().nodes.find((n) => n.props.id === "agent-live");
 const stall = (root: Root) => root.inspect().nodes.find((n) => n.props.id === "agent-stalled");
+const clock = (root: Root) =>
+  String(root.inspect().nodes.find((n) => String(n.props.id ?? "").startsWith("work-"))?.props.label ?? "").split(",")[0];
 const byId = (root: Root, id: string) => root.inspect().nodes.find((n) => n.props.id === id)!;
 const user: Row = { id: "history:u", commandId: "history:u", chosen: {}, open: false, value: { role: "user", text: "Trim the second attempt" } };
 const live = (kind: string, extra: Record<string, unknown> = {}): Row => ({
@@ -56,17 +54,18 @@ test("the phase is the turn's: starting, thinking, working, writing, waiting on 
   expect(turnPhase(p.snapshot, p.native, false)).toBe("Stopping…");
 });
 
-test("one clock: the live line says the turn's elapsed time, never a step's", async () => {
+test("one clock: the turn's row counts its elapsed time, never a step's", async () => {
   const { root } = mount();
   await root.render(
     <AgentView publication={running([live("tool", { status: "running", label: "Trim clip", durationMs: 2_000 })], 34_400)} send={() => {}} />,
   );
-  expect(line(root)?.props.label).toBe("Trim clip, 34s");
+  expect(line(root)?.props.label).toBe("Trim clip");
+  expect(clock(root)).toBe("Working for 34s");
   expect(root.inspect().nodes.some((n) => n.text === "2s")).toBe(false);
   root.dispose();
 });
 
-test("the live line shows after 400 ms of work, ticks in place and is gone the moment the turn ends", async () => {
+test("the live line shows after 400 ms of work, changes in place and is gone the moment the turn ends", async () => {
   const { root, commits } = mount();
   const p = running([live("thought")], 0);
   const render = () => root.render(<AgentView publication={p} send={() => {}} />);
@@ -74,7 +73,7 @@ test("the live line shows after 400 ms of work, ticks in place and is gone the m
   expect(line(root)).toBeUndefined();
   await new Promise((resolve) => setTimeout(resolve, SHOW_AFTER_MS + 30));
   await root.flush();
-  expect(line(root)?.props.label).toBe("Thinking, 0s");
+  expect(line(root)?.props.label).toBe("Thinking");
   const id = line(root)!.id;
   p.snapshot.elapsedMs = 18_000;
   p.snapshot.rows.items.push(live("text", { text: "Here’s how I’d tighten it" }));
@@ -82,15 +81,14 @@ test("the live line shows after 400 ms of work, ticks in place and is gone the m
   p.sequence++;
   await render();
   expect(line(root)?.id).toBe(id);
-  expect(line(root)?.props.label).toBe("Writing, 18s");
+  expect(line(root)?.props.label).toBe("Writing");
+  expect(clock(root)).toBe("Working for 18s");
   // It is the transcript's last line, and no capsule floats over it.
   const list = byId(root, "agent-conversation");
   const all = root.inspect().nodes;
   const last = (n: (typeof all)[number]): number => n.children.length ? last(all.find((c) => c.id === n.children.at(-1))!) : n.id;
   expect(last(list)).toBe(last(line(root)!));
   expect(pill(root)).toBeUndefined();
-  // The transcript keeps no timer row of its own.
-  expect(all.some((n) => String(n.props.label ?? "").startsWith("Working for"))).toBe(false);
   p.snapshot.runId = null;
   p.snapshot.elapsedMs = null;
   p.sequence++;
@@ -103,7 +101,8 @@ test("the live line shows after 400 ms of work, ticks in place and is gone the m
 test("a panel opened mid-turn shows the live line at once", async () => {
   const { root } = mount();
   await root.render(<AgentView publication={running([live("tool", { status: "running", label: "Trim clip" })], 62_000)} send={() => {}} />);
-  expect(line(root)?.props.label).toBe("Trim clip, 1m 2s");
+  expect(line(root)?.props.label).toBe("Trim clip");
+  expect(clock(root)).toBe("Working for 1m 2s");
   root.dispose();
 });
 
@@ -129,7 +128,7 @@ test("a stall becomes an in-flow notice whose buttons keep waiting or restart th
   p.snapshot.stalled = null;
   p.sequence++;
   await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(line(root)?.props.label).toBe("Writing, 52s");
+  expect(line(root)?.props.label).toBe("Writing");
   expect(stall(root)).toBeUndefined();
   expect(root.inspect().nodes.some((n) => n.props.id === "agent-keep-waiting")).toBe(false);
   root.dispose();
@@ -239,7 +238,7 @@ test("a direction sent mid-turn keeps the live line working, on the turn's clock
   const { root } = mount();
   const p = running([live("tool", { status: "running", label: "Check clip 7 of 12" })], 15_000);
   await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(line(root)?.props.label).toBe("Check clip 7 of 12, 15s");
+  expect(line(root)?.props.label).toBe("Check clip 7 of 12");
   // The host takes the direction in: the work so far is archived under the
   // turn's trace, the direction waits, and the provider picks up again.
   const trace = { id: "t", durationMs: null, steering: false };
@@ -255,7 +254,8 @@ test("a direction sent mid-turn keeps the live line working, on the turn's clock
   p.snapshot.elapsedMs = 16_000;
   p.sequence++;
   await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(line(root)?.props.label).toBe("Working, 16s");
+  expect(line(root)?.props.label).toBe("Working");
+  expect(clock(root)).toBe("Working for 16s");
   root.dispose();
 });
 

@@ -108,16 +108,6 @@ pub fn studio_estimate(
 /// ready for this size and length, "3D Production, measuring…" while it runs.
 /// `None` when there's nothing measured for this export (the sheet keeps the
 /// rough figure).
-pub fn measured_estimate(
-    state: &Value,
-    preset: &str,
-    label: &str,
-    width: u32,
-    height: u32,
-    frames: u64,
-) -> Option<String> {
-    measured_estimate_scaled(state,preset,label,width,height,frames,1.)
-}
 pub fn measured_estimate_scaled(
     state: &Value,
     preset: &str,
@@ -1305,7 +1295,7 @@ mod capability_tests {
 }
 #[cfg(test)]
 mod estimate_tests {
-    use super::measured_estimate;
+    use super::measured_estimate_scaled;
     use serde_json::json;
     /// The rough 3D estimate reads only the 3D layers' roles and the saved
     /// quality: what it said from the whole composition, without it.
@@ -1355,7 +1345,9 @@ mod estimate_tests {
     }
     #[test]
     fn the_sheet_says_measuring_then_the_measured_range() {
-        let say = |s: &serde_json::Value, w| measured_estimate(s, "production", "Production", w, 1080, 120);
+        let say = |s: &serde_json::Value, w| {
+            measured_estimate_scaled(s, "production", "Production", w, 1080, 120, 1.)
+        };
         assert_eq!(say(&json!({"status":"queued"}), 1920).unwrap(), "3D Production, measuring…");
         assert_eq!(say(&json!({"status":"measuring","completed":3,"total":8}), 1920).unwrap(), "3D Production, measuring…");
         assert_eq!(say(&ready(660_000., 3_780_000.), 1920).unwrap(), "3D Production, 11–63\u{a0}min");

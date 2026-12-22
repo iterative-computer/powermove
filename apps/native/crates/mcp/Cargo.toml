@@ -20,6 +20,7 @@ pm-builtins = { path = "../builtins" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 pm-ext-history = { path = "../ext-history" }
+pm-store-host = { path = "../store-host" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +35,8 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
+flate2 = "1"
+tar = "0.4"
 pm-glsl = { path = "../../../../engine/crates/pm-glsl", features = ["test-admission"] }
 
 [features]

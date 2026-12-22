@@ -80,13 +80,6 @@ impl OutputMode {
             },
         }
     }
-    /// `PM_NATIVE_VIEWER_OUTPUT=sdr|pq|hlg` selects the launch mode (verification).
-    pub fn from_env() -> Self {
-        std::env::var("PM_NATIVE_VIEWER_OUTPUT")
-            .ok()
-            .and_then(|s| Self::parse(&s))
-            .unwrap_or_default()
-    }
 }
 
 /// SMPTE ST 2046-1 safe areas: action safe 93 %, title safe 90 % of each axis.
@@ -200,6 +193,8 @@ pub enum Action {
     DeleteRendered,
     Skimming,
     AudioSkimming,
+    /// The comment pins over the viewer.
+    Comments,
 }
 /// View › Channels, in the order of the menu, with their palette commands
 /// and After Effects' keys (⌥1 to ⌥4; the overlay ⌥5).
@@ -230,7 +225,7 @@ const MEDIA_MODES: [(MediaMode, &str); 4] = [
 impl Action {
     /// Every action the View menu can hold; an item's tag is its place here.
     /// New actions go at the end, so earlier tags stay as they are.
-    const ALL: [Action; 40] = [
+    const ALL: [Action; 41] = [
         Action::Output(OutputMode::Sdr),
         Action::Output(OutputMode::Pq),
         Action::Output(OutputMode::Hlg),
@@ -271,6 +266,7 @@ impl Action {
         Action::LockGuides,
         Action::Snapping,
         Action::Interpret(Some(6)),
+        Action::Comments,
     ];
     fn tag(self) -> isize {
         Self::ALL.iter().position(|a| *a == self).unwrap() as isize
@@ -460,6 +456,7 @@ fn add_section(
         GUIDE_TOGGLES[1],
         ("Show Safe Areas", Action::SafeAreas),
         ("Show Guides", Action::Guides),
+        ("Show Comments", Action::Comments),
         ("Popout Viewer", Action::Popout),
     ] {
         let item = menu_item(mtm, label, action, &target, "");
@@ -647,6 +644,7 @@ pub fn update_checks(
                     Action::ToggleProxies => proxies_checked(media),
                     Action::SafeAreas => safe,
                     Action::Guides => guides,
+                    Action::Comments => crate::comments::shown(),
                     Action::Popout => popout,
                     Action::ApplyLut
                     | Action::Interpret(_)
@@ -901,7 +899,7 @@ impl Popout {
         let backdrop = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         backdrop.setWantsLayer(true);
         if let Some(l) = backdrop.layer() {
-            let ground = pm_shell::native_color(
+            let ground = pm_shell::appkit::native_color(
                 pm_design::Tokens::new(Default::default(), Default::default())
                     .colors
                     .viewer,
@@ -1141,6 +1139,7 @@ pub fn command_action(command: &str) -> Option<Action> {
         "viewer.lockGuides" => Action::LockGuides,
         "viewer.snapping" => Action::Snapping,
         "viewer.guides" => Action::Guides,
+        "viewer.comments" => Action::Comments,
         "viewer.popout" => Action::Popout,
         "viewer.toggleProxies" => Action::ToggleProxies,
         "viewer.renderSelection" => Action::RenderSelection,
@@ -1197,6 +1196,14 @@ impl Controller {
                 if let Some(g) = self.builtins.gizmos.clone() {
                     g.update(cx, |g, cx| g.clear_guides(cx));
                 }
+            }
+            Action::Comments => {
+                let shown = !crate::comments::shown();
+                pm_shell::set_viewer_preference(crate::comments::SHOWN, shown);
+                if let Some(c) = self.builtins.comments.clone() {
+                    c.update(cx, |c, cx| c.set_shown(shown, cx));
+                }
+                self.apply_viewer_options();
             }
             Action::SafeAreas => self.set_overlays(!self.safe_areas, self.guides, cx),
             Action::Guides => self.set_overlays(self.safe_areas, !self.guides, cx),
@@ -1540,6 +1547,7 @@ mod tests {
                 | Action::Snapping
                 | Action::SafeAreas
                 | Action::Guides
+                | Action::Comments
                 | Action::Popout
                 | Action::ToggleProxies
                 | Action::ApplyLut
@@ -1564,6 +1572,7 @@ mod tests {
             Action::Snapping,
             Action::SafeAreas,
             Action::Guides,
+            Action::Comments,
             Action::Popout,
             Action::ToggleProxies,
             Action::ApplyLut,

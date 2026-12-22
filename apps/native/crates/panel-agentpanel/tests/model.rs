@@ -7,7 +7,6 @@ use pm_panel_agentpanel::{
     composer::Attachment,
     input::Catalog,
     model::*,
-    view::Follow,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, sync::Arc};
@@ -354,12 +353,12 @@ fn approval_answers_are_explicit_masked_and_failed_delivery_closes_question() {
     let mut p = panel();
     start(&mut p);
     event(&mut p, 1, question(true, "reply"));
-    assert!(p.answer("t", "q", false).is_err());
+    assert!(p.answer_at("t", "q", false, 0).is_err());
     p.choose_answer("t", "q", "first", "A").unwrap();
     p.choose_answer("t", "q", "first", "B").unwrap();
     p.type_answer("t", "q", "first", "synthetic-private-answer".into())
         .unwrap();
-    let effect = p.answer("t", "q", false).unwrap();
+    let effect = p.answer_at("t", "q", false, 0).unwrap();
     assert!(!format!("{effect:?}").contains("synthetic-private-answer"));
     assert_eq!(
         p.session("t").unwrap().question("q").unwrap()["answers"]["first"],
@@ -372,7 +371,7 @@ fn approval_answers_are_explicit_masked_and_failed_delivery_closes_question() {
             .unwrap()
             .contains("synthetic-private-answer")
     );
-    assert!(p.answer("t", "q", false).is_err());
+    assert!(p.answer_at("t", "q", false, 0).is_err());
     p.acknowledge(effect.id, false).unwrap();
     assert_eq!(
         p.session("t").unwrap().question("q").unwrap()["status"],
@@ -393,9 +392,9 @@ fn question_skip_only_reply_transport_and_message_answer_preserves_composer() {
     start(&mut p);
     event(&mut p, 1, question(false, "message"));
     p.draft_mut("t").unwrap().insert_text("unsent", 20, false);
-    assert!(p.answer("t", "q", true).is_err());
+    assert!(p.answer_at("t", "q", true, 0).is_err());
     p.type_answer("t", "q", "first", "typed".into()).unwrap();
-    let effect = p.answer("t", "q", false).unwrap();
+    let effect = p.answer_at("t", "q", false, 0).unwrap();
     assert!(matches!(effect.kind, EffectKind::Send { steer: true, .. }));
     assert_eq!(p.session("t").unwrap().draft.request_text(), "unsent");
 }
@@ -632,27 +631,6 @@ fn draft_attachment_add_and_undo_use_ids_without_reloading_existing_bodies() {
 }
 
 #[test]
-fn retry_uses_stable_message_id_and_leaves_transcript_intact() {
-    let mut p = panel();
-    start(&mut p);
-    p.receive(
-        "t",
-        "run1",
-        1,
-        Update::Complete {
-            text: "failed".into(),
-            error: true,
-            cancelled: false,
-        },
-        20,
-    )
-    .unwrap();
-    let e = p.retry("t", Some("message-1"), false).unwrap();
-    assert!(matches!(e.kind,EffectKind::Retry{ref message,..} if message=="message-0"));
-    assert_eq!(p.session("t").unwrap().conversation.len(), 2);
-    assert!(p.retry("t", Some("message-1"), true).is_err());
-}
-#[test]
 fn row_windows_scale_to_sixty_thousand_and_noop_keeps_arc_identity() {
     let mut rows = Rows::default();
     for i in 0..60_001 {
@@ -747,17 +725,6 @@ fn progress_is_bounded_and_does_not_reset_run_timer() {
     assert_eq!(p.session("t").unwrap().progress.len(), 20);
     assert_eq!(p.session("t").unwrap().elapsed_ms(100), Some(90));
 }
-#[test]
-fn follow_state_is_independent_of_streamed_updates() {
-    let mut p = panel();
-    start(&mut p);
-    p.follow = Follow {
-        has_text_selection: true,
-        ..Default::default()
-    };
-    event(&mut p, 1, json!({"kind":"answer","text":"text"}));
-    assert!(!p.follow.should_follow(true));
-}
 
 #[test]
 fn archive_of_running_thread_waits_for_settlement_then_keeps_final_output() {
@@ -838,31 +805,6 @@ fn effect_tokens_cannot_collide_between_project_models() {
     let b_effect = b.set_access("t", "full").unwrap().unwrap();
     assert_ne!(old, b_effect.id);
     assert_eq!(b.acknowledge(old, true), Err(Error::Stale));
-}
-#[test]
-fn activity_groups_keep_chronology_and_mixed_failures_semantic() {
-    use pm_panel_agentpanel::activity::{GroupIndex, GroupKind, WorkStatus};
-    let mut rows = Rows::default();
-    for (id, value) in [
-        ("a", json!({"kind":"text","text":"before"})),
-        ("b", json!({"kind":"tool","status":"error"})),
-        ("c", json!({"kind":"tool","status":"done"})),
-        (
-            "d",
-            json!({"kind":"thought","label":"reasoning","live":true}),
-        ),
-        ("e", json!({"kind":"tool","status":"running","task":{}})),
-    ] {
-        rows.upsert(id.into(), value).unwrap();
-    }
-    let groups = GroupIndex::build(&rows);
-    assert_eq!(groups.len(), 4);
-    let work = &groups.page(1..2)[0];
-    assert_eq!(work.kind, GroupKind::Tools);
-    assert_eq!(work.rows, 1..3);
-    assert_eq!(work.status, WorkStatus::Partial);
-    assert_eq!(work.success_count, 1);
-    assert_eq!(groups.newest_active.as_deref(), Some("e"));
 }
 
 #[test]
@@ -1186,11 +1128,11 @@ fn background_launch_never_steals_visible_blank_thread_or_inherits_computer_gran
 fn agent_send_keeps_visible_draft_selection_files_and_undo() {
     let mut p = panel();
     p.draft_mut("t").unwrap().insert_text("my draft", 1, false);
-    p.draft_mut("t").unwrap().select(0..2).unwrap();
+    p.draft_mut("t").unwrap().select_text(0..2).unwrap();
     p.send_message("t", "background direction", &[], "run1", "request1", 10)
         .unwrap();
     assert_eq!(p.session("t").unwrap().draft.request_text(), "my draft");
-    assert_eq!(p.session("t").unwrap().draft.selection(), 0..2);
+    assert_eq!(p.session("t").unwrap().draft.text_selection(), 0..2);
     assert!(p.draft_mut("t").unwrap().undo(false));
     assert_eq!(p.session("t").unwrap().draft.request_text(), "");
 }
@@ -1287,7 +1229,7 @@ fn rejected_answer_after_same_run_settles_closes_its_archived_acknowledgement() 
     start(&mut p);
     event(&mut p, 1, question(false, "reply"));
     p.choose_answer("t", "q", "first", "A").unwrap();
-    let effect = p.answer("t", "q", false).unwrap();
+    let effect = p.answer_at("t", "q", false, 0).unwrap();
     p.receive(
         "t",
         "run1",

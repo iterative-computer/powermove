@@ -21,8 +21,6 @@ export const COMMAND_TYPES = [
   'set_effect',
   'set_transition',
   'set_scene_parameter',
-  'add_marker',
-  'remove_marker',
   'create_section',
   'update_section',
   'transform_layers',
@@ -239,19 +237,6 @@ export interface SetSceneParameterCommand {
   options?: JsonValue[];
 }
 
-export interface AddMarkerCommand {
-  type: 'add_marker';
-  id?: string;
-  time?: number;
-  name?: string;
-}
-
-export interface RemoveMarkerCommand {
-  type: 'remove_marker';
-  /** Position in the current composition's marker list, including legacy markers without IDs. */
-  index: number;
-}
-
 export interface SectionVersion {
   id: string;
   schemaVersion?: number;
@@ -374,8 +359,6 @@ export type EditCommand =
   | SetEffectCommand
   | SetTransitionCommand
   | SetSceneParameterCommand
-  | AddMarkerCommand
-  | RemoveMarkerCommand
   | CreateSectionCommand
   | UpdateSectionCommand
   | TransformLayersCommand

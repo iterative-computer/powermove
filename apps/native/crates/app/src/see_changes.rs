@@ -30,7 +30,7 @@ pub struct Before {
 #[derive(Default)]
 pub struct State {
     /// The turn the marks are for and what it changed from.
-    turn: Option<(Vec<Writer>, Arc<Before>)>,
+    turn: Option<(Vec<Writer>, String, Arc<Before>)>,
     /// Turns a person kept with Keep All: their marks are gone.
     kept: HashSet<Writer>,
     /// (document, revision, writers) last reviewed.
@@ -49,10 +49,6 @@ fn value(node: Option<&pm_model::Node>) -> Value {
     node.map(|n| pm_model::json::to_canonical_string(&n.to_value()))
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null)
-}
-fn num(v: &Value) -> f64 {
-    let v = if v.get("v").is_some() { &v["v"] } else { v };
-    v.as_f64().unwrap_or(0.)
 }
 
 /// The open composition's layers as JSON (`pm-mcp`'s shape), in stack order.
@@ -437,20 +433,13 @@ pub fn differences(old: &Value, new: &Value) -> Vec<String> {
     lines
 }
 
-/// Seconds a step's change starts at: a layer's In.
-pub fn start_of(layers: &[Value], id: &str) -> Option<f64> {
-    layers.iter().find(|l| l["id"] == id).and_then(|l| l["from"].as_f64())
-}
-
 impl State {
-    /// Follows who edited last: a person's own edit after the agent's (a
-    /// committed edit from the interface) settles the turn's marks, so the
-    /// change bar leaves once they carry on editing. A later agent edit
-    /// brings the marks back.
-    fn follow_edits(&mut self, p: &Published) {
+    /// A person's next layer edit clears the marks until another agent edit.
+    pub(crate) fn follow_edits(&mut self, p: &Published) -> bool {
         let document = p.snapshot.doc_id;
         if self.edits_of != document {
             (self.edits_of, self.agent_at, self.person_at) = (document, 0, 0);
+            self.turn = None;
         }
         for change in p.changes.iter().filter(|c| c.doc_id == document) {
             let (ChangeCause::Edit { origin, .. }
@@ -461,10 +450,11 @@ impl State {
             };
             let at = match origin {
                 Origin::Agent | Origin::Mcp => &mut self.agent_at,
-                // The person's own edit to a composition: not a panel, the
-                // workspace or a write the app makes for them.
+                // The text tool and viewer drags publish Write steps. Closing
+                // the gesture records history without another Edit revision.
                 Origin::Interface
-                    if matches!(change.cause, ChangeCause::Edit { .. }) && edits_layers(change) =>
+                    if matches!(change.cause, ChangeCause::Edit { .. } | ChangeCause::Write { .. })
+                        && edits_layers(change) =>
                 {
                     &mut self.person_at
                 }
@@ -472,6 +462,7 @@ impl State {
             };
             *at = (*at).max(change.revision);
         }
+        self.person_at > self.agent_at
     }
 }
 
@@ -479,8 +470,10 @@ impl State {
 /// `layers`).
 fn edits_layers(change: &pm_kernel::Change) -> bool {
     use pm_model::PathPart;
-    change.ops.iter().any(|op| {
-        matches!(op.path().first(), Some(PathPart::Key(k)) if *k == "comps" || *k == "layers")
+    change.ops.iter().any(|op| match op.path() {
+        [PathPart::Key(key), ..] if *key == "layers" => true,
+        [PathPart::Key(key), _, PathPart::Key(field), ..] => *key == "comps" && *field == "layers",
+        _ => false,
     })
 }
 
@@ -496,8 +489,7 @@ impl Controller {
         }
         let project = session.project.clone();
         let document = p.snapshot.doc_id;
-        self.review.follow_edits(&p);
-        let moved_on = self.review.person_at > self.review.agent_at;
+        let moved_on = self.review.follow_edits(&p);
         let writers: Vec<Writer> = self
             .mcp
             .latest_turn(&project, document)
@@ -511,19 +503,20 @@ impl Controller {
             return;
         }
         self.review.seen = Some(key);
+        let comp = p.snapshot.render_comp();
         let cached = self
             .review
             .turn
             .as_ref()
-            .filter(|(w, _)| *w == writers)
-            .map(|(_, b)| b.clone());
+            .filter(|(w, id, _)| *w == writers && *id == comp)
+            .map(|(_, _, b)| b.clone());
         let kernel = self.kernel.clone();
         let work = cx.background_spawn(async move {
             let before = if writers.is_empty() {
                 None
             } else {
                 cached.or_else(|| {
-                    read_before(&kernel, &project, &p.snapshot.render_comp(), &writers).map(Arc::new)
+                    read_before(&kernel, &project, &comp, &writers).map(Arc::new)
                 })
             };
             let layers = layers(&p);
@@ -533,12 +526,12 @@ impl Controller {
                 .iter()
                 .filter_map(|l| Some((l["id"].as_str()?.to_owned(), l["from"].as_f64()?)))
                 .collect();
-            (writers, before, review, starts)
+            (writers, comp, before, review, starts)
         });
         self.review.task = Some(cx.spawn(async move |this, cx| {
-            let (writers, before, review, starts) = work.await;
+            let (writers, comp, before, review, starts) = work.await;
             let _ = this.update(cx, |c, cx| {
-                c.review.turn = before.map(|b| (writers, b));
+                c.review.turn = before.map(|b| (writers, comp, b));
                 if let Some(timeline) = &c.builtins.timeline {
                     timeline.update(cx, |t, cx| t.set_review(Arc::new(review), starts, cx));
                 }
@@ -552,7 +545,7 @@ impl Controller {
     pub(crate) fn review_action(&mut self, action: &Value, cx: &mut Context<Self>) {
         match action["type"].as_str().unwrap_or_default() {
             "keepAll" => {
-                if let Some((writers, _)) = self.review.turn.take() {
+                if let Some((writers, _, _)) = self.review.turn.take() {
                     self.review.kept.extend(writers);
                 }
                 self.review.seen = None;

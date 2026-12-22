@@ -18,7 +18,7 @@ use pm_model::Node;
 use crate::js_sem::{JsResult, JsThrow};
 use crate::math;
 use crate::node;
-use crate::parenting::{Role3d, transform_aim};
+use crate::parenting::{ParentSpace, Role3d, transform_aim};
 use crate::scope::{Scope, flag, js_hypot, js_max, same};
 use crate::transform::Mat2d;
 
@@ -63,6 +63,29 @@ pub fn pixel_to_scene(width: f64, height: f64) -> Mat4 {
         0.0,
         -width * u / 2.0,
         3.0,
+        0.0,
+        1.0,
+    ]
+}
+
+/// The inverse of [`pixel_to_scene`].
+pub fn scene_to_pixel(width: f64, height: f64) -> Mat4 {
+    let u = scene_units_per_pixel(height);
+    [
+        1.0 / u,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -1.0 / u,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -1.0 / u,
+        0.0,
+        width / 2.0,
+        3.0 / u,
         0.0,
         1.0,
     ]
@@ -257,22 +280,6 @@ pub fn lift(m: &Mat2d) -> Mat4 {
     [
         m[0], m[1], 0.0, 0.0, m[2], m[3], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m[4], m[5], 0.0, 1.0,
     ]
-}
-
-/// `affinePlane(m)`: a front-facing plane with a constant perspective divide
-/// is exactly affine; tilted or behind-camera planes give `None`.
-pub fn affine_plane(m: &Mat3) -> Option<Mat2d> {
-    if m[2] != 0.0 || m[5] != 0.0 || m[8] <= 0.0001 || !m.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    Some([
-        m[0] / m[8],
-        m[1] / m[8],
-        m[3] / m[8],
-        m[4] / m[8],
-        m[6] / m[8],
-        m[7] / m[8],
-    ])
 }
 
 /// `projectPoint(m, p)`.
@@ -596,8 +603,8 @@ impl<'d> Scope<'_, 'd> {
             groups: Vec::new(),
             matrix: IDENTITY4,
         };
-        walk.append_groups(self, layer, time)?;
-        walk.append_parents(self, layer, parent, time)?;
+        walk.append_groups(self, layer, time, None)?;
+        walk.append_parents(self, layer, parent, time, None)?;
         if let (Some(k), Some(memo)) = (key, self.local_memo.as_mut()) {
             memo.parent3d.insert(k, walk.matrix);
         }
@@ -921,7 +928,10 @@ impl<'d> Scope<'_, 'd> {
     }
 
     /// `planeMatrix(PM, L, T, positioning)`: layer pixels to composition
-    /// pixels.
+    /// pixels. A flat 3D layer is a plane in the scene, seen through its
+    /// camera. A 3D object, light or camera isn't: an object's picture
+    /// already fills the frame as the camera saw it, so what is placed on it
+    /// (its masks) keeps the layer's own pixels.
     pub fn plane_matrix(
         &mut self,
         layer: &'d Node,
@@ -934,7 +944,9 @@ impl<'d> Scope<'_, 'd> {
         }
         let m = self.world3d(layer, time, positioning)?;
         let (w, h) = self.comp_size();
-        if let Some(camera) = self.projection_camera_3d(time)? {
+        if Role3d::of(layer).is_none()
+            && let Some(camera) = self.projection_camera_3d(time)?
+        {
             return Ok(camera.project_plane(&m, w, h));
         }
         let cx = w / 2.0;
@@ -951,6 +963,24 @@ impl<'d> Scope<'_, 'd> {
             m[13] + cy * m[14] / f,
             1.0 + m[14] / f,
         ])
+    }
+
+    /// The plane whose `w` is the layer's depth from the camera, for depth of
+    /// field: the layer's own plane, or for a 3D object the one facing the
+    /// camera at the object's origin.
+    pub fn depth_plane(&mut self, layer: &'d Node, time: f64) -> JsResult<Mat3> {
+        if Role3d::of(layer) == Some(Role3d::Object)
+            && let Some(camera) = self.projection_camera_3d(time)?
+        {
+            let world = self.world3d(layer, time, false)?;
+            let [forward, _, _] = camera.basis();
+            let depth = dot(
+                std::array::from_fn(|i| world[12 + i] - camera.position[i]),
+                forward,
+            );
+            return Ok([depth, 0.0, 0.0, 0.0, depth, 0.0, 0.0, 0.0, depth]);
+        }
+        self.plane_matrix(layer, time, false)
     }
 
     /// `planeContains(PM, L, T, x, y, b)`: whether a composition point hits
@@ -1265,6 +1295,50 @@ impl Pose3d {
     }
 }
 
+/// Rewrites a transform given in one layer's units into those of a layer
+/// below it in the hierarchy. Parent and group links that cross between pixels
+/// and scene units ([`ParentSpace`]) add to it.
+#[derive(Clone, Copy)]
+pub(crate) struct Units3d {
+    to: Mat4,
+    /// The lower layer's units in the upper one's.
+    pub(crate) from: Mat4,
+}
+
+impl Units3d {
+    /// The units above a link that records `space`, given those below it.
+    pub(crate) fn across(
+        units: Option<Self>,
+        space: Option<ParentSpace>,
+        (w, h): (f64, f64),
+    ) -> Option<Self> {
+        let Some(space) = space else {
+            return units;
+        };
+        let (to, from) = match space {
+            ParentSpace::Pixels => (pixel_to_scene(w, h), scene_to_pixel(w, h)),
+            ParentSpace::Scene => (scene_to_pixel(w, h), pixel_to_scene(w, h)),
+        };
+        Some(match units {
+            Some(below) => Self {
+                to: multiply(&below.to, &to),
+                from: multiply(&from, &below.from),
+            },
+            None => Self { to, from },
+        })
+    }
+
+    /// `item`'s local transform `m` in the lower layer's units. A flat item
+    /// scales what it carries across in depth too, so a model keeps its shape.
+    fn rewrite(units: Option<Self>, item: &Node, mut m: Mat4) -> Mat4 {
+        let Some(u) = units else { return m };
+        if !flag(item, "threeD") {
+            m[10] = (m[0] * m[5] - m[1] * m[4]).abs().sqrt();
+        }
+        multiply(&multiply(&u.to, &m), &u.from)
+    }
+}
+
 /// `parent3D`'s walk.
 struct Walk3d {
     groups: Vec<Option<crate::comp::IdKey>>,
@@ -1278,21 +1352,25 @@ impl Walk3d {
         layer: &'d Node,
         first: Option<&'d Node>,
         time: f64,
+        mut units: Option<Units3d>,
     ) -> JsResult<()> {
-        let mut chain: Vec<&'d Node> = Vec::new();
+        let mut chain: Vec<(&'d Node, Option<Units3d>)> = Vec::new();
         let mut seen: Vec<&'d Node> = vec![layer];
+        let mut child = layer;
         let mut cur = first;
         while let Some(c) = cur {
             if seen.iter().any(|l| same(l, c)) || chain.len() >= 256 {
                 break;
             }
+            units = Units3d::across(units, ParentSpace::of(child), scope.comp_size());
             seen.push(c);
-            chain.push(c);
-            self.append_groups(scope, c, time)?;
+            chain.push((c, units));
+            self.append_groups(scope, c, time, units)?;
+            child = c;
             cur = scope.parent_by_id(c);
         }
-        for item in chain.iter().rev() {
-            let local = scope.local3d(item, time)?;
+        for (item, units) in chain.into_iter().rev() {
+            let local = Units3d::rewrite(units, item, scope.local3d(item, time)?);
             self.matrix = multiply(&self.matrix, &local);
         }
         Ok(())
@@ -1303,17 +1381,24 @@ impl Walk3d {
         scope: &mut Scope<'_, 'd>,
         layer: &'d Node,
         time: f64,
+        mut units: Option<Units3d>,
     ) -> JsResult<()> {
-        let groups = scope.group_ancestors(layer)?;
-        for group in groups.iter().rev() {
+        let mut groups = Vec::new();
+        let mut child = layer;
+        for group in scope.group_ancestors(layer)? {
+            units = Units3d::across(units, ParentSpace::of_group(child), scope.comp_size());
+            groups.push((group, units));
+            child = group;
+        }
+        for (group, units) in groups.into_iter().rev() {
             let id = crate::comp::IdKey::of(&node::get(group, b"id"));
             if self.groups.contains(&id) {
                 continue;
             }
             self.groups.push(id);
             let first = scope.parent_by_id(group);
-            self.append_parents(scope, group, first, time)?;
-            let local = scope.local3d(group, time)?;
+            self.append_parents(scope, group, first, time, units)?;
+            let local = Units3d::rewrite(units, group, scope.local3d(group, time)?);
             self.matrix = multiply(&self.matrix, &local);
         }
         Ok(())
@@ -1373,6 +1458,39 @@ mod tests {
             project_point(&free, 50., -12.),
             project_point(&legacy, 50., -12.),
         );
+    }
+
+    /// A camera close to the scene enlarged a 3D object's masks with the
+    /// flat layers around it.
+    #[test]
+    fn a_camera_moves_flat_layers_and_leaves_what_an_object_wears_in_place() {
+        let root = root(serde_json::json!([
+            {"id":"camera","type":"extension","threeD":true,"on":true,"from":0,"dur":10,
+             "p":{"position.z":{"v":1.5}},
+             "d":{"definition":"powermove.3d.camera","data":{"camera":{
+                "projection":"perspective","p":{"fov":{"v":45}}}}}},
+            {"id":"object","type":"extension","threeD":true,"on":true,"from":0,"dur":10,
+             "p":{"position.x":{"v":0.9},"position.z":{"v":-2}},
+             "d":{"definition":"powermove.3d.object","data":{"object":{
+                "source":{"primitive":"sphere"}}}}},
+            {"id":"flat","type":"solid","threeD":true,"on":true,"from":0,"dur":10,"p":{}}
+        ]));
+        let comp = Comp::at_node(&root, &root, "c", 1);
+        let mut ev = Evaluator::new();
+        let mut scope = Scope::open(&mut ev, &comp);
+        let [object, flat] = [&comp.layers()[1], &comp.layers()[2]];
+        assert_eq!(Role3d::of(object), Some(Role3d::Object));
+        let worn = scope.plane_matrix(object, 0., false).unwrap();
+        let (x, y) = project_point(&worn, 270., 100.);
+        assert!((x - 270.).abs() < 1. && (y - 100.).abs() < 1., "{x}, {y}");
+        let plane = scope.plane_matrix(flat, 0., false).unwrap();
+        assert!(project_point(&plane, 270., 100.).0 < 200.);
+
+        // The object is 3.5 units in front of the camera, at every pixel.
+        let depth = scope.depth_plane(object, 0.).unwrap();
+        let inverse = inverse_plane(&depth).unwrap();
+        assert_eq!([inverse[2], inverse[5]], [0., 0.]);
+        assert!((1. / inverse[8] - 3.5).abs() < 1e-12);
     }
 
     #[test]

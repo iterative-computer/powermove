@@ -3,8 +3,7 @@
 > **Partly historical.** `pm-perfbench`, its ratchets and the pm-node
 > presenter counters were removed with the Electron app. The pm-perf counters
 > and the instrumented wgpu fork are current; native measurements use
-> `pm-engine-service --bench` ([engine-service.md](../native/engine-service.md))
-> and [tools/perf-gate](../../tools/perf-gate/README.md).
+> `pm-engine-service --bench` ([engine-service.md](../native/engine-service.md)).
 
 The owner's goal (2026-10-22): make the engine measurably and permanently
 faster than today's WebGL app while staying pixel-identical. Wall-clock time on

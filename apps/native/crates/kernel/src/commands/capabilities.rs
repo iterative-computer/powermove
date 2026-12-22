@@ -412,14 +412,7 @@ fn read_path(
     time: f64,
 ) -> Result<Option<Value>, CommandError> {
     if let Some(key) = path.strip_prefix("layer.") {
-        let key = match key {
-            "duration" => "dur",
-            "visible" => "on",
-            "locked" => "lock",
-            "motionBlur" => "mblur",
-            other => other,
-        };
-        return Ok(layer.get(key).cloned());
+        return Ok(layer.get(crate::model::layer_storage_key(key)).cloned());
     }
     if let Some(key) = path.strip_prefix("content.") {
         return Ok(layer.get("d").and_then(|d| d.get(key)).cloned());

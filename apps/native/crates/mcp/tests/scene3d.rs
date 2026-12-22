@@ -98,12 +98,6 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
             ));
         }
-        if name == "apply_commands" {
-            let base = tool["description"].as_str().unwrap()
-                .strip_suffix(" Use add_marker only when requested or when a few sparse structural cues would help.")
-                .expect("native marker guidance");
-            tool["description"] = json!(base);
-        }
         if name == "generate_captions" {
             // Reels' cue length and misheard-word fixes (w221, additive).
             for key in ["maxWords", "replace"] {
@@ -626,4 +620,91 @@ fn get_3d_scene_picks_the_imported_part_under_a_pixel() {
             .dispatch("get_3d_scene", &json!({"pick":[1.]}))
             .is_err()
     );
+}
+
+#[test]
+fn procedural_geometry_script_builds_editable_instances_and_replaces_only_the_mesh() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let help = ok(s.call("run_script", json!({"types":["geometry"]})));
+    assert!(
+        help["declarations"]
+            .as_str()
+            .unwrap()
+            .contains("function sweep")
+    );
+    let script = r##"
+        const g = pm.geometry;
+        const field = g.subtract(g.box([2,2,2],0.1), g.cylinder(0.45,3),0.06);
+        const solid = g.surface(field,[2.5,2.5,2.5],12);
+        const mesh = g.pattern(g.subdivide(solid,1,0.2),"wood",{seed:4});
+        const poses = g.radial(2,3);
+        const ids = await g.instances(mesh,2,i=>({
+          id:"leaf"+i, p:{...poses[i],y:g.track([0,1],t=>t+i)},
+          material:{p:{color:"#FFDDBB"}}
+        }));
+        const wire = g.sweep(g.curve([[0,0,0],[1,1,0],[0,2,1]],4),0.2);
+        await g.replace(ids[0],g.bend(g.twist(g.taper(wire,0.1),0.4),0.3));
+        return ids;
+    "##;
+    let result = ok(s.call("run_script", json!({"script":script})));
+    assert_eq!(result["value"], json!(["leaf0", "leaf1"]));
+    for id in ["leaf0", "leaf1"] {
+        let scene = ok(s.call("get_3d_scene", json!({"target":id})));
+        let obj = scene["scene"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == id)
+            .unwrap();
+        let mesh = &obj["source"]["mesh"];
+        assert_eq!(obj["material"]["p"]["color"]["v"], "#FFDDBB");
+        assert_eq!(
+            mesh["positions"].as_array().unwrap().len(),
+            mesh["normals"].as_array().unwrap().len()
+        );
+        assert_eq!(mesh["colors"].is_array(), id == "leaf1");
+    }
+}
+
+#[test]
+fn procedural_geometry_invalid_color_or_track_cannot_partially_edit_a_scene() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    // A failed script is undone: the project is as it was, its revision later.
+    let content = || {
+        let mut project = f.read();
+        project.as_object_mut().unwrap().remove("revision");
+        project
+    };
+    let before = content();
+    for failure in [
+        "g.track([1,1], t=>t)",
+        "g.surface(g.sphere(5), [1,1,1])",
+        "g.paint(m,()=>[1,2,0])",
+        "g.subdivide(m,7)",
+    ] {
+        let script = format!(
+            r#"
+            const g = pm.geometry;
+            const m = g.surface(g.sphere(1),[3,3,3],8);
+            await g.create(m);
+            {failure};
+        "#
+        );
+        let result = s.call("run_script", json!({"script":script}));
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("pm.geometry:"),
+            "{result}"
+        );
+        assert_eq!(content(), before);
+    }
+    let bad = json!({"operation":"add_object","object":{"source":{"mesh":{
+        "positions":[0,0,0,1,0,0,0,1,0],"colors":[1,0,0]
+    }}}});
+    assert_eq!(s.call("edit_3d", bad)["isError"], true);
 }

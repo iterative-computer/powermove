@@ -5188,11 +5188,9 @@ void main() {
         let mut request = fill_request(&source, Rate::FPS_30, frames, 0).unwrap();
         request.cache = None;
         request.destination = out.path().join("still");
-        if let pm_protocol::priority::JobSpec::Export { settings, .. } = &mut request.spec {
-            settings.format =
-                pm_protocol::priority::ExportFormat::PngSequence { sixteen_bit: true };
-            settings.dither = true;
-        }
+        let pm_protocol::priority::JobSpec::Export { settings, .. } = &mut request.spec;
+        settings.format = pm_protocol::priority::ExportFormat::PngSequence { sixteen_bit: true };
+        settings.dither = true;
         let export = crate::jobs::ExportHandle::start(&exe, request).unwrap();
         let status = export.wait().unwrap();
         assert_eq!(

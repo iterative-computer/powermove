@@ -31,7 +31,7 @@
 //! };
 //! let out = expr.evaluate(&JsonHost::new(), &ctx);
 //! assert_eq!(out.result.unwrap().as_number(), Some(12.5));
-//! assert!(out.deps.depends_on_time());
+//! assert!(out.deps.context.contains(pm_expr::ContextReads::LOCAL_TIME));
 //! ```
 //!
 //! # Dependencies
@@ -58,9 +58,7 @@ mod string;
 mod value;
 
 pub use deps::{ContextReads, Dependencies, FieldRead, Reach, Root, Step};
-pub use diagnostic::{
-    LENGTH_MESSAGE, expression_diagnostic, expression_diagnostic_utf16, expression_names,
-};
+pub use diagnostic::{LENGTH_MESSAGE, expression_diagnostic_utf16};
 pub use eval::EvalError;
 pub use general::GeneralBinding;
 pub use host::{Host, JsonHost, JsonRef, Shape};
@@ -162,31 +160,6 @@ pub struct Evaluation<O> {
     pub deps: Dependencies,
 }
 
-/// A channel's expression result after the checks `evalProp` applies.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ChannelValue {
-    Number(f64),
-    String(JsStr),
-    Bool(bool),
-}
-
-/// What `evalProp` does with an expression: replace the keyframed value, or
-/// keep it and record an error for `expressionErrors`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ChannelEvaluation {
-    /// `Some` when the expression's result replaces the keyframed value.
-    pub value: Option<ChannelValue>,
-    /// The `expressionErrors` entry, `None` when the result was used.
-    pub error: Option<String>,
-    pub deps: Dependencies,
-}
-
-/// `PM.expressionErrors` message when the source does not compile.
-pub const SYNTAX_INVALID_MESSAGE: &str = "Expression syntax is invalid.";
-/// `PM.expressionErrors` message when the result is not a finite number,
-/// string, or boolean.
-pub const NOT_FINITE_MESSAGE: &str = "Expression did not return a finite value.";
-
 fn needs_idx(source: &[u16]) -> bool {
     // `/\bidx\b/`: word characters are [A-Za-z0-9_].
     let word = |u: u16| matches!(u, 0x30..=0x39 | 0x41..=0x5a | 0x61..=0x7a | 0x5f);
@@ -283,10 +256,6 @@ impl Expression {
             bytecode::Op::MemberKey(key) => Some(&key.string),
             _ => None,
         })
-    }
-
-    pub fn dialect(&self) -> Dialect {
-        self.dialect
     }
 
     /// Binds only document/fps/index inputs of the typed numeric plan. The
@@ -448,31 +417,6 @@ pub fn to_js_string<H: Host>(host: &H, value: &Value<H::Obj>) -> Result<JsStr, E
         idx: 0.0,
     };
     Evaluator::new(host, &ctx, Dialect::Native).string_of(value)
-}
-
-/// `evalProp`'s handling of an expression: `compiled` is `None` when the
-/// source did not compile.
-pub fn evaluate_channel<H: Host>(
-    compiled: Option<&Expression>,
-    host: &H,
-    ctx: &Context<H::Obj>,
-) -> ChannelEvaluation {
-    let Some(expr) = compiled else {
-        return ChannelEvaluation {
-            value: None,
-            error: Some(SYNTAX_INVALID_MESSAGE.into()),
-            deps: Dependencies::default(),
-        };
-    };
-    let Evaluation { result, deps } = expr.evaluate(host, ctx);
-    let (value, error) = match result {
-        Ok(Value::Number(n)) if n.is_finite() => (Some(ChannelValue::Number(n)), None),
-        Ok(Value::String(s)) => (Some(ChannelValue::String(s)), None),
-        Ok(Value::Bool(b)) => (Some(ChannelValue::Bool(b)), None),
-        Ok(_) => (None, Some(NOT_FINITE_MESSAGE.into())),
-        Err(e) => (None, Some(e.message())),
-    };
-    ChannelEvaluation { value, error, deps }
 }
 
 #[cfg(test)]

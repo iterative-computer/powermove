@@ -221,8 +221,15 @@ fn a_rolled_back_layer_is_never_reported_as_deleted_by_the_person() {
     f.tools.automation.lock().unwrap().agent_grants = Some(Arc::new(|token: &str| {
         pm_agents::launch::grants::resolve(token).map(|(run, _)| (run, "project".to_owned()))
     }));
-    let grant =
-        pm_agents::launch::grants::issue("run-w199", pm_agents::Access::Project, None).unwrap();
+    let grant = pm_agents::launch::grants::issue_for_workspace(
+        "run-w199",
+        pm_agents::Access::Project,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let mut c = f.connection();
     pm_mcp::transport::ToolConnection::bind_agent_run(&mut c, grant.token());
     c.invoke(

@@ -286,6 +286,37 @@ fn object_of(v: Option<&Node>) -> Map {
     }
 }
 
+/// [`object_of`] an object layer's `data.object`, with a plain box in place
+/// of an inline mesh when only the scene's placement is wanted.
+fn placed_object(v: Option<&Node>, placement_only: bool) -> Map {
+    let is_mesh = node::member(node::member(v, "source"), "mesh").is_some();
+    let Some(pm_model::NodeKind::Object(fields)) =
+        v.map(Node::kind).filter(|_| placement_only && is_mesh)
+    else {
+        return object_of(v);
+    };
+    let mut out: Map = fields
+        .iter()
+        .filter(|(key, _)| key.as_bytes() != b"source")
+        .map(|(key, value)| (key.clone(), value.to_value()))
+        .collect();
+    let mut source = Map::new();
+    source.insert("primitive", Value::String(JsString::from("box")));
+    out.insert("source", Value::Object(source));
+    out
+}
+
+/// `evaluated`, if the rasterizer can draw it.
+fn valid_scene(evaluated: EvaluatedScene) -> JsResult<EvaluatedScene> {
+    if let Value::Object(scene) = &evaluated.scene {
+        pm_geom3d::scene_validation::validate_scene(scene).map_err(|message| JsThrow {
+            kind: "ZodError",
+            message: format!("Invalid 3D scene: {message}"),
+        })?;
+    }
+    Ok(evaluated)
+}
+
 /// A camera's placement as `compositionRuntime` sets it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraPose {
@@ -379,6 +410,25 @@ impl<'d> Scope<'_, 'd> {
 
     /// `compositionScene(PM, time, comp)`.
     pub fn composition_scene(&mut self, time: f64) -> JsResult<EvaluatedScene> {
+        valid_scene(self.evaluate_scene(time, false)?)
+    }
+
+    /// [`Self::composition_scene`] for ordering layers whose geometry another
+    /// renderer owns: an inline mesh becomes a box, because copying every
+    /// vertex on every frame costs far more than the rest of the scene.
+    pub fn composition_placement(&mut self, time: f64) -> JsResult<EvaluatedScene> {
+        valid_scene(self.evaluate_scene(time, true)?)
+    }
+
+    /// [`Self::composition_scene`] without the check that the rasterizer can
+    /// draw it. Studio writes settings that check does not know (a camera's
+    /// Auto-Orient, a world light), and they say nothing about where objects
+    /// are.
+    pub(crate) fn evaluated_scene(&mut self, time: f64) -> JsResult<EvaluatedScene> {
+        self.evaluate_scene(time, false)
+    }
+
+    fn evaluate_scene(&mut self, time: f64, placement_only: bool) -> JsResult<EvaluatedScene> {
         let layers = self.scene_layers();
         let mut active = Vec::new();
         for (l, r) in &layers {
@@ -410,7 +460,7 @@ impl<'d> Scope<'_, 'd> {
         for layer in &object_layers {
             let data = node::member(node::member(Some(layer), "d"), "data");
             let object = node::member(data, "object");
-            let mut out = object_of(object);
+            let mut out = placed_object(object, placement_only);
             if node::truthy(node::member(object, "generation")) {
                 recipe_parts.push(node::to_js_string(node::member(Some(layer), "id")));
             }
@@ -668,10 +718,6 @@ impl<'d> Scope<'_, 'd> {
         scene.insert("camera", camera);
         scene.insert("environment", environment);
         raster_defaults(&mut scene);
-        pm_geom3d::scene_validation::validate_scene(&scene).map_err(|message| JsThrow {
-            kind: "ZodError",
-            message: format!("Invalid 3D scene: {message}"),
-        })?;
         Ok(EvaluatedScene {
             scene: Value::Object(scene),
             recipe_parts,
@@ -721,15 +767,6 @@ impl<'d> Scope<'_, 'd> {
             return Ok(None);
         };
         Ok(Some(([world[12], world[13], world[14]], target)))
-    }
-
-    /// `layer.from`-relative time of a glTF clip: `max(0, t − layer.from)`
-    /// (section 5 rule 10: speed, trim, and time remap do not apply).
-    pub fn clip_time(&self, layer: &Node, time: f64) -> f64 {
-        js_max(
-            0.0,
-            time - node::to_number(node::member(Some(layer), "from")),
-        )
     }
 }
 
@@ -859,60 +896,4 @@ fn validate_transform(object: &Map) -> JsResult<()> {
         }
     }
     Ok(())
-}
-
-/// A camera's world matrix from its pose (three.js `lookAt` for cameras):
-/// columns x, y, z, position.
-pub fn camera_matrix(pose: &CameraPose) -> [f64; 16] {
-    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let norm = |v: [f64; 3]| {
-        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if l == 0.0 {
-            v
-        } else {
-            [v[0] / l, v[1] / l, v[2] / l]
-        }
-    };
-    let cross = |a: [f64; 3], b: [f64; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let mut z = sub(pose.position, pose.target);
-    if z == [0.0; 3] {
-        z[2] = 1.0;
-    }
-    z = norm(z);
-    let mut x = cross(pose.up, z);
-    if x == [0.0; 3] {
-        if pose.up[2].abs() == 1.0 {
-            z[0] += 0.0001;
-        } else {
-            z[2] += 0.0001;
-        }
-        z = norm(z);
-        x = cross(pose.up, z);
-    }
-    x = norm(x);
-    let y = cross(z, x);
-    [
-        x[0],
-        x[1],
-        x[2],
-        0.0,
-        y[0],
-        y[1],
-        y[2],
-        0.0,
-        z[0],
-        z[1],
-        z[2],
-        0.0,
-        pose.position[0],
-        pose.position[1],
-        pose.position[2],
-        1.0,
-    ]
 }

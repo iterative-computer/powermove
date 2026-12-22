@@ -2,10 +2,8 @@
 
 Status: **build specs** for the Powermove Native panels. Owner: design lead.
 Governing documents: [language.md](../language.md) (look),
-[tokens.md](../tokens.md) (values), review-checklist.md
-(gate), [w1-keymap.md](../../w1-keymap.md) and
-[w1-workflows.md](../../w1-workflows.md) (behaviour), and
-[panels-mockup.html](../panels-mockup.html) (pictures of the key states).
+[tokens.md](../tokens.md) (values), [w1-keymap.md](../../w1-keymap.md)
+(keys).
 
 A lane builds a panel from its spec **without making design decisions**. If
 a spec is silent or contradicts the code, the lane stops and writes
@@ -268,4 +266,3 @@ substitute literals — it blocks on the token.
 2. The agent opens as a **popover** under its toolbar button and can be **pinned** into the dock (as specified in agent-panel.md).
 3. "Effects & Presets" is renamed **Effects** until a presets library exists. Specs, menus, palette rows and VoiceOver labels use "Effects".
 4. The "Code (web animation)" export option is **removed**, not hidden (2026-10-29 decision).
-

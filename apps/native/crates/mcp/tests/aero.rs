@@ -1102,7 +1102,6 @@ fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
     assert!(bodies[1].contains("Cut the flubbed take."));
 }
 
-// ---- Sol's handback review, P1-1 to P1-6 -----------------------------------
 
 struct Extensions(std::path::PathBuf);
 impl pm_mcp::extensions::ExtensionHost for Extensions {
@@ -3181,6 +3180,18 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
         }));
     }
     let shared = pm_agents::AGENT_INSTRUCTIONS;
+    for guidance in [
+        "Default to Agent Groups whenever the user asks you to create something new on a timeline",
+        "including a single-layer element",
+        "nest their groups in one Agent Group named for that sequence",
+        "pm.layers.agentGroup(",
+        "reuse its group",
+    ] {
+        assert!(
+            shared.contains(guidance),
+            "Missing creation guidance: {guidance}"
+        );
+    }
     // MCP: an external client and an in-app run (its grant token).
     let mut served = vec![];
     for in_app in [false, true] {

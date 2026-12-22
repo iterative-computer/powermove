@@ -590,6 +590,9 @@ fn drag_batch_and_folder_cycle_guard() {
     assert!(p.drag.as_ref().unwrap().copy_to_timeline);
     assert!(p.can_drop(&c, Some("f1"), false));
     p.dispatch(&c, &r, Input::DragEnd).unwrap();
+    // Another panel's target may hear of the drop only now.
+    assert!(p.drag.is_none());
+    assert_eq!(p.last_drag.as_ref().unwrap().assets, ["a", "b"]);
     p.dispatch(
         &c,
         &r,
@@ -638,7 +641,7 @@ fn unavailable_and_control_drag_decline() {
             .handled
         );
     }
-    assert!(p.drag.is_none());
+    assert!(p.drag.is_none() && p.last_drag.is_none());
 }
 #[test]
 fn file_drop_depth_option_and_bin_target() {
@@ -1632,49 +1635,6 @@ fn marquee_autoscroll_requires_active_owned_gesture_and_stops_on_blur() {
         .unwrap()
         .effects
         .is_empty()
-    );
-}
-
-#[test]
-fn host_double_receives_captured_ownership_with_every_effect() {
-    #[derive(Default)]
-    struct Host(Vec<HostRequest>);
-    impl MediaHost for Host {
-        fn submit(&mut self, request: HostRequest) {
-            self.0.push(request);
-        }
-    }
-    let (c, mut p, r) = setup();
-    let outcome = double(&mut p, &c, &r, "a");
-    let mut host = Host::default();
-    outcome.submit_effects(&mut host);
-    assert!(!host.0.is_empty());
-    assert!(host.0.iter().all(|request| request.owner == c.stamp));
-    assert!(
-        host.0
-            .iter()
-            .any(|request| request.effect == Effect::ShowPreview("a".into()))
-    );
-}
-
-#[test]
-fn thumbnail_time_uses_authored_sample_and_waveforms_use_measured_means() {
-    let c = catalog();
-    assert_eq!(poster_time(&c.assets["a"]), Some(0.5));
-    assert_eq!(poster_time(&c.assets["b"]), None);
-    let mut short = c.assets["a"].clone();
-    short.duration = Some(2.0);
-    assert_eq!(poster_time(&short), Some(0.2));
-    assert_eq!(waveform_bins(None, 4).unwrap(), None);
-    assert_eq!(waveform_bins(Some(&[]), 4).unwrap(), None);
-    assert_eq!(
-        waveform_bins(Some(&[0.0, 1.0, 0.2, 0.6]), 2).unwrap(),
-        Some(vec![0.5, 0.4])
-    );
-    assert_eq!(waveform_bins(Some(&[0.2]), 3).unwrap(), Some(vec![0.2; 3]));
-    assert_eq!(
-        waveform_bins(Some(&[f64::NAN]), 1).unwrap_err(),
-        Error::InvalidMedia
     );
 }
 

@@ -68,9 +68,15 @@ fn assert_bounded(cache: &Level2Cache) {
         cache.layout_bytes,
         cache.layouts.iter().map(|e| e.bytes).sum::<usize>()
     );
-    let cached: HashSet<u64> = cache.faces.values().map(|f| f.font.id()).collect();
+    let cached: HashSet<u64> = cache
+        .faces
+        .map
+        .values()
+        .map(|slot| slot.value.font.id())
+        .collect();
     let signatures = cache
         .sets
+        .map
         .keys()
         .chain(cache.active.iter())
         .chain(cache.layouts.iter().map(|e| &e.signature));
@@ -80,7 +86,7 @@ fn assert_bounded(cache: &Level2Cache) {
         }
     }
     if let Some(active) = &cache.active {
-        assert!(cache.sets.keys().any(|s| s == active));
+        assert!(cache.sets.map.keys().any(|s| s == active));
     }
 }
 
@@ -196,7 +202,7 @@ fn least_recently_used_faces_leave_every_collection_and_layout() {
     }
     // F1 was the least recently used face: F0 was used again since.
     let kept: Vec<bool> = (0..4)
-        .map(|i| cache.faces.keys().any(|k| *k == identity(&compat, i)))
+        .map(|i| cache.faces.map.keys().any(|k| *k == identity(&compat, i)))
         .collect();
     assert_eq!(kept, [true, false, true, true]);
     assert_eq!((cache.counters.face_evictions, cache.sets.len()), (1, 3));
@@ -209,7 +215,7 @@ fn least_recently_used_faces_leave_every_collection_and_layout() {
     shape(&mut compat, &mut cache, &d(4), &[]).unwrap();
     assert_bounded(&cache);
     let kept: Vec<bool> = (0..5)
-        .map(|i| cache.faces.keys().any(|k| *k == identity(&compat, i)))
+        .map(|i| cache.faces.map.keys().any(|k| *k == identity(&compat, i)))
         .collect();
     assert_eq!(kept, [false, false, false, true, true]);
     assert_eq!(cache.sets.len(), 2);
@@ -241,9 +247,8 @@ fn new_bytes_under_a_registry_key_replace_faces_layouts_and_glyph_boxes() {
     let ink = measure.level2_ink(data, run, run.glyphs[0].id);
     // The glyph box is measured once.
     assert_eq!(measure.level2_ink(data, run, run.glyphs[0].id), ink);
-    let stats = measure.level2_cache_stats();
-    assert_eq!((stats.glyph_misses, stats.glyph_hits), (1, 1));
-    assert!(stats.glyph_bytes > 0 && stats.glyph_bytes <= stats.glyph_limit_bytes);
+    assert_eq!((measure.level2_glyph_misses, measure.level2_glyph_hits), (1, 1));
+    assert!(measure.level2_boxes.bytes() > 0 && measure.level2_boxes.bytes() <= super::super::LEVEL2_GLYPH_LIMIT_BYTES);
 
     // The same registry key now serves other bytes (a replaced font, a
     // grown replay subset).
@@ -254,11 +259,10 @@ fn new_bytes_under_a_registry_key_replace_faces_layouts_and_glyph_boxes() {
     let data = &second.faces["sans#0"];
     assert_ne!(data.id(), first.faces["sans#0"].id());
     assert_ne!(measure.level2_ink(data, run, run.glyphs[0].id), ink);
-    let stats = measure.level2_cache_stats();
-    assert_eq!((stats.face_entries, stats.face_evictions), (1, 1));
-    assert_eq!((stats.set_entries, stats.layout_entries), (1, 1));
-    assert_eq!((stats.layouts, stats.glyph_misses), (2, 2));
-    assert!(stats.retained_bytes <= stats.limit_bytes);
+    assert_eq!((measure.level2.faces.len(), measure.level2.counters.face_evictions), (1, 1));
+    assert_eq!((measure.level2.sets.len(), measure.level2.layouts.len()), (1, 1));
+    assert_eq!((measure.level2.counters.layouts, measure.level2_glyph_misses), (2, 2));
+    assert_bounded(&measure.level2);
 }
 
 #[test]
@@ -277,9 +281,7 @@ fn collection_files_are_split_into_counted_copies() {
         skrifa::raw::FileRef::new(face.as_slice()),
         Ok(skrifa::raw::FileRef::Font(_))
     ));
-    let stats = measure.level2_cache_stats();
-    assert_eq!(stats.face_copied_bytes, face.as_slice().len());
-    assert_eq!(stats.face_bytes, face.as_slice().len());
+    assert_eq!(measure.level2.faces.bytes(), face.as_slice().len());
 }
 
 #[test]
@@ -386,12 +388,12 @@ fn uncovered_characters_keep_their_place_as_notdef() {
     assert_eq!(layout.units.characters[2].text, "\u{e9}");
     assert_eq!(layout.lines.len(), 1);
     assert!(layout.width > 0.0);
-    let before = measure.level2_cache_stats();
+    let before_layouts = measure.level2.counters.layouts;
+    let before_hits = measure.level2.counters.layout_hits;
     assert_eq!(measure.level2(&d, &[]).unwrap().layout, layout);
-    let after = measure.level2_cache_stats();
     assert_eq!(
-        after.layouts, before.layouts,
+        measure.level2.counters.layouts, before_layouts,
         "the .notdef layout is cached"
     );
-    assert_eq!(after.layout_hits, before.layout_hits + 1);
+    assert_eq!(measure.level2.counters.layout_hits, before_hits + 1);
 }

@@ -44,6 +44,19 @@ impl StageWindow {
             None => self.window.update(cx, |_, window, _| window.activate()),
         };
     }
+    /// That window, for a sheet over it.
+    pub fn ns_window(
+        &self,
+        cx: &mut gpui::App,
+    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+        let native = *self.native.borrow();
+        match native {
+            Some(native) => native.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)),
+            None => self.window.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)),
+        }
+        .ok()
+        .flatten()
+    }
     /// The wave has drawn the window: the Welcome moves into a real window
     /// on the same rectangle, with a card of its own.
     fn go_native(&self, stage: Entity<Stage>, cx: &mut gpui::App) {
@@ -55,7 +68,7 @@ impl StageWindow {
             let rect = s.welcome_rect(screen.size);
             (
                 Bounds::new(screen.origin + rect.origin, rect.size),
-                native_window::ns_window(window),
+                pm_shell::appkit::ns_window(window),
             )
         }) else {
             return;

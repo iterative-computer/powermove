@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 /* Ported from js/core/ui-state.js — behavior-preserving. */
 import type { PMRegistry } from '../registry';
 

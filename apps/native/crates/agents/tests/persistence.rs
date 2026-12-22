@@ -1,4 +1,4 @@
-use pm_agents::persistence::{Store, Threads, attachment_ids};
+use pm_agents::persistence::{Store, Threads};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io};
 #[derive(Default)]
@@ -47,7 +47,6 @@ fn attachment_writes_precede_archive_and_cover_message_payloads() {
         s.writes,
         vec!["agentAttachment.a", "agentAttachment.b", "agentThreads.p"]
     );
-    assert_eq!(attachment_ids(&s.data["agentThreads.p"]), vec!["a", "b"]);
     let view = t.hydrated(&mut s).unwrap();
     assert_eq!(
         view["threads"][0]["attachments"][0]["dataUrl"],
@@ -106,7 +105,10 @@ fn missing_payload_remains_recoverable() {
     let view = t.hydrated(&mut s).unwrap();
     assert_eq!(view["threads"][0]["attachments"][0]["payloadStored"], true);
     t.save(&mut s).unwrap();
-    assert_eq!(attachment_ids(&s.data["agentThreads.p"]), vec!["missing"]);
+    assert_eq!(
+        s.data["agentThreads.p"]["threads"][0]["attachments"][0]["id"],
+        "missing"
+    );
 }
 #[test]
 fn removing_thread_archives_every_field_and_payload_reference() {
@@ -118,7 +120,8 @@ fn removing_thread_archives_every_field_and_payload_reference() {
     t.save(&mut s).unwrap();
     let a = &s.data["agentThreads.p"];
     assert_eq!(a["archivedThreads"][0]["composerDraft"], "draft");
-    assert_eq!(attachment_ids(a), vec!["a"]);
+    assert_eq!(a["archivedThreads"][0]["attachments"][0]["id"], "a");
+    assert_eq!(a["archivedThreads"][0]["attachments"][0]["payloadStored"], true);
     assert_eq!(a["activeId"], "replacement");
     assert!(s.data.contains_key("agentAttachment.a"));
 }

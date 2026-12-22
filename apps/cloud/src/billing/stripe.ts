@@ -1,14 +1,13 @@
 import Stripe from 'stripe';
+import { isLoopback } from '../loopback';
 import { V2Error } from '../v2-error';
-
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 /** The Stripe client. `STRIPE_API_BASE` points it at the local fake and is honoured only on a loopback host,
     so a misconfigured deployment can't send the secret key anywhere but Stripe. */
 export function stripeClient(env: CloudflareBindings): Stripe {
   if (!env.STRIPE_SECRET_KEY) throw new V2Error(503, 'billing_unavailable');
   const base = env.STRIPE_API_BASE ? new URL(env.STRIPE_API_BASE) : null;
-  if (base && !LOCAL_HOSTS.has(base.hostname)) throw new V2Error(503, 'billing_unavailable');
+  if (base && !isLoopback(base)) throw new V2Error(503, 'billing_unavailable');
   return new Stripe(env.STRIPE_SECRET_KEY, {
     httpClient: Stripe.createFetchHttpClient(),
     maxNetworkRetries: 2,

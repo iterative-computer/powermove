@@ -74,10 +74,16 @@ fn crash_and_log_fields_reject_freeform_path_or_token_codes() {
         recovered_document: None,
     };
     assert!(diagnostics::Diagnostics::crash(&mut storage, crash).is_err());
+    struct Omit;
+    impl diagnostics::LogRedactor for Omit {
+        fn redact(&mut self, _: &str) -> String {
+            "[text omitted]".into()
+        }
+    }
     assert!(
         diagnostics::Diagnostics::log(
             &mut storage,
-            &mut diagnostics::OmitText,
+            &mut Omit,
             diagnostics::Level::Info,
             "../invalid",
             "hello"
@@ -135,7 +141,13 @@ fn recovered_document_name_is_local_durable_and_omitted_from_bundles() {
 #[test]
 fn error_log_rows_persist_in_order_and_clear_hides_older_rows() {
     let (_temp, mut storage) = test_storage();
-    let mut omit = diagnostics::OmitText;
+    struct Omit;
+    impl diagnostics::LogRedactor for Omit {
+        fn redact(&mut self, _: &str) -> String {
+            "[text omitted]".into()
+        }
+    }
+    let mut omit = Omit;
     struct Keep;
     impl diagnostics::LogRedactor for Keep {
         fn redact(&mut self, text: &str) -> String {

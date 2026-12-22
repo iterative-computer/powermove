@@ -154,6 +154,9 @@ fn write_realized_node(root: &pm_model::Node, sink: &mut String) {
     sink.push_str("}");
 }
 
+/// The most layers a project is sent whole with.
+const SKELETON_LAYERS: usize = 64;
+
 /// Counts total layers across the project (open composition + stored `comps`).
 fn total_layer_count(root: &pm_model::Node) -> usize {
     use pm_model::NodeKind;
@@ -611,6 +614,15 @@ impl KernelAdapter {
         }
         (revision == p.revision()).then_some(out)
     }
+    /// Whether the realm gets a skeleton of the document and asks for `layers`
+    /// and `comps` only when an extension touches them: an interactive project
+    /// past [`SKELETON_LAYERS`].
+    fn sends_skeleton(&self, p: &Published) -> bool {
+        self.frozen.is_none()
+            && p.snapshot
+                .root()
+                .is_some_and(|root| total_layer_count(root) > SKELETON_LAYERS)
+    }
     /// Builds the first publication now; the realm's first `publication` takes it.
     /// The document goes straight from the model to text: a pro project is
     /// hundreds of megabytes of JSON, and a parsed copy of it on the way
@@ -633,13 +645,8 @@ impl KernelAdapter {
         .to_string();
         // Stream realized JSON straight from the shared revisioned tree instead
         // of materializing a full pm_model::Value copy (~200 MB on large projects)
-        // plus a second intermediate document String (~36 MB). For large interactive
-        // projects (> 64 layers), send a lightweight skeleton and hydrate `layers`
-        // / `comps` on demand if an extension actually touches them.
-        let lazy = self.frozen.is_none()
-            && p.snapshot
-                .root()
-                .is_some_and(|root| total_layer_count(root) > 64);
+        // plus a second intermediate document String (~36 MB).
+        let lazy = self.sends_skeleton(&p);
         let mut text = String::with_capacity(rest.len() + 64);
         text.push_str("{\"document\":");
         if let Some(root) = p.snapshot.root() {
@@ -762,11 +769,7 @@ impl KernelAdapter {
             match self.document_delta(&p, &sent) {
                 Some(delta) => out["ops"] = json!(delta),
                 None => {
-                    let use_lazy = self.frozen.is_none()
-                        && p.snapshot
-                            .root()
-                            .is_some_and(|root| total_layer_count(root) > 64);
-                    if use_lazy {
+                    if self.sends_skeleton(&p) {
                         let mut text = String::with_capacity(4096);
                         if let Some(root) = p.snapshot.root() {
                             write_realized_node_lightweight(root, &mut text);
@@ -817,15 +820,6 @@ impl KernelAdapter {
     pub fn document(&self) -> Result<(Arc<pm_model::Document>, String)> {
         let p = self.published()?;
         Ok((p.snapshot.document.clone(), p.snapshot.render_comp()))
-    }
-    /// [`Self::document`] and the revision it is.
-    pub fn revision_document(&self) -> Result<(u64, Arc<pm_model::Document>, String)> {
-        let p = self.published()?;
-        Ok((
-            p.revision(),
-            p.snapshot.document.clone(),
-            p.snapshot.render_comp(),
-        ))
     }
     /// The open composition's width and height.
     pub fn size(&self) -> Result<(f64, f64)> {
@@ -1337,13 +1331,13 @@ mod tests {
         let write = request(
             3,
             "document.directWrite",
-            json!({"ops":[{"path":["markers"],"exists":true,"value":[{"id":"synthetic-marker","t":0,"name":"Synthetic"}]}]}),
+            json!({"ops":[{"path":["work"],"exists":true,"value":[0,1]}]}),
         );
         let reply = adapter.call(&write, 0.).unwrap();
         assert!(reply["publication"].get("document").is_none());
         assert_eq!(
             reply["publication"]["ops"][0]["path"],
-            json!(["markers"]),
+            json!(["work"]),
             "stored comps path maps back to the realized field"
         );
         assert_eq!(adapter.call(&write, 0.).unwrap(), reply);
@@ -1357,7 +1351,7 @@ mod tests {
             .call(&request(5, "history.undo", json!({})), 0.)
             .unwrap();
         assert_eq!(undo["value"], true);
-        assert_eq!(undo["publication"]["ops"][0]["path"], json!(["markers"]));
+        assert_eq!(undo["publication"]["ops"][0]["path"], json!(["work"]));
         drop(adapter);
         actor.shutdown();
     }
@@ -1367,8 +1361,8 @@ mod tests {
         let begin = |txid| request(txid, "edit.mutateBegin", json!({"label":"Synthetic"}));
         let lease = adapter.call(&begin(1), 0.).unwrap()["value"]["data"]["lease"].clone();
         assert!(lease.is_u64(), "the edit's lease: {lease}");
-        let marker = json!({"lease":lease,"ops":[{"path":["markers"],"exists":true,"value":[{"id":"synthetic-marker","t":0,"name":"Synthetic"}]}],"label":"Synthetic"});
-        let finish = request(2, "edit.mutateFinish", marker);
+        let edit = json!({"lease":lease,"ops":[{"path":["work"],"exists":true,"value":[0,1]}],"label":"Synthetic"});
+        let finish = request(2, "edit.mutateFinish", edit);
         let reply = adapter.call(&finish, 0.).unwrap();
         assert_eq!(reply["value"]["ok"], true);
         // The retry is the stored reply, not a second commit.
@@ -1385,7 +1379,7 @@ mod tests {
             .unwrap();
         assert_eq!(undo["value"], true);
         let lease = adapter.call(&begin(5), 0.).unwrap()["value"]["data"]["lease"].clone();
-        let bad = json!({"lease":lease,"ops":[{"path":["markers",0,"t"],"exists":true,"value":1}]});
+        let bad = json!({"lease":lease,"ops":[{"path":["layers",0,"from"],"exists":true,"value":1}]});
         let reply = adapter
             .call(&request(6, "edit.mutateFinish", bad.clone()), 0.)
             .unwrap();

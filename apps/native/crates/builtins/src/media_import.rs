@@ -1302,6 +1302,7 @@ impl Builtins {
                     && matches!(kind, "video" | "audio")
                 {
                     asset["timing"] = json!(pm_media::clip::ClipTiming::imported());
+                    mark_new_video(&mut asset, pm_render::footage::detected_camera_log(&path));
                 }
                 if let Some(definition) = &request.layer_definition {
                     asset["layerDefinition"] = json!(definition);
@@ -2402,7 +2403,6 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(!svg_import::changed_on_disk(&file, &old_hash));
         std::fs::write(
             &file,
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
@@ -2411,7 +2411,6 @@ mod tests {
         </svg>"##,
         )
         .unwrap();
-        assert!(svg_import::changed_on_disk(&file, &old_hash));
         let updated =
             svg_import::update_from_file(&kernel, "p", &before, &f.root, group, Caller::native())
                 .unwrap();
@@ -2421,10 +2420,7 @@ mod tests {
         let layers = svg_layers(&after);
         let source = &layers[0]["d"]["svgSource"];
         assert_eq!(layers[0]["id"], group.as_str());
-        assert!(!svg_import::changed_on_disk(
-            &file,
-            source["contentHash"].as_str().unwrap()
-        ));
+        assert_ne!(source["contentHash"].as_str().unwrap(), old_hash);
         let mark = layers.iter().find(|layer| layer["id"] == mark_id).unwrap();
         let frame = layers
             .iter()
@@ -2577,11 +2573,46 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("legacy.blend"), b"unsupported").unwrap();
-        let (_, failed) = f
-            .runtime
-            .link_folders(document(&f), &[root.clone()], None, &AtomicBool::new(false))
+        let root_canon = root.canonicalize().unwrap();
+        let tree = crate::linked_folders::Tree::scan(&root_canon).unwrap();
+        let root_stat = tree.dirs[&root_canon];
+        let before = f.actor.handle().published("p").unwrap();
+        let mut project = crate::data::wire(&before.snapshot.root().unwrap().to_value());
+        project["assetFolders"] = serde_json::json!({
+            "f_root": {
+                "id": "f_root",
+                "name": "Models",
+                "parent": null,
+                "link": {"path": root_canon.to_string_lossy(), "ino": root_stat.ino, "dev": root_stat.dev}
+            }
+        });
+        f.actor
+            .handle()
+            .call(
+                "p",
+                Request::new(
+                    Caller::native(),
+                    pm_kernel::Call::Restore {
+                        project: crate::data::model(&project).unwrap(),
+                        label: "Seed linked folder".into(),
+                        expected_revision: before.revision(),
+                        expected_document: document(&f),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
             .unwrap();
-        assert!(failed[0].1.contains("Export as glTF (.glb)"));
+        let first = f
+            .runtime
+            .sync_linked(document(&f), "f_root", &tree, &AtomicBool::new(false))
+            .unwrap();
+        assert!(
+            first
+                .failed
+                .iter()
+                .any(|(file, error)| file == "legacy.blend" && error.contains("Export as glTF (.glb)"))
+        );
         let published = f.actor.handle().published("p").unwrap();
         let wire = crate::data::wire(&published.snapshot.root().unwrap().to_value());
         assert!(
@@ -2591,17 +2622,11 @@ mod tests {
                 .values()
                 .any(|a| a["kind"] == "model")
         );
-        let folder = wire["assetFolders"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .next()
-            .unwrap();
         std::fs::write(root.join("new.blend"), b"unsupported").unwrap();
-        let tree = crate::linked_folders::Tree::scan(&root).unwrap();
+        let tree = crate::linked_folders::Tree::scan(&root_canon).unwrap();
         let done = f
             .runtime
-            .sync_linked(document(&f), folder, &tree, &AtomicBool::new(false))
+            .sync_linked(document(&f), "f_root", &tree, &AtomicBool::new(false))
             .unwrap();
         assert!(
             done.failed
@@ -4197,6 +4222,49 @@ mod tests {
         path
     }
 
+    #[test]
+    fn camera_log_reading_is_stamped_on_import_but_not_on_relink() {
+        let (f, _) = opened(
+            r##"{"id":"p","name":"Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{"old":{"id":"old","name":"Old.mov","kind":"video","timing":2}},"comps":{},"layers":[]}"##,
+        );
+        let import = |name, replace: Option<&str>| {
+            let outcome = f
+                .runtime
+                .import_media(
+                    document(&f),
+                    &f.root,
+                    ImportRequest {
+                        paths: vec![clip_with_streams(&f.root, name, &[])],
+                        replace: replace.map(str::to_owned),
+                        ..Default::default()
+                    },
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            assert!(outcome.failed.is_empty(), "{outcome:?}");
+        };
+        let assets = || {
+            let published = f.actor.handle().published("p").unwrap();
+            crate::data::wire(&published.snapshot.root().unwrap().to_value())["assets"].clone()
+        };
+        import("New.mov", None);
+        let new = assets()
+            .as_object()
+            .unwrap()
+            .keys()
+            .find(|id| *id != "old")
+            .unwrap()
+            .clone();
+        import("Old relinked.mov", Some("old"));
+        import("New relinked.mov", Some(&new));
+        let assets = assets();
+        assert!(assets["old"].get("videoColor").is_none());
+        assert_eq!(
+            assets[new]["videoColor"],
+            pm_media::interpret::CAMERA_LOG_VIDEO_COLOR
+        );
+    }
+
     /// The clicks a person hears from `asset` as its only clip: the
     /// published record through the mix graph and offline PCM.
     fn heard(f: &Fixture, asset: &str) -> Vec<usize> {
@@ -4733,4 +4801,16 @@ pub fn probe(path: &Path) -> Result<serde_json::Value, String> {
     }
     let (record, _) = metadata(path, kind, size, Default::default())?;
     Ok(crate::data::wire(&record))
+}
+
+/// A new video import reads camera log metadata (`videoColor`), and keeps
+/// the log it detected (`cameraLog`, [`pm_media::interpret::camera_log_record`])
+/// so the reading needs no original: a proxy reads as it once that is offline.
+pub fn mark_new_video(asset: &mut serde_json::Value, camera_log: Option<serde_json::Value>) {
+    if asset["kind"] == "video" {
+        asset["videoColor"] = json!(pm_media::interpret::CAMERA_LOG_VIDEO_COLOR);
+        if let Some(log) = camera_log {
+            asset["cameraLog"] = log;
+        }
+    }
 }

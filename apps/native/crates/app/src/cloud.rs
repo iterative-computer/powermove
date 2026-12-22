@@ -27,8 +27,6 @@ use pm_services::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-// ---- The session in the Keychain ----
-
 /// Where the session token lives. Implementations never log what they hold.
 pub trait Vault: Send {
     fn read(&self) -> Result<Option<Vec<u8>>, String>;
@@ -379,13 +377,7 @@ fn unix_seconds(iso: &str) -> Option<u64> {
     let seconds = t.next()?? * 3600 + t.next()?? * 60 + t.next()??;
     u64::try_from(day).ok().map(|d| d * 86_400 + seconds)
 }
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-// ---- The registry ----
+use pm_kernel::locks::now_ms;
 
 /// How long a registry request may take.
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -758,20 +750,25 @@ impl Http {
             .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "support_ticket"))
     }
     /// Remember Installs: what the Store installed or removed on this Mac.
-    pub fn record_install(&mut self, repo: &str, release: Option<&str>) -> pm_services::Result<()> {
-        match release {
-            Some(release) => self
-                .call(
-                    "POST",
-                    "/v1/installs",
-                    Some(json!({"repoId":repo,"releaseId":release})),
-                    true,
-                )
-                .map(drop),
-            None => self
-                .call("DELETE", &format!("/v1/installs/{repo}"), None, true)
-                .map(drop),
-        }
+    /// Reports an install (`release`) or uninstall of listing `repo`, held to
+    /// this app's API as the Store holds it; the listing's install count as
+    /// the Store answers with it.
+    pub fn record_install(
+        &mut self,
+        repo: &str,
+        release: Option<&str>,
+    ) -> pm_services::Result<Option<u64>> {
+        let api = pm_services::store::EXTENSION_API;
+        let reply = match release {
+            Some(release) => self.call(
+                "POST",
+                &format!("/v1/installs?api={api}"),
+                Some(json!({"repoId":repo,"releaseId":release})),
+                true,
+            ),
+            None => self.call("DELETE", &format!("/v1/installs/{repo}?api={api}"), None, true),
+        }?;
+        Ok(reply["installCount"].as_u64())
     }
 }
 impl CloudHost for Http {
@@ -897,8 +894,6 @@ fn cached(profile: &Path, origin: &str) -> Option<Account> {
         .flatten()
 }
 
-// ---- App state ----
-
 /// A sign-in with Google, waiting for its `powermove://auth` return link:
 /// told the account's email, or the error.
 type Google = Box<dyn FnOnce(Result<String, String>, &mut App)>;
@@ -970,6 +965,19 @@ pub fn init(profile: PathBuf, cx: &mut App) {
         cx,
     );
 }
+/// The account's client for publishing to the Store: a local development
+/// stack's session (`PM_CLOUD_SESSION`) in memory, as the account service
+/// has it, otherwise the Keychain's.
+pub(crate) fn account_http(profile: &Path) -> Http {
+    let origin = store_install::origin();
+    let vault: Box<dyn Vault> = match local_session(origin) {
+        Some(sealed) => Box::new(Memory(Some(sealed))),
+        // A test never reads the login Keychain: signed out.
+        None if cfg!(test) => Box::new(Memory(None)),
+        None => Box::new(Keychain::for_app(profile)),
+    };
+    Http::new(origin, vault, profile.to_owned())
+}
 /// `init` on the host `host` makes (on the worker) for `origin`.
 pub(crate) fn init_with(
     profile: PathBuf,
@@ -1014,7 +1022,37 @@ pub(crate) fn init_with(
     })
     .detach();
     // Whether a session is stored, and who it is, off the main thread.
-    if let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| {
+    read_account(cx);
+    // A stored session whose account couldn't be read (offline, the
+    // registry down) on a Mac with none cached: read again until it is, so
+    // no surface says Sign In while the session is there.
+    cx.spawn(async move |cx| {
+        let mut wait_for = ACCOUNT_RETRY;
+        loop {
+            cx.background_executor().timer(wait_for).await;
+            match cx.update(|cx| account_unknown(cx)) {
+                Some(true) => {
+                    cx.update(read_account);
+                    wait_for = (wait_for * 2).min(ACCOUNT_RETRY * 8);
+                }
+                Some(false) => wait_for = ACCOUNT_RETRY,
+                None => return,
+            }
+        }
+    })
+    .detach();
+}
+/// How soon an account that couldn't be read is read again (doubling, to
+/// eight times this).
+const ACCOUNT_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+/// Signed in with an account not yet read: `None` before the first check.
+fn account_unknown(cx: &App) -> Option<bool> {
+    let cloud = cx.try_global::<Cloud>()?;
+    Some(cloud.checked && cloud.signed_in && cloud.account.is_none() && !cloud.busy)
+}
+/// Reads whether a session is stored, and who it is, on the worker.
+fn read_account(cx: &mut App) {
+    let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| {
         let account = if host.signed_in() {
             host.refresh_account()
         } else {
@@ -1022,30 +1060,31 @@ pub(crate) fn init_with(
         };
         // Read after the refresh: a session the registry refused is gone.
         Ok((host.signed_in(), account))
-    }) {
-        cx.spawn(async move |cx| {
-            let Some((signed, account)) = wait(pending, cx).await else {
-                return;
-            };
-            cx.update(|cx| {
-                let cloud = cx.global_mut::<Cloud>();
-                cloud.signed_in = signed;
-                cloud.checked = true;
-                // Offline: the cached account stays for display.
-                if let Ok(account) = account {
-                    cloud.account = account.or(cloud.account.take().filter(|_| signed));
-                }
-                if !signed {
-                    cloud.account = None;
-                }
-                changed(cx);
-                if signed {
-                    refresh_billing(cx);
-                }
-            });
-        })
-        .detach();
-    }
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let Some((signed, account)) = wait(pending, cx).await else {
+            return;
+        };
+        cx.update(|cx| {
+            let cloud = cx.global_mut::<Cloud>();
+            cloud.signed_in = signed;
+            cloud.checked = true;
+            // Offline: the cached account stays for display.
+            if let Ok(account) = account {
+                cloud.account = account.or(cloud.account.take().filter(|_| signed));
+            }
+            if !signed {
+                cloud.account = None;
+            }
+            changed(cx);
+            if signed {
+                refresh_billing(cx);
+            }
+        });
+    })
+    .detach();
 }
 /// Powermove refused the stored session (already forgotten on the worker):
 /// signed out on every surface, with the quiet notice in Settings ›
@@ -1096,17 +1135,13 @@ pub(crate) fn local_session_from(origin: &str, token: Option<String>) -> Option<
             .into_bytes(),
     )
 }
-async fn wait<T>(pending: pm_services::worker::Pending<T>, cx: &mut AsyncApp) -> Option<T> {
-    loop {
-        match pending.try_take() {
-            Ok(Some(value)) => return Some(value),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(16))
-            .await;
-    }
+async fn wait<T: Send + 'static>(
+    pending: pm_services::worker::Pending<T>,
+    cx: &mut AsyncApp,
+) -> Option<T> {
+    cx.background_executor()
+        .spawn(async move { pending.wait().ok() })
+        .await
 }
 #[derive(Clone, Default)]
 struct SessionSnapshot(std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>);
@@ -1242,16 +1277,10 @@ pub fn headless_account(profile: PathBuf) {
     let Ok(pending) = worker.submit(|host| host.billing()) else {
         return;
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let answer = loop {
-        match pending.try_take() {
-            Ok(Some(answer)) => break Some(answer),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            _ => break None,
-        }
-    };
+    let answer = pending
+        .wait_timeout(std::time::Duration::from_secs(10))
+        .ok()
+        .flatten();
     let aerolite = matches!(answer, Some(BillingAnswer::Billing(ref b))
         if b.subscribed() && b.status == Some(pm_agents::inference::Status::Active));
     pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in: true, aerolite });
@@ -1402,14 +1431,7 @@ fn run_code(
             .unwrap_or_else(|| Err("unavailable".into()));
         cx.update(|cx| {
             if let Ok(CloudReply::Account(account)) = &result {
-                let cloud = cx.global_mut::<Cloud>();
-                cloud.signed_in = account.is_some();
-                cloud.account = account.clone();
-                if account.is_some() {
-                    cloud.ended = false;
-                }
-                changed(cx);
-                refresh_billing(cx);
+                apply_account(account.clone(), cx);
             }
             done(result, cx);
         });
@@ -1788,29 +1810,32 @@ fn submit(work: CloudWork, cx: &mut App) {
     })
     .detach();
 }
-fn complete(done: pm_services::surfaces::agent_auth::CloudCompletion, cx: &mut App) {
+fn apply_account(account: Option<Account>, cx: &mut App) {
     let cloud = cx.global_mut::<Cloud>();
-    cloud.busy = false;
-    match &done.result {
-        Ok(CloudReply::Account(account)) => {
-            cloud.signed_in = account.is_some();
-            cloud.account = account.clone();
-            if account.is_some() {
-                cloud.ended = false;
-            }
-        }
-        Ok(CloudReply::SignedOut) => {
-            cloud.signed_in = false;
-            cloud.account = None;
-            cloud.ended = false;
-        }
-        _ => {}
+    cloud.signed_in = account.is_some();
+    if account.is_some() {
+        cloud.ended = false;
     }
-    if let Err(error) = &done.result {
-        crate::alert::note(&explain_settings(&error.to_string()), "");
-    }
+    cloud.account = account;
     changed(cx);
     refresh_billing(cx);
+}
+fn complete(done: pm_services::surfaces::agent_auth::CloudCompletion, cx: &mut App) {
+    cx.global_mut::<Cloud>().busy = false;
+    match &done.result {
+        Ok(CloudReply::Account(account)) => apply_account(account.clone(), cx),
+        Ok(CloudReply::SignedOut) => {
+            cx.global_mut::<Cloud>().ended = false;
+            apply_account(None, cx);
+        }
+        _ => {
+            if let Err(error) = &done.result {
+                crate::alert::note(&explain_settings(&error.to_string()), "");
+            }
+            changed(cx);
+            refresh_billing(cx);
+        }
+    }
 }
 fn explain_settings(code: &str) -> String {
     if code == "network" {
@@ -1821,8 +1846,6 @@ fn explain_settings(code: &str) -> String {
         "Your account couldn’t be updated. Try again.".into()
     }
 }
-
-// ---- Billing (Settings › Account) ----
 
 /// Reads the account's billing on the worker; Settings › Account and Aero
 /// follow the answer. Signed out: forgotten.
@@ -2126,7 +2149,9 @@ fn follow_activation(cx: &mut App) {
                     .billing
                     .read_at
                     .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
-                if cloud.billing.waiting.is_some() || stale {
+                if account_unknown(cx) == Some(true) {
+                    read_account(cx);
+                } else if cloud.billing.waiting.is_some() || stale {
                     refresh_billing(cx);
                 }
             });
@@ -2223,16 +2248,47 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
 }
 /// A Store install or uninstall on an account that remembers installs (v1
 /// `addInstall`/`deleteInstall`). Worker threads only; quiet on failure.
-pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) {
-    let mut http = Http::new(
-        store_install::origin(),
-        Box::new(Keychain::for_app(profile)),
-        profile.to_owned(),
-    );
-    let remember = cached(profile, store_install::origin()).is_some_and(|a| a.remember_installs);
-    if remember && http.signed_in() {
-        let _ = http.record_install(repo, release);
+/// Signed in as the account service is (`account_http`). The listing's
+/// install count once the Store has it.
+pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) -> Option<u64> {
+    let mut http = account_http(profile);
+    if !remembers_installs(profile, store_install::origin()) || !http.signed_in() {
+        return None;
     }
+    http.record_install(repo, release).ok().flatten()
+}
+/// Installs are remembered (and counted) unless the person said no: the
+/// registry applies their choice too, so an account this Mac hasn't read
+/// yet still counts.
+fn remembers_installs(profile: &Path, origin: &str) -> bool {
+    cached(profile, origin).is_none_or(|a| a.remember_installs)
+}
+
+#[cfg(test)]
+#[test]
+fn an_install_counts_unless_the_person_said_no() {
+    let profile = tempfile::tempdir().unwrap();
+    let origin = "https://store.example";
+    // Not read on this Mac yet: counted (the registry applies the choice).
+    assert!(remembers_installs(profile.path(), origin));
+    std::fs::create_dir_all(profile.path().join("cloud")).unwrap();
+    let write = |remember: bool| {
+        let account = Account {
+            email: "person@example.com".into(),
+            handle: None,
+            image: None,
+            remember_installs: remember,
+        };
+        std::fs::write(
+            profile.path().join("cloud/account.json"),
+            serde_json::to_vec(&json!({"origin":origin,"account":account})).unwrap(),
+        )
+        .unwrap();
+    };
+    write(false);
+    assert!(!remembers_installs(profile.path(), origin));
+    write(true);
+    assert!(remembers_installs(profile.path(), origin));
 }
 
 #[cfg(test)]

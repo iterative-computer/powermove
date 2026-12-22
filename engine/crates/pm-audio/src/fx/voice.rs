@@ -182,11 +182,6 @@ impl Voice {
         FRAME + MODEL_DELAY + N
     }
 
-    /// Samples the output trails the input.
-    pub fn latency(&self) -> usize {
-        Self::latency_at()
-    }
-
     pub fn latency_for() -> usize {
         Self::latency_at()
     }

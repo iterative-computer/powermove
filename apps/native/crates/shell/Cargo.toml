@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+[features]
+# The probes the tests drive, in a build without debug assertions.
+test-support = []
 [dependencies]
 pm-wave = { path = "../wave" }
 pm-design = { path = "../design" }
@@ -28,6 +31,7 @@ core-graphics = "0.24"
 image = { version = "0.25", default-features = false, features = ["png"] }
 unicode-segmentation = "1"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+pm-shell = { path = ".", features = ["test-support"] }
 objc2-core-graphics = "0.3"
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["test-support"] }
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["test-support"] }
@@ -83,9 +87,6 @@ harness = false
 
 [[test]]
 name = "palette_typing"
-harness = false
-[[test]]
-name = "region_pick"
 harness = false
 [[test]]
 name = "native_knobs"

@@ -821,21 +821,23 @@ fn load(profile: &Path, objects: &Path) -> Index {
 /// load) are never touched. Checked once per content per run; runs on the
 /// file worker. Version 5 also retires VP8/VP9 alpha renditions whose
 /// generator discarded the Matroska alpha stream, and portrait renditions
-/// fitted into the former landscape HD box.
+/// fitted into the former landscape HD box. Version 6 retires what FFmpeg's
+/// default scaler got wrong: R′G′B′ and full-range codes, alpha, and
+/// interlaced frames.
 fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Rendition> {
-    let stale = |state: &State| -> Vec<Rendition> {
+    let stale = |state: &State| -> Vec<(Rendition, u32)> {
         let Some(record) = state.index.contents.get(content) else {
             return vec![];
         };
         [Rendition::Proxy, Rendition::Optimized]
             .into_iter()
-            .filter(|kind| {
-                record.get(*kind).is_some_and(|f| {
-                    !f.attached
-                        && f.sequence == 0
-                        && !content.starts_with("seq:")
-                        && f.recipe < pm_proxy::ProxyRecipe::VERSION
-                })
+            .filter_map(|kind| {
+                let f = record.get(kind)?;
+                (!f.attached
+                    && f.sequence == 0
+                    && !content.starts_with("seq:")
+                    && f.recipe < pm_proxy::ProxyRecipe::VERSION)
+                    .then_some((kind, f.recipe))
             })
             .collect()
     };
@@ -845,19 +847,30 @@ fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Renditio
             return vec![];
         }
     }
-    let affected = pm_media::probe::probe(original)
-        .ok()
-        .and_then(|p| p.probe.video)
-        .is_some_and(|v| {
-            v.codec.is_rgb()
-                || (v.alpha.is_some() && matches!(v.codec.codec.as_str(), "vp8" | "vp9"))
-                || (v.height > v.width && v.height > 1080)
-        });
-    if !affected {
+    if is_still_image(original) {
         return vec![];
     }
+    let Some(v) = pm_media::probe::probe(original)
+        .ok()
+        .and_then(|p| p.probe.video)
+    else {
+        return vec![];
+    };
+    use pm_media::probe::FieldOrder;
+    let scaled_wrong = v.codec.is_rgb()
+        || v.alpha.is_some()
+        || v.color.interpreted.range == pm_protocol::color::Range::Full
+        || matches!(
+            v.fields.order,
+            FieldOrder::TopFirst | FieldOrder::BottomFirst
+        );
+    let portrait = v.height > v.width && v.height > 1080;
     let mut state = inner.state.lock().unwrap();
-    let kinds = stale(&state);
+    let kinds: Vec<Rendition> = stale(&state)
+        .into_iter()
+        .filter(|(_, recipe)| scaled_wrong || (portrait && *recipe < 5))
+        .map(|(kind, _)| kind)
+        .collect();
     for kind in &kinds {
         state.index.take(content, *kind);
     }
@@ -895,8 +908,29 @@ fn failure(code: TaskFailureCode, diagnostic: impl Into<String>) -> TaskFailure 
     }
 }
 
+/// Whether `path` is a single-file image (PNG, JPEG, TIFF, WebP, EXR, …)
+/// rather than a video container or an image-sequence manifest. Still images
+/// are decoded directly by the image pipeline and must never be transcoded
+/// into video proxies (`ProResProxy`).
+fn is_still_image(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    !matches!(
+        pm_media::image::sniff(&head[..n]),
+        pm_media::image::ImageFormat::Other
+    )
+}
+
 /// An original's picture: width, height, bit depth and frames. A sequence
 /// read in place answers from its first frame on disk and its numbering.
+/// Still images return `None` because FFmpeg probes them as 1-frame video
+/// streams, which would otherwise queue video proxy transcodes for PNGs/JPEGs.
 fn picture(path: &Path) -> Option<(u32, u32, u8, u64)> {
     picture_with_alpha(path).map(|(w, h, depth, frames, _)| (w, h, depth, frames))
 }
@@ -915,6 +949,9 @@ fn picture_with_alpha(path: &Path) -> Option<(u32, u32, u8, u64, bool)> {
             sequence.frames(),
             still.color.alpha != pm_protocol::color::AlphaMode::Opaque,
         ));
+    }
+    if is_still_image(path) {
+        return None;
     }
     let v = pm_media::probe::probe(path).ok()?.probe.video?;
     Some((
@@ -2540,13 +2577,6 @@ fn preview_priorities(snapshot: &pm_kernel::Snapshot, time: f64) -> HashMap<Stri
     priorities
 }
 
-#[path = "cold_playback_bench.rs"]
-mod cold_playback_bench;
-
-pub(crate) fn cold_playback_bench() -> anyhow::Result<()> {
-    cold_playback_bench::run()
-}
-
 impl crate::session::Controller {
     /// Settings › Media, as this Mac keeps it.
     pub(crate) fn pro_media_preferences(&self) -> Preferences {
@@ -2602,6 +2632,7 @@ impl crate::session::Controller {
                 .media_base
                 .originals
                 .iter()
+                .filter(|(id, _)| !self.is_still_asset(id))
                 .map(|(id, path)| (id.clone(), path.clone()))
                 .collect();
             if let Some(p) = &self.published {
@@ -2828,6 +2859,19 @@ impl crate::session::Controller {
         }
     }
 
+    /// Whether `id` is a static image asset (`kind: "image"`). Image sequences
+    /// are stored as `kind: "video"` and remain eligible for HD previews.
+    fn is_still_asset(&self, id: &str) -> bool {
+        self.published
+            .as_ref()
+            .and_then(|p| p.snapshot.root())
+            .and_then(|r| r.get("assets"))
+            .and_then(|a| a.get(id))
+            .and_then(|a| a.get("kind"))
+            .and_then(crate::node_string)
+            == Some("image")
+    }
+
     /// The asset's name, for its task's title.
     fn asset_title(&self, id: &str) -> String {
         self.published
@@ -2940,6 +2984,7 @@ impl crate::session::Controller {
         };
         let candidates: Vec<Original> = assets
             .iter()
+            .filter(|id| !self.is_still_asset(id))
             .filter_map(|id| {
                 let path = self.media_base.originals.get(id)?;
                 Some((id.clone(), self.asset_title(id), path.clone()))
@@ -4405,6 +4450,39 @@ mod tests {
         reopened.decorate("existing", &mut catalog, &["a".into()]);
         assert!(catalog.proxies.contains_key("a"));
         assert!(catalog.automatic_proxies.contains("a"));
+    }
+
+    #[test]
+    fn large_still_images_never_queue_video_previews_or_import_proxies() {
+        let (dir, media) = service();
+        let png = dir.path().join("screenshot@3x.png");
+        let img = image::RgbaImage::from_pixel(2400, 1400, image::Rgba([249, 248, 244, 255]));
+        img.save(&png).unwrap();
+
+        assert!(is_still_image(&png));
+        assert!(picture(&png).is_none());
+        assert!(picture_with_alpha(&png).is_none());
+
+        identify(&media, "p", &[("still", &png)]);
+        let mut prefs = Preferences::default();
+        prefs.create = Create::AllVideo;
+        media.create_on_import(
+            "p".into(),
+            prefs,
+            vec![("still".into(), "screenshot@3x.png".into(), png.clone())],
+        );
+        settle(&media);
+
+        assert!(
+            media.inner.tasks.lock().unwrap().snapshot(WINDOW).is_empty(),
+            "still images must never queue video proxy transcodes"
+        );
+        assert!(media.inner.state.lock().unwrap().preview_large.is_empty());
+        let mut catalog = MediaCatalog::default();
+        catalog.originals.insert("still".into(), png);
+        media.decorate("p", &mut catalog, &["still".into()]);
+        assert!(!catalog.proxies.contains_key("still"));
+        assert!(!catalog.automatic_proxies.contains("still"));
     }
 }
 

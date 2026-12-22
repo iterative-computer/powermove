@@ -1,6 +1,5 @@
-//! Replays `tests/vectors/edit-vectors.json.gz`, written by
-//! `tests/vectors/generate-edit-vectors.ts` from today's TypeScript edits
-//! under bun (JavaScriptCore): each kernel runs on the same document, time,
+//! Replays `tests/vectors/edit-vectors.json.gz`, recorded from the
+//! TypeScript edits under bun (JavaScriptCore): each kernel runs on the same document, time,
 //! and arguments, its operations are applied to the document, and the
 //! layers it leaves are compared with the layers the TypeScript edit left.
 //!
@@ -28,9 +27,6 @@
 //! Cases a kernel leaves to the host (three.js bounds of 3D objects and model
 //! groups) or that measure text without that canvas (the vectors carry no
 //! fonts) are counted apart.
-//!
-//! `PM_EDIT_VECTORS=<file>` replays another set (a `PM_EDIT_SCALE` run, or
-//! the corpus set from `PM_EDIT_CORPUS`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -801,16 +797,8 @@ fn drift(canonical: &Value, comp: &str) -> f64 {
 }
 
 fn load() -> Value {
-    let path = std::env::var("PM_EDIT_VECTORS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/vectors/edit-vectors.json.gz"
-        )
-        .to_owned()
-    });
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut text = String::new();
-    flate2::read::GzDecoder::new(&bytes[..])
+    flate2::read::GzDecoder::new(&include_bytes!("vectors/edit-vectors.json.gz")[..])
         .read_to_string(&mut text)
         .unwrap();
     parse(&text).unwrap()

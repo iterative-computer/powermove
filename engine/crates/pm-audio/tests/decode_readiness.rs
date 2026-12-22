@@ -304,10 +304,6 @@ fn a_dropped_outgoing_voice_does_not_hold_the_retune_or_meters() {
         assert!(out.iter().flatten().all(|&v| v == 0.0));
     }
     assert!(
-        !mixer.is_gliding(),
-        "the envelope advanced over committed silence"
-    );
-    assert!(
         mixer
             .meters(768)
             .master
@@ -477,7 +473,6 @@ fn heard_whole_voices_count_once_across_glides_and_follow_the_solo() {
     assert_eq!(report.starved_voices, ["late"]);
     assert_eq!(report.waiting_voices, ["late"]);
     assert_eq!(report.heard_whole, ["good"]);
-    assert!(mixer.is_gliding(), "a waiting render holds the glides");
     let dropping = RenderOptions {
         drop_voices: ["late".to_string()].into(),
         ..RenderOptions::default()

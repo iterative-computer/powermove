@@ -9,11 +9,9 @@ pub mod surface;
 pub mod wire;
 
 use capability::CapabilityBatteryReport;
-use editing::EditingIntegrityReport;
-use harness::{BenchSession, repo_root};
+use harness::{BenchSession, ScenarioReport, repo_root};
 use integrity::StreamingAndGuidanceReport;
 use latency::{LatencyStats, ScriptLatencyReport};
-use malleability::MalleabilityReport;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -59,9 +57,9 @@ pub struct BenchReport {
     pub control_surface: ControlSurfaceReport,
     pub streaming_and_guidance_integrity: StreamingAndGuidanceReport,
     #[serde(default)]
-    pub malleability: MalleabilityReport,
+    pub malleability: ScenarioReport,
     #[serde(default)]
-    pub editing_integrity: EditingIntegrityReport,
+    pub editing_integrity: ScenarioReport,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,10 +183,6 @@ fn empty_integrity_report() -> StreamingAndGuidanceReport {
     }
 }
 
-pub fn run_benchmark() -> Result<BenchReport, String> {
-    run_benchmark_suite(BenchSuite::All)
-}
-
 pub fn run_benchmark_suite(suite: BenchSuite) -> Result<BenchReport, String> {
     let timestamp_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -235,13 +229,13 @@ pub fn run_benchmark_suite(suite: BenchSuite) -> Result<BenchReport, String> {
     let malleability = if run_malleability {
         malleability::run()
     } else {
-        MalleabilityReport::default()
+        ScenarioReport::default()
     };
 
     let editing_integrity = if run_editing {
         editing::run()
     } else {
-        EditingIntegrityReport::default()
+        ScenarioReport::default()
     };
 
     Ok(BenchReport {

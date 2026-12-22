@@ -1,7 +1,6 @@
 //! A04/A05 backing at main c7f46a0564, shared/agent-media.ts: local media grants,
 //! inert remote media and byte-range plans for agent replies. No HTML execution.
 //! Conversation grouping lives in pm-panel-agentpanel (work_groups).
-use super::{DocumentStamp, Flight, Ticket};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -134,13 +133,6 @@ fn media_at(target: &str, alt: &str, image: bool, home: &Path) -> Option<ReplyMe
     }
     None
 }
-/// The media a reply's prose names, in reading order, once per path:
-/// `![alt](path)`, `[text](path)`, `<img src>`, a path in backticks, or a
-/// bare absolute or `~/` path. Fenced code is code, never media.
-pub fn reply_media(text: &str, home: &Path) -> Vec<ReplyMedia> {
-    reply_targets(text, home).0
-}
-
 /// Only explicit local links, quoted paths and slash-terminated folder paths
 /// are candidates. The file worker verifies directories before showing them.
 pub fn reply_targets(text: &str, home: &Path) -> (Vec<ReplyMedia>, Vec<PathBuf>) {
@@ -267,92 +259,6 @@ pub fn safe_link(raw: &str) -> bool {
             && u.password().is_none()
     })
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Range {
-    pub start: u64,
-    pub length: u64,
-    pub partial: bool,
-}
-pub fn byte_range(header: Option<&str>, size: u64) -> Option<Range> {
-    let Some(header) = header else {
-        return Some(Range {
-            start: 0,
-            length: size,
-            partial: false,
-        });
-    };
-    let (a, b) = header.trim().strip_prefix("bytes=")?.split_once('-')?;
-    if a.is_empty()
-        || !a.bytes().all(|b| b.is_ascii_digit())
-        || !b.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let start = a.parse::<u64>().ok()?;
-    if start >= size {
-        return None;
-    }
-    let end = if b.is_empty() {
-        size - 1
-    } else {
-        b.parse::<u64>().ok()?.min(size - 1)
-    };
-    if end < start {
-        return None;
-    }
-    Some(Range {
-        start,
-        length: (end - start + 1).min(4 * 1024 * 1024),
-        partial: true,
-    })
-}
-
-/// Remote images remain inert until the person asks. Grant IDs also bind the
-/// document lifetime; a stale remote completion cannot attach to another turn.
-#[derive(Debug, Default)]
-pub struct RemoteMedia {
-    flight: Flight,
-    target: Option<String>,
-    stamp: Option<DocumentStamp>,
-    pub loaded: bool,
-}
-impl RemoteMedia {
-    pub fn request(
-        &mut self,
-        url: &str,
-        stamp: DocumentStamp,
-        user_requested: bool,
-    ) -> Option<Ticket> {
-        let parsed = url::Url::parse(url).ok()?;
-        if !user_requested || parsed.scheme() != "https" || !safe_link(url) {
-            return None;
-        }
-        self.target = Some(url.into());
-        self.stamp = Some(stamp);
-        self.loaded = false;
-        Some(self.flight.start())
-    }
-    pub fn receive(
-        &mut self,
-        ticket: Ticket,
-        url: &str,
-        current: &DocumentStamp,
-        loaded: bool,
-    ) -> bool {
-        if !self.flight.finish(ticket)
-            || self.target.as_deref() != Some(url)
-            || self.stamp.as_ref() != Some(current)
-        {
-            return false;
-        }
-        self.loaded = loaded;
-        true
-    }
-    pub fn close(&mut self) {
-        self.flight.cancel();
-        self.loaded = false;
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -368,7 +274,8 @@ mod tests {
             ```\n/tmp/in-code.png\n```\n\
             Not media: [web](https://example.com/b.png), /tmp/notes.txt, \
             ../x.png, a/tmp/y.png, /tmp/z.pngs, \\/tmp/escaped.png";
-        let found: Vec<_> = reply_media(text, home)
+        let found: Vec<_> = reply_targets(text, home)
+            .0
             .into_iter()
             .map(|m| (m.kind_name(), m.path, m.name, m.remote))
             .collect();
@@ -407,7 +314,7 @@ mod tests {
             /tmp/02%20-%20Caf%C3%A9%20%232.mp4 \
             `/tmp/03%20-%20literal%2520.mp4` \
             ![](https://example.com/clip%201.mp4?token=a%2Bb)";
-        let found = reply_media(text, home);
+        let found = reply_targets(text, home).0;
         assert_eq!(found.len(), 4);
         assert_eq!(found[0].path, "/Users/p/My Exports/01 - A+B.mp4");
         assert_eq!(found[0].name, "01 - A+B.mp4");
@@ -461,8 +368,8 @@ mod tests {
             "```\n",
         ];
         let home = Path::new("/Users/p");
-        assert!(reply_media("![x](你好你好你好)", home).is_empty());
-        assert!(reply_media("![x](https你好你好)", home).is_empty());
+        assert!(reply_targets("![x](你好你好你好)", home).0.is_empty());
+        assert!(reply_targets("![x](https你好你好)", home).0.is_empty());
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -480,7 +387,7 @@ mod tests {
                     text.push_str(PIECES[(pick % PIECES.len() as u64) as usize]);
                 }
             }
-            let _ = reply_media(&text, home);
+            let _ = reply_targets(&text, home);
         }
     }
     #[test]
@@ -512,58 +419,9 @@ mod tests {
         );
     }
     #[test]
-    fn media_ranges_match_main_caps_and_refuse_suffix_or_invalid_ranges() {
-        assert_eq!(
-            byte_range(Some("bytes=1-"), 10),
-            Some(Range {
-                start: 1,
-                length: 9,
-                partial: true
-            })
-        );
-        assert_eq!(
-            byte_range(Some("bytes=0-9999999"), 10_000_000)
-                .unwrap()
-                .length,
-            4 * 1024 * 1024
-        );
-        for range in ["bytes=-5", "bytes=10-11", "bytes=5-4", "bytes=0-1,2-3"] {
-            assert!(byte_range(Some(range), 10).is_none());
-        }
-        assert_eq!(
-            byte_range(None, 0),
-            Some(Range {
-                start: 0,
-                length: 0,
-                partial: false
-            })
-        );
-    }
-    #[test]
-    fn remote_media_needs_explicit_request_and_current_document() {
-        let mut media = RemoteMedia::default();
-        let stamp = DocumentStamp {
-            project: "p".into(),
-            session: 1,
-            revision: 1,
-        };
-        assert!(
-            media
-                .request("https://example.com/a.png", stamp.clone(), false)
-                .is_none()
-        );
-        assert!(
-            media
-                .request("http://example.com/a.png", stamp.clone(), true)
-                .is_none()
-        );
-        let t = media
-            .request("https://example.com/a.png", stamp.clone(), true)
-            .unwrap();
-        let mut current = stamp;
-        current.session = 2;
-        assert!(!media.receive(t, "https://example.com/a.png", &current, true));
-        assert!(!media.loaded);
+    fn safe_link_rejects_unsafe_urls() {
+        assert!(safe_link("https://example.com/a.png"));
+        assert!(safe_link("http://example.com/a.png"));
         for url in [
             "javascript:alert(1)",
             "file:///private/a",

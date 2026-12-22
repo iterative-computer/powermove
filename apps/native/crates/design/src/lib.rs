@@ -16,6 +16,7 @@ pub mod corner;
 pub mod dots;
 pub mod look;
 pub mod motion;
+pub mod presets;
 mod recipe;
 pub mod settings;
 pub mod sketch;
@@ -436,6 +437,7 @@ pub struct Metrics {
     pub agent_width: f32,
     /// Agent attachment and pop-up geometry, shared by light and dark themes.
     pub agent_attachment: f32,
+    pub agent_preview: f32,
     pub agent_attachment_sent: f32,
     /// The Agent popover's height when the window has room (the original
     /// app's 680 pt conversation).
@@ -723,7 +725,6 @@ impl Surface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
     Solid,
-    VisualEffect,
     Glass,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -782,20 +783,21 @@ impl Colors {
     /// and the accent. Every other neutral is the ink over a ground at an
     /// alpha step, raised where needed to clear its contrast floor.
     ///
-    /// Dark is warm stone (hue about 55°, chroma under 0.01): the grounds step
-    /// up in lightness toward the viewer's surround, so elevation is tonal.
+    /// Dark is deep stone, one hue (56°) on every ground at a chroma of 0.005:
+    /// mixed hues this deep read as mud. A panel lies one small step above the
+    /// window, parted by its hairline more than by its fill.
     /// Light is a cool paper (hue 286°). The accent is Powermove orange; it
     /// marks one action or one state per view and is never a selected fill.
     pub fn of(scheme: Scheme) -> Self {
         let dark = scheme == Scheme::Dark;
         let (ink, window, panel, recess, viewer, floating) = if dark {
             (
-                oklch(0.97, 0.0013, 106.),
-                oklch(0.147, 0.004, 49.),
-                oklch(0.216, 0.006, 56.),
-                oklch(0.188, 0.005, 67.),
-                oklch(0.135, 0.003, 70.),
-                oklch(0.268, 0.006, 34.),
+                oklch(0.965, 0.002, 56.),
+                oklch(0.146, 0.005, 56.),
+                oklch(0.186, 0.005, 56.),
+                oklch(0.18, 0.005, 56.),
+                oklch(0.135, 0.004, 56.),
+                oklch(0.238, 0.006, 56.),
             )
         } else {
             (
@@ -915,7 +917,6 @@ impl Colors {
     }
 }
 pub const TEXT_FONT: &str = ".SystemUIFont";
-pub const DISPLAY_FONT: &str = "SF Pro Display";
 pub const MONO_FONT: &str = "SF Mono";
 /// The installed monospaced face for rendered code and version labels.
 /// AppKit text editors use this as the fallback for SF Mono.
@@ -1032,14 +1033,14 @@ impl Tokens {
     }
     /// Header, the idle composer (one line of draft over its row of
     /// controls, inside its edge and padding) and the bottom inset.
-    /// The Agent panel's header and its idle composer: the edge, one line
+    /// The Agent panel's header, its thread row and its idle composer: the edge, one line
     /// of draft (v1's 1.5 leading, 7 pt inset above and below: the shell's
     /// composer text origin), `space.xl`, the control row and `space.md`
     /// under it, the composer `text_padding` off the panel's bottom.
     pub fn agent_panel_minimum_height(&self) -> f32 {
         let m = &self.metrics;
         let draft = (self.typography.body * 1.5 + 2. * 7.).max(m.hit);
-        m.header + m.text_padding + 2. * m.border + draft + self.space.xl + m.hit + self.space.md
+        m.header + m.control + m.text_padding + 2. * m.border + draft + self.space.xl + m.hit + self.space.md
     }
 
     pub fn new(scheme: Scheme, accessibility: Accessibility) -> Self {
@@ -1171,6 +1172,7 @@ impl Tokens {
                 // tool group's mono chips without wrapping every line.
                 agent_width: 440.,
                 agent_attachment: 56.,
+                agent_preview: 72.,
                 agent_attachment_sent: 40.,
                 agent_height: 680.,
                 agent_gap: space.xl,
@@ -1314,19 +1316,20 @@ impl Tokens {
                 // content) is one heavy tint of the window colour over the
                 // behind-window blur, the same alpha on the blur and on the
                 // glass so they land on one tone; content (Home's sheet,
-                // panels, the viewer's surround) is the panel colour. Light
-                // content is solid paper, as a Mac's light content areas: a
-                // translucent light panel picked up the desktop, a second
-                // content tone beside Home's solid sheet. Reduce
-                // Transparency makes the chrome solid too.
+                // panels, the viewer's surround) is the panel colour, solid
+                // as a Mac's content areas: a translucent panel picked up the
+                // desktop, a second content tone beside Home's solid sheet.
+                // Reduce Transparency makes the chrome solid too.
                 let solid = accessibility.reduce_transparency;
                 match scheme {
                     Scheme::Dark => Translucency {
                         ground,
-                        window: if solid { 1. } else { 0.9 },
-                        panel: if solid { 1. } else { 0.72 },
-                        edge: 0.07,
-                        line: 0.07,
+                        // Less of the desktop than in light: at 0.9 a bright wallpaper
+                        // lifted the window onto the panel's own tone.
+                        window: if solid { 1. } else { 0.95 },
+                        panel: 1.,
+                        edge: 0.08,
+                        line: 0.08,
                         tick_minor: 0.14,
                         tick_major: 0.3,
                         grid: 0.04,
@@ -1335,7 +1338,7 @@ impl Tokens {
                         selected: 0.1,
                         pressed: 0.14,
                         faint: 0.36,
-                        glass_tint: 0.9,
+                        glass_tint: 0.95,
                         glass_menu: 0.72,
                     },
                     Scheme::Light => Translucency {
@@ -1463,7 +1466,7 @@ impl Tokens {
         metrics.control_radius: size, metrics.inner_radius: size, metrics.header: size,
         metrics.tab: size, metrics.pill_radius: size, metrics.pill_inset: size,
         metrics.segment_radius: size,
-        metrics.agent_attachment: size, metrics.agent_attachment_sent: size,
+        metrics.agent_attachment: size, metrics.agent_preview: size, metrics.agent_attachment_sent: size,
         metrics.row: size, metrics.control: size, metrics.field: size,
         metrics.value_column: size, metrics.border: size, metrics.track_row: size,
         metrics.layer_column: size, metrics.keyframe: size, metrics.toolbar: size,
@@ -1527,15 +1530,6 @@ impl Tokens {
         *self = next;
         Ok(())
     }
-    /// Panel edge as (colour, alpha): a `text` hairline, or the solid
-    /// `separator` at `metrics.border` under Increase Contrast.
-    pub fn edge(&self) -> (u32, f32) {
-        if self.accessibility.increase_contrast {
-            (self.colors.separator, 1.)
-        } else {
-            (self.colors.text, self.translucency.edge)
-        }
-    }
     /// The veil over the timeline's tracks outside the work area, as
     /// (colour, alpha): the canvas's second step, so strips there fade
     /// toward the ground in either appearance. Names are painted over it.
@@ -1575,13 +1569,11 @@ impl Tokens {
             motion::Spring::settling(self.motion.reduced)
         }
     }
-    pub fn material(&self, surface: Surface, glass_available: bool) -> Material {
+    pub fn material(&self, surface: Surface) -> Material {
         if !surface.permits_glass() || self.accessibility.reduce_transparency {
             Material::Solid
-        } else if glass_available {
-            Material::Glass
         } else {
-            Material::VisualEffect
+            Material::Glass
         }
     }
 }
@@ -1638,22 +1630,3 @@ pub mod tab {
 /// The desktop dock's CSS mask uses a 28 point linear ramp.
 pub const DOCK_SCROLL_FADE: f32 = 28.;
 
-pub fn dock_scroll_edges(offset: f32, maximum: f32) -> (bool, bool) {
-    (
-        maximum > 1. && offset > 1.,
-        maximum > 1. && maximum - offset > 1.,
-    )
-}
-
-#[cfg(test)]
-mod dock_scroll_edge_tests {
-    use super::*;
-
-    #[test]
-    fn only_edges_with_remaining_content_fade() {
-        assert_eq!(dock_scroll_edges(0., 0.5), (false, false));
-        assert_eq!(dock_scroll_edges(0., 80.), (false, true));
-        assert_eq!(dock_scroll_edges(30., 80.), (true, true));
-        assert_eq!(dock_scroll_edges(80., 80.), (true, false));
-    }
-}

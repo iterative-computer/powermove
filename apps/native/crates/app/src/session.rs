@@ -472,6 +472,9 @@ pub struct Controller {
         Option<crate::media_import::ExtensionImport>,
     )>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Extension imports done, each answered with its asset once the media
+    /// catalog holds it (`answer_cataloged_imports`).
+    pub(crate) import_answers: Vec<(u64, String)>,
     /// Settings › Shortcuts: the row whose next key is being taken, the
     /// state revision and keymap value this window's keys follow, and the
     /// page as last built (`stamp` changes with it).
@@ -858,11 +861,11 @@ impl pm_shell::integration::Integration for Bridge {
             .owns_panel(&self.native_panel_id(id, cx))
     }
     fn panel_focused(&self, id: &str, focused: bool, cx: &mut App) {
-        if focused && id != "agent" {
-            let v = self.0.read(cx);
-            if let Some(runtime) = &v.builtins.runtime {
-                runtime.set_agent_focus(serde_json::json!({"panelId":id,"projectId":v.session.as_ref().map(|s| &s.project),"windowId":v.window_key}));
-            }
+        if focused
+            && id != "agent"
+            && let Some(runtime) = &self.0.read(cx).builtins.runtime
+        {
+            runtime.set_agent_panel(id);
         }
         if id != "timeline" {
             return;
@@ -1235,6 +1238,7 @@ impl Controller {
             (v.guides, "viewer.guides"),
             (v.rulers, "viewer.rulers"),
             (v.grid, "viewer.grid"),
+            (crate::comments::shown(), "viewer.comments"),
         ] {
             if shown {
                 on.insert(command.to_owned());
@@ -1858,7 +1862,7 @@ impl Controller {
             settling_open: 0,
             rows: Default::default(),
             saving_note: false,
-            output_mode: crate::viewer2::OutputMode::from_env(),
+            output_mode: Default::default(),
             media_mode: Default::default(),
             quality: Default::default(),
             focus_group: None,
@@ -1964,6 +1968,7 @@ impl Controller {
             close_after_save: None,
             imports: Default::default(),
             importing: None,
+            import_answers: Vec::new(),
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
@@ -2338,6 +2343,11 @@ impl Controller {
         let _span = crate::diag::span("refresh");
         let Some(session) = &self.session else {
             self.linked_sync = Default::default();
+            // A Settings window this window owns lists what the profile now
+            // says, whichever window (the Store, another project) changed it.
+            if force_panels && self.builtins.settings_chrome.is_some() {
+                self.update_builtins(cx);
+            }
             cx.notify();
             return;
         };
@@ -2577,8 +2587,16 @@ impl Controller {
         self.builtins.natives.published.replace(Some(p.clone()));
         let shape = (self.duration(), self.work_area());
         if let Some(previous) = &self.published {
+            // A project arriving (opening, or another project's publication
+            // before this one) brings its agent-made panels in built: only
+            // an edit to them while it shows plays the dot build (owner,
+            // 2026-12-20: the dither on opening a project is annoying).
+            let arriving = self.opening
+                || self.settling.is_some()
+                || previous.snapshot.doc_id != p.snapshot.doc_id;
+            let before = if arriving { &p.workspace } else { &previous.workspace };
             self.workspace_json
-                .follow(&mut self.panel_builds, &previous.workspace, &p.workspace);
+                .follow(&mut self.panel_builds, before, &p.workspace);
         }
         let selection_changed = previous
             .as_ref()
@@ -2609,7 +2627,7 @@ impl Controller {
             && self.shape_variant != variant
         {
             self.shape_variant = variant.to_owned();
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         // An Undo or a save waits for an agent's edit still applying (PM-718).
         let was_waiting = self.published.as_ref().is_some_and(|q| q.history.waiting);
@@ -2667,6 +2685,9 @@ impl Controller {
         }
         if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));
+        }
+        if !view_only {
+            self.refresh_comments(cx);
         }
         if !view_only {
             self.update_disabled();
@@ -4533,7 +4554,6 @@ impl Controller {
         self.composition_views.clear();
         self.rows.clear();
         self.keyframes = 0;
-        self.end_region_pick();
         self.session = Some(session);
         self.poster_once_open(cx);
         self.media_refresh.reset();
@@ -5388,27 +5408,31 @@ impl Controller {
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {
-                let Some(id) = cmd
+                let ids: Vec<String> = cmd
                     .args
                     .first()
                     .and_then(|v| v.as_array())
-                    .and_then(|v| v.first())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                // The layer clicked, or (a caller that names none) the first.
+                let Some(layer) = cmd
+                    .args
+                    .get(1)
                     .and_then(|v| v.as_str())
+                    .or_else(|| ids.first().map(String::as_str))
                 else {
                     return false;
                 };
                 let Some(published) = self.published.as_ref() else {
                     return false;
                 };
-                let rows = crate::layer_commands::layer_menu(published, id, self.time(), crate::layer_commands::can_paste());
-                let items = rows
-                    .iter()
-                    .find(|row| row["label"] == "Parent")
-                    .and_then(|row| row["children"].as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let items = crate::layer_commands::link_menu(published, layer, &ids);
+                if items.is_empty() {
+                    return false;
+                }
                 let choices = items.clone();
-                let ids = cmd.args.first().cloned().unwrap_or_default();
                 let host = self.host.clone();
                 crate::v4_native::menu(
                     window,
@@ -5496,7 +5520,11 @@ impl Controller {
             } else if cmd.token.is_some() && self.tool == "toolShape" {
                 self.shape_variant = variants[(at + 1) % variants.len()].into();
             }
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
+        }
+        if cmd.name.starts_with("comment.") {
+            let id = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned);
+            return self.comment_command(&cmd.name, id, cx);
         }
         if cmd.name.starts_with("tool") && cmd.name.len() > 4 {
             if self.tool != cmd.name {
@@ -5513,6 +5541,10 @@ impl Controller {
             // The vector tools show the selection's paths.
             if let Some(gizmos) = self.builtins.gizmos.clone() {
                 gizmos.update(cx, |g, cx| g.refresh(cx));
+            }
+            // The Comment tool shows every open thread.
+            if let Some(comments) = self.builtins.comments.clone() {
+                cx.defer(move |cx| comments.update(cx, |c, cx| c.tool_changed(cx)));
             }
             self.sync_tool_state_to_ui(cx);
             return false;
@@ -5615,6 +5647,11 @@ impl Controller {
             }
         }
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
+            return true;
+        }
+        // Escape with no comment open puts the Comment tool down.
+        if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.tool == "toolComment" {
+            self.host.borrow().send_command("toolSelect", vec![]);
             return true;
         }
         // View ▸ 3D ▸ Frame and the viewer bar's Frame: Free View fits the
@@ -5807,27 +5844,8 @@ impl Controller {
                 return crate::gizmo::text::edit_selected_text_after(gizmos, window, cx);
             }
             // The viewer's View-menu actions, for the palette and for keys.
-            "viewer.safeAreas"
-            | "viewer.guides"
-            | "viewer.showRGB"
-            | "viewer.showRed"
-            | "viewer.showGreen"
-            | "viewer.showBlue"
-            | "viewer.showAlpha"
-            | "viewer.showAlphaOverlay"
-            | "viewer.showRangeOverlay"
-            | "viewer.rulers"
-            | "viewer.grid"
-            | "viewer.snapping"
-            | "viewer.lockGuides"
-            | "viewer.clearGuides"
-            | "viewer.popout"
-            | "viewer.toggleProxies"
-            | "viewer.renderSelection"
-            | "viewer.keepRendered"
-            | "viewer.deleteRendered"
-            | "viewer.applyLut" => {
-                let Some(action) = crate::viewer2::command_action(&cmd.name) else {
+            name if crate::viewer2::command_action(name).is_some() => {
+                let Some(action) = crate::viewer2::command_action(name) else {
                     return false;
                 };
                 if self.viewer.is_none() {
@@ -6010,10 +6028,7 @@ impl Controller {
                 self.replace_project(crate::entry::Pending::Library(id), cx);
             }
             // Rename Project… is the Name row of Settings › Project.
-            "renameProject" => {
-                self.builtins.settings_page = Some("project".into());
-                self.show_builtin("settings", window, cx);
-            }
+            "renameProject" => self.open_settings("project", window, cx),
             "revealProject" => match self.path.clone() {
                 Some(path) => crate::platform::reveal(&path),
                 None => {
@@ -6430,35 +6445,27 @@ impl Controller {
                 };
                 self.run_layer_plan(plan, cx);
             }
-            // First run's Bring My Workspace (v1's onboarding handoff): it
-            // needs a project, so with none open a blank one comes first.
-            "firstRunWorkspace" => {
-                if self.session.is_some() {
-                    self.bring_workspace(window, cx);
-                } else if let Some(library) = self.library(cx) {
-                    self.workspace_after_open = true;
-                    library.update(cx, |v, cx| {
-                        let _ = v.controller.refresh();
-                        let _ = v.controller.begin_new(
-                            String::new(),
-                            None,
-                            &crate::project_library::default_format(),
-                        );
-                        let _ = v.controller.create();
-                        v.pump(cx);
-                    });
-                }
-            }
-            // First run's editor mash: the Agent panel needs a project, so
-            // with none open a blank one comes first.
-            "firstRunInterfaceMash" => {
-                let Some(mash) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
-                    return false;
+            // First run's Bring My Workspace / editor mash (onboarding handoffs):
+            // both need a project, so with none open a blank one comes first.
+            "firstRunWorkspace" | "firstRunInterfaceMash" => {
+                let mash = if cmd.name == "firstRunInterfaceMash" {
+                    let Some(m) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
+                        return false;
+                    };
+                    Some(m)
+                } else {
+                    None
                 };
                 if self.session.is_some() {
-                    self.send_interface_mash(mash, window, cx);
+                    match mash {
+                        Some(m) => self.send_interface_mash(m, window, cx),
+                        None => self.bring_workspace(window, cx),
+                    }
                 } else if let Some(library) = self.library(cx) {
-                    self.mash_after_open = Some(mash);
+                    match mash {
+                        Some(m) => self.mash_after_open = Some(m),
+                        None => self.workspace_after_open = true,
+                    }
                     library.update(cx, |v, cx| {
                         let _ = v.controller.refresh();
                         let _ = v.controller.begin_new(
@@ -6471,27 +6478,15 @@ impl Controller {
                     });
                 }
             }
-            // Settings › Account (the billing return link, Aero's Subscribe).
-            "accountSettings" => {
-                self.builtins.settings_page = Some("account".into());
-                self.show_builtin("settings", window, cx);
-            }
-            // Settings › Transcription (Cloud | Local).
-            "transcriptionSettings" => {
-                self.builtins.settings_page = Some("transcription".into());
-                self.show_builtin("settings", window, cx);
-            }
-            // Edit ▸ Keyboard Shortcuts… (After Effects' place for it).
-            "keyboardShortcuts" => {
-                self.builtins.settings_page = Some("shortcuts".into());
-                self.show_builtin("settings", window, cx);
-            }
+            // Settings › Account / Transcription / Shortcuts / Project.
+            "accountSettings" => self.open_settings("account", window, cx),
+            "transcriptionSettings" => self.open_settings("transcription", window, cx),
+            "keyboardShortcuts" => self.open_settings("shortcuts", window, cx),
             "projectSettings" => {
                 if self.published.is_none() {
                     return false;
                 }
-                self.builtins.settings_page = Some("project".into());
-                self.show_builtin("settings", window, cx);
+                self.open_settings("project", window, cx);
             }
             "actualSize" => self.step_zoom(1., Some(1.), window, cx),
             "viewer.zoom200" => self.step_zoom(1., Some(2.), window, cx),
@@ -6865,7 +6860,6 @@ pub(crate) fn close_tab_target(page: bool, project: bool, tabs: bool, editors: u
 impl Drop for Controller {
     fn drop(&mut self) {
         crate::diag::EDITORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        self.end_region_pick();
         if let Some(v) = &self.viewer {
             v.retire();
         }
@@ -7556,7 +7550,7 @@ impl Controller {
             && self.shape_variant != defaults.shape.variant
         {
             self.shape_variant = defaults.shape.variant.clone();
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         let kernel = self.kernel.clone();
         let tool = self.tool.clone();

@@ -252,6 +252,8 @@ pub fn hex_colour(hex: &str) -> Option<u32> {
 }
 /// The lines an expression's editor shows before it scrolls.
 const EXPRESSION_LINES: usize = 7;
+/// The lines a prose field (an About) shows before it scrolls.
+const PROSE_LINES: usize = 5;
 /// `Surface` forms: labelled controls in spec order and its footer buttons.
 /// A multi-value number field makes one well per value: `{id}.0`, `{id}.1`.
 /// Returns the sheet and its fields' description lines.
@@ -313,6 +315,7 @@ pub fn from_surface(surface: &Surface, tokens: &pm_design::Tokens) -> SheetParts
             NativePiece::Checkbox => {
                 sheet.toggle(&field.id, &field.label, value == "true", field.enabled)
             }
+            NativePiece::TextArea => sheet.prose(&field.id, &field.label, value, PROSE_LINES),
             _ if surface.expression_editor => {
                 sheet.editor(&field.id, &field.label, value, EXPRESSION_LINES)
             }

@@ -238,14 +238,6 @@ fn null_object_is_in_the_layer_menu_the_add_menu_and_the_palette_with_its_shortc
             .iter()
             .any(|(command, _)| *command == "newNull")
     );
-    // Every row of the toolbar's Add menu is a command something runs.
-    let session = include_str!("session.rs");
-    for (command, _) in pm_shell::ADD.iter().filter(|(c, _)| !c.is_empty()) {
-        assert!(
-            route(command, &[]).is_some() || session.contains(&format!("\"{command}\" =>")),
-            "{command}"
-        );
-    }
 }
 
 /// Properties ▸ Add Expression…: the sheet opens on the shipped starting
@@ -438,6 +430,42 @@ fn choose(desk: &Desk, pressed: &str, time: f64, path: &[&str]) {
 }
 
 #[test]
+fn smart_group_menu_creates_converts_stretches_and_reopens() {
+    let desk = Desk::new(menu_project());
+    desk.select(&["a", "b"]);
+    let before = desk.document();
+    choose(&desk, "a", 1., &["Create Agent Group"]);
+    let group = desk.selected()[0].clone();
+    let created = layer_of(&desk.published(), &group);
+    assert_eq!(created.get("collapsed"), Some(&Value::Bool(true)));
+    assert_eq!(created.get("smartControls"), Some(&Value::Array(vec![])));
+    assert_eq!(
+        layer_of(&desk.reopened().published, &group).get("smartControls"),
+        created.get("smartControls")
+    );
+    let duration = created.get("dur").unwrap().as_f64().unwrap();
+    choose(&desk, &group, 1., &["Stretch Agent Group", "150% duration"]);
+    assert_eq!(
+        layer_of(&desk.published(), &group)
+            .get("dur")
+            .unwrap()
+            .as_f64(),
+        Some(duration * 1.5)
+    );
+    desk.undo();
+    desk.undo();
+    assert!(before.identical(&desk.document()));
+    desk.select(&["g"]);
+    choose(&desk, "g", 1., &["Convert to Agent Group"]);
+    assert_eq!(desk.selected(), ["g"]);
+    assert!(
+        layer_of(&desk.published(), "g")
+            .get("smartControls")
+            .is_some()
+    );
+}
+
+#[test]
 fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     let desk = Desk::new(menu_project());
     desk.select(&["a"]);
@@ -451,6 +479,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "-",
             "Duplicate",
             "Group Layers",
+            "Create Agent Group",
             "Pre-compose…",
             "-",
             "Move to Group",
@@ -499,7 +528,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     desk.select(&["a", "b"]);
     let two = labels(&menu(&desk, "a", 1.));
     assert_eq!(
-        &two[..10],
+        &two[..11],
         [
             "2 Layers",
             "Cut",
@@ -508,6 +537,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "-",
             "Duplicate",
             "Group Layers",
+            "Create Agent Group",
             "Pre-compose…",
             "Use Bottom Layer as Mask",
             "-",
@@ -516,20 +546,23 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     // Text layers split; nothing else offers it.
     desk.select(&["t"]);
     // One layer: Rename… leads (v1).
-    assert_eq!(labels(&menu(&desk, "t", 1.))[8], "Split Text into Layers");
+    assert_eq!(labels(&menu(&desk, "t", 1.))[9], "Split Text into Layers");
     assert_eq!(
         child_labels(&menu(&desk, "t", 1.), "Split Text into Layers"),
         ["By Word", "By Character", "By Line"]
     );
-    // A group ungroups, right after Group Layers, and has no timing of its own.
+    // An existing group converts in place and can still be ungrouped.
     desk.select(&["g"]);
     let group = labels(&menu(&desk, "g", 1.));
-    assert_eq!(group[6..8], ["Group Layers", "Ungroup Layers"]);
+    assert_eq!(
+        group[6..9],
+        ["Group Layers", "Convert to Agent Group", "Ungroup Layers"]
+    );
     assert!(!group.contains(&"Timing".to_owned()));
     // One pre-comp releases into its layers and can rasterize continuously.
     desk.select(&["p"]);
     let precomp = labels(&menu(&desk, "p", 1.));
-    assert_eq!(precomp[7..9], ["Pre-compose…", "Release Pre-comp"]);
+    assert_eq!(precomp[8..10], ["Pre-compose…", "Release Pre-comp"]);
     let raster = precomp.iter().position(|l| l == "Continuously Rasterize");
     assert_eq!(raster, Some(precomp.len() - 3), "{precomp:?}");
     // A video that carries its soundtrack.
@@ -553,6 +586,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "-",
             "(Duplicate)",
             "(Group Layers)",
+            "(Create Agent Group)",
             "(Pre-compose…)",
             "-",
             "(Move to Group)",
@@ -1562,12 +1596,33 @@ fn linked_folder_save_reopen_resolves_in_place_without_retained_copy() {
         crate::mcp_services::png(&[12, 34, 56, 255], 1, 1).unwrap(),
     )
     .unwrap();
+    let root_canon = root.canonicalize().unwrap();
+    let tree = pm_builtins::linked_folders::Tree::scan(&root_canon).unwrap();
+    let s = tree.dirs[&root_canon];
+    let published = desk.published();
+    let project = json!({"id":"linked","compId":"c","w":64,"h":64,"fps":30,"dur":1,"layers":[],"assets":{},"assetFolders":{"f_root":{"id":"f_root","name":"Finder","parent":null,"link":{"path":root_canon.to_string_lossy(),"ino":s.ino,"dev":s.dev}}}});
+    desk.kernel()
+        .call(
+            &desk.session.project,
+            pm_kernel::Request::new(
+                pm_kernel::Caller::native(),
+                pm_kernel::Call::Restore {
+                    project: pm_model::json::parse(&project.to_string()).unwrap(),
+                    label: "Link Folder".into(),
+                    expected_revision: published.revision(),
+                    expected_document: published.snapshot.doc_id,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
     let panels = pm_builtins::Builtins::new(desk.kernel(), &desk.session.project, || {}).unwrap();
     panels
-        .link_folders(
+        .sync_linked(
             desk.published().snapshot.doc_id,
-            &[root.clone()],
-            None,
+            "f_root",
+            &tree,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();

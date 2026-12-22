@@ -71,48 +71,6 @@ pub enum WordAnimation {
     Other,
 }
 
-impl Placement {
-    pub fn name(self) -> &'static str {
-        match self {
-            Placement::Bottom => "bottom",
-            Placement::Middle => "middle",
-            Placement::Top => "top",
-        }
-    }
-}
-
-impl Align {
-    pub fn name(self) -> &'static str {
-        match self {
-            Align::Left => "left",
-            Align::Center => "center",
-            Align::Right => "right",
-        }
-    }
-}
-
-impl TextCase {
-    pub fn name(self) -> &'static str {
-        match self {
-            TextCase::Original => "original",
-            TextCase::Upper => "upper",
-            TextCase::Lower => "lower",
-        }
-    }
-}
-
-impl WordAnimation {
-    /// The stored name (`None` for [`WordAnimation::Other`]).
-    pub fn name(self) -> Option<&'static str> {
-        match self {
-            WordAnimation::None => Some("none"),
-            WordAnimation::Pop => Some("pop"),
-            WordAnimation::Fade => Some("fade"),
-            WordAnimation::Other => None,
-        }
-    }
-}
-
 /// A caption style as layout and drawing read it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptionStyle {
@@ -582,9 +540,6 @@ pub struct CaptionWord {
 impl CaptionWord {
     pub fn start(&self) -> f64 {
         self.start.to_number()
-    }
-    pub fn end(&self) -> f64 {
-        self.end.to_number()
     }
 }
 

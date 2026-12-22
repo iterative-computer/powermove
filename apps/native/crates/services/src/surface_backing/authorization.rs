@@ -1,14 +1,11 @@
 //! N007/S114. Native OS outcomes, not Chromium permission-prompt imitation.
 //! Actual picker/Keychain/TCC/notification presentation is system-owned.
-use super::{Session, Ticket, invalid, stale, ticket, unavailable};
-use crate::{Result, ServiceErrorCode};
+use super::{Session, Ticket, invalid, ticket};
+use crate::Result;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Capability {
-    SelectedFile,
-    FileAccess,
-    LocalNetwork,
     Notifications,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,10 +14,7 @@ pub enum Authorization {
     Authorized,
     Provisional,
     Denied,
-    Restricted,
-    Cancelled,
     Unavailable,
-    Failed(ServiceErrorCode),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationRequest {
@@ -34,64 +28,6 @@ pub trait AuthorizationHost {
     /// Call only for an explicit user operation. No blanket camera/microphone/
     /// screen-recording grant is inferred from trusted local UI or old Chromium policy.
     fn request(&mut self, request: &AuthorizationRequest) -> Result<Authorization>;
-}
-#[derive(Default)]
-pub struct AuthorizationFlow {
-    active: Option<AuthorizationRequest>,
-    pub outcome: Option<Authorization>,
-}
-impl AuthorizationFlow {
-    pub fn begin(
-        &mut self,
-        session: Option<Session>,
-        capability: Capability,
-        resource_id: String,
-    ) -> Result<AuthorizationRequest> {
-        if self.active.is_some() {
-            return Err(unavailable("authorization operation already active"));
-        }
-        if capability == Capability::SelectedFile && resource_id.is_empty() {
-            return Err(invalid("file authorization requires a selected resource"));
-        }
-        let request = AuthorizationRequest {
-            ticket: ticket(),
-            session,
-            capability,
-            resource_id,
-        };
-        self.active = Some(request.clone());
-        self.outcome = None;
-        Ok(request)
-    }
-    pub fn settle(
-        &mut self,
-        request: &AuthorizationRequest,
-        current_session: Option<&Session>,
-        result: Result<Authorization>,
-    ) -> Result<Authorization> {
-        if self.active.as_ref() != Some(request) {
-            return Err(stale());
-        }
-        self.active = None;
-        if request.session.as_ref() != current_session {
-            return Err(stale());
-        }
-        match result {
-            Ok(outcome) => {
-                self.outcome = Some(outcome);
-                Ok(outcome)
-            }
-            Err(e) => {
-                self.outcome = Some(Authorization::Failed(e.code));
-                Err(e)
-            }
-        }
-    }
-    /// Cancels ownership of a callback, not an already-visible OS dialog.
-    pub fn detach(&mut self) {
-        self.active = None;
-        self.outcome = None;
-    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionNotice {
@@ -148,9 +84,6 @@ impl CompletionNotice {
     /// service, so Focus/system sound settings apply; never spawn afplay.
     pub fn identifier(&self) -> &str {
         &self.thread_id
-    }
-    pub fn sound(&self) -> &'static str {
-        "Little Victory (Deep)"
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,15 +181,3 @@ impl Notifications {
         host.activate_thread(&notice.window_id, &notice.thread_id)
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForbiddenExtensionCapability {
-    Camera,
-    Microphone,
-    Screen,
-}
-pub fn extension_request(_capability: ForbiddenExtensionCapability) -> Authorization {
-    Authorization::Denied
-}
-/// NSColorSampler requires no permission. Its host reports a sample or cancellation
-/// through the picker, never through AuthorizationHost::request.
-pub const COLOUR_SAMPLER_REQUIRES_AUTHORIZATION: bool = false;

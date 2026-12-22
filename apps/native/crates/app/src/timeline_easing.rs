@@ -5,11 +5,17 @@ use pm_design::Elevation;
 use pm_kernel::{KeyframeCommand, commands::keyframes::EaseSpec};
 use pm_shell::{ease, kit};
 
+#[path = "quick_ease_modes.rs"]
+mod modes;
+use modes::{Control, Mode, Track};
+
 #[derive(Default)]
 pub(super) struct QuickEase {
     button: Option<Hitbox>,
     pending_open: Option<Task<()>>,
     popup: Option<Hitbox>,
+    // Reuse the painted layout for picking and display-link playback.
+    layout: Option<modes::Layout>,
     editor: Option<Editor>,
 }
 
@@ -18,6 +24,10 @@ struct Editor {
     document: u64,
     revision: u64,
     spans: Vec<Span>,
+    tracks: Vec<Track>,
+    mode: Mode,
+    active: usize,
+    pressed: Option<Control>,
     // A popup fits once. Keep its projection and screen anchor through edits
     // and history changes, even when the button follows a moving key.
     scales: BTreeMap<(String, String), Scale>,
@@ -52,6 +62,7 @@ enum Action {
     Handle {
         motion: crate::infinite_drag::HandleMotion,
         original: ease::Curve,
+        group: Vec<(usize, ease::Curve)>,
     },
     Key(KeyDrag),
 }
@@ -202,6 +213,7 @@ impl KeyDrag {
 /// own value scale so, for example, a return to the starting value is visible.
 #[derive(Clone)]
 struct Span {
+    track: usize,
     keys: Vec<String>,
     ends: [(f64, f64); 2],
     selected: [bool; 2],
@@ -233,7 +245,7 @@ fn selection_spans(
     model: &TimelineModel,
     p: &pm_kernel::Published,
     scales: &mut BTreeMap<(String, String), Scale>,
-) -> (Vec<Span>, (f64, f64), [f64; 2]) {
+) -> (Vec<Span>, Vec<Track>, (f64, f64), [f64; 2]) {
     let selection = &model.selection;
     let mut tracks = std::collections::BTreeMap::new();
     let mut start = f64::INFINITY;
@@ -251,6 +263,7 @@ fn selection_spans(
             .insert(key.id.as_str());
     }
     let mut spans = Vec::new();
+    let mut rows = Vec::new();
     // Leave room beyond both outer keys for direct retiming.
     let pad = ((end - start) * 0.1).max(1. / model.index.fps.max(1.));
     if end > start {
@@ -293,6 +306,7 @@ fn selection_spans(
             // draw the part between the first and last selection on this track.
             let stored: Vec<_> = keys.iter().map(|k| k.stored.to_value()).collect();
             let points = numeric.then(|| pm_kernel::commands::keyframes::handle_points(&stored));
+            let from = spans.len();
             for i in first..last {
                 let (a, b) = (&keys[i], &keys[i + 1]);
                 if b.time <= a.time {
@@ -333,12 +347,21 @@ fn selection_spans(
                 let out = handle(i, 1, "eo", 1. / 3.);
                 let incoming = handle(i + 1, 0, "ei", 2. / 3.);
                 spans.push(Span {
+                    track: rows.len(),
                     keys: vec![a.id.clone(), b.id.clone()],
                     selected: [selected(a), selected(b)],
-                    hold: a.held(),
+                    hold: a.held() || b.stored_string("inInterp") == Some("hold"),
                     ends: [left, right],
                     curve: [out.0, out.1, incoming.0, incoming.1],
                     source: Some(scale),
+                });
+            }
+            if spans.len() > from {
+                rows.push(Track {
+                    name: pm_panel_timeline::property_label(&channel.path),
+                    layer: layer.name.to_string_lossy().to_string(),
+                    first: from,
+                    count: spans.len() - from,
                 });
             }
         }
@@ -346,6 +369,7 @@ fn selection_spans(
     let time_axis = if spans.is_empty() {
         // Isolated keys with no shared channel have no common time/value graph.
         spans.push(Span {
+            track: 0,
             keys: selection.keys().to_vec(),
             selected: [true; 2],
             hold: false,
@@ -357,13 +381,19 @@ fn selection_spans(
     } else {
         (start - pad, end - start + 2. * pad)
     };
-    (spans, time_axis, [start, end])
+    (spans, rows, time_axis, [start, end])
 }
 
 impl Span {
-    fn edit(&self, model: &TimelineModel, knob: usize) -> Option<KeyframeCommand> {
+    fn edit(&self, model: &TimelineModel, knob: usize, isolate: bool) -> Option<KeyframeCommand> {
         let [a, b] = self.ends;
-        let ids = model.expand_graph_keys(&self.keys);
+        // A named row in Focus targets just that channel. Keep
+        // existing axis linking for the single combined control.
+        let ids = if isolate {
+            self.keys.clone()
+        } else {
+            model.expand_graph_keys(&self.keys)
+        };
         let linked = ids.len() > self.keys.len();
         if let Some(scale) = self.source
             && scale.numeric
@@ -536,9 +566,15 @@ fn popup_bounds(
     let base = px(t.metrics.curve_editor);
     let extra = count.saturating_sub(1).min(4) as f32;
     let side = (base * (1. + extra * 0.55))
+        .max(if count > 1 { base * 2.4 } else { base })
         .min(timeline.size.width.max(base))
         .min(window.width - margin * 2.);
-    let height = (base * 0.82).min(above.max(below));
+    let preferred = if count > 1 {
+        base + px(extra * t.metrics.row + (extra - 2.).max(0.) * t.metrics.hit)
+    } else {
+        base * 0.82
+    };
+    let height = preferred.min(above.max(below));
     if height < px(t.metrics.hit * 4.) {
         return None;
     }
@@ -562,18 +598,9 @@ fn popup_bounds(
 }
 
 impl Editor {
-    fn graph(&self, bounds: Bounds<Pixels>, t: &Tokens) -> ease::Graph {
-        let m = t.metrics;
-        let inset = m.gap + m.keyframe / 2. + m.border;
-        if let Some(drag) = &self.drag {
-            return drag.graph;
-        }
-        ease::Graph::new(bounds.inset(px(inset)), self.range)
-    }
-
     fn hit(
         &self,
-        graph: ease::Graph,
+        layout: &modes::Layout,
         position: Point<Pixels>,
         reach: f32,
     ) -> Option<(usize, usize, Target)> {
@@ -582,19 +609,31 @@ impl Editor {
         let mut nearest = None;
         let mut best = reach as f64;
         for (index, span) in self.spans.iter().enumerate() {
+            if !self.editable(index) {
+                continue;
+            }
+            let ends = span.ends;
+            let curve = span.curve;
             for side in 0..2 {
                 if !span.selected[side] {
                     continue;
                 }
-                let handle = (span.curve[side * 2], span.curve[side * 2 + 1]);
-                for (target, at) in [(Target::Key, span.ends[side]), (Target::Handle, handle)] {
-                    if (target == Target::Key && span.source.is_none())
+                let handle = (curve[side * 2], curve[side * 2 + 1]);
+                for (target, at) in [(Target::Key, ends[side]), (Target::Handle, handle)] {
+                    if (target == Target::Key
+                        && (span.source.is_none() || self.mode == Mode::Together))
                         || (target == Target::Handle && span.hold)
                     {
                         continue;
                     }
-                    let distance = (graph.to_point(at) - position).magnitude();
-                    if distance < best {
+                    let distance = (layout.graph.to_point(at) - position).magnitude();
+                    // Prefer the chosen reference when linked tracks overlap.
+                    if distance < best
+                        || (self.mode == Mode::Together
+                            && distance == best
+                            && index == self.active
+                            && nearest.is_some())
+                    {
                         best = distance;
                         nearest = Some((index, side, target));
                     }
@@ -626,19 +665,43 @@ impl Editor {
                 dy = dy.clamp(g.min - key.origin_y, g.max - key.origin_y);
                 key.adjust(&mut self.spans, dx, dy);
             }
-            Action::Handle { motion, original } => {
+            Action::Handle {
+                motion,
+                original,
+                group,
+            } => {
                 let position = motion.sample(position);
                 if position == drag.start {
-                    span.curve = *original;
+                    if group.is_empty() {
+                        span.curve = *original;
+                    } else {
+                        modes::move_group(&mut self.spans, group, drag.side, 0., 0.);
+                    }
                     return;
                 }
                 let i = drag.side * 2;
                 let (x, y) = g.to_value(position);
+                let dx = (x - sx) * fine;
+                let dy = (y - sy) * fine;
+                if !group.is_empty() {
+                    // Snap in the grabbed segment's own coordinates. On a
+                    // falling segment the signed height reverses the drag.
+                    let [a, b] = span.ends;
+                    let width = b.0 - a.0;
+                    let height = b.1 - a.1;
+                    let u = (original[i] - a.0) / width;
+                    let v = (original[i + 1] - a.1) / height;
+                    let dy = dy.clamp(g.min - original[i + 1], g.max - original[i + 1]);
+                    let (x, y) = ease::place(
+                        (u + dx / width, v + dy / height),
+                        (-ease::OVERSHOOT, ease::OVERSHOOT),
+                        modifiers.shift,
+                    );
+                    modes::move_group(&mut self.spans, group, drag.side, x - u, y - v);
+                    return;
+                }
                 let (x, y) = ease::place(
-                    (
-                        original[i] + (x - sx) * fine,
-                        original[i + 1] + (y - sy) * fine,
-                    ),
+                    (original[i] + dx, original[i + 1] + dy),
                     (g.min, g.max),
                     modifiers.shift,
                 );
@@ -659,8 +722,7 @@ impl TimelineSurface {
     pub(crate) fn easing_hover_time(&self) -> Option<f64> {
         let editor = self.quick_ease.editor.as_ref()?;
         let x = editor.hover_x?;
-        let popup = self.quick_ease.popup.as_ref()?.bounds;
-        let graph = editor.graph(popup, &self.tokens);
+        let graph = self.quick_ease.layout.as_ref()?.graph;
         let fraction = graph.to_value(point(x, graph.area.center().y)).0;
         let (start, duration) = editor.time_axis;
         // The grid has some space beyond the outer keys for retiming.
@@ -685,13 +747,13 @@ impl TimelineSurface {
             cx.notify();
         }
         let popup = q.popup.as_ref()?.bounds;
+        let graph = q.layout.as_ref()?.graph;
         let (start, duration) = editor.time_axis;
         let shown = if playing { Some(seconds) } else { hover };
         let line = shown
             .map(|time| (time - start) / duration)
             .filter(|x| (0. ..=1.).contains(x))
             .map(|x| {
-                let graph = editor.graph(popup, &self.tokens);
                 let center = point(graph.to_point((x, 0.)).x, graph.area.center().y);
                 Bounds::centered_at(center, size(px(1.5), graph.area.size.height))
             });
@@ -707,6 +769,7 @@ impl TimelineSurface {
         if self.quick_ease.editor.take().is_none() && !pending {
             return false;
         }
+        self.quick_ease.layout = None;
         if self.quick_ease.popup.take().is_some() {
             self.refresh_playhead(cx);
         }
@@ -727,7 +790,7 @@ impl TimelineSurface {
             return;
         }
         let mut scales = BTreeMap::new();
-        let (spans, time_axis, key_range) = selection_spans(&self.model, &p, &mut scales);
+        let (spans, tracks, time_axis, key_range) = selection_spans(&self.model, &p, &mut scales);
         let range = spans
             .iter()
             .map(|s| ease::range(&s.curve))
@@ -737,6 +800,10 @@ impl TimelineSurface {
             document: p.snapshot.doc_id,
             revision: p.revision(),
             spans,
+            tracks,
+            active: 0,
+            mode: Mode::Focus,
+            pressed: None,
             scales,
             time_axis,
             key_range,
@@ -774,7 +841,16 @@ impl TimelineSurface {
         if e.pressed_button.is_none() && self.quick_ease.open() {
             let over_graph = self.quick_ease.popup_hovered(window);
             if let Some(editor) = &mut self.quick_ease.editor {
-                let x = (over_graph && !editor.playing).then_some(e.position.x);
+                let x = (over_graph
+                    && !editor.playing
+                    && self.quick_ease.layout.as_ref().is_some_and(|layout| {
+                        layout
+                            .graph
+                            .area
+                            .dilate(px(self.tokens.metrics.gap))
+                            .contains(&e.position)
+                    }))
+                .then_some(e.position.x);
                 if editor.hover_x != x {
                     editor.hover_x = x;
                     self.refresh_playhead(cx);
@@ -848,14 +924,26 @@ impl TimelineSurface {
                 cx.notify();
                 return true;
             }
-            let graph = editor.graph(popup.bounds, &self.tokens);
+            let Some(layout) = &self.quick_ease.layout else {
+                return true;
+            };
+            if let Some(control) = layout.control(e.position) {
+                editor.pressed = Some(control);
+                return true;
+            }
             if let Some((span, side, target)) =
-                editor.hit(graph, e.position, self.tokens.metrics.hit / 2.)
+                editor.hit(layout, e.position, self.tokens.metrics.hit / 2.)
             {
+                editor.active = span;
                 let action = match target {
                     Target::Handle => Action::Handle {
                         motion: crate::infinite_drag::HandleMotion::begin(e.position),
                         original: editor.spans[span].curve,
+                        group: if editor.mode == Mode::Together {
+                            editor.group()
+                        } else {
+                            vec![]
+                        },
                     },
                     Target::Key => {
                         let Some(drag) = KeyDrag::new(&self.model, &editor.spans, span, side)
@@ -869,11 +957,15 @@ impl TimelineSurface {
                 editor.drag = Some(Drag {
                     span,
                     side,
-                    graph,
+                    graph: layout.graph,
                     start: e.position,
                     action,
                 });
                 cx.notify();
+            } else if let Some(index) = editor.curve_at(layout, e.position) {
+                editor.active = index;
+                cx.notify();
+                self.refresh_playhead(cx);
             }
         }
         true
@@ -895,38 +987,56 @@ impl TimelineSurface {
             cx.notify();
             return true;
         }
-        editor.adjust(e.position, e.modifiers);
-        let Some(drag) = editor.drag.take() else {
-            // The popup consumed the press. Keep its release off the timeline too.
-            return true;
+        let commands = if let Some(control) = editor.pressed.take() {
+            if self
+                .quick_ease
+                .layout
+                .as_ref()
+                .and_then(|l| l.control(e.position))
+                != Some(control)
+            {
+                return true;
+            }
+            editor.activate(control)
+        } else {
+            editor.adjust(e.position, e.modifiers);
+            let Some(drag) = editor.drag.take() else {
+                return true;
+            };
+            let span = &editor.spans[drag.span];
+            match drag.action {
+                Action::Handle { group, .. } if !group.is_empty() => editor.group_edits(&group),
+                Action::Handle { original, .. } if span.curve != original => span
+                    .edit(&self.model, drag.side, editor.tracks.len() > 1)
+                    .into_iter()
+                    .collect(),
+                Action::Key(key) if key.delta != 0. || key.value_delta != 0. => {
+                    vec![KeyframeCommand::GraphMove {
+                        key_ids: key.ids,
+                        delta: key.delta,
+                        value_delta: key.value_delta,
+                    }]
+                }
+                _ => Vec::new(),
+            }
         };
         cx.notify();
-        let span = &editor.spans[drag.span];
-        let command = match drag.action {
-            Action::Handle { original, .. } if span.curve != original => {
-                span.edit(&self.model, drag.side)
-            }
-            Action::Key(key) if key.delta != 0. || key.value_delta != 0. => {
-                Some(KeyframeCommand::GraphMove {
-                    key_ids: key.ids,
-                    delta: key.delta,
-                    value_delta: key.value_delta,
-                })
-            }
-            _ => None,
-        };
-        if let Some(command) = command
+        if !commands.is_empty()
             && self.kernel.published(&self.project).is_some_and(|p| {
                 p.snapshot.doc_id == editor.document
                     && p.revision() == editor.revision
                     && p.selection == editor.selection
             })
         {
-            let mut plan = Plan::edit(vec![command.into()], editor.revision);
+            let mut plan = Plan::edit(
+                commands.into_iter().map(Into::into).collect(),
+                editor.revision,
+            );
             plan.expected_document = Some(editor.document);
             self.queue.push_back(Job::Apply(plan));
             self.pump(cx);
         }
+        self.refresh_playhead(cx);
         // A release at the edge is still an edit. The next pointer move
         // decides whether the user actually left the popup.
         true
@@ -938,7 +1048,7 @@ impl TimelineSurface {
             || self.model.graph_display != GraphDisplay::DopeSheet
             || !matches!(self.gesture, Gesture::Idle)
             || self.tool.get() != EditTool::Selection
-            || !self.review.is_empty()
+            || self.change_card_open()
             || self.media_over.is_some()
             || self.effect_over.is_some()
         {
@@ -972,7 +1082,7 @@ impl TimelineSurface {
                         });
                     },
                     move |_, _, window, cx| {
-                        let _ = paint.read_with(cx, |s, _| s.paint_easing(window));
+                        let _ = paint.update(cx, |s, cx| s.paint_easing(window, cx));
                     },
                 )
                 .absolute()
@@ -982,6 +1092,14 @@ impl TimelineSurface {
             )
             .into_any_element(),
         )
+    }
+
+    /// An agent's change is opened on the timeline: its card stands over the
+    /// property lanes (and a cut folds them open). Changes merely waiting for
+    /// Keep All or Undo All leave the lanes free.
+    fn change_card_open(&self) -> bool {
+        self.looking.open.is_some()
+            || self.review_mark.as_ref().is_some_and(|l| self.review.mark(l).is_some())
     }
 
     fn refresh_playhead(&self, cx: &mut Context<Self>) {
@@ -1009,6 +1127,7 @@ impl TimelineSurface {
         }
         q.button = button.map(|b| window.insert_hitbox(b, HitboxBehavior::BlockMouse));
         q.popup = None;
+        q.layout = None;
         let Some(editor) = &mut q.editor else { return };
         if editor.selection != self.model.selection || editor.document != self.model.index.doc_id {
             q.editor = None;
@@ -1019,15 +1138,27 @@ impl TimelineSurface {
                 return;
             };
             editor.revision = p.revision();
-            (editor.spans, _, editor.key_range) =
+            (editor.spans, editor.tracks, _, editor.key_range) =
                 selection_spans(&self.model, &p, &mut editor.scales);
             editor.drag = None;
+            editor.pressed = None;
+            editor.validate_mode();
+            // Relative group edits may put another property's handle outside
+            // the original value range. Keep all handles reachable on return.
+            if editor.mode == Mode::Together {
+                for span in &editor.spans {
+                    let (lo, hi) = ease::range(&span.curve);
+                    editor.range.0 = editor.range.0.min(lo);
+                    editor.range.1 = editor.range.1.max(hi);
+                }
+            }
         }
         let viewport = window.viewport_size();
         if let Some(rect) = editor.pinned
             && rect.right() <= viewport.width
             && rect.bottom() <= viewport.height
         {
+            q.layout = Some(editor.layout(rect, &self.tokens));
             q.popup = Some(window.insert_hitbox(rect, HitboxBehavior::BlockMouse));
             return;
         }
@@ -1043,11 +1174,12 @@ impl TimelineSurface {
             editor.spans.len(),
             &self.tokens,
         ) {
+            q.layout = Some(editor.layout(bounds, &self.tokens));
             q.popup = Some(window.insert_hitbox(bounds, HitboxBehavior::BlockMouse));
         }
     }
 
-    fn paint_easing(&self, window: &mut Window) {
+    fn paint_easing(&self, window: &mut Window, cx: &mut App) {
         let t = &self.tokens;
         let m = &t.metrics;
         let q = &self.quick_ease;
@@ -1106,12 +1238,18 @@ impl TimelineSurface {
                 .corner_radii(radius)
                 .background(rgb(t.colors.floating)),
         );
-        let graph = editor.graph(bounds, t);
-        let hovered = editor.hit(graph, window.mouse_position(), m.hit / 2.);
+        let Some(layout) = &q.layout else { return };
+        layout.paint(editor, t, window, cx);
+        let mouse = window.mouse_position();
+        let hovered = editor.hit(layout, mouse, m.hit / 2.);
         let cursor = if editor.drag.is_some() {
             CursorStyle::ClosedHand
+        } else if layout.control(mouse).is_some() {
+            CursorStyle::PointingHand
         } else if hovered.is_some() {
             CursorStyle::OpenHand
+        } else if editor.curve_at(layout, mouse).is_some() {
+            CursorStyle::PointingHand
         } else {
             CursorStyle::Arrow
         };
@@ -1122,25 +1260,45 @@ impl TimelineSurface {
                 ..Default::default()
             }),
             |window| {
-                ease::paint_grid(graph, t, window);
-                for (index, span) in editor.spans.iter().enumerate() {
-                    let held = editor
-                        .drag
-                        .as_ref()
-                        .filter(|d| d.span == index && matches!(d.action, Action::Handle { .. }))
-                        .map(|d| d.side);
-                    ease::paint_segment(
-                        graph,
-                        span.ends,
-                        (!span.hold).then_some(span.curve),
-                        span.selected,
-                        ease::Look {
-                            held,
-                            ..Default::default()
-                        },
-                        t,
-                        window,
-                    );
+                ease::paint_grid(layout.graph, t, window);
+                // Always draw the focused curve above the dimmed context.
+                for foreground in [false, true] {
+                    for (index, span) in editor.spans.iter().enumerate() {
+                        let highlighted = match editor.mode {
+                            Mode::Focus => editor.editable(index),
+                            Mode::Together => index == editor.active,
+                        };
+                        if highlighted != foreground {
+                            continue;
+                        }
+                        let held = editor
+                            .drag
+                            .as_ref()
+                            .filter(|d| {
+                                d.span == index && matches!(d.action, Action::Handle { .. })
+                            })
+                            .map(|d| d.side);
+                        ease::paint_segment(
+                            layout.graph,
+                            span.ends,
+                            (!span.hold).then_some(span.curve),
+                            if editor.editable(index) {
+                                span.selected
+                            } else {
+                                [false; 2]
+                            },
+                            ease::Look {
+                                held,
+                                disabled: !highlighted,
+                                ..Default::default()
+                            },
+                            t,
+                            window,
+                        );
+                    }
+                }
+                if editor.mode == Mode::Together {
+                    return;
                 }
                 let active_key = if let Some(drag) = &editor.drag {
                     matches!(drag.action, Action::Key(_)).then_some((drag.span, drag.side))
@@ -1149,8 +1307,8 @@ impl TimelineSurface {
                         .and_then(|(n, side, target)| (target == Target::Key).then_some((n, side)))
                 }
                 .map(|(n, i)| &editor.spans[n].keys[i]);
-                for span in &editor.spans {
-                    if span.source.is_none() {
+                for (index, span) in editor.spans.iter().enumerate() {
+                    if !editor.editable(index) || span.source.is_none() {
                         continue;
                     }
                     for i in 0..2 {
@@ -1159,8 +1317,10 @@ impl TimelineSurface {
                         }
                         let active = active_key == Some(&span.keys[i]);
                         let side = px(if active { 10. } else { 8. });
-                        let rect =
-                            Bounds::centered_at(graph.to_point(span.ends[i]), size(side, side));
+                        let rect = Bounds::centered_at(
+                            layout.graph.to_point(span.ends[i]),
+                            size(side, side),
+                        );
                         window.paint_quad(
                             PaintQuad::new(rect)
                                 .corner_radii(px(2.))
@@ -1211,10 +1371,16 @@ impl TimelineSurface {
         self.quick_ease.button.as_ref().map(|b| b.bounds)
     }
 
+    /// The change bar's step to `layer`: its card stands over its lanes.
+    pub(crate) fn show_change(&mut self, layer: Option<&str>, cx: &mut Context<Self>) {
+        self.review_mark = layer.map(str::to_owned);
+        cx.notify();
+    }
+
     pub(crate) fn easing_graph(&self) -> Option<(ease::Graph, ease::Curve)> {
         let editor = self.quick_ease.editor.as_ref()?;
         Some((
-            editor.graph(self.quick_ease.popup.as_ref()?.bounds, &self.tokens),
+            self.quick_ease.layout.as_ref()?.graph,
             editor.spans[0].curve,
         ))
     }

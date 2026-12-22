@@ -33,7 +33,6 @@ export function mulberry32(seed: number): () => number {
   };
 }
 
-// ── contexts ───────────────────────────────────────────────────────────────
 
 const titleLayer = {
   id: 'l1',
@@ -115,7 +114,6 @@ export const CONTEXTS: ContextSpec[] = [
   { t: 7.25, T: 9, fps: 120, layer: { name: 'x', p: {} }, comp: { params: 'abc', layers: [{ id: 'q' }] }, ch: 'opacity', idx: 0 },
 ];
 
-// ── repository harvest ─────────────────────────────────────────────────────
 
 const SKIP = new Set(['node_modules', 'target', '.git', 'dist', 'out', '.claude', 'build']);
 // The harness itself is not a source of project expressions.
@@ -173,7 +171,7 @@ export function harvestRepository(root: string): Map<string, string> {
   return found;
 }
 
-// ── corpus harvest (private; never written into the repository) ────────────
+// corpus harvest (private; never written into the repository)
 
 export function harvestCorpus(dir: string): { contexts: ContextSpec[]; sources: [string, number][] } {
   const contexts: ContextSpec[] = [];
@@ -211,7 +209,6 @@ export function harvestCorpus(dir: string): { contexts: ContextSpec[]; sources: 
   return { contexts, sources };
 }
 
-// ── curated edge cases ─────────────────────────────────────────────────────
 
 export const EDGE_CASES: string[] = [
   // Limits.
@@ -319,7 +316,6 @@ export const EDGE_CASES: string[] = [
   'frame', 'frame + 1', 'frame == undefined', 'Math.floor(time * fps)',
 ];
 
-// ── the coercion matrix ────────────────────────────────────────────────────
 
 const ATOMS = [
   'undefined', 'null', 'true', 'false', '0', '-0', '1', '0/0', '1/0', '""', '"0"', '"1"', '" 1 "', '"a"', '"[object Object]"',
@@ -334,7 +330,6 @@ export function matrixCases(): string[] {
   return out;
 }
 
-// ── the grammar fuzzer ─────────────────────────────────────────────────────
 
 const NUMBERS = ['0', '1', '2', '0.5', '.25', '3.', '1e3', '2.5e-3', '1E2', '127.1', '43758.5453', '9007199254740993',
   '1e21', '1e-7', '0.1', '360', '1000000', '5e-324', '1.7976931348623157e308'];

@@ -16,9 +16,9 @@ use pm_vector::{PathLayer, PathNode, PathValues, Vertex};
 use crate::evaluator::Content;
 use crate::js_sem::{JsResult, JsThrow, JsValue};
 use crate::node::{self, Got};
-use crate::parenting::Role3d;
+use crate::parenting::{ParentSpace, Role3d, transform_aim};
 use crate::scope::{Scope, flag, has_paths, is_type, js_max, js_min};
-use crate::space3d::{Rect, inverse_plane, project_point};
+use crate::space3d::{Rect, Units3d, inverse_plane, project_point};
 use crate::text_geom::TextMeasure;
 use crate::transform::{apply, invert, mul};
 
@@ -72,6 +72,17 @@ pub const HOST_ONLY: &str = "HostOnly";
 /// need ([`crate::query3d`]). Without geometry, every 3D question throws a
 /// [`HOST_ONLY`] error, so an unanswered question is never silently wrong.
 pub trait LayerHost {
+    /// Local object bounds for group placement when the host has measurements
+    /// without a loaded scene. Otherwise use the scene's posed geometry.
+    fn group_object_bounds(
+        &self,
+        _source: &Node,
+        _assets: Option<&Node>,
+        _local_time: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        None
+    }
+
     /// The 3D geometry service, or `None` when this host has none.
     fn geometry(&mut self) -> Option<&mut dyn crate::query3d::Geometry3d> {
         None
@@ -862,25 +873,34 @@ impl<'d> Scope<'_, 'd> {
         measure: &mut Option<&mut dyn TextMeasure>,
         host: &mut dyn LayerHost,
     ) -> JsResult<Option<Bounds>> {
-        if self.is_model_group(group)? {
+        if self.is_model_group(group)?
+            && ParentSpace::placing(self.layers(), group) == ParentSpace::Scene
+        {
             return self.model_group_bounds3d(group, time, host);
         }
         let gid = node::get(group, b"id").to_js();
-        let mut children: Vec<&'d Node> = Vec::new();
+        let mut children: Vec<(&'d Node, Option<Units3d>)> = Vec::new();
         let mut any_3d = self.is_3d_layer(group)?;
         for child in self.layers() {
             if is_type(child, "group") {
                 continue;
             }
-            let inside = self
-                .group_ancestors(child)?
-                .iter()
-                .any(|g| crate::js_sem::strict_eq(&node::get(g, b"id").to_js(), &gid));
+            let mut units = None;
+            let mut below = child;
+            let mut inside = false;
+            for g in self.group_ancestors(child)? {
+                units = Units3d::across(units, ParentSpace::of_group(below), self.comp_size());
+                if crate::js_sem::strict_eq(&node::get(g, b"id").to_js(), &gid) {
+                    inside = true;
+                    break;
+                }
+                below = g;
+            }
             if !inside || !self.active(child, time)? {
                 continue;
             }
-            any_3d |= flag(child, "threeD");
-            children.push(child);
+            any_3d |= flag(child, "threeD") || units.is_some();
+            children.push((child, units));
         }
         if children.is_empty() {
             return Ok(None);
@@ -891,7 +911,27 @@ impl<'d> Scope<'_, 'd> {
                 return Ok(None);
             };
             let mut points: Vec<[f64; 3]> = Vec::new();
-            for child in children {
+            for (child, units) in children {
+                let mut inv = inv;
+                if let Some(units) = &units {
+                    inv = crate::space3d::multiply(&inv, &units.from);
+                }
+                // Studio boxes are already in group space. Projecting them
+                // through the camera first would lose depth in mixed groups.
+                if Role3d::of(child) == Some(Role3d::Object)
+                    && let Some(b) = self.group_object_box(child, time, &inv, host)?
+                {
+                    points.extend([b.min, b.max]);
+                    continue;
+                }
+                if units.is_some() && crate::parenting::in_scene_units(child) {
+                    points.extend(
+                        self.scene_extent3d(child, time, host)?
+                            .iter()
+                            .map(|p| transform_aim(&inv, p)),
+                    );
+                    continue;
+                }
                 let bounds = self.bounds_with_measure(child, time, measure, host)?;
                 let world = self.world3d(child, time, false)?;
                 let local = crate::space3d::multiply(&inv, &world);
@@ -943,7 +983,7 @@ impl<'d> Scope<'_, 'd> {
             return Ok(None);
         };
         let mut points: Vec<(f64, f64)> = Vec::new();
-        for child in children {
+        for (child, _) in children {
             let bounds = self.bounds_with_measure(child, time, measure, host)?;
             let world = self.world_matrix(child, time)?;
             let local = mul(&inv, &world);
@@ -968,6 +1008,33 @@ impl<'d> Scope<'_, 'd> {
         let y0 = fold(js_min, f64::INFINITY, |p| p.1);
         let y1 = fold(js_max, f64::NEG_INFINITY, |p| p.1);
         Ok(Some(Bounds::sized(x0, y0, x1, y1, 0.0, 0.0)))
+    }
+
+    /// What a group's bounds enclose of a member in scene units: the corners
+    /// of an object's world box, or where a light, camera or null is.
+    fn scene_extent3d(
+        &mut self,
+        layer: &'d Node,
+        time: f64,
+        host: &mut dyn LayerHost,
+    ) -> JsResult<Vec<[f64; 3]>> {
+        if Role3d::of(layer) == Some(Role3d::Object) {
+            let id = node::to_js_string(node::member(Some(layer), "id")).to_string_lossy();
+            if let Some(b) = self.object_boxes3d(&[id], time, host)?[0] {
+                let corner = |n: usize| {
+                    std::array::from_fn(|i| {
+                        if n & (1 << i) == 0 {
+                            b.min[i]
+                        } else {
+                            b.max[i]
+                        }
+                    })
+                };
+                return Ok((0..8).map(corner).collect());
+            }
+        }
+        let w = self.world3d(layer, time, false)?;
+        Ok(vec![[w[12], w[13], w[14]]])
     }
 
     /// `compositionOrderedLayers(PM, layers, T)` without the 3D camera depth

@@ -167,9 +167,6 @@ pub struct ProviderRuns {
     settled_directions: Vec<SettledDirections>,
 }
 impl ProviderRuns {
-    pub fn len(&self) -> usize {
-        self.runs.len()
-    }
     pub fn is_empty(&self) -> bool {
         self.runs.is_empty()
     }

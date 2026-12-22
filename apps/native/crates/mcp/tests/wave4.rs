@@ -470,7 +470,6 @@ fn import_and_thread_tools_refuse_in_a_host_that_has_not_installed_them() {
         ("thread_list", json!({})),
         ("thread_read", json!({"threadId":"t"})),
     ] {
-        assert!(catalog::HOST_BACKED.contains(&name));
         let error = session.dispatch(name, &arguments).unwrap_err();
         assert_eq!(error.code, "not_available_in_this_build", "{name}");
     }

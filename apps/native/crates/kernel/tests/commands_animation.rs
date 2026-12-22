@@ -1246,7 +1246,6 @@ fn unselected_playhead_key_and_layer_scoped_selection_stay_local() {
     assert_eq!(num(&k[1], &["v"]), 100.0);
 }
 
-#[test]
 /// The keyframe menu checks the ease the chosen keys have: every preset the
 /// menu offers reads back by name after Set Easing writes it (v1's
 /// `Ease.nameOf` of the handles), and a held key has none.

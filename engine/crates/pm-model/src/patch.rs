@@ -61,9 +61,6 @@ use crate::json::{self, JsString, Map, Value, number_to_js_string, string_to_num
 /// Largest array a patch may create (16,777,216 elements).
 pub const MAX_ARRAY_LENGTH: usize = 1 << 24;
 
-/// Default byte budget of [`is_patch_list`] (`isPatchList`'s `maxBytes`).
-pub const DEFAULT_MAX_PATCH_BYTES: usize = 32 * 1024 * 1024;
-
 /// One path component: JavaScript property keys are strings or numbers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PathPart {
@@ -282,7 +279,6 @@ pub fn clone_patch_value(value: Option<&Value>) -> Option<Value> {
     value.map(Value::json_normalized)
 }
 
-// ── The tree the semantics run on ───────────────────────────────────────────
 
 /// One node of a patchable tree, as navigation sees it.
 pub(crate) enum NodeMut<'a, T> {
@@ -465,16 +461,6 @@ fn splice_start(key: f64, len: usize) -> Option<usize> {
     };
     let start = start as usize;
     (start < len).then_some(start)
-}
-
-/// Applies patches in place with `applyPatch` semantics. `root: None` is an
-/// `undefined` document. Returns whether the JSON-visible document changed.
-pub fn apply_patches(root: &mut Option<Value>, patches: &[Patch]) -> Result<bool, PatchError> {
-    let mut changed = false;
-    for (index, patch) in patches.iter().enumerate() {
-        changed |= apply_one(root, patch, index, 0)?;
-    }
-    Ok(changed)
 }
 
 /// One patch on any [`Tree`]. Nodes that change are stamped with `rev`.
@@ -665,157 +651,9 @@ fn finish<T: Tree>(
     }
 }
 
-// ── diffPatches and isPatchList ─────────────────────────────────────────────
-
-/// `diffPatches(before, after)`: leaf patches turning `before` into `after`
-/// (`forward`) and back (`backward`). Arrays whose length or object-`id` order
-/// changed are replaced whole. Sibling keys come out in code-point order,
-/// which may differ from JavaScript's insertion order; sibling patches never
-/// overlap, so applying either order gives the same document.
-pub fn diff_patches(before: Option<&Value>, after: Option<&Value>) -> (Vec<Patch>, Vec<Patch>) {
-    let mut forward = Vec::new();
-    let mut backward = Vec::new();
-    diff_into(before, after, &mut Vec::new(), &mut forward, &mut backward);
-    (forward, backward)
-}
-
-/// `Object.is` for JSON values; distinct arrays and objects are never the same.
-pub(crate) fn object_is(a: Option<&Value>, b: Option<&Value>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(Value::Null), Some(Value::Null)) => true,
-        (Some(Value::Bool(x)), Some(Value::Bool(y))) => x == y,
-        (Some(Value::Number(x)), Some(Value::Number(y))) => {
-            x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
-        }
-        (Some(Value::String(x)), Some(Value::String(y))) => x == y,
-        _ => false,
-    }
-}
-
 pub(crate) fn record_id(v: &Value) -> Option<&JsString> {
     match v.as_object()?.get("id") {
         Some(Value::String(s)) => Some(s),
         _ => None,
     }
-}
-
-fn diff_into(
-    before: Option<&Value>,
-    after: Option<&Value>,
-    path: &mut Vec<PathPart>,
-    forward: &mut Vec<Patch>,
-    backward: &mut Vec<Patch>,
-) {
-    if object_is(before, after) {
-        return;
-    }
-    match (before, after) {
-        (Some(Value::Array(b)), Some(Value::Array(a))) => {
-            let identity_order_changed = b.len() == a.len()
-                && b.iter().zip(a).any(
-                    |(x, y)| matches!((record_id(x), record_id(y)), (Some(i), Some(j)) if i != j),
-                );
-            if b.len() != a.len() || identity_order_changed {
-                forward.push(Patch {
-                    path: path.clone(),
-                    exists: true,
-                    value: clone_patch_value(after),
-                });
-                backward.push(Patch {
-                    path: path.clone(),
-                    exists: true,
-                    value: clone_patch_value(before),
-                });
-                return;
-            }
-            for (i, (x, y)) in b.iter().zip(a).enumerate() {
-                path.push(PathPart::Index(i as f64));
-                diff_into(Some(x), Some(y), path, forward, backward);
-                path.pop();
-            }
-        }
-        (Some(Value::Object(b)), Some(Value::Object(a))) => {
-            let mut keys: Vec<&JsString> = b
-                .keys()
-                .chain(a.keys().filter(|k| b.get_key(k).is_none()))
-                .collect();
-            keys.sort();
-            for key in keys {
-                let (x, y) = (b.get_key(key), a.get_key(key));
-                path.push(PathPart::Key(key.clone()));
-                match (x, y) {
-                    (Some(x), Some(y)) => diff_into(Some(x), Some(y), path, forward, backward),
-                    _ => {
-                        forward.push(match y {
-                            Some(y) => Patch::set(path.clone(), y.json_normalized()),
-                            None => Patch::delete(path.clone()),
-                        });
-                        backward.push(match x {
-                            Some(x) => Patch::set(path.clone(), x.json_normalized()),
-                            None => Patch::delete(path.clone()),
-                        });
-                    }
-                }
-                path.pop();
-            }
-        }
-        _ => {
-            forward.push(Patch {
-                path: path.clone(),
-                exists: true,
-                value: clone_patch_value(after),
-            });
-            backward.push(Patch {
-                path: path.clone(),
-                exists: true,
-                value: clone_patch_value(before),
-            });
-        }
-    }
-}
-
-/// `isPatchList(value, maxBytes)`: a non-empty array of `{path, exists}`
-/// objects whose path parts are strings or non-negative integers, with at most
-/// `max_bytes` UTF-16 code units of `JSON.stringify(value ?? null)` summed
-/// over the patches that set a value.
-pub fn is_patch_list(value: &Value, max_bytes: usize) -> bool {
-    let Some(items) = value.as_array() else {
-        return false;
-    };
-    if items.is_empty() {
-        return false;
-    }
-    let mut bytes = 0usize;
-    for item in items {
-        let Some(map) = item.as_object() else {
-            return false;
-        };
-        let Some(path) = map.get("path").and_then(Value::as_array) else {
-            return false;
-        };
-        let Some(exists) = map.get("exists").and_then(Value::as_bool) else {
-            return false;
-        };
-        // Number.isInteger(part) && part >= 0 (no upper bound; -0 passes).
-        let parts_ok = path.iter().all(|part| match part {
-            Value::String(_) => true,
-            Value::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 0.0,
-            _ => false,
-        });
-        if !parts_ok {
-            return false;
-        }
-        if exists {
-            // Key order does not change the length, so the canonical text counts.
-            let text = map
-                .get("value")
-                .map_or_else(|| "null".to_owned(), json::to_canonical_string);
-            bytes += JsString::from(text).utf16_len();
-            if bytes > max_bytes {
-                return false;
-            }
-        }
-    }
-    true
 }

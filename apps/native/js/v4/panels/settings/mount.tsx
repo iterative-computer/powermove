@@ -128,7 +128,11 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     await dispose();
   };
   mounted.show = async (target?: string) => {
-    model.show(settingsSection(target));
+    // `extension:<id>`: that extension's page (the Store's clash message
+    // leads to its History).
+    const extension = target?.startsWith("extension:") ? target.slice("extension:".length) : undefined;
+    if (extension) model.openExtension(extension);
+    else model.show(settingsSection(target));
     await r.flush();
   };
   // The window's sidebar and search field are AppKit's: they act on the

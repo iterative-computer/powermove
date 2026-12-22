@@ -399,6 +399,7 @@ fn project_state_from_document(
         let l = node_json(Some(layer_node));
         let mut item = json!({"index":index,"id":l["id"],"name":l["name"],"type":l["type"],"from":l["from"],"duration":l["dur"],"visible":l["on"],"locked":l["lock"],"parent":l["parent"],"group":l["group"].as_str(),"blend":l["blend"],"motionBlur":l["mblur"],"color":l["color"]});
         if let Some(label) = l.get("labelColor") { item["labelColor"] = label.clone(); }
+        if let Some(controls) = l.get("smartControls") { item["smartControls"] = controls.clone(); }
         // Its transitions, so an agent can see what set_transition made
         // (type, dur, pairing); they were nowhere in the state (w188).
         for (edge, key) in [("in", "transitionIn"), ("out", "transitionOut")] {
@@ -557,7 +558,6 @@ fn project_state_from_document(
         "selection": selection,
         "layers": page,
         "parameters": if index_only { json!({}) } else { comp_node.get("params").map_or_else(|| json!({}), |n| node_json(Some(n))) },
-        "markers": if index_only { json!([]) } else { comp_node.get("markers").map_or_else(|| json!([]), |n| node_json(Some(n))) },
         "availableOperations": crate::commands::OPERATIONS,
         "availableCapabilities": null,
         "pagination": {
@@ -572,6 +572,13 @@ fn project_state_from_document(
             "note": "This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."
         }
     });
+    // Comments the person left, said only when there are some.
+    if let Some(counts) = crate::comments::counts(root) {
+        state["comments"] = counts;
+    }
+    if a["comments"] == true {
+        state["commentThreads"] = json!(crate::comments::list(root));
+    }
     // The master bus chain, when there is one.
     if let Some(chain_node) = comp_node.get("audioFx") {
         let chain = node_json(Some(chain_node));
@@ -643,6 +650,7 @@ pub(crate) fn timeline_from_snapshot(
         };
         let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":[],"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
         if let Some(label) = l.get("labelColor") { v["labelColor"] = label.clone(); }
+        if let Some(controls) = l.get("smartControls") { v["smartControls"] = controls.clone(); }
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, queries: &mut Option<pm_kernel::queries::QueryContext>| -> Result<f64> {
                 let channel = &l["d"][key];
@@ -730,6 +738,7 @@ pub fn timeline_data(
         };
         let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":[],"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
         if let Some(label) = l.get("labelColor") { v["labelColor"] = label.clone(); }
+        if let Some(controls) = l.get("smartControls") { v["smartControls"] = controls.clone(); }
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, mirror: &mut DocumentStore| -> Result<f64> {
                 let channel = &l["d"][key];

@@ -113,8 +113,8 @@ pub fn apply(curve: [f32; 3], c: f64) -> f64 {
 }
 
 /// Today's measured weight, the data the gates hold the Canvas2D weight
-/// to: v1.2.0's Helvetica "l" stem coverage widths,
-/// `tools/visual-parity/text-weight-probe.mjs` (2026-11-11):
+/// to: v1.2.0's Helvetica "l" stem coverage widths
+/// (2026-11-11):
 /// `(weight, white paint on black, device px, width)`.
 pub const CANVAS2D_STEMS: &[(u32, bool, f64, f64)] = &[
     (400, true, 12.0, 1.306),

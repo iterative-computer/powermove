@@ -1,6 +1,6 @@
 //! S070–S072/S083–S086. Sources: v1.2.0 main/cloud/auth.ts,
 //! shared/compatible-provider.ts, renderer/cloud/SignInSheet.svelte.
-use super::{Flight, Ticket};
+use super::Ticket;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -23,7 +23,6 @@ impl std::fmt::Debug for Secret {
 }
 
 pub const BROWSER_EXPIRY_MS: u64 = 600_000;
-pub const RESEND_AFTER_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -141,7 +140,8 @@ impl BrowserAuth {
         });
         Some(url)
     }
-    pub fn has_pending(&self) -> bool {
+    #[cfg(test)]
+    fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
     pub fn cancel(&mut self) {
@@ -190,251 +190,11 @@ impl BrowserAuth {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SignInStep {
-    Start,
-    Browser,
-    Code,
-    Handle,
-    Complete,
-    Closed,
-}
-#[derive(Debug)]
-pub struct SignIn {
-    pub step: SignInStep,
-    pub error_code: Option<String>,
-    resend_at: u64,
-    flight: Flight,
-}
-impl SignIn {
-    pub fn new(account: Option<&Account>) -> Self {
-        Self {
-            step: match account {
-                Some(a) if a.handle.is_none() => SignInStep::Handle,
-                Some(_) => SignInStep::Complete,
-                None => SignInStep::Start,
-            },
-            error_code: None,
-            resend_at: 0,
-            flight: Flight::default(),
-        }
-    }
-    pub fn begin(&mut self, step: SignInStep) -> Option<Ticket> {
-        if matches!(self.step, SignInStep::Closed | SignInStep::Complete)
-            || self.flight.current().is_some()
-        {
-            return None;
-        }
-        if step == SignInStep::Browser {
-            self.step = step;
-        }
-        self.error_code = None;
-        Some(self.flight.start())
-    }
-    pub fn sent(&mut self, ticket: Ticket, now: u64, result: Result<(), String>) -> bool {
-        if !self.flight.finish(ticket) {
-            return false;
-        }
-        match result {
-            Ok(()) => {
-                self.step = SignInStep::Code;
-                self.resend_at = now.saturating_add(RESEND_AFTER_MS);
-            }
-            Err(code) => self.error_code = Some(code),
-        }
-        true
-    }
-    pub fn resend_ready(&self, now: u64) -> bool {
-        self.step == SignInStep::Code && now >= self.resend_at && self.flight.current().is_none()
-    }
-    pub fn arrived(&mut self, ticket: Ticket, account: Result<Account, String>) -> bool {
-        if !self.flight.finish(ticket) {
-            return false;
-        }
-        match account {
-            Ok(a) => {
-                self.step = if a.handle.is_some() {
-                    SignInStep::Complete
-                } else {
-                    SignInStep::Handle
-                }
-            }
-            Err(code) => self.error_code = Some(code),
-        }
-        true
-    }
-    pub fn back(&mut self) {
-        self.flight.cancel();
-        self.step = SignInStep::Start;
-        self.error_code = None;
-    }
-    pub fn close(&mut self) {
-        self.flight.cancel();
-        self.step = SignInStep::Closed;
-    }
-}
 pub fn valid_handle(s: &str) -> bool {
     (2..=39).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-pub fn otp(raw: &str) -> String {
-    raw.chars().filter(char::is_ascii_digit).take(6).collect()
-}
-
-/// Exact shared providerUrl normalization; plaintext HTTP is local-only.
-pub fn provider_url(raw: &str) -> Option<String> {
-    let text = raw.trim();
-    let lower = text.to_ascii_lowercase();
-    let bare_local = ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
-        lower
-            .strip_prefix(host)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
-    });
-    // Owner's c7f46a main reference accepts copied bare server addresses.
-    let qualified = if text.contains("://") {
-        text.to_owned()
-    } else if bare_local {
-        format!("http://{text}")
-    } else {
-        format!("https://{text}")
-    };
-    let mut url = Url::parse(&qualified).ok()?;
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if url.host_str().is_none()
-        || !(url.scheme() == "https" || local && url.scheme() == "http")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return None;
-    }
-    let path = url
-        .path()
-        .trim_end_matches('/')
-        .strip_suffix("/chat/completions")
-        .unwrap_or(url.path().trim_end_matches('/'))
-        .to_owned();
-    url.set_path(if path.is_empty() { "/v1" } else { &path });
-    Some(url.as_str().trim_end_matches('/').into())
-}
-
-/// Worker-owned prepared configuration. A saved key is reusable only for the
-/// exact normalized endpoint; blank input must not forward it to another host.
-#[derive(Debug)]
-pub struct ProviderInput {
-    pub base_url: String,
-    pub model: String,
-    pub vision: bool,
-    pub key: Option<Secret>,
-}
-#[derive(Debug)]
-pub enum KeyEdit {
-    KeepSaved,
-    Replace(Secret),
-    Remove,
-}
-impl ProviderInput {
-    /// S071 distinguishes an untouched Saved placeholder from explicitly
-    /// clearing the field. Endpoint changes cannot reuse another endpoint's key.
-    pub fn with_key_edit(
-        base_url: &str,
-        model: &str,
-        vision: bool,
-        edit: KeyEdit,
-        saved: Option<(&str, &str)>,
-    ) -> Option<Self> {
-        match edit {
-            KeyEdit::KeepSaved => Self::prepare(base_url, model, vision, "", saved),
-            KeyEdit::Replace(key) => Self::prepare(base_url, model, vision, key.expose(), None),
-            KeyEdit::Remove => Self::prepare(base_url, model, vision, "", None),
-        }
-    }
-    pub fn prepare(
-        base_url: &str,
-        model: &str,
-        vision: bool,
-        entered: &str,
-        saved: Option<(&str, &str)>,
-    ) -> Option<Self> {
-        if base_url.encode_utf16().count() > 2000
-            || model.encode_utf16().count() > 200
-            || entered.encode_utf16().count() > 8192
-            || model.trim().is_empty()
-        {
-            return None;
-        }
-        let base_url = provider_url(base_url)?;
-        let key = if !entered.trim().is_empty() {
-            Some(Secret(entered.trim().into()))
-        } else {
-            saved
-                .filter(|(url, _)| provider_url(url).as_ref() == Some(&base_url))
-                .map(|(_, key)| Secret(key.into()))
-        };
-        Some(Self {
-            base_url,
-            model: model.trim().into(),
-            vision,
-            key,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompatibleConfig {
-    pub base_url: String,
-    pub model: String,
-    pub vision: bool,
-    pub has_key: bool,
-}
-#[derive(Debug, Default)]
-pub struct CompatibleConnection {
-    pub active: Option<CompatibleConfig>,
-    pub fields: Option<CompatibleConfig>,
-    pub error: Option<crate::ServiceErrorCode>,
-    pub edited: bool,
-    flight: Flight,
-}
-impl CompatibleConnection {
-    pub fn edit(&mut self, fields: CompatibleConfig) -> bool {
-        if self.flight.current().is_some() {
-            return false;
-        }
-        self.fields = Some(fields);
-        self.edited = true;
-        true
-    }
-    pub fn test(&mut self) -> Option<Ticket> {
-        if self.flight.current().is_some() {
-            return None;
-        }
-        self.error = None;
-        Some(self.flight.start())
-    }
-    /// A failed test retains the previous working connection and entered fields.
-    pub fn receive(&mut self, ticket: Ticket, result: crate::Result<CompatibleConfig>) -> bool {
-        if !self.flight.finish(ticket) {
-            return false;
-        }
-        match result {
-            Ok(config) => {
-                self.fields = Some(config.clone());
-                self.active = Some(config);
-                self.edited = false;
-            }
-            Err(error) => self.error = Some(error.code),
-        }
-        true
-    }
-    /// Disconnect is reconnectable: fields/key facts remain. Keychain removal
-    /// happens only through an explicit KeyEdit::Remove and successful test.
-    pub fn disconnected(&mut self) {
-        self.flight.cancel();
-        self.active = None;
-    }
 }
 
 /// A runtime session payload, accessible only to the worker credential adapter.
@@ -570,6 +330,7 @@ impl CloudWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ticket::Flight;
     fn auth() -> (BrowserAuth, Url) {
         let mut auth = BrowserAuth::default();
         let url = auth
@@ -650,78 +411,20 @@ mod tests {
         assert!(!a.has_pending());
     }
     #[test]
-    fn sheet_cooldown_resume_and_stale_results() {
-        let mut s = SignIn::new(None);
-        let t = s.begin(SignInStep::Code).unwrap();
-        assert!(s.begin(SignInStep::Code).is_none());
-        assert!(s.sent(t, 10, Ok(())));
-        assert!(!s.resend_ready(30_009));
-        assert!(s.resend_ready(30_010));
-        let t = s.begin(SignInStep::Handle).unwrap();
-        s.back();
-        assert!(!s.arrived(t, Err("offline".into())));
-        let a = Account {
-            email: "test@example.com".into(),
-            handle: None,
-            image: None,
-            remember_installs: false,
-        };
-        assert_eq!(SignIn::new(Some(&a)).step, SignInStep::Handle);
-        assert_eq!(a.identity(), "test");
-        let t = s.begin(SignInStep::Code).unwrap();
-        s.close();
-        assert!(!s.sent(t, 0, Ok(())));
-    }
-    #[test]
-    fn handle_and_code_follow_tag_grammar() {
+    fn handle_and_identity_follow_tag_grammar() {
         for s in ["ab", "a-", "12"] {
             assert!(valid_handle(s));
         }
         for s in ["a", "Ab", "-ab", "a_b", "éx"] {
             assert!(!valid_handle(s));
         }
-        assert_eq!(otp("x1 23-4567９"), "123456");
-    }
-    #[test]
-    fn provider_normalization_and_secret_isolation() {
-        assert_eq!(
-            provider_url("https://example.com/chat/completions/"),
-            Some("https://example.com/v1".into())
-        );
-        assert_eq!(
-            provider_url("http://[::1]:11434/prefix/v1/"),
-            Some("http://[::1]:11434/prefix/v1".into())
-        );
-        for raw in [
-            "http://example.com/v1",
-            "https://user@example.com",
-            "https://example.com/?a=b",
-            "file:///tmp/x",
-        ] {
-            assert!(provider_url(raw).is_none());
-        }
-        let a = ProviderInput::prepare(
-            "https://example.com/",
-            " m ",
-            true,
-            "",
-            Some(("https://example.com/v1", "saved")),
-        )
-        .unwrap();
-        assert_eq!(a.key.unwrap().expose(), "saved");
-        assert!(
-            ProviderInput::prepare(
-                "https://other.example",
-                "m",
-                false,
-                "",
-                Some(("https://example.com", "saved"))
-            )
-            .unwrap()
-            .key
-            .is_none()
-        );
-        assert!(ProviderInput::prepare("https://example.com", " ", false, "", None).is_none());
+        let a = Account {
+            email: "test@example.com".into(),
+            handle: None,
+            image: None,
+            remember_installs: false,
+        };
+        assert_eq!(a.identity(), "test");
     }
     #[derive(Default)]
     struct Host {
@@ -842,53 +545,6 @@ mod tests {
             .is_ok()
         );
         assert_eq!(host.calls, vec!["claim", "refresh"]);
-    }
-    #[test]
-    fn compatible_failed_test_keeps_previous_connection_and_explicit_clear_removes_key() {
-        let old = CompatibleConfig {
-            base_url: "https://example.com/v1".into(),
-            model: "old".into(),
-            vision: false,
-            has_key: true,
-        };
-        let mut c = CompatibleConnection {
-            active: Some(old.clone()),
-            fields: Some(old.clone()),
-            ..CompatibleConnection::default()
-        };
-        let mut fields = old.clone();
-        fields.model = "new".into();
-        assert!(c.edit(fields.clone()));
-        assert_eq!(c.active, Some(old.clone()));
-        let t = c.test().unwrap();
-        assert!(!c.edit(old.clone()));
-        c.receive(
-            t,
-            Err(crate::ServiceError::message(
-                crate::ServiceErrorCode::Offline,
-                "fixture offline",
-            )),
-        );
-        assert_eq!(c.active, Some(old));
-        assert_eq!(c.fields, Some(fields.clone()));
-        let t = c.test().unwrap();
-        c.receive(t, Ok(fields.clone()));
-        assert_eq!(c.active, Some(fields.clone()));
-        c.disconnected();
-        assert!(c.active.is_none());
-        assert_eq!(c.fields, Some(fields));
-        assert!(
-            ProviderInput::with_key_edit(
-                "https://example.com",
-                "m",
-                false,
-                KeyEdit::Remove,
-                Some(("https://example.com", "saved"))
-            )
-            .unwrap()
-            .key
-            .is_none()
-        );
     }
     #[test]
     fn closed_sheet_never_exchanges_browser_return() {

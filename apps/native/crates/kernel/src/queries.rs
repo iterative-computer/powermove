@@ -41,8 +41,10 @@ use std::collections::{HashMap, HashSet};
 use pm_eval::{
     bounds::NoHost,
     node,
+    parenting::ParentSpace,
     space3d::{Mat4, multiply, translation},
 };
+use pm_eval::query3d::ModelAsset;
 use pm_model::consistency::ConsistencyHash;
 use pm_model::json::{self, to_canonical_string};
 use pm_model::{Document, Map, Node, Op, Value};
@@ -137,7 +139,7 @@ pub struct ViewportQueries<'a, 'd> {
     time: f64,
     indices: HashMap<&'d str, usize>,
     locked: Option<HashSet<&'d str>>,
-    group_spaces: HashMap<Vec<*const Node>, Mat4>,
+    group_spaces: HashMap<(Vec<*const Node>, Option<ParentSpace>), Mat4>,
     host_queries: Option<QueryContext>,
 }
 
@@ -196,8 +198,9 @@ impl<'a, 'd> ViewportQueries<'a, 'd> {
             ));
         }
         // Without a transform parent the full parent matrix depends only on
-        // the actual group chain. Key by the whole chain to preserve cycles
-        // and duplicate-id behavior in the evaluator's group walk.
+        // the actual group chain and the units the layer recorded for it. Key
+        // by the whole chain to preserve cycles and duplicate-id behavior in
+        // the evaluator's group walk.
         let groups: Vec<_> = self
             .scope
             .group_ancestors(layer)
@@ -205,7 +208,8 @@ impl<'a, 'd> ViewportQueries<'a, 'd> {
             .into_iter()
             .map(std::ptr::from_ref)
             .collect();
-        let parent = match self.group_spaces.entry(groups) {
+        let key = (groups, ParentSpace::of_group(layer));
+        let parent = match self.group_spaces.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 *entry.insert(self.scope.parent3d(layer, t, None).ok()?)
@@ -282,6 +286,15 @@ fn viewport_locks(layers: &[Node]) -> HashSet<&str> {
             groups.locked(layer, id).then_some(id)
         })
         .collect()
+}
+
+/// The box an imported model's import recorded for asset `id`: its least and
+/// greatest corner.
+pub(crate) fn model_box(root: &Node, id: &str) -> Option<([f64; 3], [f64; 3])> {
+    use pm_scene3d::geometry::{AssetGeometry, RetainedAssets};
+    let record = pm_scene3d::from_model(&root.get("assets")?.get(id)?.to_value()).ok()?;
+    let b = RetainedAssets.bounds(id, &record, 0.).ok()?;
+    Some((b.min, b.max))
 }
 
 /// The synchronous query facade. See the module documentation.
@@ -374,20 +387,6 @@ impl QueryContext {
         self.root()
             .map(|root| model::list_layers(root, comp_id))
             .unwrap_or_default()
-    }
-
-    /// Several channels of one layer at composition time `t` (seconds).
-    pub fn values(
-        &mut self,
-        comp_id: Option<&str>,
-        layer_id: &str,
-        channels: &[&str],
-        t: f64,
-    ) -> Vec<Result<Value, QueryError>> {
-        channels
-            .iter()
-            .map(|c| self.evaluate(comp_id, layer_id, c, t))
-            .collect()
     }
 
     fn resolve(
@@ -711,6 +710,34 @@ impl QueryContext {
         t: f64,
     ) -> Result<Option<Bounds>, QueryError> {
         bounds_of(self.layer_query("bounds", comp_id, layer_id, t, &[])?)
+    }
+
+    /// [`Self::bounds`], with imported models not loaded here standing in as
+    /// the boxes their imports recorded.
+    pub fn bounds_with_boxes(
+        &mut self,
+        comp_id: Option<&str>,
+        layer_id: &str,
+        t: f64,
+    ) -> Result<Option<Bounds>, QueryError> {
+        let ids = match self.bounds(comp_id, layer_id, t) {
+            Err(QueryError::NeedsModels(ids)) => ids,
+            answer => return answer,
+        };
+        let root = self.root().cloned();
+        for id in &ids {
+            let asset = root
+                .as_ref()
+                .and_then(|root| model_box(root, id))
+                .map_or(ModelAsset::Missing, |(a, b)| ModelAsset::boxed(a, b));
+            self.engine.stand_in_model(id, Some(asset));
+        }
+        let answer = self.bounds(comp_id, layer_id, t);
+        // Other questions need the model itself.
+        for id in &ids {
+            self.engine.stand_in_model(id, None);
+        }
+        answer
     }
 
     /// Bounds of a group layer including its members.

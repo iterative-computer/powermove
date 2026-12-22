@@ -45,54 +45,6 @@ impl Controller {
         self.viewer.as_ref().is_some_and(|v| v.desired_playing())
     }
 }
-/// Compatibility formatting retained by the native geometry checks.
-#[cfg(test)]
-const CHANNELS: [&str; 3] = ["opacity", "position.x", "position.y"];
-
-/// Title Case label without its unit (units belong to values).
-#[cfg(test)]
-pub fn channel_label(channel: &str) -> &'static str {
-    match channel {
-        "opacity" => "Opacity",
-        "position.x" => "Position X",
-        "position.y" => "Position Y",
-        _ => "Value",
-    }
-}
-
-/// Value with its unit at the property's display precision: percentages to
-/// one decimal, pixels to two, trailing zeros trimmed (`100 %`, `12.5 px`).
-#[cfg(test)]
-pub fn display_value(channel: &str, value: f64) -> String {
-    let (decimals, unit) = match channel {
-        "opacity" => (1, "%"),
-        _ => (2, "px"),
-    };
-    let mut text = format!("{value:.decimals$}");
-    if text.contains('.') {
-        text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
-    }
-    if text == "-0" {
-        text = "0".into();
-    }
-    format!("{text} {unit}")
-}
-
-/// Zoom as a whole percentage (`54 %`).
-#[cfg(test)]
-pub fn percent(zoom: f64) -> String {
-    format!("{} %", (zoom * 100.).round() as i64)
-}
-
-/// The zoom pop-up title: `Fit (54 %)` or `100 %`.
-#[cfg(test)]
-pub fn zoom_title(zoom: Option<f64>, fit: f64) -> String {
-    match zoom {
-        None => format!("Fit ({})", percent(fit)),
-        Some(z) => percent(z),
-    }
-}
-
 /// Fit scale for the body below the viewer bar (the shell's header): the
 /// image is centred there with `margin` on every side.
 pub fn fit_scale(body_w: f32, body_h: f32, comp: [f64; 2], margin: f32) -> f64 {
@@ -107,21 +59,6 @@ pub fn cover_scale(body_w: f32, body_h: f32, comp: [f64; 2]) -> f64 {
     let w = body_w.max(1.) as f64 / comp[0].max(1.);
     let h = body_h.max(1.) as f64 / comp[1].max(1.);
     w.max(h).max(0.01)
-}
-
-/// Display name of a layer kind (`Video`, `Text`, …).
-#[cfg(test)]
-pub fn kind_name(kind: &str) -> String {
-    match kind {
-        "precomp" => "Composition".into(),
-        "" => "Layer".into(),
-        k => {
-            let mut c = k.chars();
-            c.next()
-                .map(|f| f.to_uppercase().chain(c).collect())
-                .unwrap_or_default()
-        }
-    }
 }
 
 /// The comp frame gets a separator outline when its background is
@@ -239,8 +176,8 @@ pub fn status_line(dirty: bool, saved_path: bool, layers: usize, keyframes: usiz
 mod tests {
     // Not `super::*`: gpui's `test` attribute macro would shadow `#[test]`.
     use super::{
-        CHANNELS, channel_label, display_value, file_count, fit_scale, folder_access_prompt,
-        kind_name, needs_frame_outline, offline_summary, parse_background, status_line, zoom_title,
+        file_count, fit_scale, folder_access_prompt, needs_frame_outline, offline_summary,
+        parse_background, status_line,
     };
 
     #[test]
@@ -255,33 +192,13 @@ mod tests {
         );
     }
     #[test]
-    fn values_carry_units_at_display_precision() {
-        assert_eq!(display_value("opacity", 100.), "100 %");
-        assert_eq!(display_value("opacity", 50.26), "50.3 %");
-        assert_eq!(display_value("position.x", 0.), "0 px");
-        assert_eq!(display_value("position.x", -0.001), "0 px");
-        assert_eq!(display_value("position.y", 12.5), "12.5 px");
-        assert_eq!(display_value("position.y", -3.456), "-3.46 px");
-        assert_eq!(channel_label("opacity"), "Opacity");
-        assert!(CHANNELS.iter().all(|c| !channel_label(c).contains('%')));
-    }
-
-    #[test]
-    fn zoom_titles_and_fit_keep_the_image_clear_of_the_bar() {
-        assert_eq!(zoom_title(None, 0.5414), "Fit (54 %)");
-        assert_eq!(zoom_title(Some(1.), 0.5), "100 %");
+    fn fit_keeps_the_image_clear_of_the_bar() {
         // 1000×600 body below the bar, 12 pt margin, 1920×1080 comp.
         let fit = fit_scale(1000., 600., [1920., 1080.], 12.);
         let image_h = 1080. * fit;
         let top = (600. - image_h) / 2.;
         assert!(top >= 12. - 1e-9, "image top {top} touches the viewer bar");
         assert!(1920. * fit <= 1000. - 24. + 1e-9);
-    }
-
-    #[test]
-    fn kind_names_read_as_words() {
-        assert_eq!(kind_name("video"), "Video");
-        assert_eq!(kind_name("precomp"), "Composition");
     }
 
     #[test]

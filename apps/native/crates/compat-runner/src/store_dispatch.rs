@@ -69,6 +69,63 @@ impl KernelStoreDispatch {
             })
             .map_err(Error::Host)
     }
+    /// The kernel's copy of a definition, checked per kind, its id in this
+    /// extension's namespace. Kinds whose facade sends no id get one: a
+    /// binding is its chord and command, as the realm names it; a palette
+    /// provider, a menu contribution and the import defaults are one each.
+    fn definition(&self, registry: &str, token: &str, value: &Value) -> Result<Value> {
+        let schema = |ok: bool| ok.then_some(()).ok_or(Error::Invalid("Store definition schema"));
+        let mut definition = match registry {
+            "commands" => {
+                command(value)?;
+                value.clone()
+            }
+            "keybindings" => {
+                let object = value.as_object().ok_or(Error::Invalid("Store keybinding"))?;
+                schema(object.keys().all(|key| {
+                    ["key", "command", "args", "priority", "inFields", "repeat", "looseModifiers"]
+                        .contains(&key.as_str())
+                }))?;
+                let key = chord(text(value, "key", 128)?)
+                    .ok_or(Error::Invalid("Store keybinding key"))?;
+                let command = self.qualify(text(value, "command", 128)?);
+                schema(value.get("args").is_none_or(Value::is_array))?;
+                schema(value.get("priority").is_none_or(|p| p.as_i64().is_some_and(|p| p.abs() <= 1000)))?;
+                let flag = |name: &str| value.get(name).is_some_and(|v| v == true);
+                json!({"id": format!("{key}::{command}"), "key": key, "chord": key,
+                    "command": command, "args": value.get("args").cloned().unwrap_or(json!([])),
+                    "priority": value.get("priority").and_then(Value::as_i64).unwrap_or(0),
+                    "inFields": flag("inFields"), "repeat": flag("repeat"),
+                    "looseModifiers": flag("looseModifiers")})
+            }
+            "palette" => {
+                schema(value.as_object().is_some_and(|o| o.len() == 1) && handle(&value["provider"]))?;
+                json!({"id": format!("palette.{token}"), "provider": value["provider"]})
+            }
+            "menus" => {
+                schema(value.as_object().is_some_and(|o| o.len() == 2) && handle(&value["items"]))?;
+                let location = text(value, "location", 128)?;
+                json!({"id": format!("menu.{token}"), "location": location, "items": value["items"]})
+            }
+            "services" => {
+                let unit = |axis: &str| {
+                    value["anchor"][axis]
+                        .as_f64()
+                        .filter(|v| (0.0..=1.0).contains(v))
+                        .ok_or(Error::Invalid("Import anchor x and y must be numbers between 0 and 1"))
+                };
+                json!({"id": "media.importDefaults",
+                    "anchor": {"x": unit("x")?, "y": unit("y")?}})
+            }
+            _ => {
+                text(value, "id", 128)?;
+                value.clone()
+            }
+        };
+        let id = self.qualify(definition["id"].as_str().unwrap());
+        definition["id"] = json!(id);
+        Ok(definition)
+    }
     fn check(&self, session: &StoreSession) -> Result<()> {
         if session.data_store != self.session.data_store
             || session.release != self.session.release
@@ -86,7 +143,8 @@ fn text<'a>(value: &'a Value, key: &str, max: usize) -> Result<&'a str> {
         .ok_or(Error::Invalid("Store registration string"))
 }
 /// Native registry of a Store contribution kind. Each is declarative data; the
-/// callbacks a definition names stay handles into the confined helper.
+/// callbacks a definition names stay handles into the confined helper. Every
+/// kind the frozen facade registers has one (`every_facade_kind_has_a_backend`).
 fn registry(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "commands" => "commands",
@@ -96,8 +154,82 @@ fn registry(kind: &str) -> Option<&'static str> {
         "panels" => "panels",
         "theme" => "themes",
         "status" => "status",
+        "keybindings" => "keybindings",
+        "palette" => "palette",
+        "menus" => "menus",
+        "media-defaults" => "services",
         _ => return None,
     })
+}
+/// A chord in the realm's canonical form (`cmd+ctrl+alt+shift+key`), as the
+/// compat kernel's `normalizeChord` writes it; `None` for no key.
+fn chord(input: &str) -> Option<String> {
+    if input.trim().is_empty() && input != " " {
+        return None;
+    }
+    let mut tokens: Vec<String> = input
+        .split('+')
+        .map(|token| if token == " " { "space".into() } else { token.trim().to_owned() })
+        .collect();
+    let mut plus = false;
+    while tokens.len() > 1 && tokens.last().is_some_and(String::is_empty) {
+        tokens.pop();
+        plus = true;
+    }
+    if tokens.len() == 1 && tokens[0].is_empty() {
+        plus = true;
+    }
+    let modifier = |token: &str| match token.to_lowercase().as_str() {
+        "cmd" | "command" | "meta" | "super" | "win" | "⌘" => Some(0),
+        "ctrl" | "control" | "^" | "⌃" => Some(1),
+        "alt" | "option" | "opt" | "⌥" => Some(2),
+        "shift" | "⇧" => Some(3),
+        _ => None,
+    };
+    let (mut mods, mut key) = ([false; 4], String::new());
+    let last = tokens.len().saturating_sub(1);
+    for (i, token) in tokens.iter().enumerate() {
+        if token.is_empty() {
+            continue;
+        }
+        match modifier(token) {
+            Some(at) if i < last || plus => mods[at] = true,
+            _ => {
+                let lower = token.to_lowercase();
+                key = match lower.as_str() {
+                    " " | "spacebar" | "space" => "space",
+                    "esc" | "escape" => "escape",
+                    "return" | "enter" => "enter",
+                    "del" => "delete",
+                    "arrowup" => "up",
+                    "arrowdown" => "down",
+                    "arrowleft" => "left",
+                    "arrowright" => "right",
+                    "pgup" => "pageup",
+                    "pgdn" => "pagedown",
+                    "plus" => "+",
+                    "minus" => "-",
+                    "equal" | "equals" => "=",
+                    other => other,
+                }
+                .to_owned();
+            }
+        }
+    }
+    if plus {
+        key = "+".into();
+    }
+    if key.is_empty() {
+        return None;
+    }
+    let mut chord: String = ["cmd+", "ctrl+", "alt+", "shift+"]
+        .iter()
+        .zip(mods)
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect();
+    chord.push_str(&key);
+    Some(chord)
 }
 fn handle(value: &Value) -> bool {
     value.as_u64().is_some_and(|id| id < (1 << 53))
@@ -148,15 +280,10 @@ impl StoreDispatch for KernelStoreDispatch {
                     .ok_or_else(|| {
                         Error::Host("Store registration backend not attached for this kind".into())
                     })?;
-                let token = self.token(args[1].as_str().ok_or(Error::Invalid("Store token"))?)?;
-                let mut definition = args[2].clone();
-                if registry == "commands" {
-                    command(&definition)?;
-                } else {
-                    text(&definition, "id", 128)?;
-                }
-                let id = self.qualify(definition["id"].as_str().unwrap());
-                definition["id"] = json!(id);
+                let raw = args[1].as_str().ok_or(Error::Invalid("Store token"))?;
+                let token = self.token(raw)?;
+                let definition = self.definition(registry, raw, &args[2])?;
+                let id = definition["id"].as_str().unwrap().to_owned();
                 let state = kernel.state();
                 if state
                     .registries
@@ -234,6 +361,34 @@ impl StoreDispatch for KernelStoreDispatch {
                     json!({"callback":{"run":definition["run"],"when":definition.get("when"),"args":&params[1..]}}),
                 )
             }
+            // Its own bindings only: another extension's keys are not its to take.
+            "invoke" if args.len() == 3 && args[0] == "keybindings" && args[1] == "unbind" => {
+                let key = args[2]
+                    .as_array()
+                    .and_then(|params| params.first())
+                    .and_then(Value::as_str)
+                    .and_then(chord)
+                    .ok_or(Error::Invalid("Store keybinding key"))?;
+                let state = kernel.state();
+                let ops: Vec<_> = state
+                    .registries
+                    .get("keybindings")
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| entry.owner == self.owner)
+                    .filter(|entry| {
+                        entry.definition.get("chord").and_then(pm_model::Value::as_str)
+                            == Some(key.as_str())
+                    })
+                    .map(|entry| StateOp::Dispose {
+                        token: entry.token.clone(),
+                    })
+                    .collect();
+                if !ops.is_empty() {
+                    self.apply(kernel, ops)?;
+                }
+                Ok(json!({}))
+            }
             _ => Err(Error::Host("Store operation backend not attached".into())),
         }
     }
@@ -249,4 +404,48 @@ impl StoreDispatch for KernelStoreDispatch {
         }
     }
     fn seal(&self, _: &dyn StoreAuthority, _: &StoreSession, _: &Generation) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kinds the frozen facade registers, read from its source: a new
+    /// kind without a backend would stop every extension that uses it.
+    #[test]
+    fn every_facade_kind_has_a_backend() {
+        let source = include_str!("../../../js/compat/src/frozen/host/store-api.js");
+        let mut kinds = std::collections::BTreeSet::new();
+        for opener in ["registration(", "simpleRegister("] {
+            for (at, _) in source.match_indices(opener) {
+                if let Some(rest) = source[at + opener.len()..].trim_start().strip_prefix('"') {
+                    kinds.insert(&rest[..rest.find('"').unwrap()]);
+                }
+            }
+        }
+        assert!(kinds.len() >= 12 && kinds.contains("keybindings"), "{kinds:?}");
+        for kind in kinds {
+            assert!(
+                kind == "events" || registry(kind).is_some_and(|r| pm_kernel::state::REGISTRIES.contains(&r)),
+                "{kind} has no Store backend"
+            );
+        }
+    }
+
+    #[test]
+    fn chords_take_the_realms_canonical_form() {
+        for (input, chord_) in [
+            ("alt+shift+e", "alt+shift+e"),
+            ("Shift+Option+E", "alt+shift+e"),
+            ("⌘+K", "cmd+k"),
+            ("cmd++", "cmd++"),
+            (" ", "space"),
+            ("ctrl+Esc", "ctrl+escape"),
+            ("shift", "shift"),
+        ] {
+            assert_eq!(chord(input).as_deref(), Some(chord_), "{input}");
+        }
+        assert_eq!(chord(""), None);
+        assert_eq!(chord("cmd+"), Some("cmd++".into()));
+    }
 }

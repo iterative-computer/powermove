@@ -1,7 +1,6 @@
 //! The read-only project file readers against `decodeProjectContainer`
 //! (tests/vectors/container-vectors.json and tests/fixtures/containers, both
-//! written by tests/vectors/generate-container-vectors.ts with the app's own
-//! encoders and decoder).
+//! written with v1's own encoders and decoder).
 
 use std::path::PathBuf;
 

@@ -249,6 +249,7 @@ pub fn select_frame(pts: &[i64], timebase: Rational, rate: Rate, t: Tick) -> Opt
 
 /// The naive rule (last frame with PTS ≤ t), kept for tests that show what
 /// rule 7 fixes on coarse timebases.
+#[cfg(test)]
 pub fn select_frame_naive(pts: &[i64], timebase: Rational, t: Tick) -> Option<usize> {
     let (tn, td) = (timebase.num() as i128, timebase.den() as i128);
     let idx = pts.partition_point(|&p| {
@@ -291,7 +292,8 @@ pub fn grid(pts: &[i64], timebase: Rational, rate: Rate) -> Vec<i64> {
 
 /// The source frame composition frame `n` should show on `grid`: the last
 /// frame whose slot is at or before n (a hole holds the previous frame).
-pub fn expected_frame(grid: &[i64], n: i64) -> Option<usize> {
+#[cfg(test)]
+fn expected_frame(grid: &[i64], n: i64) -> Option<usize> {
     grid.partition_point(|&m| m <= n).checked_sub(1)
 }
 
@@ -308,6 +310,7 @@ pub fn frame_time(pts0: i64, timebase: Rational, rate: Rate, n: i64) -> Tick {
 }
 
 /// Rule 7 checked against [`grid`] for every composition frame of a stream.
+#[cfg(test)]
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectionCheck {
@@ -322,6 +325,7 @@ pub struct SelectionCheck {
 
 /// Every composition frame N must select the source frame on its grid slot
 /// (or hold the previous one across a hole in the source).
+#[cfg(test)]
 pub fn check_selection(pts: &[i64], timebase: Rational, rate: Rate) -> SelectionCheck {
     let g = grid(pts, timebase, rate);
     let Some(&last) = g.last() else {

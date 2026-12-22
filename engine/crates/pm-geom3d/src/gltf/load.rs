@@ -168,33 +168,7 @@ pub(crate) fn js_number(v: &Value) -> f64 {
     }
 }
 
-/// `PropertyBinding.sanitizeNodeName`.
-fn sanitize(name: &str) -> String {
-    name.chars()
-        .filter(|c| !matches!(c, '[' | ']' | '.' | ':' | '/'))
-        .map(|c| if c.is_whitespace() { '_' } else { c })
-        .collect()
-}
-
-/// `parser.createUniqueName`.
-#[derive(Default)]
-struct Names(HashMap<String, u32>);
-
-impl Names {
-    fn unique(&mut self, original: &str) -> String {
-        let s = sanitize(original);
-        match self.0.get_mut(&s) {
-            Some(n) => {
-                *n += 1;
-                format!("{s}_{n}")
-            }
-            None => {
-                self.0.insert(s.clone(), 0);
-                s
-            }
-        }
-    }
-}
+use super::Names;
 
 struct Doc<'a> {
     json: &'a Value,

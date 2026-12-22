@@ -150,10 +150,10 @@ def effect(id_, type_):
     return dict(id=id_, type=type_, on=True, p={})
 
 
-def project(id_, name, dur, layers, assets, markers=()):
+def project(id_, name, dur, layers, assets):
     return dict(id=id_, name=name, compId=id_ + '-main', compName=name, w=W, h=H, fps=30,
                 dur=dur, bg='#000000', layers=layers, assets=assets, comps={},
-                markers=list(markers), work=[0, dur], params={}, revision=1, edits=[],
+                work=[0, dur], params={}, revision=1, edits=[],
                 created=0)
 
 
@@ -219,9 +219,10 @@ def build():
     glow = promo_layers()
     glow[1]['fx'] = [effect('fx-glow', 'softglow.effect')]
     out['glow-title.pmv'] = pack(project('glow-title', 'Glow title', 6, glow, promo_assets), promo_media)
-    out['markers.pmv'] = pack(project('markers', 'Markers', 6, promo_layers(), promo_assets, [
-        dict(id='m-intro', t=0, name='Intro'), dict(id='m-drop', t=2.5, name='Drop'),
-        dict(id='m-outro', t=5, name='Outro')]), promo_media)
+    out['layer-starts.pmv'] = pack(project('layer-starts', 'Layer starts', 6, [
+        text('intro', 'Intro', 'Intro', 0, 2.5), text('drop', 'Drop', 'Drop', 2.5, 2.5),
+        text('outro', 'Outro', 'Outro', 5, 1),
+    ], {}), [])
     out['cards.pmv'] = pack(project('cards', 'Two shots', 6, [
         image('a', 'Shot A', 'dawn', 0, 3), image('b', 'Shot B', 'dusk', 3, 3),
     ], {**still_asset('dawn', 'Dawn.png'), **still_asset('dusk', 'Dusk.png')}),

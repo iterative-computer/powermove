@@ -8,7 +8,7 @@ import type { Env } from './env';
 export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' | 'email_send_ip_day' | 'email_send_global' | 'email_verify_ip' | 'email_verify_addr'
   | 'auth_start_ip' | 'exchange_ip' | 'handle_claim_user' | 'publish_user_hour' | 'publish_user_day'
   | 'human_verify_ip' | 'upload_req_user' | 'missing_req_user' | 'report_ip' | 'report_repo_ip' | 'install_user' | 'admin_write_user'
-  | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip';
+  | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip' | 'objects_ip';
 export interface Rule { scope: Scope; limit: number; windowSeconds: number }
 export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   human_verify_ip: { limit: 30, windowSeconds: 3600 },
@@ -37,6 +37,9 @@ export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   transcribe_user: { limit: 120, windowSeconds: 60 },
   support_ticket_user: { limit: 30, windowSeconds: 3600 },
   support_site_ip: { limit: 60, windowSeconds: 3600 },
+  // A release's objects read costs up to two R2 operations an object. Installs and updates read each release once, and
+  // the CDN answers repeats of a public release, so an address that reads this many an hour is not installing.
+  objects_ip: { limit: 1200, windowSeconds: 3600 },
 };
 
 export function clientIp(c: Context<Env>): string { return c.req.header('cf-connecting-ip') ?? 'unknown'; }

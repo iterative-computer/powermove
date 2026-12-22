@@ -379,7 +379,7 @@ impl std::fmt::Debug for Picture {
     }
 }
 /// Maximum width stored in a retained settled [`Picture`]. Every consumer
-/// (`poster`, `region_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
+/// (`poster`, `comment_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
 /// storing compact 8-bit sRGB instead of the raw full-res `Rgba16Float`
 /// `IOSurface` drops retained memory from 16–66 MB to 2–3.7 MB.
 const PICTURE_MAX_STORED_WIDTH: usize = 1280;
@@ -850,6 +850,29 @@ impl View {
             }
             self.stamp.sequence += 1;
             self.dirty = true;
+        }
+    }
+    /// How the renderer draws this viewer's next picture: a `capture` is the
+    /// export's, and one that moves keeps 3D interactive.
+    fn look(&self, capture: bool, moving: bool) -> render::Look {
+        let camera_motion = !capture && self.camera_rest_at.is_some();
+        render::Look {
+            doc_id: self.stamp.doc_id,
+            studio_preview: if capture {
+                studio::Preview::Final
+            } else if (moving || camera_motion)
+                && matches!(self.studio_preview, studio::Preview::Refine | studio::Preview::Final)
+            {
+                studio::Preview::Live
+            } else {
+                self.studio_preview
+            },
+            studio_view: if capture { Default::default() } else { self.studio_view.clone() },
+            camera_motion,
+            focus_group: self.focus_group.clone().filter(|_| !capture),
+            point_edit_layer: self.point_edit_layer.clone().filter(|_| !capture),
+            mastering: self.mastering,
+            resources: self.resources.clone(),
         }
     }
     fn set_studio_preview(&mut self, preview: studio::Preview) {
@@ -1914,15 +1937,6 @@ impl Viewer {
         })
     }
 
-    pub fn tick_and_status(&self, tick: Option<(f64, f64)>) -> (ViewerStatus, Option<Stamp>) {
-        let mut state = self.shared.state.lock().unwrap();
-        let Some(v) = state.views.get_mut(&self.id) else {
-            return (ViewerStatus::default(), None);
-        };
-        self.apply_tick(v, tick);
-        (v.current_status(), Some(v.stamp))
-    }
-
     fn apply_tick(&self, v: &mut View, tick: Option<(f64, f64)>) {
         if let Some((target, interval)) = tick
             && target.is_finite()
@@ -2014,10 +2028,6 @@ impl EngineService {
     /// A document's raster override answers (`compat::CompatStore`).
     pub fn compat(&self, doc_id: u64) -> Arc<compat::CompatStore> {
         self.compat.document(doc_id)
-    }
-    /// A document closed: its answers go.
-    pub fn forget_compat(&self, doc_id: u64) {
-        self.compat.forget(doc_id);
     }
     /// The renderer's latest cache counters (not OS or allocator footprint).
     pub fn memory_usage(&self) -> memory::CacheUsage {
@@ -2623,10 +2633,7 @@ struct SettleAsk {
     stamp: Stamp,
     scene: Scene,
     spec: FrameSpec,
-    mastering: color::Mastering,
-    resources: Arc<resources::ResourceSnapshot>,
-    focus_group: Option<String>,
-    point_edit_layer: Option<String>,
+    look: render::Look,
 }
 /// The longest lead of a playing frame, in refreshes (50 ms at 120 Hz):
 /// what an edit made while playing waits at most before it is drawn.
@@ -2654,18 +2661,12 @@ struct Work {
     rendered_media: Arc<pm_export::render::MediaPaths>,
     spec: FrameSpec,
     keep_playback_loop: bool,
-    studio_preview: studio::Preview,
-    studio_view: studio::ViewCamera,
-    camera_motion: bool,
-    focus_group: Option<String>,
-    point_edit_layer: Option<String>,
+    look: render::Look,
     layer: Option<metal::MetalLayer>,
     overlays: OverlayGeometry,
     provider: Option<LockedOverlayProvider>,
     capture: bool,
     due: Option<f64>,
-    mastering: color::Mastering,
-    resources: Arc<resources::ResourceSnapshot>,
     input: Option<f64>,
     pipeline: trace::Pipeline,
     audio_host: Option<f64>,
@@ -2732,11 +2733,7 @@ fn request_settle(
     use std::sync::atomic::{AtomicBool, Ordering};
     let (id, stamp) = (ask.id, ask.stamp);
     let spec = ask.spec;
-    engine.focus_group(ask.focus_group.clone());
-    engine.point_edit_layer(ask.point_edit_layer.clone());
-    engine.mastering = ask.mastering;
-    engine.set_resources(ask.resources.clone());
-    engine.use_compat_document(stamp.doc_id);
+    engine.look(&ask.look);
     let cancel = Arc::new(AtomicBool::new(false));
     // Its viewer asked for something newer (a command not even taken yet
     // counts), went away, or the service is stopping.
@@ -3061,8 +3058,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     // tick, picture for the target vsync, unaligned audio start).
     let legacy = std::env::var("PM_ENGINE_PRESENT").as_deref() == Ok("legacy");
     let mut cursor = 0;
-    // Traced viewers: when the last retired frame's present pass left the GPU.
-    let mut gpu_free = 0f64;
     let mut last_was_surface_query = false;
     let (mut rebuilt_at, mut backoff) = (None::<std::time::Instant>, Duration::ZERO);
     // The settled picture being drawn off this thread, if one is.
@@ -3292,13 +3287,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 // A playing frame drawn here (not read from either cache).
                 if t.gpu_ok && !t.cache_hit && t.disk != 2 && f.spec.moment == Moment::Playing {
-                    let cost = (t.completed - t.worker_start) * 1000.;
-                    // The GPU's own work: from the render's submission to the
-                    // present pass (any wait for the frame before is in it).
-                    let gpu = ((t.gpu_start - t.render_submitted) * 1000.).max(0.);
+                    // Its waits are not work: for a drawable (the display's
+                    // pace) and, on the GPU, for the frame before.
+                    let cpu = t.commit - t.worker_start - (t.drawable_acquired - t.drawable_asked);
                     r.auto.record_play(
-                        cost,
-                        gpu,
+                        policy::PlayCost {
+                            cpu_ms: cpu * 1000.,
+                            gpu_ms: t.render_gpu_ms,
+                        },
                         r.content_frame * 1000.,
                         f.spec.scale,
                         t.completed,
@@ -3337,12 +3333,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         "bumps":bumps_snapshot(),"present_requested":t.present_requested,"render_start":t.render_start,"render_submitted":t.render_submitted,"render_cpu_ms":t.render_cpu_ms,"work":serde_json::from_str::<serde_json::Value>(&t.work.to_json()).unwrap_or_default(),"drawable_asked":t.drawable_asked,"drawable_acquired":t.drawable_acquired,
                         "encode_end":t.encode_end,"scheduled":t.scheduled,"gpu_start":t.gpu_start,"gpu_done":t.gpu_done,"callback":t.display_callback,"target":t.target,"requested":t.requested,"predicted":t.predicted,
                         "images_over":t.images_over});
-                    // The render's own GPU time: from when the GPU was free
-                    // for it (its submission, or the frame before leaving
-                    // the GPU: one queue, in order) to the present pass.
-                    let render_gpu_ms = (t.render_submitted > 0. && t.gpu_start > 0.)
-                        .then(|| (t.gpu_start - t.render_submitted.max(gpu_free)) * 1e3);
-                    gpu_free = gpu_free.max(t.gpu_done);
                     let r = runtime.get(&f.id);
                     if let (Some(row), serde_json::Value::Object(more)) = (
                         row.as_object_mut(),
@@ -3351,7 +3341,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             "stand_ins": f.submission.stand_ins, "late_layers": f.late_layers,
                             "source_stand_ins": t.source_stand_ins,
                             "skipped_targets": v.status.skipped_targets, "held_frames": v.status.held_frames,
-                            "render_gpu_ms": render_gpu_ms,
+                            "render_gpu_ms": (t.render_submitted > 0.).then_some(t.render_gpu_ms),
                             "render_size": f.spec.render_size(),
                             "drawable_size": [f.submission.width, f.submission.height],
                             "picture": traced_picture
@@ -4127,10 +4117,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         stamp: v.stamp,
                         scene,
                         spec,
-                        mastering: v.mastering,
-                        resources: v.resources.clone(),
-                        focus_group: v.focus_group.clone(),
-                        point_edit_layer: v.point_edit_layer.clone(),
+                        look: v.look(false, false),
                     });
                 }
             }
@@ -4314,19 +4301,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     settled,
                 },
                 keep_playback_loop,
-                studio_preview: if capture {
-                    studio::Preview::Final
-                } else if (playing || moment == Moment::Scrub || camera_motion)
-                    && matches!(v.studio_preview, studio::Preview::Refine | studio::Preview::Final)
-                {
-                    studio::Preview::Live
-                } else {
-                    v.studio_preview
-                },
-                studio_view: if capture { studio::ViewCamera::Active } else { v.studio_view.clone() },
-                camera_motion: !capture && v.camera_rest_at.is_some(),
-                focus_group: if capture { None } else { v.focus_group.clone() },
-                point_edit_layer: if capture { None } else { v.point_edit_layer.clone() },
+                look: v.look(capture, playing || moment == Moment::Scrub),
                 layer: v.config.layer.clone(),
                 overlays: if v.overlay_time.is_none_or(|t| t == time) {
                     v.overlays.clone()
@@ -4339,8 +4314,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     std::mem::take(&mut v.capture)
                 },
                 due,
-                mastering: v.mastering,
-                resources: v.resources.clone(),
                 input: v.input,
                 pipeline: v.pipeline,
                 audio_host: r
@@ -4460,18 +4433,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             rendered_media,
             spec,
             keep_playback_loop,
-            studio_preview,
-            studio_view,
-            camera_motion,
-            focus_group,
-            point_edit_layer,
+            look,
             layer,
             overlays,
             provider,
             capture,
             due,
-            mastering,
-            resources,
             input,
             pipeline,
             audio_host,
@@ -4501,14 +4468,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 count_work: recorder.is_some(),
                 ..Default::default()
             }));
-            engine.studio_preview(studio_preview);
-            engine.studio_camera(studio_view);
-            engine.camera_motion(camera_motion);
-            engine.focus_group(focus_group.clone());
-            engine.point_edit_layer(point_edit_layer.clone());
-            engine.mastering = mastering;
-            engine.set_resources(resources.clone());
-            engine.use_compat_document(stamp.doc_id);
+            engine.look(&look);
             engine.reuse_scene_setup(&scene, setup_edition);
             let overrides = engine
                 .compat()
@@ -4563,10 +4523,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     stamp,
                     scene: scene.clone(),
                     spec,
-                    mastering,
-                    resources,
-                    focus_group,
-                    point_edit_layer,
+                    look: look.clone(),
                 };
                 let asked = if settling.is_some() {
                     Ok(render::Asked::Busy)
@@ -4711,7 +4668,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 );
                 let was_interrupted = interrupted();
                 let allow_moved = !abandoned
-                    && only_moved(v, stamp, moves, spec.moment, camera_motion, capture);
+                    && only_moved(v, stamp, moves, spec.moment, look.camera_motion, capture);
                 let drag_starved = spec.moment == Moment::Scrub
                     && allow_moved
                     && (drag_commit
@@ -4886,7 +4843,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             stamp,
                             moves,
                             spec,
-                            camera_motion,
+                            camera_motion: look.camera_motion,
                             settled: spec.final_picture(&scene),
                             submission: s,
                             gpu_done: false,
@@ -5262,17 +5219,6 @@ impl Headless {
     /// Submit a preview frame without allocating a CPU pixel readback.
     pub fn preview(&mut self, scene: &Scene, spec: FrameSpec) -> Result<()> {
         self.preview_inner(scene, spec)
-    }
-
-    /// Pump the main-thread font broker while the render thread waits for
-    /// replies, including during a frame's first text layout.
-    pub fn preview_with_pump(
-        &mut self,
-        scene: &Scene,
-        spec: FrameSpec,
-        pump: impl FnMut(),
-    ) -> Result<()> {
-        with_pump(|| self.preview_inner(scene, spec), pump)
     }
 
     /// Keep one render thread for a sequence while the caller pumps its

@@ -31,6 +31,8 @@ const KINDS: [&str; 16] = [
     "tools",
     "slots",
 ];
+/// The apiVersion 4 surface API's contributions.
+const SURFACE_KINDS: [&str; 3] = ["toolbar", "tools", "slots"];
 const PERMISSIONS: [&str; 8] = [
     "network",
     "clipboard",
@@ -160,11 +162,12 @@ pub fn parse(raw: &Value) -> Result<Value, String> {
             return Err(issues.join("\n"));
         }
     };
+    // A whole number as written (`3`, not `3.0`): Store admission reads it as one.
     let api = m
         .get("apiVersion")
-        .and_then(Value::as_f64)
-        .filter(|v| v.fract() == 0. && *v >= 1.)
-        .ok_or("invalid \"apiVersion\"")? as u64;
+        .and_then(Value::as_u64)
+        .filter(|v| *v >= 1)
+        .ok_or("invalid \"apiVersion\"")?;
     if api > API_VERSION {
         return Err(format!(
             "apiVersion {api} is newer than this app ({API_VERSION})"
@@ -176,7 +179,11 @@ pub fn parse(raw: &Value) -> Result<Value, String> {
     let description =
         text("description", DESCRIPTION_CHARS, false).map_err(|_| "invalid \"description\"")?;
     let entry = text("entry", 200, false).map_err(|_| "invalid \"entry\"")?;
-    if entry.as_deref().is_some_and(|e| !safe_entry(e)) {
+    // TSX entries are the apiVersion 4 surface API's.
+    if entry
+        .as_deref()
+        .is_some_and(|e| !safe_entry(e) || (api < 4 && e.ends_with(".tsx")))
+    {
         return Err("invalid \"entry\" path".into());
     }
     if let Some(contributes) = m.get("contributes") {
@@ -186,6 +193,16 @@ pub fn parse(raw: &Value) -> Result<Value, String> {
         });
         if !valid {
             return Err("invalid \"contributes\"".into());
+        }
+        let surface = contributes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|c| c.as_str().filter(|c| SURFACE_KINDS.contains(c)));
+        if let Some(surface) = surface.filter(|_| api < 4) {
+            return Err(format!(
+                "\"contributes\": \"{surface}\" requires apiVersion 4"
+            ));
         }
     }
     let replaces = list("replaces").map_err(|_| "invalid \"replaces\"")?;
@@ -344,6 +361,83 @@ mod tests {
             let mut raw = base();
             raw[key] = value;
             assert_eq!(parse(&raw).unwrap_err(), error);
+        }
+    }
+    /// The cases the Store's publish check decides too
+    /// (packages/registry/test/rules.test.ts reads the same file): the Mac
+    /// takes a release when Store admission does and discovery then parses
+    /// its manifest, and the Store publishes exactly those.
+    #[test]
+    fn the_mac_and_the_store_decide_the_shared_cases_alike() {
+        use pm_store_host::{
+            artifact::{Limits, RegistryRelease, admit_tree, git_tree},
+            identity::ExtensionId,
+        };
+        use std::collections::BTreeMap;
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/registry/test/fixtures/store-rules-cases.json"
+        ))
+        .unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            if case["native"] == "compile" {
+                continue;
+            }
+            let mut text = match case["raw"].as_str() {
+                Some(raw) => raw.to_owned(),
+                None => {
+                    let mut manifest: Map<String, Value> =
+                        fixture["base"].as_object().unwrap().clone();
+                    for (key, value) in case["manifest"].as_object().into_iter().flatten() {
+                        manifest.insert(key.clone(), value.clone());
+                    }
+                    serde_json::to_string(&manifest).unwrap()
+                }
+            };
+            if let Some(nest) = case["nest"].as_u64() {
+                let nest = nest as usize;
+                text = format!(
+                    "{},\"deep\":{}{}}}",
+                    &text[..text.len() - 1],
+                    "[".repeat(nest),
+                    "]".repeat(nest)
+                );
+            }
+            text.push_str(&" ".repeat(case["pad"].as_u64().unwrap_or(0) as usize));
+            let mut manifest = Vec::new();
+            if case["bom"] == true {
+                manifest.extend([0xef, 0xbb, 0xbf]);
+            }
+            manifest.extend(text.into_bytes());
+            let mut files = BTreeMap::from([
+                ("manifest.json".to_owned(), manifest.clone()),
+                ("index.ts".to_owned(), b"export default 1\n".to_vec()),
+            ]);
+            for (path, text) in case["files"].as_object().into_iter().flatten() {
+                files.insert(path.clone(), text.as_str().unwrap().as_bytes().to_vec());
+            }
+            // A tree hash needs paths it can name; a path admission refuses is refused before that.
+            let tree_sha = git_tree(&files).unwrap_or_else(|_| "0".repeat(40));
+            let record = RegistryRelease {
+                release_id: "release".into(),
+                extension: ExtensionId::new("rules").unwrap(),
+                publisher: "publisher".into(),
+                tar_sha256: "0".repeat(64),
+                tree_sha,
+            };
+            let admitted = admit_tree(&record, files, Limits::default());
+            assert_ne!(
+                admitted.as_ref().err(),
+                Some(&pm_store_host::Error::Integrity("tree hash"))
+            );
+            let parsed = serde_json::from_slice::<Value>(&manifest)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| parse(&raw));
+            let name = case["name"].as_str().unwrap();
+            assert_eq!(
+                (name, admitted.is_ok() && parsed.is_ok()),
+                (name, case["admit"] == true),
+                "{admitted:?} {parsed:?}"
+            );
         }
     }
     #[test]

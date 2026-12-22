@@ -16,6 +16,7 @@ describe('snapshot', () => {
     const base = [input('src/main.ts', 'code')];
     const extras = [input('.env', 'secret'), input('src/.cache/x', 'junk'), input('node_modules/a', 'pkg')];
     expect(isExcludedPath('x/.hidden/y')).toBe(true);
+    expect(isExcludedPath('lib/Node_Modules/y.js')).toBe(true);
     expect(isExcludedPath('src/node_modules/x')).toBe(true);
     expect((await snapshot([...base, ...extras])).treeSha).toBe((await snapshot(base)).treeSha);
     await code(extras, 'empty_tree');
@@ -25,6 +26,10 @@ describe('snapshot', () => {
     expect(normalizePath('cafe\u0301.txt')).toBe('café.txt');
     for (const path of ['', '/abs', 'a//b', 'a/./b', 'a/../b', 'a\\b', 'a\0b']) await code([input(path)], 'bad_path');
     await code([input('é'.repeat(101))], 'path_too_long');
+    // Within the byte limit, but no ustar header holds a 101-byte name; with a folder to split at, a long path fits.
+    await code([input(`${'a'.repeat(98)}.ts`)], 'path_too_long');
+    await code([input(`${'d'.repeat(160)}/${'n'.repeat(30)}`)], 'path_too_long');
+    expect((await snapshot([input(`${'d'.repeat(99)}/${'n'.repeat(99)}`)])).files).toHaveLength(1);
     await code([input('café'), input('cafe\u0301')], 'duplicate_path');
   });
 

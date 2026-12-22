@@ -148,17 +148,17 @@ fn render(r: &mut Renderer, v: &Value, t: f64, variant: &Variant) -> Vec<u32> {
 /// how many passes were scissored.
 fn compare(r: &mut Renderer, v: &Value, t: f64, variant: &Variant, what: &str) -> u64 {
     r.set_effect_scissor(false);
-    let scope = pm_perf::Scope::begin();
+    let before = pm_perf::snapshot();
     let whole = render(r, v, t, variant);
     assert_eq!(
-        scope.finish().get(pm_perf::Counter::EffectScissorHits),
+        pm_perf::snapshot().since(&before).get(pm_perf::Counter::EffectScissorHits),
         0,
         "{what}: scissored with the scissor off"
     );
     r.set_effect_scissor(true);
-    let scope = pm_perf::Scope::begin();
+    let before = pm_perf::snapshot();
     let kept = render(r, v, t, variant);
-    let hits = scope.finish().get(pm_perf::Counter::EffectScissorHits);
+    let hits = pm_perf::snapshot().since(&before).get(pm_perf::Counter::EffectScissorHits);
     if let Some(i) = whole.iter().zip(&kept).position(|(a, b)| a != b) {
         panic!(
             "{what}: pixel {} channel {} differs: whole {:?} scissored {:?}",
@@ -523,7 +523,7 @@ fn compare_with(
         req.output_kind = variant.kind;
         req.region = variant.region;
         req.background = false;
-        let scope = pm_perf::Scope::begin();
+        let before = pm_perf::snapshot();
         let frame = r
             .render(&doc, "Ptest-root", ticks(t), &req, &MapResolver::default())
             .unwrap();
@@ -536,7 +536,7 @@ fn compare_with(
             .collect();
         (
             bits,
-            scope.finish().get(pm_perf::Counter::EffectScissorHits),
+            pm_perf::snapshot().since(&before).get(pm_perf::Counter::EffectScissorHits),
         )
     };
     let (whole, off) = run(r, false);

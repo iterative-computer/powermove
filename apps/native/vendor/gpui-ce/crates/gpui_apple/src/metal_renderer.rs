@@ -289,6 +289,12 @@ pub struct MetalRenderer {
     core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
     path_intermediate_texture: Option<metal::Texture>,
     path_intermediate_msaa_texture: Option<metal::Texture>,
+    // Powermove P-PACKED-PATHS: compact atlas holding all packed path batches
+    // rasterized in one pre-pass before the main render pass begins.
+    packed_path_texture: Option<metal::Texture>,
+    packed_path_msaa_texture: Option<metal::Texture>,
+    packed_path_texture_size: Option<Size<DevicePixels>>,
+    pack_paths: bool,
     // Offscreen scene target (the scene is rendered here, then blitted to the drawable, so blur
     // passes can sample already-painted content), the half-res ping/pong blur targets, and a
     // full-res target for content-filter groups.
@@ -822,6 +828,10 @@ impl MetalRenderer {
             core_video_texture_cache,
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
+            packed_path_texture: None,
+            packed_path_msaa_texture: None,
+            packed_path_texture_size: None,
+            pack_paths: std::env::var_os("PM_PACKED_PATHS").is_none_or(|v| v != "0"),
             scene_color_texture: None,
             backdrop_snapshot_texture: None,
             blur_ping_texture: None,
@@ -901,6 +911,7 @@ impl MetalRenderer {
         };
         let held = held_buffers
             || self.path_intermediate_texture.is_some()
+            || self.packed_path_texture.is_some()
             || self.scene_color_texture.is_some()
             || self.backdrop_snapshot_texture.is_some()
             || self.blur_ping_texture.is_some()
@@ -909,6 +920,9 @@ impl MetalRenderer {
             || !self.group_textures.is_empty();
         self.path_intermediate_texture = None;
         self.path_intermediate_msaa_texture = None;
+        self.packed_path_texture = None;
+        self.packed_path_msaa_texture = None;
+        self.packed_path_texture_size = None;
         self.scene_color_texture = None;
         self.backdrop_snapshot_texture = None;
         self.blur_ping_texture = None;
@@ -921,7 +935,12 @@ impl MetalRenderer {
         held
     }
 
-    fn prepare_intermediate_textures(&mut self, scene: &Scene, size: Size<DevicePixels>) {
+    fn prepare_intermediate_textures(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        packed_paths: &PackedPathsPlan,
+    ) {
         self.update_intermediate_texture_size(size);
         let Some(size) = self.intermediate_texture_size else {
             return;
@@ -929,9 +948,14 @@ impl MetalRenderer {
         let requirements = scene.render_plan().requirements();
         // A simpler scene must give back the previous scene's full-window
         // targets. Submitted command buffers retain textures until complete.
-        if !requirements.uses_path_target {
+        if !requirements.uses_path_target || !packed_paths.has_fallback {
             self.path_intermediate_texture = None;
             self.path_intermediate_msaa_texture = None;
+        }
+        if !packed_paths.has_packed() {
+            self.packed_path_texture = None;
+            self.packed_path_msaa_texture = None;
+            self.packed_path_texture_size = None;
         }
         if !requirements.uses_offscreen_target {
             self.scene_color_texture = None;
@@ -959,21 +983,21 @@ impl MetalRenderer {
             self.device.new_texture(&descriptor)
         };
 
-        if requirements.uses_path_target && self.path_intermediate_texture.is_none() {
+        let make_msaa_pair = |width: u64, height: u64| {
             let texture_descriptor = metal::TextureDescriptor::new();
-            texture_descriptor.set_width(full_w);
-            texture_descriptor.set_height(full_h);
+            texture_descriptor.set_width(width.max(1));
+            texture_descriptor.set_height(height.max(1));
             texture_descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
             texture_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
             texture_descriptor.set_usage(
                 metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
             );
-            self.path_intermediate_texture = Some(self.device.new_texture(&texture_descriptor));
+            let resolved = self.device.new_texture(&texture_descriptor);
 
             // Storage mode guidance:
             // https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus
             // Rendering MSAA textures are done in a single pass, so we can use memory-less storage on Apple Silicon
-            if self.path_sample_count > 1 {
+            let msaa = if self.path_sample_count > 1 {
                 let storage_mode = if self.is_apple_gpu {
                     metal::MTLStorageMode::Memoryless
                 } else {
@@ -983,9 +1007,42 @@ impl MetalRenderer {
                 msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
                 msaa_descriptor.set_storage_mode(storage_mode);
                 msaa_descriptor.set_sample_count(self.path_sample_count as _);
-                self.path_intermediate_msaa_texture =
-                    Some(self.device.new_texture(&msaa_descriptor));
+                Some(self.device.new_texture(&msaa_descriptor))
+            } else {
+                None
+            };
+            (resolved, msaa)
+        };
+
+        if packed_paths.has_packed() {
+            let needed = packed_paths.needed_size;
+            let target = Size {
+                width: DevicePixels(pack_bucket(needed.width.0)),
+                height: DevicePixels(pack_bucket(needed.height.0)),
+            };
+            let keep = self.packed_path_texture_size.is_some_and(|cur| {
+                let cur_area = i64::from(cur.width.0) * i64::from(cur.height.0);
+                let target_area = i64::from(target.width.0) * i64::from(target.height.0);
+                cur.width >= needed.width
+                    && cur.height >= needed.height
+                    && cur_area <= target_area * 4
+            });
+            if !keep || self.packed_path_texture.is_none() {
+                let (resolved, msaa) =
+                    make_msaa_pair(target.width.0 as u64, target.height.0 as u64);
+                self.packed_path_texture = Some(resolved);
+                self.packed_path_msaa_texture = msaa;
+                self.packed_path_texture_size = Some(target);
             }
+        }
+
+        if requirements.uses_path_target
+            && packed_paths.has_fallback
+            && self.path_intermediate_texture.is_none()
+        {
+            let (resolved, msaa) = make_msaa_pair(full_w, full_h);
+            self.path_intermediate_texture = Some(resolved);
+            self.path_intermediate_msaa_texture = msaa;
         }
 
         if requirements.uses_offscreen_target {
@@ -1564,7 +1621,8 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
         self.last_draw = Some(std::time::Instant::now());
-        self.prepare_intermediate_textures(scene, viewport_size);
+        let packed_paths = PackedPathsPlan::build(scene, viewport_size, self.pack_paths);
+        self.prepare_intermediate_textures(scene, viewport_size, &packed_paths);
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
         let mut textures: Vec<_> = scene
@@ -1621,6 +1679,24 @@ impl MetalRenderer {
 
         let mut targets = TargetStack::new(scene_color);
 
+        // Powermove P-PACKED-PATHS: rasterize all packed path batches into one
+        // compact MSAA atlas before the main render pass starts, eliminating
+        // mid-pass full-window store/load round-trips.
+        if packed_paths.has_packed() {
+            if !self.draw_packed_paths_prepass(
+                scene,
+                &packed_paths,
+                instance_buffer,
+                &mut instance_offset,
+                command_buffer,
+            ) {
+                anyhow::bail!(
+                    "scene too large for packed path prepass: {} paths",
+                    scene.paths.len(),
+                );
+            }
+        }
+
         let mut command_encoder = new_command_encoder_for_texture(
             command_buffer,
             targets.current(),
@@ -1631,6 +1707,7 @@ impl MetalRenderer {
             },
         );
 
+        let mut path_batch_index = 0usize;
         for command in scene.render_commands() {
             let ok = match command {
                 RenderCommand::Batch(PrimitiveBatch::Shadows { range, smoothed }) => self
@@ -1659,29 +1736,16 @@ impl MetalRenderer {
                         continue;
                     }
                     let paths = &scene.paths[range.clone()];
-                    command_encoder.end_encoding();
-
-                    let did_draw = self.draw_paths_to_intermediate(
-                        paths,
-                        *rasterization_vertex_count,
-                        instance_buffer,
-                        &mut instance_offset,
-                        &scene_uniforms,
-                        command_buffer,
-                    );
-
-                    command_encoder = new_command_encoder_for_texture(
-                        command_buffer,
-                        targets.current(),
-                        viewport_size,
-                        |color_attachment| {
-                            color_attachment.set_load_action(metal::MTLLoadAction::Load);
-                        },
-                    );
-
-                    if did_draw {
-                        self.draw_paths_from_intermediate(
+                    let batch_index = path_batch_index;
+                    path_batch_index += 1;
+                    if let Some(packed) = packed_paths
+                        .batches
+                        .get(batch_index)
+                        .and_then(Option::as_ref)
+                    {
+                        self.draw_packed_paths_from_atlas(
                             paths,
+                            packed,
                             *sprite_count,
                             instance_buffer,
                             &mut instance_offset,
@@ -1689,7 +1753,39 @@ impl MetalRenderer {
                             command_encoder,
                         )
                     } else {
-                        false
+                        command_encoder.end_encoding();
+
+                        let did_draw = self.draw_paths_to_intermediate(
+                            paths,
+                            *rasterization_vertex_count,
+                            instance_buffer,
+                            &mut instance_offset,
+                            &scene_uniforms,
+                            command_buffer,
+                        );
+
+                        command_encoder = new_command_encoder_for_texture(
+                            command_buffer,
+                            targets.current(),
+                            viewport_size,
+                            |color_attachment| {
+                                color_attachment.set_load_action(metal::MTLLoadAction::Load);
+                            },
+                        );
+
+                        if did_draw {
+                            self.draw_paths_from_intermediate(
+                                paths,
+                                *sprite_count,
+                                viewport_size,
+                                instance_buffer,
+                                &mut instance_offset,
+                                &scene_uniforms,
+                                command_encoder,
+                            )
+                        } else {
+                            false
+                        }
                     }
                 }
                 RenderCommand::Batch(PrimitiveBatch::Underlines(range)) => self.draw_underlines(
@@ -2162,6 +2258,225 @@ impl MetalRenderer {
         }
     }
 
+    fn draw_packed_paths_prepass(
+        &self,
+        scene: &Scene,
+        plan: &PackedPathsPlan,
+        instance_buffer: &mut InstanceBuffer,
+        instance_offset: &mut usize,
+        command_buffer: &metal::CommandBufferRef,
+    ) -> bool {
+        if plan.total_vertices == 0 {
+            return true;
+        }
+        let (Some(atlas_texture), Some(atlas_size)) =
+            (&self.packed_path_texture, self.packed_path_texture_size)
+        else {
+            return false;
+        };
+
+        align_offset(instance_offset);
+        let vertices_bytes_len =
+            mem::size_of::<PathRasterizationVertex>() * plan.total_vertices;
+        let next_offset = *instance_offset + vertices_bytes_len;
+        if next_offset > instance_buffer.size {
+            return false;
+        }
+
+        let buffer_contents =
+            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) }
+                as *mut PathRasterizationVertex;
+        let mut cursor = 0usize;
+        let mut batch_index = 0usize;
+        for command in scene.render_commands() {
+            let RenderCommand::Batch(PrimitiveBatch::Paths {
+                range,
+                rasterization_vertex_count,
+                ..
+            }) = command
+            else {
+                continue;
+            };
+            if *rasterization_vertex_count == 0 {
+                continue;
+            }
+            let packed = plan.batches.get(batch_index).and_then(Option::as_ref);
+            batch_index += 1;
+            let Some(packed) = packed else {
+                continue;
+            };
+            let paths = &scene.paths[range.clone()];
+            match packed {
+                PackedBatch::Disjoint { offsets } => {
+                    for (path, offset) in paths.iter().zip(offsets.iter()) {
+                        let mut bounds = path.clipped_bounds();
+                        bounds.origin.x += offset.x;
+                        bounds.origin.y += offset.y;
+                        for vertex in &path.vertices {
+                            if cursor >= plan.total_vertices {
+                                return false;
+                            }
+                            let shifted = PathRasterizationVertex {
+                                xy_position: gpui::point(
+                                    vertex.xy_position.x + offset.x,
+                                    vertex.xy_position.y + offset.y,
+                                ),
+                                curve_position: vertex.st_position,
+                                color: path.color,
+                                bounds,
+                            };
+                            unsafe { buffer_contents.add(cursor).write(shifted) };
+                            cursor += 1;
+                        }
+                    }
+                }
+                PackedBatch::Combined { offset, .. } => {
+                    for path in paths {
+                        let mut bounds = path.clipped_bounds();
+                        bounds.origin.x += offset.x;
+                        bounds.origin.y += offset.y;
+                        for vertex in &path.vertices {
+                            if cursor >= plan.total_vertices {
+                                return false;
+                            }
+                            let shifted = PathRasterizationVertex {
+                                xy_position: gpui::point(
+                                    vertex.xy_position.x + offset.x,
+                                    vertex.xy_position.y + offset.y,
+                                ),
+                                curve_position: vertex.st_position,
+                                color: path.color,
+                                bounds,
+                            };
+                            unsafe { buffer_contents.add(cursor).write(shifted) };
+                            cursor += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if cursor != plan.total_vertices {
+            return false;
+        }
+
+        let render_pass_descriptor = metal::RenderPassDescriptor::new();
+        let color_attachment = render_pass_descriptor
+            .color_attachments()
+            .object_at(0)
+            .unwrap();
+        color_attachment.set_load_action(metal::MTLLoadAction::Clear);
+        color_attachment.set_clear_color(metal::MTLClearColor::new(0., 0., 0., 0.));
+
+        if let Some(msaa_texture) = &self.packed_path_msaa_texture {
+            color_attachment.set_texture(Some(msaa_texture));
+            color_attachment.set_resolve_texture(Some(atlas_texture));
+            color_attachment.set_store_action(metal::MTLStoreAction::MultisampleResolve);
+        } else {
+            color_attachment.set_texture(Some(atlas_texture));
+            color_attachment.set_store_action(metal::MTLStoreAction::Store);
+        }
+
+        let atlas_uniforms = SceneUniforms::new(atlas_size);
+        let command_encoder = command_buffer.new_render_command_encoder(render_pass_descriptor);
+        command_encoder.set_render_pipeline_state(&self.paths_rasterization_pipeline_state);
+        bind_scene_uniforms(command_encoder, &atlas_uniforms);
+        bind_instance_bytes(
+            command_encoder,
+            &instance_buffer.metal_buffer,
+            *instance_offset,
+            vertices_bytes_len,
+        );
+        command_encoder.draw_primitives(
+            metal::MTLPrimitiveType::Triangle,
+            0,
+            plan.total_vertices as u64,
+        );
+        command_encoder.end_encoding();
+        *instance_offset = next_offset;
+        true
+    }
+
+    fn draw_packed_paths_from_atlas(
+        &self,
+        paths: &[Path<ScaledPixels>],
+        packed: &PackedBatch,
+        sprite_count: usize,
+        instance_buffer: &mut InstanceBuffer,
+        instance_offset: &mut usize,
+        scene_uniforms: &SceneUniforms,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) -> bool {
+        if paths.is_empty() || sprite_count == 0 {
+            return true;
+        }
+        let (Some(atlas_texture), Some(atlas_size)) =
+            (&self.packed_path_texture, self.packed_path_texture_size)
+        else {
+            return false;
+        };
+
+        align_offset(instance_offset);
+        let sprite_bytes_len = mem::size_of::<path_types::PathSprite>() * sprite_count;
+        let next_offset = *instance_offset + sprite_bytes_len;
+        if next_offset > instance_buffer.size {
+            return false;
+        }
+
+        let texture_size = Size {
+            width: ScaledPixels(atlas_size.width.0 as f32),
+            height: ScaledPixels(atlas_size.height.0 as f32),
+        };
+        let buffer_contents =
+            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) }
+                as *mut path_types::PathSprite;
+
+        match packed {
+            PackedBatch::Disjoint { offsets } => {
+                if offsets.len() != sprite_count || paths.len() != sprite_count {
+                    return false;
+                }
+                for (index, (path, offset)) in paths.iter().zip(offsets.iter()).enumerate() {
+                    let sprite = path_types::PathSprite {
+                        bounds: path.clipped_bounds(),
+                        texture_offset: *offset,
+                        texture_size,
+                    };
+                    unsafe { buffer_contents.add(index).write(sprite) };
+                }
+            }
+            PackedBatch::Combined { bounds, offset } => {
+                if sprite_count != 1 {
+                    return false;
+                }
+                let sprite = path_types::PathSprite {
+                    bounds: *bounds,
+                    texture_offset: *offset,
+                    texture_size,
+                };
+                unsafe { buffer_contents.write(sprite) };
+            }
+        }
+
+        command_encoder.set_render_pipeline_state(&self.path_sprites_pipeline_state);
+        bind_scene_uniforms(command_encoder, scene_uniforms);
+        command_encoder.set_fragment_texture(PRIMARY_TEXTURE_SLOT, Some(atlas_texture));
+        command_encoder.set_fragment_sampler_state(SAMPLER_SLOT, Some(&self.sampler));
+        bind_instance_bytes(
+            command_encoder,
+            &instance_buffer.metal_buffer,
+            *instance_offset,
+            sprite_bytes_len,
+        );
+        command_encoder.draw_primitives_instanced(
+            metal::MTLPrimitiveType::TriangleStrip,
+            0,
+            4,
+            sprite_count as u64,
+        );
+        *instance_offset = next_offset;
+        true
+    }
+
     fn draw_paths_to_intermediate(
         &self,
         paths: &[Path<ScaledPixels>],
@@ -2347,6 +2662,7 @@ impl MetalRenderer {
         &self,
         paths: &[Path<ScaledPixels>],
         sprite_count: usize,
+        viewport_size: Size<DevicePixels>,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         scene_uniforms: &SceneUniforms,
@@ -2382,7 +2698,11 @@ impl MetalRenderer {
         let buffer_contents =
             unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) }
                 as *mut path_types::PathSprite;
-        let mut sprites = path_types::sprites(paths);
+        let texture_size = Size {
+            width: ScaledPixels(viewport_size.width.0 as f32),
+            height: ScaledPixels(viewport_size.height.0 as f32),
+        };
+        let mut sprites = path_types::sprites(paths, texture_size);
         for index in 0..sprite_count {
             let Some(sprite) = sprites.next() else {
                 return false;
@@ -2896,6 +3216,307 @@ fn align_offset(offset: &mut usize) {
     *offset = (*offset).div_ceil(256) * 256;
 }
 
+const MAX_PACKED_PATH_DIM: u32 = 4096;
+const PACKED_PATH_GUTTER: u32 = 1;
+
+fn pack_bucket(dim: i32) -> i32 {
+    let dim = dim.max(1) as u32;
+    let bucketed = if dim <= 256 {
+        dim.max(64).next_multiple_of(64)
+    } else {
+        dim.next_multiple_of(128)
+    };
+    bucketed.min(MAX_PACKED_PATH_DIM) as i32
+}
+
+enum PackedBatch {
+    Disjoint {
+        offsets: Vec<gpui::Point<ScaledPixels>>,
+    },
+    Combined {
+        bounds: Bounds<ScaledPixels>,
+        offset: gpui::Point<ScaledPixels>,
+    },
+}
+
+struct PackedPathsPlan {
+    batches: Vec<Option<PackedBatch>>,
+    total_vertices: usize,
+    needed_size: Size<DevicePixels>,
+    has_fallback: bool,
+}
+
+impl PackedPathsPlan {
+    fn has_packed(&self) -> bool {
+        self.total_vertices > 0
+    }
+
+    fn build(scene: &Scene, viewport_size: Size<DevicePixels>, enabled: bool) -> Self {
+        let uses_path_target = scene.render_plan().requirements().uses_path_target;
+        if !enabled
+            || !uses_path_target
+            || viewport_size.width.0 <= 0
+            || viewport_size.height.0 <= 0
+        {
+            return Self {
+                batches: Vec::new(),
+                total_vertices: 0,
+                needed_size: Size::default(),
+                has_fallback: uses_path_target,
+            };
+        }
+
+        let mut max_slot_w = 0u32;
+        let mut batch_count = 0usize;
+        for command in scene.render_commands() {
+            let RenderCommand::Batch(PrimitiveBatch::Paths {
+                range,
+                rasterization_vertex_count,
+                ..
+            }) = command
+            else {
+                continue;
+            };
+            if *rasterization_vertex_count == 0 {
+                continue;
+            }
+            batch_count += 1;
+            let paths = &scene.paths[range.clone()];
+            let disjoint = paths
+                .last()
+                .is_some_and(|last| last.order == paths[0].order);
+            if disjoint {
+                for path in paths {
+                    let b = path.clipped_bounds();
+                    if let Some((w, _)) = slot_dims(b) {
+                        if w <= MAX_PACKED_PATH_DIM.saturating_sub(2 * PACKED_PATH_GUTTER) {
+                            max_slot_w = max_slot_w.max(w);
+                        }
+                    }
+                }
+            } else if let Some(first) = paths.first() {
+                let combined = paths
+                    .iter()
+                    .skip(1)
+                    .fold(first.clipped_bounds(), |acc, p| {
+                        acc.union(&p.clipped_bounds())
+                    });
+                if let Some((w, _)) = slot_dims(combined) {
+                    if w <= MAX_PACKED_PATH_DIM.saturating_sub(2 * PACKED_PATH_GUTTER) {
+                        max_slot_w = max_slot_w.max(w);
+                    }
+                }
+            }
+        }
+
+        if batch_count == 0 {
+            return Self {
+                batches: Vec::new(),
+                total_vertices: 0,
+                needed_size: Size::default(),
+                has_fallback: false,
+            };
+        }
+
+        let min_shelf_w = (viewport_size.width.0.clamp(64, 512)) as u32;
+        let shelf_limit_w = (max_slot_w.saturating_add(2 * PACKED_PATH_GUTTER))
+            .max(min_shelf_w)
+            .next_power_of_two()
+            .min(MAX_PACKED_PATH_DIM);
+        let viewport_area =
+            u64::from(viewport_size.width.0 as u32) * u64::from(viewport_size.height.0 as u32);
+        let max_area = viewport_area.max(256 * 256);
+
+        let mut packer = ShelfPacker {
+            shelf_limit_w,
+            max_area,
+            cur_x: PACKED_PATH_GUTTER,
+            cur_y: PACKED_PATH_GUTTER,
+            shelf_h: 0,
+            used_w: PACKED_PATH_GUTTER,
+            used_h: PACKED_PATH_GUTTER,
+        };
+
+        let mut batches = Vec::with_capacity(batch_count);
+        let mut total_vertices = 0usize;
+        let mut has_fallback = false;
+        let mut order: Vec<(usize, u32)> = Vec::new();
+
+        for command in scene.render_commands() {
+            let RenderCommand::Batch(PrimitiveBatch::Paths {
+                range,
+                rasterization_vertex_count,
+                sprite_count,
+            }) = command
+            else {
+                continue;
+            };
+            if *rasterization_vertex_count == 0 {
+                continue;
+            }
+            let paths = &scene.paths[range.clone()];
+            let disjoint = paths
+                .last()
+                .is_some_and(|last| last.order == paths[0].order);
+            let snapshot = packer;
+
+            if disjoint && *sprite_count == paths.len() {
+                order.clear();
+                order.reserve(paths.len());
+                let mut valid = true;
+                for (index, path) in paths.iter().enumerate() {
+                    let Some((_, h)) = slot_dims(path.clipped_bounds()) else {
+                        valid = false;
+                        break;
+                    };
+                    order.push((index, h));
+                }
+                if valid {
+                    if order.len() > 1 {
+                        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                    }
+                    let mut offsets = vec![gpui::Point::default(); paths.len()];
+                    for &(index, _) in &order {
+                        if let Some(offset) = packer.alloc(paths[index].clipped_bounds()) {
+                            offsets[index] = offset;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid {
+                        total_vertices += *rasterization_vertex_count;
+                        batches.push(Some(PackedBatch::Disjoint { offsets }));
+                        continue;
+                    }
+                }
+                packer = snapshot;
+                has_fallback = true;
+                batches.push(None);
+            } else if !disjoint && *sprite_count == 1 && !paths.is_empty() {
+                let combined = paths
+                    .iter()
+                    .skip(1)
+                    .fold(paths[0].clipped_bounds(), |acc, p| {
+                        acc.union(&p.clipped_bounds())
+                    });
+                if let Some(offset) = packer.alloc(combined) {
+                    total_vertices += *rasterization_vertex_count;
+                    batches.push(Some(PackedBatch::Combined {
+                        bounds: combined,
+                        offset,
+                    }));
+                    continue;
+                }
+                packer = snapshot;
+                has_fallback = true;
+                batches.push(None);
+            } else {
+                has_fallback = true;
+                batches.push(None);
+            }
+        }
+
+        let needed_size = if total_vertices > 0 {
+            Size {
+                width: DevicePixels(packer.used_w.max(1) as i32),
+                height: DevicePixels(packer.used_h.max(1) as i32),
+            }
+        } else {
+            Size::default()
+        };
+
+        Self {
+            batches,
+            total_vertices,
+            needed_size,
+            has_fallback,
+        }
+    }
+}
+
+fn slot_bounds(bounds: Bounds<ScaledPixels>) -> Option<(i64, i64, u32, u32)> {
+    let x0 = bounds.origin.x.0;
+    let y0 = bounds.origin.y.0;
+    let w = bounds.size.width.0;
+    let h = bounds.size.height.0;
+    if !x0.is_finite() || !y0.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    if !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let ix0 = x0.floor() as i64;
+    let iy0 = y0.floor() as i64;
+    let ix1 = x1.ceil() as i64;
+    let iy1 = y1.ceil() as i64;
+    let sw = (ix1 - ix0).max(0);
+    let sh = (iy1 - iy0).max(0);
+    if sw > i64::from(MAX_PACKED_PATH_DIM) || sh > i64::from(MAX_PACKED_PATH_DIM) {
+        return None;
+    }
+    Some((ix0, iy0, sw as u32, sh as u32))
+}
+
+fn slot_dims(bounds: Bounds<ScaledPixels>) -> Option<(u32, u32)> {
+    slot_bounds(bounds).map(|(_, _, w, h)| (w, h))
+}
+
+#[derive(Clone, Copy)]
+struct ShelfPacker {
+    shelf_limit_w: u32,
+    max_area: u64,
+    cur_x: u32,
+    cur_y: u32,
+    shelf_h: u32,
+    used_w: u32,
+    used_h: u32,
+}
+
+impl ShelfPacker {
+    fn alloc(&mut self, bounds: Bounds<ScaledPixels>) -> Option<gpui::Point<ScaledPixels>> {
+        let (ix0, iy0, w, h) = slot_bounds(bounds)?;
+        if w == 0 || h == 0 {
+            return Some(gpui::Point::default());
+        }
+        if w.saturating_add(2 * PACKED_PATH_GUTTER) > self.shelf_limit_w {
+            return None;
+        }
+        if self.cur_x.saturating_add(w).saturating_add(PACKED_PATH_GUTTER) > self.shelf_limit_w {
+            self.cur_y = self
+                .cur_y
+                .saturating_add(self.shelf_h)
+                .saturating_add(PACKED_PATH_GUTTER);
+            self.cur_x = PACKED_PATH_GUTTER;
+            self.shelf_h = 0;
+        }
+        let next_used_w = self
+            .used_w
+            .max(self.cur_x.saturating_add(w).saturating_add(PACKED_PATH_GUTTER));
+        let next_used_h = self
+            .used_h
+            .max(self.cur_y.saturating_add(h).saturating_add(PACKED_PATH_GUTTER));
+        if next_used_w > MAX_PACKED_PATH_DIM || next_used_h > MAX_PACKED_PATH_DIM {
+            return None;
+        }
+        if u64::from(next_used_w) * u64::from(next_used_h) > self.max_area {
+            return None;
+        }
+        let sx = i64::from(self.cur_x);
+        let sy = i64::from(self.cur_y);
+        self.cur_x = self.cur_x.saturating_add(w).saturating_add(PACKED_PATH_GUTTER);
+        self.shelf_h = self.shelf_h.max(h);
+        self.used_w = next_used_w;
+        self.used_h = next_used_h;
+        Some(gpui::point(
+            ScaledPixels((sx - ix0) as f32),
+            ScaledPixels((sy - iy0) as f32),
+        ))
+    }
+}
+
 pub struct MetalHeadlessRenderer {
     renderer: MetalRenderer,
 }
@@ -2963,7 +3584,8 @@ mod tests {
         let mut empty_scene = Scene::default();
         empty_scene.finish();
 
-        renderer.prepare_intermediate_textures(&empty_scene, target_size);
+        let empty_plan = PackedPathsPlan::build(&empty_scene, target_size, true);
+        renderer.prepare_intermediate_textures(&empty_scene, target_size, &empty_plan);
         assert!(renderer.path_intermediate_texture.is_none());
         assert!(renderer.scene_color_texture.is_none());
         assert!(renderer.blur_ping_texture.is_none());
@@ -2986,7 +3608,8 @@ mod tests {
         });
         filtered_scene.finish();
 
-        renderer.prepare_intermediate_textures(&filtered_scene, target_size);
+        let filtered_plan = PackedPathsPlan::build(&filtered_scene, target_size, true);
+        renderer.prepare_intermediate_textures(&filtered_scene, target_size, &filtered_plan);
         assert!(renderer.path_intermediate_texture.is_none());
         assert!(renderer.scene_color_texture.is_some());
         assert!(renderer.blur_ping_texture.is_some());
@@ -3049,6 +3672,84 @@ mod tests {
             center[0] >= 63 && center[0] <= 65 && center[1] == center[0] && center[2] == center[0],
             "monochrome coverage was altered before blending: {center:?}"
         );
+    }
+
+    /// P-FLAT-OPACITY: a group drawn in place has the pixels its target gave.
+    #[test]
+    fn an_opacity_group_drawn_in_place_matches_its_isolated_pixels() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+        let tile_size = size(DevicePixels(8), DevicePixels(8));
+        let key = AtlasKey::Svg(RenderSvgParams { path: "flat-opacity-test".into(), size: tile_size });
+        let coverage = (0..64u8).map(|i| i * 4).collect::<Vec<_>>();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(&key, &mut || Ok(Some((tile_size, Cow::Owned(coverage.clone())))))
+            .unwrap()
+            .unwrap();
+        let area = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let window = area(0., 0., 48., 48.);
+        let mask = ContentMask { bounds: window, ..Default::default() };
+        let quad = |bounds, background: gpui::Background| Quad {
+            bounds,
+            content_mask: mask,
+            background: background.into(),
+            corner_radii: Corners::all(ScaledPixels(3.)),
+            ..Default::default()
+        };
+        let mut draw = |isolated: bool| {
+            let marker = |is_start| gpui::FilterBoundary {
+                order: 0,
+                bounds: window,
+                content_mask: mask,
+                corner_radii: Corners::default(),
+                corner_smoothing: 0.,
+                filters: Default::default(),
+                opacity: 0.45,
+                is_start,
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(window, solid_background(hsla(0.6, 0.5, 0.3, 1.))));
+            scene.insert_primitive(marker(true));
+            scene.insert_primitive(quad(area(2., 2., 12., 12.), solid_background(hsla(0.1, 0.9, 0.6, 0.8))));
+            scene.insert_primitive(quad(
+                area(18., 2., 12., 12.),
+                linear_gradient(
+                    45.,
+                    linear_color_stop(hsla(0.8, 0.9, 0.4, 1.), 0.),
+                    linear_color_stop(hsla(0.1, 0.8, 0.6, 0.3), 1.),
+                ),
+            ));
+            scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                padding: 0,
+                bounds: area(2., 18., 16., 16.),
+                content_mask: mask,
+                color: white().into(),
+                tile,
+                transformation: TransformationMatrix::unit(),
+            });
+            if isolated {
+                // Two clear quads, one over the other, keep the target.
+                for _ in 0..2 {
+                    scene.insert_primitive(quad(area(40., 40., 4., 4.), solid_background(hsla(0., 0., 0., 0.))));
+                }
+            }
+            scene.insert_primitive(marker(false));
+            scene.finish();
+            assert_eq!(scene.requires_offscreen_rendering(), isolated);
+            renderer.render_scene_to_image(&scene, size(DevicePixels(48), DevicePixels(48))).unwrap()
+        };
+        let (flat, isolated) = (draw(false), draw(true));
+        for (x, y, expected) in isolated.enumerate_pixels() {
+            for (a, b) in flat.get_pixel(x, y).0.iter().zip(expected.0) {
+                assert!(a.abs_diff(b) <= 2, "({x}, {y}): {:?} in place, {expected:?} isolated", flat.get_pixel(x, y));
+            }
+        }
+        assert_ne!(flat.get_pixel(8, 8), flat.get_pixel(46, 24), "the group is drawn");
     }
 
     /// Pixel spot-check helpers for the generated-shader contract tests below.
@@ -3728,6 +4429,207 @@ mod tests {
                 g > 20 && g < 200 && texel.0[0] < 11
             }),
             "triangle edges are antialiased",
+        );
+    }
+
+    #[test]
+    fn packed_paths_prepass_matches_full_window_pixels() {
+        let viewport = Size {
+            width: DevicePixels(128),
+            height: DevicePixels(96),
+        };
+        let full = Bounds {
+            origin: gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: Size {
+                width: ScaledPixels(128.0),
+                height: ScaledPixels(96.0),
+            },
+        };
+        let full_px = Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: Size {
+                width: px(128.0),
+                height: px(96.0),
+            },
+        };
+        let diamond = |cx: f32,
+                       cy: f32,
+                       r: f32,
+                       color: gpui::Background,
+                       mask: Bounds<gpui::Pixels>| {
+            let mut p = Path::new(gpui::point(px(cx), px(cy - r)));
+            p.line_to(gpui::point(px(cx + r), px(cy)));
+            p.line_to(gpui::point(px(cx), px(cy + r)));
+            p.line_to(gpui::point(px(cx - r), px(cy)));
+            p.line_to(gpui::point(px(cx), px(cy - r)));
+            p.color = color;
+            p.content_mask = ContentMask {
+                bounds: mask,
+                ..Default::default()
+            };
+            p.scale(1.0)
+        };
+
+        let mut scene = Scene::default();
+        // Background quad
+        scene.insert_primitive(Quad {
+            bounds: full,
+            content_mask: ContentMask {
+                bounds: full,
+                ..Default::default()
+            },
+            background: solid_background(hsla(0.6, 0.2, 0.12, 1.0)).into(),
+            ..Default::default()
+        });
+        // Batch 1: disjoint diamonds with fractional coordinates and a clipped path
+        for i in 0..5 {
+            let cx = 14.3 + i as f32 * 22.7;
+            let cy = 18.6;
+            scene.insert_primitive(diamond(
+                cx,
+                cy,
+                7.4,
+                solid_background(hsla(0.08 * i as f32, 0.85, 0.55, 0.9)),
+                full_px,
+            ));
+        }
+        // Clipped diamond whose geometry extends past its content_mask
+        let tight_mask = Bounds {
+            origin: gpui::point(px(4.0), px(34.0)),
+            size: Size {
+                width: px(14.0),
+                height: px(10.0),
+            },
+        };
+        scene.insert_primitive(diamond(
+            12.0,
+            40.0,
+            9.0,
+            solid_background(hsla(0.9, 0.9, 0.6, 1.0)),
+            tight_mask,
+        ));
+        // Interleaved quad overlapping the batch-1 region to force a second path batch
+        scene.insert_primitive(Quad {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(10.0), ScaledPixels(15.0)),
+                size: Size {
+                    width: ScaledPixels(108.0),
+                    height: ScaledPixels(18.0),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: full,
+                ..Default::default()
+            },
+            background: solid_background(hsla(0.55, 0.5, 0.25, 0.45)).into(),
+            ..Default::default()
+        });
+        // Batch 2: multi-order overlapping translucent paths (combined sprite) + quadratic curve
+        let mut curved = Path::new(gpui::point(px(30.5), px(52.25)));
+        curved.curve_to(
+            gpui::point(px(74.5), px(52.25)),
+            gpui::point(px(52.5), px(30.0)),
+        );
+        curved.line_to(gpui::point(px(74.5), px(78.5)));
+        curved.line_to(gpui::point(px(30.5), px(78.5)));
+        curved.line_to(gpui::point(px(30.5), px(52.25)));
+        curved.color = solid_background(hsla(0.32, 0.8, 0.5, 0.7));
+        curved.content_mask = ContentMask {
+            bounds: full_px,
+            ..Default::default()
+        };
+        scene.insert_primitive(curved.scale(1.0));
+        scene.insert_primitive(diamond(
+            56.2,
+            60.8,
+            15.5,
+            solid_background(hsla(0.75, 0.85, 0.6, 0.6)),
+            full_px,
+        ));
+        // Partially off-screen diamond (negative origin) to verify signed integer shifts
+        scene.insert_primitive(diamond(
+            2.4,
+            82.5,
+            8.0,
+            solid_background(hsla(0.18, 0.9, 0.55, 0.95)),
+            full_px,
+        ));
+        // Batch 3: inside an isolated opacity group (overlapping quad + path so it stays isolated)
+        let group_bounds = Bounds {
+            origin: gpui::point(ScaledPixels(80.0), ScaledPixels(48.0)),
+            size: Size {
+                width: ScaledPixels(40.0),
+                height: ScaledPixels(40.0),
+            },
+        };
+        let group_marker = |is_start| gpui::FilterBoundary {
+            order: 0,
+            bounds: group_bounds,
+            content_mask: ContentMask {
+                bounds: full,
+                ..Default::default()
+            },
+            corner_radii: Corners::default(),
+            corner_smoothing: 0.0,
+            filters: smallvec::SmallVec::new(),
+            opacity: 0.65,
+            is_start,
+        };
+        scene.insert_primitive(group_marker(true));
+        scene.insert_primitive(Quad {
+            bounds: group_bounds,
+            content_mask: ContentMask {
+                bounds: full,
+                ..Default::default()
+            },
+            background: solid_background(hsla(0.15, 0.7, 0.35, 0.8)).into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(diamond(
+            100.4,
+            68.3,
+            14.2,
+            solid_background(hsla(0.0, 0.9, 0.55, 0.9)),
+            full_px,
+        ));
+        scene.insert_primitive(group_marker(false));
+        scene.finish();
+
+        // Confirm multiple path batches and packing actually exercised.
+        let plan = PackedPathsPlan::build(&scene, viewport, true);
+        assert!(
+            plan.batches.len() >= 3,
+            "expected at least 3 path batches, got {}",
+            plan.batches.len()
+        );
+        assert!(plan.batches.iter().all(Option::is_some));
+        assert!(!plan.has_fallback);
+
+        let mut packed_renderer = MetalHeadlessRenderer::new();
+        packed_renderer.renderer.pack_paths = true;
+        let Some(packed) = render_for_contracts(&mut packed_renderer, &scene, viewport) else {
+            return;
+        };
+
+        let mut unpacked_renderer = MetalHeadlessRenderer::new();
+        unpacked_renderer.renderer.pack_paths = false;
+        let Some(unpacked) = render_for_contracts(&mut unpacked_renderer, &scene, viewport) else {
+            return;
+        };
+
+        assert_eq!(packed.dimensions(), unpacked.dimensions());
+        let mut max_diff = 0u8;
+        let mut mismatch_count = 0usize;
+        for (a, b) in packed.as_raw().iter().zip(unpacked.as_raw().iter()) {
+            let d = a.abs_diff(*b);
+            if d > 0 {
+                mismatch_count += 1;
+                max_diff = max_diff.max(d);
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "packed path pixels drifted from full-window intermediate: max_diff={max_diff}, diffs={mismatch_count}"
         );
     }
 }

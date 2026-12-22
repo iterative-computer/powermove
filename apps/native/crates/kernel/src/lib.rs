@@ -82,7 +82,6 @@ pub mod model;
 pub use media_versions::{MediaAdmission, MediaBinding};
 pub mod navigation;
 pub mod pro_editing;
-pub mod pro_jobs;
 pub mod project_io;
 pub mod queries;
 pub mod selection;
@@ -90,9 +89,11 @@ pub mod text_host;
 pub mod tx;
 
 pub use commands::{
-    CaptionCommand, Command, CompCommand, ContentCommand, EffectCommand, GroupCommand,
-    KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand, MaskCommand, MediaCommand,
-    Origin, PropertyCommand, Scene3dCommand, TextCommand, TimingCommand, TransformCommand, new_id,
+    CaptionCommand, Command, CommentAuthor, CommentCommand, CommentFile, CompCommand, ContentCommand,
+    EffectCommand, GroupCommand,
+    KeyframeCommand, LayerCommand, LibraryCommand, MaskCommand, MediaCommand,
+    NewComment, Origin, PropertyCommand, Scene3dCommand, TextCommand, TimingCommand,
+    TransformCommand, new_id,
 };
 pub use document::{
     Change, ChangeCause, Committed, DocumentStore, GestureId, Snapshot, StoreEvent, Subscription,
@@ -122,7 +123,8 @@ pub use tx::{
 };
 
 /// Compile-time checks of the threading contract.
-#[allow(dead_code)]
+#[cfg(test)]
+#[test]
 fn assert_thread_bounds() {
     fn send<T: Send>() {}
     fn send_sync<T: Send + Sync>() {}

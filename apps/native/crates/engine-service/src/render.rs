@@ -554,6 +554,21 @@ enum Presenter {
     Headless(u64),
 }
 
+/// How one viewer looks at its scene: what of a picture, beside its frame,
+/// is its viewer's. The viewers share one engine, so every picture it is
+/// asked for comes with its own viewer's, the settled ones too.
+#[derive(Clone)]
+pub(crate) struct Look {
+    pub doc_id: u64,
+    pub studio_preview: crate::studio::Preview,
+    pub studio_view: crate::studio::ViewCamera,
+    pub camera_motion: bool,
+    pub focus_group: Option<String>,
+    pub point_edit_layer: Option<String>,
+    pub mastering: crate::color::Mastering,
+    pub resources: Arc<crate::resources::ResourceSnapshot>,
+}
+
 struct CachedFrame {
     key: crate::policy::CacheKey,
     composition: String,
@@ -597,6 +612,7 @@ pub struct Engine {
     renderer: Renderer,
     metal: metal::Device,
     queue: metal::CommandQueue,
+    gpu_free: Arc<std::sync::atomic::AtomicU64>,
     pipeline: metal::RenderPipelineState,
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
@@ -785,6 +801,10 @@ pub struct Submission {
     pub drawable: Option<metal::MetalDrawable>,
     pub trace: Arc<std::sync::Mutex<Trace>>,
     pub command: metal::CommandBuffer,
+    /// The engine's queue.
+    queue: metal::CommandQueue,
+    /// When the queue's last completed frame left the GPU (seconds, bits).
+    gpu_free: Arc<std::sync::atomic::AtomicU64>,
     pub surface: Arc<ExportedSurface>,
     pub readback: Option<metal::Buffer>,
     /// Tests: the presented picture of a capture whose readback skipped the
@@ -1412,6 +1432,7 @@ impl Engine {
         renderer.set_program_cache_dir(shader_cache.clone());
         Ok(Self {
             mastering: Default::default(),
+            gpu_free: Default::default(),
             // Use the producer's actual queue. Metal tracks the shared source
             // texture between producer and consumer command buffers. No CPU
             // completion wait or cross-queue race is needed (§3.3 / N8).
@@ -1895,13 +1916,21 @@ impl Engine {
         }
         self.resources = resources;
     }
+    /// The next pictures are this viewer's.
+    pub(crate) fn look(&mut self, look: &Look) {
+        self.studio_preview = look.studio_preview;
+        self.studio_view = look.studio_view.clone();
+        self.camera_motion = look.camera_motion;
+        self.focus_group = look.focus_group.clone();
+        self.point_edit_layer = look.point_edit_layer.clone();
+        self.mastering = look.mastering;
+        self.set_resources(look.resources.clone());
+        self.use_compat_document(look.doc_id);
+    }
     /// Each viewer supplies its tier before rendering on this shared worker.
     /// Frame cache identities include the tier, independently for each view.
     pub fn studio_preview(&mut self, preview: crate::studio::Preview) {
         self.studio_preview = preview;
-    }
-    pub(crate) fn camera_motion(&mut self, moving: bool) {
-        self.camera_motion = moving;
     }
     fn frame_sampling(&self, _scene: &Scene, spec: &FrameSpec) -> pm_render::sampling::Sampling {
         if !spec.exact && (self.camera_motion || spec.moment == Moment::Scrub) {
@@ -1912,12 +1941,6 @@ impl Engine {
     }
     pub fn studio_camera(&mut self, camera: crate::studio::ViewCamera) {
         self.studio_view = camera;
-    }
-    pub fn focus_group(&mut self, group: Option<String>) {
-        self.focus_group = group;
-    }
-    pub fn point_edit_layer(&mut self, layer: Option<String>) {
-        self.point_edit_layer = layer;
     }
     #[cfg(feature = "kernel")]
     pub(crate) fn start_export_calibration(
@@ -2832,6 +2855,8 @@ impl Engine {
             drawable,
             trace,
             command,
+            queue: self.queue.clone(),
+            gpu_free: self.gpu_free.clone(),
             surface,
             readback,
             #[cfg(test)]
@@ -3340,6 +3365,28 @@ impl Submission {
             objc2_quartz_core::CATransaction::flush();
         });
     }
+    /// The render's own GPU time, from an empty command buffer between it and
+    /// the present pass: the queue completes them in order. (The present
+    /// pass's start says too little, as its vertex work starts while the
+    /// render's last pixels are drawn; its end too much, as it can wait for
+    /// the display to let go of the drawable.)
+    fn time_render(&self) {
+        if self.trace.lock().unwrap().render_submitted == 0. {
+            return;
+        }
+        let marker = self.queue.new_command_buffer();
+        let (trace, gpu_free) = (self.trace.clone(), self.gpu_free.clone());
+        marker.add_completed_handler(
+            &block::ConcreteBlock::new(move |_: &metal::CommandBufferRef| {
+                let done = now();
+                let free = f64::from_bits(gpu_free.load(std::sync::atomic::Ordering::Acquire));
+                let mut t = trace.lock().unwrap();
+                t.render_gpu_ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
+            })
+            .copy(),
+        );
+        marker.commit();
+    }
     fn submit_inner(
         &self,
         due: Option<f64>,
@@ -3347,6 +3394,7 @@ impl Submission {
         synced: bool,
     ) {
         let synced = synced && self.drawable.is_some();
+        self.time_render();
         if let Some(drawable) = &self.drawable {
             presents_with_transaction(drawable, synced);
             self.trace.lock().unwrap().present_requested = now();
@@ -3385,6 +3433,7 @@ impl Submission {
         );
         let t = self.trace.clone();
         let lease = self.surface.clone();
+        let gpu_free = self.gpu_free.clone();
         #[cfg(test)]
         let before_completed = self.before_completed.clone();
         self.command.add_completed_handler(
@@ -3401,6 +3450,7 @@ impl Submission {
                 let mut t = t.lock().unwrap();
                 t.gpu_start = gpu_time(b, true);
                 t.gpu_done = gpu_time(b, false);
+                gpu_free.store(t.gpu_done.to_bits(), std::sync::atomic::Ordering::Release);
                 t.completed = now();
                 t.gpu_ok = b.status() == metal::MTLCommandBufferStatus::Completed;
                 drop(t);
@@ -6708,7 +6758,7 @@ mod layer_drag_profile {
                     .into(),
                 );
             };
-            engine.camera_motion(true);
+            engine.camera_motion = true;
             move_camera(&mut engine, 0);
             draw(&mut engine, spec, false);
             let samples: Vec<_> = (1..=20)
@@ -6723,7 +6773,7 @@ mod layer_drag_profile {
                 &samples,
             );
 
-            engine.camera_motion(false);
+            engine.camera_motion = false;
             let settled = FrameSpec {
                 settled: true,
                 ..spec
@@ -6938,12 +6988,12 @@ mod layer_drag_profile {
             )
         };
         assert!(spec.final_picture(&scene));
-        engine.camera_motion(true);
+        engine.camera_motion = true;
         assert_eq!(
             engine.frame_sampling(&scene, &spec),
             pm_render::sampling::Sampling::Playback
         );
-        engine.camera_motion(false);
+        engine.camera_motion = false;
         assert_eq!(
             engine.frame_sampling(&scene, &spec),
             pm_render::sampling::Sampling::Final

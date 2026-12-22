@@ -229,12 +229,6 @@ fn matrix(m: ufbx::Matrix) -> [f32; 16] {
     ]
 }
 
-pub fn convert(bytes: &[u8]) -> Result<Imported, String> {
-    convert_with_textures(bytes, |_, embedded, _| {
-        Ok((!embedded.is_empty()).then(|| embedded.to_vec()))
-    })
-}
-
 /// Resolve or normalize texture bytes without granting the FBX parser access
 /// to local paths. The host may supply a selected companion for an empty map.
 pub fn convert_with_textures(
@@ -628,6 +622,11 @@ mod tests {
         );
         let size = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         serde_json::from_slice(&glb[20..20 + size]).unwrap()
+    }
+    fn convert(bytes: &[u8]) -> Result<Imported, String> {
+        convert_with_textures(bytes, |_, embedded, _| {
+            Ok((!embedded.is_empty()).then(|| embedded.to_vec()))
+        })
     }
     #[test]
     fn imports_geometry_materials_cameras_and_lights() {

@@ -418,6 +418,40 @@ pub fn decoded_bytes_estimate(path: &Path) -> Result<usize> {
     Ok(w as usize * h as usize * 4 * sample)
 }
 
+/// Header-only probe for viewer preview eligibility: returns oriented
+/// `(width, height, depth_bits)` without decoding pixels when `path` is a
+/// single-frame image with no HDR gain map.
+pub fn preview_probe(path: &Path) -> Option<(u32, u32, u8)> {
+    let src = source(path).ok()?;
+    if unsafe { CGImageSourceGetCount(src.as_mut_ptr()) } != 1 {
+        return None;
+    }
+    if unsafe { gain_map(src.as_mut_ptr()) } {
+        return None;
+    }
+    let props = unsafe {
+        Cf::from_create(CGImageSourceCopyPropertiesAtIndex(
+            src.as_mut_ptr(),
+            0,
+            std::ptr::null(),
+        ))
+    }?;
+    let number = |key| unsafe { cf_i64(cf_dict_get(props.as_ptr(), key)) };
+    let (Some(w), Some(h)) = (number("PixelWidth"), number("PixelHeight")) else {
+        return None;
+    };
+    let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let depth = u8::try_from(number("Depth").unwrap_or(32).max(0)).unwrap_or(32);
+    let (w, h) = match number("Orientation") {
+        Some(5..=8) => (h, w),
+        _ => (w, h),
+    };
+    Some((w, h, depth))
+}
+
 /// [`decoded_bytes_estimate`] of the preview [`read_preview`] makes at
 /// `edge` (its longest side), never more than the whole image's.
 pub fn preview_bytes_estimate(path: &Path, edge: u32) -> Result<usize> {

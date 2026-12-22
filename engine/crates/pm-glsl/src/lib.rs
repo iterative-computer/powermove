@@ -3,10 +3,7 @@
 //!
 //! Legacy GLSL ES 3.00, as the kernel wraps it (`kernel/glsl.ts`,
 //! `kernel/extension-layers.ts`), becomes naga IR that wgpu runs with
-//! `ShaderSource::Naga`. This is the production form of spike S3's naga
-//! path (`docs/engine/spikes/S3.md`): every
-//! stage, polyfill, SPIR-V rewrite, limit, and the bind check, without the
-//! SPIRV-Cross comparison path. Design notes: `docs/engine/effects.md`.
+//! `ShaderSource::Naga`. Design notes: `docs/engine/effects.md`.
 //!
 //! - [`translate`], [`prepare`]: the pipeline ([`pipeline`]).
 //! - [`Cache`]: step 6, by source hash and back end, in memory and on disk,
@@ -30,7 +27,6 @@ pub mod normalize;
 pub mod pipeline;
 pub mod reflect;
 pub mod rewrite;
-pub mod safety;
 
 pub use cache::{Cache, Key};
 pub use errors::Diagnostic;

@@ -1,7 +1,6 @@
 # Extensions in the app
 
-Status of the running app's extension support. Measured results live in
-extcheck-p2.md; the realm internals in
+Status of the running app's extension support. The realm internals are in
 [compat-realm.md](compat-realm.md).
 
 ## Path

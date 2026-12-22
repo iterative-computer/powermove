@@ -5,24 +5,6 @@ fn read(v: Value) -> Vec<CaptionCue> {
     normalize_cues(&v, &mut || "new".into())
 }
 #[test]
-fn rebasing_and_clipping_preserve_composition_word_times_at_a_split() {
-    let original = read(json!([
- {"id":"a","start":1,"end":2,"text":"One"},
- {"id":"b","start":3,"end":5,"text":"Two spans the cut","words":[{"text":"Two","start":3,"end":4.5},{"text":"cut","start":4.5,"end":5}]},
- {"id":"c","start":6,"end":7,"text":"Three"}]));
-    let head = clip_cues_to_end(&original, 4.0);
-    let tail = rebase_cues_for_start(&original, 4.0);
-    assert_eq!(head.len(), 2);
-    assert_eq!(tail.len(), 2);
-    assert_eq!((head[1].start, head[1].end), (3.0, 4.0));
-    assert_eq!((tail[0].start + 4.0, tail[0].end + 4.0), (4.0, 5.0));
-    assert_eq!(head[1].words.as_ref().unwrap()[0].end, 4.0);
-    assert_eq!(tail[0].words.as_ref().unwrap()[0].start, 0.0);
-    assert_eq!(tail[0].words.as_ref().unwrap()[1].start + 4.0, 4.5);
-    assert_eq!(original[1].end, 5.0);
-    assert_eq!(rebase_cues_for_start(&original, -1.0)[0].start, 2.0);
-}
-#[test]
 fn malformed_and_colliding_id_allocators_cannot_erase_or_duplicate_cues() {
     let raw = json!([{"start":0,"end":1,"text":"a"},{"id":"new","start":2,"end":3,"text":"b"},{"id":"new","start":4,"end":5,"text":"c"}]);
     for generated in ["new", ""] {
@@ -110,8 +92,10 @@ fn normalization_is_stable_for_many_overlaps_and_never_mutates_input() {
 }
 #[test]
 fn header_inline_timing_ruby_entities_and_cr_line_endings_parse() {
-    let parsed = parse_vtt(
+    let parsed = parse_captions(
         "\u{feff}WEBVTT\r\rNOTE x\rignored\r\r00:01.000 --> 00:03.000 align:start\r<ruby>漢<rt>kan</rt></ruby> <00:02.000>&#x1f600;",
+        Some(CaptionFormat::Vtt),
+        "",
     );
     assert_eq!(parsed.skipped, 0);
     assert_eq!(parsed.cues[0].text, "漢 😀");
@@ -137,15 +121,13 @@ fn export_never_writes_a_zero_or_reversed_interval_after_negative_rebase() {
             ..Default::default()
         },
     );
-    let back = parse_srt(&partial);
+    let back = parse_captions(&partial, Some(CaptionFormat::Srt), "");
     assert_eq!((back.cues[0].start, back.cues[0].end), (0.0, 0.5));
 }
 #[test]
 fn non_finite_edit_times_do_not_poison_cue_lists() {
     let cues = read(json!([{"id":"a","start":1,"end":2,"text":"a"}]));
     for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert_eq!(rebase_cues_for_start(&cues, n), cues);
-        assert_eq!(clip_cues_to_end(&cues, n), cues);
         assert_eq!(move_cues(&cues, &["a".into()], n), cues);
         assert_eq!(split_cue(&cues, "a", n, "tail").1, None);
         assert_eq!(cue_index_at(&cues, n), None);

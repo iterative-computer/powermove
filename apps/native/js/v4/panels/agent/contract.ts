@@ -60,7 +60,7 @@ export interface NativeResult {
 export interface QueuedMessage {
   id: string;
   text: string;
-  attachments: number;
+  attachments: Record<string, Json>[];
   /** Its words are in the composer for an edit; Return saves it in place. */
   editing: boolean;
 }
@@ -86,9 +86,6 @@ export interface Snapshot {
   saveError: string | null;
   stopError: string | null;
   elapsedMs: number | null;
-  /** What the next request is handed from the editor (the playhead, in
-   * seconds, and the selected clips), shown beside the draft. */
-  context?: { time: number; clips: { id: string; name: string }[]; selected: number } | null;
   /** What the run is doing before its first step lands. */
   activity?: string;
   /** The provider has sent nothing for a while: offer Keep Waiting (`keepWaiting`) and Restart Turn (`restartTurn`). */
@@ -109,6 +106,9 @@ export interface Snapshot {
     payloadAvailable: boolean;
     thumbnail?: string | null;
     duration?: string | null;
+    /** The preview's size in pixels, for its shape. */
+    width?: number | null;
+    height?: number | null;
     screenPick?: boolean | null;
     caption?: string | null;
   }[];
@@ -152,6 +152,8 @@ export interface NativeFacts {
   signedOut?: boolean;
   /** A sign-in waits on the browser and its page can be opened again. */
   signInPage?: boolean;
+  /** That sign-in takes the code its page may show. */
+  signInCode?: boolean;
   /** Why the last sign-in (or its runtime's download) stopped. */
   signInFailure?: string | null;
   /** The provider is currently discovering its models. */
@@ -187,6 +189,9 @@ export interface NativeFacts {
   reason: string;
   presentation: "popover" | "docked";
   atMinimumDockWidth: boolean;
+  /** The viewer's Comment tool is on: the composer's Comment button shows
+   *  it, and pressed again puts the tool down. */
+  commenting?: boolean;
   visible: boolean;
   extensionContext: boolean;
   loadingHistory: boolean;
@@ -226,7 +231,8 @@ export type Action =
   /** Keep the interrupted run's work in the thread and close its notice. */
   | { type: "dismissInterrupted"; runId: string }
   | { type: "openResultPanel"; extensionId: string; panelId: string }
-  | { type: "attachInput"; paths: string[] }
+  /** Dropped or pasted files, or (`media`) the Project panel's dragged items. */
+  | { type: "attachInput"; paths: string[]; media?: true }
   | {
       type: "draft";
       text: string;
@@ -241,7 +247,7 @@ export type Action =
   | {
       type:
         | "attach"
-        | "pickRegion"
+        | "comment"
         | "stop"
         | "keepWaiting"
         | "restartTurn"
@@ -252,6 +258,7 @@ export type Action =
         | "undoResult"
         | "connect"
         | "openSignInPage"
+        | "enterSignInCode"
         | "cancelSignIn";
     }
   /** Sign In Again: the provider's sign-in even while it reports the old one. */
@@ -263,6 +270,8 @@ export type Action =
     }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }
+  /** Puts a message's words on the clipboard. */
+  | { type: "copy"; text: string }
   | {
       type: "shell";
       action: "open" | "close" | "pin" | "beginDrag" | "cancelDrag";

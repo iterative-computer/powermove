@@ -790,9 +790,73 @@ pub trait WorldEvaluator: Evaluator {
     fn parent(&mut self, layer: &Value, time: f64) -> Result<[f64; 16]>;
     fn opacity(&mut self, layer: &Value, time: f64) -> Result<f64>;
 }
+/// A model's inline mesh, kept out of the scene JSON that is copied, checked
+/// and evaluated for every frame. The document node is immutable and shared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedMesh {
+    /// Identifies the mesh by content, for geometry caches.
+    pub key: std::sync::Arc<str>,
+    pub vertices: usize,
+    pub source: pm_model::Node,
+}
+/// Shared meshes by layer ID.
+pub type SharedMeshes = std::collections::BTreeMap<String, SharedMesh>;
+impl SharedMesh {
+    /// Validates and identifies an inline mesh source once.
+    pub fn identify(source: &Value) -> Result<(std::sync::Arc<str>, usize)> {
+        use sha2::{Digest, Sha256};
+        struct Hasher(Sha256);
+        impl std::io::Write for Hasher {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        schema::plain(source)?;
+        let vertices = schema::source(source)?;
+        let mut writer = std::io::BufWriter::with_capacity(1 << 16, Hasher(Sha256::new()));
+        serde_json::to_writer(&mut writer, source).map_err(|e| Error(e.to_string()))?;
+        let hash = writer.into_inner().map_err(|e| Error(e.to_string()))?.0.finalize();
+        Ok((format!("mesh:{hash:x}").into(), vertices))
+    }
+    /// Holds the mesh's place while a scene is evaluated. It has no vertices
+    /// of its own; `resolve_shared` counts the shared ones.
+    pub fn stand_in() -> Value {
+        json!({"assetId":"shared-mesh"})
+    }
+}
+// `parse_scene`'s own budget and message.
+const MAX_VERTICES: usize = 500_000;
+const VERTEX_ERROR: &str = "3D scene exceeds the geometry budget";
+/// The scene's vertex budget, including the meshes `parse_scene` did not see.
+fn check_shared_vertices(objects: &[Value], meshes: &SharedMeshes) -> Result<()> {
+    let mut total = 0usize;
+    for o in objects {
+        total += if let Some(mesh) = o["id"].as_str().and_then(|id| meshes.get(id)) {
+            mesh.vertices
+        } else if o.get("terrain").is_some() {
+            let r = o["terrain"]["p"]["resolution"]["v"].as_f64().unwrap_or(64.).round() as usize;
+            (r + 1) * (r + 1)
+        } else if ["world", "fog", "scatter"].iter().any(|k| o.get(k).is_some()) {
+            0
+        } else {
+            schema::source(&o["source"])?
+        };
+    }
+    if total > MAX_VERTICES {
+        return fail(VERTEX_ERROR);
+    }
+    Ok(())
+}
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ResolvedScene {
     pub scene: Value,
+    /// Meshes whose `source` in `scene` is only `{"mesh":{"shared":key}}`.
+    #[serde(skip)]
+    pub meshes: std::sync::Arc<SharedMeshes>,
     pub model_worlds: std::collections::BTreeMap<String, [f64; 16]>,
     pub light_worlds: std::collections::BTreeMap<String, [f64; 16]>,
     pub null_worlds: std::collections::BTreeMap<String, [f64; 16]>,
@@ -805,10 +869,30 @@ pub struct ResolvedScene {
     pub camera_up: Option<Vec3>,
 }
 pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<ResolvedScene> {
+    resolve_shared(comp, &Default::default(), time, ev)
+}
+/// [`resolve`] for a composition whose `meshes` hold [`SharedMesh::stand_in`].
+pub fn resolve_shared(
+    comp: &Value,
+    meshes: &std::sync::Arc<SharedMeshes>,
+    time: f64,
+    ev: &mut impl WorldEvaluator,
+) -> Result<ResolvedScene> {
     use pm_geom3d::gltf::math;
-    let scene = composition(comp, time, ev)?;
+    let mut scene = composition(comp, time, ev)?;
+    if !meshes.is_empty()
+        && let Some(objects) = scene["objects"].as_array_mut()
+    {
+        check_shared_vertices(objects, meshes)?;
+        for o in objects {
+            if let Some(mesh) = o["id"].as_str().and_then(|id| meshes.get(id)) {
+                o["source"] = json!({"mesh":{"shared":&*mesh.key}});
+            }
+        }
+    }
     let mut result = ResolvedScene {
         scene,
+        meshes: meshes.clone(),
         model_worlds: Default::default(),
         light_worlds: Default::default(),
         null_worlds: Default::default(),
@@ -1020,64 +1104,6 @@ pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<
         }
     }
     Ok(result)
-}
-/// Depth sharing is bounded by active 2D/styled-group barriers in the supplied
-/// render order. Plain organizational group headers should be omitted by the
-/// renderer, as in the source. Fractional nonzero opacity remains authored data.
-pub fn depth_ids(
-    comp: &Value,
-    render_order: &[Value],
-    layer_id: &str,
-    time: f64,
-    ev: &mut impl WorldEvaluator,
-) -> Result<std::collections::BTreeSet<String>> {
-    let Some(index) = render_order.iter().position(|l| l["id"] == layer_id) else {
-        return fail("3D depth layer is not in the render pass");
-    };
-    let source = comp["layers"]
-        .as_array()
-        .ok_or_else(|| Error("No composition layers".into()))?;
-    let solo = source.iter().any(|l| l["solo"] == true);
-    let mut ids = std::collections::BTreeSet::new();
-    let mut visit = |l: &Value| -> Result<bool> {
-        if !ev.active(l, time)? {
-            return Ok(true);
-        }
-        if matches!(l["type"].as_str(), Some("null" | "audio")) {
-            return Ok(true);
-        }
-        let Some(role) = schema::role(l) else {
-            return Ok(false);
-        };
-        if role == Role::Object {
-            let selected = !solo
-                || l["solo"] == true
-                || source.iter().any(|g| {
-                    g["solo"] == true
-                        && crate::geometry::descendants(l, g["id"].as_str().unwrap_or(""), source)
-                });
-            if selected && ev.opacity(l, time)? > 0. {
-                ids.insert(
-                    l["id"]
-                        .as_str()
-                        .ok_or_else(|| Error("Missing 3D ID".into()))?
-                        .into(),
-                );
-            }
-        }
-        Ok(true)
-    };
-    for l in render_order[..=index].iter().rev() {
-        if !visit(l)? {
-            break;
-        }
-    }
-    for l in &render_order[index + 1..] {
-        if !visit(l)? {
-            break;
-        }
-    }
-    Ok(ids)
 }
 /// Stack ordering for transparent 3D blocks; 2D blocks are left to the normal
 /// compositor's own depth/order policy. Stable ties retain authored layer order.

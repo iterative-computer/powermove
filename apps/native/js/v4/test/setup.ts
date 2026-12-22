@@ -1,8 +1,5 @@
-import { nativeWire } from "../eval/native-wire";
+import { nativeExample, surfaceWire } from "../eval/native-wire";
 
-// A plain `bun test` exercises native conformance too; never silently skip it.
-if (!process.env.PM_SURFACE_WIRE || !process.env.PM_UI_KIT_WIRE) {
-  const wire = nativeWire();
-  process.env.PM_SURFACE_WIRE ??= wire.surface;
-  process.env.PM_UI_KIT_WIRE ??= wire.kit;
-}
+// Built before any test starts, so a cold Rust build is not interaction time.
+surfaceWire();
+nativeExample("pm-surface", "host_wire");

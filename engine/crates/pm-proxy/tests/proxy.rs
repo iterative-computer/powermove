@@ -4,11 +4,7 @@ use std::io::Write;
 use std::sync::atomic::AtomicBool;
 
 use pm_protocol::priority::{ProxyFormat, ProxySize};
-use pm_proxy::{
-    AutomaticInput, DecodeMeasurement, MachineProfile, MediaAvailability, MediaUse, PlaybackMoment,
-    ProxyRecipe, ProxyStore, Representation, RepresentationIntent, ResolutionIntent,
-    choose_representation, disk_guard, source_for,
-};
+use pm_proxy::{ProxyRecipe, ProxyStore};
 
 use tempfile::{NamedTempFile, tempdir};
 
@@ -49,25 +45,16 @@ fn recipe_key_and_store_survive_relink_and_reopen() {
         .commit(&hash, &obsolete_recipe, obsolete_media)
         .unwrap();
     let reopened = ProxyStore::open(temp.path()).unwrap();
-    let relinked = reopened
-        .find_for_source(&hash, None, None)
-        .unwrap()
-        .unwrap();
+    let relinked = reopened.lookup(&hash, &recipe).unwrap().unwrap();
     assert_eq!(relinked.blake3, saved.blake3);
     assert!(
         reopened
-            .find_for_source(&hash.to_uppercase(), None, None)
+            .lookup(&hash.to_uppercase(), &recipe)
             .unwrap()
             .is_some()
     );
     fs::write(&saved.path, b"corrupt").unwrap();
     assert!(reopened.lookup(&hash, &recipe).is_err());
-    assert!(
-        reopened
-            .find_for_source(&hash, None, None)
-            .unwrap()
-            .is_none()
-    );
     reopened.remove(&hash, &recipe).unwrap();
     assert!(reopened.lookup(&hash, &recipe).unwrap().is_none());
 }
@@ -75,8 +62,8 @@ fn recipe_key_and_store_survive_relink_and_reopen() {
 #[test]
 fn disk_guard_reserves_five_gib_or_one_percent_plus_job_output() {
     let gib = 1u64 << 30;
-    assert!(!disk_guard(5 * gib - 1, 460 * gib));
-    assert!(disk_guard(5 * gib, 460 * gib));
+    assert!(!pm_proxy::disk_guard_for_job(5 * gib - 1, 460 * gib, 0));
+    assert!(pm_proxy::disk_guard_for_job(5 * gib, 460 * gib, 0));
     assert!(pm_proxy::disk_guard_for_job(
         193 * gib / 10,
         460 * gib,
@@ -88,8 +75,8 @@ fn disk_guard_reserves_five_gib_or_one_percent_plus_job_output() {
         3 * gib
     ));
     assert!(pm_proxy::disk_guard_for_job(8 * gib, 460 * gib, 3 * gib));
-    assert!(!disk_guard(9 * gib, 1000 * gib));
-    assert!(disk_guard(10 * gib, 1000 * gib));
+    assert!(!pm_proxy::disk_guard_for_job(9 * gib, 1000 * gib, 0));
+    assert!(pm_proxy::disk_guard_for_job(10 * gib, 1000 * gib, 0));
 }
 
 #[test]
@@ -100,108 +87,6 @@ fn deep_source_recipe_uses_4444_without_discarding_depth_fact() {
     assert_eq!(recipe.codec(), "prores_4444");
     assert_eq!(recipe.width % 2, 0);
     assert_eq!(recipe.height % 2, 0);
-}
-
-#[test]
-fn policy_respects_boundaries_offline_originals_and_export_safety() {
-    let profile = MachineProfile {
-        gpu_frame_p95_ms: 4.0,
-        gpu_headroom_ms: 12.667,
-        disk_write_mib_s: 500.0,
-        on_battery: false,
-    };
-    let mut input = AutomaticInput {
-        intent: RepresentationIntent::Automatic,
-        resolution: ResolutionIntent::Automatic,
-        moment: PlaybackMoment::Start,
-        availability: MediaAvailability::Online,
-        current: Representation::Original,
-        proxy_ready: true,
-        reduced_half_available: false,
-        reduced_quarter_available: false,
-        decode: DecodeMeasurement {
-            original_p95_ms: 60.0,
-            reduced_half_p95_ms: None,
-            reduced_quarter_p95_ms: None,
-            proxy_p95_ms: Some(4.0),
-        },
-        profile,
-        fps: 30.0,
-        viewer_size: (960, 540),
-        source_size: (3840, 2160),
-    };
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::Proxy)
-    );
-    input.reduced_half_available = true;
-    input.decode.reduced_half_p95_ms = Some(5.0);
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::ReducedHalf)
-    );
-    input.reduced_quarter_available = true;
-    input.decode.reduced_quarter_p95_ms = Some(3.0);
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::ReducedQuarter)
-    );
-    // A measured original that fits is the exact source even on a small
-    // canvas; the decoder's reduced picture has different texels.
-    input.decode.original_p95_ms = 5.0;
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::Original)
-    );
-    input.decode.original_p95_ms = 60.0;
-    input.reduced_half_available = false;
-    input.reduced_quarter_available = false;
-    input.moment = PlaybackMoment::Continuing;
-    input.current = Representation::Original;
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::Original)
-    );
-    input.moment = PlaybackMoment::Paused;
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::Original)
-    );
-    input.resolution = ResolutionIntent::Half;
-    input.current = Representation::ReducedQuarter;
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::Original)
-    );
-    input.intent = RepresentationIntent::Originals;
-    input.availability = MediaAvailability::OriginalOfflineProxyAvailable;
-    assert_eq!(choose_representation(input).representation, None);
-    input.intent = RepresentationIntent::Automatic;
-    assert_eq!(choose_representation(input).representation, None);
-    assert_eq!(
-        choose_representation(input).offline,
-        MediaAvailability::OriginalOfflineProxyAvailable
-    );
-    input.moment = PlaybackMoment::Start;
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::Proxy)
-    );
-    input.moment = PlaybackMoment::Paused;
-    input.intent = RepresentationIntent::Proxies;
-    assert_eq!(
-        choose_representation(input).representation,
-        Some(Representation::Proxy)
-    );
-    assert!(source_for(MediaUse::Export, Representation::Proxy, false).is_err());
-    assert_eq!(
-        source_for(MediaUse::Analysis, Representation::Proxy, true).unwrap(),
-        Representation::Original
-    );
-    assert_eq!(
-        source_for(MediaUse::DraftExport, Representation::Proxy, false).unwrap(),
-        Representation::Proxy
-    );
 }
 
 #[cfg(all(target_os = "macos", feature = "generation"))]
@@ -666,32 +551,6 @@ fn test_quota(_: &std::path::Path) -> pm_proxy::Result<(u64, u64)> {
 
 #[cfg(all(target_os = "macos", feature = "generation"))]
 const TEST_QUOTA: fn(&std::path::Path) -> pm_proxy::Result<(u64, u64)> = test_quota;
-
-#[test]
-fn machine_profile_uses_injected_power_and_propagates_probe_failures() {
-    struct Probe(bool);
-    impl pm_proxy::PowerProbe for Probe {
-        fn on_battery(&self) -> pm_proxy::Result<bool> {
-            Ok(self.0)
-        }
-    }
-    struct Failed;
-    impl pm_proxy::PowerProbe for Failed {
-        fn on_battery(&self) -> pm_proxy::Result<bool> {
-            Err(pm_proxy::ProxyError::InvalidMedia("probe failed".into()))
-        }
-    }
-    let dir = tempdir().unwrap();
-    for battery in [true, false] {
-        let profile =
-            pm_proxy::probe_machine_profile_with(dir.path(), 4.0, &Probe(battery)).unwrap();
-        assert_eq!(profile.on_battery, battery);
-        assert!(profile.disk_write_mib_s.is_finite() && profile.disk_write_mib_s > 0.0);
-    }
-    assert!(pm_proxy::probe_machine_profile_with(dir.path(), 4.0, &Failed).is_err());
-    assert!(pm_proxy::probe_machine_profile_with(dir.path(), f64::NAN, &Probe(false)).is_err());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-}
 
 #[cfg(all(target_os = "macos", feature = "generation"))]
 #[test]

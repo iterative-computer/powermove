@@ -102,7 +102,7 @@ fn keymap_matches_every_w1_cell() {
     let bindings = shipped();
     // The 195 W1 cells, then native additions (`main.*`, `native.*`,
     // `vector.*` ids).
-    assert_eq!(bindings.len(), 311);
+    assert_eq!(bindings.len(), 312);
     let camera = bindings
         .iter()
         .find(|b| b.id == "native.newCamera")
@@ -138,14 +138,13 @@ fn menu_matches_every_w1_equivalent_and_installs_every_command() {
     let rows: Vec<_> = doc.lines().filter(|s| s.starts_with("| M0")).collect();
     let equivalents = menu::equivalents();
     assert_eq!(rows.len(), 35);
+    assert_eq!(equivalents.len(), 35);
     let installed: Vec<_> = menu::menus().into_iter().flat_map(|(_, i)| i).collect();
     for (row, e) in rows.iter().zip(equivalents) {
         let c: Vec<_> = row.split('|').map(str::trim).collect();
-        assert_eq!(
-            [e.id.as_str(), &e.accelerator, &e.command, &e.label],
-            [c[1], c[2], c[3], c[4]]
-        );
-        let command = match e.command.as_str() {
+        assert_eq!([e.command, e.label], [c[3], c[4]]);
+        assert_eq!(menu::accelerator(&e.chord), menu::accelerator(c[2]), "{}", c[1]);
+        let command = match e.command {
             "hide" => "hide:",
             "hideOthers" => "hideOtherApplications:",
             "quit" => pm_shell::menu::QUIT_ACTION,
@@ -154,7 +153,7 @@ fn menu_matches_every_w1_equivalent_and_installs_every_command() {
         assert!(
             installed
                 .iter()
-                .any(|i| i.command == command && i.chord == e.accelerator),
+                .any(|i| i.command == command && i.chord == e.chord),
             "{}",
             e.command
         );
@@ -278,10 +277,6 @@ fn picker_light_follows_the_pointer_and_leaves_with_it() {
     assert_eq!(p.lit(), Some(0));
     p.point(None);
     assert_eq!(p.lit(), Some(2));
-    // A menu with no search field: typing lights the first row it starts.
-    assert!(p.type_ahead("ro"));
-    assert_eq!(p.lit(), Some(2));
-    assert!(!p.type_ahead("x"));
     // Clearing a query lights nothing again.
     p.search("s".into());
     assert_eq!(p.lit(), Some(0));
@@ -872,7 +867,7 @@ fn resetting_a_side_split_updates_fluid_bases_without_moving_its_neighbour() {
         .iter()
         .find(|d| d.dock == di && d.group == Some(0))
         .unwrap();
-    assert!(layout.reset_split_with_panel_heights(divider, bounds, &t, &Default::default()));
+    assert!(layout.reset_split(divider, bounds, &t, &before, Some(&Default::default())));
     let after = layout.geometry_with_panel_heights(bounds, &t, &Default::default());
     let panels: Vec<_> = after.panels.iter().filter(|p| p.dock == di).collect();
     assert_eq!(panels[0].rect.h, 350.);

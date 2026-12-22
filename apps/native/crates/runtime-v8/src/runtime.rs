@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "confined.rs"]
+mod confined;
+pub use confined::Confinement;
+
 pub(crate) struct Completion<T> {
     value: Option<Result<T>>,
     waker: Option<Waker>,
@@ -98,25 +102,6 @@ pub struct ActiveExecution {
     pub execution: u64,
     pub generation: Generation,
     pub elapsed: Duration,
-}
-#[derive(Clone)]
-pub struct GenerationPin {
-    pub generation: Generation,
-    live: Option<Arc<()>>,
-    notifier: Weak<Mailbox>,
-}
-impl std::fmt::Debug for GenerationPin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.generation.fmt(f)
-    }
-}
-impl Drop for GenerationPin {
-    fn drop(&mut self) {
-        drop(self.live.take());
-        if let Some(tx) = self.notifier.upgrade() {
-            let _ = tx.send(Command::Wake, Delivery::Immediate);
-        }
-    }
 }
 struct Execution {
     id: u64,
@@ -271,7 +256,6 @@ enum Command {
     Measure {
         reply: SharedCompletion<Vec<GenerationMemory>>,
     },
-    Wake,
     Eval {
         id: u64,
         source: Source,
@@ -281,15 +265,6 @@ enum Command {
     },
     Reload {
         id: u64,
-        source: String,
-        reply: SharedCompletion<Evaluation>,
-    },
-    Pin {
-        reply: SharedCompletion<GenerationPin>,
-    },
-    Retained {
-        id: u64,
-        pin: GenerationPin,
         source: String,
         reply: SharedCompletion<Evaluation>,
     },
@@ -514,9 +489,11 @@ mod mailbox_tests {
     #[test]
     fn ten_thousand_moves_keep_one_pending_value_per_channel() {
         let mailbox = Mailbox::new(1);
-        mailbox.send(Command::Wake, Delivery::Immediate).unwrap();
+        mailbox
+            .send(Command::MemoryPressure, Delivery::Immediate)
+            .unwrap();
         assert!(matches!(
-            mailbox.send(Command::Wake, Delivery::Immediate),
+            mailbox.send(Command::MemoryPressure, Delivery::Immediate),
             Err(Error::Busy)
         ));
         let channel = StateChannel::Pointer {
@@ -541,7 +518,10 @@ mod mailbox_tests {
             assert_eq!(queued.stats.coalesced, 9_999);
             assert_eq!(queued.stats.busy_rejections, 1);
         }
-        assert!(matches!(mailbox.receive(None), Ok(Some(Command::Wake))));
+        assert!(matches!(
+            mailbox.receive(None),
+            Ok(Some(Command::MemoryPressure))
+        ));
         assert!(matches!(
             mailbox.receive(None),
             Ok(Some(Command::Eval { id: 9_999, .. }))
@@ -551,7 +531,9 @@ mod mailbox_tests {
     #[test]
     fn a_refresh_notification_preserves_the_waiting_publication_ticket() {
         let mailbox = Mailbox::new(1);
-        mailbox.send(Command::Wake, Delivery::Immediate).unwrap();
+        mailbox
+            .send(Command::MemoryPressure, Delivery::Immediate)
+            .unwrap();
         let (publication, ticket) = eval_command(1);
         mailbox
             .send(publication, Delivery::Latest(StateChannel::Publication))
@@ -563,7 +545,10 @@ mod mailbox_tests {
             )
             .unwrap();
         assert!(ticket.try_take().is_none());
-        assert!(matches!(mailbox.receive(None), Ok(Some(Command::Wake))));
+        assert!(matches!(
+            mailbox.receive(None),
+            Ok(Some(Command::MemoryPressure))
+        ));
         assert!(matches!(
             mailbox.receive(None),
             Ok(Some(Command::Eval { id: 1, .. }))
@@ -578,7 +563,9 @@ mod mailbox_tests {
             pointer: 1,
         };
         let other = StateChannel::Publication;
-        mailbox.send(Command::Wake, Delivery::Immediate).unwrap();
+        mailbox
+            .send(Command::MemoryPressure, Delivery::Immediate)
+            .unwrap();
         for (id, delivery) in [
             (1, Delivery::Latest(pointer.clone())),
             (2, Delivery::Latest(other)),
@@ -593,7 +580,10 @@ mod mailbox_tests {
             assert_eq!(queued.latest.len(), 2);
             assert_eq!(queued.stats.deferred_discrete, 1);
         }
-        assert!(matches!(mailbox.receive(None), Ok(Some(Command::Wake))));
+        assert!(matches!(
+            mailbox.receive(None),
+            Ok(Some(Command::MemoryPressure))
+        ));
         for want in [2, 1, 3, 4] {
             assert!(
                 matches!(mailbox.receive(None), Ok(Some(Command::Eval { id, .. })) if id == want)
@@ -772,28 +762,6 @@ impl Realm {
     pub fn measure(&self) -> Result<Ticket<Vec<GenerationMemory>>> {
         let (ticket, reply) = ticket(0);
         self.send(Command::Measure { reply })?;
-        Ok(ticket)
-    }
-    pub fn pin(&self) -> Result<Ticket<GenerationPin>> {
-        let (ticket, reply) = ticket(0);
-        self.send(Command::Pin { reply })?;
-        Ok(ticket)
-    }
-    pub fn invoke_retained(
-        &self,
-        pin: &GenerationPin,
-        source: impl Into<String>,
-    ) -> Result<Ticket<Evaluation>> {
-        let source = source.into();
-        self.check_source(&source)?;
-        let id = self.inner.control.ids.fetch_add(1, Ordering::Relaxed);
-        let (ticket, reply) = ticket(id);
-        self.send(Command::Retained {
-            id,
-            pin: pin.clone(),
-            source,
-            reply,
-        })?;
         Ok(ticket)
     }
     /// Inspect a hung or active realm without entering JavaScript.
@@ -1102,17 +1070,6 @@ impl RuntimePool {
         }
         self.start_realm(kind)
     }
-    /// Shipped panel code gets a larger ceiling on the same shared account,
-    /// while the host remounts the panel after a terminal memory failure.
-    pub fn builtin_panel_realm(
-        &self,
-        panel: &str,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Realm> {
-        let mut limits = self.config.limits.clone();
-        limits.heap_bytes = crate::host::builtin_heap_bytes(panel);
-        self.start_realm_with(RealmKind::V4Extension(panel.into()), limits, Some(wake), None)
-    }
     /// Shipped built-in panels share a single V8 isolate per window, each with
     /// its own isolated `v8::Context` and native host state. Eliminates ~15 MB
     /// of V8 sandbox memory and 2 threads per built-in panel.
@@ -1199,15 +1156,6 @@ impl RuntimePool {
             .map_err(|e| Error::Host(e.to_string()))?;
         realms.insert(kind.clone(), Arc::downgrade(&inner));
         Ok(Realm { inner })
-    }
-    /// Whole editor closure switches to Compat when any provider has a v1–3 fork.
-    pub fn builtin(&self, id: &str, compat_editor: bool) -> Result<Realm> {
-        let kind = builtin_cluster(id);
-        self.realm(if compat_editor && kind == RealmKind::BuiltinEditor {
-            RealmKind::Compat
-        } else {
-            kind
-        })
     }
 }
 
@@ -1424,7 +1372,6 @@ struct Live {
     generation: Generation,
     storage: Value,
     hot: Value,
-    pins: Arc<()>,
     requests: Vec<Request>,
     next_wake: Option<Instant>,
 }
@@ -1450,7 +1397,6 @@ impl Live {
             generation,
             storage,
             hot,
-            pins: Arc::new(()),
             requests: vec![],
             next_wake: None,
         })
@@ -1476,7 +1422,6 @@ impl Live {
             generation,
             storage,
             hot,
-            pins: Arc::new(()),
             requests: vec![],
             next_wake: None,
         })
@@ -1587,7 +1532,7 @@ impl Live {
                     reserved,
                 }),
                 Err(error) => {
-                    completed.push(json!([id,{"error":error.to_string()}]));
+                    completed.push(json!([id,{"error":crate::plain_error(&error.to_string())}]));
                     retired += 1;
                     released += reserved;
                 }
@@ -1606,7 +1551,7 @@ impl Live {
                         json!({"status":response.status,"url":response.url,"headers":response.headers,"body":request.id})
                     },
                     Ok(_)=>{request.cancel.cancel();request.job.cancel();json!({"error":"Host response quota"})},
-                    Err(error)=>json!({"error":error.to_string()})
+                    Err(error)=>json!({"error":crate::plain_error(&error.to_string())})
                 };completed.push(json!([request.id,data]));false
             }else{true}
         });
@@ -1659,12 +1604,7 @@ impl Live {
             poll_us = (poll_us * 2).min(4_000);
         }
     }
-    fn commit(
-        &mut self,
-        previous: Option<&Generation>,
-        config: &Config,
-        retained: bool,
-    ) -> Result<()> {
+    fn commit(&mut self, previous: Option<&Generation>, config: &Config) -> Result<()> {
         let effects = self.vm.effects()?;
         let ops = effects["ops"]
             .as_array()
@@ -1679,18 +1619,14 @@ impl Live {
         }
         // Finish every fallible JS step before the kernel's atomic publication.
         self.update_schedule()?;
-        if retained {
-            config.kernel.commit_retained(&self.generation, ops)?;
-        } else {
-            config.kernel.commit_activation(
-                previous,
-                &self.generation,
-                ops,
-                &effects["storage"],
-            )?;
-            self.storage = effects["storage"].clone();
-            self.hot = effects["hot"].clone();
-        }
+        config.kernel.commit_activation(
+            previous,
+            &self.generation,
+            ops,
+            &effects["storage"],
+        )?;
+        self.storage = effects["storage"].clone();
+        self.hot = effects["hot"].clone();
         Ok(())
     }
     fn update_schedule(&mut self) -> Result<()> {
@@ -1739,12 +1675,10 @@ impl Drop for CloseMailbox<'_> {
         for command in mailbox.take_closed() {
             match command {
                 Command::MemoryPressure => continue,
-                Command::Wake => continue,
                 Command::Measure { reply } => complete(reply, Err(Error::Closed)),
-                Command::Pin { reply } => complete(reply, Err(Error::Closed)),
-                Command::Eval { reply, .. }
-                | Command::Reload { reply, .. }
-                | Command::Retained { reply, .. } => complete(reply, Err(Error::Closed)),
+                Command::Eval { reply, .. } | Command::Reload { reply, .. } => {
+                    complete(reply, Err(Error::Closed))
+                }
             }
         }
     }
@@ -1818,20 +1752,16 @@ fn worker(
         })
     };
     let mut current = initial;
-    let mut retained: HashMap<u64, Live> = HashMap::new();
     // Set after work that grew a heap: an isolate idle this long gives back
     // what it grew past its live size.
     let mut trim_at = Some(Instant::now() + IDLE_TRIM);
     while !control.closing.load(Ordering::Acquire) {
-        retained.retain(|_, live| Arc::strong_count(&live.pins) > 1);
         let held = current
             .as_ref()
             .ok()
             .map(|live| live.vm.memory())
-            .into_iter()
-            .chain(retained.values().map(|live| live.vm.memory()))
             .map(|m| m.physical_heap_bytes as u64 + m.external_bytes as u64)
-            .sum();
+            .unwrap_or(0);
         memory.report(pm_memory::other(held));
         let wake = current.as_ref().ok().and_then(|live| live.next_wake);
         let deadline = match (wake, trim_at) {
@@ -1849,9 +1779,6 @@ fn worker(
                 if trim_at.is_some_and(|at| at <= Instant::now()) {
                     trim_at = None;
                     if let Ok(live) = &mut current {
-                        live.vm.trim();
-                    }
-                    for live in retained.values_mut() {
                         live.vm.trim();
                     }
                     // Native host replies are allocated on this owner too.
@@ -1872,7 +1799,7 @@ fn worker(
                     );
                     let result = live
                         .pump(&config)
-                        .and_then(|_| live.commit(Some(&live.generation.clone()), &config, false));
+                        .and_then(|_| live.commit(Some(&live.generation.clone()), &config));
                     drop(guard);
                     if let Err(error) = result {
                         if control.report_panel_memory(&error, Some(live), &name, &config.limits) {
@@ -1895,12 +1822,8 @@ fn worker(
                 if let Ok(live) = &mut current {
                     live.vm.trim();
                 }
-                for live in retained.values_mut() {
-                    live.vm.trim();
-                }
                 pm_memory::pressure_relief();
             }
-            Command::Wake => continue,
             Command::Measure { reply } => {
                 let mut measurements = Vec::new();
                 if let Ok(live) = &current {
@@ -1910,26 +1833,8 @@ fn worker(
                         memory: live.vm.memory(),
                     });
                 }
-                for live in retained.values() {
-                    measurements.push(GenerationMemory {
-                        generation: live.generation.clone(),
-                        retired: true,
-                        memory: live.vm.memory(),
-                    });
-                }
                 complete(reply, Ok(measurements));
             }
-            Command::Pin { reply } => complete(
-                reply,
-                current
-                    .as_ref()
-                    .map(|live| GenerationPin {
-                        generation: live.generation.clone(),
-                        live: Some(live.pins.clone()),
-                        notifier: notifier.clone(),
-                    })
-                    .map_err(Clone::clone),
-            ),
             Command::Eval {
                 id,
                 source,
@@ -1967,7 +1872,7 @@ fn worker(
                         // Keep the watchdog armed through effect serialization and commit.
                         let guard = Guard::new(&live.vm, &live.generation, id, &config, &control);
                         let result = live.run(&source, id, &config, &control).and_then(|value| {
-                            live.commit(Some(&live.generation.clone()), &config, false)?;
+                            live.commit(Some(&live.generation.clone()), &config)?;
                             Ok(Evaluation {
                                 generation: live.generation.clone(),
                                 value,
@@ -2052,7 +1957,7 @@ fn worker(
                     let result = candidate
                         .run(&source, id, &config, &control)
                         .and_then(|value| {
-                            candidate.commit(Some(&old.generation), &config, false)?;
+                            candidate.commit(Some(&old.generation), &config)?;
                             Ok(value)
                         });
                     drop(guard);
@@ -2074,93 +1979,22 @@ fn worker(
                         if let Ok(mut old) = std::mem::replace(&mut current, Ok(candidate)) {
                             old.cancel_io();
                             let guard = Guard::new(&old.vm, &old.generation, id, &config, &control);
-                            let retired = old.vm.retire();
+                            let _ = old.vm.retire();
                             drop(guard);
                             config.kernel.revoke_generation(&old.generation);
                             config.kernel.seal_open_gestures(&old.generation);
-                            if retired.is_ok() && Arc::strong_count(&old.pins) > 1 {
-                                retained.insert(old.generation.number, old);
-                            }
                         }
                         complete(reply, Ok(result));
                     }
                     Err(error) => complete(reply, Err(error)),
                 }
             }
-            Command::Retained {
-                id,
-                pin,
-                source,
-                reply,
-            } => {
-                let is_current = current.as_ref().is_ok_and(|v| {
-                    v.generation == pin.generation
-                        && pin.live.as_ref().is_some_and(|p| Arc::ptr_eq(&v.pins, p))
-                });
-                let live = if is_current {
-                    current.as_mut().ok()
-                } else {
-                    retained.get_mut(&pin.generation.number).filter(|v| {
-                        v.generation == pin.generation
-                            && pin.live.as_ref().is_some_and(|p| Arc::ptr_eq(&v.pins, p))
-                    })
-                };
-                let result = if let Some(live) = live {
-                    let guard = Guard::new(&live.vm, &live.generation, id, &config, &control);
-                    let result = live.run(&source, id, &config, &control).and_then(|value| {
-                        live.commit(None, &config, true)?;
-                        Ok(Evaluation {
-                            generation: live.generation.clone(),
-                            value,
-                            cache_hits: live.vm.cache_hits,
-                        })
-                    });
-                    drop(guard);
-                    result
-                } else {
-                    Err(Error::StaleGeneration)
-                };
-                let mut failed = matches!(
-                    result,
-                    Err(Error::Terminated
-                        | Error::Quota(HEAP_FULL | "heap" | "external memory")
-                        | Error::Closed)
-                );
-                if result.is_err() && !failed {
-                    let live = if is_current {
-                        current.as_mut().ok()
-                    } else {
-                        retained.get_mut(&pin.generation.number)
-                    };
-                    if let Some(live) = live {
-                        let guard = Guard::new(&live.vm, &live.generation, id, &config, &control);
-                        failed = live.restore_storage().is_err();
-                        drop(guard);
-                    }
-                }
-                if failed {
-                    if is_current {
-                        if let Ok(live) = &mut current {
-                            fail_generation(live, &config);
-                        }
-                        drop(std::mem::replace(&mut current, Err(Error::Closed)));
-                        current = recover(&name, &kind, &config);
-                    } else if let Some(mut live) = retained.remove(&pin.generation.number) {
-                        fail_generation(&mut live, &config);
-                    }
-                }
-                complete(reply, result);
-            }
         }
     }
     if let Ok(live) = &mut current {
         fail_generation(live, &config);
     }
-    for live in retained.values_mut() {
-        fail_generation(live, &config);
-    }
     drop(current);
-    drop(retained);
     control.closing.store(true, Ordering::Release);
     drop(receiver);
     control.disposed.store(true, Ordering::Release);

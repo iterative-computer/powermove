@@ -38,7 +38,6 @@ const ROWS: usize = 3;
 /// Where every reading is taken: one frame in at 30 fps.
 const AT: i64 = TICKS_PER_SECOND / 30;
 
-// ---------------------------------------------------------------- the record
 
 struct Row {
     case: String,
@@ -118,7 +117,6 @@ impl Audit {
     }
 }
 
-// ----------------------------------------------------------------- the chart
 
 /// The chart's R′G′B′ (display-encoded) values: a grey ramp, 75 % bars, and
 /// skin, sky, near black, near white, the primaries and a purple.
@@ -186,7 +184,7 @@ fn patch_means(px: &[[f64; 3]], w: usize, h: usize) -> Vec<[f64; 3]> {
         .collect()
 }
 
-// ------------------------------------------------- Y′CbCr, as H.273 defines it
+// Y′CbCr, as H.273 defines it
 
 #[derive(Clone, Copy)]
 struct Ycc {
@@ -239,7 +237,6 @@ impl Ycc {
     }
 }
 
-// ---------------------------------------------------------------- the tools
 
 fn ffmpeg_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh before this test"))
@@ -478,7 +475,6 @@ fn bits_of(pix: &str) -> u32 {
     }
 }
 
-// --------------------------------------------------------------- the project
 
 fn channel(v: Value) -> Value {
     json!({"v": v, "kf": [], "expr": null})
@@ -617,7 +613,6 @@ fn image_layer(asset: &str) -> Value {
     )
 }
 
-// ---------------------------------------------------------------- the export
 
 fn settings(format: ExportFormat, color: OutputColor, alpha: AlphaOutput) -> ExportSettings {
     let end = AT
@@ -695,7 +690,6 @@ fn media(entries: &[(&str, &Path)]) -> MediaCatalog {
     m
 }
 
-// ---------------------------------------------------------------- the viewer
 
 /// The viewer's linear Display P3 pixels as display-encoded Rec.709.
 fn encoded_rec709(pixels: &[[f64; 3]]) -> Vec<[f64; 3]> {
@@ -786,7 +780,7 @@ fn viewer_frame(
     (encoded_rec709(&frame.pixels.unwrap()), scope)
 }
 
-// ------------------------------------------------- published camera formulas
+// published camera formulas
 
 /// RGB to XYZ from chromaticities and a D65 white.
 fn to_xyz(p: [[f64; 2]; 3]) -> [[f64; 3]; 3] {
@@ -933,7 +927,6 @@ fn srgb_decode(e: f64) -> f64 {
     }
 }
 
-// -------------------------------------------------------------------- tests
 
 /// Sources (brief item 1): every SDR codec, depth and range a colourist brings, tagged
 /// and untagged, read to the R′G′B′ its codes hold.
@@ -1629,7 +1622,6 @@ fn mid_grey_lands_on_the_bt709_code(dir: &Path, audit: &mut Audit) {
     }
 }
 
-// ------------------------------------------------------------------- grading
 
 /// The look a .cube and a .3dl hold: bends and mixes the channels.
 fn look(r: f64, g: f64, b: f64) -> [f64; 3] {
@@ -2089,7 +2081,6 @@ fn grades_match_their_published_formulas() {
     audit.finish("grading");
 }
 
-// -------------------------------------------------------------------- scopes
 
 /// Scopes (item 3) read the shown frame: levels where the patch values put them,
 /// 75 % bars on the vectorscope's targets, legal and full-range clips alike.
@@ -2251,7 +2242,6 @@ fn scopes_put_patches_at_their_levels_and_targets() {
     audit.finish("scopes");
 }
 
-// -------------------------------------------------------------------- output
 
 /// A file name, its format and colour, the tolerance, and the tags
 /// (primaries, transfer, matrix, range) FFprobe must read.
@@ -2650,7 +2640,6 @@ fn exports_hold_the_frame_and_say_what_it_is() {
     audit.finish("output");
 }
 
-// -------------------------------------------------------------------- viewer
 
 /// Viewer (item 5): the viewer, SDR and EDR, against the export; and the project's working
 /// space settings.

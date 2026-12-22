@@ -1346,12 +1346,6 @@ impl Tasks {
 }
 
 const GONE: &str = "This agent run is no longer active.";
-fn child_thread(task: &Value) -> String {
-    task["childThreadId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
-}
 fn timeout(args: &Value) -> Duration {
     Duration::from_millis(args["timeoutMs"].as_u64().unwrap_or(90_000).min(90_000))
 }

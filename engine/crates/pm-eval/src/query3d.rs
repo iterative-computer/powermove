@@ -64,6 +64,29 @@ pub enum ModelAsset {
     Unloadable(Arc<str>),
 }
 
+impl ModelAsset {
+    /// The box from `min` to `max`, standing in for a model whose geometry
+    /// isn't loaded.
+    pub fn boxed(min: Vec3, max: Vec3) -> ModelAsset {
+        let geometry = pm_geom3d::primitives::Geometry {
+            positions: [min, max, min]
+                .into_iter()
+                .flat_map(|p| p.map(|v| v as f32))
+                .collect(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            indexed: false,
+            groups: Vec::new(),
+        };
+        ModelAsset::Mesh(
+            Arc::new(TriangleMesh::new(&geometry)),
+            3,
+            Arc::new(geometry),
+        )
+    }
+}
+
 /// The [`JsThrow`] kind of a question that met an [`ModelAsset::Unloadable`]
 /// model: not today's answer, so hosts report it as a named failure.
 pub const MODEL_UNLOADABLE: &str = "ModelUnloadable";
@@ -120,6 +143,37 @@ pub trait Geometry3d {
     /// actually reached by the native query.
     fn invalid_scene(&self, _id: &str) -> bool {
         false
+    }
+}
+
+/// A [`Geometry3d`] host for edits, which have no model assets: each imported
+/// model stands in as the box its import recorded.
+#[derive(Default)]
+pub struct ModelBoxes {
+    /// The least and greatest corner per asset id.
+    pub boxes: HashMap<String, (Vec3, Vec3)>,
+    scenes: SceneCache,
+}
+
+impl LayerHost for ModelBoxes {
+    fn geometry(&mut self) -> Option<&mut dyn Geometry3d> {
+        Some(self)
+    }
+}
+
+impl Geometry3d for ModelBoxes {
+    fn model(&mut self, id: &str) -> ModelAsset {
+        self.boxes
+            .get(id)
+            .map_or(ModelAsset::Missing, |&(min, max)| ModelAsset::boxed(min, max))
+    }
+
+    fn view_camera(&self) -> Option<Camera> {
+        None
+    }
+
+    fn scenes(&mut self) -> &mut SceneCache {
+        &mut self.scenes
     }
 }
 
@@ -240,6 +294,26 @@ fn source_of(source: &Map) -> Option<Source> {
         }));
     }
     None
+}
+
+/// Readies an evaluated scene's sources for measuring: Studio's rounded box
+/// fills the same box as a plain one, and a source that builds no mesh here (a
+/// generated plant, a malformed mesh) is left without geometry.
+fn measurable_sources(scene: &mut Map) {
+    let objects = scene.get_mut("objects").and_then(Value::as_array_mut);
+    for object in objects.into_iter().flatten() {
+        let Some(source) = object.as_object_mut().and_then(|o| o.get_mut("source")) else {
+            continue;
+        };
+        if let Value::Object(source) = source
+            && text(source, "primitive").as_deref() == Some("roundedBox")
+        {
+            source.insert("primitive", Value::String("box".into()));
+        }
+        if pm_geom3d::scene_validation::validate_source(source).is_err() {
+            *source = Value::Object(Map::new());
+        }
+    }
 }
 
 fn source_key(source: &Source) -> u64 {
@@ -710,10 +784,12 @@ impl<'d> Scope<'_, 'd> {
         if let Some(s) = g.scenes().compositions.get(&key) {
             return Ok(s.clone());
         }
-        let evaluated = self.composition_scene(time)?;
-        let Value::Object(scene) = &evaluated.scene else {
+        let mut evaluated = self.evaluated_scene(time)?;
+        let Value::Object(scene) = &mut evaluated.scene else {
             return Err(JsThrow::type_error("the evaluated 3D scene"));
         };
+        measurable_sources(scene);
+        let scene = &*scene;
         let layers: Vec<&'d Node> = self.layers().iter().collect();
         let mut worlds: HashMap<String, Mat4> = HashMap::new();
         let mut starts: HashMap<String, f64> = HashMap::new();
@@ -998,6 +1074,37 @@ impl<'d> Scope<'_, 'd> {
             .map(|r| rect_bounds(r.x0, r.y0, r.x1, r.y1)))
     }
 
+    /// Transform a host-measured local box directly into the group's space.
+    pub(crate) fn group_object_box(
+        &mut self,
+        layer: &'d Node,
+        time: f64,
+        inverse: &Mat4,
+        host: &dyn LayerHost,
+    ) -> JsResult<Option<Box3>> {
+        // Recipe animation can replace both the authored source and its
+        // offset. Let the scene evaluate those together.
+        let Some(source) = layer
+            .get("d")
+            .and_then(|d| d.get("data")?.get("object"))
+            .filter(|o| !node::truthy(o.get("generation")))
+            .and_then(|o| o.get("source"))
+        else {
+            return Ok(None);
+        };
+        let Some((min, max)) = host.group_object_bounds(
+            source,
+            self.project.root().get("assets"),
+            (time - node::to_number(layer.get("from"))).max(0.0),
+        ) else {
+            return Ok(None);
+        };
+        let world = self.world3d(layer, time, false)?;
+        Ok(Some(
+            Box3 { min, max }.transformed(&m3::multiply(inverse, &world)),
+        ))
+    }
+
     /// `modelGroupBounds(PM, group, time)` (the caller checked
     /// `isModelGroup`), with its depth extent (`z0`, `z1`).
     pub fn model_group_bounds3d(
@@ -1006,10 +1113,6 @@ impl<'d> Scope<'_, 'd> {
         time: f64,
         host: &mut dyn LayerHost,
     ) -> JsResult<Option<Bounds>> {
-        let Some(g) = host.geometry() else {
-            return Err(host_only("model group bounds"));
-        };
-        let scene = self.composition_scene3d(time, g)?;
         let inverse = m3::invert(&self.world3d(group, time, false)?);
         let gid = node::get(group, b"id").to_js();
         let mut b = Box3::EMPTY;
@@ -1023,6 +1126,14 @@ impl<'d> Scope<'_, 'd> {
             }
             match Role3d::of(child) {
                 Some(Role3d::Object) => {
+                    if let Some(bounds) = self.group_object_box(child, time, &inverse, host)? {
+                        b.union(&bounds);
+                        continue;
+                    }
+                    let g = host
+                        .geometry()
+                        .ok_or_else(|| host_only("model group bounds"))?;
+                    let scene = self.composition_scene3d(time, g)?;
                     let id = node::to_js_string(node::member(Some(child), "id")).to_string_lossy();
                     if let Some(o) = scene.scene.object_box(&id) {
                         b.union(&o.transformed(&inverse));

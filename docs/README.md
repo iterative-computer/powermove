@@ -10,8 +10,8 @@ these docs are relative to the repository root unless they are links.
   was built from; its Electron-host sections are historical.
 - [pm-kernel](native/kernel.md): the single-writer kernel actor, transactions
   and history. [Document API](gpui/core-api.md) for panels.
-- [Native shell](native/shell.md), [app integration](native/integration.md)
-  and [application services](native/services.md).
+- [Native shell](native/shell.md) and
+  [application services](native/services.md).
 - [Engine service](native/engine-service.md) and the
   [native engine boundary](gpui/engine-boundary.md).
 - [Project file guard](native/file-guard.md) and
@@ -20,15 +20,13 @@ these docs are relative to the repository root unless they are links.
 
 ## Engine
 
-- Contracts: [RFCs](engine/rfcs/README.md) and the Phase 0
-  [spike reports](engine/spikes/README.md).
+- Contracts: [RFCs](engine/rfcs/README.md).
 - Correctness: [gate policy](engine/gate-policy.md),
   [quality ledger](engine/quality-ledger.md) (where the engine deliberately
   differs from Powermove 1), [parity corpus](engine/corpus.md).
 - Evaluation: [pm-eval](engine/pm-eval.md),
   [layers](engine/pm-eval-layers.md), [pm-edit](engine/pm-edit.md),
-  [expressions](engine/expressions.md), [document storage](engine/document-memory.md),
-  [write path and pm-wasm](engine/write-path.md).
+  [expressions](engine/expressions.md), [document storage](engine/document-memory.md).
 - Rendering: [pm-render](engine/pm-render.md), [compositing](engine/composite.md),
   [effects and GLSL](engine/effects.md), [shaders](engine/shaders.md),
   [motion](engine/motion.md), [vector](engine/vector.md),
@@ -37,7 +35,7 @@ these docs are relative to the repository root unless they are links.
   [8-bit export](engine/color-depth-export.md), [HDR and camera log](engine/hdr.md),
   [video reading](engine/video-parity.md).
 - 3D: [scene renderer](engine/scene3d.md), [glTF](engine/gltf.md),
-  [Blender](engine/blender.md), [Studio redesign](3d-studio-redesign.md).
+  [Blender](engine/blender.md), [Studio](3d-studio-redesign.md).
 - Media: [pm-media](engine/media.md), [input formats](engine/formats.md),
   [media store](engine/media-store.md), [long-GOP scrub](engine/scrub.md).
 - Audio and export: [pm-audio](engine/pm-audio.md), [export](engine/export.md),
@@ -55,7 +53,7 @@ these docs are relative to the repository root unless they are links.
 - Powermove 1 compatibility: [compatibility realm](native/compat-realm.md),
   [WebKit host](native/compat-host.md), [remote DOM](native/remote-dom.md),
   [V8 runtime](native/runtime-v8.md), [recorder canvas](native/recorder.md),
-  [themes](native/themes.md) and the [theme inventory](native/t1-themes.md);
+  [themes](native/themes.md);
   [extension compatibility in the engine](engine/extensions-compat.md).
 - Panels models: [agent](native/panels/agentpanel.md),
   [inspector](native/panels/inspector.md), [media](native/panels/media.md),
@@ -63,21 +61,21 @@ these docs are relative to the repository root unless they are links.
 - Editing and media: [pro editing](native/pro-editing.md),
   [pro media and colour](native/pro-media.md), [Studio document](native/scene3d.md),
   [Studio commands](native/studio3d-command-contract.md).
-- Tools: [headless CLI](native/cli.md), [behaviour traces](native/traces.md).
-- Parity with Powermove 1: [acceptance harness](native/acceptance.md),
-  [workflows](native/w1-workflows.md), [keymap](native/w1-keymap.md),
-  [e2e triage](native/e2e-triage.csv), [surface inventory](native/surfaces.md),
-  [main delta](native/main-delta.md). Tests read several of these files.
+- Tools: [headless CLI](native/cli.md).
+- Acceptance: `cargo test -p pm-acceptance` in `apps/native` runs every case in
+  [its list](../apps/native/crates/acceptance/src/lib.rs) and names each that
+  fails. It also compares the tool catalogue and the keymap with
+  `crates/acceptance/data`; after a change you meant to make, run it once with
+  `PM_RECORD=1` and commit the new files.
+- [Powermove 1's keymap](native/w1-keymap.md), read by the shell's tests.
 
 ## Design
 
-- [Design language](design.md) and the native
-  [design system](native/design/language.md) with its [tokens](native/design/tokens.md).
+- [Design language](native/design/language.md) and its
+  [tokens](native/design/tokens.md).
 - [Panel specs](native/design/panels/README.md) and
   [surface specs](native/design/surfaces/README.md);
   [Media Offline](native/design/media-offline.md).
-- Mockups: [editor](native/design/editor-mockup-v3.html),
-  [panels](native/design/panels-mockup.html).
 
 ## Release
 

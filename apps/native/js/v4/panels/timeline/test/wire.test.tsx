@@ -1,37 +1,42 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { TimelinePanel } from "../panel";
 import { checkFrame } from "../model";
-import type { Intent, PropertyRow } from "../model";
+import type { Intent, PropertyRow, TimelineFrame } from "../model";
 import { states, frame, layer } from "./fixtures";
-import { recorder, nativeValidators } from "./helpers";
+import { replay } from "../../../eval/native-wire";
+import { changes, read } from "../../../test/reader";
+import { recorder } from "./helpers";
 import type { SurfaceRoot } from "../../../src/renderer";
 import type { Commit } from "../../../src/protocol";
 
-function replay(commits: Commit[], flags: string[] = []) {
-  const result = Bun.spawnSync([nativeValidators().surface, ...flags], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-}
-function tree(root: SurfaceRoot) {
-  const visit = (node: typeof root.host.root): unknown => ({
-    type: node.type,
-    props: node.props,
-    ...(node.textContent && !node.children.length
-      ? { text: node.textContent }
-      : {}),
-    ...(node.children.length ? { children: node.children.map(visit) } : {}),
-  });
-  return visit(root.host.root);
-}
 function byId(root: SurfaceRoot, id: string) {
   return [...root.host.nodes.values()].find((n) => n.props.id === id)!;
 }
+function hoverOnly(node: ReturnType<typeof byId>) {
+  const metadata = node.props.metadata;
+  return metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? metadata.hoverOnly
+    : undefined;
+}
+
+test("Agent Group badges distinguish collapsed elements from ordinary groups", async () => {
+  const { root } = recorder();
+  for (const smartGroup of [false, true]) {
+    const row = { ...layer(), layerKind: "group", smartGroup };
+    await root.render(
+      <TimelinePanel
+        frame={frame({ window: { total: 1, first: 0, rows: [row] } })}
+        send={() => {}}
+      />,
+    );
+    const symbol = smartGroup ? "square.stack.3d.up" : "square.stack";
+    expect(
+      [...root.host.nodes.values()].map((n) => n.props.attr),
+    ).toContainEqual({ symbol });
+  }
+  await root.dispose();
+});
+
 function focusIds(root: SurfaceRoot, focus: number[]) {
   return focus.map(
     (id) =>
@@ -47,23 +52,247 @@ async function drive(
   await root.drive(byId(root, id).id, type, detail);
 }
 
-describe("timeline: accepted six-op trees (provisional placeholders, not visual acceptance)", () => {
-  for (const [name, make] of Object.entries(states))
-    test(name, async () => {
-      const { root, commits } = recorder();
-      const f = checkFrame(make(), { first: 0, visible: 10 });
-      await root.render(<TimelinePanel frame={f} send={() => {}} />);
-      for (const result of replay(commits)) {
-        expect(result.accepted).toBe(true);
-        expect(result.diagnostics).toEqual([]);
-        expect(result.wireDiagnostics).toEqual([]);
-        expect(result.accessibilityNodes).toBe(
-          Object.keys(result.nodes).length,
-        );
-      }
-      expect(tree(root)).toMatchSnapshot();
-      await root.dispose();
-    });
+async function show(value: TimelineFrame) {
+  const { root, commits } = recorder();
+  const shown = checkFrame(value, { first: 0, visible: 10 });
+  await root.render(<TimelinePanel frame={shown} send={() => {}} />);
+  const reading = read(commits);
+  const { nodes } = root.inspect();
+  const props = (id: string) => nodes.find((n) => n.props.id === id)!.props;
+  await root.dispose();
+  return { reading, props, nodes };
+}
+const usual = (await show(frame())).reading;
+const HEADLINE = [
+  '"Headline"',
+  'Button "Parent: None · Drag to a layer" off',
+  'Button "Toggle 3D Layer" off',
+  'Button "Toggle Lock"',
+  'Button "Toggle Visibility"',
+];
+/** The one layer's row, gone. */
+const NO_HEADLINE = [
+  '- TreeItem "Headline, text layer, 0:00 to 0:10"',
+  '- "01"',
+  '- Button "Expand Headline"',
+  '- "Headline"',
+  '- Button "Parent: None · Drag to a layer"',
+  '- Button "Toggle 3D Layer"',
+  '- Button "Toggle Lock"',
+  '- Button "Toggle Visibility"',
+];
+
+test("a composition with one layer", () => {
+  expect(usual.lines).toEqual([
+    'Group "Timeline"',
+    'GenericContainer "Open compositions"',
+    'GenericContainer "Launch Film" selected',
+    'RadioGroup "Timeline mode"',
+    'RadioButton "Layers" on',
+    'RadioButton "Tracks" off',
+    'GenericContainer "Timeline tracks"',
+    'Button "Play" (Play / Pause (Space))',
+    'Button "Current time" = "0 hours 0 minutes 4 seconds 15 frames" (Current time (30 fps))',
+    'Button "Snapping" on',
+    'Tree "Layers"',
+    'TreeItem "Headline, text layer, 0:00 to 0:10" closed',
+    '"01"',
+    'Button "Expand Headline"',
+    ...HEADLINE,
+    '"Rendered 0:00 to 0:12, rendering 0:12 to 0:14"',
+  ]);
+});
+
+test("without a project, only the way to open one", async () => {
+  const { reading } = await show(states["empty-no-project"]());
+  expect(reading.lines).toEqual([
+    'Group "Timeline"',
+    'GenericContainer "Open compositions"',
+    'Group "No Composition"',
+    '"Open a project to start editing."',
+    'Button "Open…"',
+  ]);
+});
+
+test.each<[keyof typeof states, string[]]>([
+  [
+    "empty-composition",
+    [
+      ...NO_HEADLINE,
+      '+ "This composition is empty"',
+      '+ Button "Text" (Text (⌘T))',
+      '+ Button "Shape" (Shape (⇧⌘Y))',
+      '+ Button "Solid" (Solid (⌘Y))',
+      '+ Button "Null" (Null (⌥⇧⌘Y))',
+      '+ Button "Import…" (Import (⌘I))',
+      '+ "or drop media here"',
+    ],
+  ],
+  [
+    "selected",
+    ['~ TreeItem "Headline, text layer, 0:00 to 0:10" selected closed'],
+  ],
+  [
+    "disabled",
+    [
+      '~ Button "Toggle 3D Layer" off disabled',
+      '+ TreeItem "Opacity, 100 percent"',
+      '+ Button "Previous Keyframe (⇧J)" disabled',
+      '+ Button "Remove Keyframe" disabled',
+      '+ Button "Next Keyframe (⇧K)"',
+      '+ "Opacity" (opacity)',
+      '+ NumberInput "Opacity" = "100 percent" disabled',
+    ],
+  ],
+  ["error", ['+ Status "That time is outside the composition"']],
+  [
+    "multi-select",
+    [
+      '~ TreeItem "Headline, text layer, 0:00 to 0:10" selected closed',
+      '+ TreeItem "Headline, text layer, 0:00 to 0:10" selected closed',
+      '+ "02"',
+      '+ Button "Expand Headline"',
+      ...HEADLINE.map((line) => `+ ${line}`),
+      '+ Status "2 layers selected"',
+    ],
+  ],
+  [
+    "playing",
+    [
+      '- Button "Play"',
+      '+ Button "Pause" (Play / Pause (Space))',
+      '~ Button "Current time" = "0 hours 0 minutes 4 seconds 16 frames" (Current time (30 fps))',
+    ],
+  ],
+  ["graph-empty", ['+ Button "Graph Options"']],
+  ["graph-selected", ['+ Button "Graph Options"']],
+  [
+    "tracks",
+    [
+      '~ RadioButton "Layers" off',
+      '~ RadioButton "Tracks" on',
+      '- Tree "Layers"',
+      ...NO_HEADLINE,
+      '+ Tree "Tracks"',
+      '+ TreeItem "A1"',
+      '+ Button "Solo Track" off',
+      '+ Button "Mute Track" off',
+      '+ Button "Lock Track" off',
+    ],
+  ],
+  [
+    "time-edit",
+    ['- Button "Current time"', '+ TextInput "Current time" = "4.5s"'],
+  ],
+  [
+    "rename-and-tabs",
+    [
+      '+ Button "Close Launch Film"',
+      '+ GenericContainer "Endcard"',
+      '+ Button "Close Endcard"',
+      '- "Headline"',
+      '+ TextInput "Headline" = "Headline"',
+    ],
+  ],
+  [
+    "scale-compound",
+    [
+      ...NO_HEADLINE,
+      '+ TreeItem "Scale, 100 by 100 percent, animated, keyframe at playhead"',
+      '+ Button "Previous Keyframe (⇧J)"',
+      '+ Button "Remove Keyframe"',
+      '+ Button "Next Keyframe (⇧K)"',
+      '+ "Scale" (scale)',
+      '+ "Scale x, 100"',
+      '+ "100"',
+      '+ "Scale y, 100"',
+      '+ "100"',
+      '+ Button "Unlock Aspect Ratio"',
+    ],
+  ],
+])("%s changes only what it must", async (state, expected) => {
+  expect(changes(usual, (await show(states[state]())).reading)).toEqual(
+    expected,
+  );
+});
+
+test("the head's own controls come before Snapping; a track's name after its chevron's place", async () => {
+  const graph = (await show(states["graph-empty"]())).reading.lines;
+  expect(graph[graph.indexOf('Button "Graph Options"') + 1]).toBe(
+    'Button "Snapping" on',
+  );
+  const { nodes } = await show(states.tracks());
+  const around = (id: number) => nodes.find((n) => n.children.includes(id))!;
+  const name = around(nodes.find((n) => n.text === "A1")!.id);
+  const [place, next] = around(name.id).children;
+  expect(next).toBe(name.id);
+  expect(nodes.find((n) => n.id === place)!.props.style).toMatchObject({
+    width: { token: "metrics.hit" },
+  });
+});
+
+// These read the same; the difference is what the native side draws from.
+test.each<[keyof typeof states, string, object]>([
+  [
+    "loading",
+    "timeline:row:layer:headline",
+    { metadata: { media: "loading" } },
+  ],
+  ["error", "timeline:row:layer:headline", { metadata: { media: "offline" } }],
+  [
+    "error",
+    "timeline",
+    { metadata: { feedback: { failedEdit: "outsideComposition" } } },
+  ],
+  [
+    "hover",
+    "timeline:row:layer:headline",
+    {
+      state: { hovered: true },
+      style: { background: { token: "colors.hover" } },
+    },
+  ],
+  ["focus", "timeline:row:layer:headline", { state: { focused: true } }],
+  [
+    "drag-drop",
+    "timeline",
+    {
+      metadata: {
+        feedback: {
+          drop: { row: "layer:headline", frame: 12, asFolder: true },
+        },
+      },
+    },
+  ],
+  [
+    "graph-selected",
+    "timeline",
+    {
+      metadata: {
+        feedback: {
+          graph: {
+            focusedCurve: ["headline", "opacity"],
+            selectedKeys: ["key-original"],
+          },
+        },
+      },
+    },
+  ],
+])(
+  "%s is told to the native timeline through %s",
+  async (state, id, expected) => {
+    const { reading, props } = await show(states[state]());
+    if (!["error", "graph-selected"].includes(state))
+      expect(changes(usual, reading)).toEqual([]);
+    expect(props(id)).toMatchObject(expected);
+  },
+);
+
+test("60,000 layers draw only the rows in view, numbered from where they are", async () => {
+  const { reading } = await show(states["60k-rows"]());
+  expect(reading.lines.filter((line) => /^"\d+"$/.test(line))).toEqual(
+    Array.from({ length: 30 }, (_, i) => `"${29_991 + i}"`),
+  );
 });
 
 test("Scale gives both full percentage wells and the link space in one row", async () => {
@@ -285,7 +514,7 @@ test("a layer row's switches keep fixed columns at its trailing edge; the name g
   expect(switches.children[at + 1].props.metadata).toEqual({ hoverHide: true });
   for (const slot of switches.children)
     if (slot !== lock && slot !== switches.children[at + 1])
-      expect(slot.props.metadata?.hoverOnly).toBeUndefined();
+      expect(hoverOnly(slot)).toBeUndefined();
   // The row is the hover group, with its hovered fill.
   expect(row.props.metadata).toMatchObject({
     hoverGroup: true,
@@ -310,7 +539,7 @@ test("a layer row's switches keep fixed columns at its trailing edge; the name g
   for (const name of ["parent", "threeD", "lock", "visibility"])
     expect(byId(root, `timeline:${name}:layer:headline`)).toBeDefined();
   expect(
-    byId(root, "timeline:lock:layer:headline").props.metadata?.hoverOnly,
+    hoverOnly(byId(root, "timeline:lock:layer:headline")),
   ).toBeUndefined();
   await root.dispose();
 });
@@ -436,6 +665,68 @@ test("modifiers reach native selection, child switches never also select the row
   await root.dispose();
 });
 
+test("every switch column sends its own switch; a locked layer keeps only visibility, parent and lock", async () => {
+  const sent = {
+    label: "labelColor",
+    visibility: "visibility",
+    audio: "mute",
+    solo: "solo",
+    lock: "lock",
+    shy: "shy",
+    motionBlur: "motionBlur",
+    threeD: "threeD",
+    parent: "parent",
+    blendMode: "blendMode",
+  };
+  const press = async (locked: boolean) => {
+    const { root } = recorder();
+    const actions: Intent[] = [];
+    const row = { ...layer(), hasAudio: true, hovered: true, locked };
+    await root.render(
+      <TimelinePanel
+        frame={frame({
+          columns: Object.keys(sent),
+          window: { total: 1, first: 0, rows: [row] },
+        })}
+        send={(a) => actions.push(a)}
+      />,
+    );
+    for (const column of Object.keys(sent))
+      await drive(root, `timeline:${column}:layer:headline`);
+    await root.dispose();
+    // A click a locked control does not take selects the layer instead.
+    return actions.filter((a) => a.type === "switch");
+  };
+  const as = (names: string[]) =>
+    names.map((name) => ({ type: "switch", id: "layer:headline", name }));
+  expect((await press(false)) as object[]).toEqual(as(Object.values(sent)));
+  expect((await press(true)) as object[]).toEqual(
+    as(["visibility", "lock", "parent"]),
+  );
+});
+
+test("a double-click renames a layer, and opens a precomp or a group", async () => {
+  for (const [layerKind, type] of [
+    ["text", "rename"],
+    ["precomp", "openLayer"],
+    ["group", "openLayer"],
+  ] as const) {
+    const { root } = recorder();
+    const actions: Intent[] = [];
+    await root.render(
+      <TimelinePanel
+        frame={frame({
+          window: { total: 1, first: 0, rows: [{ ...layer(), layerKind }] },
+        })}
+        send={(a) => actions.push(a)}
+      />,
+    );
+    await drive(root, "timeline:name:layer:headline", "doubleclick");
+    expect(actions).toEqual([{ type, id: "layer:headline" } as Intent]);
+    await root.dispose();
+  }
+});
+
 test("locked key/value controls are disabled, layer selection remains available", async () => {
   const { root, commits } = recorder();
   const actions: Intent[] = [];
@@ -558,7 +849,7 @@ test("60k projection mounts only the bounded native window and exposes full coun
   // Bounded by the visible window, not the 60k rows (each row now holds
   // its four switch columns, drawn or held open).
   expect(root.host.nodes.size).toBeLessThan(500);
-  expect(replay(commits).at(-1).accessibilityNodes).toBe(root.host.nodes.size);
+  expect(replay(commits).at(-1).accessibility).toHaveLength(root.host.nodes.size);
   await root.dispose();
 });
 
@@ -623,13 +914,14 @@ test("all sixteen scheme/accessibility token combinations accept the panel witho
   const { root, commits } = recorder();
   await root.render(<TimelinePanel frame={states.hover()} send={() => {}} />);
   for (let mask = 0; mask < 16; mask++) {
-    const flags = [
-      "--light",
-      "--contrast",
-      "--transparency",
-      "--motion",
-    ].filter((_, index) => mask & (1 << index));
-    for (const result of replay(commits, flags)) {
+    const appearance = {
+      light: !!(mask & 1),
+      contrast: !!(mask & 2),
+      transparency: !!(mask & 4),
+      motion: !!(mask & 8),
+    };
+    const lines = commits.map((commit) => ({ commit, appearance }));
+    for (const result of replay(lines)) {
       expect(result.accepted).toBe(true);
       expect(result.diagnostics).toEqual([]);
     }
@@ -684,7 +976,7 @@ test("group children retain the number column and shift right at depths 0/1/2", 
     );
     expect(spacers.length).toBe(depth);
     expect(spacers.length * 12).toBe([0, 12, 24][depth]);
-    expect(JSON.stringify(tree(root))).toContain("01");
+    expect(root.inspect().nodes.some((n) => n.text === "01")).toBe(true);
   }
   await root.dispose();
 });
@@ -847,7 +1139,7 @@ test("a row's lock keeps its native button through a lock toggle", async () => {
   await root.render(<TimelinePanel frame={row(true)} send={send} />);
   const locked = byId(root, "timeline:lock:layer:headline");
   expect(locked.id).toBe(id);
-  expect(locked.props.metadata?.hoverOnly).toBeUndefined();
+  expect(hoverOnly(locked)).toBeUndefined();
   await root.render(<TimelinePanel frame={row(false)} send={send} />);
   expect(byId(root, "timeline:lock:layer:headline").id).toBe(id);
   // A click on the button as first painted still reaches its layer.

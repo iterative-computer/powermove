@@ -15,7 +15,6 @@
   },
   "trustedDependencies": [
     "@anthropic-ai/claude-code",
-    "@powermove/macos-haptics",
     "esbuild"
   ],
   "engines": {

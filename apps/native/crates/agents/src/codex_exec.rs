@@ -101,7 +101,6 @@ pub struct Client {
     session: Option<String>,
     final_text: String,
     has_answered: bool,
-    observed_work: bool,
     reconnecting: bool,
     done: bool,
     deadline: u64,
@@ -118,15 +117,10 @@ impl Client {
             session: None,
             final_text: String::new(),
             has_answered: false,
-            observed_work: false,
             reconnecting: false,
             done: false,
             deadline: now.saturating_add(3_600_000),
         }
-    }
-    /// A missing resume handle is retriable ONLY before any provider work.
-    pub fn can_retry_missing_resume(&self) -> bool {
-        !self.observed_work
     }
     pub fn receive(&mut self, v: Value) -> Effects {
         let mut e = Effects::default();
@@ -145,9 +139,6 @@ impl Client {
                 run: self.run.clone(),
                 id: id.into(),
             });
-        }
-        if ty == "item.started" || ty == "item.completed" {
-            self.observed_work = true;
         }
         if ty == "error" {
             let message = text(&v, "message");

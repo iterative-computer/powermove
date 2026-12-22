@@ -1,6 +1,5 @@
-//! Replays `tests/vectors/expression-helper-vectors.json`, written by
-//! `tests/vectors/generate-expression-helper-vectors.ts` from main's
-//! TypeScript (`anim.ts` `evalProp` with `sample` and `motionPath`,
+//! Replays `tests/vectors/expression-helper-vectors.json`, recorded
+//! from v1's TypeScript (`anim.ts` `evalProp` with `sample` and `motionPath`,
 //! `core/anim/motion-path.ts` `createPathTiming`): a probe layer's
 //! `position.x` expression reads other layers through the two helpers; every
 //! result must be bit-identical, and every expression error message equal.

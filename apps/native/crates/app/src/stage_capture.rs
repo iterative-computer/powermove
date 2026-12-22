@@ -470,7 +470,7 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
         }
         native_window::show(window.into(), cx);
         let _ = window.update(cx, |_, w, _| {
-            if let Some(ns) = native_window::ns_window(w) {
+            if let Some(ns) = pm_shell::appkit::ns_window(w) {
                 use objc2_app_kit::NSWindowButton;
                 let enabled = |b| ns.standardWindowButton(b).is_some_and(|b| b.isEnabled());
                 println!(
@@ -490,6 +490,7 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
             ("3c-interface", Some(Step::InterfaceIntro), "layers", None),
             ("3d-agent-downloading", Some(Step::Agent), "layers", None),
             ("3e-agent-installing", Some(Step::Agent), "layers", None),
+            ("3f-agent-in-browser", Some(Step::Agent), "layers", None),
             ("3b-agent-signed-in", Some(Step::Agent), "layers", Some("ana@example.com")),
             ("4-speech-model", Some(Step::Transcription), "layers", None),
             ("5-all-set", Some(Step::Workspace), "layers", None),
@@ -511,6 +512,7 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                                 &match name {
                                     "3d-agent-downloading" => [("claude".to_owned(), "7%".to_owned())].into(),
                                     "3e-agent-installing" => [("claude".to_owned(), "Installing…".to_owned())].into(),
+                                    "3f-agent-in-browser" => [("claude".to_owned(), crate::first_run::IN_BROWSER.to_owned())].into(),
                                     _ => Default::default(),
                                 },
                                 powermove,
@@ -530,8 +532,14 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                     .await;
                 let _ = cx.update(|cx| {
                     let _ = window.update(cx, |_, w, _| {
-                        match native_window::ns_window(w)
-                            .and_then(|ns| capture_window(ns.windowNumber() as u32))
+                        match pm_shell::appkit::ns_window(w)
+                            .and_then(|ns| {
+                                pm_shell::window_capture::capture(
+                                    ns.windowNumber() as u32,
+                                    None,
+                                    false,
+                                )
+                            })
                         {
                             Some(image) => {
                                 let path = out.join(format!("{name}.png"));
@@ -548,85 +556,4 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
         .detach();
     });
     Ok(())
-}
-
-/// The window `number` as the window server composites it (this app's own
-/// window: no screen-recording grant), straight RGBA.
-pub(crate) fn capture_window(number: u32) -> Option<image::RgbaImage> {
-    use std::ffi::c_void;
-    #[repr(C)]
-    struct Rect {
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-    }
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGImageGetWidth(image: *const c_void) -> usize;
-        fn CGImageGetHeight(image: *const c_void) -> usize;
-        fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
-        fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
-        fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
-        fn CFDataGetLength(data: *const c_void) -> isize;
-        fn CFRelease(object: *const c_void);
-    }
-    // CGWindowListCreateImage: still in CoreGraphics, no longer in the SDK's
-    // headers, so looked up by name.
-    type Create = unsafe extern "C" fn(Rect, u32, u32, u32) -> *const c_void;
-    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGWindowListCreateImage".as_ptr()) };
-    if symbol.is_null() {
-        return None;
-    }
-    let create: Create = unsafe { std::mem::transmute(symbol) };
-    // The null rectangle: the window's own bounds. Including this window
-    // only; its bounds without the shadow, at the display's resolution.
-    let null = Rect {
-        x: f64::INFINITY,
-        y: f64::INFINITY,
-        w: 0.,
-        h: 0.,
-    };
-    let image = unsafe { create(null, 1 << 3, number, 1 << 0 | 1 << 3) };
-    if image.is_null() {
-        return None;
-    }
-    let result = unsafe {
-        let (w, h, row) = (
-            CGImageGetWidth(image),
-            CGImageGetHeight(image),
-            CGImageGetBytesPerRow(image),
-        );
-        let data = CGDataProviderCopyData(CGImageGetDataProvider(image));
-        let bytes =
-            std::slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize);
-        // 32-bit little-endian, alpha first and premultiplied: B, G, R, A.
-        let mut out = image::RgbaImage::new(w as u32, h as u32);
-        for y in 0..h {
-            for x in 0..w {
-                let p = &bytes[y * row + x * 4..y * row + x * 4 + 4];
-                let a = p[3];
-                let un = |v: u8| {
-                    if a == 0 {
-                        0
-                    } else {
-                        ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
-                    }
-                };
-                out.put_pixel(
-                    x as u32,
-                    y as u32,
-                    image::Rgba([un(p[2]), un(p[1]), un(p[0]), a]),
-                );
-            }
-        }
-        CFRelease(data);
-        out
-    };
-    unsafe { CFRelease(image) };
-    Some(result)
 }

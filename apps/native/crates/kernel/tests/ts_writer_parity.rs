@@ -1,6 +1,5 @@
 //! The Rust PMV4 writer against files written by the OLD TypeScript writer
-//! (`ProjectSave`, `main:apps/desktop/src/main/project-save.ts`), produced by
-//! tests/fixtures/ts-writer/generate.ts. Same inputs, same bytes.
+//! (`ProjectSave`, `main:apps/desktop/src/main/project-save.ts`). Same inputs, same bytes.
 
 mod common;
 

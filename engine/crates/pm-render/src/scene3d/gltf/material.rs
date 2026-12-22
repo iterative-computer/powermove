@@ -10,7 +10,7 @@ use pm_geom3d::gltf::Mode;
 use super::{MapSource, MeshExt, VertexExtra};
 use crate::scene3d::describe::TextureRef;
 use crate::scene3d::model::{Material3d, MaterialKind, Mesh3d};
-use crate::three::materials::{LightCounts, Side};
+use crate::three::materials::{LightCounts, Side, apply_lights};
 use crate::three::program::{Parameters, ToneMapping, chunk};
 
 /// Where a draw renders: the linear scene color target or its transmission
@@ -74,19 +74,6 @@ impl Channels {
     }
 }
 
-fn apply_lights(p: &mut Parameters, l: &LightCounts) {
-    p.num_dir_lights = l.directional;
-    p.num_point_lights = l.point;
-    p.num_spot_lights = l.spot;
-    p.num_rect_area_lights = l.rect_area;
-    p.num_hemi_lights = l.hemi;
-    p.num_dir_light_shadows = l.directional_shadows;
-    p.num_point_light_shadows = l.point_shadows;
-    p.num_spot_light_shadows = l.spot_shadows;
-    p.shadow_map_enabled = l.shadow_map;
-}
-
-/// The object-dependent parameters (skinning, morphs, instancing, vertex
 /// attributes).
 fn apply_object(p: &mut Parameters, mesh: &Mesh3d) {
     let Some(e) = ext(mesh) else {

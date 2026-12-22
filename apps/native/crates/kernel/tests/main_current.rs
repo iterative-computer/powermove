@@ -1,6 +1,5 @@
 //! N4 safety net: projects saved by the shipped app at current main
-//! (`tests/fixtures/main-current`, written by main's own code, see
-//! `tests/main_current/generate.mjs`) open in V2, save untouched without a
+//! (`tests/fixtures/main-current`, written by main's own code) open in V2, save untouched without a
 //! changed byte of document, and survive a person's edit, Undo/Redo, save and
 //! reopen with every other field preserved: effect revisions and inputs,
 //! Figma fields, timing/3D/blend versions, memory, workspace, unknown fields,
@@ -128,7 +127,7 @@ fn main_saved_project_opens_and_an_untouched_save_keeps_every_document_value() {
     assert!(store.media().get("owned").is_some());
     assert!(store.media().get("linked").is_none());
 
-    // The fixture carries main-delta.md's data section (guards regeneration).
+    // The fixture carries everything main added to the file (guards regeneration).
     let text = to_canonical_string(&original);
     for needle in [
         r#""version":99"#,

@@ -1,33 +1,7 @@
 //! Wire envelopes follow `codex app-server generate-ts` (no jsonrpc field).
 //! Params remain JSON at the boundary to preserve experimental fields exactly.
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RequestId {
-    Number(u64),
-    String(String),
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Request {
-    pub method: String,
-    pub id: RequestId,
-    pub params: Value,
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Notification {
-    pub method: String,
-    pub params: Value,
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum UserInput {
-    #[serde(rename = "text")]
-    Text { text: String },
-    #[serde(rename = "localImage")]
-    LocalImage { path: String },
-}
 pub fn initialize() -> Value {
     json!({"clientInfo":{"name":"powermove_agent","title":"Powermove Agent","version":"1.0.0"},"capabilities":{"experimentalApi":true,"requestAttestation":false}})
 }

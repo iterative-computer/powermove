@@ -195,16 +195,6 @@ impl Session {
         });
     }
 
-    /// Whether seeks leave out unreferenced pictures before their target
-    /// (on by default for H.264 and HEVC; [`super::skip`]).
-    pub fn set_skip_disposable(&mut self, on: bool) {
-        self.skip = if on {
-            Disposable::for_index(&self.index)
-        } else {
-            None
-        };
-    }
-
     /// Keeps the presented frames up to `frames` before each target whose
     /// distance to it is a multiple of `stride` (every one for 1),
     /// unreferenced ones included (at most the window).
@@ -232,14 +222,6 @@ impl Session {
     pub(super) fn release_hardware(&mut self) {
         self.in_flight.clear();
         self.decoder.release_hardware();
-    }
-
-    pub fn index(&self) -> &Arc<FrameIndex> {
-        &self.index
-    }
-
-    pub fn copies(&self) -> usize {
-        self.decoder.copies()
     }
 
     /// The frame of presented frame `n` (presentation order).

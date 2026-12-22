@@ -1,4 +1,4 @@
-import type { EditCommand, HostOperation, HostQuery } from "../../src/host-api";
+import type { HostOperation, HostQuery } from "../../src/host-api";
 import type { Json } from "../../src/protocol";
 import type { HostRows, Option, SegmentOption } from "../../src/components";
 import type {
@@ -76,6 +76,11 @@ export interface NumberAxis extends Field<number> {
   max?: number;
 }
 export interface ModelPartItem {
+  alias?: string | null;
+  raw?: string;
+  group?: string | null;
+  material?: string | null;
+  swatch?: string | null;
   v: string;
   label: string;
   parent: string | null;
@@ -85,6 +90,9 @@ export interface ModelPartItem {
   edited: boolean;
 }
 export interface PartsSectionData {
+  fields?: Record<string, string>;
+  editableLabels?: boolean;
+  canUndoLabels?: boolean;
   layer: string;
   active: string | null;
   activeName: string | null;
@@ -118,6 +126,7 @@ export interface Row {
   animation?: "static" | "animated" | "key-at-playhead";
   linked?: boolean;
   removable?: boolean;
+  smartControl?: "add" | "remove";
   separateDimensions?: boolean;
   expression?: { binding: Binding; source: string; error: string | null };
   error?: { kind: "number" } | { kind: "range"; min: number; max: number };
@@ -254,6 +263,7 @@ export type Alignment =
   | "vcenter"
   | "bottom";
 export type RowAction =
+  | "toggle-smart-control"
   | "add-key"
   | "remove-animation"
   | "edit-expression"
@@ -361,9 +371,19 @@ export function rowBindings(row: Row): Binding[] {
     ...(row.expression ? [row.expression.binding] : []),
   ];
 }
-export function transaction(
-  label: string,
-  commands: EditCommand[],
-): ModelOperation {
-  return { type: "edit", label, commands };
+/** One comment thread as the list shows it with the Comment tool. */
+export interface CommentRow {
+  id: string;
+  /** Its pin's label in the viewer. */
+  number: number;
+  resolved: boolean;
+  time: number;
+  text: string;
+  /** The layer it is pinned to, or "". */
+  layer: string;
+  /** The composition it is in when that is not the open one, or "". */
+  composition: string;
+  replies: number;
+  /** An agent wrote its newest message. */
+  answered: boolean;
 }

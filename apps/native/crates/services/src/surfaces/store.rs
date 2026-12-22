@@ -84,10 +84,6 @@ impl Default for Catalog {
     }
 }
 impl Catalog {
-    pub fn search(&mut self, query: CatalogQuery) -> Result<SearchWork> {
-        self.search_sorted(query, None)
-    }
-
     pub fn search_sorted(&mut self, query: CatalogQuery, sort: Option<&str>) -> Result<SearchWork> {
         if query
             .text
@@ -165,43 +161,8 @@ impl Catalog {
         }
         true
     }
-    pub fn close(&mut self) {
-        self.flight.cancel();
-    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LibraryItem {
-    pub local_id: String,
-    pub builtin: bool,
-    pub published_repo: Option<String>,
-    pub origin_repo: Option<String>,
-    /// Opaque provenance/contributions/variables are never discarded.
-    pub metadata: Value,
-}
-pub fn library_item<'a>(
-    repo: &str,
-    publisher: &str,
-    slug: &str,
-    library: &'a [LibraryItem],
-) -> Option<&'a LibraryItem> {
-    library
-        .iter()
-        .find(|i| i.published_repo.as_deref() == Some(repo))
-        .or_else(|| {
-            library
-                .iter()
-                .find(|i| i.origin_repo.as_deref() == Some(repo))
-        })
-        .or_else(|| {
-            (publisher == "powermove")
-                .then(|| library.iter().find(|i| i.builtin && i.local_id == slug))
-                .flatten()
-        })
-}
-pub fn owns_listing(publisher: &str, account_handle: Option<&str>) -> bool {
-    account_handle.is_some_and(|h| !h.is_empty() && h == publisher)
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Compatibility {
     SupportedLegacy,
@@ -214,7 +175,7 @@ pub fn compatibility(api: Option<u32>) -> Compatibility {
     match api {
         None => Compatibility::Unavailable,
         Some(1..=3) => Compatibility::SupportedLegacy,
-        Some(4) => Compatibility::NativeV4,
+        Some(crate::store::EXTENSION_API) => Compatibility::NativeV4,
         Some(0) => Compatibility::InvalidVersion,
         Some(_) => Compatibility::NewerHostRequired,
     }
@@ -255,7 +216,6 @@ pub enum Health {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishKind {
     First,
-    Update,
 }
 #[derive(Debug)]
 pub struct ItemFacts {
@@ -418,6 +378,31 @@ pub fn permission_lines(permissions: &[String]) -> Vec<(&'static str, bool)> {
         })
         .collect()
 }
+/// Items as a sentence lists them: "a", "a and b", "a, b and c".
+pub fn access_list(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((only, _)) => only.clone(),
+        None => String::new(),
+    }
+}
+/// What a permission lets an extension do, to follow "It wants to".
+pub fn access_sentence(permission: &str) -> String {
+    match permission {
+        "full-access" => "use full access to Powermove".to_owned(),
+        "project:write" => "edit your project".to_owned(),
+        "assets" => "import files".to_owned(),
+        "network" => "use the internet".to_owned(),
+        "clipboard" => "use the clipboard".to_owned(),
+        _ => format!("use the {permission} permission"),
+    }
+}
+/// An extension whose files ask for access (permission names) the person
+/// hasn't allowed waits for them: "Waiting for your OK to use the clipboard".
+pub fn waiting_text(asks: &[String]) -> String {
+    let sentences: Vec<String> = asks.iter().map(|p| access_sentence(p)).collect();
+    format!("Waiting for your OK to {}", access_list(&sentences))
+}
 /// What the extension adds, as a person would say it (v1.2.0 `includesText`).
 pub fn includes_text(contributes: &[String]) -> String {
     contributes
@@ -440,15 +425,6 @@ pub fn includes_text(contributes: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-/// API versions are capabilities, not app release numbers.
-pub fn requires_text(api: Option<u32>) -> &'static str {
-    match compatibility(api) {
-        Compatibility::SupportedLegacy | Compatibility::NativeV4 => {
-            "Supported by this version of Powermove"
-        }
-        _ => "A newer version of Powermove",
-    }
 }
 /// "Today", "Yesterday", "3 days ago", then "Sep 19" (and the year once it
 /// isn't this one), from an ISO date against `today` (`(year, month, day)`).
@@ -620,6 +596,8 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub id: String,
+    /// The git commit the release is, which its fetched files must come from.
+    pub commit: Option<String>,
     pub version: String,
     pub published_at: String,
     pub notes: Option<String>,
@@ -704,6 +682,10 @@ impl Detail {
                 .filter_map(|r| {
                     Some(Release {
                         id: r.get("id")?.as_str()?.to_owned(),
+                        commit: r
+                            .get("commitSha")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         version: r.get("version")?.as_str()?.to_owned(),
                         published_at: r
                             .get("publishedAt")
@@ -770,26 +752,26 @@ mod tests {
         json!({"repoId":"11111111-1111-4111-8111-111111111111","owner":{"handle":"synthetic"},"slug":"synthetic-extension","name":name,"iconUrl":null,"future":1})
     }
     #[test]
-    fn stale_search_and_close_cannot_publish() {
+    fn stale_search_cannot_publish() {
         let mut c = Catalog::default();
-        let old = c.search(CatalogQuery::default()).unwrap();
+        let old = c.search_sorted(CatalogQuery::default(), None).unwrap();
         let new = c
-            .search(CatalogQuery {
-                text: Some("new".into()),
-                ..CatalogQuery::default()
-            })
+            .search_sorted(
+                CatalogQuery {
+                    text: Some("new".into()),
+                    ..CatalogQuery::default()
+                },
+                None,
+            )
             .unwrap();
         assert!(!c.receive(reply(old, json!([listing("old")]), None)));
         assert!(c.receive(reply(new, json!([listing("new")]), None)));
         assert_eq!(c.items, vec![listing("new")]);
-        let old = c.search(CatalogQuery::default()).unwrap();
-        c.close();
-        assert!(!c.receive(reply(old, json!([listing("closed")]), None)));
     }
     #[test]
     fn pagination_failure_retains_items_and_allows_retry() {
         let mut c = Catalog::default();
-        let first = c.search(CatalogQuery::default()).unwrap();
+        let first = c.search_sorted(CatalogQuery::default(), None).unwrap();
         c.receive(reply(first, json!([listing("one")]), Some("page2")));
         let next = c.more().unwrap();
         assert!(c.more().is_none());
@@ -808,7 +790,7 @@ mod tests {
     #[test]
     fn looping_cursor_is_an_explicit_error() {
         let mut c = Catalog::default();
-        let first = c.search(CatalogQuery::default()).unwrap();
+        let first = c.search_sorted(CatalogQuery::default(), None).unwrap();
         c.receive(reply(first, json!([]), Some("same")));
         let next = c.more().unwrap();
         c.receive(reply(next, json!([]), Some("same")));
@@ -828,48 +810,14 @@ mod tests {
         })
         .unwrap();
         let mut c = Catalog::default();
-        let work = c.search(CatalogQuery::default()).unwrap();
+        let work = c.search_sorted(CatalogQuery::default(), None).unwrap();
         let pending = worker.submit(move |client| Ok(work.run(client))).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(reply) = pending.try_take().unwrap() {
-                assert!(c.receive(reply));
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        let reply = pending
+            .wait_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(c.receive(reply));
         assert_eq!(c.state, CatalogState::Failed(ServiceErrorCode::Offline));
-    }
-    #[test]
-    fn local_publish_precedes_origin_and_builtin_fallback_is_exact() {
-        let item = |id: &str, published, origin, builtin| LibraryItem {
-            local_id: id.into(),
-            published_repo: published,
-            origin_repo: origin,
-            builtin,
-            metadata: json!({"future":1}),
-        };
-        let library = vec![
-            item("fork", None, Some("repo".into()), false),
-            item("published", Some("repo".into()), None, false),
-            item("timeline", None, None, true),
-        ];
-        assert_eq!(
-            library_item("repo", "p", "slug", &library)
-                .unwrap()
-                .local_id,
-            "published"
-        );
-        assert!(library_item("missing", "other", "timeline", &library).is_none());
-        assert_eq!(
-            library_item("missing", "powermove", "timeline", &library)
-                .unwrap()
-                .local_id,
-            "timeline"
-        );
-        assert!(!owns_listing("p", Some("other")));
-        assert!(owns_listing("p", Some("p")));
     }
     #[test]
     fn all_legacy_versions_and_unknown_permissions_remain_visible() {
@@ -892,20 +840,26 @@ mod tests {
     #[test]
     fn search_retains_results_until_replaced_and_limits_utf16_input() {
         let mut c = Catalog::default();
-        let first = c.search(CatalogQuery::default()).unwrap();
+        let first = c.search_sorted(CatalogQuery::default(), None).unwrap();
         c.receive(reply(first, json!([listing("previous")]), None));
         let next = c
-            .search(CatalogQuery {
-                text: Some("new".into()),
-                ..CatalogQuery::default()
-            })
+            .search_sorted(
+                CatalogQuery {
+                    text: Some("new".into()),
+                    ..CatalogQuery::default()
+                },
+                None,
+            )
             .unwrap();
         assert_eq!(c.items, vec![listing("previous")]);
         assert!(
-            c.search(CatalogQuery {
-                text: Some("😀".repeat(61)),
-                ..CatalogQuery::default()
-            })
+            c.search_sorted(
+                CatalogQuery {
+                    text: Some("😀".repeat(61)),
+                    ..CatalogQuery::default()
+                },
+                None,
+            )
             .is_err()
         );
         c.receive(reply(next, json!([listing("replacement")]), None));
@@ -1002,12 +956,15 @@ mod utility_failure_tests {
     #[test]
     fn client_failure_finishes_loading_and_a_stale_failure_cannot_replace_new_results() {
         let mut catalog = Catalog::default();
-        let old = catalog.search(CatalogQuery::default()).unwrap();
+        let old = catalog.search_sorted(CatalogQuery::default(), None).unwrap();
         let current = catalog
-            .search(CatalogQuery {
-                text: Some("glow".into()),
-                category: None,
-            })
+            .search_sorted(
+                CatalogQuery {
+                    text: Some("glow".into()),
+                    category: None,
+                },
+                None,
+            )
             .unwrap();
         let error = || crate::ServiceError::message(ServiceErrorCode::Offline, "synthetic offline");
         catalog.receive(old.fail(error()));

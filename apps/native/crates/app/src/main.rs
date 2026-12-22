@@ -65,6 +65,10 @@ mod first_run_stage;
 #[cfg(debug_assertions)]
 mod stage_capture;
 mod generated_panel;
+mod comment_attach;
+mod comment_controls;
+mod comment_recording;
+mod comments;
 mod gizmo;
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
@@ -156,7 +160,6 @@ mod recent_work;
 mod rows;
 mod session;
 mod speed_sheet;
-mod region_attach;
 mod settings_window;
 mod shader_panel;
 mod shape_tool;
@@ -167,6 +170,9 @@ mod skimming;
 mod smoke;
 mod storage;
 mod pages;
+mod code_highlight;
+mod info_button;
+mod store_button;
 mod store_motion;
 mod store_window;
 #[cfg(test)]
@@ -201,7 +207,6 @@ mod v4_view_tests;
 mod ui_latency_bench;
 mod gesture_publish;
 mod studio_panes;
-mod studio_estimate_probe;
 mod viewer2;
 mod vector_panels;
 mod viewer_overlays;
@@ -253,7 +258,6 @@ fn profile_refusal(
 ) -> Option<String> {
     if args.first().is_some_and(|a| {
         a == "--engine-job"
-            || a == "--studio3d-estimate-probe"
             || a == "--smoke"
             || a == "--gate-p1-smoke"
     }) {
@@ -499,28 +503,24 @@ fn main() -> Result<()> {
             mode => stage_capture::run(PathBuf::from(out), mode == Some("stills"), false),
         };
     }
-    if args.first().is_some_and(|a| a == "--cold-playback-bench") {
-        return pro_media::cold_playback_bench();
-    }
     let headless = args
         .first()
         .is_some_and(|a| a == "--engine-job" || a == "--smoke" || a == "--gate-p1-smoke")
         || mcp_mode
-        || eval_host
-        || args.first().is_some_and(|a| a == "--studio3d-estimate-probe");
+        || eval_host;
     if !headless {
         platform::route_sigterm();
     } else if mcp_mode || eval_host {
         headless_input::route_signals();
     }
-    if args.first().is_some_and(|a| a == "--studio3d-estimate-probe") {
-        return studio_estimate_probe::run(&args[1..]);
-    }
     if args.first().is_some_and(|a| a == "--engine-job") {
         return pm_engine_service::jobs::run_child();
     }
     if args.first().is_some_and(|a| a == "--smoke") {
+        #[cfg(debug_assertions)]
         return pm_shell::smoke();
+        #[cfg(not(debug_assertions))]
+        anyhow::bail!("--smoke needs a development build");
     }
     if args.first().is_some_and(|a| a == "--gate-p1-smoke") {
         let manifest = args
@@ -713,6 +713,7 @@ fn main() -> Result<()> {
                 })
             }));
             automation.agent_projects = Some(Arc::new(pm_agents::launch::grants::project));
+            automation.agent_asked = Some(Arc::new(pm_agents::launch::grants::asked));
         }
         // The server itself starts once the library is attached (first_run).
         Ok((actor, engine, mcp_host, tools))
@@ -857,31 +858,10 @@ fn main() -> Result<()> {
                 entry::register(&entity, window.window_handle(), cx);
                 providers::init(profile.clone(), cx);
                 agent_clients::init(profile.clone(), cx);
-                if let Some(ns) = platform::ns_window(window) {
+                if let Some(ns) = pm_shell::appkit::ns_window(window) {
                     updates::after_launch(profile.clone(), ns, cx);
                 }
                 perf_gate::install(&entity, cx);
-                if let Some(section) = std::env::var_os("PM_NATIVE_OPEN_SETTINGS")
-                    .and_then(|v| v.into_string().ok())
-                    .filter(|v| !v.is_empty())
-                {
-                    let weak = entity.downgrade();
-                    let handle = window.window_handle();
-                    cx.spawn(async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(1200))
-                            .await;
-                        let _ = handle.update(cx, |_, window, cx| {
-                            if let Some(c) = weak.upgrade() {
-                                c.update(cx, |v, cx| {
-                                    v.builtins.settings_page = Some(section);
-                                    v.show_builtin("settings", window, cx);
-                                });
-                            }
-                        });
-                    })
-                    .detach();
-                }
                 Rc::new(session::Bridge(entity))
             }
         }),

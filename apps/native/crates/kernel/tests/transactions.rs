@@ -165,7 +165,6 @@ fn is_commit_with_notice(a: &Ack) -> bool {
     matches!(a.notice, Some(Notice::CommitWithNotice { .. }))
 }
 
-// ── the S5 scenarios ────────────────────────────────────────────────────────
 
 #[test]
 fn s5_lost_ack_dedup_query() {
@@ -522,7 +521,6 @@ fn rename_ops(name: &str) -> Vec<Op> {
     ))]
 }
 
-// ── history semantics ───────────────────────────────────────────────────────
 
 #[test]
 fn history_begin_nests_and_do_folds() {
@@ -895,7 +893,6 @@ fn index_paths_rebase_by_id_and_cancel_preserves_foreign_insert() {
     assert_eq!(opacity_of(&p, "layer1"), 100.0);
 }
 
-// ── gestures ────────────────────────────────────────────────────────────────
 
 #[test]
 fn gesture_replace_steps_supersede_and_commit_one_entry() {
@@ -995,7 +992,6 @@ fn gesture_ids_are_owned() {
     ));
 }
 
-// ── external entries ────────────────────────────────────────────────────────
 
 fn external(p: &mut Project, caller: Caller, handle: u64, cleanup: bool) -> u64 {
     match call(

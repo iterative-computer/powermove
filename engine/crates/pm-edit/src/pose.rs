@@ -12,9 +12,9 @@
 use pm_eval::comp::IdKey;
 use pm_eval::js_sem::{self, JsResult, JsThrow, JsValue};
 use pm_eval::node;
-use pm_eval::parenting::{AIM_KEYS, Role3d, WorldPose, aim_properties3d};
+use pm_eval::parenting::{AIM_KEYS, ParentSpace, Role3d, WorldPose, aim_properties3d};
 use pm_eval::space3d::{CHANNELS_3D, Mat4};
-use pm_eval::transform::{Mat2d, mul};
+use pm_eval::transform::mul;
 use pm_model::{Node, Patch, PathPart};
 
 use crate::channel::{self, at, join, key, lit, num, template};
@@ -87,6 +87,40 @@ pub fn reparent(
     parent: Option<usize>,
     time: f64,
 ) -> JsResult<()> {
+    reparent_with(edit, layer, parent, time, |_| Ok(()))
+}
+
+/// [`reparent`], also recording the new parent's units on the link when they
+/// are not the layer's own ([`ParentSpace`]), so a null in pixels moves a 3D
+/// object as far on screen as it moves a flat layer.
+pub fn link(edit: &mut Edit<'_>, layer: usize, parent: Option<usize>, time: f64) -> JsResult<()> {
+    reparent_with(edit, layer, parent, time, |edit| {
+        let (was, now) = edit.read(|s| {
+            let l = layer_at(s, layer)?;
+            let p = parent.and_then(|i| s.layers().get(i));
+            Ok((
+                l.get(ParentSpace::KEY).is_some(),
+                p.and_then(|p| ParentSpace::between(s.layers(), l, p)),
+            ))
+        })?;
+        let path = join(&edit.layer_path(layer), &[key(ParentSpace::KEY)]);
+        match now {
+            Some(space) => edit.set(path, Some(pm_model::Value::String(space.name().into()))),
+            None if was => edit.delete(path),
+            None => Ok(()),
+        }
+    })
+}
+
+/// `record` runs once the old world pose is read and before the new one is
+/// solved.
+fn reparent_with(
+    edit: &mut Edit<'_>,
+    layer: usize,
+    parent: Option<usize>,
+    time: f64,
+    record: impl FnOnce(&mut Edit<'_>) -> JsResult<()>,
+) -> JsResult<()> {
     let aim = world_aim(edit, layer, time)?;
     let self_space = aim.is_some()
         && edit.read(|s| {
@@ -100,6 +134,7 @@ pub fn reparent(
         Vec::new()
     };
     let world = world_pose(edit, layer, time)?;
+    record(edit)?;
     preserve_world_pose(edit, layer, world, time, ParentArg::Layer(parent))?;
     let read_parent3 = |edit: &mut Edit<'_>| {
         edit.read(|s| {
@@ -504,6 +539,3 @@ pub(crate) fn aim_path(layer: &[PathPart], role: Role3d, k: &str) -> Vec<PathPar
         &[key("d"), key("data"), key(role.name()), key("p"), key(k)],
     )
 }
-
-/// `Mat2d` re-export for callers building flat poses.
-pub type Flat = Mat2d;

@@ -299,11 +299,11 @@ fn a_dragged_layer_reuses_its_clips_converted_frame() {
     r.set_scrub(true);
     r.set_preview_media(false, true);
     draw(&mut r, &at(4.0), 0.5, &request, &resolver);
-    let scope = pm_perf::Scope::begin();
+    let before = pm_perf::snapshot();
     for step in 2..8 {
         draw(&mut r, &at(4.0 * step as f64), 0.5, &request, &resolver);
     }
-    let counters = scope.finish();
+    let counters = pm_perf::snapshot().since(&before);
     assert_eq!(
         counters.get(pm_perf::Counter::MediaCacheMisses),
         0,
@@ -313,7 +313,7 @@ fn a_dragged_layer_reuses_its_clips_converted_frame() {
     // Under critical memory pressure nothing is kept for the next step.
     r.set_memory_pressure(true);
     draw(&mut r, &at(40.0), 0.5, &request, &resolver);
-    let scope = pm_perf::Scope::begin();
+    let before = pm_perf::snapshot();
     draw(&mut r, &at(44.0), 0.5, &request, &resolver);
-    assert_eq!(scope.finish().get(pm_perf::Counter::MediaCacheMisses), 1);
+    assert_eq!(pm_perf::snapshot().since(&before).get(pm_perf::Counter::MediaCacheMisses), 1);
 }

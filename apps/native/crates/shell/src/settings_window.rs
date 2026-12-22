@@ -9,6 +9,7 @@
 //! appearance and size from SVG: Pierre's glyphs (ours in its grammar where
 //! it has none) on a monochrome lit squircle.
 
+use crate::appkit::{native_color, native_color_alpha};
 use objc2::{
     AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     msg_send, rc::Retained, runtime::AnyObject, sel,
@@ -18,7 +19,6 @@ use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint,
     NSRect, NSSize, NSString, ns_string,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
 
 // Every size and colour here is a token (`pm_design::Settings`, `TextSize`):
@@ -42,8 +42,7 @@ pub fn min_size() -> (f64, f64) {
     (s.window_width as f64, s.window_height as f64)
 }
 /// A section row's highlight: its tile with an equal inset on all four
-/// sides. Rows stand `metrics.list_gap` apart, so two highlights (hover and
-/// selection) never touch.
+/// sides. Rows stand `metrics.list_gap` apart.
 fn row_height() -> f64 {
     st().sidebar_row as f64
 }
@@ -107,10 +106,8 @@ fn band(row: NSRect, width: f64) -> NSRect {
         NSSize::new(width - 2. * sidebar_inset(), row.size.height - gap),
     )
 }
-/// A token colour (0xRRGGBB) at `alpha`.
-fn ns_colour(rgb: u32, alpha: f64) -> Retained<NSColor> {
-    let channel = |shift: u32| ((rgb >> shift) & 255) as f64 / 255.;
-    NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
+fn dark_colors() -> pm_design::Colors {
+    crate::theme::tokens(pm_design::Scheme::Dark, crate::tokens().accessibility).colors
 }
 fn dark_veil() -> f64 {
     st().dark_veil as f64
@@ -126,18 +123,23 @@ pub fn is_settings(window: &NSWindow) -> bool {
         .is_some_and(|id| id.to_string() == IDENTIFIER)
 }
 
-/// The AppKit surface shades that give a Settings group a lighter face.
+/// The page's ground and the lighter face of a group on it. In dark they are
+/// the app's own panel and soft fill, so Settings and the main window are one
+/// palette; in light the system's paper pair already matches it.
 pub fn form_background(group: bool) -> Retained<NSColor> {
     let window = NSColor::windowBackgroundColor();
     let under_page = NSColor::underPageBackgroundColor();
+    let dark = dark_colors();
+    let (dark_page, dark_group) = (native_color(dark.panel), native_color(dark.fill));
     let provider = block2::RcBlock::new(move |appearance: std::ptr::NonNull<NSAppearance>| {
-        // Under-page is the softer ground in Aqua and the raised shade in Dark Aqua.
-        let color: &NSColor = if is_dark(unsafe { appearance.as_ref() }) == group {
-            &under_page
-        } else {
-            &window
+        let color: &NSColor = match (is_dark(unsafe { appearance.as_ref() }), group) {
+            (true, true) => &dark_group,
+            (true, false) => &dark_page,
+            (false, true) => &window,
+            // Under-page is the softer ground in Aqua.
+            (false, false) => &under_page,
         };
-        // The block retains both system colours for its lifetime.
+        // The block retains the colours for its lifetime.
         std::ptr::NonNull::from(color)
     });
     unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
@@ -284,11 +286,9 @@ define_class!(
 define_class!(
     /// The sidebar's list. Its cells span their rows edge to edge (AppKit
     /// insets them otherwise), so a tile's place in its row is ours exactly.
-    /// A faint wash marks the row under the pointer.
     #[unsafe(super(NSTableView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMSettingsSidebar"]
-    #[ivars = Hover]
     struct Sidebar;
 
     impl Sidebar {
@@ -296,64 +296,8 @@ define_class!(
         fn cell_frame(&self, _: NSInteger, row: NSInteger) -> NSRect {
             self.rectOfRow(row)
         }
-        #[unsafe(method(mouseMoved:))]
-        fn mouse_moved(&self, event: &NSEvent) {
-            let at = self.convertPoint_fromView(event.locationInWindow(), None);
-            self.hover(self.rowAtPoint(at));
-        }
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _: &NSEvent) {
-            self.hover(-1);
-        }
     }
 );
-
-#[derive(Default)]
-struct Hover {
-    wash: RefCell<Option<Retained<NSView>>>,
-    /// The row the pointer is on (-1: none).
-    row: Cell<NSInteger>,
-}
-
-impl Sidebar {
-    /// The pointer is on `row`: the wash goes under it, unless the row is
-    /// the selected one or no section's.
-    fn hover(&self, row: NSInteger) {
-        use objc2_quartz_core::CATransaction;
-        let section = row >= 0 && row < self.numberOfRows() && {
-            let delegate: *mut AnyObject = unsafe { msg_send![self, delegate] };
-            !delegate.is_null()
-                && unsafe { msg_send![delegate, tableView: self, shouldSelectRow: row] }
-        };
-        let target = if section && row != self.selectedRow() {
-            row
-        } else {
-            -1
-        };
-        if self.ivars().row.replace(target) == target {
-            return;
-        }
-        let Some(wash) = self.ivars().wash.borrow().clone() else {
-            return;
-        };
-        let Some(layer) = wash.layer() else { return };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        let to = if target >= 0 { st().hover_opacity } else { 0. };
-        if target >= 0 {
-            let rect = self.rectOfRow(target);
-            let rect = band(rect, self.bounds().size.width);
-            wash.setFrame(rect);
-            layer.setCornerRadius(if rect.size.height > row_height() {
-                rect.size.height / 2.
-            } else {
-                selection_radius()
-            });
-        }
-        layer.setOpacity(to);
-        CATransaction::commit();
-    }
-}
 
 define_class!(
     /// Clicks pass through the selection fill to the rows.
@@ -434,11 +378,6 @@ define_class!(
             if self.ivars().quiet.get() { return; }
             self.place_selection();
             let Some(table) = self.ivars().table.borrow().clone() else { return };
-            if let Some(list) = table.downcast_ref::<Sidebar>() {
-                // The row just chosen loses its hover wash to the selection.
-                let row = list.ivars().row.replace(-2);
-                list.hover(row);
-            }
             let row = table.selectedRow();
             if row < 0 { return; }
             let id = self.ivars().rows.borrow().get(row as usize)
@@ -519,15 +458,9 @@ impl Chrome {
         let Some(fill) = self.ivars().selection.borrow().clone() else {
             return;
         };
-        let wash = self.ivars().table.borrow().as_ref().and_then(|t| {
-            t.downcast_ref::<Sidebar>()
-                .and_then(|s| s.ivars().wash.borrow().clone())
-        });
-        let layers = [fill.layer(), wash.and_then(|w| w.layer())];
         appearance.performAsCurrentDrawingAppearance(&block2::RcBlock::new(|| {
-            let colour = NSColor::quaternaryLabelColor().CGColor();
-            for layer in layers.iter().flatten() {
-                layer.setBackgroundColor(Some(&colour));
+            if let Some(layer) = fill.layer() {
+                layer.setBackgroundColor(Some(&NSColor::quaternaryLabelColor().CGColor()));
             }
         }));
     }
@@ -701,9 +634,8 @@ impl SettingsChrome {
         }
         search.setTranslatesAutoresizingMaskIntoConstraints(false);
         let table: Retained<Sidebar> = unsafe {
-            msg_send![super(Sidebar::alloc(mtm).set_ivars(Hover::default())), initWithFrame: NSRect::ZERO]
+            msg_send![super(Sidebar::alloc(mtm).set_ivars(())), initWithFrame: NSRect::ZERO]
         };
-        let sidebar_list = table.clone();
         let table: Retained<NSTableView> = Retained::into_super(table);
         table.setFocusRingType(NSFocusRingType::None);
         let column =
@@ -739,33 +671,6 @@ impl SettingsChrome {
         }
         selection.setHidden(true);
         table.addSubview_positioned_relativeTo(&selection, NSWindowOrderingMode::Below, None);
-        // The hover wash, under the selection; the pointer is tracked over
-        // the list while the window is open, key or not.
-        let wash: Retained<Selection> = unsafe {
-            msg_send![super(Selection::alloc(mtm).set_ivars(())), initWithFrame: NSRect::ZERO]
-        };
-        let wash: Retained<NSView> = Retained::into_super(wash);
-        wash.setWantsLayer(true);
-        if let Some(layer) = wash.layer() {
-            layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
-            layer.setOpacity(0.);
-        }
-        table.addSubview_positioned_relativeTo(&wash, NSWindowOrderingMode::Below, None);
-        *sidebar_list.ivars().wash.borrow_mut() = Some(wash);
-        sidebar_list.ivars().row.set(-1);
-        let tracking = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                NSRect::ZERO,
-                NSTrackingAreaOptions::MouseMoved
-                    | NSTrackingAreaOptions::MouseEnteredAndExited
-                    | NSTrackingAreaOptions::ActiveAlways
-                    | NSTrackingAreaOptions::InVisibleRect,
-                Some(&table),
-                None,
-            )
-        };
-        table.addTrackingArea(&tracking);
         let scroll = NSScrollView::new(mtm);
         scroll.setDocumentView(Some(&table));
         scroll.setDrawsBackground(false);
@@ -839,6 +744,16 @@ impl SettingsChrome {
 
         // GPUI still owns the window's lifetime. AppKit owns the whole detail.
         gpui.setHidden(true);
+        // GPUI's content view answers accessibility with GPUI's tree alone:
+        // the detail is a plain view holding it, so the page AppKit draws is
+        // in the accessibility tree.
+        let host = content;
+        let content = NSView::new(mtm);
+        host.setTranslatesAutoresizingMaskIntoConstraints(true);
+        host.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         let ground = NSBox::new(mtm);
         ground.setBoxType(NSBoxType::Custom);
         ground.setTitlePosition(NSTitlePosition::NoTitle);
@@ -921,11 +836,13 @@ impl SettingsChrome {
         // so the window is clear and only the page's ground is painted.
         window.setOpaque(false);
         // Not clearColor: that drops the window's shadow.
-        window.setBackgroundColor(Some(&ns_colour(crate::scale().colors.black, 0.0001)));
+        window.setBackgroundColor(Some(&native_color_alpha(crate::scale().colors.black, 0.0001)));
 
         // The split view: the content view leaves the window for the detail
         // item (the window holds a stand-in meanwhile).
         window.setContentView(Some(&NSView::new(mtm)));
+        host.setFrame(content.bounds());
+        content.addSubview_positioned_relativeTo(&host, NSWindowOrderingMode::Below, None);
         let split = NSSplitViewController::new(mtm);
         let side = NSViewController::new(mtm);
         side.setView(&sidebar);
@@ -938,11 +855,9 @@ impl SettingsChrome {
         detail.setView(&content);
         let detail = NSSplitViewItem::splitViewItemWithViewController(&detail);
         // The system's sidebar sits over the detail, which runs under it
-        // (macOS 26 and later) unpainted: its glass shows what is behind the
+        // unpainted: its glass shows what is behind the
         // window, as System Settings' does.
-        if detail.respondsToSelector(sel!(setAutomaticallyAdjustsSafeAreaInsets:)) {
-            detail.setAutomaticallyAdjustsSafeAreaInsets(true);
-        }
+        detail.setAutomaticallyAdjustsSafeAreaInsets(true);
         split.addSplitViewItem(&side);
         split.addSplitViewItem(&detail);
         window.setContentViewController(Some(&split));
@@ -1064,12 +979,10 @@ impl SettingsChrome {
         let mut glass = false;
         let mut detail_painted = false;
         let table = self.chrome.ivars().table.borrow().clone();
-        if let Some(table) = table.as_ref()
-            && let Some(class) = objc2::runtime::AnyClass::get(c"NSGlassEffectView")
-        {
+        if let Some(table) = table.as_ref() {
             let mut up = unsafe { table.superview() };
             while let Some(v) = up {
-                glass |= v.isKindOfClass(class);
+                glass |= v.downcast_ref::<NSGlassEffectView>().is_some();
                 up = unsafe { v.superview() };
             }
         }
@@ -1104,7 +1017,6 @@ impl SettingsChrome {
             "opaque": self.window.isOpaque(),
             "backgroundAlpha": alpha(&self.window.backgroundColor()),
             "sidebarInGlass": glass,
-            "glassAvailable": objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some(),
             "detailPainted": detail_painted,
             "groundX": ground.origin.x,
             "sidebarWidth": sidebar_width(),
@@ -1126,7 +1038,7 @@ impl SettingsChrome {
             veil.setHidden(!dark);
             if let Some(layer) = veil.layer() {
                 layer.setBackgroundColor(Some(
-                    &ns_colour(crate::scale().colors.black, dark_veil()).CGColor(),
+                    &native_color_alpha(dark_colors().window, dark_veil()).CGColor(),
                 ));
             }
         }
@@ -1169,14 +1081,6 @@ impl SettingsChrome {
 /// The page's side inset: the header's tile and the cards start here.
 pub fn page_inset() -> f64 {
     st().page_inset as f64
-}
-
-/// GPUI's view of window `w`.
-pub fn gpui_view(w: &gpui::Window) -> Option<Retained<NSView>> {
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).ok()?.as_raw() else {
-        return None;
-    };
-    unsafe { Retained::retain(handle.ns_view.as_ptr().cast()) }
 }
 
 fn activate(constraints: &[Retained<NSLayoutConstraint>]) {
@@ -1415,6 +1319,14 @@ fn glyph(id: &str) -> Option<&'static str> {
         // Settings › Agents' apps with no mark of their own.
         "terminal" => drawn!("prompt"),
         "window" => drawn!("window"),
+        // Settings › Mods & Extensions' kinds (panels are "window", media
+        // "media", anything else "extensions").
+        "effects" => drawn!("wand"),
+        "appearance" => drawn!("diamond-half"),
+        "layers" => drawn!("rect-stack"),
+        "tools" => drawn!("pen"),
+        "forks" => drawn!("path"),
+        "mods" => drawn!("sliders"),
         _ => return None,
     })
 }

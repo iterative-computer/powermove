@@ -1,12 +1,8 @@
-import { beforeAll, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { ProjectPanel } from "../index";
 import { card, event, find, layout, model, native, recorder } from "./helpers";
 import { project } from "./fixtures";
 import type { Input, Modifiers } from "../contract";
-beforeAll(async () => {
-  const { binaries } = await import("./build-model");
-  binaries();
-}, 120_000);
 const none: Modifiers = {
   meta: false,
   control: false,

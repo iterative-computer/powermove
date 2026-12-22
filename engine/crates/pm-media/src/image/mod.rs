@@ -12,7 +12,6 @@
 //! TIFF) are converted, by ColorSync through their profile. Orientation is
 //! applied as Chromium shows it (WebP EXIF ignored; AVIF by the consumer).
 
-pub mod animation;
 pub mod avif;
 pub mod exr;
 pub mod icc;
@@ -359,16 +358,6 @@ fn read_native(
 /// HEIF sequences), through ImageIO. None for stills.
 pub fn animation(path: &Path) -> Result<Option<Animation>> {
     imageio::animation(path)
-}
-
-/// Frame `index` of an animated image, fully composited.
-pub fn read_animation_frame(path: &Path, index: usize, pool: &FramePool) -> Result<StillImage> {
-    let mut head = [0u8; 64];
-    let n = {
-        use std::io::Read;
-        std::fs::File::open(path)?.read(&mut head)?
-    };
-    imageio::read_frame(path, index, pool, sniff(&head[..n]))
 }
 
 /// Packed RGBA samples ready to place in pool memory.

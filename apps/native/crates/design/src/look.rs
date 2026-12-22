@@ -5,7 +5,7 @@
 //!
 //! **Families** (slice 4, `ui-customization.md` §11): a family is a control
 //! both hosts draw, the GPUI kit (`Kit::check`, `Kit::progress`, …) and V4's
-//! drawn kit, with one mapping from each host's names to it ([`FAMILIES`]).
+//! drawn kit ([`FAMILIES`]).
 //! A family's paints are its [`Slot`]s, and each slot holds the stock paint
 //! of both hosts ([`Slot::stock`]), so the default lives here once and each
 //! host draws `Tokens::look_ink(slot, host)`: the recipe's paint where one
@@ -296,16 +296,9 @@ impl Tint {
     }
 }
 
-/// A control family the hosts draw, and the names each host knows it by:
-/// the one mapping from V4 components (`data-pm-component`) and GPUI kit
-/// calls to the shared recipe.
+/// A control family the hosts draw.
 pub struct Family {
     pub name: &'static str,
-    /// V4 kit components drawn as this family.
-    pub v4: &'static [&'static str],
-    /// GPUI kit calls (`Kit::<name>`) drawn as this family; none for a
-    /// family only a native AppKit control takes.
-    pub kit: &'static [&'static str],
     /// Said after an unknown field, when the family's shape needs it.
     hint: Option<&'static str>,
 }
@@ -313,27 +306,17 @@ pub struct Family {
 /// [`Slot`]s.
 pub const FAMILIES: [Family; 5] = [
     // V4 `toggle` draws as a checkbox (panels/README.md §5.5).
-    Family { name: "checkbox", v4: &["checkbox", "toggle"], kit: &["check"], hint: None },
+    Family { name: "checkbox", hint: None },
     // V4's slider is the system's NSSlider; the kit's drawn slider is not
     // this family (it takes no native knob).
     Family {
         name: "slider",
-        v4: &["slider"],
-        kit: &[],
         hint: Some("A slider is the system's NSSlider: set its knobs under native (native.fill)."),
     },
-    Family { name: "progress", v4: &["progress-row"], kit: &["progress"], hint: None },
-    Family { name: "disclosure", v4: &["disclosure-button"], kit: &["disclosure"], hint: None },
-    Family { name: "row", v4: &["list-item", "tree-item"], kit: &["row"], hint: None },
+    Family { name: "progress", hint: None },
+    Family { name: "disclosure", hint: None },
+    Family { name: "row", hint: None },
 ];
-/// The family a V4 component draws as.
-pub fn family_of_v4(component: &str) -> Option<&'static Family> {
-    FAMILIES.iter().find(|f| f.v4.contains(&component))
-}
-/// The family a GPUI kit call draws as.
-pub fn family_of_kit(call: &str) -> Option<&'static Family> {
-    FAMILIES.iter().find(|f| f.kit.contains(&call))
-}
 fn family_names() -> String {
     FAMILIES.iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
 }
@@ -965,26 +948,14 @@ mod tests {
         }
     }
 
-    /// The alias and role mapping: every family is named once, with at
-    /// least one slot and a name in each host.
     #[test]
-    fn every_family_maps_both_hosts() {
+    fn every_family_has_a_slot_and_every_slot_a_family() {
         for f in &FAMILIES {
-            let native = Slot::ALL.iter().filter(|s| s.spec().family == f.name).all(|s| s.native());
-            assert!(!f.v4.is_empty() && (native || !f.kit.is_empty()), "{}", f.name);
             assert!(Slot::ALL.iter().any(|s| s.spec().family == f.name), "{}", f.name);
-            for v in f.v4 {
-                assert_eq!(family_of_v4(v).map(|g| g.name), Some(f.name));
-            }
-            for k in f.kit {
-                assert_eq!(family_of_kit(k).map(|g| g.name), Some(f.name));
-            }
         }
         for slot in Slot::ALL {
             assert!(FAMILIES.iter().any(|f| f.name == slot.spec().family), "{slot:?}");
         }
-        assert_eq!(family_of_v4("toggle").map(|f| f.name), Some("checkbox"));
-        assert!(family_of_v4("push-button").is_none());
     }
 
     /// Floors per slot: a selection fill keeps 4.5:1 for the text on it, a

@@ -84,6 +84,8 @@ impl ScenePlan {
 
         for batch in BatchIterator::new(scene) {
             match batch {
+                PrimitiveBatch::FilterBoundary(boundary_index)
+                    if scene.flat_boundaries[boundary_index] => {}
                 PrimitiveBatch::FilterBoundary(boundary_index) => {
                     let boundary = &scene.filter_boundaries[boundary_index];
                     if boundary.is_start {

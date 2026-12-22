@@ -179,13 +179,6 @@ impl PreparedRecovery {
             archive_recently_deleted,
         })
     }
-    /// The call that calls the open off (Cancel, or the question gone
-    /// unanswered): its prepared open and lock go, the journal stays.
-    pub fn forget(&self) -> ShellCall {
-        ShellCall::ForgetRecovery {
-            ticket: self.ticket.clone(),
-        }
-    }
     /// The call to submit with KernelHandle::shell (never .wait()), for an
     /// action this alert offered.
     pub fn decision(&self, action: Action) -> Option<ShellCall> {

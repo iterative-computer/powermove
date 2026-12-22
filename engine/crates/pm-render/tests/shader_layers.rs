@@ -531,7 +531,7 @@ fn shader_extension_and_obj_layers_pick_by_their_rectangle() {
 
 /// `PM.parseUniforms` against the app's own function on the presets, the
 /// generated agent shader layers, and edge cases of its regular expression
-/// and `parseFloat` (`tools/shaders/parse-uniforms-fixture.ts`).
+/// and `parseFloat`.
 #[test]
 fn parse_uniforms_matches_the_app() {
     use pm_render::shader_layers::{Control, parse_uniforms};

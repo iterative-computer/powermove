@@ -254,13 +254,7 @@ fn project_with(code: &str, fx: Option<Value>, depth: u32) -> Value {
     value
 }
 
-fn resolver(dir: &tempfile::TempDir, text: &str) -> MapResolver {
-    let path = dir.path().join("grade.cube");
-    std::fs::write(&path, text).unwrap();
-    let mut resolver = MapResolver::default();
-    resolver.paths.insert("grade".into(), path);
-    resolver
-}
+use support::lut_resolver as resolver;
 
 fn draw(renderer: &mut Renderer, value: &Value, resolver: &MapResolver) -> Vec<f32> {
     let mut doc = load(value);

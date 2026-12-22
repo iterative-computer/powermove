@@ -334,36 +334,6 @@ fn flag(node: Option<&pm_model::Node>) -> bool {
     )
 }
 
-/// Read on a worker from one publication at `time`.
-/// The part of the imported model on layer `layer` the eye ray meets first
-/// (3d-studio.md: a double-click picks a model's part). `Ok(None)`: the ray
-/// misses the model, the layer isn't an imported model, or its format has no
-/// material slots.
-pub fn pick_part(
-    snapshot: &pm_kernel::Snapshot,
-    time: f64,
-    layer: &str,
-    ray: &Ray,
-    assets: &dyn AssetGeometry,
-) -> Result<Option<pm_scene3d::geometry::PartHit>> {
-    let comp_id = snapshot.open_comp();
-    let root = snapshot.root().ok_or_else(|| invalid("No project"))?;
-    let comp = pm_kernel::model::comp_node(root, comp_id.as_deref())
-        .ok_or_else(|| invalid("No composition"))?;
-    let Some((_, node)) = crate::view::layer_by_id(comp, layer) else {
-        return Ok(None);
-    };
-    let Some(asset) = model_asset(node) else {
-        return Ok(None);
-    };
-    let r = pm_kernel::commands::scene3d::resolve_scene(snapshot, comp_id.as_deref(), time)
-        .map_err(|e| invalid(e.to_string()))?;
-    let Some(world) = r.model_worlds.get(layer) else {
-        return Ok(None);
-    };
-    pick_asset_part(root, node, asset, *world, time, ray, assets)
-}
-
 fn model_asset(layer: &pm_model::Node) -> Option<&str> {
     crate::view::node_str(
         layer

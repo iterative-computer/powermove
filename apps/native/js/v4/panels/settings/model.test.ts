@@ -332,7 +332,7 @@ test("a published account row replaces the disabled catalogue row and performs i
     { type: "row", id: "account.chatgpt", action: "account.connect" },
   ]);
 });
-test("a sign-in waiting on the browser performs Cancel and Open Sign-In Page, and nothing else", async () => {
+test("a sign-in waiting on the browser performs Enter Code, Open Sign-In Page and Cancel, and nothing else", async () => {
   const { model, actions } = fixture();
   model.publish(
     publication({
@@ -348,16 +348,23 @@ test("a sign-in waiting on the browser performs Cancel and Open Sign-In Page, an
           actionLabel: "Cancel",
           secondaryAction: "providers.claude.open-sign-in",
           secondaryActionLabel: "Open Sign-In Page",
+          codeAction: "providers.claude.enter-code",
+          codeActionLabel: "Enter Code…",
         },
       ],
     }),
   );
-  for (const action of ["providers.claude.open-sign-in", "providers.claude.cancel"])
+  for (const action of [
+    "providers.claude.enter-code",
+    "providers.claude.open-sign-in",
+    "providers.claude.cancel",
+  ])
     expect(await model.perform({ type: "row", id: "providers.claude", action })).toBe(true);
   expect(
     await model.perform({ type: "row", id: "providers.claude", action: "providers.claude.sign-out" }),
   ).toBe(false);
   expect(actions).toEqual([
+    { type: "row", id: "providers.claude", action: "providers.claude.enter-code" },
     { type: "row", id: "providers.claude", action: "providers.claude.open-sign-in" },
     { type: "row", id: "providers.claude", action: "providers.claude.cancel" },
   ]);
@@ -637,5 +644,31 @@ test("extension disclosure starts collapsed, persists across navigation, and aut
   expect(model.extensionGroupOpen("Panels")).toBe(false);
   model.filterExtensions("Fixture 1");
   expect(model.extensionGroupOpen("Panels")).toBe(true);
+  model.dispose();
+});
+test("an extension's page asked for before the host lists it opens, with its History, when it is", async () => {
+  const { model, actions } = fixture({ extensions: [] });
+  model.openExtension("fixture-0");
+  await Promise.resolve();
+  expect(model.active).toBe("extensions");
+  expect(model.detailId).toBeUndefined();
+  expect(actions).toEqual([]);
+  model.publish(publication({ revision: 5, extensions: [extension()] }));
+  await Promise.resolve();
+  expect(model.detailId).toBe("fixture-0");
+  expect(actions).toEqual([{ type: "extension.history", id: "fixture-0" }]);
+  model.dispose();
+});
+test("an extension's page opens from elsewhere whatever the list's filter hides, and asks for its History", async () => {
+  const { model, actions } = fixture({ extensions: [{ ...extension(), enabled: false }] });
+  model.show();
+  model.setExtensionFilter("enabled");
+  model.openExtension("fixture-0");
+  await Promise.resolve();
+  expect(model.active).toBe("extensions");
+  expect(model.detailId).toBe("fixture-0");
+  expect(actions).toEqual([{ type: "extension.history", id: "fixture-0" }]);
+  model.openExtension("missing");
+  expect(model.detailId).toBe("fixture-0");
   model.dispose();
 });

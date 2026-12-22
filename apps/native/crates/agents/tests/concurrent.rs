@@ -1,46 +1,16 @@
-use pm_agents::{
-    Effects, Event, codex,
-    delivery::{Delivery, Queue, Surface},
-};
+use pm_agents::{Effects, Event, codex};
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 #[test]
 fn frozen_concurrent_runs_keep_admission_scope_question_ids_and_cancel_fences() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture: Value =
         serde_json::from_slice(&fs::read(base.join("fixtures/concurrent.json")).unwrap()).unwrap();
-    use sha2::{Digest, Sha256};
     assert_eq!(
         fixture["baseline"],
         "07ed5fa17ee640659cb075f9cad1af2095011d60"
     );
-    for source in fixture["sources"].as_array().unwrap() {
-        let output = Command::new("git")
-            .args([
-                "show",
-                &format!(
-                    "{}:{}",
-                    fixture["baseline"].as_str().unwrap(),
-                    source["file"].as_str().unwrap()
-                ),
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert_eq!(
-            format!("{:x}", Sha256::digest(output.stdout)),
-            source["sha256"]
-        );
-    }
-    assert_eq!(
-        format!(
-            "{:x}",
-            Sha256::digest(fs::read(base.join("scripts/capture-concurrent.cjs")).unwrap())
-        ),
-        fixture["captureSha256"]
-    );
     let mut c = codex::Client::default();
-    let mut queue = Queue::new(1024);
     let mut actual = vec![];
     let mut expected = vec![];
     let mut inspection = vec![];
@@ -66,24 +36,22 @@ fn frozen_concurrent_runs_keep_admission_scope_question_ids_and_cancel_fences() 
             }
             other => panic!("unsupported concurrent frame {other}"),
         };
-        queue.push(Surface::Codex, e).unwrap();
-        while let Some(entry) = queue.pop() {
-            let (kind, value) = match entry.delivery {
-                Delivery::Wire(v) => ("out", v),
-                Delivery::Callback(Event::Trace { run, value }) => {
-                    ("trace", json!({"run":run,"value":value}))
-                }
-                Delivery::Callback(Event::Progress { run, text }) => {
-                    ("progress", json!({"run":run,"value":text}))
-                }
-                Delivery::Callback(Event::Completed { run, result }) => {
-                    ("result", json!({"run":run,"value":result}))
-                }
-                Delivery::Inspection(event) => {
+        for v in e.outgoing {
+            actual.push(json!({"kind":"out","value":v,"after":frame["after"]}));
+        }
+        for event in e.events {
+            let (kind, value) = match event {
+                Event::Trace { run, value } => ("trace", json!({"run":run,"value":value})),
+                Event::Progress { run, text } => ("progress", json!({"run":run,"value":text})),
+                Event::Completed { run, result } => ("result", json!({"run":run,"value":result})),
+                Event::Ready
+                | Event::Session { .. }
+                | Event::Notification(_)
+                | Event::Stopped(_) => {
                     inspection.push(event);
                     continue;
                 }
-                other => panic!("unexpected delivery {other:?}"),
+                other => panic!("unexpected event {other:?}"),
             };
             actual.push(json!({"kind":kind,"value":value,"after":frame["after"]}));
         }

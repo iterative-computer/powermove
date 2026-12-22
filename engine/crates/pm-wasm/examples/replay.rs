@@ -36,32 +36,6 @@ fn main() {
             let reply = engine.query(to_canonical_string(request).as_bytes());
             writeln!(out, "{}", reply.text).unwrap();
         }
-        for fast in case
-            .get("fast")
-            .and_then(|r| r.as_array())
-            .into_iter()
-            .flatten()
-        {
-            let address = fast.get("address").expect("address");
-            let Some(id) = engine.intern(address) else {
-                writeln!(out, "fast unaddressable").unwrap();
-                continue;
-            };
-            for t in fast
-                .get("times")
-                .and_then(|t| t.as_array())
-                .into_iter()
-                .flatten()
-            {
-                let (kind, n) = engine.ev_id(id, t.as_f64().unwrap_or(f64::NAN));
-                let bits = if n.is_nan() {
-                    f64::NAN.to_bits()
-                } else {
-                    n.to_bits()
-                };
-                writeln!(out, "fast {} {:016x}", kind as u8, bits).unwrap();
-            }
-        }
-        writeln!(out, "case {i} hash {}", engine.hash().unwrap_or_default()).unwrap();
+        writeln!(out, "case {i} done").unwrap();
     }
 }

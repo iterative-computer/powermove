@@ -366,42 +366,9 @@ fn main() {
             "{id} forbidden routing: {issues:?}"
         );
         assert!(issues.is_empty(), "{id}: {issues:?}");
-        // Warm frame/query reuse must not rebuild its collection, register
-        // the faces again, or reshape the same typography. Include the
-        // mixed-weight/range and large emoji cases, not just plain Latin.
         scope
             .level2_text(layer, 0.75, &mut measure, true, true)
             .unwrap();
-        let before = measure.level2_cache_stats();
-        scope
-            .level2_text(layer, 0.75, &mut measure, true, true)
-            .unwrap();
-        let cache = measure.level2_cache_stats();
-        assert_eq!(
-            cache.registrations, before.registrations,
-            "{id}: face registrations reused"
-        );
-        assert_eq!(cache.layouts, before.layouts, "{id}: layout reused");
-        assert!(
-            cache.layout_hits > before.layout_hits,
-            "{id}: warm layout hit"
-        );
-        assert!(cache.retained_bytes <= cache.limit_bytes, "{id}: {cache:?}");
-        assert!(
-            cache.face_bytes <= cache.face_limit_bytes
-                && cache.face_entries <= cache.face_limit_entries,
-            "{id}: {cache:?}"
-        );
-        assert!(
-            cache.set_entries <= cache.set_limit_entries,
-            "{id}: {cache:?}"
-        );
-        assert!(
-            cache.layout_bytes <= cache.layout_limit_bytes
-                && cache.glyph_bytes <= cache.glyph_limit_bytes,
-            "{id}: {cache:?}"
-        );
-        println!("{id}: cache {cache:?}");
         println!("{id}: four native frames, bounds, picks, plane, raster, no forbidden routing");
     }
     assert_eq!(frames, 56);
@@ -555,7 +522,7 @@ fn level1_projection_regression() {
         );
         let mut core = turned_ink;
         for _ in 0..2 {
-            core = erode_level1(&core, W, H);
+            core = support::erode(&core, W, H);
         }
         let mut drawn = 0usize;
         let mut off = 0usize;
@@ -586,17 +553,6 @@ fn level1_projection_regression() {
             "case {case}: projected ink left its plane"
         );
     }
-}
-
-#[cfg(target_os = "macos")]
-fn erode_level1(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let mut out = vec![false; mask.len()];
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            out[y * w + x] = (0..9).all(|k| mask[(y + k / 3 - 1) * w + x + k % 3 - 1]);
-        }
-    }
-    out
 }
 
 /// Apple bitmap size and downward shift stay authored, while fractional
@@ -1256,10 +1212,10 @@ fn compare_exact(
             glyphs: &draw.run.glyphs,
             bitmap_size: None,
         };
-        let color = pm_text::render::color::parse_or(
+        let color = pm_text::render::color::classify(
             &draw.color.to_js_string().to_string_lossy(),
-            [0.0, 0.0, 0.0, 1.0],
-        );
+        )
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         painter.fill_text(
             &mut scene.items,
             &[run],

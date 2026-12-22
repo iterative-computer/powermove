@@ -13,7 +13,7 @@ import { ids, labelParts, type EffectsModel, type Row } from "./model";
 
 export interface EffectsPanelProps {
   model: EffectsModel;
-  /** Host-owned local UI bindings. See README API gaps; never bind document channels. */
+  /** Host-owned local UI bindings, never document channels. */
   bindings: { search: string; scope: string };
   increaseContrast?: boolean;
 }

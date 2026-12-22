@@ -2,9 +2,8 @@
 //! errors, and diagnostics. Bit-for-bit parity with V8 is in `parity.rs`.
 
 use pm_expr::{
-    ChannelValue, Context, ContextReads, Dialect, EvalError, Expression, FieldRead, JsStr,
-    JsonHost, JsonRef, NOT_FINITE_MESSAGE, Root, SYNTAX_INVALID_MESSAGE, Step, Value,
-    evaluate_channel, expression_diagnostic, expression_names,
+    Context, ContextReads, Dialect, EvalError, Expression, FieldRead, JsStr, JsonHost, JsonRef,
+    Root, Step, Value, expression_diagnostic_utf16,
 };
 use pm_model::json::{Value as Json, parse};
 
@@ -71,11 +70,9 @@ fn records_member_paths() {
         ]
     );
     assert_eq!(deps.context, ContextReads::empty());
-    assert!(!deps.depends_on_time());
-    assert!(deps.affected_by(Root::Layer, &[key("p"), key("x"), key("v")]));
-    assert!(deps.affected_by(Root::Layer, &[key("p")]));
-    assert!(!deps.affected_by(Root::Layer, &[key("name")]));
-    assert!(!deps.affected_by(Root::Comp, &[]));
+    assert!(!deps.context.intersects(
+        ContextReads::LOCAL_TIME | ContextReads::TIME | ContextReads::FRAME
+    ));
 }
 
 #[test]
@@ -93,7 +90,6 @@ fn records_context_reads() {
     assert_eq!(deps.context, all);
     let (_, deps) = eval("wiggle(2, 10)", Dialect::Native);
     assert_eq!(deps.context, ContextReads::LOCAL_TIME);
-    assert!(deps.depends_on_time());
     let (_, deps) = eval("random(3) + PI + Math.E", Dialect::Native);
     assert_eq!(deps.context, ContextReads::empty());
     assert!(deps.fields.is_empty());
@@ -183,47 +179,17 @@ fn frame_exists_only_in_the_native_dialect() {
     let (r, deps) = eval("frame + 1", Dialect::Native);
     assert_eq!(number(&r), 46.0);
     assert_eq!(deps.context, ContextReads::FRAME);
-    assert!(deps.depends_on_time());
     let (r, _) = eval("frame + 1", Dialect::Legacy);
     assert!(number(&r).is_nan());
-    assert_eq!(expression_diagnostic("frame", Dialect::Native), None);
+    let diag = |s: &str, dialect: Dialect| {
+        let u: Vec<u16> = s.encode_utf16().collect();
+        expression_diagnostic_utf16(&u, dialect)
+    };
+    assert_eq!(diag("frame", Dialect::Native), None);
     assert_eq!(
-        expression_diagnostic("frame", Dialect::Legacy).as_deref(),
+        diag("frame", Dialect::Legacy).as_deref(),
         Some("Unknown name “frame”. Use time, value, or a supported function.")
     );
-    let legacy = expression_names(Dialect::Legacy);
-    let native = expression_names(Dialect::Native);
-    assert_eq!(legacy.len() + 1, native.len());
-    assert_eq!(&legacy[..4], ["time", "t", "T", "fps"]);
-    assert_eq!(&native[..5], ["time", "t", "T", "fps", "frame"]);
-    assert_eq!(legacy.last(), Some(&"tan"));
-}
-
-#[test]
-fn channel_outcomes_follow_eval_prop() {
-    let d = doc();
-    let c = ctx(&d);
-    let host = JsonHost::new();
-    let run =
-        |s: &str| evaluate_channel(Expression::compile(s, Dialect::Native).as_ref(), &host, &c);
-    assert_eq!(run("value * 2").value, Some(ChannelValue::Number(20.0)));
-    assert_eq!(
-        run("'#ff0000'").value,
-        Some(ChannelValue::String(JsStr::from("#ff0000")))
-    );
-    assert_eq!(run("t > 0").value, Some(ChannelValue::Bool(true)));
-    for kept in ["1 / 0", "layer", "undefined", "null", "0 / 0"] {
-        let out = run(kept);
-        assert_eq!(out.value, None, "{kept}");
-        assert_eq!(out.error.as_deref(), Some(NOT_FINITE_MESSAGE), "{kept}");
-    }
-    let out = run("layer + 1");
-    assert_eq!(
-        out.error.as_deref(),
-        Some("Cannot convert object to primitive value")
-    );
-    let out = run("1 +");
-    assert_eq!(out.error.as_deref(), Some(SYNTAX_INVALID_MESSAGE));
 }
 
 #[test]
@@ -239,15 +205,19 @@ fn compile_rejects_empty_and_long_sources() {
     assert_eq!(emoji.encode_utf16().count(), 2000);
     assert!(Expression::compile(&emoji, Dialect::Native).is_some());
     assert!(Expression::compile(&format!("'{}'", "😀".repeat(1000)), Dialect::Native).is_none());
+    let too_long: Vec<u16> = "x".repeat(2001).encode_utf16().collect();
     assert_eq!(
-        expression_diagnostic(&"x".repeat(2001), Dialect::Native).as_deref(),
+        expression_diagnostic_utf16(&too_long, Dialect::Native).as_deref(),
         Some("Use an expression of at most 2000 characters.")
     );
 }
 
 #[test]
 fn diagnostics_match_expression_ts() {
-    let d = |s: &str| expression_diagnostic(s, Dialect::Legacy);
+    let d = |s: &str| {
+        let u: Vec<u16> = s.encode_utf16().collect();
+        expression_diagnostic_utf16(&u, Dialect::Legacy)
+    };
     assert_eq!(d("value + Math.sin(t) * 10"), None);
     assert_eq!(d("layer.anything['goes']"), None);
     assert_eq!(d("'unknown names in strings are fine'"), None);

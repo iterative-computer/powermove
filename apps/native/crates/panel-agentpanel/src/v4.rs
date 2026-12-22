@@ -37,28 +37,29 @@ fn wire_row(value: &Value) -> Cow<'_, Value> {
         .filter(|(name, _)| *name != "attachments")
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<serde_json::Map<_, _>>();
-    let cards = files
-        .iter()
-        .map(|file| {
-            let fields = [
-                "id",
-                "name",
-                "type",
-                "thumbnail",
-                "duration",
-                "screenPick",
-                "caption",
-            ];
-            Value::Object(
-                fields
-                    .into_iter()
-                    .filter_map(|name| file.get(name).map(|value| (name.into(), value.clone())))
-                    .collect(),
-            )
-        })
-        .collect();
+    let cards = files.iter().map(attachment_card).collect();
     row.insert("attachments".into(), Value::Array(cards));
     Cow::Owned(Value::Object(row))
+}
+
+/// What the panel draws of an attachment: never its bytes or its path.
+pub(crate) fn attachment_card(file: &Value) -> Value {
+    Value::Object(
+        [
+            "id",
+            "name",
+            "type",
+            "thumbnail",
+            "duration",
+            "screenPick",
+            "caption",
+            "width",
+            "height",
+        ]
+        .into_iter()
+        .filter_map(|name| file.get(name).map(|value| (name.into(), value.clone())))
+        .collect(),
+    )
 }
 
 /// Keep a matching immutable archive/index together. Refresh after structural

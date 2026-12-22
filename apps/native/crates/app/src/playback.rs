@@ -130,14 +130,7 @@ pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32
 /// sRGB token colour as a CGColor (the type lives in objc2-core-graphics).
 macro_rules! cg {
     ($color:expr) => {{
-        let color: u32 = $color;
-        objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
-            ((color >> 16) & 255) as f64 / 255.,
-            ((color >> 8) & 255) as f64 / 255.,
-            (color & 255) as f64 / 255.,
-            1.,
-        )
-        .CGColor()
+        pm_shell::appkit::native_color($color).CGColor()
     }};
 }
 

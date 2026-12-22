@@ -1,5 +1,7 @@
 # RFC 04: The color contract
 
+> The in-process color types remain in use. The proposed MessagePack cache key has been retired.
+
 Status: draft, version 0. Module: `pm_protocol::color`. Gates Phase 2;
 freezes when Phase 2 starts. Owner: Color (`pm-color`).
 

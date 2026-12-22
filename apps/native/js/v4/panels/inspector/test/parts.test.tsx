@@ -3,6 +3,7 @@ import type { ModelPartItem, PartsSectionData, Row } from "../contracts";
 import { InspectorPanel } from "../view";
 import { binding, fixture, snapshot } from "./fixture";
 import { Probe } from "./probe";
+import { read } from "../../../test/reader";
 
 function part(v: string, props: Partial<ModelPartItem> = {}): ModelPartItem {
   return {
@@ -76,15 +77,25 @@ test("Parts tree renders grouped controls, selects and edits through the inspect
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
-    expect(p.result.diagnostics).toEqual([]);
-    expect(p.result.wireDiagnostics).toEqual([]);
-    expect(p.node("parts:scroll").props.role).toBe("tree");
-    expect(p.node("parts:whole").props["aria-selected"]).toBe(true);
-    expect(
-      Object.values(p.result.nodes).some(({ text }) =>
-        text.includes("Double-click the model"),
-      ),
-    ).toBe(true);
+    const partsOf = () => {
+      const { lines } = read(p.commits);
+      return lines.slice(lines.indexOf('DisclosureTriangle "Parts" open'));
+    };
+    expect(partsOf()).toEqual([
+      'DisclosureTriangle "Parts" open',
+      'TextInput "Find a part or material" = ""',
+      'Button "Show original hierarchy" off',
+      'GenericContainer "Model parts"',
+      'TreeItem "Whole Model" selected',
+      '"Whole Model"',
+      'TreeItem "Wrapper" open',
+      'Button "Collapse Wrapper"',
+      '"Wrapper"',
+      'Button "Hide Wrapper" off',
+      'TreeItem "Body" = "Changed"',
+      'Button "Show Body" on',
+      '"Double-click the model in the viewer to pick a part, then drag it with the handles."',
+    ]);
 
     await p.drive("parts:expand:0", "click");
     expect(() => p.node("parts:item:0_0")).toThrow();
@@ -111,8 +122,25 @@ test("Parts tree renders grouped controls, selects and edits through the inspect
     await f.publish();
     await f.session.settled();
     await p.flush();
-    expect(p.node("parts:item:0_0").props["aria-selected"]).toBe(true);
-    expect(p.node("parts:visible:0_0").props["aria-pressed"]).toBe(false);
+    const axes = (name: string, unit = "") => [
+      `Button "Keyframe, ${name}" = "not animated"`,
+      `"${name}"`,
+      ...["X", "Y", "Z"].map((a) => `NumberInput "${name} ${a}" = "0${unit}"`),
+    ];
+    expect(partsOf().slice(8)).toEqual([
+      '"Wrapper"',
+      'Button "Hide Wrapper" off',
+      'TreeItem "Body" = "Changed" selected',
+      'Button "Hide Body" off',
+      '"Body"',
+      'Button "Reset Body" (Put Body back where the model file has it)',
+      '"Reset"',
+      ...axes("Position"),
+      ...axes("Rotation", " degrees"),
+      'Button "Keyframe, Scale" = "not animated"',
+      '"Scale"',
+      'NumberInput "Scale" = "100 percent"',
+    ]);
     for (const row of transforms) {
       if (row.control.kind !== "number")
         throw new Error("Expected number axes");
@@ -197,6 +225,124 @@ test("Parts tree auto-expands small roots, only children and the path to an acti
 
     await p.render(<InspectorPanel session={f.session} key="remount" />);
     expect(() => p.node("parts:item:0_0_0")).toThrow();
+    expect(p.result.diagnostics).toEqual([]);
+    expect(p.result.wireDiagnostics).toEqual([]);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
+test("organized parts keep source keys, search materials, and separate presentation edits", async () => {
+  const parts: PartsSectionData = {
+    layer: "grouped",
+    active: null,
+    activeName: null,
+    activeEdited: false,
+    editableLabels: true,
+    items: [
+      part("0", {
+        label: "Lens0",
+        raw: "CAD_Lens0",
+        alias: "Lens 0",
+        group: "Camera",
+        material: "Glass",
+      }),
+      part("1", {
+        label: "Lens1",
+        alias: "Lens 1",
+        group: "Camera",
+        material: "Glass",
+      }),
+      part("2", { label: "Body", group: "Frame" }),
+    ],
+  };
+  const f = fixture(state(parts)),
+    p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    expect(p.result.diagnostics).toEqual([]);
+    expect(p.result.wireDiagnostics).toEqual([]);
+    expect(() => p.node("parts:item:0")).toThrow();
+    await p.drive("parts:folder:group:Camera", "click");
+    expect(p.node("parts:item:0").props.label).toBe("Lens 0");
+    expect(f.model.intents).toEqual([]);
+    await p.drive("parts:item:0", "click");
+    expect(f.model.intents.at(-1)).toEqual({
+      type: "set-value",
+      row: "3d.part.select",
+      value: "0",
+    });
+    parts.active = "0";
+    parts.activeName = "Lens0";
+    f.model.value = state(parts);
+    await f.publish();
+    await f.session.settled();
+    await p.flush();
+    await p.drive("parts:search", "input", { value: "glass" });
+    expect(() => p.node("parts:folder:group:Frame")).toThrow();
+    expect(p.node("parts:item:1")).toBeDefined();
+    await p.drive("parts:search", "input", { value: "CAD_Lens0" });
+    expect(() => p.node("parts:item:1")).toThrow();
+    await p.drive("parts:original", "click");
+    expect(p.node("parts:item:0").props.label).toBe("CAD_Lens0");
+    await p.drive("parts:original", "click");
+    await p.drive("parts:edit", "click");
+    await p.drive("parts:group", "change", { value: "Optics" });
+    expect(f.model.intents.at(-1)).toEqual({
+      type: "set-value",
+      row: "3d.organize.0.group",
+      value: "Optics",
+    });
+    expect(
+      await f.session.dispatch({
+        type: "set-value",
+        row: "3d.organize.1.group",
+        value: "Wrong",
+      }),
+    ).toBe(false);
+    expect(p.result.diagnostics).toEqual([]);
+    expect(p.result.wireDiagnostics).toEqual([]);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
+test("large groups render a window and still search every original name", async () => {
+  const parts: PartsSectionData = {
+    layer: "large-parts",
+    active: null,
+    activeName: null,
+    activeEdited: false,
+    fields: { "parts.search": "builtin:inspector:1:parts.search" },
+    items: Array.from({ length: 3000 }, (_, i) =>
+      part(String(i), {
+        raw: `Screw_${i}`,
+        alias: `Screw ${i}`,
+        group: "Hardware",
+        swatch: "#8792AF",
+      }),
+    ),
+  };
+  const f = fixture(state(parts)),
+    p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    await p.drive("parts:folder:group:Hardware", "click");
+    expect(p.node("parts:scroll").props.count).toBe(3002);
+    expect(p.node("parts:search").props.binding).toBe(
+      parts.fields!["parts.search"],
+    );
+    expect(() => p.node("parts:item:2500")).toThrow();
+    await p.drive("parts:scroll", "rangechange", { range: [2500, 2510] });
+    expect(p.node("parts:item:2500").props.label).toBe("Screw 2500");
+    expect(() => p.node("parts:item:0")).toThrow();
+    await p.drive("parts:search", "input", { value: "Screw_2999" });
+    expect(p.node("parts:scroll").props.count).toBe(3);
+    expect(p.node("parts:item:2999").props.label).toBe("Screw 2999");
     expect(p.result.diagnostics).toEqual([]);
     expect(p.result.wireDiagnostics).toEqual([]);
   } finally {

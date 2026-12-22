@@ -98,10 +98,6 @@ impl ServedResolver {
         }
     }
 
-    pub fn server(&self) -> &Arc<dyn FontServer> {
-        &self.server
-    }
-
     /// Whether every answer this resolver holds is from the server's
     /// current generation.
     pub fn is_current(&self) -> bool {
@@ -120,19 +116,6 @@ impl ServedResolver {
     /// Round trips to the server so far.
     pub fn round_trips(&self) -> u64 {
         self.round_trips
-    }
-
-    /// Asks the server for every query not answered yet, in one round trip
-    /// (a document's families on open).
-    pub fn prefetch(&mut self, queries: &[Query]) {
-        let todo: Vec<Query> = queries
-            .iter()
-            .filter(|q| !self.answers.contains_key(*q))
-            .cloned()
-            .collect();
-        if !todo.is_empty() {
-            self.ask(&todo);
-        }
     }
 
     fn ask(&mut self, queries: &[Query]) {
@@ -314,19 +297,6 @@ impl<R: FontResolver + 'static> DirectServer<R> {
         }
     }
 
-    /// The registry (on the creating thread only).
-    pub fn with<T>(&self, f: impl FnOnce(&mut R) -> T) -> T {
-        assert_eq!(
-            std::thread::current().id(),
-            self.thread,
-            "a direct font server is used on the thread that made it"
-        );
-        let mut r = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let out = f(&mut r);
-        self.note_generation(&r);
-        out
-    }
-
     fn note_generation(&self, r: &R) {
         self.last_generation
             .store((self.generation)(r), std::sync::atomic::Ordering::SeqCst);
@@ -503,17 +473,6 @@ mod tests {
         assert_eq!(r.face(1).data.as_slice(), &[1, 2, 3]);
         assert!(r.take_failures().is_empty());
         assert!(r.is_current());
-    }
-
-    #[test]
-    fn prefetch_is_one_round_trip() {
-        let server = remote();
-        let mut r = ServedResolver::new(server.clone());
-        r.prefetch(&[Query::family("A", &desc()), Query::standard(&desc())]);
-        assert_eq!(server.trips.load(Ordering::SeqCst), 1);
-        assert_eq!(r.family("A", &desc()), Some(0));
-        assert_eq!(r.standard(&desc()), Some(0));
-        assert_eq!(server.trips.load(Ordering::SeqCst), 1);
     }
 
     #[test]
