@@ -22,6 +22,7 @@ fn the_keymap_is_a_setting_that_is_stored_and_read_back() {
             "starNudge",
             "autoDownloadUpdates",
             "timelineSnapping",
+            "modelPartOrganizer",
             "themeRequests",
             "projectArchive",
             "agentUserMcpServers",

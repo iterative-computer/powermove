@@ -646,6 +646,62 @@ declare namespace pm {
     function edit(args: ToolArgs["edit_3d"]): Promise<JsonObject>;
   }
 
+  // #topic geometry
+  /** Procedural 3D in scene units. Construct meshes locally, then create editable Studio layers. */
+  namespace geometry {
+    type Vec = readonly [number,number,number];
+    /** Signed distance, negative inside. */
+    type Field = (x:number,y:number,z:number)=>number;
+    type Mesh = { positions:number[]; indices:number[]; normals?:number[]; uvs?:number[]; colors?:number[] };
+    type Ends = { caps?:boolean; closed?:boolean };
+    type Track = {v:number; kf:{t:number;v:number;ease:"linear"}[]; expr:null};
+    type Pose = Partial<Record<"x"|"y"|"z"|"rx"|"ry"|"rz"|"sx"|"sy"|"sz", number|Track>>;
+    type Options = { id?:string; name?:string; p?:Pose; material?:{p?:JsonObjectInput; maps?:JsonObjectInput; doubleSided?:boolean} };
+    function sphere(radius:number):Field;
+    /** Full dimensions. Optional inward edge rounding keeps the outer size. */
+    function box(size:Vec, radius?:number):Field;
+    function cylinder(radius:number,height:number):Field;
+    function translate(field:Field,offset:Vec):Field;
+    /** Optional fillet width in scene units. */
+    function union(a:Field,b:Field,round?:number):Field;
+    function intersect(a:Field,b:Field,round?:number):Field;
+    function subtract(a:Field,b:Field,round?:number):Field;
+    /** Round convex edges by offsetting a distance field outwards by radius. */
+    function bevel(field:Field,radius:number):Field;
+    /** Mesh a solid in an origin-centred box. Leave padding on all sides. Resolution 3–128 cells per axis, default 32. */
+    function surface(field:Field,size:Vec,resolution?:number|Vec):Mesh;
+    /** Interpolating Catmull-Rom, steps per span. */
+    function curve(points:readonly Vec[],steps?:number):Vec[];
+    /** Equal length cross sections, CCW looking back along the path. Use convex ends for caps. */
+    function loft(rings:readonly (readonly Vec[])[],options?:Ends):Mesh;
+    function sweep(path:readonly Vec[],radius:number|((u:number,index:number)=>number),sides?:number,options?:Ends):Mesh;
+    function normals(mesh:Mesh):Mesh;
+    /** Midpoint subdivision with optional smoothing 0–1. */
+    function subdivide(mesh:Mesh,levels?:number,smooth?:number):Mesh;
+    function deform(mesh:Mesh,fn:(p:Vec,index:number)=>Vec):Mesh;
+    /** Radians per local Y unit. */
+    function twist(mesh:Mesh,rate:number):Mesh;
+    function bend(mesh:Mesh,rate:number):Mesh;
+    /** X/Z scale is 1 + rate*y. */
+    function taper(mesh:Mesh,rate:number):Mesh;
+    function noise(x:number,y:number,z:number,seed?:number):number;
+    function displace(mesh:Mesh,height:(p:Vec,index:number)=>number):Mesh;
+    /** Linear RGB vertex tints in 0–1, multiplied by the Studio material. */
+    function paint(mesh:Mesh,fn:(p:Vec,index:number)=>Vec):Mesh;
+    function pattern(mesh:Mesh,kind:"wood"|"marble"|"fabric"|"metal",options?:{scale?:number;seed?:number;low?:Vec;high?:Vec}):Mesh;
+    /** u = index/count, excluding the endpoint for loops. */
+    function array<T>(count:number,fn:(index:number,u:number)=>T):T[];
+    function radial(count:number,radius:number):{x:number;z:number;ry:number}[];
+    /** Sample local seconds into editable linear keys. Pose angles are degrees, scales are factors. */
+    function track(times:readonly number[],fn:(seconds:number,index:number)=>number):Track;
+    /** At most 100k vertices and 100k triangles per mesh. */
+    function create(mesh:Mesh,options?:Options):Promise<LayerId>;
+    /** One editable layer per placement. Studio reuses identical geometry at render time. */
+    function instances(mesh:Mesh,count:number,options:(index:number,u:number)=>Options):Promise<LayerId[]>;
+    /** Replace geometry on an existing object, preserving animation and material. */
+    function replace(target:LayerId,mesh:Mesh):Promise<void>;
+  }
+
   // #topic exports
   namespace exports {
     /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written (its progress on the call's progress channel) and returns its path (ExportResult.path, in the project's export folder). `wait: false` (or `background: true`) returns the jobId at once, to export several reels side by side or keep editing. */

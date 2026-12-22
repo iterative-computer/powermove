@@ -169,6 +169,75 @@ fn first_mip_bilinear(uv: vec2<f32>) -> vec4<f32> {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// The most taps along an axis: ±3 · MAX_KERNEL_SCALE texels and rounding.
+const MAX_TAPS: i32 = 28;
+
+// `lanczos` where the kernel's axes are the texel axes (every mapping but a
+// skewed or unevenly scaled rotated one). A tap's weight is then its
+// column's times its row's, so the kernel is evaluated once per column and
+// row instead of twice per tap, and the taps the clamp reads are a
+// rectangle. The same products are summed in the same order, so the result
+// is `lanczos`'s bit for bit. `scale`: texels per kernel unit.
+fn lanczos_axes(t: vec2<f32>, lo: vec2<i32>, hi: vec2<i32>, last: vec2<i32>, level: i32, scale: vec2<f32>) -> vec4<f32> {
+    var wx: array<f32, MAX_TAPS>;
+    var wy: array<f32, MAX_TAPS>;
+    // The taps within the support (under 3 units away) and the central ones
+    // (under 1), both ends included.
+    var tap_lo = hi;
+    var tap_hi = lo - vec2<i32>(1);
+    var core_lo = hi;
+    var core_hi = lo - vec2<i32>(1);
+    for (var i = 0; i <= hi.x - lo.x; i++) {
+        let k = (f32(lo.x + i) + 0.5 - t.x) / scale.x;
+        wx[i] = lanczos3(k);
+        if (abs(k) < 3.0) { tap_lo.x = min(tap_lo.x, lo.x + i); tap_hi.x = lo.x + i; }
+        if (abs(k) < 1.0) { core_lo.x = min(core_lo.x, lo.x + i); core_hi.x = lo.x + i; }
+    }
+    for (var i = 0; i <= hi.y - lo.y; i++) {
+        let k = (f32(lo.y + i) + 0.5 - t.y) / scale.y;
+        wy[i] = lanczos3(k);
+        if (abs(k) < 3.0) { tap_lo.y = min(tap_lo.y, lo.y + i); tap_hi.y = lo.y + i; }
+        if (abs(k) < 1.0) { core_lo.y = min(core_lo.y, lo.y + i); core_hi.y = lo.y + i; }
+    }
+    var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var y = tap_lo.y; y <= tap_hi.y; y++) {
+        let row = wy[y - lo.y];
+        let at = clamp(y, 0, last.y);
+        if (level == 0) {
+            for (var x = tap_lo.x; x <= tap_hi.x; x++) {
+                let w = wx[x - lo.x] * row;
+                sum += textureLoad(src, vec2<i32>(clamp(x, 0, last.x), at), 0) * w;
+                wsum += w;
+            }
+        } else {
+            for (var x = tap_lo.x; x <= tap_hi.x; x++) {
+                let w = wx[x - lo.x] * row;
+                sum += mip_texel(vec2<i32>(clamp(x, 0, last.x), at), level) * w;
+                wsum += w;
+            }
+        }
+    }
+    var mn = vec4<f32>(1e30);
+    var mx = vec4<f32>(-1e30);
+    for (var y = core_lo.y; y <= core_hi.y; y++) {
+        for (var x = core_lo.x; x <= core_hi.x; x++) {
+            let c = mip_texel(clamp(vec2<i32>(x, y), vec2<i32>(0), last), level);
+            mn = min(mn, c);
+            mx = max(mx, c);
+        }
+    }
+    return anti_ring(sum / wsum, mn, mx);
+}
+
+// The clamp to the central taps' range, when there are any.
+fn anti_ring(c: vec4<f32>, mn: vec4<f32>, mx: vec4<f32>) -> vec4<f32> {
+    if (mx.x >= mn.x) {
+        return clamp(c, mn, mx);
+    }
+    return c;
+}
+
 // Lanczos-3 in the principal axes of the mapping (`j` = texels per output
 // pixel along x and y), with the anti-ringing clamp to the central texels.
 fn lanczos(t0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
@@ -206,6 +275,10 @@ fn lanczos(t0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let lo = vec2<i32>(floor(t - extent));
     let hi = vec2<i32>(ceil(t + extent));
     let last = vec2<i32>(size) - vec2<i32>(1, 1);
+    if ((u1.x == 1.0 || u1.y == 1.0) && all(hi - lo < vec2<i32>(MAX_TAPS))) {
+        let scale = select(vec2<f32>(a2, a1), vec2<f32>(a1, a2), u1.x == 1.0);
+        return lanczos_axes(t, lo, hi, last, i32(level), scale);
+    }
     var sum = vec4<f32>(0.0);
     var wsum = 0.0;
     var mn = vec4<f32>(1e30);
@@ -228,11 +301,7 @@ fn lanczos(t0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
             }
         }
     }
-    var out = sum / wsum;
-    if (mx.x >= mn.x) {
-        out = clamp(out, mn, mx);
-    }
-    return out;
+    return anti_ring(sum / wsum, mn, mx);
 }
 
 fn resample_value(in: VsOut) -> vec4<f32> {

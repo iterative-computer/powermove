@@ -312,13 +312,15 @@ impl Backend {
             self.native.transition_registry = Some(state.registries.clone());
         }
         if self.native.properties.originals != self.native.originals {
-            self.native.properties.originals = self.native.originals.clone();
+            self.native.properties.replace_originals(&self.native.originals);
+            self.native.properties.part_profile = self.native.agent_link.environment()
+                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
         }
         let started = std::time::Instant::now();
         self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
         model.begin_readout();
-        let snapshot = self.native.properties.snapshot(model, time, playing);
+        let mut snapshot = self.native.properties.snapshot(model, time, playing)?;
         // The Studio light readout can evaluate its target on a different layer.
         self.properties_reads_time = model.reads_time()
             || model.primary()
@@ -326,7 +328,12 @@ impl Backend {
                 .and_then(pm_eval::address::layer3d_role)
                 == Some(pm_eval::address::Layer3dRole::Light);
         crate::trace(json!({"properties": "sections", "ms": crate::ms(started.elapsed())}));
-        snapshot
+        if let Some(parts) = snapshot["sections"].as_array_mut()
+            .and_then(|sections| sections.iter_mut().find_map(|section| section.get_mut("parts")))
+        {
+            parts["fields"] = self.fields(&json!(["parts.search", "parts.label", "parts.group"]))?;
+        }
+        Ok(snapshot)
     }
     pub(crate) fn timeline_frame(&mut self, request: &Value) -> Result<Value, String> {
         self.sync()?;
@@ -1227,6 +1234,9 @@ impl Backend {
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(timeline_rows);
             rows.extend(interface_rows);
+            let key = crate::part_organizer::SETTING;
+            let binding = self.fields(&json!([key]))?;
+            rows.push(crate::part_organizer::settings_row(&self.kernel, &self.native.agent_link, &binding[key]));
             rows.extend(shortcut_rows);
             let cache_limit = rows
                 .iter()

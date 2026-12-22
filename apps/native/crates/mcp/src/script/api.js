@@ -9736,6 +9736,7 @@
       },
       model,
       scene,
+      geometry: makeGeometry((args) => run("edit_3d", args)),
       scene3d: {
         get: () => run("get_3d_scene", {}),
         edit: (args) => run("edit_3d", args),

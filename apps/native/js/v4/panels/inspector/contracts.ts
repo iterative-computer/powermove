@@ -76,6 +76,11 @@ export interface NumberAxis extends Field<number> {
   max?: number;
 }
 export interface ModelPartItem {
+  alias?: string | null;
+  raw?: string;
+  group?: string | null;
+  material?: string | null;
+  swatch?: string | null;
   v: string;
   label: string;
   parent: string | null;
@@ -85,6 +90,9 @@ export interface ModelPartItem {
   edited: boolean;
 }
 export interface PartsSectionData {
+  fields?: Record<string, string>;
+  editableLabels?: boolean;
+  canUndoLabels?: boolean;
   layer: string;
   active: string | null;
   activeName: string | null;

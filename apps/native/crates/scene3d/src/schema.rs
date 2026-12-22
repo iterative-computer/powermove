@@ -512,7 +512,7 @@ pub fn source(v: &Value) -> Result<usize> {
     }
     if let Some(m) = v.get("mesh") {
         strict(v, &["mesh"])?;
-        strict(m, &["positions", "indices", "normals", "uvs"])?;
+        strict(m, &["positions", "indices", "normals", "uvs", "colors"])?;
         let a = m["positions"]
             .as_array()
             .filter(|a| a.len() >= 9 && a.len() <= 300000 && a.len() % 3 == 0)
@@ -534,6 +534,7 @@ pub fn source(v: &Value) -> Result<usize> {
         }
         for (key, len, lo, hi) in [
             ("normals", a.len(), -1., 1.),
+            ("colors", a.len(), 0., 1.),
             ("uvs", count * 2, -100000., 100000.),
         ] {
             if let Some(v) = m.get(key) {

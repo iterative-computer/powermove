@@ -2272,6 +2272,11 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
+        // An extension's `timeline.chrome` publishes nothing: its beat grid
+        // reaches the timeline from here.
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |t, cx| t.follow_chrome(cx));
+        }
         for (id, error) in runtime.take_panel_memory_failures() {
             if id == "toolbar" {
                 self.report_toolbar_runtime_error(&error.to_string());
@@ -2284,6 +2289,7 @@ impl Controller {
         for ticket in [
             runtime.publish_finished_checks(),
             runtime.publish_speech_changes(),
+            runtime.publish_part_groups(),
         ]
         .into_iter()
         .flatten()
@@ -2784,6 +2790,17 @@ impl Controller {
             }
             if !BUILTIN_PANELS.iter().any(|panel| panel.id == id) {
                 view.update(cx, |v, _| v.inset_body = true);
+            }
+            if id == "agent" {
+                cx.subscribe(&view, |c, _, go: &crate::v4_view::GoTo, cx| {
+                    let fps = c.rate.to_f64();
+                    if let Some(seconds) = crate::v4_compile::moment_seconds(&go.0, fps) {
+                        c.end_cut_preview();
+                        c.seek(seconds);
+                        c.tick_builtins(cx);
+                    }
+                })
+                .detach();
             }
             if id == "timeline" {
                 outline.bind(view.downgrade());

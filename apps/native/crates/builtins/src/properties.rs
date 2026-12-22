@@ -55,6 +55,9 @@ pub struct Properties {
     slots: BTreeMap<String, Vec<Value>>,
     model_parts: BTreeMap<String, Vec<pm_scene3d::geometry::ModelPart>>,
     part_names: BTreeMap<String, String>,
+    pub(crate) part_profile: Option<std::path::PathBuf>,
+    part_layouts: BTreeMap<String, crate::part_organizer::Presentation>,
+    part_asset: Option<String>,
     /// The model part a viewer double-click requested, tracked by request
     /// number so each request expands its section once.
     part_request: u64,
@@ -269,6 +272,13 @@ impl Properties {
         };
         Ok(json!({"handle":handle,"channels":[id]}))
     }
+    pub(crate) fn replace_originals(&mut self, originals: &BTreeMap<String, std::path::PathBuf>) {
+        let keep = |id: &String| originals.contains_key(id) && originals.get(id) == self.originals.get(id);
+        self.model_parts.retain(|id, _| keep(id));
+        self.part_layouts.retain(|id, _| keep(id));
+        self.slots.retain(|id, _| keep(id));
+        self.originals.clone_from(originals);
+    }
     /// The viewer's `focusPart` fact: a new request opens that slot's section.
     pub fn focus_part(&mut self, fact: &Value) {
         let (Some(_layer), Some(slot), Some(request)) = (
@@ -306,6 +316,7 @@ impl Properties {
             self.key = format!("properties:{}:{}", model.document_id(), self.sequence);
         }
         self.part_names.clear();
+        self.part_asset = None;
         self.vector_defaults.clear();
         let target = if let Some(id) = model.primary() {
             let layer = model.layer_node(id).map_err(|e| e.to_string())?;
@@ -1811,6 +1822,8 @@ impl Properties {
                 let name = path.file_name()?.to_str()?;
                 let bytes = std::fs::read(path).ok()?;
                 let source = pm_scene3d::import::load(name, &bytes).ok()?;
+                self.part_layouts.insert(asset.to_owned(),
+                    crate::part_organizer::Presentation::new(self.part_profile.as_deref(), &bytes));
                 Some(pm_scene3d::geometry::model_parts(&source))
             });
             if let Some(parts) = parts {
@@ -1843,6 +1856,11 @@ impl Properties {
         let selected = active
             .as_deref()
             .and_then(|key| parts.iter().find(|part| part.key == key));
+        self.part_asset = Some(asset.into());
+        let layout = self.part_layouts.entry(asset.into()).or_default();
+        layout.refresh(&parts);
+        let editable = layout.editable();
+        let can_undo = layout.can_undo();
         let saved = &object["parts"];
         let defaults =
             pm_scene3d::schema::properties("part", None).map_err(|error| error.to_string())?;
@@ -1858,6 +1876,7 @@ impl Properties {
         let items: Vec<Value> = parts
             .iter()
             .map(|part| {
+                let presentation = layout.labels.get(&part.key);
                 let channel = &saved[&part.key]["p"]["visible"];
                 let visibility = if channel["kf"]
                     .as_array()
@@ -1879,6 +1898,8 @@ impl Properties {
                 };
                 json!({
                     "v":part.key, "label":part.name, "parent":part.parent, "depth":part.depth,
+                    "alias":presentation.map(|(_,label)|label), "group":presentation.map(|(group,_)|group),
+                    "raw":part.raw_name, "material":part.material_name, "swatch":part.swatch,
                     "children":children.get(part.key.as_str()).copied().unwrap_or(0),
                     "visible":visibility.or_else(|| channel["v"].as_bool()).unwrap_or(true),
                     "edited":pm_scene3d::part_material::edited(&saved[&part.key], &defaults),
@@ -1902,6 +1923,7 @@ impl Properties {
             "parts":{
                 "layer":layer, "active":selected.map(|p| &p.key), "activeName":selected.map(|p| &p.name),
                 "activeEdited":selected.is_some_and(|p| pm_scene3d::part_material::edited(&saved[&p.key], &defaults)),
+                "editableLabels":editable, "canUndoLabels":can_undo,
                 "items":items,
             },
             "rows":rows,
@@ -4413,6 +4435,20 @@ impl Properties {
                 intent["section"].as_str().ok_or("section")?.into(),
                 intent["collapsed"].as_bool().ok_or("collapsed")?,
             );
+            return Ok(None);
+        }
+        if intent["type"] == "set-value"
+            && let Some((key, field)) = row.strip_prefix("3d.organize.").and_then(|p| p.split_once('.'))
+        {
+            let layer = self.parts_layer(model)?;
+            if !pm_panel_studio3d::properties::active_part(&model.published().selection)
+                .is_some_and(|(id, selected)| id == layer && selected == key)
+            {
+                return Err("Choose the selected part".into());
+            }
+            let layout = self.part_asset.as_ref().and_then(|id| self.part_layouts.get_mut(id))
+                .ok_or("Choose a model")?;
+            layout.edit(key, field, &intent["value"])?;
             return Ok(None);
         }
         if intent["type"] == "set-value" && row == "3d.part.select" {
