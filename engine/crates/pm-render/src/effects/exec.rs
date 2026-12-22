@@ -1552,7 +1552,8 @@ pub(crate) struct Chain {
     pub inputs: Vec<super::resources::Producer>,
     pub layer: String,
     pub steps: Vec<EffectStep>,
-    /// `u_time`: the level's time in seconds.
+    /// `u_time`: the level's time in seconds, or zero when no step reads the
+    /// clock (`Effects::chain_time`).
     pub time: f64,
     /// The steps' program sources (a hot reload changes the key).
     pub sources: Vec<Option<pm_glsl::Key>>,
