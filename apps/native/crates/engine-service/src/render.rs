@@ -75,9 +75,17 @@ fn playback_cache_parts(reads_video: bool) -> (u64, u64, u64, u64, u64, u64) {
     }
 }
 
+/// What a playing viewer's working targets and pyramids may keep: their part
+/// of the grant, or two thirds of `spare` ([`crate::memory::playback_allowance`]).
+/// The last third is left for the stills of the next cut, which may take half
+/// of the grant.
+fn playback_target_budget(part: u64, spare: u64) -> u64 {
+    part.max(spare / 3 * 2)
+}
+
 /// The pool can borrow unused pyramid space within the target allowance.
-fn playback_pool_budget(targets: u64) -> u64 {
-    targets.min(96 << 20)
+fn playback_pool_budget(targets: u64, spare: u64) -> u64 {
+    targets.min((96 << 20).max(spare / 3 * 2))
 }
 
 /// One viewer frame's request. The renderer's playback path, never an export.
@@ -781,6 +789,8 @@ pub struct Engine {
     pub(crate) keep_playback_loop: bool,
     budgeted_playback: bool,
     budgeted_video: bool,
+    /// The memory past the grant playback may keep ([`playback_target_budget`]).
+    budgeted_spare: u64,
     /// The settling renderer's part of the grant ([`split_for_settling`]).
     settle_budget: u64,
     /// PM_SCRUB_EXTRA_MIB: the borrowed scrub allowance in force (bytes).
@@ -1305,6 +1315,12 @@ impl Engine {
             && extra == 0
             && std::env::var_os("PM_PLAYBACK_RETENTION").is_none_or(|v| v != "0");
         let reads_video = playback && self.renderer.reads_video();
+        // An export draws in a process of its own and needs the memory more.
+        let spare = if playback && !crate::jobs::exports_running() {
+            crate::memory::playback_allowance()
+        } else {
+            0
+        };
         // A completed submission can return a surface for a turn before the
         // next needs it. Give that capacity back to the caches only after
         // playback has lived without it for two seconds so surface counts
@@ -1337,12 +1353,14 @@ impl Engine {
             || pressure != self.budgeted_pressure
             || playback != self.budgeted_playback
             || reads_video != self.budgeted_video
+            || spare != self.budgeted_spare
         {
             self.budgeted_extra = extra;
             self.budgeted_grant = share;
             self.budgeted_pressure = pressure;
             self.budgeted_playback = playback;
             self.budgeted_video = reads_video;
+            self.budgeted_spare = spare;
             // A traced viewer logs why its caches are trimmed (diagnostics).
             if crate::trace::enabled() {
                 eprintln!(
@@ -1428,9 +1446,10 @@ impl Engine {
                     + extra * 20 / 100,
             );
             if playback {
+                let targets = playback_target_budget(targets, spare);
                 self.renderer.set_playback_target_budget(
                     targets,
-                    playback_pool_budget(targets),
+                    playback_pool_budget(targets, spare),
                     shader_limit,
                 );
             } else {
@@ -1775,6 +1794,7 @@ impl Engine {
             keep_playback_loop: true,
             budgeted_playback: false,
             budgeted_video: false,
+            budgeted_spare: 0,
             settle_budget: split_for_settling(DEFAULT_GRANT).1,
             budgeted_extra: 0,
         })
@@ -7514,13 +7534,29 @@ mod playback_prepare_tests {
         let cache = (224 << 20) - 2 * 1920 * 1080 * 8;
         let (_, image, _, _, pool, _) = playback_cache_parts(false);
         let allowance = cache * pool / 100;
-        assert!(playback_pool_budget(allowance) >= 60 << 20);
-        assert!(playback_pool_budget(allowance) <= allowance);
+        assert!(playback_pool_budget(allowance, 0) >= 60 << 20);
+        assert!(playback_pool_budget(allowance, 0) <= allowance);
         assert!(cache * image / 100 >= 25_000_000);
 
         let (_, video_image, _, _, video_pool, _) = playback_cache_parts(true);
         assert!(cache * video_image / 100 >= 25_000_000);
-        assert!(playback_pool_budget(cache * video_pool / 100) >= 60_000_000);
+        assert!(playback_pool_budget(cache * video_pool / 100, 0) >= 60_000_000);
+    }
+
+    /// Targets, pyramids and the stills of the next cut stay within what the
+    /// governor spares, and the stills' room is never the pool's.
+    #[test]
+    fn playback_targets_leave_the_next_cuts_stills_their_room() {
+        // The engine's 12 parts of 14 of each budget (`pm_memory`).
+        for (budget, spare) in [(224u64 << 20, 384u64 << 20), (384 << 20, 768 << 20)] {
+            let stills = budget * 12 / 14 / 2;
+            let targets = playback_target_budget(40 << 20, spare);
+            assert_eq!(targets, spare / 3 * 2);
+            assert!(playback_pool_budget(targets, spare) <= targets);
+            assert!(targets + stills <= spare);
+        }
+        assert_eq!(playback_target_budget(40 << 20, 0), 40 << 20);
+        assert_eq!(playback_pool_budget(200 << 20, 0), 96 << 20);
     }
 
     #[test]
