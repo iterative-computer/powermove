@@ -278,14 +278,14 @@ fn a_run_reads_where_the_person_was_as_they_sent_their_message() {
     let (_host, mut session) = agent_session(host, Some(a.clone()));
     let at = |session: &mut McpSession| {
         let state = ok(session.call("get_project_state", json!({})));
-        (state["composition"]["playhead"].clone(), state["selection"]["layers"].clone())
+        (state["composition"]["playhead"].as_f64().unwrap(), state["selection"]["layers"].clone())
     };
-    assert_eq!(at(&mut session), (json!(4.5), json!(["here"])));
+    assert_eq!(at(&mut session), (4.5, json!(["here"])));
     // A seek is the run's own, until the person says something more.
     ok(session.call("run_command", json!({"command":"transport.seek","args":[7.]})));
     assert_eq!(at(&mut session).0, 7.);
     *sent.lock().unwrap() = Asked::new(&a, 9., vec![], None);
-    assert_eq!(at(&mut session), (json!(9.), json!([])));
+    assert_eq!(at(&mut session), (9., json!([])));
     // A run started from another project says nothing about this one.
     *sent.lock().unwrap() = Asked::new("synthetic-other", 1., vec![], None);
     assert_eq!(at(&mut session).0, 9.);
