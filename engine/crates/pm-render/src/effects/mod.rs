@@ -22,6 +22,7 @@ pub(crate) mod bounds;
 mod brush;
 pub(crate) mod exec;
 pub mod fallback;
+mod loops;
 pub mod plan;
 pub(crate) mod prewarm;
 pub mod program;
@@ -506,7 +507,7 @@ fn prepare_trusted_shared(
     {
         return hit.clone();
     }
-    let prepared = cache.prepare_trusted(source, line_offset);
+    let prepared = cache.prepare_trusted(&loops::tight(source), line_offset);
     if let Ok(mut guard) = SHARED.get_or_init(Default::default).lock() {
         if guard.len() < 512 {
             guard.insert(key, prepared.clone());

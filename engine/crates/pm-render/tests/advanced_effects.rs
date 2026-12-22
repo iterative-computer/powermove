@@ -1482,6 +1482,9 @@ mod color_family;
 #[path = "advanced/layer_consumers.rs"]
 mod layer_consumers;
 
+#[path = "advanced/sample_loops.rs"]
+mod sample_loops;
+
 #[test]
 fn viewer_bypasses_a_refused_effect_but_keeps_its_layer_and_remaining_effects() {
     let mut renderer = Renderer::headless().unwrap();
