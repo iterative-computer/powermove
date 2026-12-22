@@ -7140,8 +7140,17 @@ impl SurfaceView {
                     cx.notify();
                 }
                 if wash {
-                    let tokens = v.table.tokens.clone();
-                    v.motion.hovers.hover(id, *hovered, &tokens);
+                    // While the panel scrolls, the rows move under a still
+                    // pointer: the hover follows them at once, with no wash
+                    // animating every frame (PM-732), so it is where the
+                    // pointer is the moment the scroll stops (PM-710 on
+                    // screen: deferring it to the scroll's end showed none).
+                    if v.scrolling() {
+                        v.motion.hovers.set(id, *hovered);
+                    } else {
+                        let tokens = v.table.tokens.clone();
+                        v.motion.hovers.hover(id, *hovered, &tokens);
+                    }
                     cx.notify();
                 }
                 if events.hover {
@@ -8204,7 +8213,7 @@ impl Render for SurfaceView {
             }))
             .children(self.cull.outer_mark())
             .children(self.body_rest_on_move(cx))
-            .on_scroll_wheel(cx.listener(|v, _: &ScrollWheelEvent, _, cx| v.body_wheeled(cx)))
+            .children(self.body_wheel_watch(cx))
     }
 }
 pub(crate) struct Tooltip {

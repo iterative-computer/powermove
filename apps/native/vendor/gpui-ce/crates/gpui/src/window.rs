@@ -1364,11 +1364,16 @@ pub struct Window {
     /// waits until the steps stop (as AppKit's tracking areas do), or every
     /// row passing under a still pointer would draw its view again.
     pub(crate) scroll_layer_moving: bool,
+    /// A driven layer (one its owner steps) is moving: the hover waits for
+    /// its settle.
+    pub(crate) scroll_layer_driven_moving: bool,
     /// The extent the last scrolling div computed (a layer reads it for its own).
     pub(crate) last_scroll_max: Point<Pixels>,
     scroll_layer_pending_deferred: Vec<usize>,
     /// Layers resting, and the frame each records again.
     scroll_layer_rest: FxHashMap<crate::scroll_layer::ScrollLayerKey, u64>,
+    /// The edge fades of the scroll layer about to begin (set by its div).
+    pub(crate) scroll_layer_edges: Option<crate::scroll_layer::EdgeFades>,
     /// Powermove P-SLOT-REGION: scrolling divs' regions (`crate::slot_region`).
     pub(crate) slot_regions: FxHashMap<usize, crate::slot_region::RegionRecord>,
     pub(crate) slot_regions_open: Vec<crate::slot_region::OpenRegion>,
@@ -2205,9 +2210,11 @@ impl Window {
             scroll_layer_depth: 0,
             scroll_layer_frame: 0,
             scroll_layer_moving: false,
+            scroll_layer_driven_moving: false,
             last_scroll_max: Point::default(),
             scroll_layer_pending_deferred: Vec::new(),
             scroll_layer_rest: FxHashMap::default(),
+            scroll_layer_edges: None,
             slot_regions: FxHashMap::default(),
             slot_regions_open: Vec::new(),
             slot_regions_sent: false,
@@ -3084,6 +3091,13 @@ impl Window {
         self.rendered_frame.scene.quads.clone()
     }
 
+    /// The filter and opacity groups in the most recently rendered frame's
+    /// scene (tests), as [`Self::painted_quads`].
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn painted_filter_boundaries(&self) -> Vec<crate::FilterBoundary> {
+        self.rendered_frame.scene.filter_boundaries.clone()
+    }
+
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
@@ -3663,7 +3677,12 @@ impl Window {
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
-        if !self.scroll_layer_moving {
+        // Replayed scroll steps too: the hover follows the rows a scroll
+        // moves under a still pointer, so it is right the moment the scroll
+        // stops (PM-710 on screen: waiting for the layer's settle showed no
+        // hover for 150 ms and more after a stop). A driven layer's owner
+        // (the timeline) draws its own hover once its steps settle.
+        if !self.scroll_layer_driven_moving {
             self.notify_pointer_observers(PointerChangeCause::Layout, cx);
         }
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
@@ -4214,6 +4233,7 @@ impl Window {
     /// come from its recording, shifted to its offset now.
     fn reuse_hitboxes(&mut self, range: Range<usize>) {
         let previous = self.scroll_layer_frame - 1;
+        let scale_factor = self.scale_factor();
         let mut inside: Vec<(usize, crate::scroll_layer::ScrollLayerKey)> = self
             .scroll_layers
             .iter()
@@ -4239,7 +4259,7 @@ impl Window {
             let begin = self.next_frame.hitboxes.len();
             let current = layer.current();
             if layer.shiftable && layer.replayed_hitboxes != Some(current) {
-                self.next_frame.hitboxes.extend(layer.shifted_hitboxes());
+                self.next_frame.hitboxes.extend(layer.shifted_hitboxes(scale_factor));
                 layer.replayed_hitboxes = Some(current);
             } else {
                 self.next_frame.hitboxes.extend(
@@ -4265,6 +4285,17 @@ impl Window {
         driven: bool,
     ) -> Option<crate::scroll_layer::ScrollLayerKey> {
         let key = crate::scroll_layer::key(offset);
+        let edges = self.scroll_layer_edges.take().filter(|e| e.key == key);
+        // Nothing to scroll (content no larger than the div): no wheel step
+        // can move it, so it records nothing and a layer inside it stays a
+        // layer of its own (PM-710: a panel's body that fits its slot made the
+        // panel's own scroller a nested layer, which draws its view again).
+        // A driven layer is stepped by its owner whatever its extent (the
+        // timeline steps its rows layer on every vertical wheel event).
+        if !driven && self.last_scroll_max.x <= px(0.) && self.last_scroll_max.y <= px(0.) {
+            self.scroll_layers.remove(&key);
+            return None;
+        }
         let frame_now = self.scroll_layer_frame;
         if self.scroll_layer_rest.get(&key).is_some_and(|until| *until > frame_now) {
             return None;
@@ -4284,6 +4315,7 @@ impl Window {
         let mask = crate::scroll_layer::recording_mask(&clip, reach);
         let max = self.last_scroll_max;
         let view = self.current_view();
+        let element_offset = self.element_offset();
         let frame = self.scroll_layer_frame;
         let start = self.next_frame.hitboxes.len();
         let deferred = self.next_frame.deferred_draws.len();
@@ -4297,6 +4329,8 @@ impl Window {
                 reach,
                 max,
                 clip: clip.clone(),
+                edges: None,
+                base: Point::default(),
                 ops: Vec::new(),
                 hitboxes: Vec::new(),
                 hitbox_range: 0..0,
@@ -4312,9 +4346,11 @@ impl Window {
         layer.view = view;
         layer.offset = offset.clone();
         layer.recorded = *offset.borrow();
+        layer.base = element_offset - layer.recorded;
         layer.reach = reach;
         layer.max = max;
         layer.clip = clip;
+        layer.edges = edges;
         layer.hitbox_range = start..start;
         layer.frame = frame;
         layer.recorded_at = layer.generation;
@@ -4427,7 +4463,9 @@ impl Window {
             }
             return false;
         };
-        self.scroll_layer_step(key, view, cx)
+        let stepped = self.scroll_layer_step(key, view, false, cx);
+        self.scroll_layer_driven_moving |= stepped;
+        stepped
     }
 
     /// A wheel step on a scroll layer that only moves its offset: when the
@@ -4439,6 +4477,7 @@ impl Window {
         &mut self,
         key: crate::scroll_layer::ScrollLayerKey,
         view: EntityId,
+        edges_changed: bool,
         cx: &mut App,
     ) -> bool {
         let refused = |why: &str| {
@@ -4464,6 +4503,9 @@ impl Window {
             return refused("reach");
         }
         *layer.offset.borrow_mut() = offset;
+        if !layer.fit_edges(edges_changed) {
+            return refused("edges");
+        }
         layer.generation += 1;
         let generation = layer.generation;
         self.scroll_layer_moving = true;
@@ -4478,9 +4520,11 @@ impl Window {
                 match window.scroll_layers.get(&key) {
                     None => {
                         window.scroll_layer_moving = false;
+                        window.scroll_layer_driven_moving = false;
                     }
                     Some(l) if l.generation == generation => {
                         window.scroll_layer_moving = false;
+                        window.scroll_layer_driven_moving = false;
                         if l.recorded_at != generation {
                             cx.notify(view);
                         }
