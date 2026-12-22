@@ -261,6 +261,10 @@ pub fn reading(
             recovered.extend(back);
         }
     }
+    // Holes left unread would be kept as holding no speech.
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Reading the dialogue was cancelled.".into());
+    }
     words.extend(recovered.iter().cloned());
     words.sort_by(|a, b| a.start.total_cmp(&b.start));
     // The short-word recovery pass (w242: "I interview" read "INEV", "money
@@ -762,6 +766,32 @@ mod tests {
         let again = sound(&media, &profile).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_millis(200));
         assert_eq!(again.levels, first.levels);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A cancelled reading leaves holes unread: kept, their sound would pass
+    /// for no speech and be cut as dead air.
+    #[test]
+    fn a_cancelled_reading_is_not_kept() {
+        let dir = std::env::temp_dir().join(pm_kernel::new_id("dialogue-cancel"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("talk.wav");
+        wav(&media, 3.);
+        let profile = dir.join("profile");
+        let words: Vec<Word> = [("one", 0.2, 0.4), ("two", 2.6, 2.8)]
+            .map(|(text, start, end)| Word { text: text.into(), start, end, confidence: None })
+            .into();
+        let transcript = Transcript {
+            model_id: "parakeet".into(),
+            language: None,
+            duration: 3.,
+            segments: vec![Segment { text: "one two".into(), start: 0.2, end: 2.8, words }],
+            timing: "word".into(),
+        };
+        let cancel = Arc::new(AtomicBool::new(true));
+        let read = reading(&media, &profile, &transcript, None, cancel, None);
+        assert_eq!(read.err().as_deref(), Some("Reading the dialogue was cancelled."));
+        assert!(kept_reading(&media, &profile).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

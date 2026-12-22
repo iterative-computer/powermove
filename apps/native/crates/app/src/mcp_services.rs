@@ -1611,7 +1611,7 @@ impl ExportChild for EngineJobs {
             // The file read back: its words heard against the edit's, every
             // cue against when its words are said and what the frames show
             // (w257). Without a plan, the six-cue look of w243.
-            let verified = verify_plan.as_ref().map(|p| crate::verified::check(&path, p, size, fps, burn_captions));
+            let verified = verify_plan.as_ref().map(|p| crate::verified::check(&path, p, size, fps, burn_captions, &task.cancel));
             let captions = match &verified {
                 Some(v) if burn_captions => Some(v["captions"].clone()),
                 Some(_) => None,

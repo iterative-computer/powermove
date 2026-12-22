@@ -133,13 +133,17 @@ impl ExportJobs {
             .lock()
             .map_err(|_| Error::unavailable("native export job coordinator"))?
             .get(id)
-            .filter(|job| {
-                job.project == project
-                    && job.document == document
-                    && (!legacy || !job.reported.load(Ordering::SeqCst))
-            })
+            .filter(|job| !legacy || !job.reported.load(Ordering::SeqCst))
             .cloned()
             .ok_or_else(unknown)?;
+        if job.project != project {
+            return Err(Error::invalid(
+                "This export job belongs to another project. Ask for it from a session in that project.",
+            ));
+        }
+        if job.document != document {
+            return Err(unknown());
+        }
         Ok(Pending {
             id: id.into(),
             job,

@@ -160,6 +160,19 @@ struct State {
     memo: HashMap<Stamp, String>,
 }
 
+impl State {
+    /// The background clip yields to a person's job (unless a call waits on
+    /// it): it is cancelled and queued again.
+    fn yield_background(&self) {
+        if let Some((_, f)) = &self.background
+            && f.waiters.load(Ordering::Acquire) == 0
+        {
+            f.yielded.store(true, Ordering::Release);
+            f.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub struct Transcripts {
     root: PathBuf,
     objects: PathBuf,
@@ -593,13 +606,7 @@ impl Transcripts {
                     (Some((flight, is_whole)), None)
                 }
                 None => {
-                    // The background clip yields to a person's job.
-                    if let Some((_, f)) = &state.background
-                        && f.waiters.load(Ordering::Acquire) == 0
-                    {
-                        f.yielded.store(true, Ordering::Release);
-                        f.cancel.store(true, Ordering::Release);
-                    }
+                    state.yield_background();
                     // Its caller's Cancel cancels it.
                     let flight = Flight::new(cancel.clone());
                     state.flights.insert(own.clone(), flight.clone());
@@ -638,6 +645,13 @@ impl Transcripts {
         flight.settle(answer.clone());
         self.wake.notify_all();
         answer
+    }
+
+    /// Frees the transcription worker of the background clip for a job that
+    /// was put on it directly. A clip held while something exports would
+    /// otherwise keep the worker from the export's own check of its file.
+    pub fn yield_background(&self) {
+        self.state().yield_background();
     }
 
     /// The next queued clip, once the queue may run: blocks until then.

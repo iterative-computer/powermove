@@ -17,6 +17,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    time::{Duration, Instant},
 };
 
 /// Opens the profile's model store once per process and hands it to Settings.
@@ -171,6 +172,8 @@ struct Job {
     aligner: Option<PathBuf>,
     language: Option<String>,
     cancel: Arc<AtomicBool>,
+    /// Set as the worker takes the job up.
+    begun: Arc<AtomicBool>,
     progress: Box<dyn FnMut(f64) + Send>,
     reply: mpsc::Sender<Result<pipeline::Heard, Failure>>,
     /// 16 kHz mono samples to hear instead of the request's file (the
@@ -195,6 +198,7 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
                 while let Ok(ask) = rx.recv() {
                     match ask {
                         Ask::Job(mut job) => {
+                            job.begun.store(true, Ordering::Release);
                             let result = run(&mut runtime, &mut loaded, &mut job);
                             let _ = job.reply.send(result);
                         }
@@ -812,6 +816,7 @@ fn transcribe_locally(
             aligner,
             language,
             cancel,
+            begun: Arc::default(),
             progress: Box::new(progress),
             reply,
             pcm: None,
@@ -838,6 +843,67 @@ fn transcribe_locally(
 /// worker, whatever the cloud setting: the speech model's own word times,
 /// in seconds from the first sample, for the caller to align.
 pub fn hear(samples: Vec<f32>, cancel: Arc<AtomicBool>) -> Result<Vec<pipeline::Word>, Failure> {
+    let heard = ask_to_hear(samples, cancel, Arc::default())?
+        .recv()
+        .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))??;
+    Ok(heard.segments.into_iter().flat_map(|s| s.words).collect())
+}
+/// [`hear`] for a caller others wait on: a background clip gives up the
+/// worker, any other job ahead is waited for at most `turn` (then `None`),
+/// and `cancel` ends the wait at once wherever the job is.
+pub fn hear_in_turn(
+    samples: Vec<f32>,
+    cancel: &AtomicBool,
+    turn: Duration,
+) -> Result<Option<Vec<pipeline::Word>>, Failure> {
+    let (stop, begun) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let answer = ask_to_hear(samples, stop.clone(), begun.clone())?;
+    let heard = await_turn(&answer, &begun, cancel, turn, || {
+        if let Some(transcripts) = crate::transcripts::get() {
+            transcripts.yield_background();
+        }
+    });
+    // Answered, or given up: then the worker drops the job, now or when it
+    // gets to it.
+    stop.store(true, Ordering::Release);
+    Ok(heard?.map(|h| h.segments.into_iter().flat_map(|s| s.words).collect()))
+}
+/// Waits for a job's `answer` until `cancel` is set, or for `turn` if the
+/// job hasn't `begun` by then (`None`); one that has takes as long as it
+/// needs. `behind` is called again and again while it hasn't.
+fn await_turn(
+    answer: &mpsc::Receiver<Result<pipeline::Heard, Failure>>,
+    begun: &AtomicBool,
+    cancel: &AtomicBool,
+    turn: Duration,
+    behind: impl Fn(),
+) -> Result<Option<pipeline::Heard>, Failure> {
+    let asked = Instant::now();
+    loop {
+        match answer.recv_timeout(Duration::from_millis(50)) {
+            Ok(heard) => return heard.map(Some),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Failure::Failed("The transcription process stopped. Try again.".into()));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
+        if !begun.load(Ordering::Acquire) {
+            if asked.elapsed() >= turn {
+                return Ok(None);
+            }
+            behind();
+        }
+    }
+}
+/// Puts `samples` on the worker for [`hear`].
+fn ask_to_hear(
+    samples: Vec<f32>,
+    cancel: Arc<AtomicBool>,
+    begun: Arc<AtomicBool>,
+) -> Result<mpsc::Receiver<Result<pipeline::Heard, Failure>>, Failure> {
     let store = store()
         .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
     let (model, dir) = store.model_for(true).ok_or_else(|| {
@@ -864,15 +930,13 @@ pub fn hear(samples: Vec<f32>, cancel: Arc<AtomicBool>) -> Result<Vec<pipeline::
             aligner: None,
             language,
             cancel,
+            begun,
             progress: Box::new(|_| {}),
             reply,
             pcm: Some(samples),
         })))
         .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))?;
-    let heard = answer
-        .recv()
-        .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))??;
-    Ok(heard.segments.into_iter().flat_map(|s| s.words).collect())
+    Ok(answer)
 }
 /// The word aligner, when it is downloaded (loaded once, kept).
 pub fn word_aligner() -> Option<Arc<pm_transcribe::align::Aligner>> {
@@ -986,6 +1050,42 @@ mod tests {
     use pm_transcribe::store::catalog;
     fn model(id: &str) -> pm_transcribe::store::Model {
         catalog().into_iter().find(|m| m.id == id).unwrap()
+    }
+    #[test]
+    fn a_cancel_ends_the_wait_behind_another_job_and_during_its_own() {
+        for begun in [false, true] {
+            // The worker never answers.
+            let (_reply, answer) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let flag = cancel.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(await_turn(&answer, &AtomicBool::new(begun), &flag, Duration::from_secs(600), || {}));
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "still waiting");
+            cancel.store(true, Ordering::Release);
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Err(Failure::Cancelled))));
+        }
+    }
+    #[test]
+    fn only_the_wait_for_a_turn_is_limited_and_asks_the_clip_ahead_to_yield() {
+        let never = AtomicBool::new(false);
+        let asked = std::cell::Cell::new(0);
+        let behind = || asked.set(asked.get() + 1);
+        let (_reply, answer) = mpsc::channel();
+        assert!(matches!(await_turn(&answer, &never, &never, Duration::from_millis(400), behind), Ok(None)));
+        assert!(asked.replace(0) > 0);
+        // One the worker took up runs past the limit to its answer.
+        let (reply, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = reply.send(Err(Failure::Failed("heard".into())));
+        });
+        assert!(matches!(
+            await_turn(&answer, &AtomicBool::new(true), &never, Duration::from_millis(60), behind),
+            Err(Failure::Failed(m)) if m == "heard"
+        ));
+        assert_eq!(asked.get(), 0, "nothing is ahead of a job that has begun");
     }
     /// An aligned transcript is named apart from the model's own, so turning
     /// the aligner on never answers with words it didn't time.
