@@ -2932,8 +2932,11 @@ const music = await pm.media.add({tone}, {{ place: false }});
 const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
 const half = footage.duration / 2;
 const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
+// What is left beside a word kept: too short for a cut, or nothing at all.
+const why = (range: [number, number]) => pm.timeline.cut([range], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }}).then(() => "", (e) => String(e));
+const refused = [await why([0.46, 0.94]), await why([0.5, 0.9])];
 const cut = await pm.timeline.cut([[0.2, 0.4]]);
-const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }});
+const spoken = await pm.timeline.cut([[0.45, 0.95]], {{ words: [{{ text: "kept", start: 0.6, end: 0.8 }}] }});
 await pm.color.grade(clips, {{ look: "cinematic" }});
 const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
 const caps = await pm.captions.add([{{ start: 0.1, end: 0.4, text: "First part" }}, {{ start: 0.7, end: 1.0, text: "Second part" }}], {{ style: "whisper" }});
@@ -2978,7 +2981,7 @@ const vertInfo = await pm.compositions.with(vertical, async (vp) => {{
 }});
 const again = await pm.review({{ composition: vertical, frames: false, transcript: false }});
 return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
-  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
+  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, refused, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
   ducked: ducked.dips, reducked: reducked.dips, box: vertInfo.box, gains,
   ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter, cueBefore, cueAfter, bedEndBefore, bedEndAfter],
   normalized, reviewLoudness: review.loudness,
@@ -3010,8 +3013,14 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
     assert!(value["footage"]["transfer"].is_string(), "{out}");
     assert_eq!(value["clips"], 2, "{out}");
     assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
-    // Only the unspoken edges of [0.5, 0.9] go, never the word inside it.
-    assert!(value["spokenRemoved"].as_f64().unwrap() < 0.1, "{out}");
+    // Only the unspoken edges of [0.45, 0.95] go, 0.1 s each side of the word
+    // and what is kept around it, never the word inside.
+    let spoken = value["spokenRemoved"].as_f64().unwrap();
+    assert!((spoken - 0.2).abs() < 0.035, "{out}");
+    // A cut takes at least two frames; each refusal says what stopped it.
+    let refused = value["refused"].as_array().unwrap();
+    assert!(refused[0].as_str().unwrap().contains("under two frames"), "{out}");
+    assert!(refused[1].as_str().unwrap().contains("the words kept cover all of it"), "{out}");
     assert_eq!(value["title"], true, "{out}");
     assert_eq!(value["bed"], true, "{out}");
     assert_eq!(value["size"], json!([1080, 1920]), "{out}");
