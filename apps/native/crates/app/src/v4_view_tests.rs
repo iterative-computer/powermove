@@ -4520,6 +4520,62 @@ fn a_long_reply_is_not_walked_again_for_every_block(cx: &mut TestAppContext) {
     println!("a {BLOCKS}-block reply draws in {frame:?}");
     assert!(frame < Duration::from_secs(1), "a frame took {frame:?}");
 }
+
+#[gpui::test]
+fn in_place_publication_requests_no_extra_settle_frames(cx: &mut TestAppContext) {
+    let rig = rig("inspector", 1);
+    let make = |text: &str, generation: u64| {
+        let mut ops = node_ops(
+            1,
+            0,
+            "div",
+            json!({"style":{"display":"flex","flexDirection":"column"}}),
+            &[],
+        );
+        ops.extend(node_ops(2, 1, "text", json!({}), &[]));
+        ops.push(Op::SetText {
+            id: 2,
+            text: text.into(),
+        });
+        let mut pub_ = synthetic(&rig, ops);
+        pub_.generation = generation;
+        pub_
+    };
+    let (view, mut vcx) = window(cx, &rig, make("initial", 1), Default::default());
+    vcx.run_until_parked();
+    for _ in 0..8 {
+        if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+            break;
+        }
+        vcx.run_until_parked();
+    }
+    // In-place update with identical generation and no control/field changes
+    // must draw once and schedule zero extra settle animation frames.
+    let before_renders = view.read_with(&vcx, |v, _| v.renders);
+    view.update(&mut vcx, |v, cx| v.publish(make("updated", 1), cx));
+    settle(&mut vcx, |vcx| {
+        view.read_with(vcx, |v, _| !v.compiling())
+    });
+    vcx.run_until_parked();
+    assert!(view.read_with(&vcx, |v, _| v.renders) > before_renders);
+    assert_eq!(
+        vcx.update(|w, cx| w.simulate_next_frame(cx)),
+        0,
+        "in-place value publication must not request redundant settle frames"
+    );
+
+    // A realm generation restart still schedules settle frames.
+    view.update(&mut vcx, |v, cx| v.publish(make("restarted", 2), cx));
+    settle(&mut vcx, |vcx| {
+        view.read_with(vcx, |v, _| !v.compiling())
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|w, cx| w.simulate_next_frame(cx)) > 0,
+        "generation change must schedule a settle frame"
+    );
+}
+
 /// An extension's panel taller than the dock gives it scrolls inside its
 /// inset, so its last rows (a button under a long status line) are reached,
 /// never cut off.
