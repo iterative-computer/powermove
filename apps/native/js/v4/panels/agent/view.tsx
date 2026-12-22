@@ -715,7 +715,7 @@ function ProseBlock({
           }}
         >
           <text
-            style={{ ...style, color: t("colors.secondary"), flexShrink: 0 }}
+            style={{ ...style, color: t("colors.secondary"), flexShrink: 0, fontVariantNumeric: "tabular-nums" }}
           >
             {b.marker}
           </text>
@@ -5699,8 +5699,10 @@ export function AgentView({
             ...target,
             overflow: "scroll",
             gap: t("metrics.agent_gap"),
-            paddingLeft: t("metrics.agent_gap"),
-            paddingRight: t("metrics.agent_gap"),
+            // The welcome's rows are washed past their words, which start
+            // where a reply's do.
+            paddingLeft: t(welcome ? "metrics.text_padding" : "metrics.agent_gap"),
+            paddingRight: t(welcome ? "metrics.text_padding" : "metrics.agent_gap"),
           }}
         >
           <div
