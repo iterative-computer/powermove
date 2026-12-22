@@ -223,6 +223,22 @@ impl Session {
         Ok(Value::Object(value))
     }
 
+    /// When a document edit leaves every viewer-visible input unchanged, the
+    /// host skips republishing chrome; advance the session stamp's document
+    /// revision so the existing ticket stays valid for that unchanged view.
+    pub fn advance_unchanged_revision(&mut self, stamp: &Stamp) {
+        if let Some(current) = &mut self.stamp
+            && current.project == stamp.project
+            && current.document == stamp.document
+            && current.selection == stamp.selection
+            && stamp.revision >= current.revision
+            && stamp.state_revision >= current.state_revision
+        {
+            current.revision = stamp.revision;
+            current.state_revision = stamp.state_revision;
+        }
+    }
+
     /// Plan only; Controller::submit preserves the real pending actor ack.
     /// The native binding adapter uses this same entry for pop-up writes;
     /// change notifications must not submit a second copy of a native write.

@@ -772,6 +772,13 @@ impl Backend {
     }
     fn project_command(&mut self, args: &Value) -> Result<NativeCommand, String> {
         let p = self.published().ok_or("closed")?;
+        let unchanged_from = self.promoted_from_revision.or_else(|| {
+            let last = self.last_publication.as_ref()?;
+            (last.revision() != p.revision()
+                && super::publication::Inputs::read(self)
+                    .is_some_and(|current| last.unchanged(&current, &self.panel_id, false)))
+            .then(|| last.revision())
+        });
         self.native.refresh_project(&p)?;
         let catalog = &self.native.project_catalog.as_ref().expect("project catalog").1;
         if std::mem::take(&mut self.native.show_missing) {
@@ -785,14 +792,18 @@ impl Backend {
                 .apply_host_filter(catalog, &self.native.media_runtime, filter)
                 .map_err(|e| format!("{e:?}"))?;
         }
+        let mut req: pm_panel_media::v4::Request =
+            serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if unchanged_from == Some(req.owner.revision)
+            && req.owner.project == catalog.stamp.project
+            && req.owner.document == catalog.stamp.document
+        {
+            req.owner.revision = catalog.stamp.revision;
+        }
         let mut reply = self
             .native
             .project
-            .request(
-                catalog,
-                &self.native.media_runtime,
-                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?,
-            )
+            .request(catalog, &self.native.media_runtime, req)
             .map_err(|e| format!("{e:?}"))?;
         if let Some(outcome) = reply.outcome.as_mut() {
             for effect in outcome.effects.drain(..) {
@@ -2648,6 +2659,31 @@ impl Backend {
             },
         ))
     }
+    pub(crate) fn binding_request(
+        &mut self,
+        handle: &str,
+        value: &Value,
+        gesture: Option<u64>,
+    ) -> Result<Request, String> {
+        let time = self.time();
+        self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+        if self.native.fields.contains_key(handle) {
+            return Err("Local controls must dispatch their authored change listener".into());
+        }
+        self.validate_binding_owner(handle)?;
+        if matches!(self.panel_id.as_str(), "layer-effects" | "color")
+            || (self.panel_id == "inspector" && handle.starts_with("effect-parameter:"))
+        {
+            return self.parameter_write(handle, value, time);
+        }
+        self.ensure_model()?;
+        let inspector = self.model.as_mut().ok_or("No open project")?;
+        let value = model(value)?;
+        match gesture {
+            Some(id) => self.native.properties.scrub(inspector, self.caller, handle, id, value, time),
+            None => self.native.properties.write(inspector, self.caller, handle, value, time),
+        }
+    }
     pub(crate) fn native_command(
         &mut self,
         command: &str,
@@ -2711,31 +2747,8 @@ impl Backend {
                 self.inspector_snapshot()?
             }
             "panel.binding" => {
-                self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
                 let handle = args["handle"].as_str().ok_or("binding handle")?;
-                if self.native.fields.contains_key(handle) {
-                    return Err(
-                        "Local controls must dispatch their authored change listener".into(),
-                    );
-                }
-                self.validate_binding_owner(handle)?;
-                // Effect Controls and the Color panel write effect parameters.
-                if matches!(self.panel_id.as_str(), "layer-effects" | "color")
-                    || (self.panel_id == "inspector" && handle.starts_with("effect-parameter:"))
-                {
-                    return self
-                        .parameter_write(handle, &args["value"], time)
-                        .map(NativeCommand::Kernel);
-                }
-                self.ensure_model()?;
-                let request = self.native.properties.write(
-                    self.model.as_mut().ok_or("No open project")?,
-                    self.caller,
-                    handle,
-                    model(&args["value"])?,
-                    time,
-                )?;
-                return Ok(NativeCommand::Kernel(request));
+                return self.binding_request(handle, &args["value"], None).map(NativeCommand::Kernel);
             }
             "panel.timeline" => {
                 return self.timeline_intent(args);
@@ -2749,6 +2762,9 @@ impl Backend {
                 let p = self.published().ok_or("closed")?;
                 let vm = pm_panel_viewerchrome::ViewModel::read(&p, self.kernel.state().revision)
                     .map_err(|e| e.to_string())?;
+                if self.promoted_from_revision.is_some() {
+                    self.native.viewer.advance_unchanged_revision(&vm.stamp);
+                }
                 let viewport = self.viewer_viewport(&vm)?;
                 let plan = self
                     .native

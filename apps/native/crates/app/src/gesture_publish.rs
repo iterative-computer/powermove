@@ -530,16 +530,23 @@ mod tests {
     }
 
     #[test]
-    fn undo_redo_nudges_and_mcp_edits_publish_every_panel_as_before() {
+    fn undo_redo_nudges_and_mcp_edits_publish_every_panel_they_change() {
         let s = stage();
         let mut d = Deferral::default();
         let shown = set(&["inspector"]);
-        // Each with a button held somewhere: still no open edit, so all.
+        // Each with a button held somewhere: still no open edit, so all that
+        // show something of it. The effect panels show no transform values.
+        let untouched = set(&["fxbrowser", "layer-effects"]);
+        let changed = |queued: BTreeSet<String>, what: &str| {
+            assert!(queued.contains("inspector"), "{what}");
+            let skipped: BTreeSet<_> = set(&MOUNTED).difference(&queued).cloned().collect();
+            assert!(skipped.is_subset(&untouched), "{what} skipped {skipped:?}");
+        };
         let every = |s: &Stage, d: &mut Deferral, what: &str| {
             assert!(!entry_open(s), "{what} holds no edit open");
             let scope = d.scope(gesture_open(entry_open(s), || true), &shown);
             assert_eq!(scope, Scope::All, "{what}");
-            assert_eq!(publish(s, &scope), set(&MOUNTED), "{what}");
+            changed(publish(s, &scope), what);
             s.panels.take_publications()
         };
         // An MCP edit.
@@ -601,7 +608,7 @@ mod tests {
         );
         let scope = d.scope(gesture_open(entry_open(&s), || false), &shown);
         assert_eq!(scope, Scope::All, "a synthetic drag publishes as before");
-        assert_eq!(publish(&s, &scope), set(&MOUNTED));
+        changed(publish(&s, &scope), "a synthetic drag");
         call(
             &s.kernel,
             Caller::native(),
