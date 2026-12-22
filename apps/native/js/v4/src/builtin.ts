@@ -1124,6 +1124,9 @@ export interface Mounted {
   root: SurfaceRoot;
   dispose(): Promise<void> | void;
   settle?(): Promise<unknown>;
+  /** What one host publication brings shows in one commit, once `settle` is
+   * done. Only for a panel whose `settle` never waits on a person. */
+  whole?: boolean;
   show?(target?: string): Promise<unknown>;
   publish?(): void;
   refresh?(): Promise<unknown>;
