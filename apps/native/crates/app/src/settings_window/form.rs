@@ -4210,7 +4210,7 @@ impl HelpButton {
 
 /// ⓘ: a borderless button with the system's info symbol (AppKit draws it in
 /// a real control) that shows the row's explanation.
-fn help_button(mtm: objc2::MainThreadMarker, help: &str) -> Retained<NSButton> {
+pub(crate) fn help_button(mtm: objc2::MainThreadMarker, help: &str) -> Retained<NSButton> {
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str("info.circle"),
         Some(&NSString::from_str("More Info")),

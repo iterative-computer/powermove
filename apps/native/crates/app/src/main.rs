@@ -167,6 +167,9 @@ mod skimming;
 mod smoke;
 mod storage;
 mod pages;
+mod code_highlight;
+mod info_button;
+mod store_button;
 mod store_motion;
 mod store_window;
 #[cfg(test)]

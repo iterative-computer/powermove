@@ -25,6 +25,13 @@ fn main() {
     verify_reset_restores_capsule(mtm);
     verify_custom_component_mount_and_unmount(mtm);
     let capture_dir = std::env::var_os("PM_PANEL_CAPTURE").map(std::path::PathBuf::from);
+    let capture = capture_dir.as_ref().map(|d| d.join("glass-bar.png"));
+    let offsets = pm_shell::glass_bar_centring(mtm, capture.as_deref());
+    assert!(
+        offsets.iter().all(|o| o.abs() <= 0.3),
+        "the glass bar's label, symbols and titles must centre in it: {offsets:?}"
+    );
+    println!("glass bar centring: {offsets:?}");
     pm_shell::probe_toolbar_source(mtm, capture_dir.as_deref());
     println!("toolbar_tools: ok");
 }
