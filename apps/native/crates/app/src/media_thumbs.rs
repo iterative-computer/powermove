@@ -248,18 +248,25 @@ pub fn register(key: &str, path: PathBuf) {
         keys.insert(key.to_owned(), path);
     }
 }
-/// The media thumbnails this run can draw, for cleanup to keep: they are made
-/// again only when a project opens, and the timeline remembers a missing frame.
-pub(crate) fn drawn_files() -> HashSet<PathBuf> {
-    registry().lock().map_or_else(
-        |_| HashSet::new(),
-        |keys| {
-            keys.iter()
-                .filter(|(key, _)| key.starts_with("thumb/"))
-                .map(|(_, path)| path.clone())
-                .collect()
-        },
-    )
+/// Digests [`make`] was asked for in this run, whose files cleanup keeps: they
+/// are made again only when a project opens, and the timeline remembers a
+/// missing frame.
+fn used() -> &'static Mutex<HashSet<String>> {
+    static USED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    USED.get_or_init(Default::default)
+}
+/// Whether `path` is a file of a media thumbnail this run made, found made or
+/// is making now.
+pub(crate) fn in_use(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str()?.get(..32))
+        .is_some_and(|digest| used().lock().is_ok_and(|used| used.contains(digest)))
+}
+/// Forgets `path`'s thumbnail was used, as a restart does.
+#[cfg(test)]
+pub(crate) fn let_go(path: &Path) {
+    let digest = &path.file_name().unwrap().to_str().unwrap()[..32];
+    used().lock().unwrap().remove(digest);
 }
 pub fn resolve(key: &str) -> Option<PathBuf> {
     if let Some(raw_path) = key.strip_prefix("local-image:") {
@@ -433,6 +440,10 @@ pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, P
     hash.update(&modified.to_le_bytes());
     hash.update(item.kind.as_bytes());
     let digest = hash.finalize().to_hex()[..32].to_owned();
+    // Before looking for its files, so cleanup can't remove what is found.
+    if let Ok(mut used) = used().lock() {
+        used.insert(digest.clone());
+    }
     let file = dir.join(format!("{digest}.png"));
     let key = format!("thumb/{digest}");
     // A video's filmstrip beside its poster (`thumb/<digest>/strip`, and

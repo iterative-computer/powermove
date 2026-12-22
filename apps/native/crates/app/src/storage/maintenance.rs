@@ -228,7 +228,10 @@ fn clean_cache(
                         return Ok(0);
                     }
                     let path = entry.path();
+                    // Thumbnails in use are outside the limit: they can't go,
+                    // and counting them would push out everything else.
                     if cached_file(&path)
+                        && !crate::media_thumbs::in_use(&path)
                         && let Some(file) = File::read(path)
                     {
                         list.push(file);
@@ -262,8 +265,8 @@ fn clean_cache(
                 list.push(file);
             }
         }
-        let drawn = crate::media_thumbs::drawn_files();
-        let keep = |path: &Path| pinned.contains(path) || drawn.contains(path);
+        // Asked again at each file: a project can load its thumbnails meanwhile.
+        let keep = |path: &Path| pinned.contains(path) || crate::media_thumbs::in_use(path);
         let freed = prune_files(list, limit, keep, idle)?;
         for path in proxies.into_iter().filter(|path| !path.exists()) {
             if !idle() {
@@ -674,25 +677,38 @@ mod tests {
         assert!(!generated.exists());
     }
 
+    /// A real thumbnail of a new picture, with the other files a video's has.
+    fn thumbnail(root: &Path, name: &str) -> (crate::media_thumbs::Item, [PathBuf; 6]) {
+        let dir = crate::media::cache_root(root).join("media-thumbnails");
+        let path = root.join(format!("{name}.png"));
+        image::RgbaImage::new(8, 8).save(&path).unwrap();
+        let item = crate::media_thumbs::Item {
+            asset: name.into(),
+            kind: "image".into(),
+            path,
+            at: None,
+        };
+        let (_, poster) = crate::media_thumbs::make(&dir, &item, None).unwrap();
+        let digest = poster.file_stem().unwrap().to_str().unwrap().to_owned();
+        let files = ["", "-strip", "-f0", "-f7", "-s0", "-s239"].map(|part| {
+            let file = dir.join(format!("{digest}{part}.png"));
+            fs::write(&file, "picture").unwrap();
+            file
+        });
+        (item, files)
+    }
+
+    fn clean_media(root: &Path, limit: u64, idle: &impl Fn() -> bool) {
+        let now = SystemTime::now();
+        clean_cache(root, limit, true, &BTreeSet::new(), now, idle).unwrap();
+    }
+
     #[test]
-    fn media_thumbnail_cleanup_covers_filmstrips_and_skims_but_not_drawn_ones() {
+    fn media_thumbnail_cleanup_covers_filmstrips_and_skims_but_not_those_in_use() {
         let root = tempfile::tempdir().unwrap();
-        let dir = crate::media::cache_root(root.path()).join("media-thumbnails");
-        fs::create_dir_all(&dir).unwrap();
-        let write = |name: String| {
-            let path = dir.join(name);
-            fs::write(&path, "picture").unwrap();
-            path
-        };
-        let set = |digest: &str| {
-            ["", "-strip", "-f0", "-f7", "-s0", "-s239"]
-                .map(|part| write(format!("{digest}{part}.png")))
-        };
-        let old = set("0123456789abcdef0123456789abcdef");
-        let drawn = set("fedcba9876543210fedcba9876543210");
-        for (n, path) in drawn.iter().enumerate() {
-            crate::media_thumbs::register(&format!("thumb/cleanup-test/{n}"), path.clone());
-        }
+        let (_, old) = thumbnail(root.path(), "old");
+        let (_, in_use) = thumbnail(root.path(), "in-use");
+        crate::media_thumbs::let_go(&old[0]);
         let unrelated = [
             "holiday-strip.png",
             "0123456789abcdef-f0.png",
@@ -703,25 +719,62 @@ mod tests {
             "0123456789abcdef0123456789abcdef-strip.jpg",
             "0123456789abcdef0123456789abcde\u{e9}-f0.png",
         ]
-        .map(|name| write(name.into()));
-        clean_cache(
-            root.path(),
-            0,
-            true,
-            &BTreeSet::new(),
-            SystemTime::now(),
-            &|| true,
-        )
-        .unwrap();
-        for n in 0..drawn.len() {
-            crate::media_thumbs::forget(&format!("thumb/cleanup-test/{n}"));
-        }
+        .map(|name| {
+            let path = old[0].with_file_name(name);
+            fs::write(&path, "picture").unwrap();
+            path
+        });
+        clean_media(root.path(), 0, &|| true);
         for path in &old {
             assert!(!path.exists(), "{}", path.display());
         }
-        for path in drawn.iter().chain(&unrelated) {
+        for path in in_use.iter().chain(&unrelated) {
             assert!(path.is_file(), "{}", path.display());
         }
+    }
+
+    #[test]
+    fn media_thumbnails_loaded_during_cleanup_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, old) = thumbnail(root.path(), "old");
+        let (item, loaded) = thumbnail(root.path(), "loaded");
+        for path in &old {
+            let first = SystemTime::now() - Duration::from_secs(600);
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(first).unwrap();
+        }
+        crate::media_thumbs::let_go(&old[0]);
+        crate::media_thumbs::let_go(&loaded[0]);
+        // A project opens once cleanup has started removing files.
+        clean_media(root.path(), 0, &|| {
+            if old.iter().any(|path| !path.exists()) {
+                let dir = loaded[0].parent().unwrap();
+                crate::media_thumbs::make(dir, &item, None).unwrap();
+            }
+            true
+        });
+        for path in &old {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in &loaded {
+            assert!(path.is_file(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn media_thumbnails_in_use_do_not_push_other_media_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, in_use) = thumbnail(root.path(), "in-use");
+        let objects = crate::media::cache_root(root.path()).join("objects");
+        fs::create_dir_all(&objects).unwrap();
+        let media = objects.join(format!("{}.mov", "a".repeat(64)));
+        fs::write(&media, "media").unwrap();
+        let limit = 10;
+        assert!(in_use.iter().map(|p| fs::metadata(p).unwrap().len()).sum::<u64>() > limit);
+        clean_media(root.path(), limit, &|| true);
+        assert!(media.is_file());
+        clean_media(root.path(), 0, &|| true);
+        assert!(!media.exists());
     }
 
     #[test]
