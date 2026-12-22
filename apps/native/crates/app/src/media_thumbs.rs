@@ -4,7 +4,8 @@
 //! sequence on a stack, an audio file's waveform. Made off the main thread,
 //! two at a time, at thumbnail size, and kept under the profile
 //! (`caches/media-thumbnails/<digest>.png`, the digest naming the file's
-//! path, length and modification), so a project opens with them drawn.
+//! path, length and modification, see [`make`]), so a project opens with them
+//! drawn.
 //!
 //! The panel never sees a path: an asset's runtime state carries an opaque
 //! key (`thumb/<digest>`) that only the view layer resolves ([`resolve`]).
@@ -406,7 +407,18 @@ impl Thumbs {
     }
 }
 
+/// Whether `path` is a media-cache object (beside the thumbnails' `dir`),
+/// named by its bytes: its modification says only when it was last used or
+/// extracted (`media::resolve`). Not so for an image sequence's manifest,
+/// which stays the same when its frames are rendered again.
+fn content_named(dir: &Path, path: &Path) -> bool {
+    path.parent() == Some(dir.with_file_name(crate::media::OBJECTS).as_path())
+        && matches!(pm_media::image::sequence::Manifest::read(path), Ok(None))
+}
+
 /// Makes `item`'s thumbnail under `dir` (or finds it made): its key and file.
+/// The key follows the file's path, length and modification; a
+/// [`content_named`] file's path and length say it all.
 pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, PathBuf)> {
     let meta = std::fs::metadata(&item.path).ok()?;
     let modified = meta
@@ -417,7 +429,9 @@ pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, P
     let mut hash = blake3::Hasher::new_derive_key(RECIPE);
     hash.update(item.path.as_os_str().as_encoded_bytes());
     hash.update(&meta.len().to_le_bytes());
-    hash.update(&modified.to_le_bytes());
+    if !content_named(dir, &item.path) {
+        hash.update(&modified.to_le_bytes());
+    }
     hash.update(item.kind.as_bytes());
     let digest = hash.finalize().to_hex()[..32].to_owned();
     let file = dir.join(format!("{digest}.png"));
@@ -935,6 +949,101 @@ mod tests {
             at: None,
         };
         assert!(make(&cache, &none, None).is_none());
+    }
+
+    /// A project's embedded media, resolved into the cache as opening it does.
+    fn open(cache: &Path, bytes: &[u8]) -> PathBuf {
+        use pm_kernel::project_io::{MediaEntry, MediaSource, MediaTable};
+        let project = pm_model::json::parse(
+            r##"{"id":"p","name":"Synthetic","compId":"c","w":64,"h":36,"fps":30,"dur":1,"bg":"#000000","assets":{"a":{"name":"a.png","kind":"image"}},"comps":{},"layers":[]}"##,
+        )
+        .unwrap();
+        let mut media = MediaTable::default();
+        media.insert(MediaEntry {
+            id: "a".into(),
+            media_type: "image/png".into(),
+            revision: "1".into(),
+            source: MediaSource::Memory(bytes.into()),
+        });
+        let snapshot = pm_kernel::DocumentStore::new_untitled(project).snapshot();
+        let resolved = crate::media::for_session(&snapshot, &media, None, cache).unwrap();
+        resolved.catalog.originals["a"].clone()
+    }
+    fn modify(path: &Path, seconds: u64) {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        let file = std::fs::File::options().append(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+    fn image(path: &Path) -> Item {
+        Item {
+            asset: "a".into(),
+            kind: "image".into(),
+            path: path.to_owned(),
+            at: None,
+        }
+    }
+
+    #[test]
+    fn opening_a_project_again_finds_its_cached_medias_thumbnails() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::media::cache_root(dir.path());
+        let thumbs = cache.join("media-thumbnails");
+        let red = crate::comment_attach::encode_png(2, 2, &[200, 40, 40, 255].repeat(4)).unwrap();
+        let object = open(&cache, &red);
+        modify(&object, 1_000);
+        let first = make(&thumbs, &image(&object), None).unwrap();
+        assert_eq!(open(&cache, &red), object);
+        let used = std::fs::metadata(&object).unwrap().modified().unwrap();
+        assert!(
+            used > std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
+            "eviction still sees the object used"
+        );
+        assert_eq!(make(&thumbs, &image(&object), None).unwrap(), first);
+        // Evicted, then extracted again.
+        std::fs::remove_file(&object).unwrap();
+        assert_eq!(open(&cache, &red), object);
+        modify(&object, 2_000);
+        assert_eq!(make(&thumbs, &image(&object), None).unwrap(), first);
+        assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), 1);
+        // Other bytes are another object, with its own thumbnail.
+        let blue = crate::comment_attach::encode_png(2, 2, &[40, 40, 200, 255].repeat(4)).unwrap();
+        let other = open(&cache, &blue);
+        assert_ne!(make(&thumbs, &image(&other), None).unwrap().0, first.0);
+    }
+
+    /// Each file here can show another picture at the same path and length.
+    #[test]
+    fn a_file_changed_in_place_gets_a_new_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::media::cache_root(dir.path());
+        let thumbs = cache.join("media-thumbnails");
+        let objects = crate::media::objects_dir(dir.path());
+        std::fs::create_dir_all(&objects).unwrap();
+        let png = crate::comment_attach::encode_png(2, 2, &[255; 16]).unwrap();
+        let linked = dir.path().join("plate.png");
+        std::fs::write(&linked, &png).unwrap();
+        // A sequence's manifest, whose frames are read in place.
+        std::fs::write(dir.path().join("shot.0001.png"), &png).unwrap();
+        let manifest = objects.join("0123abcd.png");
+        let sequence = pm_media::image::sequence::Manifest {
+            powermove_image_sequence: 1,
+            dir: dir.path().to_owned(),
+            prefix: "shot.".into(),
+            suffix: ".png".into(),
+            padding: 4,
+            first: 1,
+            last: 1,
+            rate: [24, 1],
+        };
+        std::fs::write(&manifest, sequence.to_bytes()).unwrap();
+        for path in [linked, manifest] {
+            modify(&path, 1_000);
+            let before = make(&thumbs, &image(&path), None).unwrap().0;
+            assert_eq!(make(&thumbs, &image(&path), None).unwrap().0, before);
+            modify(&path, 2_000);
+            let after = make(&thumbs, &image(&path), None).unwrap().0;
+            assert_ne!(after, before, "{}", path.display());
+        }
     }
 }
 
