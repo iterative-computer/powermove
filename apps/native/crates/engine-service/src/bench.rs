@@ -7,6 +7,7 @@
 //! `--from=SECONDS` starts the run there instead of at the start;
 //! `--loop=SECONDS` loops that much of it for the whole run;
 //! `--quality=full|half|quarter` pins the resolution (Auto by default);
+//! `--fps=24|25|30|50|60` plays at that content rate instead of the project's;
 //! `--media=FILE` adds an asset-id to source-path JSON map (linked media);
 //! `--playback-only` reports playback and skips the seek/skim phases;
 //! `--skim=SPEED` sets the skim sweep's media seconds per second (1);
@@ -305,6 +306,15 @@ pub fn run() -> anyhow::Result<()> {
         "invalid duration/rate"
     );
     let (snapshot, mut media, duration, rate, _store) = scene()?;
+    let rate = match arg("fps", "").as_str() {
+        "" => rate,
+        "24" => pm_time::Rate::FPS_24,
+        "25" => pm_time::Rate::FPS_25,
+        "30" => pm_time::Rate::FPS_30,
+        "50" => pm_time::Rate::FPS_50,
+        "60" => pm_time::Rate::FPS_60,
+        other => anyhow::bail!("--fps={other} is not a rate this bench plays"),
+    };
     let media_paths = arg("media", "");
     if !media_paths.is_empty() {
         let paths: std::collections::BTreeMap<String, std::path::PathBuf> =
