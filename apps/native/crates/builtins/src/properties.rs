@@ -1475,7 +1475,11 @@ impl Properties {
             }
             let bg_binding = Binding::Composition("bg".into());
             if let Ok(state) = model.binding_state(&bg_binding, time) {
-                let value = super::data::wire(&state.value);
+                // No `bg` renders black (the engine's `normalize_fill`).
+                let value = match super::data::wire(&state.value) {
+                    Value::Null => json!("#000000"),
+                    value => value,
+                };
                 if value.is_string() {
                     let lease = self.lease(model, "bg", bg_binding.clone())?;
                     let hex = self.lease(model, "bg#hex", bg_binding)?;
