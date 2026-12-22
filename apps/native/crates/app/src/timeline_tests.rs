@@ -6656,6 +6656,42 @@ fn quick_easing_opens_on_hover_and_commits_one_edit(cx: &mut TestAppContext) {
     );
 }
 
+/// An agent's changes wait for review until Keep All or Undo All: the keys it
+/// made are eased meanwhile. Only an open change card takes the lanes.
+#[gpui::test]
+fn quick_easing_works_while_an_agents_changes_wait_for_review(cx: &mut TestAppContext) {
+    use pm_panel_timeline::changes::{Mark, Review, Treatment};
+    let mut s = stage(cx, 2);
+    keyed(&mut s, cx, &[0.5, 0.8, 1., 1.2, 1.7]);
+    let review = Review {
+        marks: vec![Mark {
+            layer: "l0".into(),
+            treatment: Treatment::Changed,
+            lines: vec!["Opacity".into()],
+        }],
+        ..Default::default()
+    };
+    s.surface.update(&mut s.vcx, |t, cx| t.set_review(std::sync::Arc::new(review), Default::default(), cx));
+    s.idle(cx);
+    let key = property_key_center(&mut s, "l0", "opacity");
+    let start = point(s.at(0, 1.45).x, key.y);
+    s.drag(cx, start, key - point(px(12.), px(0.)), Modifiers::none());
+    let shown = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_button());
+    let button = shown(&s).expect("the button shows beside the agent's keys");
+    s.vcx.simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    s.vcx.executor().advance_clock(Duration::from_millis(310));
+    s.idle(cx);
+    assert!(s.surface.read_with(&s.vcx, |t, _| t.easing_graph().is_some()), "hover opens it");
+    // The bar's › opens the layer's change card over its lanes.
+    s.surface.update(&mut s.vcx, |t, cx| t.show_change(Some("l0"), cx));
+    s.idle(cx);
+    assert!(shown(&s).is_none(), "the open card keeps its place");
+    s.surface.update(&mut s.vcx, |t, cx| t.show_change(None, cx));
+    s.idle(cx);
+    assert!(shown(&s).is_some(), "it is back once the card closes");
+}
+
 #[gpui::test]
 fn quick_easing_plays_in_place_and_tracks_composition_time(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);

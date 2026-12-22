@@ -228,7 +228,12 @@ const [clip] = await pm.timeline.assemble([{ media: talk.asset }]);
 const t = await pm.timeline.tighten(clip);
 await pm.captions.generate(t.clips, { style: "boxed" });
 await pm.color.grade(t.clips, { look: "cinematic" });
-await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
+const title = await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
+await pm.layers.agentGroup([title.text, title.subtitle!, title.bar!], "Anne McClain", [
+  { layer: title.text, path: "c.text", label: "Name" },
+  { layer: title.subtitle!, path: "c.text", label: "Role" },
+  { layer: title.bar!, path: "c.color", label: "Bar color" }
+]);
 const music = files.find((f) => f.kind === "audio");
 if (music) await pm.audio.duck(await pm.audio.bed(music.asset));
 await pm.audio.mixLoudness({ target: -16 });
@@ -241,7 +246,7 @@ return { removed: t.summary, findings: review.findings.map((f) => f.message), lo
 pub fn namespace_index() -> Value {
     json!({
         "drillIn": "run_script({ types: [\"compact\"|\"overview\"|\"control\"|\"<namespace>\"|\"effect:<id>\"] })",
-        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "model", "scene", "scene3d", "geometry", "exports", "commands", "extensions", "change", "context"],
+        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "comments", "model", "scene", "scene3d", "geometry", "exports", "commands", "extensions", "change", "context"],
         "control": ["tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "controls", "ui"],
     })
 }
@@ -253,7 +258,7 @@ pub fn compact_overview(registry: &Registry) -> String {
     let lt_count = registry.data["layerTypes"].as_array().map_or(0, Vec::len);
     format!(
         "Powermove `pm` compact index (strict TS; 1 Undo step/script; atomic rollback unless keepPartial:true).\n\
-Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, model, scene, scene3d, geometry, exports(video/status/project), commands, extensions(+staging), change, context.\n\
+Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, comments, model, scene, scene3d, geometry, exports(video/status/project), commands, extensions(+staging), change, context.\n\
 Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/export/import/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/home/projectTitle/projectMenu/settingsButton/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), controls(inventory/get/set/setMany/preset/mount/unmount/reset; chrome.* rails/timeline:mode), ui.\n\
 Drill in: run_script({{ types: [\"overview\"|\"control\"|\"effects\"|\"effect:<id>\"|\"<ns>\"] }}) or pm.help(topic). Verify UI: capture_panel(\"window\"|\"toolbar\")."
     )
@@ -338,7 +343,7 @@ fn function_names(name: &str) -> Vec<&'static str> {
 
 /// Namespaces the overview lists by function name only; `types: ["<name>"]`
 /// has their signatures and rules.
-const NAMED_ONLY: [&str; 1] = ["geometry"];
+const NAMED_ONLY: [&str; 2] = ["comments", "geometry"];
 
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.

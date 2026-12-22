@@ -158,6 +158,7 @@
       id: s.id, index: s.index, name: s.name ?? "", type: s.type, start: s.from, end: s.end, duration: s.duration,
       group: s.group ?? null, parent: s.parent ?? null, locked: !!s.locked, visible: s.visible !== false, solo: !!s.solo,
     };
+    if (s.smartControls !== undefined) l.agentControls = l.smartControls = s.smartControls;
     if (s.labelColor !== undefined) l.labelColor = s.labelColor;
     if (s.assetId !== undefined) {
       l.asset = s.assetId;
@@ -620,6 +621,18 @@
         if (r.jobId && tool === "generate_captions") args = { jobId: r.jobId };
       }
     };
+    const commentThreads = () => {
+      const when = (ms) => new Date(typeof ms === "number" ? ms : 0).toISOString();
+      return (call("get_project_state", { indexOnly: true, layerLimit: 1, comments: true }).commentThreads ?? []).map((t) => ({
+        ...t,
+        layer: t.layer ? { ...t.layer, name: t.layer.name ?? "" } : null,
+        createdAt: when(t.createdAt), updatedAt: when(t.updatedAt), resolvedBy: t.resolvedBy ?? null,
+        drawing: t.drawing === true,
+        files: (t.files ?? []).map((f) => ({ name: f.name ?? "", type: f.type ?? "", path: f.path ?? "", note: f.note ?? null })),
+        messages: (t.messages ?? []).map((m) => ({ id: m.id, author: m.author === "agent" ? "agent" : "user", name: m.name ?? "", text: m.text ?? "", at: when(m.at) })),
+      }));
+    };
+    const commentThread = (id) => commentThreads().find((t) => t.id === id) ?? fail(`No comment ${JSON.stringify(id)}. pm.comments.list({ status: "all" }) lists them.`);
     // A composition's layers: this handle's, or `comp`'s when given.
     const strips = (comp) => {
       const out = [];
@@ -7800,6 +7813,7 @@
             revision: c.revision, projectId: s.projectId ?? c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
             compositionChanged: s.compositionChanged?.message ?? null,
             composition: { id: own?.id ?? c.id, name: own?.name ?? c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: typeof c.background === "string" ? c.background : "", workArea: c.workArea ?? null },
+            comments: { open: s.comments?.open ?? 0, resolved: s.comments?.resolved ?? 0 },
           };
         },
         check: async () => {
@@ -8608,6 +8622,12 @@
           const r = await one({ type: "group_layers", targets: [...ids], ...(name ? { name } : {}) });
           return needId(r.id ?? r.group ?? r.ids?.[0], "pm.layers.group");
         },
+        agentGroup: async (ids, name, controls = []) => {
+          const r = await one({ type: "group_layers", targets: [...ids], name, smartControls: controls });
+          return needId(r.id, "pm.layers.agentGroup");
+        },
+        setAgentControls: async (id, controls) => void (await one({ type: "set_smart_controls", target: id, controls })),
+        stretchAgentGroup: async (id, factor) => void (await one({ type: "stretch_smart_group", target: id, factor })),
         ungroup: async (groups) => void (await one({ type: "ungroup_layers", targets: [...groups] })),
         moveToGroup: async (ids, group) => void (await one({ type: "move_to_group", targets: [...ids], group })),
         reorder: async (id, index) => void (await one({ type: "reorder_layer", target: id, index })),
@@ -9737,6 +9757,50 @@
       model,
       scene,
       geometry: makeGeometry((args) => run("edit_3d", args)),
+      comments: {
+        list: async (o = {}) => {
+          const pick = (key, allowed, base) => {
+            const v = o[key] ?? base;
+            if (!allowed.includes(v)) fail(`pm.comments.list: ${key} is one of ${allowed.map((a) => JSON.stringify(a)).join(", ")}; got ${JSON.stringify(v)}.`);
+            return v;
+          };
+          const whole = (key, base, least, most) => {
+            const v = o[key] ?? base;
+            if (!Number.isInteger(v) || v < least) fail(`pm.comments.list: ${key} is a whole number from ${least}; got ${JSON.stringify(v)}.`);
+            return Math.min(v, most);
+          };
+          const status = pick("status", ["open", "resolved", "all"], "open");
+          const sort = pick("sort", ["time", "createdAt", "updatedAt"], "time");
+          const sign = pick("direction", ["asc", "desc"], "asc") === "desc" ? -1 : 1;
+          const participant = o.participant === undefined ? null : pick("participant", ["user", "agent"], "user");
+          const [limit, offset, shown] = [whole("limit", 50, 1, 200), whole("offset", 0, 0, Infinity), whole("previewLength", 240, 20, 1000)];
+          const search = String(o.search ?? "").trim().toLowerCase();
+          const threads = commentThreads().filter((t) =>
+            (status === "all" || t.status === status)
+            && (o.composition === undefined || t.composition.id === o.composition)
+            && (o.layer === undefined || t.layer?.id === o.layer)
+            && (!participant || t.messages.some((m) => m.author === participant))
+            && (!search || t.messages.some((m) => `${m.name}\n${m.text}`.toLowerCase().includes(search))));
+          // Playing order within each composition, compositions as first commented on.
+          const comps = [...new Set(threads.map((t) => t.composition.id))];
+          const place = (t) => comps.indexOf(t.composition.id);
+          threads.sort((a, b) => sign * (sort === "time" ? place(a) - place(b) || a.time - b.time : Date.parse(a[sort]) - Date.parse(b[sort])));
+          const page = threads.slice(offset, offset + limit).map(({ messages, resolvedBy, ...pin }) => {
+            const text = messages[0]?.text ?? "";
+            return { ...pin, author: messages[0]?.author ?? "user", preview: text.length > shown ? `${text.slice(0, shown - 1)}…` : text, replies: Math.max(0, messages.length - 1) };
+          });
+          return { threads: page, total: threads.length, nextOffset: offset + page.length < threads.length ? offset + page.length : null };
+        },
+        get: async (id) => commentThread(id),
+        reply: async (id, text) => {
+          if (typeof text !== "string" || !text.trim()) fail("pm.comments.reply(id, text): the reply needs some text.");
+          await one({ type: "reply_comment", comment: commentThread(id).id, text });
+        },
+        setStatus: async (id, status) => {
+          if (status !== "open" && status !== "resolved") fail(`pm.comments.setStatus: status is "resolved" or "open"; got ${JSON.stringify(status)}.`);
+          await one({ type: "set_comment_status", comment: commentThread(id).id, status });
+        },
+      },
       scene3d: {
         get: () => run("get_3d_scene", {}),
         edit: (args) => run("edit_3d", args),
@@ -10141,6 +10205,7 @@
   // sourceOrComposition, composition; "?" allows undefined (and null).
   const ARGS = {
     "layers.get": ["ids:layers"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
+    "layers.agentGroup": ["ids:layerList"], "layers.setAgentControls": ["id:layer"], "layers.stretchAgentGroup": ["id:layer"],
     "layers.group": ["ids:layerList"], "layers.ungroup": ["groups:layerList"], "layers.moveToGroup": ["ids:layerList", "group:layer?"],
     "layers.reorder": ["id:layer"], "layers.reframe": ["clip:layer"], "layers.select": ["ids:layerList"],
     "timeline.split": ["clip:layer"], "timeline.cut": ["clip:layerOrRanges"], "timeline.trim": ["clip:layer"], "timeline.slip": ["clip:layer"],

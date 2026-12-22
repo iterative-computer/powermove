@@ -1,0 +1,65 @@
+//! Comment threads as agents read them (`pm.comments`): the project's
+//! `comments` with the names of what each is pinned to.
+use crate::json_value;
+use pm_model::Node;
+use serde_json::{Map, Value, json};
+
+fn threads(root: &Node) -> Vec<Value> {
+    match root.get("comments").map(|n| json_value(&n.to_value())) {
+        Some(Value::Array(all)) => all,
+        _ => vec![],
+    }
+}
+
+fn resolved(thread: &Value) -> bool {
+    thread["status"] == "resolved"
+}
+
+/// `{open, resolved}`, or `None` for a project without comments.
+pub fn counts(root: &Node) -> Option<Value> {
+    let all = threads(root);
+    let done = all.iter().filter(|t| resolved(t)).count();
+    (!all.is_empty()).then(|| json!({"open": all.len() - done, "resolved": done}))
+}
+
+/// Every thread, in the order written, with its composition and layer named.
+/// A thread whose composition was deleted is left out: there is nothing left
+/// to act on. A deleted layer says so.
+pub fn list(root: &Node) -> Vec<Value> {
+    threads(root)
+        .into_iter()
+        .filter_map(|t| {
+            let comp_id = t["comp"].as_str();
+            let comp = pm_kernel::model::comp_node(root, comp_id)?;
+            let name = |node: Option<&Node>| node.map_or(Value::Null, |n| json_value(&n.to_value()));
+            let layer = t["layer"].as_str().map(|id| {
+                let node = pm_kernel::model::layers_of(comp).find(|l| {
+                    l.get("id").is_some_and(|v| json_value(&v.to_value()) == json!(id))
+                });
+                json!({"id": id, "name": name(node.and_then(|n| n.get("name"))), "deleted": node.is_none()})
+            });
+            let area = t["box"].as_array().filter(|b| b.len() == 4).cloned().unwrap_or_default();
+            let at = |i: usize| area.get(i).cloned().unwrap_or(json!(0));
+            let mut out = Map::new();
+            out.insert("id".into(), t["id"].clone());
+            out.insert("status".into(), json!(if resolved(&t) { "resolved" } else { "open" }));
+            out.insert(
+                "composition".into(),
+                json!({"id": comp_id, "name": name(comp.get("name").or_else(|| root.get("name")))}),
+            );
+            out.insert("time".into(), t["t"].clone());
+            out.insert(
+                "area".into(),
+                json!({"x": at(0), "y": at(1), "width": at(2), "height": at(3)}),
+            );
+            out.insert("layer".into(), layer.unwrap_or(Value::Null));
+            out.insert("createdAt".into(), t["createdAt"].clone());
+            out.insert("updatedAt".into(), t["updatedAt"].clone());
+            out.insert("resolvedBy".into(), t["resolvedBy"].clone());
+            out.insert("messages".into(), t["messages"].clone());
+            out.insert("drawing".into(), json!(t["ink"].as_array().is_some_and(|ink| !ink.is_empty())));
+            out.insert("files".into(), json!(t["files"].as_array().cloned().unwrap_or_default()));
+            Some(Value::Object(out))
+        })
+        .collect()
+}

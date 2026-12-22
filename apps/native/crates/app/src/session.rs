@@ -1232,6 +1232,7 @@ impl Controller {
             (v.guides, "viewer.guides"),
             (v.rulers, "viewer.rulers"),
             (v.grid, "viewer.grid"),
+            (crate::comments::shown(), "viewer.comments"),
         ] {
             if shown {
                 on.insert(command.to_owned());
@@ -2685,6 +2686,9 @@ impl Controller {
         }
         if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));
+        }
+        if !view_only {
+            self.refresh_comments(cx);
         }
         if !view_only {
             self.update_disabled();
@@ -4498,7 +4502,6 @@ impl Controller {
         self.composition_views.clear();
         self.rows.clear();
         self.keyframes = 0;
-        self.end_region_pick();
         self.session = Some(session);
         self.poster_once_open(cx);
         self.media_refresh.reset();
@@ -5459,6 +5462,10 @@ impl Controller {
             }
             self.host.borrow().set_shape_variant(&self.shape_variant);
         }
+        if cmd.name.starts_with("comment.") {
+            let id = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned);
+            return self.comment_command(&cmd.name, id, cx);
+        }
         if cmd.name.starts_with("tool") && cmd.name.len() > 4 {
             if self.tool != cmd.name {
                 crate::telemetry::tool_selected(&cmd.name);
@@ -5474,6 +5481,10 @@ impl Controller {
             // The vector tools show the selection's paths.
             if let Some(gizmos) = self.builtins.gizmos.clone() {
                 gizmos.update(cx, |g, cx| g.refresh(cx));
+            }
+            // The Comment tool shows every open thread.
+            if let Some(comments) = self.builtins.comments.clone() {
+                cx.defer(move |cx| comments.update(cx, |c, cx| c.tool_changed(cx)));
             }
             self.sync_tool_state_to_ui(cx);
             return false;
@@ -5576,6 +5587,11 @@ impl Controller {
             }
         }
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
+            return true;
+        }
+        // Escape with no comment open puts the Comment tool down.
+        if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.tool == "toolComment" {
+            self.host.borrow().send_command("toolSelect", vec![]);
             return true;
         }
         // View ▸ 3D ▸ Frame and the viewer bar's Frame: Free View fits the
@@ -6797,7 +6813,6 @@ pub(crate) fn close_tab_target(page: bool, project: bool, tabs: bool, editors: u
 impl Drop for Controller {
     fn drop(&mut self) {
         crate::diag::EDITORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        self.end_region_pick();
         if let Some(v) = &self.viewer {
             v.retire();
         }

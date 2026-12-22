@@ -4,6 +4,14 @@
 
 The agent lives in the agent panel (View › Agent). You describe what you want, and it works in your project: it can edit layers, keyframes and effects, add an effect, or build a new panel or extension. Its edits go through the same undo history as yours, so ⌘Z takes them back. Undo Extension Change rolls back an extension edit in one step.
 
+## How do I edit one part of an agent’s design?
+
+By default, agents create an **Agent Group** for each new timeline element, even when it has just one layer. You can ask for ungrouped layers instead. When you ask for a revision, the agent reuses the existing group. A product demo might have separate groups for the cursor, the notification and the background. When several elements play as one sequence, such as typing a word, selecting it and sending a prompt, the agent nests their groups in one Agent Group for that sequence. Each starts as one timeline row. Select it to edit the properties the agent exposed under **Group Controls** in the Inspector. Expand the row to see those controls above the original layers. Press **U** to reveal the controls without opening the child layers. Press **P** to see the group’s own position.
+
+To make your own, select related layers, right-click and choose **Create Agent Group**. For an existing group, choose **Convert to Agent Group**. Right-click a supported property in a child’s Inspector and choose **Add to Agent Group Controls**. To remove it, right-click the exposed control and choose **Remove from Agent Group Controls**. Its value and animation stay on the original layer.
+
+Drag the group to move everything together. To change the pace, right-click it and choose **Stretch Agent Group**. For example, 150% turns a four-second animation into six seconds. This scales child offsets, key times and caption cues, and adjusts constant-speed media to keep the same source interval. Clips with animated speed or time remapping need separate timing edits.
+
 ## Which agents can I use?
 
 The agent panel has three choices:

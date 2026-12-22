@@ -191,6 +191,7 @@ pub fn tools() -> Vec<Item> {
         ("Bend", "toolBend"),
         ("Cut Path", "toolCut"),
         ("Text", "toolText"),
+        ("Comment", "toolComment"),
     ]
     .iter()
     .map(|(l, c)| Item::registered(&keymap, l, c, json!([])))
@@ -788,6 +789,7 @@ pub fn extras() -> Vec<(&'static str, Item)> {
         view("Toggle Viewer Snapping", "viewer.snapping"),
         view("Show Safe Areas", "viewer.safeAreas"),
         view("Show Guides", "viewer.guides"),
+        view("Show Comments", "viewer.comments"),
         view("Show RGB", "viewer.showRGB"),
         view("Show Red Channel", "viewer.showRed"),
         view("Show Green Channel", "viewer.showGreen"),

@@ -31,6 +31,8 @@
 	<string>Powermove</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Powermove records your voice when you press Record on a comment.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

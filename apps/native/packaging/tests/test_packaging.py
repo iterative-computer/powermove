@@ -450,7 +450,8 @@ class PackagingTests(unittest.TestCase):
         app = plistlib.loads((package.HERE / "entitlements/app.plist").read_bytes())
         helper = plistlib.loads((package.HERE / "entitlements/helper.plist").read_bytes())
         store_helper = plistlib.loads((package.HERE / "entitlements/store-helper.plist").read_bytes())
-        self.assertEqual(app, {"com.apple.security.cs.allow-jit": True})
+        # The microphone is a comment recording's (comment_recording.rs).
+        self.assertEqual(app, {"com.apple.security.cs.allow-jit": True, "com.apple.security.device.audio-input": True})
         self.assertEqual(helper, {})
         self.assertEqual(store_helper, {"com.apple.security.cs.allow-jit": True})
 

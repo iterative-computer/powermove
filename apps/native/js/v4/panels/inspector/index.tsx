@@ -1,6 +1,6 @@
 import type { EffectsController } from "../effect-controls/controller";
 import { createRoot } from "../../src";
-import type { Transport } from "../../src/protocol";
+import type { Json, Transport } from "../../src/protocol";
 import { InspectorPanel } from "./view";
 import { InspectorSession } from "./session";
 export * from "./contracts";
@@ -12,6 +12,7 @@ export async function mountInspector(
   options: {
     retire: (generation: number) => Promise<void>;
     effects?: { controller: EffectsController; rowHeight: number };
+    command?: (name: string, args: Json[]) => void;
   },
 ) {
   const root = createRoot(transport, session.onError, {
@@ -27,7 +28,11 @@ export async function mountInspector(
   try {
     await session.start();
     await root.render(
-      <InspectorPanel session={session} effects={options.effects} />,
+      <InspectorPanel
+        session={session}
+        effects={options.effects}
+        command={options.command}
+      />,
     );
   } catch (error) {
     try {
