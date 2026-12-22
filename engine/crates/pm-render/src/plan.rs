@@ -2333,14 +2333,7 @@ pub(crate) fn push_sample_3d<'d>(
     Ok(true)
 }
 
-/// Cap motion-blur shutter samples for Studio 3D layers to the composition's
-/// `studioQuality.motionBlurSamples` (default 2, matching the production preset)
-/// so 3D exports do not multiply full path-traced frames by 16–20x.
-fn studio_layer_motion_blur(
-    comp: &pm_model::Node,
-    layer: &pm_model::Node,
-    blur: crate::motion::Blur,
-) -> crate::motion::Blur {
+pub(crate) fn is_studio_3d_layer(layer: &pm_model::Node) -> bool {
     let is_object =
         pm_eval::parenting::Role3d::of(layer) == Some(pm_eval::parenting::Role3d::Object);
     let ty = js::layer_type(layer);
@@ -2350,7 +2343,22 @@ fn studio_layer_motion_blur(
             node::member(node::member(Some(layer), "d"), "extrusion"),
             "enabled",
         ));
-    if !is_object && !is_extruded {
+    is_object || is_extruded
+}
+
+pub(crate) fn uses_studio_3d(b: &Build<'_>, layer: &pm_model::Node) -> bool {
+    b.options3d.studio.is_some() && is_studio_3d_layer(layer)
+}
+
+/// Cap motion-blur shutter samples for Studio 3D layers to the composition's
+/// `studioQuality.motionBlurSamples` (default 2, matching the production preset)
+/// so 3D exports do not multiply full path-traced frames by 16–20x.
+fn studio_layer_motion_blur(
+    comp: &pm_model::Node,
+    layer: &pm_model::Node,
+    blur: crate::motion::Blur,
+) -> crate::motion::Blur {
+    if !is_studio_3d_layer(layer) {
         return blur;
     }
     let quality = node::member(Some(comp), "studioQuality");

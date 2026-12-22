@@ -40,12 +40,13 @@ struct Pass {
     source: Arc<dyn Source>,
     service: Option<StudioService>,
     cached: Option<(Tier, RenderedScene)>,
+    shutter_cache: Vec<(Tier, RenderedScene)>,
     traces: u64,
     splats: Option<crate::splats::Rasterizer>,
     splat_cache: Option<(SceneRequest, Vec<crate::splats::Layer>)>,
     failures: Vec<pm_render::LayerFailure>,
     capture: Option<pm_render::Renderer>,
-    prepared_materials: Option<(SceneRequest, Tier)>,
+    prepared_materials: Option<(SceneRequest, bool)>,
 }
 impl Pass {
     pub fn new(source: Arc<dyn Source>) -> Self {
@@ -53,6 +54,7 @@ impl Pass {
             source,
             service: None,
             cached: None,
+            shutter_cache: Vec::new(),
             traces: 0,
             splats: None,
             splat_cache: None,
@@ -65,11 +67,13 @@ impl Pass {
         self.source = source;
         self.prepared_materials = None;
         self.cached = None;
+        self.shutter_cache.clear();
         self.splat_cache = None;
         self.failures.clear();
     }
     pub fn begin_frame(&mut self) {
         self.prepared_materials = None;
+        self.shutter_cache.clear();
         self.failures.clear();
         if self
             .cached
@@ -95,10 +99,11 @@ impl Pass {
         }
     }
     fn prepare_materials(&mut self, request: &SceneRequest, tier: Tier) -> Result<(), String> {
-        if self.prepared_materials.as_ref().is_some_and(|(r,t)|r==request && *t==tier) { return Ok(()); }
+        let fast = tier == Tier::Fast;
+        if self.prepared_materials.as_ref().is_some_and(|(r, f)| r == request && *f == fast) { return Ok(()); }
         if !self.source.needs_materials(request)? {
             self.capture = None;
-            self.prepared_materials = Some((request.clone(),tier));
+            self.prepared_materials = Some((request.clone(), fast));
             return Ok(());
         }
         let service = self
@@ -126,9 +131,10 @@ impl Pass {
         }
         if changed {
             self.cached = None;
+            self.shutter_cache.clear();
             self.splat_cache = None;
         }
-        self.prepared_materials = Some((request.clone(),tier));
+        self.prepared_materials = Some((request.clone(), fast));
         Ok(())
     }
     fn render_texture(
@@ -142,6 +148,45 @@ impl Pass {
             Some(scaled_export_request(request,self.source.final_render_scale(request)?)?)
         } else {None};
         let request=scaled.as_ref().unwrap_or(request);
+        let matches_layer = |(t, s): &(Tier, RenderedScene)| *t == tier && s.request == *request;
+        // Reuse an already-traced shutter tap before re-running prepare_materials
+        // so multi-layer motion blur does not re-capture live screen materials or
+        // evict cached shutter taps on every layer.
+        if let Some(pos) = self.shutter_cache.iter().position(matches_layer) {
+            let hit = self.shutter_cache.remove(pos);
+            self.prepared_materials = Some((request.clone(), tier == Tier::Fast));
+            if let Some(prev) = self.cached.replace(hit)
+                && !self
+                    .shutter_cache
+                    .iter()
+                    .any(|(t, s)| *t == prev.0 && s.request == prev.1.request)
+            {
+                if self.shutter_cache.len() >= 6 {
+                    self.shutter_cache.remove(0);
+                }
+                self.shutter_cache.push(prev);
+            }
+            let scene = &self.cached.as_ref().unwrap().1;
+            for failure in &scene.failures {
+                if !self
+                    .failures
+                    .iter()
+                    .any(|f| f.composition == failure.composition && f.layer == failure.layer)
+                {
+                    self.failures.push(failure.clone());
+                }
+            }
+            if let Some(failure) = scene.failures.iter().find(|f| f.layer == layer) {
+                return Err(failure.message.clone());
+            }
+            let texture = &scene
+                .layers
+                .iter()
+                .find(|l| l.layer == layer)
+                .ok_or_else(|| format!("Studio did not produce layer {layer}"))?
+                .texture;
+            return Ok(texture.clone());
+        }
         self.prepare_materials(request, tier)?;
         let service = self.service.as_ref().unwrap();
         let device = service.device().unwrap();
@@ -220,7 +265,17 @@ impl Pass {
                 #[cfg(feature="oidn")]
                 eprintln!("STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",request.ticks,rendered.timings.oidn,rendered.timings.oidn_init_ms,rendered.timings.oidn_reused);
             }
-            self.cached = Some((tier, rendered));
+            if let Some(prev) = self.cached.replace((tier, rendered))
+                && !self
+                    .shutter_cache
+                    .iter()
+                    .any(|(t, s)| *t == prev.0 && s.request == prev.1.request)
+            {
+                if self.shutter_cache.len() >= 6 {
+                    self.shutter_cache.remove(0);
+                }
+                self.shutter_cache.push(prev);
+            }
             self.traces += 1;
         }
         let scene = &self.cached.as_ref().unwrap().1;
