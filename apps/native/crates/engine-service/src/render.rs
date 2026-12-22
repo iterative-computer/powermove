@@ -1409,6 +1409,11 @@ impl Engine {
                 }
             };
             self.renderer.set_image_cache_budget(images);
+            // The stills of the next cut are decoded before it, however large,
+            // while memory allows.
+            let ahead = playback && pressure == crate::memory::Pressure::Normal;
+            self.renderer
+                .set_still_room(if ahead { share / 2 } else { 0 });
             self.renderer
                 .apply_media_lease(pm_media::decode::service::MediaLease {
                     frame_cache: (frames + extra * 55 / 100) as usize,
@@ -2184,6 +2189,10 @@ impl Engine {
         )
         .map(|prepared| prepared.videos)
         .unwrap_or_default()
+    }
+    /// Drops the stills [`Self::prepare`] last asked for before `at`.
+    pub(crate) fn keep_stills_since(&mut self, at: Instant) {
+        self.renderer.keep_stills_since(at);
     }
     /// The definitions this engine draws with (the render cache's fingerprint).
     pub(crate) fn definitions(&self) -> &[pm_protocol::definitions::DefinitionSnapshot] {

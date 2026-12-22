@@ -2592,6 +2592,15 @@ impl MediaCache {
         Ok(self.source(path)?.color)
     }
 
+    /// What the stills of a cut coming up may take past their part of the
+    /// decoded frame allowance.
+    pub fn set_still_room(&mut self, bytes: usize) {
+        self.stills.set_room(bytes);
+    }
+    /// Drops the stills decoded ahead and not asked for since `at`.
+    pub fn keep_stills_since(&mut self, at: std::time::Instant) {
+        self.stills.keep_since(at);
+    }
     /// Critical memory pressure ([`Self::flush`]).
     pub fn set_image_pressure(&mut self, critical: bool) {
         self.image_pressure = critical;
@@ -2890,7 +2899,7 @@ impl MediaCache {
 
     fn effective_image_budget(&self) -> u64 {
         let lease = *self.lease.lock().unwrap();
-        let stills = self.stills.limit().max(self.stills.held());
+        let stills = self.stills.limit().max(self.stills.charged());
         self.image_budget
             .saturating_add(self.video_loan(lease).saturating_sub(stills) as u64)
     }
@@ -2917,7 +2926,7 @@ impl MediaCache {
             self.stills.set_limit(stills);
         }
         let extra = stills
-            .max(self.stills.held())
+            .max(self.stills.charged())
             .saturating_sub(base_stills)
             .saturating_add(images);
         // Keep the core video-frame share available first. Leave some
