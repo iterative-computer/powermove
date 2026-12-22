@@ -707,6 +707,12 @@ export function ViewerPanel({
           label="Transform gizmos"
           style={{ position: "absolute", inset: "fill" }}
         />
+        <canvas
+          id="viewer.comments"
+          surface="viewer.comments"
+          label="Comments"
+          style={{ position: "absolute", inset: "fill" }}
+        />
         {viewCamera}
         {flyHint}
         {capsule}

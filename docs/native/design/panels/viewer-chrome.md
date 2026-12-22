@@ -93,7 +93,7 @@ land on the backing store's pixel grid, so the box stays crisp at any viewer zoo
 | Path editing | vertices 7 pt squares (`c.floating` fill, 1 pt `c.accent`), selected vertex filled `c.accent`; tangents 1 pt `c.secondary` with 6 pt circles |
 | Text editing caret/selection | system insertion point colour (orange via AccentColor); selection `c.accent` at 30 % |
 | Locked layers | no handles; hovering a locked layer shows the "not allowed" cursor and tooltip `Layer is locked` |
-| Marquee (Select tool) | 1 pt `c.selected_text` 70 % stroke with a 1 pt `#000` 40 % outer stroke; no fill |
+| Marquee (Select tool) | 1 pt `c.text` stroke with a 1 pt `c.floating` 70 % outer stroke, `c.text` 6 % fill (`kit::selection_box`, as every selection box) |
 | Zoom tool rectangle | same as marquee |
 | Hidden controls (⌘⇧H off) | no box, handles, guides or path chrome; selection still exists |
 

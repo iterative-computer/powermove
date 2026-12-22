@@ -1018,7 +1018,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInCode":sign_in_code,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInCode":sign_in_code,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"commenting":self.native.facts["tool"]["tool"] == "comment","visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -2865,19 +2865,17 @@ impl Backend {
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
-                    if action["type"] == "pickRegion" {
-                        // The window shows a crosshair over the editor; what
-                        // is selected belongs to the thread that opened it.
-                        if args["target"]["project"].as_str() != Some(state.panel.project())
-                            || args["target"]["thread"].as_str() != Some(&thread)
-                        {
-                            return Err("The attachment's thread changed.".into());
-                        }
-                        let input = json!({"project":state.panel.project(), "thread":thread});
+                    if action["type"] == "comment" {
+                        // The viewer's Comment tool, or Select once it is on.
+                        // What is posted there
+                        // comes back as this message's attachments, through
+                        // `Builtins::agent_attach_for`.
+                        let on = self.native.facts["tool"]["tool"] == "comment";
+                        let tool = if on { "toolSelect" } else { "toolComment" };
                         drop(state);
                         self.native
                             .platform
-                            .push(("agent.pickRegion".into(), input));
+                            .push(("command".into(), json!({"name":tool, "args":[]})));
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }

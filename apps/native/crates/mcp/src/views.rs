@@ -581,6 +581,13 @@ fn project_state_from_document(
             "note": "This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."
         }
     });
+    // Comments the person left, said only when there are some.
+    if let Some(counts) = crate::comments::counts(root) {
+        state["comments"] = counts;
+    }
+    if a["comments"] == true {
+        state["commentThreads"] = json!(crate::comments::list(root));
+    }
     // The master bus chain, when there is one.
     if let Some(chain_node) = comp_node.get("audioFx") {
         let chain = node_json(Some(chain_node));

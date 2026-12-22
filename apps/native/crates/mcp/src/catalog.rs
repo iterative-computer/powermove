@@ -80,6 +80,12 @@ pub fn catalog() -> &'static Value {
                     "description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."
                 });
             }
+            if tool["name"] == "get_project_state" {
+                tool["inputSchema"]["properties"]["comments"] = serde_json::json!({
+                    "type":"boolean",
+                    "description":"Also return commentThreads: every comment thread of the project, open and resolved, with its messages."
+                });
+            }
             if tool["name"] == "apply_commands" {
                 let description = tool["description"].as_str().unwrap();
                 tool["description"] = Value::String(format!(
@@ -265,6 +271,8 @@ pub fn catalog() -> &'static Value {
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
         value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "targets", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch", "sourceIn", "newId", "start", "end", "close", "track", "lanes"]);
         value["commandFields"]["set_media_ext"] = serde_json::json!(["type", "asset", "ext"]);
+        value["commandFields"]["reply_comment"] = serde_json::json!(["type", "comment", "text"]);
+        value["commandFields"]["set_comment_status"] = serde_json::json!(["type", "comment", "status"]);
         value["commandFields"]["edit_mask"] = serde_json::json!(["type", "target", "action", "maskId", "shape", "index", "time", "patch"]);
         // A reparent keeps the layer's pose at `time` (w263: pm parents
         // at the layer's start, not wherever the playhead is).
