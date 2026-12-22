@@ -1515,6 +1515,16 @@ impl Renderer {
         self.pyramids
             .retain_own(|texture| media.holds_image(texture));
     }
+    /// What the stills of a cut coming up may take past their part of the
+    /// decoded frame allowance: none unless the host has memory to spare.
+    pub fn set_still_room(&mut self, bytes: u64) {
+        self.media.set_still_room(bytes as usize);
+    }
+    /// Drops the stills decoded ahead and not asked for since `at`: the
+    /// playhead was moved, or an edit took them from what is coming.
+    pub fn keep_stills_since(&mut self, at: std::time::Instant) {
+        self.media.keep_stills_since(at);
+    }
     /// Critical memory pressure: after each frame is submitted, its stills
     /// too go down to the image budget.
     pub fn set_memory_pressure(&mut self, critical: bool) {

@@ -2490,6 +2490,8 @@ struct Runtime {
     /// When the capture asked for started waiting for its exact frame.
     capture_waiting: Option<f64>,
     prepared: f64,
+    /// The state media was last prepared ahead for.
+    prepared_for: Option<Stamp>,
     lookahead: Lookahead,
     ready: ReadyFrames,
 }
@@ -4356,6 +4358,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     waiting_since: None,
                     capture_waiting: None,
                     prepared: 0.,
+                    prepared_for: None,
                     lookahead: Lookahead::default(),
                     ready: ReadyFrames::default(),
                 }
@@ -5738,9 +5741,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let mut prepared = None;
             if slack() {
                 if let Some(at) = prepare_at {
-                    if let Some(r) = runtime.get_mut(&id) {
+                    let began = std::time::Instant::now();
+                    let moved = runtime.get_mut(&id).is_some_and(|r| {
                         r.prepared = now;
-                    }
+                        r.prepared_for.replace(stamp) != Some(stamp)
+                    });
                     #[cfg(feature = "kernel")]
                     engine.prepare_studio_ahead(&scene, spec.time, at);
                     if (large_scene || engine.has_visual_media(&scene))
@@ -5751,6 +5756,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             r.lookahead.planned(at, videos, frame_ticks);
                         }
                         prepared = Some("ahead");
+                    }
+                    // A seek or an edit: what it left behind is not coming.
+                    if moved {
+                        engine.keep_stills_since(began);
                     }
                 } else if let Some(at) = refine_at {
                     if let Some(r) = runtime.get_mut(&id) {
