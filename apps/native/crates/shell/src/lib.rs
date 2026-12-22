@@ -68,6 +68,8 @@ pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
+mod panel_stage;
+#[cfg(target_os = "macos")]
 pub mod window_capture;
 pub mod settings_window;
 #[cfg(target_os = "macos")]

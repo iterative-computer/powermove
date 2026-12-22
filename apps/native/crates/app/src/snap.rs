@@ -215,17 +215,7 @@ pub(super) fn resize_target(
     ([at[0] + offset[0], at[1] + offset[1]], guides)
 }
 /// The system's alignment feedback when a move catches a guide.
-pub fn haptic() {
-    use objc2_app_kit::{
-        NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
-        NSHapticFeedbackPerformer,
-    };
-    let performer = NSHapticFeedbackManager::defaultPerformer();
-    performer.performFeedbackPattern_performanceTime(
-        NSHapticFeedbackPattern::Alignment,
-        NSHapticFeedbackPerformanceTime::Now,
-    );
-}
+pub use pm_shell::appkit::haptic;
 impl GizmoSurface {
     /// viewer-chrome.md: 1 pt accent guides.
     pub(super) fn guides_paint(&self, frame: super::ViewFrame, window: &mut Window) {
