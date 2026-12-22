@@ -58,7 +58,7 @@ impl Default for Limits {
             archive_bytes: 64 << 20,
             expanded_bytes: 128 << 20,
             files: 4096,
-            manifest_bytes: 1 << 20,
+            manifest_bytes: crate::rules::rules().manifest_bytes,
         }
     }
 }
@@ -100,9 +100,11 @@ fn valid_hash(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn valid_path(path: &str) -> bool {
+    let rules = crate::rules::rules();
     !path.is_empty()
-        && path.len() <= 1024
-        && !path.contains(['\\', ':', '\0'])
+        && path.len() <= rules.path_bytes
+        && path.matches('/').count() <= rules.tree_depth
+        && !path.contains(|c| rules.path_forbidden_chars.contains(c))
         && path
             .split('/')
             .all(|p| !p.is_empty() && !p.starts_with('.') && !p.chars().any(char::is_control))
@@ -128,6 +130,10 @@ impl VerifiedRelease {
     }
     pub fn file(&self, path: &str) -> Option<&[u8]> {
         self.files.get(path).map(Vec::as_slice)
+    }
+    /// Every file, by its exact virtual path.
+    pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.files
     }
 }
 
@@ -220,6 +226,11 @@ pub fn verify(
     if files.len() != s.files.len() {
         return Err(Error::Integrity("missing file"));
     }
+    // Two spellings this Mac would write to one place (`Index.ts` and
+    // `index.ts`, `Lib/b` and `lib/a`): one would overwrite the other.
+    if !pm_ext_history::case_clashes(files.keys().map(String::as_str)).is_empty() {
+        return Err(Error::Integrity("duplicate or unsafe path"));
+    }
     let manifest_bytes = files
         .get("manifest.json")
         .ok_or(Error::Integrity("missing manifest"))?;
@@ -274,18 +285,7 @@ pub fn admit_registry(
     archive: &[u8],
     limits: Limits,
 ) -> Result<VerifiedRelease> {
-    if record.release_id.is_empty()
-        || record.release_id.len() > 256
-        || record.publisher.is_empty()
-        || record.publisher.len() > 256
-        || !valid_hash(&record.tar_sha256)
-        || record.tree_sha.len() != 40
-        || !record
-            .tree_sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || archive.len() > limits.archive_bytes
-    {
+    if !record_bounds(record) || archive.len() > limits.archive_bytes {
         return Err(Error::Invalid("release bounds"));
     }
     if hex(&Sha256::digest(archive)) != record.tar_sha256 {
@@ -310,7 +310,6 @@ pub fn admit_registry(
     }
     let mut tar = tar::Archive::new(raw.as_slice());
     let mut files = BTreeMap::new();
-    let mut folded = std::collections::BTreeSet::new();
     let mut total = 0u64;
     for entry in tar.entries()? {
         let mut entry = entry?;
@@ -320,22 +319,75 @@ pub fn admit_registry(
         let path = std::str::from_utf8(&entry.path_bytes())
             .map_err(|_| Error::Invalid("UTF-8 path"))?
             .to_string();
-        if !valid_path(&path)
-            || path.split('/').any(|p| p == "node_modules")
-            || files.contains_key(&path)
-            || !folded.insert(path.to_lowercase())
-        {
+        if files.contains_key(&path) {
             return Err(Error::Integrity("duplicate or unsafe path"));
         }
-        total = total
-            .checked_add(entry.size())
-            .ok_or(Error::Invalid("expanded size"))?;
-        if files.len() >= limits.files || total > limits.expanded_bytes as u64 {
-            return Err(Error::Invalid("expanded size"));
-        }
+        admit_file(&path, entry.size(), &mut total, files.len(), limits)?;
         let mut data = Vec::new();
         entry.read_to_end(&mut data)?;
         files.insert(path, data);
+    }
+    admit_files(record, files, archive.to_vec(), limits)
+}
+
+/// Admits a release the Store does not sign from the files of its git tree,
+/// held to the same record and rules as [`admit_registry`]: they must hash to
+/// the registry's `treeSha`. The release arrived as git objects, which the
+/// caller keeps, so there is no archive (its `tarSha256` still names it).
+pub fn admit_tree(
+    record: &RegistryRelease,
+    files: BTreeMap<String, Vec<u8>>,
+    limits: Limits,
+) -> Result<VerifiedRelease> {
+    if !record_bounds(record) {
+        return Err(Error::Invalid("release bounds"));
+    }
+    let mut total = 0u64;
+    for (count, (path, data)) in files.iter().enumerate() {
+        admit_file(path, data.len() as u64, &mut total, count, limits)?;
+    }
+    admit_files(record, files, Vec::new(), limits)
+}
+
+fn record_bounds(record: &RegistryRelease) -> bool {
+    !record.release_id.is_empty()
+        && record.release_id.len() <= 256
+        && !record.publisher.is_empty()
+        && record.publisher.len() <= 256
+        && valid_hash(&record.tar_sha256)
+        && record.tree_sha.len() == 40
+        && record
+            .tree_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// One more file of an unsigned release: a safe path with no name history
+/// leaves out (`node_modules` in any case: it would be dropped at checkout),
+/// within the file count and expanded size.
+fn admit_file(path: &str, size: u64, total: &mut u64, count: usize, limits: Limits) -> Result<()> {
+    if !valid_path(path) || path.split('/').any(pm_ext_history::ignored) {
+        return Err(Error::Integrity("duplicate or unsafe path"));
+    }
+    *total = total
+        .checked_add(size)
+        .ok_or(Error::Invalid("expanded size"))?;
+    if count >= limits.files || *total > limits.expanded_bytes as u64 {
+        return Err(Error::Invalid("expanded size"));
+    }
+    Ok(())
+}
+/// The checks every unsigned release ends with: its files are the
+/// registry's tree, and its manifest is valid and names the recorded
+/// extension.
+fn admit_files(
+    record: &RegistryRelease,
+    files: BTreeMap<String, Vec<u8>>,
+    archive: Vec<u8>,
+    limits: Limits,
+) -> Result<VerifiedRelease> {
+    // Paths this Mac takes for one another, file or folder.
+    if !pm_ext_history::case_clashes(files.keys().map(String::as_str)).is_empty() {
+        return Err(Error::Integrity("duplicate or unsafe path"));
     }
     if git_tree(&files)? != record.tree_sha {
         return Err(Error::Integrity("tree hash"));
@@ -349,6 +401,15 @@ pub fn admit_registry(
     let manifest: Manifest =
         serde_json::from_slice(manifest_bytes).map_err(|_| Error::Invalid("manifest"))?;
     manifest.validate()?;
+    // What the Store's publish check refuses too (packages/registry rules.ts).
+    if manifest.name.chars().all(char::is_whitespace)
+        || manifest
+            .extra
+            .get("nativeStyle")
+            .is_some_and(|style| !matches!(style.as_str(), Some("full" | "tokens-only" | "none")))
+    {
+        return Err(Error::Invalid("manifest"));
+    }
     if let Some(icon) = &manifest.icon
         && (!valid_path(icon) || !files.contains_key(icon))
     {
@@ -386,14 +447,14 @@ pub fn admit_registry(
         manifest,
         publisher_identity: PublisherIdentity::default(),
         files,
-        archive: archive.to_vec(),
+        archive,
     })
 }
 
 /// The git tree hash of `files` (paths to bytes), as the Store's registry
 /// computes it: blobs mode 100644, folders 40000, entries in byte order with
 /// a folder's name read with a trailing `/`.
-fn git_tree(files: &BTreeMap<String, Vec<u8>>) -> Result<String> {
+pub fn git_tree(files: &BTreeMap<String, Vec<u8>>) -> Result<String> {
     use sha1::Sha1;
     fn object(kind: &str, body: &[u8]) -> [u8; 20] {
         let mut hash = Sha1::new();

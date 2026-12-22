@@ -47,6 +47,8 @@ const SVG_STEPS: f64 = 4.;
 pub trait RealmEvents: Send + Sync + 'static {
     fn health(&self, _id: &str, _health: &Value) {}
     fn toast(&self, _text: &str, _options: &Value) {}
+    /// The realm answered a confined helper's brokered call.
+    fn store_settled(&self, _outcome: Value) {}
     /// A question for the main thread; the answer returns through the inbox.
     fn request(&self, _request: Value) {}
     fn set_enabled(&self, _id: &str, _enabled: bool) {}
@@ -1745,6 +1747,10 @@ impl EngineProxy for NativeHost {
                     input["text"].as_str().unwrap_or_default(),
                     &input["options"],
                 );
+                return Ok(Value::Null);
+            }
+            "store.settle" => {
+                self.events.store_settled(input.clone());
                 return Ok(Value::Null);
             }
             "ui.request" => {

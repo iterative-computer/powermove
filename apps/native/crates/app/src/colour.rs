@@ -404,7 +404,7 @@ pub(crate) fn retain_lut(profile: &Path, path: &Path) -> Result<PathBuf, String>
     Ok(original.path())
 }
 
-fn transact(p: &Published, label: &str, commands: Vec<Command>) -> Request {
+pub(crate) fn transact(p: &Published, label: &str, commands: Vec<Command>) -> Request {
     Request::new(
         Caller::native(),
         Call::Transact {

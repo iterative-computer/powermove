@@ -18,7 +18,7 @@ mod probes;
 #[doc(hidden)]
 pub use probes::{
     ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
-    probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
+    glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 use coedit_presence::CoeditPresence;
 pub use flowchart::FlowchartRow;
@@ -826,6 +826,65 @@ pub fn window_backdrop(w: &gpui::Window, t: &Tokens) {
     };
     let view = backdrop(mtm, &content);
     ground(&window, &view, t, &ControlStyleRegistry::default());
+}
+/// A window of the Settings family drawn by GPUI (the Panel Library), framed
+/// as Settings is: an empty unified toolbar gives the title bar Settings'
+/// height, so the traffic lights sit on the page title's line; and, on a
+/// translucent window, the system's sidebar material (with Settings' dark
+/// veil) stands under the leading `sidebar` points, over the backdrop, for
+/// GPUI's sidebar to leave unpainted.
+pub fn settings_family_chrome(w: &gpui::Window, t: &Tokens, sidebar: f32) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(gpui) = gpui_view(w) else {
+        return;
+    };
+    let (Some(window), Some(content)) =
+        (gpui.window(), gpui.window().and_then(|w| w.contentView()))
+    else {
+        return;
+    };
+    let toolbar =
+        NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("PMSettingsFamily"));
+    toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
+    toolbar.setAllowsUserCustomization(false);
+    window.setToolbar(Some(&toolbar));
+    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    if !t.translucent() {
+        return;
+    }
+    let backdrop = backdrop(mtm, &content);
+    ground(&window, &backdrop, t, &ControlStyleRegistry::default());
+    let frame = NSRect::new(
+        NSPoint::new(0., 0.),
+        NSSize::new(f64::from(sidebar), content.bounds().size.height),
+    );
+    let pinned =
+        NSAutoresizingMaskOptions::ViewHeightSizable | NSAutoresizingMaskOptions::ViewMaxXMargin;
+    let dark = t.scheme == Scheme::Dark;
+    let material = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+    material.setMaterial(NSVisualEffectMaterial::Sidebar);
+    material.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    material.setState(if dark {
+        NSVisualEffectState::Active
+    } else {
+        NSVisualEffectState::FollowsWindowActiveState
+    });
+    material.setAutoresizingMask(pinned);
+    content.addSubview_positioned_relativeTo(&material, NSWindowOrderingMode::Above, Some(&backdrop));
+    if dark {
+        let veil = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        veil.setWantsLayer(true);
+        if let Some(layer) = veil.layer() {
+            layer.setBackgroundColor(Some(
+                &native_color_alpha(t.colors.black, f64::from(t.settings.dark_veil)).CGColor(),
+            ));
+        }
+        veil.setAutoresizingMask(pinned);
+        content.addSubview_positioned_relativeTo(&veil, NSWindowOrderingMode::Above, Some(&material));
+    }
 }
 /// A sidebar's ground, `width` wide and `height` tall at the content view's
 /// leading edge: the chrome's one tone (`Tokens::ground`), the window tint
@@ -7018,7 +7077,7 @@ impl Host {
                 .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{target}"))
                 .hidden
         };
-        item.setHidden(hidden || style_hidden || toolbar_hidden(&mods, &target));
+        hide_toolbar_item(&item, hidden || style_hidden || toolbar_hidden(&mods, &target));
     }
 
     fn order_extension_toolbar(&self) {
@@ -7084,6 +7143,14 @@ impl Host {
     }
 }
 
+/// Hides a toolbar item and its view: a hidden item's view stays in the
+/// accessibility tree otherwise (Home and the Store listed the editor's tools).
+fn hide_toolbar_item(item: &NSToolbarItem, hidden: bool) {
+    item.setHidden(hidden);
+    if let Some(view) = item.view() {
+        view.setHidden(hidden);
+    }
+}
 fn reconcile_toolbar_order(toolbar: &NSToolbar, order: Vec<String>) {
     let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
     let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
@@ -10592,11 +10659,10 @@ impl Host {
                     .control_styles
                     .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{name}"))
                     .hidden;
-                item.setHidden(
-                    aside
-                        || style_hidden
-                        || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name),
-                );
+                let hidden = aside
+                    || style_hidden
+                    || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name);
+                hide_toolbar_item(&item, hidden);
             }
         }
         self.sync_panel_library();

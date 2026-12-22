@@ -94,7 +94,7 @@ declare namespace pm {
   function change<T>(label: string, fn: () => Promise<T> | T): Promise<T>;
   /** Run a named change block with a reason as an atomic sub-transaction; errors roll back only changes inside the block. */
   function change<T>(label: string, why: string, fn: () => Promise<T> | T): Promise<T>;
-  /** Live editor context: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. */
+  /** The editor as it is now: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. `asked`: where the person was as they sent their last message ({ playhead, selection, panel: the panel they last worked in }), null for a session no message started. */
   function context(): Promise<JsonObject>;
 
   /** Scratchpad for this project and agent run, kept across scripts, sessions and connections (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. A set never fails the script: what cannot be kept comes back as `{ ok: false, warning }` (logged too) and the edits stay. */
@@ -141,7 +141,7 @@ declare namespace pm {
   }
 
   namespace project {
-    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
+    /** The open composition, its size, rate, duration, playhead, selection and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
@@ -569,16 +569,6 @@ declare namespace pm {
     function sheet(of: MediaSource | "composition", options?: SheetOpts): Promise<FrameHandle>;
     /** Decoded source frames of a clip or asset at up to 8 times. */
     function source(of: MediaSource, times: readonly Seconds[], options?: { quality?: "small" | "medium" | "large" }): Promise<FrameHandle[]>;
-  }
-
-  // #topic markers
-  namespace markers {
-    function list(): Promise<Marker[]>;
-    /** Not yet built: named sections (a marker with an end). */
-    const section: NotYetBuilt<"pm.markers.section: named sections, pm.markers.add(time, name, { end }) (w190 phase 3)">;
-    function add(time: Seconds, name?: string): Promise<void>;
-    /** Remove by position in pm.markers.list(). */
-    function remove(index: number): Promise<void>;
   }
 
   // #topic model
@@ -1059,10 +1049,11 @@ interface ProjectState {
   composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
   /** Set when the open composition changed since this session's last read (the person opened another tab, or a command did): which one it was and which it is now, in words. null otherwise. The script's result says it too. */
   compositionChanged: string | null;
+  /** The person's playhead as they sent their message; a script's transport.seek moves it for this session only. */
   playhead: Seconds;
+  /** The layers they had selected as they sent it. */
   selection: LayerId[];
   layerCount: number;
-  markers: Marker[];
 }
 interface ProjectCheck {
   ok: boolean;
@@ -1614,7 +1605,6 @@ interface WordsOptions { start?: Seconds; end?: Seconds; dialogue?: boolean }
 /** A cut made by hand: `at` is where the later piece begins; `clip` picks that piece when several begin there. */
 interface HandCut { at: Seconds; kind: CutKind; reason: string; words?: string; check?: "unsure" | "creative"; clip?: LayerId }
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
-interface Marker { time: Seconds; name: string }
 /** A finished export: `path` is the file written (in the project's export folder, named by `name`; `replace: true` overwrites an earlier file of that name). There is no option to write elsewhere: copy the file from `path`. */
 interface ExportResult { status: "done" | "running" | "failed" | string; /** the exported file, absolute; null until done */ path: string | null; projectId?: string; width?: number; height?: number; fps?: number; /** what the person would be told about the export */ notes?: string[]; /** burned-in captions read back from the written file (on-device text recognition at up to 6 cues): ok false means captions the project shows are missing from the file or cut off; each finding is blocking */ captions?: { ok: boolean; checked: number; seen: number; findings: { kind: "caption-missing" | "caption-cut-off"; rank: "blocking"; message: string; time: Seconds; expected: string; read: string }[] }; jobId?: string; /** what the file is: its codec ("H.264", "HEVC 10-bit", "ProRes …"), size (bytes, megabytes), length (seconds) and mean data rate (megabits a second) */ codec?: string; bytes?: number; megabytes?: number; seconds?: Seconds; bitrateMbps?: number; [key: string]: Json | undefined }
 type ToolbarStyle = "unified" | "unifiedCompact" | "expanded" | "preference" | "automatic";
@@ -1973,8 +1963,6 @@ type Command = HandEditOption & (
   | { type: "remove_effect"; target: LayerId; effect: EffectInstanceId }
   | { type: "set_effect"; target: LayerId; effect: EffectInstanceId; patch: { enabled?: boolean; open?: boolean; index?: number } }
   | { [T in TransitionId]: { type: "set_transition"; layer: LayerId; edge: "in" | "out"; pairedWith?: LayerId; offset?: Seconds; transition: { type: T; dur?: Seconds; p?: TransitionParams[T] } | null } }[TransitionId]
-  | { type: "add_marker"; id?: string; time?: Seconds; name?: string }
-  | { type: "remove_marker"; index: number }
   | { type: "add_composition"; id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
   | { type: "duplicate_composition"; target: CompositionId; id?: string }
   | { type: "rename_composition"; target: CompositionId; name: string }

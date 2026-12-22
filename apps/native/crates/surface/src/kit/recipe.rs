@@ -119,6 +119,17 @@ impl Component {
             } else {
                 Self::TextField
             }),
+            // A bare `<button>` (no style or class, no control kind, no
+            // metadata) is the kit's push button, titled with its text.
+            // Panels that draw their own buttons style them.
+            "button"
+                if control.is_none()
+                    && !["binding", "style", "class", "metadata"]
+                        .iter()
+                        .any(|k| node.props.contains_key(*k)) =>
+            {
+                Some(Self::PushButton)
+            }
             _ => None,
         }
     }

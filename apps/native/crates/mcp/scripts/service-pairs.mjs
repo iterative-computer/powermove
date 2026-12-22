@@ -13,11 +13,10 @@ try {
     result={valid:true,id:d.id,parameterCount:d.params.length,note:'Definition validation only. This does not register the effect or compile/render its shader.'};
   } else {
     const {createStoreAgentGateway}=evaluate(tag('apps/desktop/src/main/cloud/store-agent.ts'),['createStoreAgentGateway']);
-    const store={extensions:async()=>input.page,detail:async()=>input.detail,tree:async()=>input.tree,release:async()=>input.release,file:async()=>input.text};
+    const store={extensions:async()=>input.page,detail:async()=>input.detail};
     const gateway=createStoreAgentGateway({store});
     if(input.tool==='store_search')result=await gateway.search(input.arguments);
     else if(input.tool==='store_extension')result=await gateway.detail(input.arguments.handle,input.arguments.slug);
-    else if(input.tool==='store_source')result=await gateway.source(input.arguments.releaseId,input.arguments.path);
     else throw Error('Unsupported service oracle');
   }
   process.stdout.write(JSON.stringify({result}));

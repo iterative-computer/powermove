@@ -83,7 +83,7 @@ impl Op {
     }
 }
 /// GPUI/macOS implements this; Linux's recorder is an exact inspectable double.
-/// DESIGN-TODO(opus): supply native marker/keyframe.hold paths and Rendering
+/// DESIGN-TODO(opus): supply native keyframe.hold paths and Rendering
 /// stripe pitch/period. Named requests below do not invent art or cadence.
 /// The host clips all operations to the supplied viewport before rasterisation.
 pub trait Painter {
@@ -476,12 +476,6 @@ impl PaintRow {
         }
     }
 }
-#[derive(Clone, Debug)]
-pub struct Marker {
-    pub id: String,
-    pub seconds: f64,
-    pub name: String,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarState {
     Missing,
@@ -601,9 +595,8 @@ pub struct Scene {
     pub duration: f64,
     pub fps: f64,
     pub work_area: (f64, f64),
-    pub markers: Vec<Marker>,
     /// The beat grid (`chrome.timeline.beatGrid`): beats and downbeats in
-    /// seconds, drawn through the tracks behind the markers.
+    /// seconds, drawn through the tracks behind the clips.
     pub beats: Vec<f64>,
     pub downbeats: Vec<f64>,
     /// A filmstrip clip's name sits in a band under its frames (a pro
@@ -1184,17 +1177,6 @@ impl Scene {
                 .filter_map(|layer| Some((layer.id.clone(), layer.label_color.clone()?))).collect()));
         scene.label_mode = model.chrome.label_color_mode;
         scene.work_area = (model.index.work[0], model.index.work[1]);
-        scene.markers = model
-            .index
-            .markers
-            .iter()
-            .enumerate()
-            .map(|(i, m)| Marker {
-                id: m.id.clone().unwrap_or_else(|| format!("marker-{i}")),
-                seconds: m.time,
-                name: m.name.to_string_lossy(),
-            })
-            .collect();
         let seconds = |ms: &Vec<u64>| ms.iter().map(|m| *m as f64 / 1000.).collect::<Vec<_>>();
         scene.beats = seconds(&model.chrome.beats);
         scene.downbeats = seconds(&model.chrome.downbeats);
@@ -1494,7 +1476,6 @@ impl Scene {
             duration,
             fps,
             work_area: (0., duration),
-            markers: vec![],
             beats: vec![],
             downbeats: vec![],
             names_below: false,
@@ -1772,7 +1753,6 @@ impl Scene {
             || self.work_area.0 < 0.
             || self.work_area.0 > self.work_area.1
             || self.work_area.1 > self.duration
-            || self.markers.iter().any(|m| !m.seconds.is_finite())
             || self
                 .bars
                 .iter()
@@ -2606,28 +2586,6 @@ impl Scene {
                     if strong { c.accent } else { c.secondary },
                 );
                 o.opacity = if strong { 0.32 } else { 0.14 };
-                ops.push(o);
-            }
-        }
-        // Marker pins sit on the ruler's foot; a guide drops through the tracks.
-        for marker in &self.markers {
-            let x = v.x(marker.seconds);
-            if x >= v.layer_column && x <= v.width {
-                let mut o = Op::new(
-                    format!("marker-guide:{}", marker.id),
-                    "rect",
-                    Rect::new(x, h, m.border as f64, v.height - h),
-                    c.secondary,
-                );
-                o.opacity = 0.35;
-                ops.push(o);
-                let mut o = Op::new(
-                    format!("marker:{}", marker.id),
-                    "marker",
-                    Rect::new(x - 4.5, h - 11., 9., 10.),
-                    c.secondary,
-                );
-                o.detail = json!({"name":marker.name,"seconds":marker.seconds});
                 ops.push(o);
             }
         }
@@ -4351,7 +4309,7 @@ pub fn snap_guide(v: Viewport, ruler: f64, target: Option<f64>) -> Vec<Op> {
     line.clip = Some(clip);
     let mut pin = Op::new(
         "snap-guide-pin",
-        "marker",
+        "snap-pin",
         Rect::new(x - 4., ruler, 8., 7.),
         0xe7c84b,
     );

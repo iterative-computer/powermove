@@ -38,9 +38,9 @@ const AGENT_ROW_STEP: usize = 128;
 pub(crate) struct AgentLink {
     pub(crate) files: Mutex<crate::agent_media::Files>,
     environment: Mutex<Option<Environment>>,
-    capture: Mutex<Option<Arc<crate::agent_context::FrameCapture>>>,
     pub original: Mutex<Option<Arc<crate::agent_reader::Original>>>,
-    focus: Mutex<Value>,
+    /// The editor panel the person last worked in (`launch::Asked`).
+    panel: Mutex<Option<String>>,
     accounts: Mutex<Option<Arc<Accounts>>>,
     realms: Mutex<Vec<Realm>>,
     closing: AtomicBool,
@@ -66,9 +66,8 @@ impl Default for AgentLink {
         Self {
             files: Mutex::default(),
             environment: Mutex::default(),
-            capture: Mutex::default(),
             original: Mutex::default(),
-            focus: Mutex::default(),
+            panel: Mutex::default(),
             accounts: Mutex::default(),
             realms: Mutex::default(),
             closing: AtomicBool::new(false),
@@ -92,17 +91,8 @@ impl AgentLink {
     }
 }
 impl AgentLink {
-    pub fn set_capture(&self, capture: Arc<crate::agent_context::FrameCapture>) {
-        *self.capture.shared() = Some(capture);
-    }
-    /// The first look a send of `text` would take, started while it is typed.
-    pub fn look_ahead(&self, kernel: &pm_kernel::KernelHandle, project: &str, text: &str) {
-        if let Some(capture) = self.capture.shared().clone() {
-            crate::agent_context::look_ahead(kernel, project, text, capture);
-        }
-    }
-    pub fn set_focus(&self, focus: Value) {
-        *self.focus.shared() = focus;
+    pub fn set_panel(&self, panel: &str) {
+        *self.panel.shared() = Some(panel.to_owned());
     }
 
     /// Reads who is signed in on workers; the panel updates when they answer.
@@ -1034,6 +1024,7 @@ fn relaunch_directed(
     mut request: Request,
     kernel: &KernelHandle,
     project: &str,
+    asked: Option<launch::Asked>,
 ) -> Result<pm_agents::transport::Handle, Error> {
     if request.provider == Provider::Aero {
         let context = launch::LaunchContext {
@@ -1043,6 +1034,7 @@ fn relaunch_directed(
                 project,
                 Vec::new(),
             )),
+            asked,
             ..Default::default()
         };
         return launch::launch_prepared(environment, request, None, context).map_err(Error::Host);
@@ -1053,6 +1045,7 @@ fn relaunch_directed(
         fallback_memory: Some(crate::agent_context::fallback_memory(
             kernel, project, memory, epoch,
         )),
+        asked,
         ..Default::default()
     };
     launch::launch_prepared(environment, request, None, context).map_err(Error::Host)
@@ -1293,55 +1286,18 @@ pub(crate) fn dispatch_effect(
     } else {
         effect
     };
-    // Rendering can wait on the engine. Never hold the conversation or focus
-    // mutex while collecting its read-only launch observation.
-    let mut observation = (String::new(), Vec::new());
     let observation_environment = link.environment.shared().clone();
-    if let EffectKind::Send {
-        attachments,
-        settings,
-        steer: false,
-        ..
-    } = &effect.kind
-        && settings.provider == Provider::Aero
-    {
-        // Aero's session sends the project and its updates itself (aero.rs)
-        // and renders frames with its look tool: the observation below would
-        // repeat them, tens of thousands of tokens, on every model call.
-        let document = kernel
-            .published(&effect.target.project)
-            .map_or(0, |p| p.snapshot.doc_id);
-        observation.0 = pm_agents::context::targets(attachments, &effect.target.project, document);
-    } else if let EffectKind::Send {
-        text,
-        attachments,
-        steer: false,
-        ..
-    } = &effect.kind
-        && let Some(environment) = &observation_environment
-        && let Some(run) = &effect.target.run
-        && let Ok(directory) = workspace(
-            &environment.profile,
-            &effect.target.project,
-            &effect.target.thread,
-        )
-    {
-        let capture = link.capture.shared().clone();
-        let focus = link.focus.shared().clone();
-        crate::agent_context::append(
-            kernel,
-            &effect.target.project,
-            text,
-            &mut observation.0,
-            &mut observation.1,
-            attachments,
-            &directory
-                .join("observation")
-                .join(format!("{}-{}", safe(run), effect.id)),
-            capture.as_deref(),
-            &focus,
-        );
-    }
+    let (pointed_at, asked_at) = match &effect.kind {
+        EffectKind::Send { attachments, .. } => (
+            crate::agent_context::pointed_at(kernel, &effect.target.project, attachments),
+            crate::agent_context::asked(
+                kernel,
+                &effect.target.project,
+                link.panel.shared().clone(),
+            ),
+        ),
+        _ => Default::default(),
+    };
     // Every harness starts from what the project remembers now. The request
     // kept for recovery and repairs never holds it: it joins at launch.
     let ((memory, marks), memory_epoch) = match &effect.kind {
@@ -1424,7 +1380,7 @@ pub(crate) fn dispatch_effect(
                     request.prompt = if request.provider == Provider::Aero {
                         // A new conversation carries the thread so far, after
                         // the person's words like every host section.
-                        let asked = format!("{}{}", request.prompt, observation.0);
+                        let asked = format!("{}{}", request.prompt, pointed_at);
                         let earlier =
                             if aero_turn_starts_anew(&environment.profile, &request, &marks)? {
                                 history(&state.panel, &effect.target.thread, effect.message_id())?
@@ -1441,11 +1397,10 @@ pub(crate) fn dispatch_effect(
                     } else {
                         pm_agents::context::with_observation(
                             &request.prompt,
-                            &observation.0,
+                            &pointed_at,
                             &words,
                         )
                     };
-                    request.images.extend(observation.1.clone());
                     state.panel.host_admitted_request(
                         &effect.target.thread,
                         &request.run,
@@ -1507,7 +1462,7 @@ pub(crate) fn dispatch_effect(
                         session: saved.session.clone(),
                         sign_in: sign_in.clone(),
                         prompt: pm_agents::context::with_memory(
-                            &pm_agents::context::with_observation(&words, &observation.0, &words),
+                            &pm_agents::context::with_observation(&words, &pointed_at, &words),
                             &memory,
                         ),
                     });
@@ -1545,6 +1500,7 @@ pub(crate) fn dispatch_effect(
                     let start = || {
                         let context = launch::LaunchContext {
                             retry_of,
+                            asked: asked_at,
                             fallback_memory: Some(crate::agent_context::fallback_memory(
                                 kernel,
                                 &effect.target.project,
@@ -1612,6 +1568,9 @@ pub(crate) fn dispatch_effect(
                     .published(&target.project)
                     .map_or(0, |p| p.snapshot.doc_id);
                 state.media.steer(target.run.as_deref().ok_or(Error::Stale)?, &mut files);
+                if let (Some(run), Some(asked)) = (&target.run, asked_at) {
+                    launch::grants::set_asked(run, asked);
+                }
                 let told = directing(text, files, images, attachments, &target.project, document);
                 state
                     .runs
@@ -1707,7 +1666,7 @@ pub(crate) fn dispatch_effect(
                         told,
                         Box::new(move || {
                             media.configure(&mut environment, &mut request, original, None);
-                            relaunch_directed(&environment, request, &restart_memory, &project)
+                            relaunch_directed(&environment, request, &restart_memory, &project, asked_at)
                         }),
                     )?;
                     // Only what it kept before the batch is kept; a restart
@@ -2154,7 +2113,8 @@ pub(crate) fn lay_out(
                     std::fs::write(&file, bytes)?;
                     Some(file)
                 } else {
-                    None
+                    // A large video or sound stays where the person keeps it.
+                    record["sourcePath"].as_str().map(Into::into)
                 };
                 files.push(serde_json::json!({"name":name,"type":mime,"content":content,"path":path,"promptNote":record["promptNote"],"targetContext":record["targetContext"]}));
             }

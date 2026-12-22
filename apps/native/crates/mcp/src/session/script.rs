@@ -1248,6 +1248,7 @@ impl McpSession {
         args: &Value,
         call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
+        self.follow_the_person();
         self.script_shown.clear();
         self.script_not_shown = 0;
         self.forget_watched();

@@ -1,13 +1,20 @@
 /*
  * Extension contract shared by main and renderer. FROZEN for apiVersion 1; apiVersion 2 adds `vars`;
  * apiVersion 3 adds permissions and the sandbox-safe API.
+ * apiVersion 4 is the native surface API of Powermove 2: a TypeScript/TSX entry (`.tsx` allowed, as the native compiler takes)
+ * exporting `view()`, `mount(env)` or `activate(ctx)`, drawn by the app as native panels, with the
+ * `toolbar`, `tools` and `slots` contributions. From the Store it runs confined, its API gated by the
+ * same `permissions` (`v4-permissions.json` says which members need which). Apps older than 4 are not
+ * offered apiVersion 4 releases (the Store's `api` query, see wire/routes.ts).
  *
  * An extension is a directory containing `manifest.json` and an entry module.
  * Built-ins ship inside the app bundle; user/project extensions live on disk and
  * are compiled by main (esbuild + svelte) and served over app://powermove/ext/.
  */
 
-export const EXTENSION_API_VERSION = 3 as const;
+export const EXTENSION_API_VERSION = 4 as const;
+/** What an app that sends no `api` query to the Store runs: the v1 app and older v2 builds. */
+export const EXTENSION_API_VERSION_LEGACY = 3 as const;
 export const EXTENSION_API_VERSION_VARS = 2 as const;
 /** `full-access` = uses trusted-only namespaces and runs in-realm; the Store requires an explicit trust dialog to install it. */
 export const EXTENSION_PERMISSIONS = ['network', 'clipboard', 'assets', 'project:write', 'full-access'] as const;
@@ -31,9 +38,14 @@ export const CONTRIBUTION_KINDS = [
   'palette',
   'menus',
   'status',
-  'hooks'
+  'hooks',
+  'toolbar',
+  'tools',
+  'slots'
 ] as const;
 export type ContributionKind = (typeof CONTRIBUTION_KINDS)[number];
+/** The apiVersion 4 surface API's contributions: apps that run apiVersion 3 don't know them. */
+export const SURFACE_CONTRIBUTIONS = ['toolbar', 'tools', 'slots'] as const satisfies readonly ContributionKind[];
 
 export type ExtensionAuthor = 'powermove' | 'user' | 'agent';
 export type ExtensionScope = 'builtin' | 'user' | 'project';
@@ -44,7 +56,7 @@ export interface ExtensionManifest {
   version: string; // EXTENSION_VERSION
   apiVersion: number; // must be ≤ EXTENSION_API_VERSION
   description?: string; // ≤ 400 chars
-  entry?: string; // relative path, default "index.ts"; .ts/.js/.mjs
+  entry?: string; // relative path, default "index.ts"; .ts/.js/.mjs, and .tsx from apiVersion 4
   contributes?: ContributionKind[];
   replaces?: string[]; // extension ids this one supersedes while enabled
   dependsOn?: string[]; // extension ids that must be enabled and load first
@@ -58,7 +70,14 @@ export interface ExtensionManifest {
   features?: string[];
   /** Built-in release metadata: custom extensions whose functionality is now included. */
   integrates?: string[];
+  /** How much of the app's own styling a panel takes. */
+  nativeStyle?: ExtensionNativeStyle;
 }
+
+export const EXTENSION_NATIVE_STYLES = ['full', 'tokens-only', 'none'] as const;
+export type ExtensionNativeStyle = (typeof EXTENSION_NATIVE_STYLES)[number];
+/** Nothing but white space, as the native parser reads it (Rust `char::is_whitespace`, Unicode White_Space): not JavaScript's `trim`. */
+const BLANK = /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
 
 export interface ExtensionVarDecl {
   key: string;
@@ -105,21 +124,25 @@ export function parseManifest(raw: unknown): ManifestParse {
   const id = str('id', 64, true);
   if (id === null || id === undefined || !EXTENSION_ID.test(id)) return { ok: false, error: 'invalid "id" (a-z, 0-9, -; 2–64 chars)' };
   const name = str('name', MANIFEST_LIMITS.nameChars, true);
-  if (!name) return { ok: false, error: 'invalid "name"' };
+  if (!name || BLANK.test(name)) return { ok: false, error: 'invalid "name"' };
   const version = str('version', 20, true);
   if (!version || !EXTENSION_VERSION.test(version)) return { ok: false, error: 'invalid "version" (x.y.z)' };
   const apiVersion = m.apiVersion;
   if (typeof apiVersion !== 'number' || !Number.isInteger(apiVersion) || apiVersion < 1) return { ok: false, error: 'invalid "apiVersion"' };
   if (apiVersion > EXTENSION_API_VERSION) return { ok: false, error: `apiVersion ${apiVersion} is newer than this app (${EXTENSION_API_VERSION})` };
+  const nativeStyle = m.nativeStyle;
+  if (nativeStyle !== undefined && !(EXTENSION_NATIVE_STYLES as readonly unknown[]).includes(nativeStyle)) return { ok: false, error: 'invalid "nativeStyle"' };
   const description = str('description', MANIFEST_LIMITS.descriptionChars, false);
   if (description === null) return { ok: false, error: 'invalid "description"' };
   const entry = str('entry', 200, false);
   if (entry === null) return { ok: false, error: 'invalid "entry"' };
-  if (entry !== undefined && !isSafeEntry(entry)) return { ok: false, error: 'invalid "entry" path' };
+  if (entry !== undefined && !isSafeEntry(entry, apiVersion)) return { ok: false, error: 'invalid "entry" path' };
   const contributes = m.contributes;
   if (contributes !== undefined) {
-    if (!Array.isArray(contributes) || !contributes.every((c) => (CONTRIBUTION_KINDS as readonly string[]).includes(String(c))))
+    if (!Array.isArray(contributes) || !contributes.every((c) => typeof c === 'string' && (CONTRIBUTION_KINDS as readonly string[]).includes(c)))
       return { ok: false, error: 'invalid "contributes"' };
+    const surface = contributes.find((c) => (SURFACE_CONTRIBUTIONS as readonly string[]).includes(c));
+    if (surface && apiVersion < 4) return { ok: false, error: `"contributes": "${surface}" requires apiVersion 4` };
   }
   const replaces = list('replaces');
   if (replaces === null) return { ok: false, error: 'invalid "replaces"' };
@@ -179,6 +202,7 @@ export function parseManifest(raw: unknown): ManifestParse {
   if (permissions) manifest.permissions = permissions as ExtensionPermission[];
   if (links) manifest.links = links as string[];
   if (author) manifest.author = author as ExtensionAuthor;
+  if (nativeStyle !== undefined) manifest.nativeStyle = nativeStyle as ExtensionNativeStyle;
   if (features) manifest.features = [...new Set(features)];
   if (integrates) manifest.integrates = [...new Set(integrates)];
   return { ok: true, manifest };
@@ -216,9 +240,10 @@ export function isLinkOrigin(value: unknown): value is string {
     !/^\d+$/.test(labels.at(-1)!) && !['localhost', 'local'].includes(labels.at(-1)!);
 }
 
-export function isSafeEntry(entry: string): boolean {
+/** A relative module path. TSX entries are the apiVersion 4 surface API's (the native compiler has no JSX-only path). */
+export function isSafeEntry(entry: string, apiVersion = 1): boolean {
   if (entry.includes('\\') || entry.startsWith('/') || entry.includes('..') || entry.includes('\0')) return false;
-  return /\.(ts|js|mjs)$/.test(entry);
+  return (apiVersion >= 4 ? /\.(ts|tsx|js|mjs)$/ : /\.(ts|js|mjs)$/).test(entry);
 }
 
 /* ── runtime records (main → renderer) ───────────────────── */

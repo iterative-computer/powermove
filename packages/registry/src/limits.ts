@@ -5,11 +5,17 @@ export const REGISTRY_LIMITS = {
   treeBytes: 8 * 1024 * 1024,
   /** Maximum uncompressed bytes in one blob; `file_too_large`. */
   fileBytes: 2 * 1024 * 1024,
-  /** Maximum UTF-8 bytes in one relative path; `path_too_long`. */
+  /** Maximum UTF-8 bytes in one relative path; `path_too_long`. A path must also fit a ustar header (snapshot `ustarParts`). */
   pathChars: 200,
   /** Maximum characters in a manifest's forkedFrom value; `manifest_invalid`. */
   forkedFromChars: 160,
 } as const;
+
+/**
+ * Maximum bytes of one stored loose object (the zlib form), checked when upload stores its canonical re-deflate and
+ * again when `/objects` serves it; `too_large`.
+ */
+export const STORED_OBJECT_BYTES = REGISTRY_LIMITS.fileBytes + 64 * 1024;
 
 export const UPLOAD_ENVELOPE = {
   /** Maximum parts in one upload request; `too_large` with limit `envelope`. */

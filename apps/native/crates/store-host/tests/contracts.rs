@@ -131,12 +131,14 @@ fn grant(k: &mut impl StoreKernel, p: Permission) {
     let mut next = state(k);
     let rev = next.revision;
     let publisher = next.active.as_ref().unwrap().publisher.clone();
+    let release = next.active.as_ref().unwrap().release_id.clone();
     let perms: Vec<_> = next.active.as_ref().unwrap().manifest.permissions.iter().copied().collect();
     assert!(perms.contains(&p));
     for perm in perms {
         next.permissions.entry(perm).or_insert(PermissionDecision {
             publisher: publisher.clone(),
             decision: Decision::Allow,
+            release: (perm == Permission::FullAccess).then(|| release.clone()),
         });
     }
     next.revision += 1;
@@ -185,20 +187,68 @@ fn platform_session_requires_persisted_decisions_and_rechecks_revocation() {
         session.authorize(&kernel, &policy, "unknown"),
         Err(Error::Denied)
     );
-    let mut next = state(&kernel);
-    let revision = next.revision;
-    next.revision += 1;
-    next.permissions
-        .get_mut(&Permission::ProjectWrite)
-        .unwrap()
-        .decision = Decision::Deny;
-    kernel
-        .compare_exchange(&id("sample-ext"), Some(revision), &next)
-        .unwrap();
+    let write = |kernel: &mut MemoryKernel, change: &dyn Fn(&mut ExtensionState)| {
+        let mut next = state(kernel);
+        let revision = next.revision;
+        next.revision += 1;
+        change(&mut next);
+        kernel
+            .compare_exchange(&id("sample-ext"), Some(revision), &next)
+            .unwrap();
+    };
+    // A state write that leaves the install as it was admitted keeps the
+    // session: the revision is not its identity.
+    write(&mut kernel, &|_| {});
+    session.authorize(&kernel, &policy, "edit.apply").unwrap();
+    // A Deny is read on the next call.
+    write(&mut kernel, &|next| {
+        next.permissions
+            .get_mut(&Permission::ProjectWrite)
+            .unwrap()
+            .decision = Decision::Deny;
+    });
     assert_eq!(
         session.authorize(&kernel, &policy, "edit.apply"),
-        Err(Error::Stale)
+        Err(Error::Denied)
     );
+    // Missing decisions fail closed.
+    write(&mut kernel, &|next| next.permissions.clear());
+    assert_eq!(
+        session.authorize(&kernel, &policy, "edit.apply"),
+        Err(Error::Denied)
+    );
+    assert!(matches!(
+        StoreSession::admit(&kernel, &id("sample-ext")),
+        Err(Error::Denied)
+    ));
+    // Another publisher or release is another install.
+    for change in [
+        &|next: &mut ExtensionState| {
+            next.active.as_mut().unwrap().publisher = "someone-else".into()
+        },
+        &|next: &mut ExtensionState| next.active.as_mut().unwrap().release_id = "another".into(),
+    ] as [&dyn Fn(&mut ExtensionState); 2]
+    {
+        let before = state(&kernel);
+        write(&mut kernel, change);
+        assert_eq!(
+            session.authorize(&kernel, &policy, "unknown"),
+            Err(Error::Stale)
+        );
+        write(&mut kernel, &|next| {
+            next.active = before.active.clone();
+        });
+    }
+    write(&mut kernel, &|next| {
+        next.permissions.insert(
+            Permission::ProjectWrite,
+            PermissionDecision {
+                publisher: next.active.as_ref().unwrap().publisher.clone(),
+                decision: Decision::Deny,
+                release: None,
+            },
+        );
+    });
     let denied = StoreSession::admit(&kernel, &id("sample-ext")).unwrap();
     assert!(!denied.grants.contains(&Permission::ProjectWrite));
     assert_eq!(
@@ -642,29 +692,44 @@ fn replace_publisher_switches_identity_and_clears_previous_permissions() {
     ));
 }
 #[test]
-fn local_edits_keep_running_and_remote_candidate_stays_alongside() {
-    let (mut k, _dir, mut a) = installed(&[]);
+fn other_files_running_hold_only_what_they_declare_and_full_access_is_theirs_alone() {
+    let (mut k, _dir, mut a) = installed(&[Permission::Network, Permission::Clipboard]);
+    grant(&mut k, Permission::Network);
+    let ext = id("sample-ext");
+    assert_eq!(request(&k, &ext, Permission::Clipboard).unwrap(), Admission::Granted);
+    // An earlier version restored in its place declares less: only that.
     let mut s = state(&k);
-    s.revision = 2;
-    s.active.as_mut().unwrap().local_overlay = Some("preserved-overlay-id".into());
-    k.compare_exchange(&id("sample-ext"), Some(1), &s).unwrap();
-    assert_eq!(
-        install(
-            &mut k,
-            &mut a,
-            "test-profile",
-            &verified("2.0.0", &[]),
-            Some(2)
-        )
-        .unwrap(),
-        InstallOutcome::ConflictPreserved {
-            revision: 3,
-            archive: 3
-        }
+    let mut earlier = s.active.as_ref().unwrap().manifest.clone();
+    earlier.permissions = BTreeSet::from([Permission::Network, Permission::FullAccess]);
+    s.active.as_mut().unwrap().running = Some(Running {
+        manifest: earlier,
+        graph: "restored".into(),
+    });
+    s.revision += 1;
+    k.compare_exchange(&ext, Some(s.revision - 1), &s).unwrap();
+    assert_eq!(request(&k, &ext, Permission::Clipboard).unwrap(), Admission::Denied);
+    assert_eq!(request(&k, &ext, Permission::Network).unwrap(), Admission::Granted);
+    // Full access allowed for the release isn't allowed for other files.
+    let mut s = state(&k);
+    s.permissions.insert(
+        Permission::FullAccess,
+        PermissionDecision {
+            publisher: s.active.as_ref().unwrap().publisher.clone(),
+            decision: Decision::Allow,
+            release: Some(s.active.as_ref().unwrap().release_id.clone()),
+        },
     );
+    assert!(!pm_store_host::permission::full_access(&s));
+    pm_store_host::permission::grant(&mut s, &BTreeSet::from([Permission::FullAccess]));
+    assert!(pm_store_host::permission::full_access(&s));
+    // An update installs over what ran in its place.
+    s.revision += 1;
+    k.compare_exchange(&ext, Some(s.revision - 1), &s).unwrap();
+    let rev = s.revision;
+    install(&mut k, &mut a, "test-profile", &verified("2.0.0", &[Permission::Network]), Some(rev)).unwrap();
     let s = state(&k);
-    assert_eq!(s.active.unwrap().manifest.version, "1.0.0");
-    assert_eq!(s.archives[0].reason, ArchiveReason::ConflictCandidate);
+    assert!(s.active.as_ref().unwrap().running.is_none());
+    assert!(!pm_store_host::permission::full_access(&s));
 }
 #[test]
 fn reinstall_reuses_archived_data_and_decisions() {
@@ -801,6 +866,100 @@ fn added_permission_needs_new_consent_and_removed_permission_is_inactive() {
         Admission::Prompt(_)
     ));
     assert!(state(&k).permissions.contains_key(&Permission::Assets));
+}
+
+/// The person's approvals, recorded in one write as an install records them.
+fn approve(k: &mut impl StoreKernel, approved: &BTreeSet<Permission>) {
+    let mut next = state(k);
+    let expected = next.revision;
+    pm_store_host::permission::grant(&mut next, approved);
+    next.revision += 1;
+    k.compare_exchange(&id("sample-ext"), Some(expected), &next)
+        .unwrap();
+}
+
+/// Approving what the release asks for allows it; a Deny already made
+/// stands, and full access holds for exactly the release it was allowed for.
+#[test]
+fn approvals_allow_what_the_release_asks_but_keep_a_deny_and_bind_full_access() {
+    let (mut k, _dir, _a) = installed(&[
+        Permission::Network,
+        Permission::Clipboard,
+        Permission::FullAccess,
+    ]);
+    let mut next = state(&k);
+    let publisher = next.active.as_ref().unwrap().publisher.clone();
+    next.permissions.insert(
+        Permission::Clipboard,
+        PermissionDecision {
+            publisher,
+            decision: Decision::Deny,
+            release: None,
+        },
+    );
+    next.revision += 1;
+    k.compare_exchange(&id("sample-ext"), Some(1), &next)
+        .unwrap();
+    let release = state(&k).active.unwrap().release_id;
+    approve(
+        &mut k,
+        &[Permission::Network, Permission::Clipboard, Permission::FullAccess].into(),
+    );
+    assert_eq!(
+        request(&k, &id("sample-ext"), Permission::Network).unwrap(),
+        Admission::Granted
+    );
+    assert_eq!(
+        request(&k, &id("sample-ext"), Permission::Clipboard).unwrap(),
+        Admission::Denied
+    );
+    assert_eq!(
+        request(&k, &id("sample-ext"), Permission::FullAccess).unwrap(),
+        Admission::RequiresTrustedRealm
+    );
+    assert!(full_access(&state(&k)));
+    assert_eq!(
+        state(&k).permissions[&Permission::FullAccess].release,
+        Some(release.clone())
+    );
+    // Another release of the same publisher: full access asks again.
+    let mut next = state(&k);
+    next.active.as_mut().unwrap().release_id = "another-release".into();
+    let active = next.active.clone().unwrap();
+    assert_eq!(
+        asks(Some(&next), &active.publisher, "another-release", &active.manifest),
+        [Permission::FullAccess].into()
+    );
+    assert!(!full_access(&next));
+    pm_store_host::permission::grant(&mut next, &BTreeSet::new());
+    assert!(!next.permissions.contains_key(&Permission::FullAccess));
+}
+
+/// Only what was approved is granted: a permission the release declares
+/// that the person wasn't asked about is never granted.
+#[test]
+fn approvals_grant_only_what_was_approved() {
+    let (mut k, _dir, _a) = installed(&[Permission::Network, Permission::Clipboard]);
+    let active = state(&k).active.unwrap();
+    assert_eq!(
+        asks(Some(&state(&k)), &active.publisher, &active.release_id, &active.manifest),
+        [Permission::Network, Permission::Clipboard].into()
+    );
+    approve(&mut k, &[Permission::Network, Permission::Assets].into());
+    assert_eq!(
+        request(&k, &id("sample-ext"), Permission::Network).unwrap(),
+        Admission::Granted
+    );
+    assert!(matches!(
+        request(&k, &id("sample-ext"), Permission::Clipboard).unwrap(),
+        Admission::Prompt(_)
+    ));
+    assert!(!state(&k).permissions.contains_key(&Permission::Assets));
+    // Another publisher's decisions are no decision for this one.
+    assert_eq!(
+        asks(Some(&state(&k)), "someone-else", &active.release_id, &active.manifest),
+        [Permission::Network, Permission::Clipboard].into()
+    );
 }
 
 /// Durable trait double: exercises actual state/decision serialization across
@@ -1061,4 +1220,88 @@ fn a_registry_release_is_admitted_by_its_hashes_alone() {
         admit_registry(&renamed, &archive, Limits::default()),
         Err(Error::Integrity("manifest id"))
     ));
+    // The same release from its git tree's files: no archive, same proof.
+    let tree = |extra: &[(&str, &[u8])]| -> std::collections::BTreeMap<String, Vec<u8>> {
+        [
+            ("manifest.json", &manifest[..]),
+            ("index.ts", &b"export default function(){}"[..]),
+            ("lib.ts", &b"export const a = 1;"[..]),
+            ("lib/util.ts", &b"export const b = 2;"[..]),
+        ]
+        .iter()
+        .chain(extra)
+        .map(|(p, d)| (p.to_string(), d.to_vec()))
+        .collect()
+    };
+    let record = RegistryRelease {
+        extension: id("synthetic-store"),
+        ..renamed
+    };
+    let admitted = admit_tree(&record, tree(&[]), Limits::default()).unwrap();
+    assert_eq!(admitted.statement().archive_sha256, record.tar_sha256);
+    assert_eq!(admitted.statement().files.len(), 4);
+    assert!(matches!(
+        admit_tree(&record, tree(&[("extra.ts", b"1")]), Limits::default()),
+        Err(Error::Integrity("tree hash"))
+    ));
+    assert!(admit_tree(&record, tree(&[(".hidden", b"1")]), Limits::default()).is_err());
+    assert!(
+        admit_tree(
+            &record,
+            tree(&[("node_modules/a.js", b"1")]),
+            Limits::default()
+        )
+        .is_err()
+    );
+    // Audit 6: the name rule is history's, case included, so a release file
+    // admitted here is never dropped at checkout.
+    assert!(
+        admit_tree(
+            &record,
+            tree(&[("Node_Modules/needed.ts", b"1")]),
+            Limits::default()
+        )
+        .is_err()
+    );
+    // Audit 14: a folder spelled two ways would collapse into one.
+    assert!(admit_tree(&record, tree(&[("Lib/x.ts", b"1")]), Limits::default()).is_err());
+}
+
+/// Audit 14: the signed path refuses two spellings of one file, which would
+/// be written to the same place.
+#[test]
+fn a_signed_release_with_names_that_differ_only_in_case_is_refused() {
+    let mut list = entries("1.0.0", &[]);
+    list.push(("Index.js".into(), b"export default () => 1".to_vec(), b'0'));
+    let (signed, bytes) = from_entries(&list);
+    assert!(matches!(
+        verify(&signed, &bytes, &trust(), Limits::default()),
+        Err(Error::Integrity("duplicate or unsafe path"))
+    ));
+    let (signed, bytes) = from_entries(&entries("1.0.0", &[]));
+    assert!(verify(&signed, &bytes, &trust(), Limits::default()).is_ok());
+}
+
+/// One version rule, the registry's: three numbers of up to six digits,
+/// compared as numbers (a release published as `01.0.0` is 1.0.0).
+#[test]
+fn release_versions_follow_the_registry_rule_and_compare_as_numbers() {
+    use pm_store_host::identity::{newer, release_version};
+    assert_eq!(release_version("01.0.0"), Some([1, 0, 0]));
+    assert_eq!(release_version("999999.0.1"), Some([999_999, 0, 1]));
+    for bad in [
+        "1.0",
+        "1.0.0.0",
+        "1.0.0-beta",
+        "1000000.0.0",
+        "v1.0.0",
+        "1..0",
+        "",
+    ] {
+        assert_eq!(release_version(bad), None, "{bad}");
+    }
+    assert!(newer("2.0.0", "01.0.0"));
+    assert!(newer("1.10.0", "1.9.0"));
+    assert!(!newer("1.0.0", "01.0.0"));
+    assert!(!newer("bad", "1.0.0"));
 }

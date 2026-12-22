@@ -466,6 +466,9 @@ pub struct Controller {
         Option<crate::media_import::ExtensionImport>,
     )>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Extension imports done, each answered with its asset once the media
+    /// catalog holds it (`answer_cataloged_imports`).
+    pub(crate) import_answers: Vec<(u64, String)>,
     /// Settings › Shortcuts: the row whose next key is being taken, the
     /// state revision and keymap value this window's keys follow, and the
     /// page as last built (`stamp` changes with it).
@@ -852,11 +855,11 @@ impl pm_shell::integration::Integration for Bridge {
             .owns_panel(&self.native_panel_id(id, cx))
     }
     fn panel_focused(&self, id: &str, focused: bool, cx: &mut App) {
-        if focused && id != "agent" {
-            let v = self.0.read(cx);
-            if let Some(runtime) = &v.builtins.runtime {
-                runtime.set_agent_focus(serde_json::json!({"panelId":id,"projectId":v.session.as_ref().map(|s| &s.project),"windowId":v.window_key}));
-            }
+        if focused
+            && id != "agent"
+            && let Some(runtime) = &self.0.read(cx).builtins.runtime
+        {
+            runtime.set_agent_panel(id);
         }
         if id != "timeline" {
             return;
@@ -1957,6 +1960,7 @@ impl Controller {
             close_after_save: None,
             imports: Default::default(),
             importing: None,
+            import_answers: Vec::new(),
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
@@ -2331,6 +2335,11 @@ impl Controller {
         let _span = crate::diag::span("refresh");
         let Some(session) = &self.session else {
             self.linked_sync = Default::default();
+            // A Settings window this window owns lists what the profile now
+            // says, whichever window (the Store, another project) changed it.
+            if force_panels && self.builtins.settings_chrome.is_some() {
+                self.update_builtins(cx);
+            }
             cx.notify();
             return;
         };
@@ -2578,8 +2587,16 @@ impl Controller {
         self.builtins.natives.published.replace(Some(p.clone()));
         let shape = (self.duration(), self.work_area());
         if let Some(previous) = &self.published {
+            // A project arriving (opening, or another project's publication
+            // before this one) brings its agent-made panels in built: only
+            // an edit to them while it shows plays the dot build (owner,
+            // 2026-12-20: the dither on opening a project is annoying).
+            let arriving = self.opening
+                || self.settling.is_some()
+                || previous.snapshot.doc_id != p.snapshot.doc_id;
+            let before = if arriving { &p.workspace } else { &previous.workspace };
             self.workspace_json
-                .follow(&mut self.panel_builds, &previous.workspace, &p.workspace);
+                .follow(&mut self.panel_builds, before, &p.workspace);
         }
         let selection_changed = previous
             .as_ref()

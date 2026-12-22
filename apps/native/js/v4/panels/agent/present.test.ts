@@ -8,9 +8,14 @@ import {
   breakable,
   durationLabel,
   entries,
+  foldedMessage,
   inline,
+  LATEST_STEPS,
+  latestWork,
   markdown,
+  messages,
   presentError,
+  replyText,
   keptBefore,
   modelDisplayName,
   rememberedNoteIds,
@@ -112,7 +117,7 @@ test("consecutive calls share one group; prose and questions break it", () => {
     ["Ran", "ls"],
   ]);
 });
-test("a finished turn folds its work; the running turn stays open under its timer", () => {
+test("a turn's work has one row under its message, counting while it runs and folded when it ends", () => {
   const trace = { id: "t", durationMs: 150_000, steering: false };
   const rows = [
     step("history:u", { role: "user", text: "Go" }),
@@ -132,9 +137,42 @@ test("a finished turn folds its work; the running turn stays open under its time
   ]).snapshot;
   live.runId = "run";
   live.elapsedMs = 12_000;
-  expect(
-    entries(live).map((e) => (e.kind === "working" ? e.label : e.kind)),
-  ).toEqual(["message", "Working for 12s", "message"]);
+  const [said, work, ...rest] = entries(live);
+  expect([said!.kind, rest.length]).toEqual(["message", 0]);
+  if (work!.kind !== "work") throw new Error(work!.kind);
+  // The same row, so it stands where it is when the turn ends.
+  expect(work.key).toBe(done[1]!.key);
+  expect([work.label, work.items.length, !!work.live]).toEqual(["Working for 12s", 1, true]);
+});
+test("a running turn keeps its latest steps in view, and everything said to it since", () => {
+  const items = messages(withRows([
+    step("history:u", { role: "user", text: "Go" }),
+    ...Array.from({ length: 7 }, (_, i) =>
+      step(`live:c${i}`, { id: `c${i}`, kind: "tool", toolName: "read", label: `Read ${i}`, status: "done" })),
+  ]).snapshot).slice(1);
+  const shown = latestWork(items).flatMap((part) =>
+    part.kind === "row" && part.row.kind === "tools" ? part.row.details.filter((_, i) => !part.only || part.only.has(i)) : []);
+  expect(shown).toHaveLength(LATEST_STEPS);
+  expect(latestWork([])).toEqual([]);
+});
+test("Copy takes the reply's words, never its work, an error or what the person said", () => {
+  const trace = { id: "t", durationMs: 1_000, steering: false };
+  const list = entries(withRows([
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "bash", label: "Run", status: "done" }, trace),
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Done." }, trace),
+  ]).snapshot);
+  expect(replyText(list)).toBe("Done.");
+  expect(replyText(list.slice(0, 2))).toBe("");
+});
+test("only a long message folds, to whole lines", () => {
+  expect(foldedMessage("Make it blue")).toBeNull();
+  expect(foldedMessage(Array.from({ length: 12 }, () => "line").join("\n"))).toBeNull();
+  const long = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n");
+  expect(foldedMessage(long)!.split("\n")).toEqual(Array.from({ length: 8 }, (_, i) => `line ${i}`));
+  const paragraph = foldedMessage("word ".repeat(300))!;
+  expect(paragraph.length).toBeLessThanOrEqual(8 * 44);
+  expect(paragraph).toEndWith("word");
 });
 test("a steer stays in the same turn and reads Steering until the agent answers it", () => {
   const prompt = step("history:u", { role: "user", text: "Go" });
@@ -147,17 +185,19 @@ test("a steer stays in the same turn and reads Steering until the agent answers 
     return entries(snap);
   };
   const flags = (list: ReturnType<typeof entries>) =>
-    list.map((e) =>
-      e.kind === "message" ? (e.pending ? "pending" : "message") : e.kind,
+    list.flatMap((e) =>
+      e.kind === "work" && e.live
+        ? ["work", ...e.items.map((m) => (e.live!.unanswered.has(m.key) ? "pending" : "message"))]
+        : [e.kind],
     );
   // One steer: no second prompt, the timer keeps the run's own elapsed time.
   const one = run([prompt, steer("s1", "no, do it at 15:26")]);
-  expect(flags(one)).toEqual(["message", "working", "pending"]);
-  expect(one[1]!.kind === "working" && one[1]!.label).toBe("Working for 13s");
+  expect(flags(one)).toEqual(["message", "work", "pending"]);
+  expect(one[1]!.kind === "work" && one[1]!.label).toBe("Working for 13s");
   // Rapid double steer: both wait for the agent.
   expect(flags(run([prompt, steer("s1", "a"), steer("s2", "b")]))).toEqual([
     "message",
-    "working",
+    "work",
     "pending",
     "pending",
   ]);
@@ -170,7 +210,7 @@ test("a steer stays in the same turn and reads Steering until the agent answers 
         step("live:t", { id: "t", kind: "tool", status: "running" }),
       ]),
     ),
-  ).toEqual(["message", "working", "message", "message"]);
+  ).toEqual(["message", "work", "message", "message"]);
   // A finished run never shows it.
   const idle = withRows([prompt, steer("s1", "a")]).snapshot;
   expect(entries(idle).some((e) => e.kind === "message" && e.pending)).toBe(

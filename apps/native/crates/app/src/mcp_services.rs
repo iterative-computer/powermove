@@ -215,27 +215,31 @@ pub(crate) fn connect_engine_with_executable(
     automation.media_registry = Some(jobs.clone());
     automation.threads = Some(jobs.clone());
     automation.engine = Some(jobs.clone());
+    // Before any window scans: Store installs and fork updates a crash cut
+    // off are finished or undone, full access saved before it was tied to a
+    // publisher is tied to the one installed now, and the shipped app's Store
+    // installs get the Store record they need to update.
+    {
+        let profile = &tools.host.profile;
+        let history = pm_ext_history::History::new(profile);
+        if let Ok(held) = history.lock() {
+            for id in
+                pm_compat_runner::ext_write::recover(&history, &held, Some(&tools.host.kernel), None)
+            {
+                eprintln!("powermove: a change to extension {id} needs recovery; it is kept and tried again next launch");
+            }
+        }
+        pm_compat_runner::provenance::migrate(profile);
+        pm_compat_runner::store_install::claim_legacy_installs(
+            &tools.host.kernel,
+            profile,
+            "native",
+        );
+    }
     let extensions = crate::extension_authoring::AppExtensions::new(tools.host.profile.clone());
-    // Before any window scans: finish or undo a promotion a crash interrupted.
+    // Then finish or undo a promotion a crash interrupted.
     if let Err(error) = pm_mcp::extensions::recover_all(&extensions) {
         eprintln!("Extension change recovery failed: {error}");
-    }
-    // Forks of built-in panels follow the shipped built-ins quietly: only a
-    // launch after an update that changed one does any work, and only a clean
-    // merge that builds replaces the fork (no prompt either way).
-    {
-        let profile = tools.host.profile.clone();
-        std::thread::spawn(move || {
-            let extensions = crate::extension_authoring::AppExtensions::new(profile);
-            match pm_mcp::extensions::follow_shipped(&extensions) {
-                Ok(outcomes) => {
-                    for outcome in outcomes {
-                        eprintln!("Fork follows the shipped built-in: {outcome}");
-                    }
-                }
-                Err(error) => eprintln!("Following the shipped built-ins failed: {error}"),
-            }
-        });
     }
     // Then every extension's history: first versions, then the person's saves.
     crate::extension_history::start(tools.host.profile.clone());
@@ -360,13 +364,18 @@ impl pm_mcp::store::StoreRead for StoreHttp {
         if !request.path.starts_with("/v1/store/")
             || request.path.contains(['?', '#'])
             || url.origin() != origin.origin()
-            || request.max_bytes > pm_mcp::store::JSON_LIMIT
+            || request.max_bytes
+                > if request.path.ends_with("/objects") {
+                    pm_mcp::store::OBJECTS_LIMIT
+                } else {
+                    pm_mcp::store::JSON_LIMIT
+                }
         {
             return Err(Error::invalid("Invalid native Store read request"));
         }
-        if !request.query.is_empty() {
-            url.query_pairs_mut().extend_pairs(request.query);
-        }
+        url.query_pairs_mut()
+            .extend_pairs(request.query)
+            .append_pair("api", &pm_services::store::EXTENSION_API.to_string());
         // Never leaves the Store's origin, even by redirect. Transport errors
         // can carry hosts and system detail: none crosses MCP.
         let response = pm_compat_runner::net::get_within(
@@ -994,11 +1003,11 @@ impl EngineJobs {
                 .get_mut(&published.snapshot.doc_id)
                 .ok_or_else(|| anyhow::anyhow!("Extension project closed"))?;
             if entry.v4.is_none() && !wanted.is_empty() {
-                entry.v4 = Some(Arc::new(pm_builtins::Builtins::new(
-                    self.kernel.clone(),
-                    &published.project,
-                    || {},
-                )?));
+                let runtime =
+                    pm_builtins::Builtins::new(self.kernel.clone(), &published.project, || {})?;
+                runtime.confine_store(host.store_admission());
+                runtime.set_fetch(crate::ext_capabilities::web_fetch);
+                entry.v4 = Some(Arc::new(runtime));
             }
             let runtime = entry.v4.clone();
             let gone: Vec<_> = entry

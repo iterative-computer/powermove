@@ -750,20 +750,25 @@ impl Http {
             .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "support_ticket"))
     }
     /// Remember Installs: what the Store installed or removed on this Mac.
-    pub fn record_install(&mut self, repo: &str, release: Option<&str>) -> pm_services::Result<()> {
-        match release {
-            Some(release) => self
-                .call(
-                    "POST",
-                    "/v1/installs",
-                    Some(json!({"repoId":repo,"releaseId":release})),
-                    true,
-                )
-                .map(drop),
-            None => self
-                .call("DELETE", &format!("/v1/installs/{repo}"), None, true)
-                .map(drop),
-        }
+    /// Reports an install (`release`) or uninstall of listing `repo`, held to
+    /// this app's API as the Store holds it; the listing's install count as
+    /// the Store answers with it.
+    pub fn record_install(
+        &mut self,
+        repo: &str,
+        release: Option<&str>,
+    ) -> pm_services::Result<Option<u64>> {
+        let api = pm_services::store::EXTENSION_API;
+        let reply = match release {
+            Some(release) => self.call(
+                "POST",
+                &format!("/v1/installs?api={api}"),
+                Some(json!({"repoId":repo,"releaseId":release})),
+                true,
+            ),
+            None => self.call("DELETE", &format!("/v1/installs/{repo}?api={api}"), None, true),
+        }?;
+        Ok(reply["installCount"].as_u64())
     }
 }
 impl CloudHost for Http {
@@ -960,6 +965,19 @@ pub fn init(profile: PathBuf, cx: &mut App) {
         cx,
     );
 }
+/// The account's client for publishing to the Store: a local development
+/// stack's session (`PM_CLOUD_SESSION`) in memory, as the account service
+/// has it, otherwise the Keychain's.
+pub(crate) fn account_http(profile: &Path) -> Http {
+    let origin = store_install::origin();
+    let vault: Box<dyn Vault> = match local_session(origin) {
+        Some(sealed) => Box::new(Memory(Some(sealed))),
+        // A test never reads the login Keychain: signed out.
+        None if cfg!(test) => Box::new(Memory(None)),
+        None => Box::new(Keychain::for_app(profile)),
+    };
+    Http::new(origin, vault, profile.to_owned())
+}
 /// `init` on the host `host` makes (on the worker) for `origin`.
 pub(crate) fn init_with(
     profile: PathBuf,
@@ -1004,7 +1022,37 @@ pub(crate) fn init_with(
     })
     .detach();
     // Whether a session is stored, and who it is, off the main thread.
-    if let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| {
+    read_account(cx);
+    // A stored session whose account couldn't be read (offline, the
+    // registry down) on a Mac with none cached: read again until it is, so
+    // no surface says Sign In while the session is there.
+    cx.spawn(async move |cx| {
+        let mut wait_for = ACCOUNT_RETRY;
+        loop {
+            cx.background_executor().timer(wait_for).await;
+            match cx.update(|cx| account_unknown(cx)) {
+                Some(true) => {
+                    cx.update(read_account);
+                    wait_for = (wait_for * 2).min(ACCOUNT_RETRY * 8);
+                }
+                Some(false) => wait_for = ACCOUNT_RETRY,
+                None => return,
+            }
+        }
+    })
+    .detach();
+}
+/// How soon an account that couldn't be read is read again (doubling, to
+/// eight times this).
+const ACCOUNT_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+/// Signed in with an account not yet read: `None` before the first check.
+fn account_unknown(cx: &App) -> Option<bool> {
+    let cloud = cx.try_global::<Cloud>()?;
+    Some(cloud.checked && cloud.signed_in && cloud.account.is_none() && !cloud.busy)
+}
+/// Reads whether a session is stored, and who it is, on the worker.
+fn read_account(cx: &mut App) {
+    let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| {
         let account = if host.signed_in() {
             host.refresh_account()
         } else {
@@ -1012,30 +1060,31 @@ pub(crate) fn init_with(
         };
         // Read after the refresh: a session the registry refused is gone.
         Ok((host.signed_in(), account))
-    }) {
-        cx.spawn(async move |cx| {
-            let Some((signed, account)) = wait(pending, cx).await else {
-                return;
-            };
-            cx.update(|cx| {
-                let cloud = cx.global_mut::<Cloud>();
-                cloud.signed_in = signed;
-                cloud.checked = true;
-                // Offline: the cached account stays for display.
-                if let Ok(account) = account {
-                    cloud.account = account.or(cloud.account.take().filter(|_| signed));
-                }
-                if !signed {
-                    cloud.account = None;
-                }
-                changed(cx);
-                if signed {
-                    refresh_billing(cx);
-                }
-            });
-        })
-        .detach();
-    }
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let Some((signed, account)) = wait(pending, cx).await else {
+            return;
+        };
+        cx.update(|cx| {
+            let cloud = cx.global_mut::<Cloud>();
+            cloud.signed_in = signed;
+            cloud.checked = true;
+            // Offline: the cached account stays for display.
+            if let Ok(account) = account {
+                cloud.account = account.or(cloud.account.take().filter(|_| signed));
+            }
+            if !signed {
+                cloud.account = None;
+            }
+            changed(cx);
+            if signed {
+                refresh_billing(cx);
+            }
+        });
+    })
+    .detach();
 }
 /// Powermove refused the stored session (already forgotten on the worker):
 /// signed out on every surface, with the quiet notice in Settings ›
@@ -2100,7 +2149,9 @@ fn follow_activation(cx: &mut App) {
                     .billing
                     .read_at
                     .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
-                if cloud.billing.waiting.is_some() || stale {
+                if account_unknown(cx) == Some(true) {
+                    read_account(cx);
+                } else if cloud.billing.waiting.is_some() || stale {
                     refresh_billing(cx);
                 }
             });
@@ -2197,16 +2248,47 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
 }
 /// A Store install or uninstall on an account that remembers installs (v1
 /// `addInstall`/`deleteInstall`). Worker threads only; quiet on failure.
-pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) {
-    let mut http = Http::new(
-        store_install::origin(),
-        Box::new(Keychain::for_app(profile)),
-        profile.to_owned(),
-    );
-    let remember = cached(profile, store_install::origin()).is_some_and(|a| a.remember_installs);
-    if remember && http.signed_in() {
-        let _ = http.record_install(repo, release);
+/// Signed in as the account service is (`account_http`). The listing's
+/// install count once the Store has it.
+pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) -> Option<u64> {
+    let mut http = account_http(profile);
+    if !remembers_installs(profile, store_install::origin()) || !http.signed_in() {
+        return None;
     }
+    http.record_install(repo, release).ok().flatten()
+}
+/// Installs are remembered (and counted) unless the person said no: the
+/// registry applies their choice too, so an account this Mac hasn't read
+/// yet still counts.
+fn remembers_installs(profile: &Path, origin: &str) -> bool {
+    cached(profile, origin).is_none_or(|a| a.remember_installs)
+}
+
+#[cfg(test)]
+#[test]
+fn an_install_counts_unless_the_person_said_no() {
+    let profile = tempfile::tempdir().unwrap();
+    let origin = "https://store.example";
+    // Not read on this Mac yet: counted (the registry applies the choice).
+    assert!(remembers_installs(profile.path(), origin));
+    std::fs::create_dir_all(profile.path().join("cloud")).unwrap();
+    let write = |remember: bool| {
+        let account = Account {
+            email: "person@example.com".into(),
+            handle: None,
+            image: None,
+            remember_installs: remember,
+        };
+        std::fs::write(
+            profile.path().join("cloud/account.json"),
+            serde_json::to_vec(&json!({"origin":origin,"account":account})).unwrap(),
+        )
+        .unwrap();
+    };
+    write(false);
+    assert!(!remembers_installs(profile.path(), origin));
+    write(true);
+    assert!(remembers_installs(profile.path(), origin));
 }
 
 #[cfg(test)]

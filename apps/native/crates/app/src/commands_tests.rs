@@ -435,32 +435,32 @@ fn layer_keys_step_the_playhead_and_reveal_keys_show_properties(cx: &mut TestApp
 /// J and K, stopped: the shuttle declines and the keys walk every stop in
 /// the timeline (the shipped `timelineEventTimes`), not only layer ends.
 #[gpui::test]
-fn j_and_k_stop_on_keyframes_markers_and_the_work_area(cx: &mut TestAppContext) {
+fn j_and_k_stop_on_keyframes_and_the_work_area(cx: &mut TestAppContext) {
     let project = r##"{"id":"integration","name":"Stops","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"work":[1,6],"markers":[{"id":"m1","t":4}],"layers":[{"id":"l0","type":"shape","name":"Box","from":0.5,"dur":8,"on":true,"p":{"opacity":{"v":100,"kf":[{"i":"k1","t":1.5,"v":0},{"i":"k2","t":2.5,"v":100}]},"x":{"v":10,"kf":[]},"y":{"v":20,"kf":[]},"sx":{"v":100,"kf":[]},"sy":{"v":100,"kf":[]},"r":{"v":0,"kf":[]}},"d":{"w":100,"h":100},"fx":[]}]}"##;
     let mut s = stage_project(cx, project.into());
     assert_eq!(dispatch("k").0, "nextVisibleEvent");
     assert_eq!(dispatch("j").0, "prevVisibleEvent");
     let mut stops = vec![];
-    for _ in 0..8 {
+    for _ in 0..7 {
         press(&mut s, cx, "k");
         stops.push(*s.recorder.time.borrow());
     }
-    // Layer in, work-area start, a key (layer time 1.5 s), a key, the
-    // marker, the work area's end, layer out, the composition's end.
-    assert_eq!(stops, [0.5, 1., 2., 3., 4., 6., 8.5, 10.]);
+    // Skip the legacy marker at 4 s in both directions.
+    // Layer in, work start, two keys, work end, layer out, composition end.
+    assert_eq!(stops, [0.5, 1., 2., 3., 6., 8.5, 10.]);
     // K at the last stop stays; J walks them back to the start.
     press(&mut s, cx, "k");
     assert_eq!(*s.recorder.time.borrow(), 10.);
     let mut back = vec![];
-    for _ in 0..8 {
+    for _ in 0..7 {
         press(&mut s, cx, "j");
         back.push(*s.recorder.time.borrow());
     }
-    assert_eq!(back, [8.5, 6., 4., 3., 2., 1., 0.5, 0.]);
+    assert_eq!(back, [8.5, 6., 3., 2., 1., 0.5, 0.]);
 }
 /// The shipped palette's Next/Previous Edge and Next/Previous Selected
 /// Event: edges are the composition's ends, layer ends and keyframes (no
-/// work area, no markers); selected events are the selected layers' own.
+/// work area); selected events are the selected layers' own.
 #[gpui::test]
 fn edge_and_selected_event_commands_step_the_playhead(cx: &mut TestAppContext) {
     let project = r##"{"id":"integration","name":"Stops","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"work":[1,6],"markers":[{"id":"m1","t":4}],"layers":[{"id":"l0","type":"shape","name":"Box","from":0.5,"dur":8,"on":true,"p":{"opacity":{"v":100,"kf":[{"i":"k1","t":1.5,"v":0},{"i":"k2","t":2.5,"v":100}]},"x":{"v":10,"kf":[]},"y":{"v":20,"kf":[]},"sx":{"v":100,"kf":[]},"sy":{"v":100,"kf":[]},"r":{"v":0,"kf":[]}},"d":{"w":100,"h":100},"fx":[]},{"id":"l1","type":"shape","name":"Bar","from":3.5,"dur":2,"on":true,"p":{"opacity":{"v":100,"kf":[]},"x":{"v":10,"kf":[]},"y":{"v":20,"kf":[]},"sx":{"v":100,"kf":[]},"sy":{"v":100,"kf":[]},"r":{"v":0,"kf":[]}},"d":{"w":100,"h":100},"fx":[]}]}"##;
@@ -635,41 +635,13 @@ fn a_property_key_chord_falls_through_to_its_other_meaning() {
     }
     assert_eq!(offered, ["timeline.keyProperty:s", "toggleAudioSkimming"]);
 }
-/// The timeline's own keys: a marker at the playhead, the time scale, the
+/// The timeline's own keys: the time scale, the
 /// work area back to the whole composition, and the menu toggles.
 #[gpui::test]
-fn timeline_keys_add_a_marker_zoom_and_fit_and_the_menu_toggles_report_their_state(
+fn timeline_keys_zoom_and_fit_and_the_menu_toggles_report_their_state(
     cx: &mut TestAppContext,
 ) {
     let mut s = stage(cx, 2);
-    let markers = |s: &Stage| -> Vec<f64> {
-        let p = published(&s.rig.kernel);
-        let root = p.snapshot.root().unwrap();
-        let open = pm_kernel::model::open_comp_id(root);
-        let composition = pm_kernel::model::comp_node(root, open.as_deref())
-            .unwrap()
-            .to_value();
-        composition
-            .get("markers")
-            .and_then(Value::as_array)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|m| m.get("t").and_then(Value::as_f64))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    // The numeric keypad's * (After Effects), Shift-8 and Control-8.
-    for chord in ["*", "shift+8", "ctrl+8"] {
-        assert_eq!(dispatch(chord).0, "timeline.addMarker", "{chord}");
-    }
-    *s.recorder.time.borrow_mut() = 2.;
-    press(&mut s, cx, "*");
-    assert_eq!(markers(&s), [2.]);
-    press(&mut s, cx, "*");
-    assert_eq!(markers(&s), [2.], "one marker a frame");
-    undo(&mut s, cx);
-    assert!(markers(&s).is_empty());
     // = and - zoom the time scale (After Effects); \ fits the composition.
     let pps = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.pps());
     press(&mut s, cx, "\\");
@@ -710,7 +682,6 @@ fn timeline_keys_add_a_marker_zoom_and_fit_and_the_menu_toggles_report_their_sta
             .chord
             .clone()
     };
-    assert_eq!(row("Timeline", "timeline.addMarker"), "*");
     assert_eq!(row("Timeline", "timeline.zoomIn"), "=");
     assert_eq!(row("Timeline", "timeline.zoomOut"), "-");
     assert_eq!(row("Timeline", "timeline.fit"), "\\");

@@ -264,8 +264,6 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
                         "duplicate_composition" => "Duplicate composition".into(),
                         "add_captions" => "Add captions".into(),
                         "edit_captions" => "Edit captions".into(),
-                        "add_marker" => "Add marker".into(),
-                        "remove_marker" => "Remove marker".into(),
                         "group_layers" => "Group layers".into(),
                         "ungroup_layers" => "Ungroup layers".into(),
                         "reorder_layer" => "Reorder layer".into(),

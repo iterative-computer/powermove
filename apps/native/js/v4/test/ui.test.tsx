@@ -196,3 +196,19 @@ test("a field takes the label of either kind of row", async () => {
     expect(nodes.find((n) => n.props.id === labelledBy)?.type).toBe("text");
   }
 });
+test("a section opens with a quiet heading, its action trailing on the heading's row", async () => {
+  const { root } = recorder();
+  await root.render(
+    <UI.Section title="Network" action={<button label="Check">Check</button>}>
+      <text>Body</text>
+    </UI.Section>,
+  );
+  const nodes = [...root.host.nodes.values()];
+  const heading = nodes.find((n) => n.props.role === "heading");
+  expect(heading?.props.style).toMatchObject({
+    color: { token: "colors.secondary" },
+    fontSize: { token: "typography.label" },
+  });
+  const section = nodes.find((n) => n.props.control === "section");
+  expect(section?.props.style).toMatchObject({ flexDirection: "column" });
+});

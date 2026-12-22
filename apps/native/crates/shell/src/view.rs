@@ -210,6 +210,11 @@ pub struct Editor {
     /// last one: the record shown belongs to that one, so it is never
     /// written as this project's workspace (PM-454).
     binding: bool,
+    /// Until when UI changes apply without re-inking: a project opening
+    /// (or a window restoring one) brings its workspace, interface and
+    /// control styles in over a moment, and none of that is an edit to
+    /// show (owner, 2026-12-20: the dot-matrix on open is annoying).
+    ink_quiet_until: Option<std::time::Instant>,
     /// The status last passed to the app's status line.
     noted: String,
     project: String,
@@ -397,6 +402,7 @@ impl Editor {
             preferred_for: None,
             outbox: vec![],
             binding: false,
+            ink_quiet_until: None,
             noted: String::new(),
             project,
             split_focus: None,
@@ -896,6 +902,7 @@ impl Editor {
         self.project = state.project.clone();
         self.preferred = Some(state.workspace.clone());
         self.preferred_for = Some(state.project.clone()).filter(|p| !p.is_empty());
+        self.quiet_ink_for_open();
         self.show_record(self.workspaces.active(self.preferred.as_deref()));
     }
     pub fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1014,6 +1021,15 @@ impl Editor {
             && self.host.is_some()
             && !self.tokens.accessibility.reduce_motion
             && std::env::var_os("PM_UI_INK_OFF").is_none()
+            && !self.binding
+            && self
+                .ink_quiet_until
+                .is_none_or(|until| std::time::Instant::now() >= until)
+    }
+    /// A project is coming in: what it brings shows at once, never re-inked.
+    fn quiet_ink_for_open(&mut self) {
+        const OPENING: std::time::Duration = std::time::Duration::from_secs(4);
+        self.ink_quiet_until = Some(std::time::Instant::now() + OPENING);
     }
 
     /// Applies an [`EditorControlPlane`] to this live editor window. The
@@ -1367,6 +1383,7 @@ impl Editor {
         // edited layout a new tab showed before it (PM-454).
         self.seen = None;
         self.binding = true;
+        self.quiet_ink_for_open();
         self.pending.clear();
         self.outbox
             .retain(|w| !matches!(w, workspace::Write::Active { .. }));
@@ -3935,11 +3952,6 @@ fn measure_tab_text(text: &str, size: f32, weight: FontWeight, window: &Window) 
         .shape_line(text.to_string().into(), px(size), &[run]);
     f32::from(line.width).ceil()
 }
-// The docked trigger has a label, a chevron and two insets. Round up for the
-// native text layout.
-fn agent_header_width(label: f32, m: &pm_design::Metrics) -> f32 {
-    label.ceil() + m.symbol_inline + 4. * m.pill_inset
-}
 
 /// Room for a header's tabs: its width less the tools, the ⌄ menu when the
 /// tabs overflow, and the restore button of a maximised panel.
@@ -5895,15 +5907,7 @@ impl Editor {
                         .get(&id)
                         .copied()
                         .unwrap_or_else(|| {
-                            if id == "agent" {
-                                let label = measure_tab_text(
-                                    "Threads",
-                                    t.typography.body,
-                                    FontWeight::NORMAL,
-                                    w,
-                                );
-                                agent_header_width(label, &m)
-                            } else if id == "assets" {
+                            if id == "assets" {
                                 // Two view segments, Search, Add, and the header insets.
                                 4. * m.hit + 2. * (m.inset + m.pill_inset)
                             } else {

@@ -26,7 +26,6 @@
 //! | [`Command::Mask`] | [`masks`] | masks and vector paths (pen tool results) |
 //! | [`Command::Text`] | [`text`] | in-place text, paragraph boxes, split text, animators and styles |
 //! | [`Command::Content`] | [`content`] | `set_content` |
-//! | [`Command::Marker`] | [`markers`] | `add_marker`, `remove_marker`, move/rename |
 //! | [`Command::Caption`] | [`captions`] | `add_captions`, `edit_captions` |
 //! | [`Command::Scene3d`] | [`scene3d`] | Studio 3D scene data |
 //! | [`Command::Media`] | [`media`] | replace source, project assets and folders |
@@ -46,7 +45,7 @@
 //!
 //! # Conventions
 //!
-//! * Layers, keyframes, effects, masks and markers are addressed by **id**.
+//! * Layers, keyframes, effects and masks are addressed by **id**.
 //! * Times are composition seconds unless a field says otherwise. Commands
 //!   that depend on the playhead take it as `time` (the core has no
 //!   playhead; the UI owns it).
@@ -99,7 +98,6 @@ pub mod groups;
 pub mod keyframes;
 pub mod layers;
 pub mod library;
-pub mod markers;
 pub mod masks;
 pub mod media;
 pub mod properties;
@@ -121,7 +119,6 @@ pub use groups::GroupCommand;
 pub use keyframes::KeyframeCommand;
 pub use layers::LayerCommand;
 pub use library::LibraryCommand;
-pub use markers::MarkerCommand;
 pub use masks::MaskCommand;
 pub use media::MediaCommand;
 pub use pro_edit::ProEditCommand;
@@ -239,7 +236,6 @@ pub enum Command {
     Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
-    Marker(MarkerCommand),
     Caption(CaptionCommand),
     Scene3d(Scene3dCommand),
     Media(MediaCommand),
@@ -272,7 +268,6 @@ from_domain!(
     Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
-    Marker(MarkerCommand),
     Caption(CaptionCommand),
     Scene3d(Scene3dCommand),
     Media(MediaCommand),
@@ -302,7 +297,6 @@ impl Command {
             Command::Vector(c) => c.label(),
             Command::Text(c) => c.label(),
             Command::Content(c) => c.label(),
-            Command::Marker(c) => c.label(),
             Command::Caption(c) => c.label(),
             Command::Scene3d(c) => c.label(),
             Command::Media(c) => c.label(),
@@ -364,7 +358,6 @@ impl Command {
             Command::Vector(c) => c.plan(&mut cx)?,
             Command::Text(c) => c.plan(&mut cx)?,
             Command::Content(c) => c.plan(&mut cx)?,
-            Command::Marker(c) => c.plan(&mut cx)?,
             Command::Caption(c) => c.plan(&mut cx)?,
             Command::Scene3d(c) => c.plan(&mut cx)?,
             Command::Media(c) => c.plan(&mut cx)?,
@@ -451,13 +444,6 @@ mod undo_roundtrip {
                 group_id: "g".into(),
                 name: None,
                 time: 0.0,
-            }
-            .into(),
-            MarkerCommand::Add {
-                comp: None,
-                id: "m".into(),
-                time: 2.0,
-                name: None,
             }
             .into(),
             CompCommand::Create {

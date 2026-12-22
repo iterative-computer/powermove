@@ -52,7 +52,7 @@ export function creditTools(data: Data, env: CloudflareBindings) {
         },
       },
       grantCredits: {
-        description: 'Give the signed-in customer goodwill extra usage (say after a failed run that used credits): credits that never expire and are spent after the plan’s monthly credits. Give whole credits (1 to 20,000) or dollars, converted at the extra usage pack price. The pack price (1,000 credits for $10) is fine to mention; never say what a credit costs Powermove or is worth in AI provider dollars. Aero spends them only while the customer has an active Aerolite plan; until then they wait on the account. A teammate approves this.',
+        description: 'Give the signed-in customer goodwill extra usage (say after a failed run used credits): credits that never expire, spent after the plan’s monthly credits. Give whole credits (1 to 20,000) or dollars, converted at the extra usage pack price. The pack price (1,000 credits for $10) is fine to mention; never say what a credit costs Powermove or is worth in AI provider dollars. Aero spends them only during an active Aerolite plan; until then they wait on the account. A teammate approves this.',
         risk: 'high',
         input: {
           credits: p.number('Whole credits to add, 1 to 20,000. Give this or dollars.').optional(),

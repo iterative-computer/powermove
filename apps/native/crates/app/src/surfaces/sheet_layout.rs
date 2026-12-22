@@ -342,6 +342,15 @@ pub mod native {
         /// nothing that rewrites what is typed (quotes, dashes, spelling).
         /// The card is the well: its text starts on the sheet's text column.
         pub fn editor(&mut self, id: &str, label: &str, value: &str, lines: usize) {
+            self.text_view(id, label, value, lines, true);
+        }
+        /// Several lines of prose under its title, on the sheet's width:
+        /// the system face, with spelling checked as any text field's is.
+        pub fn prose(&mut self, id: &str, label: &str, value: &str, lines: usize) {
+            self.heading(label);
+            self.text_view(id, label, value, lines, false);
+        }
+        fn text_view(&mut self, id: &str, label: &str, value: &str, lines: usize, code: bool) {
             let t = &self.tokens;
             let scroll = NSTextView::scrollableTextView(self.mtm);
             scroll.setDrawsBackground(false);
@@ -357,21 +366,28 @@ pub mod native {
             };
             view.setFocusRingType(NSFocusRingType::None);
             let size = f64::from(t.typography.body);
-            let font =
-                NSFont::monospacedSystemFontOfSize_weight(size, unsafe { NSFontWeightRegular });
+            let font = if code {
+                NSFont::monospacedSystemFontOfSize_weight(size, unsafe { NSFontWeightRegular })
+            } else {
+                NSFont::systemFontOfSize(size)
+            };
             view.setFont(Some(&font));
             view.setTextColor(Some(&colour(t.colors.text)));
             view.setInsertionPointColor(Some(&colour(t.colors.text)));
             view.setDrawsBackground(false);
             view.setRichText(false);
             view.setAllowsUndo(true);
-            view.setContinuousSpellCheckingEnabled(false);
-            view.setGrammarCheckingEnabled(false);
-            view.setAutomaticSpellingCorrectionEnabled(false);
-            view.setAutomaticQuoteSubstitutionEnabled(false);
-            view.setAutomaticDashSubstitutionEnabled(false);
-            view.setAutomaticTextReplacementEnabled(false);
-            view.setAutomaticTextCompletionEnabled(false);
+            if code {
+                view.setContinuousSpellCheckingEnabled(false);
+                view.setGrammarCheckingEnabled(false);
+                view.setAutomaticSpellingCorrectionEnabled(false);
+                view.setAutomaticQuoteSubstitutionEnabled(false);
+                view.setAutomaticDashSubstitutionEnabled(false);
+                view.setAutomaticTextReplacementEnabled(false);
+                view.setAutomaticTextCompletionEnabled(false);
+            } else {
+                view.setContinuousSpellCheckingEnabled(true);
+            }
             let line = (size * f64::from(t.typography.dense_leading)).ceil();
             let above = f64::from(t.space.md);
             // The view sets its text a line-fragment padding inside its inset.

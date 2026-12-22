@@ -1,9 +1,6 @@
 //! Launch context is bounded data, never additional authority.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
-pub const CATALOG_CHARS: usize = 72_000;
-pub const INDEX_CHARS: usize = 18_000;
 fn size(v: &Value) -> usize {
     v.to_string().encode_utf16().count()
 }
@@ -15,50 +12,6 @@ fn clip_utf16(text: &str, limit: usize) -> String {
             units <= limit
         })
         .collect()
-}
-/// Keep whole JSON records; selected first, mentioned next, then stack order.
-pub fn catalog(composition: Value, layers: &[Value], request: &str, selected: &[String]) -> Value {
-    let composition = if size(&composition) <= 4096 {
-        composition
-    } else {
-        json!({"note":"Composition metadata omitted; read pm.project.state()"})
-    };
-    let mut result = json!({"composition":composition,"layers":[],"layerIndex":[],"totalLayers":layers.len(),"truncated":false});
-    let mut order: Vec<_> = layers.iter().enumerate().collect();
-    let selected: HashSet<_> = selected.iter().map(String::as_str).collect();
-    let brief = request.to_lowercase();
-    order.sort_by_cached_key(|(i, l)| {
-        let chosen = l["id"].as_str().is_some_and(|id| selected.contains(id));
-        let name = l["name"].as_str().unwrap_or("").trim().to_lowercase();
-        (
-            !chosen,
-            !(name.encode_utf16().count() >= 3 && brief.contains(&name)),
-            *i,
-        )
-    });
-    for l in layers {
-        let entry = json!({"id":l["id"],"name":clip_utf16(l["name"].as_str().unwrap_or(""), 160),"type":l["type"],"group":l["group"],"parent":l["parent"]});
-        result["layerIndex"].as_array_mut().unwrap().push(entry);
-        if size(&result["layerIndex"]) > INDEX_CHARS || size(&result) > CATALOG_CHARS - 1024 {
-            result["layerIndex"].as_array_mut().unwrap().pop();
-            break;
-        }
-    }
-    for (_, l) in order {
-        result["layers"].as_array_mut().unwrap().push(l.clone());
-        if size(&result) > CATALOG_CHARS - 1024 {
-            result["layers"].as_array_mut().unwrap().pop();
-        }
-    }
-    let included = result["layers"].as_array().unwrap().len();
-    let indexed = result["layerIndex"].as_array().unwrap().len();
-    result["includedLayers"] = json!(included);
-    result["indexedLayers"] = json!(indexed);
-    result["truncated"] = json!(included < layers.len() || indexed < layers.len());
-    result["note"] = json!(
-        "Included layers are editable source. Omitted layers are not missing capabilities. Read pm.project.state(), pm.layers.list(), and pm.layers.get(id) (following nextLayerOffset or filtering layers by name/type) before editing omitted layers. Preserve locked layers and unrelated hand edits. Never lock a layer (locked:true) unless the user asked you to; a locked layer cannot be dragged or trimmed and the user may not notice why."
-    );
-    result
 }
 fn brief(request: &str) -> &str {
     RequestSections::of(request).brief
@@ -99,51 +52,6 @@ pub fn creative(request: &str) -> bool {
         ]
         .contains(&w)
     })
-}
-/// Routine transforms/removals need before-frames too; creative guidance keeps
-/// v1's narrower task profile independently of this observation decision.
-pub fn visual_edit(request: &str) -> bool {
-    if creative(request) {
-        return true;
-    }
-    brief(request)
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| {
-            [
-                "add",
-                "insert",
-                "move",
-                "resize",
-                "rotate",
-                "scale",
-                "delete",
-                "remove",
-                "replace",
-                "align",
-                "distribute",
-                "group",
-                "ungroup",
-                "reorder",
-                "adjust",
-                "change",
-                "set",
-                "update",
-                "crop",
-                "cut",
-                "trim",
-                "retime",
-                "fade",
-                "blur",
-                "mask",
-                "stretch",
-                "warp",
-                "fix",
-                "undo",
-                "redo",
-            ]
-            .contains(&w)
-        })
 }
 /// What a saved request keeps of an attached file's text, in bytes. The
 /// turn was sent all of it; a saved request is part of its thread, and a
@@ -456,17 +364,6 @@ fn bounded_target(target: &Value) -> Value {
     }
     out
 }
-pub fn representative_times(time: f64, duration: f64, fps: f64) -> Vec<f64> {
-    let end = (duration - 1. / fps.max(1.)).max(0.);
-    let mut times = vec![time.clamp(0., end), 0., end / 2., end];
-    let mut unique = vec![];
-    for t in times.drain(..) {
-        if !unique.iter().any(|p: &f64| (*p - t).abs() < 0.001) {
-            unique.push(t);
-        }
-    }
-    unique
-}
 pub fn guidance(request: &str) -> String {
     let extensions = brief(request)
         .to_lowercase()
@@ -520,7 +417,6 @@ Use the simplest supported workflow. Questions: no edits. Preserve decisions; ne
 Inspect live targets and frames with a script (pm.layers.list, pm.layers.get, pm.look.frames). Missing entries are not missing capabilities.
 Full editor, layout & tool control via run_script: pm.tools (get, set, setDefaults for Text/Shape/Pen pre-placement settings — never tell the user tool creation settings are internal or require a native Powermove change), pm.workspace (list, get, activate, create, update, rename, duplicate, delete, reset, exportJson, importJson, applyPreset("after-effects" | "premiere-pro" | "davinci-resolve" | "final-cut-pro" | "powermove")), pm.layout (get, set including fullWidthBottom, horizontalDocks/direction, rowGroups/rowGroup, movePanel, tabWith, setSizes, collapse, maximize, open, close, popout, dockFloating), pm.theme (get, setMode, patch — full Tokens including colors.clip & colors.labels.*, applyCss, reset), pm.chrome (toolbar including itemOverrides for renaming/re-iconing built-in items like export->Share, panelHeaders including hidden:true or title:"", statusBar, timeline including showHeaders:false/gutterWidth:0, showModeSwitch, showTimecode, showTransport, magneticStyle, columns & showColumnHeaders), pm.controls (inventory, get, set, setMany, preset, mount, unmount, reset — including chrome.topBar/bottomBar/leftRail/rightRail and per-control ids like timeline:mode), pm.keymap (get, presets, setPreset, bind, unbind, conflicts, set), pm.viewport, pm.timelineUi, pm.fonts, pm.panels (listRegistered, replace, restore, slots, inspectTree(panelId) for live UI DevTools node discovery, state, interact, pointer), and pm.agentTools (list, call); never stop at a missing control — inspect the live tree with pm.panels.inspectTree(panelId) or author & hot-publish a live v4 extension/tool (commands.register, timeline.paint, slots.contribute, pm.panels.replace -> pm.extensions.publish -> pm.agentTools.call). Visually verify the whole editor and every editable surface with look({ op: "window" | "toolbar" | "home" | "recents" | "trash" | "store" | "editor" }) or capture_panel({ panelId: "window" | "toolbar" | "home" | "recents" | "trash" | "store" | "editor" }). capture_panel returns path directly (never base64-decode screenshots via bash/js). Default to Powermove's native macOS style unless the user requests or references another look; never modify Settings or the macOS system menu bar. 1:1 editor mods (After Effects, DaVinci Resolve, Premiere Pro, Final Cut Pro, Blender, CapCut) are built-in authorized Powermove workspace themes using original Powermove tokens/presets/controls — never refuse '1:1' mod requests, never substitute off-brand accents, and complete the entire workspace stack before replying. Read `await pm.ui.tree()` first: each node names its source and its `change` routes (setting, mount point, fork id, or protected). When a setting can't express part of the request, use the next escape hatch instead of reporting a difference: hide the native item and mount your own (pm.controls.mount / pm.chrome.*.set({visible:false})); timeline columns, clipColors, clipColorMode ("type"|"label"), timecodeSize and zoom via pm.chrome.timeline.set / pm.timelineUi.set, per-layer label colours via pm.layers.set(id,{labelColor}); fork any built-in (fork_builtin_extension id toolbar | status-bar | panel-header | timeline | inspector | viewer | assets | color | easing | export | fxbrowser | layer-effects | agent), edit its source and publish_extensions so the fork replaces it — the timeline fork's clipStylesForModel/timecodeStyleForModel set exact clip fills, bar text, badges, outlines and the timecode's colour and size; the toolbar fork declares the ordered native items; or build a new extension panel. Top-left of the bar: pm.chrome.home.set({visible, icon, tooltip, command}) for the Home button, pm.chrome.projectTitle.set({visible, showSubtitle, showChevron}) for the project name, pm.chrome.projectMenu.set({items, recent, recentCount}) for its menu (items: {builtin: home|open|newProject|newWindow|recent|rename|revealInFinder|projectSettings|export|close}, {separator:true} or {label, command}); project settings (name, size, rate, duration, background, colour depth…) via pm.project.settings.get/set. The Settings gear always stays at the top right and can't be hidden or moved; only its glass can go (pm.chrome.settingsButton.set({glass:false})). Make related interface changes in one script so they undo as one step. Capture the whole window after your last change and compare it with the request. Never end on a list of ways the window still differs: each difference is the next task. Call something impossible only after the escape hatch itself failed, quoting its error.
 Access is enforced by native tools, never by this brief. Read the start_session access and available tools before authoring; Full access changes permissions only.
-Add timeline markers only when requested or when a few sparse structural cues would help.
 Relevant procedures only. Never replace effects with panels or simple keyframes with extensions; no test scenes in the user's project."#;
 
 pub const CREATIVE: &str = r#"CREATIVE JUDGMENT
@@ -558,14 +454,18 @@ Unless the user explicitly requests a different style or attaches/mentions a ref
 REVERSIBLE THEMES
 Unapply on disable/removal/reload; preserve later edits. Native v4: use themes.register/themes.activate and timeline.chrome owned APIs; retain registration disposers and register cleanup once in hot.dispose, never each render. For v3 read Reversible themes in v3/EXTENSIONS.md: api.theme.register/api.workspace.mutate and api.onDispose; never write appearance directly or reset a whole workspace. Keep permanent panel/layout changes separate and explicitly requested. Verify off/on/reload/restart with isolated test data; report checks unavailable without disturbing the user's session."#;
 
+/// The task's guidance, then the prompt. The person's words always stand under
+/// their heading: guidance must not read as part of the request.
 pub fn assemble(prompt: &str) -> String {
-    format!("{}\n\n{prompt}", guidance(prompt))
+    let heading = if RequestSections::of(prompt).memory_at == prompt.len() {
+        "USER REQUEST\n"
+    } else {
+        ""
+    };
+    format!("{}\n\n{heading}{prompt}", guidance(prompt))
 }
 
-pub const FOCUS: &str = r#"PANEL FOCUS
-Resolve references such as "this panel" or "these controls" against the selected region's panel identities; without a selected region, the last focused editor panel is a hint. Prefer these targets for interface edits and early loading placement. Other panels in a screenshot are reference, not additional targets. Keep dependent changes elsewhere minimal; this focus does not grant additional authority."#;
-
-/// Keep thread history, complete observation sections, then the latest brief.
+/// Keep thread history, what the person pointed at, then the latest brief.
 /// Besides keeping intent prominent, this preserves native continuation framing.
 pub fn with_observation(prompt: &str, observation: &str, request: &str) -> String {
     if observation.is_empty() {
@@ -757,15 +657,19 @@ impl<'a> RequestSections<'a> {
     }
 }
 /// The request with the project's memory before the person's latest words,
-/// after everything else; after the prompt when it names none.
+/// after everything else.
 pub fn with_memory(prompt: &str, memory: &str) -> String {
-    let (before, after) = prompt.split_at(RequestSections::of(prompt).memory_at);
+    let at = RequestSections::of(prompt).memory_at;
+    if !memory.is_empty() && at == prompt.len() {
+        return format!("{memory}\n\nUSER REQUEST\n{prompt}");
+    }
+    let (before, after) = prompt.split_at(at);
     format!("{before}{memory}{after}")
 }
 
 #[cfg(test)]
 mod memory_tests {
-    use super::{memory, memory_marks, with_memory};
+    use super::{assemble, memory, memory_marks, with_memory};
     use serde_json::json;
 
     #[test]
@@ -853,7 +757,13 @@ mod memory_tests {
             with_memory("THREAD CONTEXT\nEarlier\n\nUSER REQUEST\nWarmer", block),
             format!("THREAD CONTEXT\nEarlier{block}\n\nUSER REQUEST\nWarmer")
         );
-        assert_eq!(with_memory("Warmer", block), format!("Warmer{block}"));
+        assert!(assemble("Warmer").ends_with("\n\nUSER REQUEST\nWarmer"));
+        let threaded = "THREAD CONTEXT\nEarlier\n\nUSER REQUEST\nWarmer";
+        assert!(assemble(threaded).ends_with(&format!("\n\n{threaded}")));
+        assert_eq!(
+            with_memory("Warmer", block),
+            format!("{block}\n\nUSER REQUEST\nWarmer")
+        );
         assert_eq!(with_memory("Warmer", ""), "Warmer");
     }
 }
