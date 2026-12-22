@@ -34,6 +34,13 @@ pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
 /// a frame dearer than its time (a scene cut in, a still decoded) may take
 /// before one is dropped.
 const PLAYING_AHEAD_SECONDS: f64 = 0.15;
+/// The frames that may wait drawn ahead when each shows for `frame` seconds:
+/// none while they are drawn at their turn only, or while memory is short.
+fn playing_ahead(frame: Option<f64>, pressure: crate::memory::Pressure) -> usize {
+    frame
+        .filter(|_| pressure == crate::memory::Pressure::Normal)
+        .map_or(0, |frame| (PLAYING_AHEAD_SECONDS / frame).ceil() as usize)
+}
 fn focus_group_key(group: Option<&str>) -> u64 {
     let Some(group) = group else {
         return 0;
@@ -3188,9 +3195,10 @@ impl Engine {
             .flatten()
     }
     /// How many playing frames of `spec`'s size may wait finished in the
-    /// output cache beside the one on screen.
+    /// output cache beside the one on screen: none when memory is short.
     pub(crate) fn frames_ahead(&self, spec: &FrameSpec) -> usize {
-        self.output_capacity(spec.render_size(), true) - 1
+        let most = playing_ahead(self.playing_frame, crate::memory::pressure());
+        most.min(self.output_capacity(spec.render_size(), true) - 1)
     }
     /// Lets go of the oldest cached frame that is not waiting for its turn.
     fn drop_shown(&mut self) -> bool {
@@ -3215,10 +3223,8 @@ impl Engine {
         // not a long cache of frames it has already passed. Returning those
         // bytes lets the same grant retain the live video working set.
         let most = if playing {
-            let ahead = self
-                .playing_frame
-                .map_or(0, |frame| (PLAYING_AHEAD_SECONDS / frame).ceil() as u64);
-            (ahead + 1).clamp(3, CACHED_OUTPUT_FRAMES)
+            let ahead = playing_ahead(self.playing_frame, crate::memory::pressure());
+            (ahead as u64 + 1).clamp(3, CACHED_OUTPUT_FRAMES)
         } else {
             CACHED_OUTPUT_FRAMES
         };
@@ -5090,6 +5096,19 @@ mod paused_media_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    #[test]
+    fn frames_wait_ahead_only_while_memory_allows() {
+        use crate::memory::Pressure::{Critical, Normal, Warning};
+        assert_eq!(playing_ahead(Some(1. / 30.), Normal), 5);
+        assert_eq!(playing_ahead(Some(1. / 60.), Normal), 9);
+        for (frame, pressure) in [
+            (None, Normal),
+            (Some(1. / 30.), Warning),
+            (Some(1. / 30.), Critical),
+        ] {
+            assert_eq!(playing_ahead(frame, pressure), 0);
+        }
+    }
     /// A playing frame drawn ahead is shown at its turn without being drawn
     /// again, and is the picture its turn would have drawn. It waits through
     /// a change of resolution, and an edit retires it.
@@ -5114,10 +5133,6 @@ mod paused_media_tests {
                 output,
             )
         };
-        // No room is kept until frames are drawn ahead.
-        assert_eq!(engine.frames_ahead(&at(0, 1.)), 2);
-        engine.playing_frame = Some(1. / 30.);
-        assert_eq!(engine.frames_ahead(&at(0, 1.)), 5);
         let ahead = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
