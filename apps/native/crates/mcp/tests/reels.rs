@@ -5039,10 +5039,12 @@ fn a_scoped_review_counts_only_the_joins_asked() {
     for t in r["findings"].as_array().unwrap() {
         assert!((num(t) - at).abs() < 1e-3, "{r}");
     }
-    // Here no join is heard (no listener): the blocking findings elsewhere
-    // are listed apart and the total is the asked joins' alone.
-    let at_joins = r["ranks"]["blocking"].as_u64().unwrap_or(0);
-    assert_eq!(r["blocking"].as_u64().unwrap(), at_joins, "{r}");
+    // Here no join is heard (no listener): what is found at the asked join
+    // still counts, and the total is that alone. The blocking findings
+    // elsewhere are listed apart.
+    assert_eq!(r["scope"]["heard"], 0, "{r}");
+    assert_eq!(r["findings"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["blocking"], 1, "{r}");
     assert!(r["scope"]["outsideBlocking"].as_u64().unwrap_or(0) >= 1, "{r}");
 }
 

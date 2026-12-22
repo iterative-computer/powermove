@@ -98,12 +98,51 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
             ));
         }
-        if name == "generate_captions" {
-            // Reels' cue length and misheard-word fixes (w221, additive).
-            for key in ["maxWords", "replace"] {
-                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
-                assert!(properties.remove(key).is_some(), "generate_captions.{key}");
+        if name == "apply_commands" {
+            // The composition commands' note, after the frozen description.
+            let text = tool["description"].as_str().unwrap();
+            let (frozen, _) = text.split_once(" add_composition {id?").expect("composition commands");
+            tool["description"] = json!(frozen);
+        }
+        if name == "computer_use_panel" {
+            let text = tool["description"].as_str().unwrap();
+            let (frozen, _) = text.split_once("\n\npanelId \"toolbar\"").expect("the toolbar note");
+            tool["description"] = json!(frozen);
+            let actions = tool["inputSchema"]["properties"]["action"]["enum"].as_array_mut().unwrap();
+            assert_eq!(actions.remove(1), "doubleClick");
+        }
+        // Inputs added since, and only those.
+        let added: &[&str] = match name {
+            "get_project_state" => &["comments"],
+            "generate_captions" => &["maxWords", "replace", "fromEdit", "into"],
+            "sample_media_frames" => {
+                &["compare", "faces", "insets", "layout", "luma", "structure", "path", "measure"]
             }
+            "render_frames" => &["measure"],
+            "probe_media" | "media_contact_sheet" => &["path"],
+            "media_waveform" => &["path", "spans", "beats", "align"],
+            "export_video" => &["stems", "bitrateKbps", "targetMegabytes", "at"],
+            "export_captions" => &["sentences", "translate", "rules", "path", "replace", "returnCues"],
+            _ => &[],
+        };
+        for key in added {
+            let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+            assert!(properties.remove(*key).is_some(), "{name}.{key}");
+        }
+        // Choices added to an input keep every frozen one.
+        let widened = match name {
+            "generate_captions" => Some(("style", &original)),
+            "export_video" => Some(("format", &source)),
+            _ => None,
+        };
+        if let Some((key, frozen)) = widened {
+            let frozen = frozen["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+            let frozen = &frozen["inputSchema"]["properties"][key];
+            let served = &mut tool["inputSchema"]["properties"][key];
+            for choice in frozen["enum"].as_array().unwrap() {
+                assert!(served["enum"].as_array().unwrap().contains(choice), "{name}.{key}: {choice}");
+            }
+            *served = frozen.clone();
         }
         if name == "render_frames" {
             assert_eq!(tool["inputSchema"]["properties"]["width"]["maximum"], json!(8192));
@@ -122,6 +161,18 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                     tool["inputSchema"]["properties"].as_object_mut().unwrap().remove(key).as_ref(),
                     Some(schema), "{name}.{key}"
                 );
+                // A frozen input that gained choices keeps every one it had.
+                let frozen = original["tools"].as_array().unwrap().iter()
+                    .find(|t| t["name"] == name)
+                    .and_then(|t| t["inputSchema"]["properties"].get(key))
+                    .filter(|_| (name, key.as_str()) == ("edit_video", "operation"));
+                if let Some(frozen) = frozen {
+                    for choice in frozen["enum"].as_array().unwrap() {
+                        assert!(schema["enum"].as_array().unwrap().contains(choice), "{name}.{key}: {choice}");
+                    }
+                    tool["inputSchema"]["properties"][key] = frozen.clone();
+                    continue;
+                }
                 assert!(!required.contains(&json!(key)), "{name}.{key}");
             }
         }
@@ -136,8 +187,13 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                     .find(|t| t["name"] == name)
                     .unwrap()
             );
-        } else if name == "open_project" {
-            assert_eq!(tool, &projects["tools"][0]);
+        } else if let Some(project) = projects["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+        {
+            assert_eq!(tool, project);
         } else if let Some(extension) = extensions["tools"]
             .as_array()
             .unwrap()
