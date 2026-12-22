@@ -4862,6 +4862,7 @@ function Composer({
     });
   };
   const edit = (event: SurfaceEvent) => {
+    composerNode.current = Number(event.currentTarget);
     const text = event.value;
     if (optimistic !== undefined || event.composing || typeof text !== "string") return;
     const before = seen.current;
@@ -5104,7 +5105,6 @@ function Composer({
         tabIndex={0}
         onInput={(event) => {
           edit(event);
-          composerNode.current = Number(event.currentTarget);
           if (!focused.current) {
             focused.current = true;
             send({ type: "focus", focused: true });

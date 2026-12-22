@@ -3666,6 +3666,22 @@ test("a table shares its width by its words and scrolls sideways past the panel"
   root.dispose();
 });
 
+test("@ is the first thing typed in a new composer", async () => {
+  const { root } = mount();
+  const asked: Parameters<Menu>[0][] = [];
+  await root.render(
+    <AgentView
+      publication={fixture()}
+      send={() => {}}
+      menu={async (r) => (asked.push(r), null)}
+    />,
+  );
+  const { id } = byId(root, "agent-composer-text");
+  await root.drive(id, "input", { value: "@" });
+  expect(asked).toMatchObject([{ anchor: id, typed: "names" }]);
+  root.dispose();
+});
+
 test("@ in the composer names something in the project, the caret after it", async () => {
   const { root } = mount();
   const actions: Action[] = [];
