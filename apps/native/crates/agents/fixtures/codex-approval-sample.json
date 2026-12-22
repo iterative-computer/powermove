@@ -1,0 +1,5 @@
+{
+  "about": "A test approval signed by packaging/runtime_updates.py with a throwaway pair; only its public half was kept.",
+  "signer": "jGt6fmgKWeeb0dhUoF786/mVi3QbRdz+J423n0TDcng=",
+  "file": "{\"payload\": \"{\\\"sequence\\\":1,\\\"issued\\\":\\\"2026-12-21T00:00:00+00:00\\\",\\\"codex\\\":{\\\"version\\\":\\\"999.0.0\\\",\\\"arm64\\\":\\\"sha512-a\\\",\\\"x64\\\":\\\"sha512-b\\\"},\\\"models\\\":{\\\"default\\\":\\\"gpt-9.9-sol\\\",\\\"gpt-9.9-sol\\\":\\\"GPT-9.9 Sol\\\"},\\\"paused\\\":false,\\\"withdrew\\\":null}\", \"signature\": \"s88JYu5jRAJnvrdBjJ6mGotcEa+wF+/JXoXmaPNzlH2EnEKY4DxE8XSbbd905L0MQ0tpdMnp81dahbx5qWqTAw==\"}"
+}

@@ -1,6 +1,6 @@
 {
   "baseline": "v1.2.0:bun.lock; Codex updated to the reviewed npm release",
-  "codex": "0.178.0",
+  "codex": "0.179.0",
   "claude": "2.1.354",
   "pins": [
     {
@@ -13,11 +13,11 @@
     },
     {
       "package": "@openai/codex-darwin-arm64",
-      "integrity": "sha512-q28a5045JXJ76XC+YkT/YdBg3Ua9VkycXxhK2YEO41FeTWoFA/Vypsd2xpfp6//+k8oQp9c+Enhkb0IesB0yQg=="
+      "integrity": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg=="
     },
     {
       "package": "@openai/codex-darwin-x64",
-      "integrity": "sha512-mJ/DMpC5UqlqcO44b0x50dNb674Ml4UZA44b5CmqqCm+PFcHUdQLkwprXF/moj+6H0MFapPKN4DX6eF3kE65sA=="
+      "integrity": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ=="
     }
   ]
 }

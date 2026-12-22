@@ -1559,6 +1559,7 @@ const KNOWN_MODELS: Record<string, string> = {
   "claude-sonnet-5-5": "Claude Sonnet 5.5",
   "claude-haiku-5-5": "Claude Haiku 5.5",
   "claude-fable-5-2": "Claude Fable 5.2",
+  "gpt-6.3-astra": "GPT-6.3 Astra",
   "gpt-6.2-sol": "GPT-6.2 Sol",
   "gpt-6.1-sol": "GPT-6.1 Sol",
   "gpt-6-sol": "GPT-6 Sol",

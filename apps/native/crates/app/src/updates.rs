@@ -19,7 +19,7 @@
 //! Only a shipping build on a shipping bundle id may start Sparkle against a
 //! public HTTPS feed. Development builds, lane and profile launches start it only
 //! against a loopback feed (a local proof), so they never contact the real feed.
-//! The same switch and the same builds let Claude Code move to a newer version
+//! The same switch and the same builds let Claude Code and Codex move to newer versions
 //! Powermove approved (`pm_agents::approved`).
 //! What's New reads its release notes from the update that was installed (its
 //! appcast notes, kept when it was ready), or from the development fixture
@@ -186,7 +186,7 @@ pub(crate) fn auto_download(state: &StateSnapshot) -> bool {
     state.settings.get(AUTO_DOWNLOAD) != Some(&pm_model::Value::Bool(false))
 }
 
-/// Whether this app may ask which Claude Code is approved now
+/// Whether this app may ask which Claude Code and Codex are approved now
 /// (`pm_agents::approved`): the switch, for every agent environment.
 struct RuntimeUpdates(Arc<AtomicBool>);
 impl Default for RuntimeUpdates {

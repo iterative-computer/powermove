@@ -2,20 +2,20 @@
   "source": "public pinned npm tarball headers; no executable launched",
   "layouts": [
     {
-      "package": "@openai/codex@0.178.0-darwin-arm64",
-      "integrity": "sha512-q28a5045JXJ76XC+YkT/YdBg3Ua9VkycXxhK2YEO41FeTWoFA/Vypsd2xpfp6//+k8oQp9c+Enhkb0IesB0yQg==",
+      "package": "@openai/codex@0.179.0-darwin-arm64",
+      "integrity": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==",
       "entries": [
         {
           "name": "package/vendor/aarch64-apple-darwin/bin/codex",
           "kind": "0",
           "mode": "0o755",
-          "size": 294045600
+          "size": 298985840
         },
         {
           "name": "package/vendor/aarch64-apple-darwin/bin/codex-code-mode-host",
           "kind": "0",
           "mode": "0o755",
-          "size": 59679360
+          "size": 59678976
         },
         {
           "name": "package/vendor/aarch64-apple-darwin/codex-resources/voice/bin/codex-voice-host",
@@ -266,20 +266,20 @@
       ]
     },
     {
-      "package": "@openai/codex@0.178.0-darwin-x64",
-      "integrity": "sha512-mJ/DMpC5UqlqcO44b0x50dNb674Ml4UZA44b5CmqqCm+PFcHUdQLkwprXF/moj+6H0MFapPKN4DX6eF3kE65sA==",
+      "package": "@openai/codex@0.179.0-darwin-x64",
+      "integrity": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==",
       "entries": [
         {
           "name": "package/vendor/x86_64-apple-darwin/bin/codex",
           "kind": "0",
           "mode": "0o755",
-          "size": 314390496
+          "size": 319283872
         },
         {
           "name": "package/vendor/x86_64-apple-darwin/bin/codex-code-mode-host",
           "kind": "0",
           "mode": "0o755",
-          "size": 62409872
+          "size": 62412976
         },
         {
           "name": "package/vendor/x86_64-apple-darwin/codex-resources/voice/bin/codex-voice-host",
