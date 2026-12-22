@@ -47,6 +47,74 @@ const row = {
   flexDirection: "row",
   alignItems: "center",
 } as const;
+const pathRow = {
+  ...row,
+  minWidth: 0,
+  flexShrink: 1,
+  overflow: "hidden",
+  gap: token("metrics.gap"),
+} as const;
+
+/** Let each name give way within its own slot. The separator stays outside
+ * the label so a long name cannot cover it or the next navigation target. */
+function Breadcrumb({
+  id,
+  label,
+  separator,
+  onOpen,
+}: {
+  key?: string;
+  id: string;
+  label: string;
+  separator: boolean;
+  onOpen?: () => void;
+}) {
+  const props = {
+    id,
+    label,
+    title: label,
+    metadata: { tooltipWhenTruncated: true },
+  };
+  const style = {
+    flexShrink: 1,
+    overflow: "hidden",
+    whiteSpace: "nowrap",
+    textOverflow: "ellipsis",
+    fontSize: token("typography.body"),
+  } as const;
+  return (
+    <>
+      {separator && (
+        <text label="" style={{ flexShrink: 0 }}>›</text>
+      )}
+      {onOpen ? (
+        <ToolbarItem
+          {...props}
+          style={{
+            ...style,
+            justifyContent: "start",
+            color: token("colors.muted"),
+          }}
+          onClick={onOpen}
+        >
+          {label}
+        </ToolbarItem>
+      ) : (
+        <text
+          {...props}
+          style={{
+            ...style,
+            minWidth: 0,
+            color: token("colors.text"),
+            fontWeight: token("typography.medium_weight"),
+          }}
+        >
+          {label}
+        </text>
+      )}
+    </>
+  );
+}
 /** The transport, the app's own commands: the same Play the timeline's header
  * and the Space bar run, so either shows the other's state at once. */
 const transportButtons = [
@@ -122,6 +190,7 @@ function RenderStatus({
   job,
   progress,
 }: {
+  key?: number;
   job: NonNullable<Studio["render"]>;
   progress: Studio["refine"];
 }) {
@@ -215,6 +284,7 @@ export function ViewerPanel({
   // 3D compositions add no toolbar (3d-studio.md §2): looking around is the
   // viewer's own gesture. While away from the shot the stage is the editor
   // view: the zoom slot names it, and one control, top-left, returns.
+  const hasPath = !source && !!(m.trail?.ids.length || m.focusedGroups?.length);
   const free = !source && m.studio?.look === "free";
   const zoomValue = m.fit ? "fit" : m.shownZoom;
   // The native pop-up shows its selected row, so Fit names its zoom.
@@ -331,7 +401,7 @@ export function ViewerPanel({
     !studio.fly && studio.render && studio.refine?.stage !== "complete" ? (
       <RenderStatus key={studio.render.id} job={studio.render} progress={studio.refine} />
     ) : null;
-  // Camera | Free View, the bar's leading control: the composition as shot,
+  // Camera | Viewport, the bar's leading control: the composition as shot,
   // or the 3D scene's editor view (the same switch as View camera and looking around).
   // Only compositions with a 3D scene need this control.
   const dimension = source || !m.studio ? null : (
@@ -347,7 +417,7 @@ export function ViewerPanel({
         },
         {
           id: "3d",
-          label: "Free View",
+          label: "Viewport",
           ...(m.studio
             ? {
                 help: "The 3D scene: look around and frame it without moving the camera.",
@@ -441,10 +511,8 @@ export function ViewerPanel({
       }}
     >
       {state.host.presentation === "Docked" && (
-        // One bar: the time at the leading edge, the transport in the middle,
-        // the view's own controls at the trailing edge. The leading and
-        // trailing groups share the room equally, so the transport stays
-        // centred on the panel.
+        // Keep transport centred. Without transport, give the path more
+        // of the spare room when it shares the row with Camera / Viewport.
         <div
           id="viewer.bar"
           data-pm-slot="header"
@@ -459,126 +527,69 @@ export function ViewerPanel({
           <div
             style={{
               ...row,
-              flexGrow: 1,
+              flexGrow: hasPath && dimension && !transport ? 2 : 1,
               flexBasis: token("metrics.value_column"),
               minWidth: token("metrics.hit"),
+              ...(hasPath ? { overflow: "hidden" } : {}),
               gap: token("metrics.gap"),
             }}
           >
             {dimension}
-            {!source &&
-              ((m.trail && m.trail.ids.length > 0) ||
-                (m.focusedGroups && m.focusedGroups.length > 0)) && (
-                <div
-                  id="viewer.path"
-                  role="navigation"
-                  label="Composition path"
-                  style={{
-                    ...row,
-                    gap: token("metrics.gap"),
-                    overflow: "hidden",
-                  }}
-                >
-                  {m.trail && m.trail.ids.length > 0 ? (
-                    m.trail.ids.map((id, index) => {
-                      const activeComp = index === m.trail!.index;
-                      const label =
-                        m.compositions?.find((c) => c.id === id)?.name ??
-                        "Composition";
-                      const hasGroups = !!(
-                        m.focusedGroups && m.focusedGroups.length > 0
-                      );
-                      return (
-                        <div key={id} style={row}>
-                          {index > 0 && <text label="">›</text>}
-                          {activeComp && !hasGroups ? (
-                            <text
-                              id={`viewer.crumb.${id}`}
-                              label={label}
-                              style={{
-                                color: token("colors.text"),
-                                fontSize: token("typography.body"),
-                                fontWeight: token("typography.medium_weight"),
-                                flexShrink: 0,
-                              }}
-                            >
-                              {label}
-                            </text>
-                          ) : (
-                            <ToolbarItem
-                              id={`viewer.crumb.${id}`}
-                              label={label}
-                              style={{
-                                color: token("colors.muted"),
-                                fontSize: token("typography.body"),
-                              }}
-                              onClick={() =>
-                                activeComp
-                                  ? actions.drive("viewer.group.focus", null)
-                                  : actions.drive("viewer.composition.open", id)
-                              }
-                            >
-                              {label}
-                            </ToolbarItem>
-                          )}
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div key="root" style={row}>
-                      <ToolbarItem
-                        id="viewer.crumb.root"
-                        label={m.name || "Composition"}
-                        style={{
-                          color: token("colors.muted"),
-                          fontSize: token("typography.body"),
-                        }}
-                        onClick={() =>
-                          actions.drive("viewer.group.focus", null)
-                        }
-                      >
-                        {m.name || "Composition"}
-                      </ToolbarItem>
-                    </div>
-                  )}
-                  {(m.focusedGroups ?? []).map((group, index, all) => {
-                    const last = index === all.length - 1;
-                    return (
-                      <div key={`group:${group.id}`} style={row}>
-                        <text label="">›</text>
-                        {last ? (
-                          <text
-                            id={`viewer.group.${group.id}`}
-                            label={group.name}
-                            style={{
-                              color: token("colors.text"),
-                              fontSize: token("typography.body"),
-                              fontWeight: token("typography.medium_weight"),
-                              flexShrink: 0,
-                            }}
-                          >
-                            {group.name}
-                          </text>
-                        ) : (
-                          <ToolbarItem
-                            id={`viewer.group.${group.id}`}
-                            label={group.name}
-                            style={{
-                              color: token("colors.muted"),
-                              fontSize: token("typography.body"),
-                            }}
-                            onClick={() =>
-                              actions.drive("viewer.group.focus", group.id)
-                            }
-                          >
-                            {group.name}
-                          </ToolbarItem>
-                        )}
-                      </div>
+            {hasPath && (
+              <div
+                id="viewer.path"
+                role="navigation"
+                label="Composition path"
+                style={pathRow}
+              >
+                {m.trail && m.trail.ids.length > 0 ? (
+                  m.trail.ids.map((id, index) => {
+                    const activeComp = index === m.trail!.index;
+                    const label =
+                      m.compositions?.find((c) => c.id === id)?.name ??
+                      "Composition";
+                    const hasGroups = !!(
+                      m.focusedGroups && m.focusedGroups.length > 0
                     );
-                  })}
-                </div>
-              )}
+                    return (
+                      <Breadcrumb
+                        key={id}
+                        id={`viewer.crumb.${id}`}
+                        label={label}
+                        separator={index > 0}
+                        onOpen={
+                          !activeComp
+                            ? () => actions.drive("viewer.composition.open", id)
+                            : hasGroups
+                              ? () => actions.drive("viewer.group.focus", null)
+                              : undefined
+                        }
+                      />
+                    );
+                  })
+                ) : (
+                  <Breadcrumb
+                    id="viewer.crumb.root"
+                    label={m.name || "Composition"}
+                    separator={false}
+                    onOpen={() => actions.drive("viewer.group.focus", null)}
+                  />
+                )}
+                {(m.focusedGroups ?? []).map((group, index, all) => (
+                  <Breadcrumb
+                    key={`group:${group.id}`}
+                    id={`viewer.group.${group.id}`}
+                    label={group.name}
+                    separator
+                    onOpen={
+                      index === all.length - 1
+                        ? undefined
+                        : () => actions.drive("viewer.group.focus", group.id)
+                    }
+                  />
+                ))}
+              </div>
+            )}
             {source ? (
               <>
                 <text

@@ -272,7 +272,7 @@ for (const [name, change] of [
               ...(state.host.source
                 ? ["viewer.source.close"]
                 : [
-                    // Camera | Free View leads the bar (its checked segment takes focus).
+                    // Camera | Viewport leads the bar (its checked segment takes focus).
                     ...(state.model?.studio ? [nodes.find(
                       (n) => n.props.role === "radio" && n.props.label === "Camera",
                     )?.props.id] : []),
@@ -533,7 +533,7 @@ test("a 3D composition adds no toolbar; away from the shot one top-left control 
   ])
     expect(nodes.some((n) => n.props.id === id)).toBe(false);
   await root.dispose();
-  // Focus has no bar (no 2D | 3D): one control returns.
+  // Focus has no bar (no Camera | Viewport): one control returns.
   const focused = at("free");
   focused.host.presentation = "Focus";
   const { root: free } = recorder();
@@ -572,7 +572,7 @@ test("the viewer keeps channel controls without a 3D preview selector", async ()
   }
 });
 
-test("Camera | Free View leads the bar: it switches the shot and the scene, and hides without a scene", async () => {
+test("Camera | Viewport leads the bar: it switches the shot and the scene, and hides without a scene", async () => {
   const seen: [string, unknown][] = [];
   const drive = (id: string, v?: unknown) => void seen.push([id, v]);
   const segment = (nodes: { props: Record<string, unknown> }[], label: string) =>
@@ -586,15 +586,15 @@ test("Camera | Free View leads the bar: it switches the shot and the scene, and 
   expect(ids.indexOf("viewer.dimension")).toBeGreaterThanOrEqual(0);
   expect(ids.indexOf("viewer.dimension")).toBeLessThan(ids.indexOf("viewer.channels"));
   expect(segment(nodes, "Camera").props["aria-checked"]).toBe(true);
-  expect(segment(nodes, "Free View").props.disabled).toBeFalsy();
-  await root.drive((segment(nodes, "Free View") as unknown as { id: number }).id, "click", {});
+  expect(segment(nodes, "Viewport").props.disabled).toBeFalsy();
+  await root.drive((segment(nodes, "Viewport") as unknown as { id: number }).id, "click", {});
   await root.dispose();
-  // In the scene: Free View is on, and the bar replaces the floating View camera.
+  // In the scene: Viewport is on, and the bar replaces the floating View camera.
   s.model!.studio = { tier: "fast", tool: "move", look: "free" };
   const { root: scene } = recorder();
   await scene.render(<ViewerPanel state={s} actions={{ ...actions, drive }} />);
   nodes = scene.inspect().nodes;
-  expect(segment(nodes, "Free View").props["aria-checked"]).toBe(true);
+  expect(segment(nodes, "Viewport").props["aria-checked"]).toBe(true);
   expect(nodes.some((n) => n.props.id === "viewer.studio.viewCamera")).toBe(false);
   await scene.drive((segment(nodes, "Camera") as unknown as { id: number }).id, "click", {});
   expect(seen).toEqual([
@@ -640,5 +640,50 @@ test("nested composition breadcrumbs navigate ancestors and retain the way back 
   expect(report.accepted).toBe(true);
   expect(report.wireDiagnostics).toEqual([]);
   expect(report.focusOrder.map((id: number) => report.nodes[id].props.id)).not.toContain("viewer.crumb.logo");
+  await root.dispose();
+});
+
+test("long composition and group names clip independently and keep their full titles", async () => {
+  const state = fixture();
+  const m = state.model!;
+  m.studio = { tier: "fast", tool: "move", look: "camera" };
+  m.compositions = [
+    { id: "main", name: "01 • Opening shot • Before and after", parents: [] },
+    { id: "detail", name: "02 • Close up • Alternate version", parents: ["main"] },
+  ];
+  const { root, commits } = recorder();
+  for (const [index, nested] of [[0, false], [1, false], [1, true]] as const) {
+    m.trail = { ids: ["main", "detail"], index };
+    m.composition = m.trail.ids[index]!;
+    m.focusedGroups = !nested ? [] : [
+      { id: "art", name: "Illustration and background shapes" },
+      { id: "lines", name: "Fine outlines and shadows" },
+    ];
+    await root.render(<ViewerPanel state={state} actions={actions} />);
+    const nodes = root.inspect().nodes;
+    const path = nodes.find((n) => n.props.id === "viewer.path")!;
+    expect(path.props.style).toMatchObject({ minWidth: 0, overflow: "hidden" });
+    const crumbs = nodes.filter((n) =>
+      /^viewer\.(crumb|group)\./.test(String(n.props.id)),
+    );
+    expect(crumbs).toHaveLength(2 + m.focusedGroups.length);
+    for (const { id, props } of crumbs) {
+      // The path assigns space directly to each label and separator.
+      expect(path.children).toContain(id);
+      expect(props.style).toMatchObject({
+        flexShrink: 1,
+        overflow: "hidden",
+        whiteSpace: "nowrap",
+        textOverflow: "ellipsis",
+      });
+      expect(props.title).toBe(props.label);
+    }
+  }
+  for (const frame of replay(commits)) {
+    expect(frame.accepted).toBe(true);
+    expect(frame.wireDiagnostics).toEqual([]);
+    for (const appearance of frame.appearances)
+      expect(appearance.diagnostics).toEqual([]);
+  }
   await root.dispose();
 });
