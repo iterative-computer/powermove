@@ -360,7 +360,7 @@ fn a_selection_changes_properties_in_one_commit() {
     let actor = actor();
     let project = pm_model::json::parse(r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[
         {"id":"a","type":"shape","name":"Headline","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]}},"d":{"w":100,"h":100},"fx":[]},
-        {"id":"b","type":"text","name":"Caption","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":50,"kf":[]}},"d":{"text":"Hello","size":40},"fx":[{"id":"f","type":"gblur","on":true,"p":{}}]}]}"##).unwrap();
+        {"id":"b","type":"text","name":"Caption","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":50,"kf":[]}},"d":{"text":"Hello","size":40},"fx":[{"id":"f","type":"blur","on":true,"p":{}}]}]}"##).unwrap();
     actor.handle().open("two", OpenSource::Untitled(project)).wait().unwrap().unwrap();
     let select = |id: &str| {
         let call = SelectionCall::Layers { ids: vec![id.into()], add: false };
