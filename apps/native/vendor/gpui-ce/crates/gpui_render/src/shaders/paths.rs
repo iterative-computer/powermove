@@ -73,6 +73,8 @@ pub mod path {
     #[derive(Clone, Copy, Wgsl)]
     pub struct PathSprite {
         pub bounds: Bounds,
+        pub texture_offset: Vec2f,
+        pub texture_size: Vec2f,
     }
     storage!(group(1), binding(0), PATH_SPRITES: RuntimeArray<PathSprite>);
     texture!(group(1), binding(1), PATH_TEXTURE: Texture2D<f32>);
@@ -95,7 +97,8 @@ pub mod path {
         let vertex = rectangle_vertex(vertex_id, sprite.bounds);
         PathVarying {
             position: vertex.clip_position,
-            texture_coords: vertex.viewport_position / get!(GLOBALS).viewport_size,
+            texture_coords: (vertex.viewport_position + sprite.texture_offset)
+                / sprite.texture_size,
         }
     }
 

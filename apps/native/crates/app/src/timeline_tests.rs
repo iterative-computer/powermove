@@ -4451,6 +4451,87 @@ fn parent_pick_links_the_target_row_and_undo_restores_it(cx: &mut TestAppContext
     assert_eq!(parent(&s, "l0"), None);
 }
 
+fn pick_parent(s: &mut Stage, child: &str, from: Point<Pixels>, to: Point<Pixels>, cx: &mut TestAppContext) {
+    s.surface
+        .update(&mut s.vcx, |t, cx| t.press_parent(child.into(), from, cx));
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    s.vcx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+}
+fn parents_of(s: &Stage, ids: &[&str]) -> Vec<Option<String>> {
+    s.surface.read_with(&s.vcx, |t, _| {
+        ids.iter()
+            .map(|id| t.model().index.layer(id).unwrap().parent.clone())
+            .collect()
+    })
+}
+
+/// Select All, then a link dragged onto the null: the null is one of the
+/// selected layers, and the rest follow it.
+#[gpui::test]
+fn parent_pick_onto_a_selected_layer_links_the_rest_of_the_selection(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 3);
+    s.surface.update(&mut s.vcx, |t, cx| t.select_all(cx));
+    s.idle(cx);
+    assert_eq!(
+        s.surface
+            .read_with(&s.vcx, |t, _| t.model().selection.layers().len()),
+        3
+    );
+    let (null, link) = (s.at(0, 0.5), s.at(2, 1.5));
+    pick_parent(&mut s, "l2", link, null, cx);
+    assert_eq!(
+        parents_of(&s, &["l0", "l1", "l2"]),
+        [None, Some("l0".into()), Some("l0".into())]
+    );
+    assert!(s.recorder.reports.borrow().is_empty());
+    // One drop, one Undo.
+    s.undo(cx);
+    assert_eq!(parents_of(&s, &["l0", "l1", "l2"]), [None, None, None]);
+}
+
+/// A drop that can't link says why, rather than leaving the layers unlinked
+/// without a word; a drop back on its own row just ends the pick.
+#[gpui::test]
+fn parent_pick_says_why_a_layer_cannot_be_the_parent(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let (first, second) = (s.at(0, 0.5), s.at(1, 1.));
+    pick_parent(&mut s, "l0", first, second, cx);
+    assert_eq!(parents_of(&s, &["l0"]), [Some("l1".into())]);
+    pick_parent(&mut s, "l1", second, first, cx);
+    assert_eq!(parents_of(&s, &["l1"]), [None]);
+    assert_eq!(
+        *s.recorder.reports.borrow(),
+        ["A layer can't be linked to its own group or to a layer that follows it."]
+    );
+    let away = s.at(1, 1.6);
+    pick_parent(&mut s, "l1", second, away, cx);
+    assert_eq!(s.recorder.reports.borrow().len(), 1);
+}
+
+/// A click on a link (no drag) asks for the menu with the layers it links
+/// and the one that was clicked.
+#[gpui::test]
+fn clicking_a_link_asks_for_the_menu_of_the_clicked_layer(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    s.surface.update(&mut s.vcx, |t, cx| t.select_all(cx));
+    s.idle(cx);
+    let at = s.at(1, 1.);
+    s.surface
+        .update(&mut s.vcx, |t, cx| t.press_parent("l1".into(), at, cx));
+    s.vcx
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let runs = s.recorder.runs.borrow();
+    let (name, args) = runs.last().unwrap();
+    assert_eq!(name, "timeline.parentMenu");
+    assert_eq!(args[1], "l1");
+    assert_eq!(args[0].as_array().unwrap().len(), 2);
+}
+
 #[gpui::test]
 fn clicking_an_axis_value_opens_its_editor_without_an_edit(cx: &mut TestAppContext) {
     let mut s = stage_project(cx, axis_project());
