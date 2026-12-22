@@ -651,11 +651,16 @@ fn a_panicking_reply_handler_leaves_the_committed_edit_whole() {
         Request::new(Caller::native(), opacity(70.0)),
         |_| panic!("host callback failed"),
     );
+    // The handler panics before its own call's publication event. An event
+    // ahead of the fault is the fixture's last edit, answered before it was
+    // announced.
     let deadline = Instant::now() + Duration::from_secs(5);
     let (mut published, mut fault) = (None, None);
     while (published.is_none() || fault.is_none()) && Instant::now() < deadline {
         match events.recv_timeout(Duration::from_millis(100)) {
-            Ok(KernelEvent::Published { revision, .. }) => published = Some(revision),
+            Ok(KernelEvent::Published { revision, .. }) if fault.is_some() => {
+                published = Some(revision);
+            }
             Ok(KernelEvent::Fault { message, projects }) => fault = Some((message, projects)),
             _ => {}
         }
