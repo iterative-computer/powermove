@@ -1878,6 +1878,31 @@ fn select_part_of_the_screen_asks_the_window_for_a_pick() {
     assert_eq!(pick.input["thread"], thread_id(&panel.agent()));
     panel.panels.close();
 }
+/// Items dragged from the Project panel: the window is asked for their files,
+/// for this thread, and told they are the project's own.
+#[test]
+fn project_media_dropped_on_the_composer_asks_the_window_for_its_files() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    panel.panels.take_platform_requests();
+    let drag = pm_surface::events::DragData {
+        types: vec!["app.powermove.media".into()],
+        data: Default::default(),
+        effect: pm_surface::events::DragEffect::Copy,
+    };
+    panel.press(
+        "agent-composer",
+        "drop",
+        EventDetail { drag: Some(drag), ..Default::default() },
+    );
+    let asked = panel.request("agent.attachInput");
+    assert_eq!(asked.input["media"], true);
+    assert_eq!(asked.input["paths"], json!([]));
+    assert_eq!(asked.input["thread"], thread_id(&panel.agent()));
+    panel.panels.close();
+}
 #[test]
 fn attached_files_reach_the_provider_run() {
     let root = tempfile::tempdir().unwrap();

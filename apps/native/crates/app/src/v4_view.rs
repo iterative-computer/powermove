@@ -7949,7 +7949,7 @@ impl SurfaceView {
     }
 }
 /// The drag type of the Project panel's items over a `dropMedia` target. What
-/// they are stays with that panel (`Runtime::project_drag`).
+/// they are stays with that panel (`Runtime::project_dropped`).
 const MEDIA_ITEMS: &str = "app.powermove.media";
 /// A file drop as the panel's JS reads it (`public.file-url`, as on AppKit).
 fn file_drop(paths: &[std::path::PathBuf], alt: bool) -> EventDetail {

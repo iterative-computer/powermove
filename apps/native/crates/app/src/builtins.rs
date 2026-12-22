@@ -4863,7 +4863,7 @@ impl Controller {
                                 let runtime = runtime.ok_or("The Agent panel closed.")?;
                                 let records = match originals {
                                     Some(originals) => crate::media::project_attachment_records(
-                                        &runtime.project_drag().map(|d| d.assets).unwrap_or_default(),
+                                        &runtime.project_dropped(),
                                         &originals,
                                     )?,
                                     None => crate::media::attachment_records(&paths)?,

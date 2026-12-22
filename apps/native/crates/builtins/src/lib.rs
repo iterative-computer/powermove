@@ -1700,6 +1700,16 @@ impl Builtins {
         let backend = backend.shared();
         backend.native.project.panel.drag.clone()
     }
+    /// The files the Project panel last had dragged, for a target that hears
+    /// of the drop once that panel has let the drag go (the Agent composer).
+    pub fn project_dropped(&self) -> Vec<String> {
+        let Ok(backend) = self.backend(PROJECT_PANEL) else {
+            return vec![];
+        };
+        let backend = backend.shared();
+        let drag = backend.native.project.panel.last_drag.clone();
+        drag.map(|drag| drag.assets).unwrap_or_default()
+    }
     pub fn project_id(&self) -> &str {
         &self.broker.project
     }
