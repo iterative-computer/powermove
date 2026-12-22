@@ -522,19 +522,25 @@ mod tests {
         let adaptive = crate::environment::AdaptiveSampling {
             enabled: true,
             min_samples: 4,
-            relative_error: 0.02,
-            absolute_error: 0.002,
+            relative_error: 0.,
+            absolute_error: 0.,
         };
+        // The two kernels round differently, and which way a borderline path
+        // turns differs with the GPU: at 16 samples one path is worth 24
+        // levels. Compare converged pictures, where only a real difference
+        // between the kernels is left.
+        const SAMPLES: u32 = 1024;
         r.set_scene(&scene, &prepared);
         assert!(r.uses_hardware_rt());
         r.set_adaptive_sampling(adaptive);
-        r.trace(16, 4, true, 64);
+        r.trace(SAMPLES, 4, true, 64);
+        assert!(r.compaction.is_some());
         let specialized = r.finish(0).0;
 
         // Clear CAP_VALID so specialized_cap_mask returns None (unspecialized path).
         r.scene_caps = 0;
         r.set_adaptive_sampling(adaptive);
-        r.trace(16, 4, true, 64);
+        r.trace(SAMPLES, 4, true, 64);
         let unspecialized = r.finish(0).0;
 
         assert_eq!(specialized.len(), unspecialized.len());
