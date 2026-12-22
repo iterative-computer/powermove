@@ -934,6 +934,8 @@ fn hover_case(
                     | "option"
                     | "menuitem"
                     | "row"
+                    // A property row in Properties and Effect Controls.
+                    | "group"
                     | "listitem"
                     | "treeitem"
                     | "cell"
