@@ -703,6 +703,14 @@ impl TextDelegate {
             if !repeat { self.ivars().emit(TextEvent::Key("backspace")); }
             return true;
         }
+        // Up in an empty composer brings back the last message sent.
+        if self.ivars().kind == TextKind::Composer
+            && self.ivars().editor.value().is_empty()
+            && command == objc2::sel!(moveUp:)
+        {
+            self.ivars().emit(TextEvent::Key("up"));
+            return true;
+        }
         // Escape in a composer belongs to its host (close a menu, then the
         // popover around it); AppKit's own cancelOperation: does nothing here.
         if command == objc2::sel!(cancelOperation:) && self.ivars().kind == TextKind::Composer {
@@ -1495,17 +1503,6 @@ fn place(key: usize, apply: bool) -> bool {
         if apply {
             state.geometry.set(None);
         }
-        // A region's slot goes in its container's content view; a region the
-        // last draw did not make hides it.
-        let parent = geometry.and_then(|p| p.region).map(|region| {
-            crate::slot_region::content_view(&state.gpui, region, apply)
-        });
-        if !apply && matches!(parent, Some(None)) {
-            moved = true;
-            continue;
-        }
-        let geometry = geometry.filter(|_| !matches!(parent, Some(None)));
-        let parent = parent.flatten();
         let Some(crate::slot_region::Placement { bounds, clip, region }) = geometry else {
             if !state.wrapper.isHidden() {
                 moved = true;
@@ -1530,14 +1527,6 @@ fn place(key: usize, apply: bool) -> bool {
             }
             continue;
         };
-        if let Some((paint, alpha)) = state.build_alpha.get() {
-            if Some(paint) == last && state.wrapper.alphaValue() != alpha {
-                moved = true;
-                if apply {
-                    state.wrapper.setAlphaValue(alpha);
-                }
-            }
-        }
         // From GPUI's frame in its parent (P-EMBED).
         let visible = intersection(bounds, clip);
         // In a region, hidden while its region's view shows none of it: no
@@ -1550,28 +1539,75 @@ fn place(key: usize, apply: bool) -> bool {
         // Powermove P-HIDDEN-MOVES: a wrapper hidden before and after (a dense
         // field at rest, a field scrolled out) still follows its row, but
         // nothing on screen moved, so the frame needs no synchronous
-        // present: a panel of number fields made every frame of its scroll
-        // one.
+        // present and must not activate its region's container: a panel of
+        // dense number fields otherwise forced a CATransaction on every scroll
+        // frame even with no visible AppKit view.
         let unseen = hidden && state.wrapper.isHidden();
+        // A visible region slot goes in its container's content view; a hidden
+        // slot never wakes or moves the container.
+        let parent = if !hidden {
+            let resolved = region.map(|r| crate::slot_region::content_view(&state.gpui, r, apply));
+            if !apply && matches!(resolved, Some(None)) {
+                moved = true;
+                continue;
+            }
+            if matches!(resolved, Some(None)) {
+                if !state.wrapper.isHidden() {
+                    moved = true;
+                    if apply {
+                        state.wrapper.setHidden(true);
+                        crate::composition_accessibility::changed(key);
+                    }
+                }
+                if let Some((host, indicator)) = &state.caret
+                    && !host.isHidden()
+                {
+                    moved = true;
+                    if apply {
+                        indicator.setDisplayMode(NSTextInsertionIndicatorDisplayMode::Hidden);
+                        host.setHidden(true);
+                    }
+                }
+                continue;
+            }
+            resolved.flatten()
+        } else {
+            None
+        };
+        if let Some((paint, alpha)) = state.build_alpha.get() {
+            if Some(paint) == last && state.wrapper.alphaValue() != alpha {
+                moved |= !unseen;
+                if apply {
+                    state.wrapper.setAlphaValue(alpha);
+                }
+            }
+        }
         // Top-down content coordinates in a region.
         let mut frame = match region {
             Some(_) => visible,
             None => crate::composition::hosted_rect(&state.gpui, visible),
         };
-        if apply {
-            let (adopted, placed) =
-                crate::slot_region::reparent(&state.gpui, &state.wrapper, parent.as_deref(), frame, !hidden);
-            frame = placed;
-            if adopted {
-                moved = true;
-                // In a region its container's clip fades, not its own mask.
-                if parent.is_some() {
-                    state.scroll_fade.clear(&state.wrapper);
+        if !hidden {
+            if apply {
+                let (adopted, placed) = crate::slot_region::reparent(
+                    &state.gpui,
+                    &state.wrapper,
+                    parent.as_deref(),
+                    frame,
+                    true,
+                );
+                frame = placed;
+                if adopted {
+                    moved = true;
+                    // In a region its container's clip fades, not its own mask.
+                    if parent.is_some() {
+                        state.scroll_fade.clear(&state.wrapper);
+                    }
                 }
+            } else {
+                moved |= crate::slot_region::misplaced(&state.gpui, &state.wrapper, parent.as_deref())
+                    || (parent.is_some() && unsafe { state.wrapper.superview() }.is_none());
             }
-        } else {
-            moved |= crate::slot_region::misplaced(&state.gpui, &state.wrapper, parent.as_deref())
-                || (parent.is_some() && unsafe { state.wrapper.superview() }.is_none());
         }
         if state.wrapper.frame() != frame {
             moved |= !unseen;

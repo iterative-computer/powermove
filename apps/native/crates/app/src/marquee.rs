@@ -127,8 +127,7 @@ impl GizmoSurface {
         .detach();
         true
     }
-    /// viewer-chrome.md: 1 pt `selected_text` at 70 % over a 1 pt black
-    /// 40 % outer stroke, no fill.
+    /// The app's one selection box.
     pub(super) fn marquee_paint(&self, frame: super::ViewFrame, window: &mut Window) {
         let Some(b) = self.marquee.as_ref().and_then(|m| m.shape) else {
             return;
@@ -143,13 +142,6 @@ impl GizmoSurface {
             px((b.h() * frame.scale) as f32),
         );
         let inner = Bounds::new(origin, size);
-        let outer = inner.dilate(px(1.));
-        window.paint_quad(
-            PaintQuad::new(outer)
-                .border_widths(1f32)
-                .border_color(rgba(0x0000_0066)),
-        );
-        let ink = rgba((self.tokens.colors.selected_text << 8) | 0xB3);
-        window.paint_quad(PaintQuad::new(inner).border_widths(1f32).border_color(ink));
+        pm_shell::kit::selection_box(window, inner, &self.tokens);
     }
 }

@@ -249,6 +249,41 @@ fn press_drag_release_stays_on_the_captured_node_outside_its_bounds(cx: &mut Tes
     assert_eq!(log[1].2.buttons, Some(1));
     assert_eq!(log[2].2.buttons, Some(0));
 }
+/// A Project panel item released on a file target reaches it only where the
+/// target asks for media (`dropMedia`), and says that is what it is.
+#[gpui::test]
+fn a_project_item_drops_only_on_a_target_that_takes_media(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":100,"height":80}}), &[]);
+    for (id, name, media) in [(2, "files", false), (3, "media", true)] {
+        ops.extend(node_ops(
+            id,
+            1,
+            "div",
+            json!({"id":name,"data-pm-drop":"files","metadata":{"dropMedia":media},"style":{"width":60,"height":20}}),
+            &["drop"],
+        ));
+    }
+    let (view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    for target in ["files", "media"] {
+        let at = bounds(&mut vcx, target).center();
+        vcx.update(|_, cx| {
+            let drag = crate::v4_view::PanelDrag::of(pm_builtins::PROJECT_PANEL, "clip.mov", None);
+            let image = cx.new(|_| drag.clone());
+            cx.start_drag(gpui::AnyDrag::new(drag, image));
+        });
+        vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    let log = view.update(&mut vcx, |v, _| std::mem::take(&mut v.log));
+    let drops: Vec<_> = log.iter().filter(|(_, event, _)| event == "drop").collect();
+    assert_eq!(drops.len(), 1, "{log:?}");
+    assert_eq!(drops[0].0, 3);
+    assert_eq!(drops[0].2.drag.as_ref().unwrap().types, ["app.powermove.media"]);
+}
 /// A reloaded extension or a swapped fork reuses node ids under a new
 /// generation: nothing bound to the old tree (here a pointer capture) carries over.
 #[gpui::test]
@@ -2744,6 +2779,50 @@ fn a_header_alone_in_its_row_takes_the_rows_width(cx: &mut TestAppContext) {
     let pop = bounds(&mut vcx, "pop");
     assert!(pop.right() > px(590.), "the trailing pop-up stands at the row's end: {pop:?}");
 }
+/// Beside a stack's tabs a header is as wide as its tools: the shell reads
+/// that width to know whether they fit there.
+#[gpui::test]
+fn a_header_beside_tabs_is_as_wide_as_its_tools(cx: &mut TestAppContext) {
+    struct Row(
+        Entity<crate::v4_view::HeaderView>,
+        #[allow(dead_code)] Entity<SurfaceView>,
+        std::rc::Rc<std::cell::Cell<f32>>,
+    );
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let width = self.2.clone();
+            let header = div().flex().flex_none().h_full().child(self.0.clone());
+            let tools = div().flex_none().child(div().flex_none().h(px(38.)).flex().child(header));
+            div().w(px(600.)).h(px(40.)).flex().child(div().flex_1()).child(
+                tools.on_children_prepainted(move |tools, _, _| {
+                    width.set(f32::from(tools[0].size.width));
+                }),
+            )
+        }
+    }
+    let rig = rig("assets", 1);
+    let first = publication(&rig);
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let width = std::rc::Rc::new(std::cell::Cell::new(0.));
+    let measured = width.clone();
+    let (_row, mut vcx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx));
+        let header = cx.new(|cx| {
+            let mut header = crate::v4_view::HeaderView::new(view.clone(), cx);
+            header.set_tabbed(true, cx);
+            header
+        });
+        Row(header, view, measured)
+    });
+    vcx.simulate_resize(size(px(800.), px(200.)));
+    vcx.run_until_parked();
+    // The tools stand flush with both ends of the width the dock measures.
+    let first = bounds(&mut vcx, "media:view");
+    assert_eq!(first.origin.x, px(600. - width.get()));
+    assert!(width.get() > 90., "{}", width.get());
+}
+
 /// A side panel whose content grows or shrinks after it is shown (a grade
 /// block added in the Colour panel, a section expanded or collapsed): what a
 /// wheel reaches follows the content. The panel had been taller once (its
@@ -4396,6 +4475,69 @@ fn quoted_blocks_are_placed_once_for_the_whole_tree() {
     assert!(other.quotes.block(2).is_none());
 }
 
+/// A time in a reply is pressed as a link is: the playhead is sent there,
+/// and words around it stay words to select.
+#[gpui::test]
+fn a_time_in_a_reply_sends_the_playhead_there(cx: &mut TestAppContext) {
+    let rig = rig("agent", 1);
+    let mut publication = publication(&rig);
+    let mut ops = node_ops(
+        1,
+        0,
+        "div",
+        json!({"id":"quote-source-reply","metadata":{"quoteSource":"thread:reply"}}),
+        &["select"],
+    );
+    ops.extend(node_ops(
+        2,
+        1,
+        "div",
+        json!({"id":"said","style":{"width":400},"metadata":{"quoteText":"0:12 is the cut",
+            "runs":[{"t":"0:12","at":true,"href":"timeline:0:12"},{"t":" is the cut"}]}}),
+        &[],
+    ));
+    // Another message beside it: a press belongs to the one it began on.
+    ops.extend(node_ops(
+        3,
+        0,
+        "div",
+        json!({"id":"quote-source-asked","metadata":{"quoteSource":"thread:asked"}}),
+        &["select"],
+    ));
+    ops.extend(node_ops(
+        4,
+        3,
+        "div",
+        json!({"metadata":{"quoteText":"Which cut?","runs":[{"t":"Which cut?","b":true}]}}),
+        &[],
+    ));
+    let mut surface = Surface::default();
+    surface.apply(Commit { base_revision: 0, ops }).unwrap();
+    publication.surface = Arc::new(surface);
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        SurfaceView::new(runtime, publication, tokens(), Default::default(), window, cx)
+    });
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let seen = sent.clone();
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, go: &crate::v4_view::GoTo, _| {
+            seen.borrow_mut().push(go.0.clone());
+        })
+    });
+    cx.simulate_resize(size(px(500.), px(300.)));
+    cx.run_until_parked();
+    let said = bounds(cx, "said");
+    let y = said.origin.y + said.size.height / 2.;
+    cx.simulate_click(point(said.origin.x + px(60.), y), Default::default());
+    cx.run_until_parked();
+    assert!(sent.borrow().is_empty(), "the words beside it");
+    cx.simulate_click(point(said.origin.x + px(8.), y), Default::default());
+    cx.run_until_parked();
+    assert_eq!(*sent.borrow(), ["0:12"]);
+}
+
 /// Each block used to walk the whole message on every redraw. Exercise
 /// real frames and leave a wide margin for slower debug builds.
 #[gpui::test]
@@ -4441,6 +4583,62 @@ fn a_long_reply_is_not_walked_again_for_every_block(cx: &mut TestAppContext) {
     println!("a {BLOCKS}-block reply draws in {frame:?}");
     assert!(frame < Duration::from_secs(1), "a frame took {frame:?}");
 }
+
+#[gpui::test]
+fn in_place_publication_requests_no_extra_settle_frames(cx: &mut TestAppContext) {
+    let rig = rig("inspector", 1);
+    let make = |text: &str, generation: u64| {
+        let mut ops = node_ops(
+            1,
+            0,
+            "div",
+            json!({"style":{"display":"flex","flexDirection":"column"}}),
+            &[],
+        );
+        ops.extend(node_ops(2, 1, "text", json!({}), &[]));
+        ops.push(Op::SetText {
+            id: 2,
+            text: text.into(),
+        });
+        let mut pub_ = synthetic(&rig, ops);
+        pub_.generation = generation;
+        pub_
+    };
+    let (view, mut vcx) = window(cx, &rig, make("initial", 1), Default::default());
+    vcx.run_until_parked();
+    for _ in 0..8 {
+        if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+            break;
+        }
+        vcx.run_until_parked();
+    }
+    // In-place update with identical generation and no control/field changes
+    // must draw once and schedule zero extra settle animation frames.
+    let before_renders = view.read_with(&vcx, |v, _| v.renders);
+    view.update(&mut vcx, |v, cx| v.publish(make("updated", 1), cx));
+    settle(&mut vcx, |vcx| {
+        view.read_with(vcx, |v, _| !v.compiling())
+    });
+    vcx.run_until_parked();
+    assert!(view.read_with(&vcx, |v, _| v.renders) > before_renders);
+    assert_eq!(
+        vcx.update(|w, cx| w.simulate_next_frame(cx)),
+        0,
+        "in-place value publication must not request redundant settle frames"
+    );
+
+    // A realm generation restart still schedules settle frames.
+    view.update(&mut vcx, |v, cx| v.publish(make("restarted", 2), cx));
+    settle(&mut vcx, |vcx| {
+        view.read_with(vcx, |v, _| !v.compiling())
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|w, cx| w.simulate_next_frame(cx)) > 0,
+        "generation change must schedule a settle frame"
+    );
+}
+
 /// An extension's panel taller than the dock gives it scrolls inside its
 /// inset, so its last rows (a button under a long status line) are reached,
 /// never cut off.

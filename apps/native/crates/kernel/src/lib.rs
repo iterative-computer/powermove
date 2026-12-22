@@ -89,9 +89,11 @@ pub mod text_host;
 pub mod tx;
 
 pub use commands::{
-    CaptionCommand, Command, CompCommand, ContentCommand, EffectCommand, GroupCommand,
-    KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand, MaskCommand, MediaCommand,
-    Origin, PropertyCommand, Scene3dCommand, TextCommand, TimingCommand, TransformCommand, new_id,
+    CaptionCommand, Command, CommentAuthor, CommentCommand, CommentFile, CompCommand, ContentCommand,
+    EffectCommand, GroupCommand,
+    KeyframeCommand, LayerCommand, LibraryCommand, MaskCommand, MediaCommand,
+    NewComment, Origin, PropertyCommand, Scene3dCommand, TextCommand, TimingCommand,
+    TransformCommand, new_id,
 };
 pub use document::{
     Change, ChangeCause, Committed, DocumentStore, GestureId, Snapshot, StoreEvent, Subscription,

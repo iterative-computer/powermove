@@ -80,10 +80,16 @@ pub fn catalog() -> &'static Value {
                     "description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."
                 });
             }
+            if tool["name"] == "get_project_state" {
+                tool["inputSchema"]["properties"]["comments"] = serde_json::json!({
+                    "type":"boolean",
+                    "description":"Also return commentThreads: every comment thread of the project, open and resolved, with its messages."
+                });
+            }
             if tool["name"] == "apply_commands" {
                 let description = tool["description"].as_str().unwrap();
                 tool["description"] = Value::String(format!(
-                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one (set_composition's name is the project's); delete_composition {{target, fallback?}} removes one with the pre-comp layers that use it (never the last): pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
+                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one (set_composition's name is the project's); delete_composition {{target, fallback?}} removes one with the pre-comp layers that use it (never the last): pass its id as compositionId to edit or export it. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
                 ));
             }
             if tool["name"] == "sample_media_frames" {
@@ -261,9 +267,15 @@ pub fn catalog() -> &'static Value {
                 "{text}\n\npanelId \"toolbar\" clicks the window's native top-bar buttons (toolbar items, segmented toggles): action \"click\", one point in window points as capture_panel(\"toolbar\") shows them."
             ));
         }
+        // The frozen catalog predates the removal of composition markers.
+        let fields = value["commandFields"].as_object_mut().unwrap();
+        fields.remove("add_marker");
+        fields.remove("remove_marker");
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
         value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "targets", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch", "sourceIn", "newId", "start", "end", "close", "track", "lanes"]);
         value["commandFields"]["set_media_ext"] = serde_json::json!(["type", "asset", "ext"]);
+        value["commandFields"]["reply_comment"] = serde_json::json!(["type", "comment", "text"]);
+        value["commandFields"]["set_comment_status"] = serde_json::json!(["type", "comment", "status"]);
         value["commandFields"]["edit_mask"] = serde_json::json!(["type", "target", "action", "maskId", "shape", "index", "time", "patch"]);
         // A reparent keeps the layer's pose at `time` (w263: pm parents
         // at the layer's start, not wherever the playhead is).

@@ -15,7 +15,7 @@ import type {
   TimelineFrame,
   TrackRow,
 } from "./model";
-import { announcementText, type Announcement } from "./model";
+import { announcementText } from "./model";
 import { nativeEvent } from "./session";
 
 /** Sends an intent; the session's promise settles once the host applied it
@@ -156,14 +156,6 @@ function Disclosure({
       send={send}
       intent={{ type: "disclosure", id: row.id, open: !row.expanded }}
     />
-  );
-}
-/** Refused edits need visible feedback; confirmations do not. */
-function refusal(value: Announcement): boolean {
-  return (
-    value.kind === "keyCollision" ||
-    value.kind === "outsideComposition" ||
-    value.kind === "locked"
   );
 }
 /** One stable pill; the reserved close slot never changes the label width. */
@@ -2005,7 +1997,7 @@ export function TimelinePanel({
                 )}
               </div>
             </div>
-            {f.announcement && refusal(f.announcement.value) && (
+            {f.announcement && (
               // A refused edit stays visible: a quiet capsule over the tracks,
               // also announced (role="status").
               <text
@@ -2040,15 +2032,6 @@ export function TimelinePanel({
               id="timeline:selection"
               role="status"
               label={`${f.selection.count} ${f.selection.kind === "layers" ? "layers" : "keyframes"} selected`}
-            />
-          )}
-          {f.announcement && !refusal(f.announcement.value) && (
-            // Confirmations (marker added/removed) are spoken only.
-            <text
-              id="timeline:announcement"
-              role="status"
-              label={announcementText(f.announcement.value)}
-              metadata={{ sequence: f.announcement.sequence }}
             />
           )}
         </>

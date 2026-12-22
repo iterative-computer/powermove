@@ -18,17 +18,17 @@ use pm_kernel::commands::{
     properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
-    Command, CompCommand, ContentCommand, DocumentStore, EffectCommand, GroupCommand,
-    KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand, Origin, PropertyCommand,
+    Command, CommentAuthor, CommentCommand, CompCommand, ContentCommand, DocumentStore,
+    EffectCommand, GroupCommand, KeyframeCommand, LayerCommand, LibraryCommand,
+    Origin, PropertyCommand,
 };
 use pm_kernel::commands::transform::FrameFit;
 use pm_model::{Node, NodeKind};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// Commands accepted beyond the published list (`OPERATIONS` stays the
-/// frozen catalog's): documented in the script types.
-pub const MORE_OPERATIONS: &[&str] = &["set_media_ext"];
+/// Commands accepted beyond the published list, documented in the script types.
+pub const MORE_OPERATIONS: &[&str] = &["set_media_ext", "reply_comment", "set_comment_status"];
 pub const OPERATIONS: &[&str] = &[
     "set_property",
     "replace_keyframes",
@@ -58,8 +58,6 @@ pub const OPERATIONS: &[&str] = &[
     "set_effect",
     "set_transition",
     "set_scene_parameter",
-    "add_marker",
-    "remove_marker",
     "create_section",
     "update_section",
     "transform_layers",
@@ -301,7 +299,7 @@ fn comp_patch(v: &Value) -> Result<CompPatch> {
     })
 }
 /// The planning document at one point of a batch, read where the realized
-/// project would be: the open composition's layers (`layers`), markers and
+/// project would be: the open composition's layers (`layers`) and
 /// the project's library. Holding the snapshot keeps it readable after the
 /// scratch store moves on.
 struct Doc(pm_kernel::Snapshot);
@@ -705,6 +703,25 @@ pub(crate) fn plan_edits_on_store(
     mode: Option<EditMode>,
 ) -> Result<Edits> {
     plan_on_store(scratch, gesture, selection, cleaned, time, state, mode)
+}
+
+/// Signs the comment edits among `edits` with the agent making them; a
+/// caller can't name itself (`agent` is no field of either command).
+pub(crate) fn sign_comments(edits: &mut [Result<Value>], agent: &str) {
+    for c in edits.iter_mut().flatten() {
+        if matches!(c["type"].as_str(), Some("reply_comment" | "set_comment_status")) {
+            c["agent"] = json!(agent);
+        }
+    }
+}
+fn comment_author(c: &Value) -> CommentAuthor {
+    CommentAuthor::agent(c["agent"].as_str().unwrap_or("Agent"))
+}
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or_default()
 }
 
 pub(crate) fn prepare_edits(args: &Value, mode: EditMode) -> Result<Vec<Result<Value>>> {
@@ -1577,29 +1594,28 @@ fn plan_on_store(
                 }
                 .into()
             }
-            "add_marker" => {
-                let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("marker"));
-                data = json!({"id":id});
-                MarkerCommand::Add {
-                    comp: None,
+            "reply_comment" => {
+                let id = required(&c, "comment")?;
+                let message_id = pm_kernel::new_id("message");
+                data = json!({"id":id,"messageId":message_id});
+                CommentCommand::Reply {
                     id,
-                    time: number(&c, "time", time)?,
-                    name: text(&c, "name"),
+                    message_id,
+                    text: required(&c, "text")?,
+                    author: comment_author(&c),
+                    at: now_ms(),
                 }
                 .into()
             }
-            "remove_marker" => {
-                let idx = index(&c, "index")?;
-                data = p
-                    .comp_field("markers")
-                    .get(idx)
-                    .cloned()
-                    .ok_or_else(|| Error::invalid("Marker not found"))?;
-                MarkerCommand::Remove {
-                    comp: None,
-                    index: idx,
-                }
-                .into()
+            "set_comment_status" => {
+                let id = required(&c, "comment")?;
+                let resolved = match c["status"].as_str() {
+                    Some("resolved") => true,
+                    Some("open") => false,
+                    _ => return Err(Error::invalid("status must be \"resolved\" or \"open\"")),
+                };
+                data = json!({"id":id,"status":c["status"]});
+                CommentCommand::SetResolved { id, resolved, author: comment_author(&c), at: now_ms() }.into()
             }
             "create_section" => {
                 data = json!({"id":c["section"]["id"]});
@@ -1762,16 +1778,6 @@ fn plan_on_store(
                     .unwrap_or(Value::Null);
             }
         }
-        if kind == "add_marker" {
-            data = after
-                .comp_field("markers")
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["id"] == id)
-                .unwrap()
-                .clone();
-        }
         if kind == "replace_keyframes" {
             let path = c["path"].as_str().unwrap();
             let props = crate::views::properties(layer.unwrap());
@@ -1797,7 +1803,7 @@ fn plan_on_store(
         }
         if mode.is_some() {
             let new_id = match kind.as_str() {
-                "add_marker" | "create_section" | "add_composition" | "duplicate_composition" => {
+                "create_section" | "add_composition" | "duplicate_composition" => {
                     data["id"].as_str()
                 }
                 "add_effect" => data["effectId"].as_str(),
@@ -1910,8 +1916,8 @@ pub fn describe(c: &Value) -> String {
         "remove_effect" => "Remove effect",
         "set_effect" => "Edit effect",
         "set_scene_parameter" => "Set scene control",
-        "add_marker" => "Add marker",
-        "remove_marker" => "Remove marker",
+        "reply_comment" => "Reply to comment",
+        "set_comment_status" => "Update comment",
         "create_section" => "Create section",
         "update_section" => "Update section",
         _ => kind,
@@ -2462,9 +2468,16 @@ mod tests {
         assert!(super::layer_patch(&json!({"labelColor":"rgb(1,2,3)"}), 0.).is_err());
     }
 
+    #[test]
+    fn retired_marker_commands_are_rejected_before_planning() {
+        for kind in ["add_marker", "remove_marker"] {
+            assert!(super::clean_commands(&[json!({"type":kind})]).is_err());
+        }
+    }
+
     /// Planning on the published snapshot gives what planning on the whole
     /// project's JSON gave: names, indexes and $selection resolve the same
-    /// after each command, and results read the same layers and markers.
+    /// after each command, and results read the same layers.
     #[test]
     fn planning_on_the_snapshot_matches_planning_on_project_json() {
         let layer = |id: &str, name: &str| {
@@ -2473,7 +2486,6 @@ mod tests {
         };
         let project = json!({"id":"P","name":"Plan","compId":"C","compName":"Main","w":320,"h":180,
             "fps":30,"dur":4,"bg":"#000000","assets":{},"comps":{},
-            "markers":[{"id":"m1","t":1,"name":"Beat"}],
             "layers":[layer("a","Title"),layer("b","Logo"),layer("c","Back")]});
         let commands: Vec<Value> = vec![
             json!({"type":"set_property","target":"title","path":"opacity","value":50}),
@@ -2481,7 +2493,6 @@ mod tests {
             json!({"type":"add_layer","id":"n1","layerType":"solid","name":"New"}),
             json!({"type":"set_layer","target":"$selection","patch":{"name":"Picked"}}),
             json!({"type":"delete_layers","targets":["mark"]}),
-            json!({"type":"remove_marker","index":0}),
         ];
         let cleaned = super::clean_commands(&commands).unwrap();
         let store = pm_kernel::DocumentStore::new_untitled(crate::model(&project));
@@ -2500,6 +2511,5 @@ mod tests {
         assert_eq!(data(2)["layer"]["name"], "New", "the added layer as JSON");
         assert_eq!(data(3)["id"], "n1", "$selection follows the add");
         assert_eq!(data(4)["ids"], json!(["b"]), "by the name set earlier");
-        assert_eq!(data(5)["name"], "Beat", "the open composition's marker");
     }
 }

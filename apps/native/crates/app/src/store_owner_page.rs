@@ -35,18 +35,17 @@ impl StoreWindow {
         // published that has none) is a refresh that failed: the offline
         // state with Try Again, never an empty page.
         if owner_page_incomplete(detail, live_banner) {
-            return Some(self.load_failed(cx));
+            return Some(self.load_failed(false, cx));
         }
         let status = release.map_or_else(
             || "No live versions".to_owned(),
             |release| {
                 let date = relative_date(&release.published_at, today());
                 if date.is_empty() {
-                    format!("Live for everyone · {}", release.version)
+                    "Live for everyone".to_owned()
                 } else {
                     format!(
-                        "Live for everyone · {} · Published {}",
-                        release.version,
+                        "Live for everyone · Published {}",
                         if matches!(date.as_str(), "Today" | "Yesterday") {
                             date.to_lowercase()
                         } else {
@@ -56,63 +55,17 @@ impl StoreWindow {
                 }
             },
         );
-        let banner = live_banner.then(|| {
-            let url = format!(
-                "{}/v1/store/x/{coordinate}",
-                pm_compat_runner::store_install::ORIGIN.trim_end_matches('/')
-            );
-            div()
-                .id("store-owner-live")
-                .debug_selector(|| "store-owner-live".into())
-                .flex()
-                .items_center()
-                .gap(px(t.space.md))
-                .p(px(t.space.md))
-                .corner(t, t.radius.lg)
-                .bg(ink(c.success, t.ink.tint))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(t.metrics.symbol_toolbar))
-                        .rounded_full()
-                        .bg(rgb(c.success))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(self.kit().symbol(
-                            "checkmark",
-                            t.metrics.symbol_inline,
-                            Weight::Semibold,
-                            c.window,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .text_role(t, Text::Label)
-                                .child(format!("{} is live", listing.name)),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(c.muted))
-                                .child("It’s in the list and in search."),
-                        ),
-                )
-                .child(
-                    self.button("store-copy-link", "Copy Link", true, false)
-                        .rounded_full()
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                            v.message = Some("Link copied.".into());
-                            cx.notify();
-                        })),
-                )
-        });
+        let url = format!(
+            "{}/v1/store/x/{coordinate}",
+            pm_compat_runner::store_install::ORIGIN.trim_end_matches('/')
+        );
+        let copy = self
+            .button("store-copy-link", "Copy Link", release.is_some(), false)
+            .on_click(cx.listener(move |v, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                v.message = Some("Link copied.".into());
+                cx.notify();
+            }));
         let listing_edit = detail.clone();
         let edit = self
             .button(
@@ -121,24 +74,21 @@ impl StoreWindow {
                 self.busy.is_none(),
                 false,
             )
-            .rounded_full()
             .on_click(
                 cx.listener(move |v, _, window, cx| {
                     v.edit_owner_listing(&listing_edit, window, cx)
                 }),
             );
-        let update = if let Some(item) = local.filter(|i| i.changed && i.broken.is_none()) {
+        let update = local.filter(|i| i.changed && i.broken.is_none()).map(|item| {
             let id = item.id.clone();
             self.button(
                 "store-owner-update",
                 "Publish Update…",
                 self.busy.is_none(),
-                true,
+                false,
             )
             .on_click(cx.listener(move |v, _, window, cx| v.publish(id.clone(), window, cx)))
-        } else {
-            self.button("store-owner-update", "No changes to publish", false, false)
-        };
+        });
         let menu_listing = listing.clone();
         let menu_local = local.map(|item| item.id.clone());
         let menu_version = release.map(|r| r.version.clone());
@@ -173,142 +123,169 @@ impl StoreWindow {
                 )
                 .child(by)
         });
-        let head = div()
+        let live = div()
             .flex()
             .items_center()
-            .gap(px(t.space.lg))
-            .child(self.icon_well(&listing.slug, icon, self.hero_size()))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_role(t, Text::Display)
-                            .child(listing.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.xs))
-                            .text_color(rgb(c.muted))
-                            .children(release.map(|_| {
-                                div().size(px(t.space.sm)).rounded_full().bg(rgb(c.success))
-                            }))
-                            .child(status),
-                    )
-                    .children(forked),
+            .gap(px(t.space.sm))
+            .children(
+                release.map(|_| div().size(px(t.space.sm)).rounded_full().bg(rgb(c.success))),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.xs))
-                    .child(edit)
-                    .child(update.rounded_full())
-                    .child(menu),
-            );
-        let stats =
+            .child(status);
+        let head = self.listing_title(
+            listing,
+            icon,
+            [live.into_any_element()]
+                .into_iter()
+                .chain(forked.map(IntoElement::into_any_element)),
+        );
+        // The listing's own controls row: the live version, its counts, then
+        // what its maker can do.
+        let forks = listing.fork_count.map(|count| {
             div()
                 .flex()
-                .pb(px(t.space.md))
-                .child(self.owner_stat("Installs", listing.install_count))
-                .children(listing.fork_count.map(|count| {
-                    div()
-                        .flex()
-                        .flex_1()
-                        .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
-                        .child(self.owner_stat("Forks", count).pl(px(t.space.xl)).children(
-                            (count > 0).then(|| {
-                                let repo = listing.repo_id.clone();
-                                self.link(
-                                    "store-owner-forks",
-                                    if self.owner_forks.is_some() {
-                                        "Hide forks"
-                                    } else {
-                                        "See what they changed"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    move |v, _, _, cx| v.load_owner_forks(repo.clone(), cx),
-                                ))
-                            }),
-                        ))
-                }));
-        Some(div().flex().flex_col().gap(px(t.space.xl))
-            .children(banner)
-            .child(head)
-            .child(self.kit().separator())
-            .child(stats)
-            .children(self.owner_forks_view(cx))
-            .child(self.kit().separator())
-            .child(div().flex().flex_col().gap(px(t.space.sm))
-                .child(div().text_role(t, Text::Heading).child("Versions"))
-                .children(detail.releases.iter().map(|release| self.owner_release(listing, release, cx)))
-                .child(div().text_role(t, Text::Caption).text_color(rgb(c.muted))
-                    .child("Withdrawing a version stops new installs. People who have it keep it."))))
-    }
-
-    fn owner_forks_view(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let t = &self.tokens;
-        let body = match self.owner_forks.as_ref()? {
-            Load::Loading => self.status("Looking for public forks…"),
-            Load::Failed(error) => self.status(error),
-            Load::Ready(forks) if forks.is_empty() => {
-                self.status("No public forks are available to compare.")
-            }
-            Load::Ready(forks) => div()
-                .flex()
-                .flex_col()
-                .gap(px(t.space.sm))
-                .children(forks.iter().map(|fork| {
-                    let fork = fork.clone();
+                .items_center()
+                .gap(px(t.space.md))
+                .child(self.meta_item(
+                    "arrow.triangle.branch",
+                    short_count(count),
+                    if count == 1 { "fork" } else { "forks" },
+                ))
+                .children((count > 0).then(|| {
+                    let repo = listing.repo_id.clone();
                     self.link(
-                        format!("store-compare-{}", fork.repo_id),
-                        format!("{} · {}", fork.name, fork.handle),
+                        "store-owner-forks",
+                        if self.owner_forks.is_some() {
+                            "Hide Changes"
+                        } else {
+                            "See Changes"
+                        },
                     )
-                    .on_click(cx.listener(move |v, _, _, cx| v.compare_fork(&fork, cx)))
+                    .on_click(cx.listener(move |v, _, _, cx| v.load_owner_forks(repo.clone(), cx)))
                 }))
-                .children(
-                    self.fork_changes
-                        .as_ref()
-                        .map(|(_, changes)| match changes {
-                            Load::Loading => self.status("Comparing files…"),
-                            Load::Failed(error) => self.status(error),
-                            Load::Ready(files) if files.is_empty() => {
-                                self.status("No files changed.")
-                            }
-                            Load::Ready(files) => {
-                                self.kit().card().children(files.iter().enumerate().map(
-                                    |(i, file)| {
-                                        div()
-                                            .when(i > 0, |d| d.child(self.card_separator()))
-                                            .child(self.info_row(
-                                                &file.path,
-                                                div().child(match file.status.as_str() {
-                                                    "added" => "Added",
-                                                    "removed" => "Removed",
-                                                    _ => "Changed",
-                                                }),
-                                            ))
-                                    },
-                                ))
-                            }
-                        }),
-                ),
-        };
+        });
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(t.space.xl))
+            .text_role(t, Text::Title)
+            .children(release.map(|release| self.version_chip(&release.version)))
+            .child(self.meta_item(
+                "arrow.down.circle",
+                short_count(listing.install_count),
+                if listing.install_count == 1 { "install" } else { "installs" },
+            ))
+            .children(forks)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(t.space.md))
+                    .children(update)
+                    .child(edit)
+                    .child(copy)
+                    .child(menu),
+            );
+        let mut versions: Vec<AnyElement> = detail
+            .releases
+            .iter()
+            .map(|release| self.owner_release(listing, release, cx).into_any_element())
+            .collect();
+        versions.push(
+            self.table_row()
+                .text_color(rgb(c.muted))
+                .child("Withdrawing a version stops new installs. People who have it keep it.")
+                .into_any_element(),
+        );
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(t.space.sm))
-                .child(div().text_role(t, Text::Heading).child("Public forks"))
-                .child(body),
+                .gap(px(t.space.xl))
+                .child(head)
+                .child(controls)
+                .children(self.owner_forks_view(cx))
+                .child(self.list_card(self.card_header("clock.fill", "Versions".into()), versions)),
         )
+    }
+
+    fn owner_forks_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let t = &self.tokens;
+        let note = |text: &str| {
+            vec![
+                self.table_row()
+                    .text_color(rgb(t.colors.muted))
+                    .child(text.to_owned())
+                    .into_any_element(),
+            ]
+        };
+        let rows = match self.owner_forks.as_ref()? {
+            Load::Loading => note("Looking for public forks…"),
+            Load::Failed(error) => note(error),
+            Load::Ready(forks) if forks.is_empty() => {
+                note("No public forks are available to compare.")
+            }
+            Load::Ready(forks) => {
+                let mut rows = Vec::new();
+                for fork in forks {
+                    let target = fork.clone();
+                    rows.push(
+                        self.repo_row(
+                            "arrow.triangle.branch",
+                            t.colors.muted,
+                            fork.name.clone(),
+                            fork.handle.clone(),
+                        )
+                        .child(
+                            self.link(format!("store-compare-{}", fork.repo_id), "Compare")
+                                .on_click(
+                                    cx.listener(move |v, _, _, cx| v.compare_fork(&target, cx)),
+                                ),
+                        )
+                        .into_any_element(),
+                    );
+                    let Some((_, changes)) = self
+                        .fork_changes
+                        .as_ref()
+                        .filter(|(repo, _)| *repo == fork.repo_id)
+                    else {
+                        continue;
+                    };
+                    rows.extend(match changes {
+                        Load::Loading => note("Comparing files…"),
+                        Load::Failed(error) => note(error),
+                        Load::Ready(files) if files.is_empty() => note("No files changed."),
+                        Load::Ready(files) => files
+                            .iter()
+                            .map(|file| {
+                                self.table_row()
+                                    .pl(px(t.space.lg + ROW_SYMBOL + t.space.md))
+                                    .child(self.kit().symbol(
+                                        file_symbol(&file.path),
+                                        ROW_SYMBOL,
+                                        Weight::Regular,
+                                        t.colors.muted,
+                                    ))
+                                    .child(
+                                        div().flex_1().min_w(px(0.)).truncate().child(file.path.clone()),
+                                    )
+                                    .child(div().text_color(rgb(t.colors.muted)).child(
+                                        match file.status.as_str() {
+                                            "added" => "Added",
+                                            "removed" => "Removed",
+                                            _ => "Changed",
+                                        },
+                                    ))
+                                    .into_any_element()
+                            })
+                            .collect(),
+                    });
+                }
+                rows
+            }
+        };
+        Some(self.list_card(self.card_header("arrow.triangle.branch", "Public Forks".into()), rows))
     }
 
     fn load_owner_forks(&mut self, repo: String, cx: &mut Context<Self>) {
@@ -355,84 +332,45 @@ impl StoreWindow {
         cx.notify();
     }
 
-    fn owner_stat(&self, label: &str, count: u64) -> Div {
-        let t = &self.tokens;
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .gap(px(t.space.xs))
-            .child(
-                div()
-                    .text_color(rgb(t.colors.muted))
-                    .child(label.to_owned()),
-            )
-            .child(div().text_role(t, Text::Display).child(short_count(count)))
-    }
-
+    /// A version: its notes and date, and the way to withdraw it.
     fn owner_release(&self, listing: &Listing, release: &Release, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
         let listing = listing.clone();
         let version = release.version.clone();
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.lg))
-                    .py(px(t.space.xs))
-                    .child(self.version_text(version.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_color(rgb(t.colors.secondary))
-                            .child(release.notes.clone().unwrap_or_default()),
-                    )
-                    .child(self.version_text(relative_date(&release.published_at, today())))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .justify_end()
-                            .w(px(t.metrics.value_column))
-                            .child(if release.withdrawn {
-                                // Set as the quiet Withdraw button's label is,
-                                // so the column's words line up.
-                                div()
-                                    .debug_selector(|| "store-withdrawn".into())
-                                    .flex()
-                                    .items_center()
-                                    .h(px(t.metrics.control))
-                                    .px(px(t.space.md))
-                                    .text_role(t, Text::Label)
-                                    .text_color(rgb(t.colors.muted))
-                                    .child("Withdrawn")
-                                    .into_any_element()
-                            } else {
-                                let enabled = self.busy.is_none();
-                                self.kit()
-                                    .button(
-                                        format!("store-withdraw-{version}"),
-                                        "Withdraw",
-                                        Button::Quiet,
-                                        None,
-                                        None,
-                                    )
-                                    .text_color(rgb(t.colors.muted))
-                                    .aria_disabled(!enabled)
-                                    .when(enabled, |d| {
-                                        d.on_click(cx.listener(move |v, _, window, cx| {
-                                            v.confirm_withdraw(&listing, &version, window, cx)
-                                        }))
-                                    })
-                                    .into_any_element()
-                            }),
-                    ),
-            )
-            .child(self.kit().separator())
+        let end = if release.withdrawn {
+            div()
+                .debug_selector(|| "store-withdrawn".into())
+                .text_color(rgb(t.colors.muted))
+                .child("Withdrawn")
+                .into_any_element()
+        } else {
+            let enabled = self.busy.is_none();
+            self.link(format!("store-withdraw-{version}"), "Withdraw…")
+                .text_color(rgb(t.colors.muted))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |v, _, window, cx| {
+                        v.confirm_withdraw(&listing, &version, window, cx)
+                    }))
+                })
+                .into_any_element()
+        };
+        self.repo_row(
+            "tag",
+            t.colors.muted,
+            format!("Version {}", release.version),
+            div()
+                .truncate()
+                .child(release.notes.clone().unwrap_or_default()),
+        )
+        .child(self.version_text(relative_date(&release.published_at, today())))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .justify_end()
+                .w(px(t.metrics.value_column * 0.75))
+                .child(end),
+        )
     }
 
     fn owner_menu(

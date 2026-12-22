@@ -8,6 +8,7 @@ import {
 } from "../../src/builtin";
 import type {
   Binding,
+  CommentRow,
   InspectorModel,
   InspectorSectionSlot,
   InspectorSnapshot,
@@ -34,6 +35,7 @@ export class InspectorSession {
     time: 0,
   };
   private tool: ToolState | null = null;
+  private threads: CommentRow[] = [];
   private contributedSlots: InspectorSectionSlot[] = [];
   private started = false;
   constructor(
@@ -52,6 +54,9 @@ export class InspectorSession {
   setToolState(next: ToolState | null) {
     this.tool = next ? normalizeToolState(next) : null;
     this.notify();
+  }
+  comments() {
+    return this.threads;
   }
   sectionSlots() {
     return this.contributedSlots;
@@ -171,7 +176,20 @@ export class InspectorSession {
       ["tool"],
     );
     if (this.alive) this.stops.push(stopTool);
-    else await stopTool();
+    else return stopTool();
+    const stopComments = await this.host.subscribe(
+      "inspector:comments",
+      "project",
+      (value) => {
+        const threads = (value as { threads?: unknown } | null)?.threads;
+        if (!this.alive || !Array.isArray(threads)) return;
+        this.threads = threads as CommentRow[];
+        this.notify();
+      },
+      ["comments"],
+    );
+    if (this.alive) this.stops.push(stopComments);
+    else await stopComments();
   }
   /** The latest refresh asked for; an older one never publishes over it. */
   private refreshes = 0;
@@ -309,7 +327,8 @@ export class InspectorSession {
         (intent.type === "collapse" ||
           intent.type === "vector-action" ||
           (intent.type === "set-value" &&
-            intent.row.startsWith("vector-control."))) &&
+            (intent.row.startsWith("vector-control.") ||
+              intent.row.startsWith("3d.organize.")))) &&
         this.alive &&
         value &&
         typeof value === "object" &&
@@ -335,6 +354,18 @@ export class InspectorSession {
         parts.items.some((part) => part.v === intent.value)
       );
     if (target.first.locked) return false;
+    if (parts.editableLabels && parts.active !== null) {
+      const prefix = `3d.organize.${parts.active}.`;
+      if (intent.row === prefix + "undo")
+        return !!parts.canUndoLabels && intent.value === null;
+      if (intent.row === prefix + "restore") return intent.value === null;
+      if (intent.row === prefix + "label" || intent.row === prefix + "group")
+        return (
+          typeof intent.value === "string" &&
+          (intent.row.endsWith(".group") || !!intent.value.trim()) &&
+          [...intent.value].length <= 64
+        );
+    }
     if (
       typeof intent.value === "boolean" &&
       parts.items.some((part) => intent.row === `3d.part.${part.v}.visible`)

@@ -1,8 +1,7 @@
 /**
  * The turn's clock and phase, and the "Latest" capsule. The running turn
- * says what it is doing on its own line at the end of the transcript
- * (`LiveLine` in view.tsx), with the turn's one clock counted from the
- * send; a provider gone quiet is an in-flow notice there too. Only while
+ * counts under the person's message and says what it is doing on its own
+ * line at the end of the transcript (view.tsx), one clock from the send; a provider gone quiet is an in-flow notice there too. Only while
  * the person has scrolled away does a capsule float above the composer:
  * "Latest", drawn by the host as the system's glass capsule (`v4_glass`,
  * from `metadata.glassPill`); its children are the flat drawing shown where
@@ -12,7 +11,7 @@ import * as UI from "../../src/components";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Json } from "../../src/protocol";
 import type { NativeFacts, Snapshot } from "./contract";
-import { messages, providerName, type Entry } from "./present";
+import { messages, providerName } from "./present";
 
 const t = UI.token;
 type Style = Record<string, string | number | null | { token: string }>;
@@ -79,11 +78,6 @@ export function quietProvider(s: Snapshot): string {
  * scrolled away from the end. The turn's own status is in the transcript. */
 export function pillState(away: boolean): Pill | null {
   return away ? { label: "", detail: "", tone: null, lead: null, stacked: false, buttons: [LATEST] } : null;
-}
-
-/** The transcript without its own "Working for 12s" row: the live line says it. */
-export function withoutTurnStatus(list: Entry[]): Entry[] {
-  return list.filter((e) => e.kind !== "working");
 }
 
 const row: Style = { display: "flex", flexDirection: "row", alignItems: "center" };

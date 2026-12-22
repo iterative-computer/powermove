@@ -138,6 +138,11 @@ struct LayerPreview {
     serial: u64,
     sample: Option<(DragSample, u64)>,
 }
+/// A publication as the client's window shows it: a native host lays its
+/// extensions' v4 `timeline.chrome` over the stored workspace
+/// (`pm_builtins::Builtins::timeline_published`).
+pub type PublicationView =
+    Arc<dyn Fn(Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> + Send + Sync>;
 /// Awaitable kernel adapter. No wait(), call_blocking(), platform or JS calls.
 /// Caller identity is injected so agent/MCP lock protections are retained.
 pub struct TimelineClient {
@@ -150,6 +155,8 @@ pub struct TimelineClient {
     switch_gesture: Option<u64>,
     preview: Option<LayerPreview>,
     adopted: Option<Arc<pm_model::Value>>,
+    /// How the model reads publications; absent, as the kernel stores them.
+    view: Option<PublicationView>,
     /// The snapping setting as this client last applied or wrote it
     /// (`SNAP_UNSEEN` before the first sync). A model that differs from it
     /// was toggled here; a setting that differs was changed elsewhere.
@@ -183,16 +190,27 @@ impl TimelineClient {
             switch_gesture: None,
             preview: None,
             adopted: None,
+            view: None,
             snap_seen: SNAP_UNSEEN.into(),
         };
         this.sync()?;
         Ok(this)
     }
+    /// The model reads publications through `view` from now on (its chrome
+    /// with the window's `timeline.chrome` over the stored workspace's).
+    pub fn set_view(&mut self, view: PublicationView) {
+        self.view = Some(view);
+    }
+    /// The open project's publication as the model reads it.
+    pub fn published(&self) -> Option<Arc<pm_kernel::Published>> {
+        let p = self.kernel.published(&self.project)?;
+        Some(match &self.view {
+            Some(view) => view(p),
+            None => p,
+        })
+    }
     pub fn sync(&mut self) -> Result<(), ClientError> {
-        let p = self
-            .kernel
-            .published(&self.project)
-            .ok_or(ClientError::Closed)?;
+        let p = self.published().ok_or(ClientError::Closed)?;
         self.model.sync(&p);
         self.follow_snapping();
         if self.preview.as_ref().is_some_and(|preview| {
@@ -459,10 +477,7 @@ impl TimelineClient {
     }
     fn preview_sample(&mut self, sample: DragSample) -> Result<Ack, ClientError> {
         use pm_model::{Document, Op, Patch};
-        let p = self
-            .kernel
-            .published(&self.project)
-            .ok_or(ClientError::Closed)?;
+        let p = self.published().ok_or(ClientError::Closed)?;
         if !self.model.follows_snapshot(&p.snapshot) {
             self.model.sync(&p);
         }
@@ -761,10 +776,7 @@ impl TimelineClient {
     /// Adopt view facts another client of this project persisted. Rows depend
     /// on them, so a native surface and the panel worker must agree.
     pub fn adopt_view(&mut self) -> Result<bool, ClientError> {
-        let p = self
-            .kernel
-            .published(&self.project)
-            .ok_or(ClientError::Closed)?;
+        let p = self.published().ok_or(ClientError::Closed)?;
         let view = p.ui_state.timeline.clone();
         if self
             .adopted

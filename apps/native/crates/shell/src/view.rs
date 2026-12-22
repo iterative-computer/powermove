@@ -18,10 +18,12 @@ use std::{
     rc::Rc,
     time::Duration,
 };
-use unicode_segmentation::UnicodeSegmentation;
 
 #[path = "still_drag.rs"]
 mod still_drag;
+#[path = "tab_strip.rs"]
+mod tab_strip;
+use tab_strip::{Strip, TabFace, fade_right, fade_sides};
 
 /// The frozen input zones and the one prospective destination.
 #[derive(Clone)]
@@ -35,7 +37,15 @@ struct PanelDrag {
     moved: bool,
     preview: Option<DropPreview>,
     aim: Option<DropPreview>,
-    chip: Option<still_drag::Chip>,
+    /// `preview` is a line between two tabs of a header, for a whole stack.
+    line: bool,
+    over_header: bool,
+    /// The tab in hand, once it moves.
+    carry: Option<still_drag::Carry>,
+    /// The headers' tabs as they stood at pick-up.
+    strips: HashMap<still_drag::Key, Strip>,
+    /// The press showed its tab: kept, and saved, whatever the drag does.
+    activated: bool,
     /// False for a panel dragged in from outside.
     live: bool,
     geometry: Geometry,
@@ -60,6 +70,16 @@ enum Gesture {
     Area(AreaDrag),
     Resize(Divider, Point<Pixels>, Layout),
     Panel(PanelDrag),
+}
+
+impl PanelDrag {
+    /// Seconds since the drag's own scrolling last moved something.
+    fn scroll_dt(&mut self) -> f32 {
+        let now = crate::drag::now();
+        self.scroll_tick.replace(now).map_or(0., |last| {
+            now.saturating_duration_since(last).as_secs_f32().min(0.05)
+        })
+    }
 }
 
 fn panel_history_direction(command: &str) -> Option<bool> {
@@ -139,6 +159,8 @@ pub struct Editor {
     ink_swap_queued: bool,
     /// Tabs sliding along their strips after the same changes.
     tab_slides: crate::drag::TabSlides,
+    /// Each header's tabs as last drawn.
+    strips: HashMap<still_drag::Key, Strip>,
     /// Where each extension body was placed this frame (its panel's
     /// animated rect, less the header and the dividers' grab).
     native_body_rects: Vec<(String, Rect)>,
@@ -175,7 +197,7 @@ pub struct Editor {
     /// What the last render could not fit: tab titles drawn cut short
     /// (panel id, title as drawn) and tab strips that scroll (their ids).
     /// `layout_check` reads it.
-    fit_clipped: Vec<(String, String)>,
+    fit_clipped: Vec<String>,
     fit_scrolling: Vec<Vec<String>>,
     gesture: Option<Gesture>,
     cancelled_press: bool,
@@ -274,10 +296,9 @@ struct TabScroll {
 #[cfg(test)]
 struct RenderedTabLabel {
     left: f32,
-    right: f32,
-    font_size: f32,
     tab_width: f32,
-    floor: f32,
+    natural: f32,
+    font_size: f32,
 }
 
 impl TabScroll {
@@ -368,6 +389,7 @@ impl Editor {
             ink: Default::default(),
             ink_swap_queued: false,
             tab_slides: Default::default(),
+            strips: HashMap::new(),
             native_body_rects: Vec::new(),
             #[cfg(test)]
             native_clip_rects: Vec::new(),
@@ -884,7 +906,11 @@ impl Editor {
         let moved = matches!(&g, Gesture::Panel(d) if d.moved);
         if let Gesture::Panel(drag) = g {
             if drag.live {
+                self.settle_tabs(&drag);
                 self.maximized_panel = drag.original_maximized;
+            }
+            if drag.activated {
+                self.save();
             }
         } else {
             self.layout = g.original();
@@ -2855,7 +2881,11 @@ impl Editor {
             moved: false,
             preview: None,
             aim: None,
-            chip: None,
+            line: false,
+            over_header: false,
+            carry: None,
+            strips: self.strips.clone(),
+            activated: false,
             live,
             geometry: self.geometry_with_painted_tabs(),
             scrolled: HashMap::new(),
@@ -2883,7 +2913,7 @@ impl Editor {
     /// when the destination changes, never to display that layout itself.
     fn retarget(&mut self, scrolled: bool) {
         let painted = matches!(&self.gesture, Some(Gesture::Panel(d)) if d.live && d.moved && !d.lifted && d.original == self.layout)
-            .then(|| self.geometry_with_painted_tabs());
+            .then(|| (self.geometry_with_painted_tabs(), self.strips.clone()));
         let Some(Gesture::Panel(drag)) = &mut self.gesture else {
             return;
         };
@@ -2895,32 +2925,65 @@ impl Editor {
             self.slides.snap();
             self.tab_slides.snap();
             if drag.original == self.layout {
-                if let Some(painted) = painted { drag.geometry = painted; }
+                if let Some((geometry, strips)) = painted {
+                    drag.geometry = geometry;
+                    drag.strips = strips;
+                }
             }
+            drag.carry = drag.pick_up(&self.tokens);
             self.reveal_motion = None;
             self.reveal_panel = None;
         }
         let zones = Self::drag_zones(drag);
         let (bounds, tokens) = (self.dock_bounds, &self.tokens);
         let at = (f32::from(drag.at.x), f32::from(drag.at.y));
-        let aim = crate::drag::steady(drag.aim, at, |at| {
-            drag.original
-                .drag_zone(&zones, bounds, at, tokens, &drag.id, drag.stack)
-                .ok()
-        });
-        let changed = aim.map(|p| p.target) != drag.aim.map(|p| p.target);
+        // A tab in a strip lands where the strip has made room for it.
+        let slot = drag.slot(&zones, tokens);
+        let was = drag.carry.as_mut().and_then(|carry| std::mem::replace(&mut carry.over, slot));
+        let aim = match slot {
+            Some(slot) => Some(DropPreview {
+                target: drag.slot_target(slot),
+                rect: Rect::default(),
+                near: layout::Near::Tab(slot.key.0, slot.key.1),
+            }),
+            None => crate::drag::steady(drag.aim.filter(|_| was.is_none()), at, |at| {
+                drag.original
+                    .drag_zone(&zones, bounds, at, tokens, &drag.id, drag.stack)
+                    .ok()
+            }),
+        };
+        let line = slot.is_none()
+            && zones.panels.iter().any(|p| zones.header_rect(p, tokens).contains(at.0, at.1));
+        let changed = aim.map(|p| p.target) != drag.aim.map(|p| p.target)
+            || slot.is_some() != was.is_some()
+            || line != drag.over_header;
         if !changed && !scrolled {
             return;
         }
         drag.aim = aim;
+        drag.over_header = line;
+        let mut on_line = false;
         drag.preview = aim.and_then(|mut p| {
             let mut next = drag.original.clone();
             next.apply_drop(&drag.id, &p, drag.stack).ok()?;
             if next == drag.original {
                 return None;
             }
-            if let Some(line) = still_drag::tab_line(p.target, &zones, tokens) {
-                p.rect = line;
+            if slot.is_some() {
+                return Some(p);
+            }
+            if let DropTarget::Tab { dock, group, .. } = p.target {
+                // Over a header, between which tabs; over a body, the whole
+                // panel it joins.
+                if let Some(rect) = line.then(|| still_drag::tab_line(p.target, &zones, tokens)).flatten() {
+                    on_line = true;
+                    p.rect = rect;
+                } else {
+                    p.rect = zones.panels.iter().find(|q| (q.dock, q.group) == (dock, group))?.rect;
+                    if let Some(viewport) = zones.side_docks.get(&dock) {
+                        p.rect = p.rect.intersection(*viewport);
+                    }
+                }
             } else {
                 let (dock, group, _) = next.find(&drag.id)?;
                 let layout = next.visible_geometry(bounds, tokens, &self.dock_natural_heights, &self.absent, None);
@@ -2936,7 +2999,7 @@ impl Editor {
             }
             Some(p)
         });
-
+        drag.line = on_line;
     }
     /// While a drag is held near the top or bottom of a scrolling column,
     /// the column scrolls towards that edge and the target follows.
@@ -2945,6 +3008,18 @@ impl Editor {
             return false;
         };
         if !drag.live || !drag.moved {
+            return false;
+        }
+        if drag.carry.as_ref().is_some_and(|carry| carry.over.is_some()) {
+            let dt = drag.scroll_dt();
+            let zones = Self::drag_zones(drag);
+            if drag.scroll_strip(&zones, dt, &self.tokens) {
+                window.request_animation_frame();
+                self.retarget(true);
+            } else {
+                drag.scroll_tick = None;
+            }
+            // Only the strip moved, and the overlay draws that.
             return false;
         }
         let (x, y) = (f32::from(drag.at.x), f32::from(drag.at.y));
@@ -2965,10 +3040,7 @@ impl Editor {
             drag.scroll_tick = None;
             return false;
         };
-        let now = crate::drag::now();
-        let dt = drag.scroll_tick.replace(now).map_or(0., |last| {
-            now.saturating_duration_since(last).as_secs_f32().min(0.05)
-        });
+        let dt = drag.scroll_dt();
         window.request_animation_frame();
         let next = (old + speed * dt).clamp(0., most);
         if next == old {
@@ -3096,7 +3168,7 @@ impl Editor {
         };
         if drag.id != id {
             drag.id = id.into();
-            drag.chip = None;
+            drag.carry = None;
         }
         drag.at = pointer;
         drag.moved = true;
@@ -3356,8 +3428,7 @@ impl Editor {
             }
         }
         if let Gesture::Panel(drag) = g {
-            if !drag.stack && let Some((d, g, i)) = self.layout.find(&drag.id) {
-                self.layout.docks[d].groups[g].active = i;
+            if drag.activated {
                 self.save();
             }
             cx.notify();
@@ -3389,6 +3460,13 @@ impl Editor {
         let panels = self.panels(cx);
         let name = self.moving_name(&drag.original, &drag.id, drag.stack, &panels);
         let Some(preview) = drag.preview else {
+            self.settle_tabs(&drag);
+            if drag.activated {
+                self.save();
+            }
+            if drag.carry.as_ref().is_some_and(|carry| carry.over.is_some()) {
+                return;
+            }
             let message = match drag.original.drop_outcome(
                 &Self::drag_zones(&drag),
                 self.dock_bounds,
@@ -3404,7 +3482,7 @@ impl Editor {
             return;
         };
         let (near, kind) = self.near_name(preview.near, &drag, &panels);
-        let mut next = drag.original;
+        let mut next = drag.original.clone();
         if let Err(error) = next.apply_drop(&drag.id, &preview, drag.stack) {
             self.notify_status(error.to_string(), cx);
             return;
@@ -3417,6 +3495,22 @@ impl Editor {
         };
         self.notify_status(message, cx);
         self.commit_panel_drop(next);
+        self.settle_tabs(&drag);
+    }
+    /// The tabs a drag moved glide on, from where it last drew them, to the
+    /// places they have now.
+    fn settle_tabs(&mut self, drag: &PanelDrag) {
+        let places = drag.tab_places(&Self::drag_zones(drag));
+        if places.is_empty() {
+            return;
+        }
+        self.tab_slides.resume(places);
+        if let Some(offset) = drag.strip_offset()
+            && let Some((d, g, _)) = self.layout.find(&drag.id)
+        {
+            let strip = self.layout.docks[d].groups[g].tabs[0].clone();
+            self.tab_scrolls.entry(strip).or_default().offset = offset;
+        }
     }
 
     /// While a drag is in progress, the button's real state: a release that
@@ -3456,13 +3550,18 @@ impl Editor {
         id: &str,
         at: Point<Pixels>,
         stack: bool,
-        w: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.guard_panel_drag(cx, |editor, cx| {
+        self.guard_panel_drag(cx, |editor, _| {
+            // As a tab anywhere does, it shows on the press: what the drag
+            // carries is the panel on screen.
+            let mut activated = false;
+            if !stack && let Some((d, g, i)) = editor.layout.find(id) {
+                let group = &mut editor.layout.docks[d].groups[g];
+                activated = std::mem::replace(&mut group.active, i) != i;
+            }
             let mut drag = editor.new_drag(id, at, stack, true);
-            let label = editor.moving_name(&drag.original, id, stack, &editor.panels(cx));
-            drag.chip = Some(still_drag::Chip::new(label, &editor.tokens, w));
+            drag.activated = activated;
             if let Some(host) = &editor.host {
                 host.borrow_mut().splitter_focus = false;
             }
@@ -3602,9 +3701,9 @@ impl Editor {
     pub fn layout_check(&self, cx: &App) -> serde_json::Value {
         let panels = self.panels(cx);
         let (shown, mut problems) = panel_fit(&self.layout, &self.geometry, &panels);
-        for (id, label) in &self.fit_clipped {
+        for id in &self.fit_clipped {
             problems.push(format!(
-                "the {} tab is drawn cut short (\"{label}\"): widen its group or move a tab out",
+                "the {} tab is drawn cut short: widen its group or move a tab out",
                 panels.title(id)
             ));
         }
@@ -3892,11 +3991,6 @@ fn visible_tabs(widths: &[f32], offset: f32, viewport: f32) -> (usize, usize) {
     (first.unwrap_or(0), count)
 }
 
-/// Width of a header title at `size` in the medium weight, as the tab strip draws it.
-fn title_width(text: &str, size: f32, window: &Window) -> f32 {
-    measure_tab_text(text, size, FontWeight::MEDIUM, window)
-}
-
 /// Every shown panel's size in `geometry` and the ones too small to work in.
 fn panel_fit(
     layout: &Layout,
@@ -3951,50 +4045,6 @@ fn measure_tab_text(text: &str, size: f32, weight: FontWeight, window: &Window) 
         .text_system()
         .shape_line(text.to_string().into(), px(size), &[run]);
     f32::from(line.width).ceil()
-}
-// The docked trigger has a label, a chevron and two insets. Round up for the
-// native text layout.
-fn agent_header_width(label: f32, m: &pm_design::Metrics) -> f32 {
-    label.ceil() + m.symbol_inline + 4. * m.pill_inset
-}
-
-/// Room for a header's tabs: its width less the tools, the ⌄ menu when the
-/// tabs overflow, and the restore button of a maximised panel.
-fn tab_viewport_width(width: f32, tools: f32, menu: bool, restore: bool, t: &Tokens) -> f32 {
-    let m = &t.metrics;
-    let gaps = usize::from(menu) + usize::from(tools > 0.) + usize::from(restore);
-    let reserved =
-        tools + if menu { m.hit } else { 0. } + if restore { m.symbol_inline } else { 0. };
-    (width - reserved - t.space.xs * gaps as f32 - t.space.hair).max(0.)
-}
-
-/// Measure the string that will actually paint so adjacent labels can keep
-/// the same gap even when a tab has room left over after truncation.
-fn tab_label(title: &str, natural: f32, room: f32, measure: impl Fn(&str) -> f32) -> (String, f32) {
-    if natural <= room {
-        return (title.to_owned(), natural);
-    }
-    let ellipsis = measure("…");
-    if ellipsis > room {
-        return (String::new(), 0.);
-    }
-    let fits = |prefix: &str| {
-        let label = format!("{}…", prefix.trim_end());
-        let width = measure(&label);
-        (width <= room).then_some((label, width))
-    };
-    let mut prefix = title;
-    while let Some((words, _)) = prefix.rsplit_once(char::is_whitespace) {
-        prefix = words.trim_end();
-        if let Some(label) = fits(prefix) {
-            return label;
-        }
-    }
-    title
-        .grapheme_indices(true)
-        .rev()
-        .find_map(|(index, _)| fits(&title[..index]))
-        .unwrap_or_else(|| ("…".to_owned(), ellipsis))
 }
 
 fn panel_switcher_entries(group: &layout::Group, panels: &layout::Panels) -> Vec<MenuEntry> {
@@ -5332,10 +5382,6 @@ impl Editor {
                 .child("Untitled"),
             );
         }
-        let lifted = match &self.gesture {
-            Some(Gesture::Panel(d)) if d.moved && d.live => Some(d),
-            _ => None,
-        };
         if !dragging {
             self.tab_slides.begin();
         }
@@ -5517,7 +5563,8 @@ impl Editor {
         self.painted_header_tabs = Rc::default();
         // Where each header's tabs are drawn, for drops over a header.
         let mut tab_spans: HashMap<(usize, usize), Vec<(usize, f32, f32)>> = HashMap::new();
-        let mut fit_clipped: Vec<(String, String)> = vec![];
+        let mut fit_clipped: Vec<String> = vec![];
+        let mut strips = HashMap::new();
         let mut fit_scrolling: Vec<Vec<String>> = vec![];
         #[cfg(test)]
         self.rendered_tab_labels.clear();
@@ -5551,7 +5598,6 @@ impl Editor {
             let tabs: Vec<String> = plan.map(|plan| plan.iter().map(|(id, _)| id.clone()).collect())
                 .unwrap_or_else(|| native_tabs.clone());
             let active = tabs.iter().position(|tab| tab == &id).unwrap_or(0);
-            let track_group = layout::Group { tabs: tabs.clone(), active, ..group.clone() };
             // Folded to its header (a double-click on the header).
             let hide_header = self.group_header_hidden(group);
             let header_height = if hide_header { 0. } else { m.header };
@@ -5591,7 +5637,7 @@ impl Editor {
                     (slot, mounted) => slot.or(mounted),
                 }
             };
-            let top_slot = with_mounted("top", top_slot);
+            let mut top_slot = with_mounted("top", top_slot);
             let bottom_slot = with_mounted("bottom", bottom_slot);
             let tab_title = |tab: &str| {
                 plan.and_then(|p| p.iter().find(|(id, _)| id == tab))
@@ -5605,39 +5651,6 @@ impl Editor {
                     .filter(|b| !b.is_empty());
                 (icon, badge)
             };
-            // A stack's tabs are the window's tabs (`pm_design::tab`): a
-            // regular title. A lone panel's title is its header's.
-            let label_size = t.typography.title;
-            let label_weight = if multi {
-                FontWeight::NORMAL
-            } else {
-                FontWeight(t.typography.medium_weight)
-            };
-            let decoration_widths: Vec<f32> = tabs
-                .iter()
-                .map(|tab| {
-                    let (icon, badge) = tab_decoration(tab);
-                    let icon = if icon.is_some() {
-                        m.symbol_inline + t.space.xs
-                    } else {
-                        0.
-                    };
-                    let badge = badge.map_or(0., |text| {
-                        measure_tab_text(text, t.typography.minimum, label_weight, w)
-                            + t.space.sm * 2.
-                    });
-                    icon + badge
-                })
-                .collect();
-            let widths: Vec<f32> = tabs
-                .iter()
-                .zip(&decoration_widths)
-                .map(|(tab, decoration)| {
-                    measure_tab_text(&tab_title(tab), label_size, label_weight, w)
-                        + decoration
-                        + 2. * TAB_PADDING
-                })
-                .collect();
             let header_rect = self.geometry.header_rect(&p, &t);
             if !protected {
                 header_facts.push(serde_json::json!({
@@ -5679,6 +5692,106 @@ impl Editor {
             let tab_style = controls.resolve(&t, "tab", "panelHeader", "chrome.tab");
             let header_mount = controls.components.get(&header_target);
             let panel_mount = controls.components.get(&panel_id_target);
+            // The strip stands as far in from the panel's edge as its tabs
+            // stand from the header's top: the first pill is concentric with
+            // the panel's corner.
+            let tab_inset = ((m.header - m.control) / 2.).max(0.);
+            let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
+            let tab_style = tab_style.with_stock_radius(tab_radius);
+            // A stack's tabs are the window's tabs (`pm_design::tab`): a
+            // regular title. A lone panel's title is its header's.
+            let label_size = tab_style.font_size.unwrap_or(t.typography.title);
+            let label_weight = tab_style.font_weight.map_or(
+                if multi {
+                    FontWeight::NORMAL
+                } else {
+                    FontWeight(t.typography.medium_weight)
+                },
+                FontWeight,
+            );
+            let faces: Vec<TabFace> = tabs
+                .iter()
+                .enumerate()
+                .map(|(ti, tab)| {
+                    let title = tab_title(tab);
+                    let (icon, badge) = tab_decoration(tab);
+                    let icon_width = icon.map_or(0., |_| m.symbol_inline + t.space.xs);
+                    let badge_width = badge.map_or(0., |text| {
+                        measure_tab_text(text, t.typography.minimum, label_weight, w)
+                            + t.space.xs * 3.
+                    });
+                    let ink = if ti == active {
+                        let own = tab_style.selected_text();
+                        own.or(header_style.text_color.filter(|_| !multi)).unwrap_or(c.text)
+                    } else {
+                        tab_style.text_color.unwrap_or(c.secondary)
+                    };
+                    TabFace {
+                        id: tab.clone(),
+                        content: measure_tab_text(&title, label_size, label_weight, w)
+                            + icon_width
+                            + badge_width,
+                        title: title.into(),
+                        icon: icon.map(|s| s.to_owned().into()),
+                        badge: badge.map(|s| s.to_owned().into()),
+                        ink: tint(ink, 1.),
+                        size: label_size,
+                        weight: label_weight,
+                    }
+                })
+                .collect();
+            let widths: Vec<f32> = faces.iter().map(TabFace::width).collect();
+            let custom_title = tab_title(&id) != native_title(&id) || header_mod_for(&id).is_some_and(|patch| {
+                patch.title.is_some() || patch.badge.is_some() || patch.icon.is_some()
+            });
+            let custom = self
+                .integration
+                .as_ref()
+                .filter(|_| !hide_header)
+                .and_then(|i| i.header(&id, p.rect, tabs.len() > 1 || custom_title, w, cx));
+            // Whether something stands in for the shell's own header row.
+            let header_replaced = header_mount
+                .is_some_and(|mount| mount.mode == pm_design::UiMountMode::Replace);
+            let ext_actions = if header_replaced {
+                Vec::new()
+            } else {
+                self.integration
+                    .as_ref()
+                    .map(|i| i.panel_header_actions(&id, cx))
+                    .unwrap_or_default()
+            };
+            // The tab row. What follows the tabs is the same whichever of them
+            // shows, so showing another never moves one: “…” always ends the
+            // row, and a panel's own tools stand before it only where every
+            // tab keeps its own width beside them. Otherwise they take a row
+            // of their own under the tabs.
+            let options_inset = ((m.header - m.hit) / 2.).max(0.);
+            let options = !header_replaced && !is_viewer;
+            let has_tools = multi && (custom.is_some() || !ext_actions.is_empty());
+            let tools = if has_tools {
+                self.header_tools_widths.borrow().get(&id).copied().unwrap_or(2. * m.hit + m.gap)
+            } else {
+                0.
+            };
+            let gaps = TAB_SPACING * tabs.len().saturating_sub(1) as f32;
+            let mut viewport = (p.rect.w
+                - tab_inset
+                - options_inset
+                - t.space.xs
+                - if options { m.hit + t.space.xs } else { 0. }
+                - if collapsed { m.hit + t.space.xs } else { 0. }
+                - if self.maximized_panel.is_some() { m.symbol_inline + t.space.xs } else { 0. })
+            .max(0.);
+            let tools_fit =
+                widths.iter().sum::<f32>() + gaps + t.space.xs + tools <= viewport;
+            let tools_below = tools > 0. && !tools_fit && !collapsed;
+            let top_height = top_height + if tools_below { m.control } else { 0. };
+            let mut track = layout::TabTrack::new(viewport - gaps, &widths);
+            let overflow = multi && track.scroll > 0.;
+            if overflow {
+                viewport = (viewport - m.hit - t.space.xs).max(0.);
+                track = layout::TabTrack::new(viewport - gaps, &widths);
+            }
             // Where the panel shows this frame: its place, plus what is left
             // of its travel there. Its tabs and its extension body follow.
             let shown = self.slides.shown(&id, p.rect);
@@ -5792,14 +5905,6 @@ impl Editor {
                 .integration
                 .as_ref()
                 .is_some_and(|i| i.paints_own_ground(&id, cx));
-            let custom_title = tab_title(&id) != native_title(&id) || header_mod_for(&id).is_some_and(|patch| {
-                patch.title.is_some() || patch.badge.is_some() || patch.icon.is_some()
-            });
-            let custom = self
-                .integration
-                .as_ref()
-                .filter(|_| !hide_header)
-                .and_then(|i| i.header(&id, p.rect, tabs.len() > 1 || custom_title, w, cx));
             let group_name: SharedString = format!("tabs-{}-{}", p.dock, p.group).into();
             let header_id = id.clone();
             let menu_header = id.clone();
@@ -5839,7 +5944,7 @@ impl Editor {
                             cx.notify();
                             return;
                         }
-                        this.begin_panel_drag(&header_id, e.position, true, window, cx);
+                        this.begin_panel_drag(&header_id, e.position, true, cx);
                         this.watch_release(cx);
                         window.focus(&this.focus, cx);
                         cx.notify();
@@ -5868,7 +5973,6 @@ impl Editor {
             }
             header = framed(header, &header_style, 0., Styled::border_b);
             let header_parts = mounted(header_mount);
-            let header_replaced = header_parts.instead.is_some();
             header = header.children(header_parts.before).children(header_parts.instead.map(
                 |part| div().flex_1().min_w(px(0.)).flex().items_center().child(part),
             ));
@@ -5890,62 +5994,17 @@ impl Editor {
             if !shell_title && !header_replaced {
                 header = header.px(px(0.));
             }
-            // The strip stands as far in from the panel's edge as its tabs
-            // stand from the header's top: the first pill is concentric with
-            // the panel's corner.
-            let tab_inset = ((m.header - m.control) / 2.).max(0.);
-            let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
-            let tab_style = tab_style.with_stock_radius(tab_radius);
             if multi {
-                header = header
-                    .pl(px(tab_inset))
-                    .pr(px(t.space.hair))
-                    .gap(px(t.space.xs));
+                header = header.pl(px(tab_inset)).gap(px(t.space.xs));
+            }
+            if options {
+                header = header.pr(px(options_inset));
             }
             if shell_title {
                 // Quiet text tabs (language §9): the active title in `text`, the
                 // rest in `muted`; a pill appears only on hover. The whole tab is
                 // the drag handle. A single panel shows its title the same way.
-                let tools = if custom.is_some() {
-                    self.header_tools_widths
-                        .borrow()
-                        .get(&id)
-                        .copied()
-                        .unwrap_or_else(|| {
-                            if id == "agent" {
-                                let label = measure_tab_text(
-                                    "Threads",
-                                    t.typography.body,
-                                    FontWeight::NORMAL,
-                                    w,
-                                );
-                                agent_header_width(label, &m)
-                            } else if id == "assets" {
-                                // Two view segments, Search, Add, and the header insets.
-                                4. * m.hit + 2. * (m.inset + m.pill_inset)
-                            } else {
-                                2. * m.hit + m.gap
-                            }
-                        })
-                } else if is_viewer {
-                    0.
-                } else {
-                    m.hit
-                };
-                // The ⌄ menu shows only when the tabs, shrunk evenly to
-                // their floors, still do not fit.
-                let restore = self.maximized_panel.is_some();
-                let gaps = TAB_SPACING * tabs.len().saturating_sub(1) as f32;
-                let fits_without =
-                    tab_viewport_width(p.rect.w - tab_inset, tools, false, restore, &t);
-                let overflow = multi && track_group.tab_track(fits_without - gaps, &widths).scroll > 0.;
-                let viewport = if overflow {
-                    tab_viewport_width(p.rect.w - tab_inset, tools, true, restore, &t)
-                } else {
-                    fits_without
-                };
-                let track = track_group.tab_track(viewport - gaps, &widths);
-                let scrolling = multi && track.scroll > 0.;
+                let scrolling = overflow;
                 if scrolling {
                     fit_scrolling.push(tabs.iter().map(|t| t.to_string()).collect());
                 }
@@ -5960,66 +6019,37 @@ impl Editor {
                     self.tab_scrolls.remove(&tab_key);
                     0.
                 };
-                let clip_width = viewport;
                 let (first, visible) = visible_tabs(&track.widths, offset, viewport);
                 if !protected && let Some(facts) = header_facts.last_mut() {
                     facts["overflow"] = serde_json::json!(overflow);
                     facts["scroll"] = serde_json::json!({"offset":offset,"limit":limit,"viewport":viewport,
                         "first":first,"visibleCount":visible});
                 }
-                let single_width = (p.rect.w - tools - m.inset - m.gap * 2.).max(0.);
-                let measure_label =
-                    |label: &str| measure_tab_text(label, label_size, label_weight, w);
-                let labels: Vec<_> = tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tab)| {
-                        let room = if multi {
-                            track.widths[index] - 2. * TAB_PADDING
-                        } else {
-                            single_width
-                        };
-                        tab_label(
-                            &tab_title(tab),
-                            widths[index] - 2. * TAB_PADDING - decoration_widths[index],
-                            room - decoration_widths[index],
-                            measure_label,
-                        )
-                    })
-                    .collect();
+                let single_width = (viewport - m.inset).max(0.);
                 #[cfg(test)]
                 let window = first..first + visible;
                 let mut row = div().flex().items_center().gap(px(TAB_SPACING));
-                let mut span_x = p.rect.x + if multi { -offset } else { m.inset };
+                let mut span_x = p.rect.x + if multi { tab_inset - offset } else { m.inset };
                 let mut spans = vec![];
-                // Share spare space before hover so showing a close button
-                // never moves adjacent labels or their click targets.
-                let close_inset = pm_design::tab::CLOSE_PAD + pm_design::tab::CLOSE
-                    + pm_design::tab::GAP;
-                let reserve = ((viewport - content).max(0.) / tabs.len().max(1) as f32)
-                    .min(close_inset - TAB_PADDING);
                 for (ti, tab) in tabs.iter().enumerate() {
                     let closable = layout::closable(tab) && multi;
                     let hover_key = crate::kit::key(&format!("tab-{tab}"));
                     // 0 at rest, 1 under the pointer, on the wash springs.
                     let hovered = if dragging { 0. } else { kit.hovered(hover_key) };
                     let reveal = if closable && !dragging { hovered } else { 0. };
+                    let face = &faces[ti];
                     let drawn = if multi {
-                        track.widths[ti] + reserve
+                        track.widths[ti]
                     } else {
-                        single_width
+                        face.content.min(single_width)
                     };
-                    let (label, label_width) = &labels[ti];
-                    // Every title starts the tab's padding in: a title never moves.
-                    let inset = if multi { TAB_PADDING } else { 0. };
-                    let truncated = label.as_str() != tab_title(tab);
+                    let truncated = if multi { face.cut(drawn) } else { face.content > drawn };
                     if truncated {
-                        fit_clipped.push((tab.to_string(), label.clone()));
+                        fit_clipped.push(tab.to_string());
                     }
                     let tab_left = span_x;
-                    let span_width = if multi { drawn } else { *label_width };
                     let logical_index = native_tabs.iter().position(|id| id == tab).unwrap();
-                    spans.push((logical_index, span_x, span_x + span_width));
+                    spans.push((logical_index, span_x, span_x + drawn));
                     span_x += drawn + TAB_SPACING;
                     // A tab given a new place in its strip slides to it.
                     let slide = self.tab_slides.offset(
@@ -6034,22 +6064,16 @@ impl Editor {
                             .entry((p.dock, p.group))
                             .or_default()
                             .push(RenderedTabLabel {
-                                left: tab_left + inset + slide,
-                                right: tab_left + inset + slide + *label_width,
-                                font_size: label_size,
+                                left: tab_left + slide,
                                 tab_width: drawn,
-                                floor: if ti == active {
-                                    widths[ti].min(layout::MAX_ACTIVE_TAB_FLOOR)
-                                } else {
-                                    layout::MIN_TAB_WIDTH
-                                },
+                                natural: widths[ti],
+                                font_size: label_size,
                             });
                     }
                     let tabid = tab.clone();
                     let keyboard_id = tab.clone();
                     let menu_id = tab.clone();
                     let selected = ti == active;
-                    let ghost = lifted.is_some_and(|d| d.id == *tab || (d.stack && d.id == id));
                     let close_id = tab.clone();
                     let title = tab_title(tab);
                     // Under the pointer a fainter pill than the showing tab's,
@@ -6060,15 +6084,6 @@ impl Editor {
                         pm_design::tab::FILL
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
-                    };
-                    let ink = if ghost {
-                        tint(c.text, 0.4)
-                    } else if selected || !multi {
-                        let own = tab_style.selected_text();
-                        let own = own.or(header_style.text_color.filter(|_| !multi));
-                        tint(own.unwrap_or(c.text), 1.)
-                    } else {
-                        tint(tab_style.text_color.unwrap_or(c.secondary), 1.)
                     };
                     let mut cell = div()
                         .id(format!("tab-{tab}"))
@@ -6099,11 +6114,7 @@ impl Editor {
                             })
                         })
                         .when(slide != 0., |s| s.left(px(slide)))
-                        .text_color(ink)
-                        .text_size(px(tab_style.font_size.unwrap_or(label_size)))
-                        .font_family(pm_design::TEXT_FONT)
-                        .font_weight(tab_style.font_weight.map_or(label_weight, FontWeight))
-                        .whitespace_nowrap();
+;
                     if multi {
                         let fill = tab_style.selected_fill.filter(|_| selected).or(tab_style.fill);
                         if let Some(fill) = fill {
@@ -6125,49 +6136,21 @@ impl Editor {
                     if multi {
                         cell = kit.track_hover(cell, hover_key);
                     }
-                    // In crowded strips only the end of this title fades under the button.
-                    let label_right = TAB_PADDING + (close_inset - TAB_PADDING) * reveal;
                     cell = cell
-                        .when(multi, |s| s.w(px(drawn)))
-                        .when(!multi, |s| s.max_w(px(drawn)))
+                        .w(px(drawn))
                         .when(truncated && !dragging, |s| s.tooltip(tooltip(&t, &title)))
-                        .child({
-                            let (icon, badge) = tab_decoration(tab);
-                            let content = div()
-                                .flex_none()
-                                .when(icon.is_some() || badge.is_some(), |d| {
-                                    d.flex().items_center().gap(px(t.space.xs))
+                        .child(if multi {
+                            face.inside(drawn, reveal, &t, w)
+                        } else {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .when(truncated, |d| {
+                                    d.overflow_fade(fade_right(pm_design::tab::FADE))
                                 })
-                                .children(icon.map(|icon| header_icon(icon, &t, w)))
-                                .child(label.clone())
-                                .children(badge.map(|badge| header_badge(badge, &t)));
-                            if multi {
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(inset))
-                                    .right(px(label_right))
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .when(
-                                        reveal > 0.004
-                                            && *label_width + decoration_widths[ti]
-                                                > drawn - inset - label_right,
-                                        |d| {
-                                            d.overflow_fade(Edges::<AbsoluteLength> {
-                                                left: px(0.).into(),
-                                                right: px(pm_design::tab::FADE * reveal).into(),
-                                                top: px(0.).into(),
-                                                bottom: px(0.).into(),
-                                            })
-                                        },
-                                    )
-                                    .child(content)
-                            } else {
-                                content
-                            }
+                                .child(face.content(&t, w))
                         });
                     // Always there for the keyboard (Tab reaches it, and it
                     // shows while focused); seen only with the hover.
@@ -6214,32 +6197,12 @@ impl Editor {
                                 })),
                         );
                     }
-                    if ghost {
-                        // The opaque light separator can match the tinted
-                        // panel behind it; use tertiary ink over that surface.
-                        let outline = if t.scheme == pm_design::Scheme::Light {
-                            tint(c.muted, 0.4)
-                        } else {
-                            tint(c.separator, 1.)
-                        };
-                        cell = cell.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(tab_radius))
-                                .border(px(1.))
-                                .border_dashed()
-                                .border_dashed_length(2.5)
-                                .border_dashed_gap(1.5)
-                                .border_color(outline),
-                        );
-                    }
                     row = row.child(
                         cell.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.begin_panel_drag(&tabid, e.position, false, window, cx);
+                                this.begin_panel_drag(&tabid, e.position, false, cx);
                                 this.watch_release(cx);
                                 window.focus(&this.focus, cx);
                                 cx.notify();
@@ -6282,11 +6245,31 @@ impl Editor {
                 } else {
                     tab_spans.insert((p.dock, p.group), spans);
                 }
+                // A header drawn in an order of its own, or one that takes no
+                // tabs, keeps the plain drop line.
+                if tabs == native_tabs && !header_replaced && tabs.iter().all(|id| layout::stacks(id)) {
+                    let lone = (!multi).then(|| m.inset - TAB_PADDING - tab_inset);
+                    let mut tabs = faces.clone();
+                    if let (Some(_), [face]) = (lone, tabs.as_mut_slice()) {
+                        face.weight = FontWeight::NORMAL;
+                    }
+                    strips.insert((p.dock, p.group), Strip {
+                        left: tab_inset,
+                        viewport,
+                        free: viewport - if tools > 0. && tools_fit { tools + t.space.xs } else { 0. },
+                        offset,
+                        drawn: lone.map_or(content, |x| x + widths[0]).min(viewport),
+                        lone,
+                        ground: header_style.fill.unwrap_or(c.panel),
+                        tabs,
+                    });
+                }
                 if multi {
+                    let strip_width = content.min(viewport);
                     let strip = div()
                         .id(format!("tab-strip-{}-{}", p.dock, p.group))
                         .relative()
-                        .w(px(clip_width))
+                        .w(px(strip_width))
                         .min_w(px(0.))
                         .flex_shrink(1.)
                         .overflow_hidden()
@@ -6294,18 +6277,13 @@ impl Editor {
                         .child(
                             div()
                                 .relative()
-                                .w(px(clip_width))
+                                .w(px(strip_width))
                                 .h(px(m.control))
                                 .overflow_hidden()
-                                .overflow_fade(Edges::<AbsoluteLength> {
-                                    left: px(TAB_EDGE_FADE * (offset / TAB_EDGE_FADE).clamp(0., 1.))
-                                        .into(),
-                                    right: px(TAB_EDGE_FADE
-                                        * ((limit - offset) / TAB_EDGE_FADE).clamp(0., 1.))
-                                    .into(),
-                                    top: px(0.).into(),
-                                    bottom: px(0.).into(),
-                                })
+                                .overflow_fade(fade_sides(
+                                    offset.clamp(0., TAB_EDGE_FADE),
+                                    (limit - offset).clamp(0., TAB_EDGE_FADE),
+                                ))
                                 .child(row.absolute().top_0().left(px(-offset))),
                         )
                         .on_scroll_wheel(cx.listener(
@@ -6375,74 +6353,39 @@ impl Editor {
                     );
                 }
             }
-            if self.maximized_panel.is_some() {
-                header = header.child(
-                    div()
-                        .id("restore-panel")
-                        .role(Role::Button)
-                        .tab_index(0)
-                        .aria_label("Restore Panel")
-                        .child(crate::symbol::symbol(
-                            "arrow.down.right.and.arrow.up.left",
-                            m.symbol_inline,
-                            crate::symbol::Weight::Medium,
-                            c.secondary,
-                            w,
-                        ))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.maximized_panel = None;
-                            cx.notify();
-                        })),
-                );
-            }
-            let ext_actions = if header_replaced {
-                Vec::new()
-            } else {
-                self.integration
-                    .as_ref()
-                    .map(|i| i.panel_header_actions(&id, cx))
-                    .unwrap_or_default()
-            };
             let [viewer_left, viewer_right] = if !header_replaced && is_viewer && !hide_header {
                 ["viewer.controls.left", "viewer.controls.right"].map(|id| slot(id, w, cx))
             } else {
                 [vec![], vec![]]
             };
-            let has_custom = custom.is_some();
-            if !header_replaced {
-                header = header.children(viewer_left);
-                if let Some(custom) = custom {
-                    header = header.child(
-                        div()
-                            .when(multi, |d| {
-                                let widths = self.header_tools_widths.clone();
-                                let id = id.clone();
-                                d.flex_none()
-                                    .ml_auto()
-                                    .on_children_prepainted(move |children, w, _| {
-                                        if let Some(bounds) = children.first() {
-                                            let width = f32::from(bounds.size.width).ceil();
-                                            if widths.borrow_mut().insert(id.clone(), width) != Some(width) {
-                                                w.on_next_frame(|w, _| w.refresh());
-                                            }
-                                        }
-                                    })
-                            })
-                            .when(!multi, |d| d.flex_1().min_w(px(0.)))
-                            .h_full()
-                            .child(custom),
-                    );
-                }
-                header = header.children(viewer_right);
+            // A lone panel's own header fills the row; the tabs' row ends at
+            // what follows them.
+            header = header.children(viewer_left);
+            let mut tools_row = None;
+            if !multi && let Some(custom) = custom {
+                // A built-in panel's header leaves room at its end; “…” stands
+                // in it.
+                let built_in = options && layout::PANELS.contains(&id.as_str());
+                header = header.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .when(built_in, |d| d.mr(px(-m.inset)))
+                        .child(custom),
+                );
+            } else {
+                header = header.child(div().flex_1());
+                tools_row = custom;
             }
+            header = header.children(viewer_right);
+            let mut ext_strip = None;
             if !ext_actions.is_empty() {
                 let mut strip = div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(t.space.hair))
-                    .when(!has_custom, |d| d.ml_auto());
+                    .gap(px(t.space.hair));
                 for action in ext_actions {
                     let cmd = action.command.clone();
                     let tip = action.tooltip.clone();
@@ -6497,17 +6440,122 @@ impl Editor {
                     }
                     strip = strip.child(btn);
                 }
-                header = header.child(strip);
+                ext_strip = Some(strip);
             }
-            if !header_replaced && !has_custom && !is_viewer {
-                // The original app's “…” button: this panel's menu (Add Panel
-                // as Tab is in it).
+            if has_tools {
+                // Its width decides where it stands, so it is measured
+                // wherever that is.
+                let widths = self.header_tools_widths.clone();
+                let measured_id = id.clone();
+                let row = div()
+                    .flex_none()
+                    .h(px(m.header))
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.xs))
+                    .children(tools_row)
+                    .children(ext_strip);
+                let row = div().flex_none().child(row).on_children_prepainted(move |children, w, _| {
+                    if let Some(bounds) = children.first() {
+                        let width = f32::from(bounds.size.width).ceil();
+                        if widths.borrow_mut().insert(measured_id.clone(), width) != Some(width) {
+                            w.on_next_frame(|w, _| w.refresh());
+                        }
+                    }
+                });
+                if tools_fit {
+                    header = header.child(row);
+                } else if tools_below {
+                    let row = div()
+                        .w_full()
+                        .flex_none()
+                        .h(px(m.control))
+                        .px(px(m.inset))
+                        .overflow_hidden()
+                        .child(row.mt(px((m.control - m.header) / 2.)));
+                    top_slot = Some(
+                        div().w_full().flex_none().flex().flex_col().child(row).children(top_slot),
+                    );
+                }
+            } else {
+                header = header.children(ext_strip);
+            }
+            if self.maximized_panel.is_some() {
+                header = header.child(
+                    div()
+                        .id("restore-panel")
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label("Restore Panel")
+                        .child(crate::symbol::symbol(
+                            "arrow.down.right.and.arrow.up.left",
+                            m.symbol_inline,
+                            crate::symbol::Weight::Medium,
+                            c.secondary,
+                            w,
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.maximized_panel = None;
+                            cx.notify();
+                        })),
+                );
+            }
+            // A folded panel says so: an unfold button near the header's
+            // trailing edge (a double-click on the header does the same).
+            // It opens toward the room: up from the bottom row, down
+            // elsewhere. Open panels show nothing here.
+            if collapsed {
+                let bottom = self.layout.docks.get(p.dock).is_some_and(|d| d.id == "bottom");
+                let unfold_id = id.clone();
+                let label = format!("Unfold {}", panels.title(&id));
+                header = header.child(
+                    div()
+                        .id(format!("unfold-{}-{}", p.dock, p.group))
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("unfold-{id}")
+                        })
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .tab_index(0)
+                        .flex_none()
+                        .size(px(m.hit))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(m.control_radius))
+                        .when(!dragging, |d| d.tooltip(tooltip(&t, &label))
+                            .hover_style(|s| s.bg(rgb(c.hover))))
+                        .child(crate::symbol::symbol(
+                            if bottom { "chevron.up" } else { "chevron.down" },
+                            m.symbol_inline,
+                            crate::symbol::Weight::Medium,
+                            c.secondary,
+                            w,
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.layout.toggle_collapsed(&unfold_id) {
+                                this.slides.armed = true;
+                                this.save();
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            if options {
+                // This panel's menu.
                 let options_group: SharedString = format!("options-{}-{}", p.dock, p.group).into();
                 let options_id = id.clone();
                 let options_title = format!("{} Options", panels.title(&id));
                 header = header.child(
                     div()
                         .id(format!("options-{}-{}", p.dock, p.group))
+                        .debug_selector({
+                            let first = native_tabs[0].clone();
+                            move || format!("panel-options-{first}")
+                        })
                         .group(options_group.clone())
                         .role(Role::Button)
                         .aria_label(options_title.clone())
@@ -6516,8 +6564,8 @@ impl Editor {
                             this.tab_menu(&options_id, e.position(), cx)
                         }))
                         .when(!dragging, |d| d.tooltip(tooltip(&t, &options_title)))
-                        .ml_auto()
                         .relative()
+                        .flex_none()
                         .size(px(m.hit))
                         .flex()
                         .items_center()
@@ -6553,51 +6601,6 @@ impl Editor {
                 );
             }
             header = header.children(header_parts.after);
-            // A folded panel says so: an unfold button at the header's
-            // trailing edge (a double-click on the header does the same).
-            // It opens toward the room: up from the bottom row, down
-            // elsewhere. Open panels show nothing here.
-            if collapsed {
-                let pushed = (!has_custom && !is_viewer) || (has_custom && multi);
-                let bottom = self.layout.docks.get(p.dock).is_some_and(|d| d.id == "bottom");
-                let unfold_id = id.clone();
-                let label = format!("Unfold {}", panels.title(&id));
-                header = header.child(
-                    div()
-                        .id(format!("unfold-{}-{}", p.dock, p.group))
-                        .debug_selector({
-                            let id = id.clone();
-                            move || format!("unfold-{id}")
-                        })
-                        .role(Role::Button)
-                        .aria_label(label.clone())
-                        .tab_index(0)
-                        .when(!pushed, |d| d.ml_auto())
-                        .flex_none()
-                        .size(px(m.hit))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(m.control_radius))
-                        .when(!dragging, |d| d.tooltip(tooltip(&t, &label))
-                            .hover_style(|s| s.bg(rgb(c.hover))))
-                        .child(crate::symbol::symbol(
-                            if bottom { "chevron.up" } else { "chevron.down" },
-                            m.symbol_inline,
-                            crate::symbol::Weight::Medium,
-                            c.secondary,
-                            w,
-                        ))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.layout.toggle_collapsed(&unfold_id) {
-                                this.slides.armed = true;
-                                this.save();
-                            }
-                            cx.notify();
-                        })),
-                );
-            }
             if !dragging && let Some((highlighted, start)) = &self.header_wash {
                 let progress = start.elapsed().as_secs_f32() / 0.2;
                 if highlighted == &id && progress < 1. && !t.accessibility.reduce_motion {
@@ -6860,6 +6863,7 @@ impl Editor {
             .borrow_mut()
             .retain(|id, _| self.layout.find(id).is_some());
         self.geometry.tabs = tab_spans;
+        self.strips = strips;
         self.fit_clipped = fit_clipped;
         self.fit_scrolling = fit_scrolling;
         if !dragging && self.tab_slides.end() {
@@ -11198,6 +11202,11 @@ mod tests {
             });
             let from = view.read_with(cx, |v, _| tab_middle(v, id));
             press(cx, from);
+            // The press shows its tab.
+            let mut shown = before.clone();
+            let (d, g, i) = shown.find(id).unwrap();
+            shown.docks[d].groups[g].active = i;
+            let before = shown;
             pull(cx, from, to);
             assert_eq!(view.read_with(cx, |v, _| v.layout.clone()), before, "{kind}: in passing");
             rest(cx, &view);
@@ -11300,6 +11309,134 @@ mod tests {
             assert_eq!(v.layout.find("inspector").map(|(d, g, _)| (d, g)), Some((0, 1)));
             assert_eq!(v.outbox.len(), written + 1);
         });
+        crate::drag::set_frame_time(None);
+    }
+
+    /// A tab carried along its strip changes places with a neighbour once it
+    /// covers half of it, whatever part of it the pointer holds; its
+    /// neighbours glide aside, and letting go glides it home.
+    #[gpui::test]
+    fn a_tab_follows_the_pointer_along_its_strip(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let (view, cx) = cx.add_window_view(|_, cx| app_editor(tokens, cx));
+        crate::drag::set_frame_time(Some(std::time::Instant::now()));
+        view.update(cx, |v, cx| {
+            v.layout = Layout::preset("design");
+            let (d, g, _) = v.layout.find("inspector").unwrap();
+            v.layout.docks[d].size = Some(420.);
+            v.layout.docks[d].groups[g].tabs = ["inspector", "notes", "scopes"].map(str::to_owned).into();
+            v.layout.docks[d].groups[g].active = 1;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let order = |v: &Editor| {
+            let (d, g, _) = v.layout.find("inspector").unwrap();
+            v.layout.docks[d].groups[g].tabs.clone()
+        };
+        let (first, second) = view.read_with(cx, |v, _| {
+            (v.tab_rect("inspector").unwrap(), v.tab_rect("notes").unwrap())
+        });
+        let from = (first.x + 16., first.y + first.h / 2.);
+        press(cx, from);
+        view.read_with(cx, |v, _| {
+            let (d, g, _) = v.layout.find("inspector").unwrap();
+            assert_eq!(v.layout.docks[d].groups[g].active(), "inspector", "shown on the press");
+        });
+        // Not yet half way over its neighbour: they keep their places.
+        let half = (second.w + super::TAB_SPACING) / 2.;
+        pull(cx, from, (from.0 + half - 2., from.1 + 6.));
+        rest(cx, &view);
+        assert_eq!(view.read_with(cx, |v, _| target(v)), None);
+        pull(cx, (from.0 + half - 2., from.1), (from.0 + half + 2., from.1));
+        rest(cx, &view);
+        let held = view.read_with(cx, |v, _| {
+            assert!(matches!(target(v), Some(crate::layout::DropTarget::Tab { index: 2, .. })));
+            assert_eq!(order(v), ["inspector", "notes", "scopes"], "nothing lands before the release");
+            let Some(super::Gesture::Panel(d)) = &v.gesture else { panic!("no drag") };
+            let places: std::collections::HashMap<_, _> = d.tab_places(&Editor::drag_zones(d)).into_iter().collect();
+            assert!((places["notes"].0 - first.x).abs() < 0.5, "its neighbour made room");
+            assert!((places["inspector"].0 - first.x - half - 2.).abs() < 0.5, "under the pointer");
+            places["inspector"].0
+        });
+        cx.simulate_mouse_up(at((from.0 + half + 2., from.1)), gpui::MouseButton::Left, drag_none());
+        view.read_with(cx, |v, _| {
+            assert_eq!(order(v), ["notes", "inspector", "scopes"]);
+            assert!(v.tab_slides.travelling(), "it glides from {held} to its place");
+        });
+        arrive(cx, &view);
+        view.read_with(cx, |v, _| assert!(!v.tab_slides.travelling()));
+        crate::drag::set_frame_time(None);
+    }
+
+    /// Off its strip a tab goes with the pointer and its strip closes up;
+    /// over another strip that one makes room; back home nothing changed.
+    #[gpui::test]
+    fn a_tab_leaves_its_strip_and_joins_another_where_it_is_held(cx: &mut TestAppContext) {
+        use crate::layout::DropTarget;
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let (view, cx) = cx.add_window_view(|_, cx| app_editor(tokens, cx));
+        crate::drag::set_frame_time(Some(std::time::Instant::now()));
+        view.update(cx, |v, cx| {
+            v.layout = Layout::preset("design");
+            let (d, g, _) = v.layout.find("assets").unwrap();
+            v.layout.docks[d].groups[g].tabs = ["assets", "notes"].map(str::to_owned).into();
+            v.layout.docks[d].size = Some(440.);
+            let (d, g, _) = v.layout.find("inspector").unwrap();
+            v.layout.docks[d].groups[g].tabs = ["inspector", "scopes"].map(str::to_owned).into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let before = view.read_with(cx, |v, _| v.layout.clone());
+        let (own, first, viewer) = view.read_with(cx, |v, _| {
+            (v.tab_rect("inspector").unwrap(), v.tab_rect("assets").unwrap(), stack_rect(v, "viewer"))
+        });
+        let middle = |r: crate::layout::Rect| (r.x + r.w / 2., r.y + r.h / 2.);
+        let from = middle(own);
+        let key = view.read_with(cx, |v, _| {
+            let (d, g, _) = v.layout.find("assets").unwrap();
+            (d, g)
+        });
+        let over = |v: &Editor| match &v.gesture {
+            Some(super::Gesture::Panel(d)) => d.carry.as_ref().unwrap().over,
+            _ => None,
+        };
+        press(cx, from);
+        // A hand a little off the header still holds the tab in its strip.
+        pull(cx, from, (from.0 + 6., from.1 + own.h / 2. + 8.));
+        rest(cx, &view);
+        assert!(view.read_with(cx, |v, _| over(v)).is_some());
+        pull(cx, from, middle(viewer));
+        rest(cx, &view);
+        assert!(view.read_with(cx, |v, _| over(v)).is_none(), "torn off");
+        // Its left edge at the other strip's start: before the first tab.
+        pull(cx, middle(viewer), (first.x + own.w / 2., from.1));
+        arrive(cx, &view);
+        view.read_with(cx, |v, _| {
+            assert_eq!(over(v).map(|slot| (slot.key, slot.at)), Some((key, 0)));
+            assert!(matches!(target(v), Some(DropTarget::Tab { index: 0, .. })), "{:?}", target(v));
+            let Some(super::Gesture::Panel(d)) = &v.gesture else { panic!("no drag") };
+            let places: std::collections::HashMap<_, _> = d.tab_places(&Editor::drag_zones(d)).into_iter().collect();
+            assert!((places["assets"].0 - first.x - own.w - super::TAB_SPACING).abs() < 0.5);
+        });
+        let to = (first.x + own.w / 2. + first.w, from.1);
+        pull(cx, (first.x + own.w / 2., from.1), to);
+        rest(cx, &view);
+        assert_eq!(view.read_with(cx, |v, _| over(v).unwrap().at), 1, "between the two");
+        cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
+        view.read_with(cx, |v, _| {
+            let (d, g, _) = v.layout.find("inspector").unwrap();
+            assert_eq!(v.layout.docks[d].groups[g].tabs, ["assets", "inspector", "notes"]);
+        });
+        // Let go where there is nothing to drop on, it is where it was.
+        view.update(cx, |v, cx| {
+            v.layout = before.clone();
+            cx.notify();
+        });
+        arrive(cx, &view);
+        press(cx, from);
+        pull(cx, from, middle(viewer));
+        view.update(cx, |v, cx| v.cancel_gesture(cx));
+        view.read_with(cx, |v, _| assert_eq!(v.layout, before));
         crate::drag::set_frame_time(None);
     }
 
@@ -11444,6 +11581,13 @@ mod tests {
             String::new()
         }
         fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
+    }
+
+    /// An editor whose headers' tabs are published by a panel, as the app's are.
+    fn app_editor(tokens: Tokens, cx: &mut gpui::Context<Editor>) -> Editor {
+        let mut editor = Editor::new(tokens, None, cx);
+        editor.integration = Some(Rc::new(NativeBody::new(false, true, false)));
+        editor
     }
 
     #[gpui::test]
@@ -12026,31 +12170,14 @@ mod dock_tab_capture_tests {
                                 .iter()
                                 .all(|label| label.font_size == editor.tokens.typography.title)
                         );
-                        if index < 2 {
-                            assert_eq!(labels.len(), 5, "all five labels fit at {width} pt");
+                        for label in labels {
+                            assert!(label.tab_width <= label.natural);
+                            assert!(label.tab_width >= label.natural.min(layout::MIN_TAB_WIDTH));
                         }
-                        if labels.len() < 5 {
-                            assert!(
-                                labels
-                                    .iter()
-                                    .all(|label| label.tab_width <= label.floor + 0.01),
-                                "compressed width at {width} pt"
-                            );
+                        for pair in labels.windows(2) {
+                            let gap = pair[1].left - pair[0].left - pair[0].tab_width;
+                            assert!((gap - TAB_SPACING).abs() < 0.01, "gap at {width} pt: {gap}");
                         }
-                        let gaps: Vec<_> = labels
-                            .windows(2)
-                            .map(|pair| pair[1].left - pair[0].right)
-                            .collect();
-                        let spread = if gaps.is_empty() {
-                            0.
-                        } else {
-                            let tightest = gaps.iter().copied().fold(f32::INFINITY, f32::min);
-                            let widest = gaps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            widest - tightest
-                        };
-                        assert!(spread <= 1., "label gaps at {width} pt: {gaps:?}");
-                        println!("{name} {width:.0} pt: {} visible tabs, {:.0} pt labels, {spread:.2} pt gap spread",
-                            labels.len(), editor.tokens.typography.title);
                     })
                     .unwrap();
                 if index == 4 {

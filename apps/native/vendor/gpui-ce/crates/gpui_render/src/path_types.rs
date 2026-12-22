@@ -4,12 +4,14 @@
 //! Naga layout checks in `build.rs` enforce that.
 
 use crate::shaders::interface::{BufferData, StorageAbi, storage_abi};
-use gpui::{Background, Bounds, Path, ScaledPixels};
+use gpui::{Background, Bounds, Path, Point, ScaledPixels, Size};
 
 #[derive(Clone, Debug)]
 #[repr(C)]
 pub struct PathSprite {
     pub bounds: Bounds<ScaledPixels>,
+    pub texture_offset: Point<ScaledPixels>,
+    pub texture_size: Size<ScaledPixels>,
 }
 
 #[derive(Clone, Debug)]
@@ -53,7 +55,7 @@ pub fn rasterization_vertices(
     })
 }
 
-pub fn sprites(paths: &[Path<ScaledPixels>]) -> PathSprites<'_> {
+pub fn sprites(paths: &[Path<ScaledPixels>], texture_size: Size<ScaledPixels>) -> PathSprites<'_> {
     let combined = paths.first().and_then(|first| {
         (paths.last().is_some_and(|path| path.order != first.order)).then(|| {
             paths
@@ -67,12 +69,14 @@ pub fn sprites(paths: &[Path<ScaledPixels>]) -> PathSprites<'_> {
     PathSprites {
         paths: combined.is_none().then_some(paths.iter()),
         combined,
+        texture_size,
     }
 }
 
 pub struct PathSprites<'a> {
     paths: Option<std::slice::Iter<'a, Path<ScaledPixels>>>,
     combined: Option<Bounds<ScaledPixels>>,
+    texture_size: Size<ScaledPixels>,
 }
 
 impl Iterator for PathSprites<'_> {
@@ -80,10 +84,16 @@ impl Iterator for PathSprites<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(bounds) = self.combined.take() {
-            return Some(PathSprite { bounds });
+            return Some(PathSprite {
+                bounds,
+                texture_offset: Point::default(),
+                texture_size: self.texture_size,
+            });
         }
         self.paths.as_mut()?.next().map(|path| PathSprite {
             bounds: path.clipped_bounds(),
+            texture_offset: Point::default(),
+            texture_size: self.texture_size,
         })
     }
 }
@@ -102,6 +112,6 @@ pub fn sprite_count(paths: &[Path<ScaledPixels>]) -> usize {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<PathSprite>() == 16);
+    assert!(std::mem::size_of::<PathSprite>() == 32);
     assert!(std::mem::size_of::<PathRasterizationVertex>() == 104);
 };

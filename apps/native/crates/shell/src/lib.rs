@@ -67,7 +67,6 @@ pub mod glass_bar;
 pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]
-pub mod region_pick;
 #[cfg(target_os = "macos")]
 pub mod window_capture;
 pub mod settings_window;
@@ -111,7 +110,7 @@ pub use macos::{capture_app, smoke};
 #[doc(hidden)]
 pub use native::{
     ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
-    probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
+    glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 #[cfg(target_os = "macos")]
 pub use native::{

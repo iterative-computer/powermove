@@ -31,8 +31,9 @@ and `lit()` is the one that shows. `Kit::menu_row` no longer washes itself.
 
 Seven roles per appearance, chosen in OKLCH (`Colors::of`): an ink, four
 grounds (window, panel, recess, viewer), a floating surface and the accent.
-Dark is warm stone (hue about 55°, chroma under 0.01); light is cool paper
-(hue 286°). Everything else neutral is the ink over a ground at an alpha step:
+Dark is deep stone, one hue (56°) on every ground, with a panel one small
+step above the window; light is cool paper (hue 286°). Panels are solid in both. Everything else neutral is the ink over
+a ground at an alpha step:
 
 | Step | Role |
 |---|---|
@@ -473,7 +474,7 @@ ruler 24, layer rows 30 (strip 26), property rows 22, bottom bar 24.
   scale's aspect link stands before its value, one glyph whose ink says
   linked or not.
 - The graph is the same piece: the tracks' ground, the ruler's time lines
-  and the markers' lines running on through it, curves and keys in the ink,
+  running on through it, curves and keys in the ink,
   value labels in the muted ink. Beside the dope sheet it takes the lower
   half from the first row edge there, so it never cuts a strip or a row of
   keys in two. With no curve to show it says how to get one, in its middle.

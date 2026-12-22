@@ -61,6 +61,33 @@ const MEMORY_LIMIT = [
   'ComboBox "Preview Memory Limit" = "256 MB": Off | 128 MB | 256 MB | 512 MB | 1 GB | 2 GB',
 ];
 
+test("Providers: a sign-in waiting on the browser takes its code, reopens its page or stops", async () => {
+  const waiting: Row = {
+    id: "providers.claude",
+    section: "providers",
+    group: "Anthropic (Claude Code)",
+    label: "Sign in with Claude",
+    detail: "Finish signing in in your browser.",
+    control: "action",
+    action: "providers.claude.cancel",
+    actionLabel: "Cancel",
+    secondaryAction: "providers.claude.open-sign-in",
+    secondaryActionLabel: "Open Sign-In Page",
+  };
+  const buttons = async (row: Row) =>
+    (await show("providers", { rows: [row] })).lines.filter((line) =>
+      /"(Enter Code…|Open Sign-In Page|Cancel)"/.test(line),
+    );
+  expect(await buttons(waiting)).toEqual(['Button "Open Sign-In Page"', 'Button "Cancel"']);
+  expect(
+    await buttons({
+      ...waiting,
+      codeAction: "providers.claude.enter-code",
+      codeActionLabel: "Enter Code…",
+    }),
+  ).toEqual(['Button "Enter Code…"', 'Button "Open Sign-In Page"', 'Button "Cancel"']);
+});
+
 test("General: each choice with its value, in groups", async () => {
   const general = await show("general");
   // The sections and the search field are AppKit's, beside the page.
@@ -1000,4 +1027,42 @@ test("opening Shortcuts with 260 commands sends one commit, not five", async () 
   ).toHaveLength(260);
   root.dispose();
   model.dispose();
+});
+
+test("General lets the user choose GPT Sol on Aero for imported parts", async () => {
+  const f = fixture({
+    rows: [
+      {
+        id: "modelPartOrganizer",
+        section: "general",
+        group: "3D Models",
+        label: "Organize Parts on Import",
+        binding: "builtin:settings:1:modelPartOrganizer",
+        control: "choice",
+        value: "auto",
+        options: [
+          { v: "auto", label: "Automatic" },
+          { v: "claude", label: "Sonnet · Claude" },
+          { v: "chatgpt", label: "GPT Terra · ChatGPT" },
+          { v: "aero-sol", label: "GPT Sol · Aero" },
+          { v: "aero-sonnet", label: "Sonnet · Aero" },
+          { v: "local", label: "Local only" },
+        ],
+      },
+    ],
+  });
+  f.model.show();
+  const { root, commits } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const picker = root.inspect().nodes.find(
+    (n) => n.props.binding === "builtin:settings:1:modelPartOrganizer",
+  )!;
+  expect(picker.props.label).toBe("Organize Parts on Import");
+  await event(root, picker.id, "change", { value: "aero-sol" });
+  expect(f.actions).toEqual([
+    { type: "write", id: "modelPartOrganizer", value: "aero-sol" },
+  ]);
+  read(commits);
+  root.dispose();
+  f.model.dispose();
 });

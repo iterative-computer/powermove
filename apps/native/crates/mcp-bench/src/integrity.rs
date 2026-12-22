@@ -234,7 +234,6 @@ pub(crate) const STALE_DIRECT_TOOLS: &[&str] = &[
     "set_property",
     "set_layer",
     "group_layers",
-    "add_marker",
     "list_media",
     "list_commands",
 ];

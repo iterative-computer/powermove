@@ -158,6 +158,8 @@ pub(crate) struct Active {
     /// A private `transport.seek` set `time`: it no longer follows the
     /// user's playhead (external sessions otherwise track it per call).
     own_time: bool,
+    /// The person's last message, whose playhead and selection these are.
+    pub(crate) asked: Option<pm_agents::launch::Asked>,
     default_comp: Option<String>,
     focus_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
@@ -167,6 +169,23 @@ pub(crate) struct Active {
     steer_epoch: u64,
 }
 impl Active {
+    /// "Here" and "this" mean where the person was as they sent their
+    /// message, not where playback has got to since: the run's time and
+    /// selection start there, and move there again when they direct it.
+    fn follow(&mut self, host: &Automation, token: Option<&str>) {
+        let Some(asked) = token.and_then(|token| (host.agent_asked.as_ref()?)(token)) else {
+            return;
+        };
+        if self.project.as_deref() != Some(&asked.project)
+            || self.asked.as_ref().map(|a| a.message) == Some(asked.message)
+        {
+            return;
+        }
+        self.time = asked.time;
+        self.own_time = false;
+        self.focus = asked.selection.clone();
+        self.asked = Some(asked);
+    }
     fn editor_permits(&self, name: &str) -> bool {
         if self.internal {
             catalog::composition_names().iter().any(|tool| tool == name)
@@ -463,6 +482,20 @@ impl McpSession {
     pub fn set_client(&mut self, name: &str, version: &str) {
         self.client = Some((name.to_owned(), version.to_owned()));
     }
+    /// The name this session's comments are signed with: the provider of a run
+    /// Powermove launched, else what the client calls itself.
+    fn comment_name(&self) -> String {
+        if self.agent_token.as_deref().and_then(pm_agents::launch::grants::provider).is_some() {
+            return agent_name(self.agent_token.as_deref()).to_owned();
+        }
+        let name = self.client.as_ref().map_or("", |(name, _)| name.trim());
+        match name.to_ascii_lowercase() {
+            n if n.contains("claude") => "Claude".into(),
+            n if n.contains("codex") => "Codex".into(),
+            n if n.is_empty() => "Agent".into(),
+            _ => name.chars().take(40).collect(),
+        }
+    }
     /// Who watches through this session (`pm.watch`): a run Powermove
     /// launched by its provider and model, else the client by its name. GPT
     /// through Codex reads single frames; Claude, Aero and clients Powermove
@@ -526,7 +559,18 @@ impl McpSession {
         );
         result
     }
+    /// Reads where the person was as they sent their last message, before a
+    /// call and never inside a script: its own time stays where it put it.
+    pub(crate) fn follow_the_person(&mut self) {
+        if let Some(active) = &mut self.active
+            && self.agent_token.is_some()
+            && let Ok(host) = self.host.lock()
+        {
+            active.follow(&host, self.agent_token.as_deref());
+        }
+    }
     fn call_tool(&mut self, name: &str, args: Value) -> Value {
+        self.follow_the_person();
         if name == crate::script::TOOL {
             return self.call_script(&args);
         }
@@ -763,7 +807,8 @@ impl McpSession {
                 None
             };
             let mode = commands::EditMode::parse(args)?;
-            let cleaned = commands::prepare_edits(args, mode)?;
+            let mut cleaned = commands::prepare_edits(args, mode)?;
+            commands::sign_comments(&mut cleaned, &self.comment_name());
             let needs_definitions = cleaned.iter().filter_map(|c| c.as_ref().ok()).any(|c| {
                 matches!(c["type"].as_str(), Some("add_effect" | "set_transition"))
             });
@@ -1754,7 +1799,9 @@ impl McpSession {
         };
         let command_edits = if name == "apply_commands" {
             let mode = commands::EditMode::parse(args)?;
-            Some((mode, commands::prepare_edits(args, mode)?))
+            let mut edits = commands::prepare_edits(args, mode)?;
+            commands::sign_comments(&mut edits, &self.comment_name());
+            Some((mode, edits))
         } else {
             if name != "select_layers" {
                 catalog::validate(name, args)?;
@@ -2940,6 +2987,7 @@ impl McpSession {
             panel_actions: false,
             time,
             own_time: false,
+            asked: None,
             default_comp: default_comp.clone(),
             focus_comp: default_comp,
             comp_focus: Default::default(),
@@ -2949,6 +2997,9 @@ impl McpSession {
             steer_epoch,
             focus,
         });
+        if let Some(active) = &mut self.active {
+            active.follow(&host, self.agent_token.as_deref());
+        }
         Ok(result)
     }
     pub fn finish(&mut self, commit: bool) -> Result<Value> {
@@ -3236,6 +3287,7 @@ fn attach(
     active.observed_revision = baseline;
     active.time = host.playhead(id);
     active.own_time = false;
+    active.asked = None;
     active.focus = view.selection.layers().to_vec();
     active.focus_comp = default_comp.clone();
     active.default_comp = default_comp;

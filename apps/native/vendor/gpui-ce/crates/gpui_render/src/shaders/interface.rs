@@ -234,7 +234,13 @@ pub const RENDER_BUFFER_LAYOUTS: &[gpui::SceneBufferLayout] = &[
         dots,
         dot_accent
     ),
-    render_layout!(crate::path_types::PathSprite, "PathSprite", bounds),
+    render_layout!(
+        crate::path_types::PathSprite,
+        "PathSprite",
+        bounds,
+        texture_offset,
+        texture_size
+    ),
     render_layout!(
         crate::path_types::PathRasterizationVertex,
         "PathRasterizationVertex",

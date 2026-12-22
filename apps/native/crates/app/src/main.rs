@@ -65,6 +65,10 @@ mod first_run_stage;
 #[cfg(debug_assertions)]
 mod stage_capture;
 mod generated_panel;
+mod comment_attach;
+mod comment_controls;
+mod comment_recording;
+mod comments;
 mod gizmo;
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
@@ -156,7 +160,6 @@ mod recent_work;
 mod rows;
 mod session;
 mod speed_sheet;
-mod region_attach;
 mod settings_window;
 mod shader_panel;
 mod shape_tool;
@@ -167,6 +170,9 @@ mod skimming;
 mod smoke;
 mod storage;
 mod pages;
+mod code_highlight;
+mod info_button;
+mod store_button;
 mod store_motion;
 mod store_window;
 #[cfg(test)]
@@ -707,6 +713,7 @@ fn main() -> Result<()> {
                 })
             }));
             automation.agent_projects = Some(Arc::new(pm_agents::launch::grants::project));
+            automation.agent_asked = Some(Arc::new(pm_agents::launch::grants::asked));
         }
         // The server itself starts once the library is attached (first_run).
         Ok((actor, engine, mcp_host, tools))

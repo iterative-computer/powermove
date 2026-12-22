@@ -254,8 +254,8 @@ fn full_30_capability_tasks_and_12_control_surfaces_pass() {
             "const id = await pm.layers.add('solid', { name: 'FX', duration: 3 }); const fx = await pm.effects.add(id, 'blur', { amount: 8 }); await pm.transitions.set(id, 'in', 'crossfade', { duration: 0.4 }); return fx.id;",
         ),
         (
-            "28_text_and_markers",
-            "const tid = await pm.text.add('Hello', { size: 40 }); await pm.markers.add(1.5, 'Beat'); const ms = await pm.markers.list(); return { tid, ms };",
+            "28_text",
+            "return await pm.text.add('Hello', { size: 40 });",
         ),
         (
             "29_overview_compact_check",

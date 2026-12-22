@@ -107,8 +107,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
                 "content":{"shape":"rect","w":600,"h":140}},
             {"type":"add_layer","id":"title","name":"Title text","layerType":"text","duration":5,
                 "content":{"text":"Opening title"}},
-            {"type":"group_layers","targets":["plate","title"],"name":"Headline"},
-            {"type":"add_marker","time":0,"name":"Title appears"}
+            {"type":"group_layers","targets":["plate","title"],"name":"Headline"}
         ]}),
     );
     tool("finish_session", json!({"commit":true}));
@@ -131,7 +130,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
         assert_eq!(layer["type"], kind);
         assert_eq!(layer["group"], group["id"]);
     }
-    assert_eq!(state["markers"][0]["name"], "Title appears");
+    assert!(state.get("markers").is_none());
     tool("finish_session", json!({"commit":true}));
 }
 
@@ -1063,8 +1062,6 @@ fn legacy_command_result_bodies_match_tag_source() {
     let commands = json!([
         {"type":"set_layer","target":"L-a","patch":{"visible":false,"name":"Renamed fixture"}},
         {"type":"set_composition","patch":{"name":"Renamed composition","width":1280}},
-        {"type":"add_marker","id":"marker-fixture","time":1.25,"name":"Cue"},
-        {"type":"remove_marker","index":0},
         {"type":"create_section","section":{"id":"section-fixture","layers":[]}},
         {"type":"update_section","sectionId":"section-fixture","layers":[{"id":"Saved-layer","type":"solid"}],"at":1000,"version":{"id":"SV-fixture"}}
     ]);
@@ -1435,19 +1432,19 @@ fn served_catalog_output_is_pinned_for_every_client_kind() {
     });
     assert_eq!(
         pm_model::hash::sha256_hex(&serde_json::to_vec(catalog::catalog()).unwrap()),
-        "ce95b600d3fe53055f797e49014106befb84734f95a527e71ce970f1941749f2"
+        "ef9be8a5a4adf079d109682d63c75eb630609fa13e193b0481176e36f73efe21"
     );
     assert_eq!(
         pm_model::hash::sha256_hex(&serde_json::to_vec(&catalog::served_tools()).unwrap()),
-        "b69119dc921afdf7329cc118b1529fae3db912b5975569b1b15de4d076b93713"
+        "bc9b2abb4e803603417e9c71d70b7ea7784ff70dfea10a475be4c040ad24aa3e"
     );
     assert_eq!(
         pm_model::hash::sha256_hex(&serde_json::to_vec(&agent_list).unwrap()),
-        "090d023d44b034c8aef5f81e8353d0d609dc6251014cacf50529a4a4c73973ea"
+        "55f2bacab8cd8e27bc25d878c729120033e0cdd1683c27d8db6a6d3c162161e9"
     );
     assert_eq!(
         pm_model::hash::sha256_hex(&serde_json::to_vec(&bundle).unwrap()),
-        "9b52c3aa6949f9cce886774649b0ccce6f75937dd11e304c86e8cbee0c967a5f"
+        "cc89d8d231329638cab4bdcdcbf6b0a57b123b9eb16ef07d31e571db24602cb2"
     );
 }
 

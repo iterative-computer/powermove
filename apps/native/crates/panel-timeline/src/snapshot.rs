@@ -311,12 +311,6 @@ impl Layer {
     }
 }
 #[derive(Clone, Debug)]
-pub struct Marker {
-    pub id: Option<String>,
-    pub time: f64,
-    pub name: JsString,
-}
-#[derive(Clone, Debug)]
 pub struct TimelineIndex {
     pub doc_id: u64,
     pub revision: u64,
@@ -326,7 +320,6 @@ pub struct TimelineIndex {
     pub duration: f64,
     pub work: [f64; 2],
     pub layers: Vec<Arc<Layer>>,
-    pub markers: Vec<Marker>,
     by_id: Arc<HashMap<String, usize>>,
     source_ordinals: Arc<Vec<usize>>,
     hierarchy: Arc<Hierarchy>,
@@ -455,7 +448,6 @@ impl Default for TimelineIndex {
             duration: 0.,
             work: [0., 0.],
             layers: Vec::new(),
-            markers: Vec::new(),
             by_id: Default::default(),
             source_ordinals: Default::default(),
             hierarchy: Default::default(),
@@ -603,18 +595,6 @@ impl TimelineIndex {
         }
         result.shy_layers = result.layers.iter().any(|layer| layer.shy);
         result.index_keys(self);
-        if let Some(NodeKind::Array(markers)) = comp.get("markers").map(Node::kind) {
-            result.markers = markers
-                .iter()
-                .filter_map(|m| {
-                    Some(Marker {
-                        id: string(m.get("id")),
-                        time: number(m.get("t"))?,
-                        name: js_string(m.get("name")).unwrap_or_default(),
-                    })
-                })
-                .collect();
-        }
         result
     }
 
@@ -1032,10 +1012,9 @@ impl TimelineIndex {
         Some((layer, channel, key))
     }
     /// The nearest razor target can be found with a binary search. Equal
-    /// distances prefer the playhead, then markers, then the original stack.
+    /// distances prefer the playhead, then the original stack.
     pub(crate) fn split_targets(&self) -> &[(f64, usize)] {
         self.split_targets.get_or_init(|| {
-            let markers = self.markers.iter().map(|marker| marker.time);
             let layers = self.layers.iter().flat_map(|layer| {
                 let keys = layer
                     .channels()
@@ -1045,8 +1024,7 @@ impl TimelineIndex {
                     .into_iter()
                     .chain(keys)
             });
-            let mut targets: Vec<_> = markers
-                .chain(layers)
+            let mut targets: Vec<_> = layers
                 .enumerate()
                 .filter(|(_, time)| time.is_finite())
                 .map(|(i, time)| (time, i + 1))
@@ -1057,11 +1035,6 @@ impl TimelineIndex {
         })
     }
 
-    pub fn marker_at(&self, time: f64) -> Option<&Marker> {
-        self.markers
-            .iter()
-            .find(|m| (m.time - time).abs() < 0.5 / self.fps)
-    }
     /// The latest time the timeline shows: the composition's end, or a
     /// layer or the work area running past it.
     pub fn maximum_time(&self) -> f64 {

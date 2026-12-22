@@ -625,7 +625,7 @@ fn graders_the_host_cannot_feed_say_what_it_lacks() {
     for (id, grader, lack) in [
         ("tool-beat-flash", "panel", "panel probes"),
         ("new-effect-halftone", "frame-time", "paired frame timing"),
-        ("panel-marker-list", "rubric", "fresh evaluator"),
+        ("panel-layer-starts", "rubric", "fresh evaluator"),
     ] {
         let task = suite.task(id).unwrap();
         let r = runner::run_slot(&suite, task, &slot(id, HarnessId::None, 0), &cfg).unwrap();

@@ -415,6 +415,24 @@ pub enum ProseLink {
     /// Never passed to `NSWorkspace::openURL` directly; routed through
     /// [`crate::platform::open_local_link`].
     LocalFile(String),
+    /// `timeline:0:12`: a moment of the composition on screen.
+    Moment(String),
+}
+
+/// Where a time in prose is: `0:12`, `1:02:03`, `0:06.5`, and with four
+/// fields the last counts frames, as the timeline's own timecode does.
+pub fn moment_seconds(text: &str, fps: f64) -> Option<f64> {
+    if text.split(':').count() == 4 {
+        return pm_panel_timeline::v4::parse_timecode(text, fps);
+    }
+    let mut fields = text.split(':').rev();
+    let seconds: f64 = fields.next()?.parse().ok()?;
+    let (mut total, mut unit) = (seconds, 60.);
+    for field in fields {
+        total += f64::from(field.parse::<u32>().ok()?) * unit;
+        unit *= 60.;
+    }
+    (total.is_finite() && total >= 0.).then_some(total)
 }
 
 pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
@@ -430,6 +448,8 @@ pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
                 .to_file_path()
                 .ok()
                 .map(|_| ProseLink::LocalFile(trimmed.to_owned())),
+            "timeline" => moment_seconds(parsed.path(), 30.)
+                .map(|_| ProseLink::Moment(parsed.path().to_owned())),
             _ => None,
         };
     }
@@ -441,6 +461,18 @@ pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
 
 fn safe_prose_link(href: &str) -> bool {
     classify_prose_link(href).is_some()
+}
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn times_in_prose_name_a_moment() {
+    assert_eq!(
+        classify_prose_link("timeline:0:06.5"),
+        Some(ProseLink::Moment("0:06.5".into()))
+    );
+    assert_eq!(moment_seconds("0:06.5", 30.), Some(6.5));
+    assert_eq!(moment_seconds("1:02:03", 30.), Some(3723.));
+    assert_eq!(moment_seconds("00:00:12:15", 30.), Some(12.5));
+    assert_eq!(moment_seconds("0:-6", 30.), None);
 }
 #[cfg(test)]
 #[::core::prelude::v1::test]
@@ -473,6 +505,7 @@ fn prose_links_classify_web_mail_and_local_paths_safely() {
     );
     for bad in [
         "javascript:alert(1)",
+        "timeline:later",
         "data:text/html,hi",
         "powermove://run",
         "file://evil.example/share/file",
@@ -487,7 +520,8 @@ impl Rich {
     pub const ITALIC: u8 = 2;
     pub const CODE: u8 = 4;
     pub const LINK: u8 = 8;
-    /// `[{t, b?, i?, c?, a?}]`; plain runs need no style. Capped like any
+    pub const TIME: u8 = 16;
+    /// `[{t, b?, i?, c?, a?, at?}]`; plain runs need no style. Capped like any
     /// node text, so a runaway reply stays bounded.
     fn of(node: &Node) -> Option<Self> {
         let runs = node.props.get("metadata")?.get("runs")?.as_array()?;
@@ -503,7 +537,8 @@ impl Rich {
             let bits = u8::from(on("b")) * Self::BOLD
                 | u8::from(on("i")) * Self::ITALIC
                 | u8::from(on("c")) * Self::CODE
-                | u8::from(on("a")) * Self::LINK;
+                | u8::from(on("a")) * Self::LINK
+                | u8::from(on("at")) * Self::TIME;
             let start = text.len();
             text.push_str(part);
             if let Some(href) = run
@@ -1397,6 +1432,14 @@ fn compile(
         .map(|s| SharedString::from(s.to_owned()));
     let fixed_items = virtual_window.is_some()
         && meta.and_then(|m| m.get("fixedItems")) == Some(&Value::Bool(true));
+    // The model's material colour is content. Its frame uses theme tokens.
+    if let Some(swatch) = meta
+        .and_then(|m| m.get("materialSwatch"))
+        .and_then(Value::as_str)
+        .and_then(parse_hex)
+    {
+        compiled.sheet = compiled.sheet.bg(rgb(swatch));
+    }
     NodeView {
         slot_root: node.props.contains_key("data-pm-slot"),
         control_role: node.props.contains_key("aria-selected")
@@ -2084,6 +2127,9 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "minWidth" => e = with(e, len, |e, v| e.min_w(Length::from(v))),
             "maxHeight" => e = with(e, len, |e, v| e.max_h(Length::from(v))),
             "maxWidth" => e = with(e, len, |e, v| e.max_w(Length::from(v))),
+            "aspectRatio" => {
+                e.style().aspect_ratio = n.filter(|n| n.is_finite() && *n > 0.);
+            }
             "flexGrow" => {
                 if let Some(n) = n.filter(|n| *n > 0.) {
                     // Spare room in proportion to the factor (a Changes

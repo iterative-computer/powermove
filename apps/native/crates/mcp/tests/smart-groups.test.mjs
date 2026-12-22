@@ -24,10 +24,9 @@ test("agents create, inspect and revise an Agent Group by stable layer id", asyn
       return JSON.stringify({ results: [{ data: { id: "g" } }] });
     },
   };
-  const source = readFileSync(
-    new URL("../src/script/api.js", import.meta.url),
-    "utf8",
-  );
+  const source = ["geometry.js", "api.js"]
+    .map((file) => readFileSync(new URL(`../src/script/${file}`, import.meta.url), "utf8"))
+    .join("\n");
   vm.runInNewContext(source, sandbox);
   const { layers } = sandbox.pm;
   const controls = [{ layer: "a", path: "c.text", label: "Title" }];

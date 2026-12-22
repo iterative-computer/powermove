@@ -331,7 +331,10 @@ the extension's contributions when its realm closes.
   to adjust timeline appearance (it lasts while your extension runs and is
   never saved into the workspace; the workspace's own values show again
   when it stops) and `timeline.paint((clips) => shapes)` to
-  draw clip decorations.
+  draw clip decorations. `timeline.chrome({ beatGrid: { beats, downbeats } })`
+  draws beat and bar lines (seconds, at most 4000 of each) through the
+  tracks; `beatGrid: null` withdraws your grid, so any grid under it (the
+  workspace's own, or another extension's) shows again.
 
 The v4 broker accepts and discovers these contributions. A contribution
 appears when the native renderer for its surface supports it.
@@ -406,7 +409,7 @@ tells you which permissions to declare.
 - `project:write`: undoable edits (`host.edit`, `host.apply`, gestures,
   `host.select`), `workspace.setLayout`, and `workspace.runCommand` for the
   app's editing commands (undo, redo, split, duplicate, delete, trims,
-  nudges, keyframes, markers, new layers, selection, arrange) and your own
+  nudges, keyframes, new layers, selection, arrange) and your own
   commands. Any other command, another extension's included, needs full
   access.
 - `full-access`: `fs`, `shell`, `dialogs` and `media.importFiles`. A Store

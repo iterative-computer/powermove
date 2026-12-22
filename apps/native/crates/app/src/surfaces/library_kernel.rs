@@ -453,7 +453,7 @@ pub(crate) fn project_value(id: &str, values: &NewProject) -> Result<Value, Fail
         "id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},
         "name":values.name.trim(),"w":format.width,"h":format.height,"fps":format.fps,
         "dur":format.duration,"work":[0,format.duration],"bg":format.background,
-        "assets":{},"layers":[],"params":{},"markers":[],
+        "assets":{},"layers":[],"params":{},
     });
     pm_kernel::model::set_new_project_output(
         &mut value,

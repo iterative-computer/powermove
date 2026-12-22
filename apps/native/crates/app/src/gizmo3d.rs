@@ -2049,20 +2049,23 @@ impl GizmoSurface {
             self.studio.hover = None;
             return true;
         }
-        // Click to select. Lights have no surface, so their markers are
-        // tested here; everything else asks the engine's surface query, with
-        // the box pick as the fallback while no frame can answer.
-        let scene = self.studio.scene.clone().unwrap();
-        let shift = event.modifiers.shift;
+        false
+    }
+    /// Pick only after the visible controls have declined the press. A
+    /// surface query can finish after mouse-up and cannot start a 2D drag.
+    pub(super) fn studio_pick(
+        &mut self,
+        press: super::Press,
+        frame: ViewFrame,
+        double_click: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(scene), Some(eye)) = (self.studio.scene.clone(), self.studio.eye()) else {
+            return false;
+        };
+        let super::Press { at, shift, .. } = press;
         let ray = eye.ray(at);
         let free = self.studio.free_look;
-        let press = super::Press {
-            at,
-            shift,
-            deep: event.modifiers.platform || event.modifiers.control,
-            time: self.host.time(cx),
-            inside: false,
-        };
         let plane_hit = free
             .then(|| scene.pick_where(&ray, |i| i.is_plane && !i.locked))
             .flatten();
@@ -2086,6 +2089,11 @@ impl GizmoSurface {
             self.studio_select(hit.id, shift, cx);
             return true;
         }
+        // Lights have no surface. In camera view, flat layers use the
+        // regular picker even when a light spans the whole composition.
+        if !free && scene.items.iter().all(|i| i.is_plane || i.role == Role::Light) {
+            return false;
+        }
         let nulls = Scene {
             items: scene
                 .items
@@ -2098,7 +2106,7 @@ impl GizmoSurface {
         let null_hit = nulls.pick(&eye.ray(at)).filter(|h| !locked(&scene, &h.id));
         // A double-click on an imported model picks the part under the
         // pointer (viewer.ts dblclick → scene3d.pickPart).
-        let part = event.click_count == 2 && !shift;
+        let part = double_click && !shift;
         let uv = [
             (at[0] / frame.size[0]) as f32,
             (at[1] / frame.size[1]) as f32,

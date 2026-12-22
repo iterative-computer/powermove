@@ -38,7 +38,7 @@ use crate::pipelines::{Pipelines, SourceUniform, bytes_of};
 
 #[path = "media/prewarm.rs"]
 mod prewarm;
-mod stills;
+pub(crate) mod stills;
 pub(crate) use prewarm::PlannedVideoDraw;
 
 /// Why a media file cannot be drawn.
@@ -423,6 +423,95 @@ fn still_facts(path: &Path) -> Result<StillFacts, ProbeIssue> {
 }
 
 static STILL_FACTS: StampCache<Result<StillFacts, ProbeIssue>> = OnceLock::new();
+
+/// Fast first-sight path for large 8-bit sRGB PNG/JPEG stills when a viewer
+/// preview edge is requested: probes the header, decodes only the requested
+/// thumbnail via ImageIO, validates it with [`crate::stills::check`], and
+/// populates `STILL_FACTS` without decoding the full-resolution image first.
+/// A file that does not end as its format does (still being copied, or cut
+/// off) is left to the whole decode, which reports it.
+pub(super) fn try_preview_first(
+    path: &Path,
+    pool: &FramePool,
+    ask: stills::StillAsk,
+) -> Option<(pm_media::image::StillImage, u32)> {
+    use pm_media::image::{ImageFormat, icc::IccClass};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let edge = ask.edge?;
+    if ask.interpreted || ask.rendition != pm_media::image::Rendition::default() {
+        return None;
+    }
+    let mut head = [0u8; 29];
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(&mut head).ok()?;
+    let format = pm_media::image::sniff(&head[..n]);
+    let ending: &[u8] = match format {
+        ImageFormat::Png => b"IEND\xAE\x42\x60\x82",
+        ImageFormat::Jpeg => b"\xFF\xD9",
+        _ => return None,
+    };
+    let mut tail = vec![0u8; ending.len()];
+    file.seek(SeekFrom::End(-(ending.len() as i64))).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    if tail != ending {
+        return None;
+    }
+    match format {
+        ImageFormat::Png => {
+            if n < 29 || &head[12..16] != b"IHDR" || head[24] > 8 {
+                return None;
+            }
+            let chunks = pm_media::image::png_color::PngChunks::read(path).ok()??;
+            if chunks.cicp.is_some() || chunks.mastering_peak.is_some() {
+                return None;
+            }
+            if !chunks.iccp
+                && !chunks.srgb
+                && (chunks.chrm.is_some() || chunks.gamma.is_some())
+            {
+                return None;
+            }
+        }
+        ImageFormat::Jpeg => {
+            // Deep and CMYK JPEGs keep their native reader; ImageIO reports
+            // the depth it decodes them to.
+            if !matches!(pm_media::image::jpeg::samples(path), Ok((8, 1 | 3))) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let (native_w, native_h, depth) = pm_media::image::imageio::preview_probe(path)?;
+    if depth > 8 || native_w.max(native_h) <= edge {
+        return None;
+    }
+    let mut still = pm_media::image::imageio::read_preview(path, pool, edge).ok()?;
+    still.format = format;
+    if still.float
+        || still.bit_depth > 8
+        || still.frame.format.layout != pm_media::frame::Layout::Rgba
+        || still.color.gamma.is_some()
+        || still.color.cicp.is_some()
+        || still.color.chromaticities.is_some()
+        || still.color.gain_map
+        || !matches!(still.color.icc_class, None | Some(IccClass::Srgb))
+    {
+        return None;
+    }
+    if crate::stills::check(path, &still).is_err() {
+        return None;
+    }
+    let facts = StillFacts {
+        color: still.color.clone(),
+        float: false,
+        planar: false,
+        deep: false,
+        size: (native_w as usize, native_h as usize),
+    };
+    let _ = per_stamp(&STILL_FACTS, path, || Ok(facts));
+    Some((still, edge))
+}
 
 /// [`still_facts`] taken from `decoded`, the whole still a worker just read
 /// at this stamp, so that it is not decoded a second time for its facts.
@@ -1666,23 +1755,30 @@ impl MediaCache {
             self.media_pending = true;
             return Err(MediaFailure::Pending);
         }
-        // A still seen for the first time is decoded once: its facts are
-        // read from that decode (a worker's decode gave them otherwise).
+        // A still seen for the first time is decoded once: for large 8-bit
+        // sRGB PNG/JPEG previews, probe the header and decode only the
+        // requested thumbnail instead of decoding the full-res image twice.
         let mut whole = None;
+        let mut fast_preview = None;
         if known_still_facts(path).is_none() {
             pm_perf::bump(pm_perf::Counter::StillDecodes);
-            whole = pm_media::image::read(path, &self.pool).ok();
-            let _ = still_facts_from(path, whole.as_ref());
-            // The facts are the default reading's; a still read for its
-            // SDR base is decoded as such below.
-            whole = whole.filter(|_| ask.rendition == pm_media::image::Rendition::default());
+            if let Some((preview_still, edge)) = try_preview_first(path, &self.pool, ask) {
+                fast_preview = Some((preview_still, Some(edge)));
+            } else {
+                whole = pm_media::image::read(path, &self.pool).ok();
+                let _ = still_facts_from(path, whole.as_ref());
+                // The facts are the default reading's; a still read for its
+                // SDR base is decoded as such below.
+                whole = whole.filter(|_| ask.rendition == pm_media::image::Rendition::default());
+            }
         }
         probe_interpreted_image(path, interp).map_err(issue)?;
         let facts = still_facts(path).map_err(issue)?;
         let preview = facts.preview_edge(ask);
         // The key records what was decoded, including a worker's larger
         // preview or a fallback to the original if thumbnailing fails.
-        let (mut still, decoded_edge) = match self.stills.take(path, (len, modified), ask, preview)
+        let (mut still, decoded_edge) = match fast_preview
+            .or_else(|| self.stills.take(path, (len, modified), ask, preview))
         {
             Some(decoded) => decoded,
             None => {

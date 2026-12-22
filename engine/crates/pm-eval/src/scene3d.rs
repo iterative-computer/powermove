@@ -286,6 +286,37 @@ fn object_of(v: Option<&Node>) -> Map {
     }
 }
 
+/// [`object_of`] an object layer's `data.object`, with a plain box in place
+/// of an inline mesh when only the scene's placement is wanted.
+fn placed_object(v: Option<&Node>, placement_only: bool) -> Map {
+    let is_mesh = node::member(node::member(v, "source"), "mesh").is_some();
+    let Some(pm_model::NodeKind::Object(fields)) =
+        v.map(Node::kind).filter(|_| placement_only && is_mesh)
+    else {
+        return object_of(v);
+    };
+    let mut out: Map = fields
+        .iter()
+        .filter(|(key, _)| key.as_bytes() != b"source")
+        .map(|(key, value)| (key.clone(), value.to_value()))
+        .collect();
+    let mut source = Map::new();
+    source.insert("primitive", Value::String(JsString::from("box")));
+    out.insert("source", Value::Object(source));
+    out
+}
+
+/// `evaluated`, if the rasterizer can draw it.
+fn valid_scene(evaluated: EvaluatedScene) -> JsResult<EvaluatedScene> {
+    if let Value::Object(scene) = &evaluated.scene {
+        pm_geom3d::scene_validation::validate_scene(scene).map_err(|message| JsThrow {
+            kind: "ZodError",
+            message: format!("Invalid 3D scene: {message}"),
+        })?;
+    }
+    Ok(evaluated)
+}
+
 /// A camera's placement as `compositionRuntime` sets it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraPose {
@@ -379,6 +410,25 @@ impl<'d> Scope<'_, 'd> {
 
     /// `compositionScene(PM, time, comp)`.
     pub fn composition_scene(&mut self, time: f64) -> JsResult<EvaluatedScene> {
+        valid_scene(self.evaluate_scene(time, false)?)
+    }
+
+    /// [`Self::composition_scene`] for ordering layers whose geometry another
+    /// renderer owns: an inline mesh becomes a box, because copying every
+    /// vertex on every frame costs far more than the rest of the scene.
+    pub fn composition_placement(&mut self, time: f64) -> JsResult<EvaluatedScene> {
+        valid_scene(self.evaluate_scene(time, true)?)
+    }
+
+    /// [`Self::composition_scene`] without the check that the rasterizer can
+    /// draw it. Studio writes settings that check does not know (a camera's
+    /// Auto-Orient, a world light), and they say nothing about where objects
+    /// are.
+    pub(crate) fn evaluated_scene(&mut self, time: f64) -> JsResult<EvaluatedScene> {
+        self.evaluate_scene(time, false)
+    }
+
+    fn evaluate_scene(&mut self, time: f64, placement_only: bool) -> JsResult<EvaluatedScene> {
         let layers = self.scene_layers();
         let mut active = Vec::new();
         for (l, r) in &layers {
@@ -410,7 +460,7 @@ impl<'d> Scope<'_, 'd> {
         for layer in &object_layers {
             let data = node::member(node::member(Some(layer), "d"), "data");
             let object = node::member(data, "object");
-            let mut out = object_of(object);
+            let mut out = placed_object(object, placement_only);
             if node::truthy(node::member(object, "generation")) {
                 recipe_parts.push(node::to_js_string(node::member(Some(layer), "id")));
             }
@@ -668,10 +718,6 @@ impl<'d> Scope<'_, 'd> {
         scene.insert("camera", camera);
         scene.insert("environment", environment);
         raster_defaults(&mut scene);
-        pm_geom3d::scene_validation::validate_scene(&scene).map_err(|message| JsThrow {
-            kind: "ZodError",
-            message: format!("Invalid 3D scene: {message}"),
-        })?;
         Ok(EvaluatedScene {
             scene: Value::Object(scene),
             recipe_parts,
