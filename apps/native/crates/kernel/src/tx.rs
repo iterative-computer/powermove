@@ -768,6 +768,8 @@ pub struct Project {
     outbox: Vec<RealmMessage>,
     notices: Vec<Notice>,
     extensions: crate::extensions::Extensions,
+    /// The notes `MemoryCall::Clear` deleted, and from which document.
+    cleared_notes: Option<(u64, Value)>,
 }
 
 /// How long Undo, Redo and Seal wait for another writer's structural edit
@@ -830,6 +832,7 @@ impl Project {
             outbox: Vec::new(),
             notices: Vec::new(),
             extensions: Default::default(),
+            cleared_notes: None,
         }
     }
 
@@ -1331,6 +1334,9 @@ impl Project {
         let Some(root) = self.store.root() else {
             return Reply::Throw(TransactionError::NoDocument.into());
         };
+        if matches!(call, MemoryCall::Clear | MemoryCall::RestoreCleared) {
+            return self.clear_notes(caller, matches!(call, MemoryCall::Clear));
+        }
         let fields = crate::memory_metadata::fields(root);
         let planned: Result<(Value, Option<Value>), String> = (|| match call {
             MemoryCall::Mutate {
@@ -1371,6 +1377,7 @@ impl Project {
                 }
                 Ok((next, None))
             }
+            MemoryCall::Clear | MemoryCall::RestoreCleared => unreachable!("handled above"),
         })();
         match planned {
             Err(message) => Reply::Throw(KernelError::Guard(message)),
@@ -1388,6 +1395,43 @@ impl Project {
                     Err(error) => Reply::Throw(error.into()),
                 }
             }
+        }
+    }
+
+    /// Deletes the project's notes, or puts back the ones just deleted. Not an
+    /// Undo step: the file keeps those, and the text would stay in it.
+    fn clear_notes(&mut self, caller: Caller, clear: bool) -> Reply {
+        use crate::memory_metadata::{fields, has_notes, without_notes};
+        let refuse = |why: &str| Reply::Throw(KernelError::Guard(why.into()));
+        if caller.origin != Origin::Interface {
+            return refuse("Only the user can delete project notes");
+        }
+        let document = self.store.doc_id();
+        let Some(root) = self.store.root() else {
+            return Reply::Throw(TransactionError::NoDocument.into());
+        };
+        let (present, current) = (has_notes(root), fields(root));
+        let next = if clear {
+            if !present {
+                return refuse("This project has no notes");
+            }
+            without_notes(&current)
+        } else {
+            match &self.cleared_notes {
+                Some((from, notes)) if *from == document && !present => notes.clone(),
+                _ => return refuse("There are no deleted notes to put back"),
+            }
+        };
+        if let Err(error) = self.store.publish_memory(next) {
+            return Reply::Throw(error.into());
+        }
+        self.cleared_notes = clear.then_some((document, current));
+        // Unlike a kept note, this has to reach the file: the project is edited.
+        self.store.note_outside_write();
+        Reply::Memory {
+            entry: None,
+            total: 0,
+            sequence: self.store.metadata_revision(),
         }
     }
 

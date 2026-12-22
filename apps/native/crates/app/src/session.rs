@@ -377,6 +377,9 @@ pub struct Controller {
         Option<Entity<crate::action_toast::ToastView>>,
         Vec<pm_mcp::overwrite::Overwrite>,
     ),
+    /// The message offering to put deleted project notes back, and the
+    /// document they came from: it goes away with that document.
+    pub(crate) notes_toast: Option<(u64, Entity<crate::action_toast::ToastView>)>,
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -1913,6 +1916,7 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
+            notes_toast: None,
             agent_overwrites: (None, Vec::new()),
             path: None,
             recent: vec![],
@@ -2357,6 +2361,7 @@ impl Controller {
         if self.unsaved_new && shows_a_save(&p) {
             self.unsaved_new = false;
         }
+        self.end_notes_undo(p.snapshot.doc_id);
         let previous = self.published.clone();
         let document_changed = previous.as_ref().is_none_or(|old| {
             old.snapshot.doc_id != p.snapshot.doc_id || old.revision() != p.revision()

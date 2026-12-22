@@ -122,6 +122,7 @@ const EXPLAINED = new Set([
   "media.cacheLimit",
   "media.clear",
   "media.folders",
+  "project.notes",
   "project.colorDepth",
   "project.masteringPeak",
   "share-usage-data",
