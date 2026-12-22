@@ -864,8 +864,6 @@ impl Flow {
             }
         }
     }
-    /// The account step's own actions; `None` for the step's ordinary ones
-    /// (Back from the email, Not now).
     /// An agent's button: its sign-in, or, with that out in the browser, the
     /// code its page showed.
     fn connect_or_enter_code(&self, provider: pm_agents::Provider) -> Effect {
@@ -874,6 +872,8 @@ impl Flow {
             _ => Effect::Connect(provider),
         }
     }
+    /// The account step's own actions; `None` for the step's ordinary ones
+    /// (Back from the email, Not now).
     fn sign_in_action(&mut self, id: &str) -> Option<Vec<Effect>> {
         let signed_in = self.powermove.is_some() && !self.sign_in.switching;
         let s = &mut self.sign_in;
