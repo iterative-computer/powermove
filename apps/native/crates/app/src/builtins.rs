@@ -703,6 +703,7 @@ impl Controller {
             pm_mcp::catalog::composition_names(),
         );
         environment.user_mcp = crate::user_mcp::switch(cx);
+        environment.runtime_updates = crate::updates::runtime_updates(cx);
         // The development switch: Settings › Providers (keys of the person's
         // own) and the fake model. Shipping builds leave it off.
         let switch = cfg!(feature = "aero-trial")

@@ -579,6 +579,9 @@ No Electron code is pruned: its consumers still exist.
   its embedded receipt, surviving a crash before legacy metadata publication.
   Previous versions and failed staging trees are retained. OAuth homes are not
   arguments to the updater. No runtime login/logout or credential copying occurs.
+- `approved` lets a newer Claude Code replace the build's pin without an app
+  release, once Powermove's workflow has tested and signed it
+  ([Claude Code updates](claude-updates.md)).
 
 Each state machine can be driven without process IO, a screen, JS or a UI. The
 worker handle exposes run IDs, questions, sessions, progress, notifications and

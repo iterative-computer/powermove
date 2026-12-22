@@ -383,6 +383,11 @@ pub fn candidate_for_pin(root: &Path, pin: &Pin) -> io::Result<Option<PathBuf>> 
     }
     Ok(Some(bin))
 }
+/// The active managed runtime as the pin that installed it.
+pub(crate) fn installed_pin(root: &Path, provider: Runtime, arch: Arch) -> Option<Pin> {
+    let (installed, _) = resolve_installed(root, provider).ok()??;
+    Some(Pin { provider, arch, version: installed.version, integrity: installed.integrity? })
+}
 fn resolve_installed(root: &Path, provider: Runtime) -> io::Result<Option<(Installed, PathBuf)>> {
     let link = root.join(provider.name());
     let target = match fs::canonicalize(&link) {
@@ -634,14 +639,13 @@ impl NpmRegistry {
         Self { mirror, ..Self::default() }
     }
     fn curl(&self, url: &str, max_bytes: u64, extra: &[&str]) -> io::Result<Download> {
-        if !url.starts_with("https://registry.npmjs.org/") || url.contains(['\r', '\n', '\\']) {
-            return Err(error("Only public npm HTTPS URLs are supported"));
-        }
+        let path = match url.strip_prefix("https://registry.npmjs.org/") {
+            Some(path) if !url.contains(['\r', '\n', '\\']) => path,
+            None if url == crate::approved::URL => "claude-runtime/approved.json",
+            _ => return Err(error("Only public npm HTTPS URLs are supported")),
+        };
         let (url, proto) = match &self.mirror {
-            Some(base) => (
-                format!("{base}/{}", &url["https://registry.npmjs.org/".len()..]),
-                "=http",
-            ),
+            Some(base) => (format!("{base}/{path}"), "=http"),
             None => (url.to_owned(), "=https"),
         };
         let mut child = std::process::Command::new("/usr/bin/curl")
@@ -694,6 +698,18 @@ impl NpmRegistry {
             finished: false,
             stop: self.stop.clone(),
         })
+    }
+}
+impl NpmRegistry {
+    /// The newest signed Claude Code approval, unread. Small, and a sign-in
+    /// may be waiting on it: ten seconds at most.
+    pub fn approval(&self) -> io::Result<Vec<u8>> {
+        let max = crate::approved::MAX_BYTES;
+        let mut bytes = vec![];
+        self.curl(crate::approved::URL, max, &["--max-time", "10"])?
+            .take(max)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 }
 struct Download {

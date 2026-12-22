@@ -65,6 +65,7 @@ fn environment(profile: &Path, mode: &str) -> Environment {
         media: None,
         keychain_prefix: String::new(),
         user_mcp: Default::default(),
+        runtime_updates: Default::default(),
     }
 }
 struct Agent {

@@ -248,6 +248,10 @@ pub struct Environment {
     /// and Aero can use the person's MCP servers.
     /// Off by default.
     pub user_mcp: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this app may ask which Claude Code is approved now (`approved`):
+    /// a shipping build with Download Updates Automatically on. Off, it keeps
+    /// the approval it has. Off by default.
+    pub runtime_updates: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Environment {
     pub(crate) fn user_servers(&self, provider: Provider, access: Access) -> crate::user_mcp::Loaded {
@@ -284,23 +288,36 @@ impl Environment {
             net: None,
             keychain_prefix: "com.powermove.native.dev".into(),
             user_mcp: Default::default(),
+            runtime_updates: Default::default(),
         }
     }
     /// Managed on-demand runtime installs live under the profile's `runtimes` folder.
     pub fn runtimes_root(&self) -> PathBuf {
         self.profile.join("runtimes")
     }
+    pub fn approvals(&self) -> crate::approved::Approvals {
+        crate::approved::Approvals::new(&self.runtimes_root(), &self.vars)
+    }
+    /// The exact runtime to run: this build's own, or the Claude Code
+    /// approved since.
+    pub fn pin(&self, provider: Runtime) -> runtime::Pin {
+        let arch = runtime::current_arch();
+        match provider {
+            Runtime::Claude => self.approvals().pin(arch),
+            Runtime::Codex => runtime::bundled_pin(provider, arch),
+        }
+    }
     /// This build's runtime, else one an earlier build downloaded (an update
     /// that moved the pin keeps the one a person signed in with running).
     pub fn binary(&self, provider: Runtime) -> Option<PathBuf> {
         self.current_binary(provider).or_else(|| self.older_binary(provider))
     }
-    /// Explicit override, then the managed runtime of this build's pin, then
+    /// Explicit override, then the managed runtime of the current pin, then
     /// a bundled one.
     pub fn current_binary(&self, provider: Runtime) -> Option<PathBuf> {
         let name = provider.name();
         let bundled = || Some(self.resources.as_ref()?.join(name).join("bin").join(name));
-        let pin = runtime::bundled_pin(provider, runtime::current_arch());
+        let pin = self.pin(provider);
         [
             self.vars
                 .get(&format!("{}_BINARY", name.to_uppercase()))
@@ -1352,6 +1369,7 @@ mod exec_reply_tests {
             net: None,
             keychain_prefix: String::new(),
             user_mcp: Default::default(),
+            runtime_updates: Default::default(),
         };
         let request = Request {
             run: "same-run".into(),
