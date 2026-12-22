@@ -36,23 +36,35 @@ pub trait Source: SceneSource {
         Ok(vec![])
     }
 }
+/// The most texture memory the scenes of one frame may keep.
+const MAX_SCENE_BYTES: u64 = 256 << 20;
+
 struct Pass {
     source: Arc<dyn Source>,
     service: Option<StudioService>,
-    cached: Option<(Tier, RenderedScene)>,
+    /// The scenes this frame rendered, one per motion-blur sample, so that
+    /// every blurred layer reads its samples from one render of each. The
+    /// newest is last and outlives the frame.
+    scenes: Vec<(Tier, RenderedScene)>,
+    /// `scenes` holds only an earlier frame's scene, whose materials this
+    /// frame has not checked.
+    carried: bool,
     traces: u64,
     splats: Option<crate::splats::Rasterizer>,
     splat_cache: Option<(SceneRequest, Vec<crate::splats::Layer>)>,
     failures: Vec<pm_render::LayerFailure>,
     capture: Option<pm_render::Renderer>,
-    prepared_materials: Option<(SceneRequest, Tier)>,
+    /// The request whose materials the source holds, and whether they are
+    /// captured for a fast preview and for final output.
+    prepared_materials: Option<(SceneRequest, bool, bool)>,
 }
 impl Pass {
     pub fn new(source: Arc<dyn Source>) -> Self {
         Self {
             source,
             service: None,
-            cached: None,
+            scenes: vec![],
+            carried: false,
             traces: 0,
             splats: None,
             splat_cache: None,
@@ -64,24 +76,21 @@ impl Pass {
     pub fn replace_source(&mut self, source: Arc<dyn Source>) {
         self.source = source;
         self.prepared_materials = None;
-        self.cached = None;
+        self.scenes.clear();
         self.splat_cache = None;
         self.failures.clear();
     }
     pub fn begin_frame(&mut self) {
         self.prepared_materials = None;
         self.failures.clear();
-        if self
-            .cached
-            .as_ref()
-            .is_some_and(|(tier, _)| matches!(tier, Tier::QualityRefine { .. }))
-        {
-            self.cached = None;
-        }
+        self.scenes.drain(..self.scenes.len().saturating_sub(1));
+        self.scenes
+            .retain(|(tier, _)| !matches!(tier, Tier::QualityRefine { .. }));
+        self.carried = !self.scenes.is_empty();
     }
     pub fn counters(&self) -> Counters {
         Counters {
-            samples: self.cached.as_ref().map_or(0, |(_, scene)| scene.samples),
+            samples: self.scenes.last().map_or(0, |(_, scene)| scene.samples),
             traces: self.traces,
             geometry_uploads: self
                 .service
@@ -95,10 +104,15 @@ impl Pass {
         }
     }
     fn prepare_materials(&mut self, request: &SceneRequest, tier: Tier) -> Result<(), String> {
-        if self.prepared_materials.as_ref().is_some_and(|(r,t)|r==request && *t==tier) { return Ok(()); }
+        let prepared = Some((
+            request.clone(),
+            tier == Tier::Fast,
+            matches!(tier, Tier::Final { .. }),
+        ));
+        if self.prepared_materials == prepared { return Ok(()); }
         if !self.source.needs_materials(request)? {
             self.capture = None;
-            self.prepared_materials = Some((request.clone(),tier));
+            self.prepared_materials = prepared;
             return Ok(());
         }
         let service = self
@@ -125,10 +139,14 @@ impl Pass {
             eprintln!("STUDIO_MATERIAL_TIMING ticks={} screen_precomp_ms={:.3}", request.ticks, material_start.elapsed().as_secs_f64()*1000.);
         }
         if changed {
-            self.cached = None;
+            // The frame's other samples were rendered with their own captures.
+            if std::mem::take(&mut self.carried) {
+                self.scenes.clear();
+            }
+            self.scenes.retain(|(_, scene)| scene.request != *request);
             self.splat_cache = None;
         }
-        self.prepared_materials = Some((request.clone(),tier));
+        self.prepared_materials = prepared;
         Ok(())
     }
     fn render_texture(
@@ -142,6 +160,17 @@ impl Pass {
             Some(scaled_export_request(request,self.source.final_render_scale(request)?)?)
         } else {None};
         let request=scaled.as_ref().unwrap_or(request);
+        let answers = |(t, scene): &(Tier, RenderedScene)| {
+            *t == tier
+                && scene.request == *request
+                && (scene.layers.iter().any(|l| l.layer == layer)
+                    || scene.failures.iter().any(|f| f.layer == layer))
+        };
+        if !self.carried
+            && let Some(at) = self.scenes.iter().position(answers)
+        {
+            return self.answer(at, layer);
+        }
         self.prepare_materials(request, tier)?;
         let service = self.service.as_ref().unwrap();
         let device = service.device().unwrap();
@@ -191,11 +220,15 @@ impl Pass {
                 .record(device, queue, encoder, splat, &color)?;
             return Ok(color);
         }
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|(t, s)| *t != tier || s.request != *request)
-        {
+        let rendered = self
+            .scenes
+            .iter()
+            .position(|(t, s)| *t == tier && s.request == *request);
+        if rendered.is_none() {
+            // Another request's scene from an earlier frame was not checked.
+            if std::mem::take(&mut self.carried) {
+                self.scenes.clear();
+            }
             let rendered = self.service.as_mut().unwrap().render_bottom_up(
                 self.source.as_ref(),
                 request.clone(),
@@ -220,10 +253,37 @@ impl Pass {
                 #[cfg(feature="oidn")]
                 eprintln!("STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",request.ticks,rendered.timings.oidn,rendered.timings.oidn_init_ms,rendered.timings.oidn_reused);
             }
-            self.cached = Some((tier, rendered));
+            self.keep(tier, rendered);
             self.traces += 1;
         }
-        let scene = &self.cached.as_ref().unwrap().1;
+        self.carried = false;
+        self.answer(rendered.unwrap_or(self.scenes.len() - 1), layer)
+    }
+
+    /// Adds a scene this frame rendered, giving up the oldest past the budget
+    /// and those no other layer can ask for.
+    fn keep(&mut self, tier: Tier, scene: RenderedScene) {
+        let bytes = |scene: &RenderedScene| -> u64 {
+            scene
+                .layers
+                .iter()
+                .map(|l| {
+                    let texel = l.texture.format().block_copy_size(None).unwrap_or(8);
+                    u64::from(l.texture.width()) * u64::from(l.texture.height()) * u64::from(texel)
+                })
+                .sum()
+        };
+        self.scenes.retain(|(_, s)| s.layers.len() > 1);
+        self.scenes.push((tier, scene));
+        let mut total: u64 = self.scenes.iter().map(|(_, s)| bytes(s)).sum();
+        while total > MAX_SCENE_BYTES && self.scenes.len() > 1 {
+            total -= bytes(&self.scenes.remove(0).1);
+        }
+    }
+
+    /// `layer`'s picture in a kept scene, reporting what the scene left out.
+    fn answer(&mut self, at: usize, layer: &str) -> Result<wgpu::Texture, String> {
+        let scene = &self.scenes[at].1;
         for failure in &scene.failures {
             if !self
                 .failures
@@ -236,13 +296,12 @@ impl Pass {
         if let Some(failure) = scene.failures.iter().find(|f| f.layer == layer) {
             return Err(failure.message.clone());
         }
-        let texture = &scene
+        scene
             .layers
             .iter()
             .find(|l| l.layer == layer)
-            .ok_or_else(|| format!("Studio did not produce layer {layer}"))?
-            .texture;
-        Ok(texture.clone())
+            .map(|l| l.texture.clone())
+            .ok_or_else(|| format!("Studio did not produce layer {layer}"))
     }
 }
 impl Backend for Pass {
