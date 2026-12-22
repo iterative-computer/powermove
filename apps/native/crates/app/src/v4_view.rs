@@ -675,6 +675,9 @@ pub struct SurfaceView {
     /// The host draws no header for this panel (an extension hid it with
     /// `panelHeader.modify`): the header's subtree counts as hidden.
     header_hidden: bool,
+    /// The header stands in the dock's own row, beside its panel's tabs. That
+    /// row keeps the distances, so the header leaves no room at its ends.
+    header_tabbed: bool,
     /// Nodes hidden themselves or under a hidden ancestor (or the hidden
     /// header). They keep no native control and no anchor.
     hidden: BTreeSet<Id>,
@@ -919,6 +922,7 @@ impl SurfaceView {
             reveal: None,
             installed: None,
             header_hidden: false,
+            header_tabbed: false,
             hidden: BTreeSet::new(),
             grows: false,
             inset_body: false,
@@ -5439,6 +5443,9 @@ impl SurfaceView {
         }
         let mut element = div().id(("v4", id));
         *element.style() = node.style.clone();
+        if self.header_tabbed && self.prepared.header == Some(id) {
+            element = element.pl(px(0.)).pr(px(0.));
+        }
         if let Some(color) = node.style.text.color
             && let Some(lit) = self.pill_ink.borrow().get(&id).copied().filter(|a| *a > 0.)
         {
@@ -8708,6 +8715,7 @@ impl Render for HeaderView {
         let tabbed = self.tabbed;
         let header = self.view.update(cx, |v, cx| match v.prepared.header {
             Some(id) => {
+                v.header_tabbed = tabbed;
                 let title = v.header_title(id);
                 let content = v.element(id, window, cx, if tabbed { title } else { None });
                 if let Some(fallback) = v.fallback_header_title(title, tabbed) {

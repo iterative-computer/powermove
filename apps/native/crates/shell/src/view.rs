@@ -5767,10 +5767,11 @@ impl Editor {
             // of their own under the tabs.
             let options_inset = ((m.header - m.hit) / 2.).max(0.);
             let options = !header_replaced && !is_viewer;
-            let tools = if !multi || (custom.is_none() && ext_actions.is_empty()) {
-                0.
-            } else {
+            let has_tools = multi && (custom.is_some() || !ext_actions.is_empty());
+            let tools = if has_tools {
                 self.header_tools_widths.borrow().get(&id).copied().unwrap_or(2. * m.hit + m.gap)
+            } else {
+                0.
             };
             let gaps = TAB_SPACING * tabs.len().saturating_sub(1) as f32;
             let mut viewport = (p.rect.w
@@ -6441,7 +6442,7 @@ impl Editor {
                 }
                 ext_strip = Some(strip);
             }
-            if tools > 0. {
+            if has_tools {
                 // Its width decides where it stands, so it is measured
                 // wherever that is.
                 let widths = self.header_tools_widths.clone();
@@ -6469,6 +6470,7 @@ impl Editor {
                         .w_full()
                         .flex_none()
                         .h(px(m.control))
+                        .px(px(m.inset))
                         .overflow_hidden()
                         .child(row.mt(px((m.control - m.header) / 2.)));
                     top_slot = Some(

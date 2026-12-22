@@ -2779,6 +2779,50 @@ fn a_header_alone_in_its_row_takes_the_rows_width(cx: &mut TestAppContext) {
     let pop = bounds(&mut vcx, "pop");
     assert!(pop.right() > px(590.), "the trailing pop-up stands at the row's end: {pop:?}");
 }
+/// Beside a stack's tabs a header is as wide as its tools: the shell reads
+/// that width to know whether they fit there.
+#[gpui::test]
+fn a_header_beside_tabs_is_as_wide_as_its_tools(cx: &mut TestAppContext) {
+    struct Row(
+        Entity<crate::v4_view::HeaderView>,
+        #[allow(dead_code)] Entity<SurfaceView>,
+        std::rc::Rc<std::cell::Cell<f32>>,
+    );
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let width = self.2.clone();
+            let header = div().flex().flex_none().h_full().child(self.0.clone());
+            let tools = div().flex_none().child(div().flex_none().h(px(38.)).flex().child(header));
+            div().w(px(600.)).h(px(40.)).flex().child(div().flex_1()).child(
+                tools.on_children_prepainted(move |tools, _, _| {
+                    width.set(f32::from(tools[0].size.width));
+                }),
+            )
+        }
+    }
+    let rig = rig("assets", 1);
+    let first = publication(&rig);
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let width = std::rc::Rc::new(std::cell::Cell::new(0.));
+    let measured = width.clone();
+    let (_row, mut vcx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx));
+        let header = cx.new(|cx| {
+            let mut header = crate::v4_view::HeaderView::new(view.clone(), cx);
+            header.set_tabbed(true, cx);
+            header
+        });
+        Row(header, view, measured)
+    });
+    vcx.simulate_resize(size(px(800.), px(200.)));
+    vcx.run_until_parked();
+    // The tools stand flush with both ends of the width the dock measures.
+    let first = bounds(&mut vcx, "media:view");
+    assert_eq!(first.origin.x, px(600. - width.get()));
+    assert!(width.get() > 90., "{}", width.get());
+}
+
 /// A side panel whose content grows or shrinks after it is shown (a grade
 /// block added in the Colour panel, a section expanded or collapsed): what a
 /// wheel reaches follows the content. The panel had been taller once (its
