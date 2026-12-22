@@ -125,6 +125,8 @@ pub(crate) struct PanelThumb {
     look: ThumbLook,
     scrolled_at: Option<std::time::Instant>,
     hides: Option<gpui::Task<()>>,
+    /// The panel's offset the thumb was last drawn for.
+    at: gpui::Pixels,
 }
 /// What a thumb takes from the panel's tokens.
 #[derive(Clone, Copy)]
@@ -162,16 +164,25 @@ impl PanelThumb {
             look,
             scrolled_at: None,
             hides: None,
+            at: px(0.),
         });
         thumbs.insert(id.into(), thumb.clone());
         thumb
     }
     /// The panel scrolled now: the thumb follows, and goes once it stops.
     pub(crate) fn scrolled(&mut self, cx: &mut Context<Self>) {
+        // Nothing to scroll shows no thumb.
+        if self.handle.max_offset().y <= px(0.5) {
+            return;
+        }
         // On the executor's clock, which the hold's timer runs on (a test's
         // fake clock included).
         self.scrolled_at = Some(cx.background_executor().now());
-        cx.notify();
+        // A flick goes on for a while once the panel is at its end: the
+        // thumb that shows is already right.
+        if self.hides.is_none() || self.handle.offset().y != self.at {
+            cx.notify();
+        }
         if self.hides.is_some() {
             return;
         }
@@ -201,6 +212,7 @@ impl PanelThumb {
 }
 impl Render for PanelThumb {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.at = self.handle.offset().y;
         let thumb = div().absolute();
         let max = f32::from(self.handle.max_offset().y);
         let shown = !self.left(cx).is_zero() || !cx.should_auto_hide_scrollbars();
@@ -3184,7 +3196,10 @@ impl Controller {
             &t,
             cx,
         );
-        view.update(cx, |v, _| v.scrolls_in(&handle));
+        view.update(cx, |v, _| {
+            v.scrolls_in(&handle);
+            v.placed_at(bounds.y);
+        });
         let on_wheel = {
             let thumb = thumb.clone();
             move |_: &ScrollWheelEvent, _: &mut Window, cx: &mut App| {
@@ -3247,7 +3262,7 @@ impl Controller {
                         .min_h(px(0.))
                         .w_full()
                         .overflow_hidden()
-                        .child(panel_body.cached(StyleRefinement::default().size_full())),
+                        .child(PanelBody::shown(&panel_body)),
                 )
                 .children(bottom_slots)
                 .child(keep)
@@ -4645,6 +4660,10 @@ impl Controller {
                 }
                 "media.settings" => {
                     self.media_settings(&request.input, cx);
+                    Ok(Value::Null)
+                }
+                "project.notes" => {
+                    self.project_notes(&request.input, cx);
                     Ok(Value::Null)
                 }
                 "storage.settings" => {
@@ -8422,6 +8441,24 @@ impl PanelBody {
             }
         });
         shown
+    }
+    /// The body in its slot. The dock's column moves it: it replays its last
+    /// drawing at the new place, as far as its rows were built.
+    pub(crate) fn shown(body: &Entity<PanelBody>) -> impl IntoElement {
+        let built = body.downgrade();
+        body.clone()
+            .cached(StyleRefinement::default().size_full())
+            .moves(move |cx| {
+                let Some(body) = built.upgrade() else {
+                    return px(0.);
+                };
+                let body = body.read(cx);
+                std::iter::once(&body.view)
+                    .chain(&body.leading_slots)
+                    .chain(&body.trailing_slots)
+                    .map(|v| v.read(cx).built_past())
+                    .fold(Pixels::MAX, Pixels::min)
+            })
     }
 }
 impl Render for PanelBody {

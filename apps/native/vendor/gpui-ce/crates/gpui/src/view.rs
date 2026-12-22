@@ -1,7 +1,7 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, ContentMask, Context, Element, ElementId,
     Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, PaintIndex,
-    Pixels, PrepaintStateIndex, Render, RenderOnce, ResolvedDirection, Style, StyleRefinement,
+    Pixels, Point, PrepaintStateIndex, Render, RenderOnce, ResolvedDirection, Style, StyleRefinement,
     TextStyle, UnicodeBidi, WeakEntity,
 };
 use crate::{Empty, Window};
@@ -9,7 +9,7 @@ use anyhow::Result;
 use collections::FxHashSet;
 use refineable::Refineable;
 use std::mem;
-use std::{any::TypeId, fmt, ops::Range};
+use std::{any::TypeId, cell::RefCell, fmt, ops::Range, rc::Rc};
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
 ///
@@ -350,6 +350,9 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    /// Powermove P-MOVED-VIEW: how far past its clip the view has drawn what
+    /// its parent may move into it.
+    moves: Option<Rc<dyn Fn(&App) -> Pixels>>,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
 }
@@ -362,6 +365,7 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            moves: None,
             view: Some(view),
             #[cfg(debug_assertions)]
             source: core::panic::Location::caller(),
@@ -379,6 +383,16 @@ impl<V: View> ViewElement<V> {
     /// entity-backed by construction.
     pub(crate) fn cached(mut self, style: StyleRefinement) -> Self {
         self.cached_style = Some(style);
+        self
+    }
+
+    /// Powermove P-MOVED-VIEW: a cached view its parent moves up and down (a
+    /// panel in a scrolling column) replays its last drawing at the new place
+    /// instead of drawing again there. It draws nothing outside its bounds,
+    /// and `reach` answers, after it rendered, how far above and below its
+    /// clip its content is all there.
+    pub fn moves(mut self, reach: impl Fn(&App) -> Pixels + 'static) -> Self {
+        self.moves = Some(Rc::new(reach));
         self
     }
 }
@@ -405,6 +419,12 @@ struct ViewElementState {
     /// Font generation when `prepaint_range` was recorded; a font load clears
     /// `LineLayoutCache` and invalidates prior layout indices.
     font_generation: u64,
+    /// Where a view that [`ViewElement::moves`] was drawn, the key of its
+    /// recording.
+    place: Rc<RefCell<Point<Pixels>>>,
+    /// It holds a scroll layer of its own, which steps only outside another
+    /// layer's recording: moved, it draws again.
+    layered: bool,
 }
 
 #[derive(Default)]
@@ -428,6 +448,18 @@ struct ViewElementCacheKey {
     text_style: TextStyle,
     direction: ResolvedDirection,
     unicode_bidi: UnicodeBidi,
+}
+
+impl ViewElementCacheKey {
+    /// Whether only the view's place and clip differ.
+    fn moved(&self, other: &Self) -> bool {
+        self.bounds.size == other.bounds.size
+            && (self.bounds.origin != other.bounds.origin
+                || self.content_mask != other.content_mask)
+            && self.text_style == other.text_style
+            && self.direction == other.direction
+            && self.unicode_bidi == other.unicode_bidi
+    }
 }
 
 impl<V: View> Element for ViewElement<V> {
@@ -562,6 +594,14 @@ impl<V: View> Element for ViewElement<V> {
                         // without one (just activated) renders every cached view.
                         let frame = window.scroll_layer_frame;
                         let font_generation = window.text_system().font_generation();
+                        let (place, layered, moved) = match &element_state {
+                            Some(state) => (
+                                state.place.clone(),
+                                state.layered,
+                                state.cache_key.moved(&cache_key),
+                            ),
+                            None => Default::default(),
+                        };
                         if request_layout.element.is_none()
                             && let Some(mut element_state) = element_state
                             && element_state.prepaint_frame.checked_add(1) == Some(frame)
@@ -570,11 +610,14 @@ impl<V: View> Element for ViewElement<V> {
                                 &element_state.prepaint_range,
                                 &element_state.paint_range,
                             )
-                            && element_state.cache_key == cache_key
+                            && (moved || element_state.cache_key == cache_key)
                             && !window.dirty_views.contains(&entity_id)
                             && !window.refreshing
                             && window.scroll_layer_depth == 0
                             && !window.a11y.rebuilding()
+                            && (!moved
+                                || (self.moves.is_some()
+                                    && window.move_view_layer(&place, bounds, cx)))
                         {
                             let prepaint_start = window.prepaint_index();
                             window.reuse_prepaint(element_state.prepaint_range.clone());
@@ -583,6 +626,7 @@ impl<V: View> Element for ViewElement<V> {
                             let prepaint_end = window.prepaint_index();
                             element_state.prepaint_range = prepaint_start..prepaint_end;
                             element_state.prepaint_frame = frame;
+                            element_state.cache_key = cache_key;
 
                             return (None, element_state);
                         }
@@ -592,15 +636,27 @@ impl<V: View> Element for ViewElement<V> {
                         let start_font_generation = window.text_system().font_generation();
                         let mut accessed_entities =
                             mem::take(&mut request_layout.accessed_entities);
+                        let records = !layered
+                            && window.scroll_layer_depth == 0
+                            && crate::scroll_layer::enabled();
+                        let begun = window.scroll_layers_begun;
                         let (element, additional_entities) = cx.detect_accessed_entities(|cx| {
                             let mut element = request_layout.element.take().unwrap_or_else(|| {
                                 render_view(self.view.take().unwrap(), window, cx)
                             });
                             element.layout_as_root(bounds.size.into(), window, cx);
+                            let layer = self.moves.as_ref().filter(|_| records).and_then(|reach| {
+                                *place.borrow_mut() = bounds.origin;
+                                window.begin_view_layer(&place, reach(cx), moved)
+                            });
                             element.prepaint_at(bounds.origin, window, cx);
+                            if let Some(key) = layer {
+                                window.end_scroll_layer_prepaint(key);
+                            }
 
                             element
                         });
+                        let layered = window.scroll_layers_begun != begun;
                         accessed_entities.extend(additional_entities);
 
                         if let Some(detached_layout_id) = request_layout.detached_layout_id.take() {
@@ -639,6 +695,8 @@ impl<V: View> Element for ViewElement<V> {
                                     0
                                 },
                                 font_generation: end_font_generation,
+                                place,
+                                layered,
                             },
                         )
                     },
@@ -685,7 +743,16 @@ impl<V: View> Element for ViewElement<V> {
 
                             if let Some(element) = element {
                                 let refreshing = mem::replace(&mut window.refreshing, true);
-                                element.paint(window, cx);
+                                let key = crate::scroll_layer::key(&element_state.place);
+                                let layer = window.begin_scroll_layer_paint(key);
+                                if let Some(outer) = layer {
+                                    let around = window.moved_view_layer.replace(key);
+                                    element.paint(window, cx);
+                                    window.moved_view_layer = around;
+                                    window.end_scroll_layer_paint(key, outer);
+                                } else {
+                                    element.paint(window, cx);
+                                }
                                 window.refreshing = refreshing;
                             } else {
                                 window.reuse_paint(element_state.paint_range.clone());

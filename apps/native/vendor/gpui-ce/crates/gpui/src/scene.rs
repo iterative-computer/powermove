@@ -14,6 +14,7 @@ use std::{
     fmt::Debug,
     iter::Peekable,
     ops::{Add, Range, Sub},
+    rc::Rc,
     slice,
 };
 
@@ -244,6 +245,36 @@ impl Scene {
             .push(PaintOperation::Primitive(primitive));
     }
 
+    /// A quad whose fill is asked for each time it reaches a scene: when it
+    /// is painted, and whenever a cached view or a scroll layer holding it is
+    /// replayed (P-LIVE-FILL). Unfilled, it keeps its place and draws nothing.
+    pub(crate) fn insert_live_quad(&mut self, mut quad: Quad, fill: LiveFill) {
+        self.is_finished = false;
+        let clipped = quad.bounds.intersect(&quad.content_mask.bounds);
+        if clipped.is_empty() {
+            return;
+        }
+        quad.order = self
+            .layer_stack
+            .last()
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| self.primitive_bounds.insert(clipped));
+        self.push_live_quad(quad, fill);
+    }
+
+    /// Draws `quad` in its fill now, at the order it has.
+    fn push_live_quad(&mut self, quad: Quad, fill: LiveFill) {
+        if let Some(background) = (fill.0)().filter(|b| !b.is_transparent()) {
+            self.quads.push(Quad {
+                background: background.into(),
+                border_color: background.opacity(0.).into(),
+                ..quad
+            });
+        }
+        self.paint_operations.push(PaintOperation::Live(quad, fill));
+    }
+
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         self.replay_layers(range, prev_scene, |_, _| false);
     }
@@ -324,6 +355,12 @@ impl Scene {
                     if layer_depth < 0 {
                         return false;
                     }
+                }
+                PaintOperation::Live(quad, _) => {
+                    min_order = min_order.min(quad.order);
+                    max_order = max_order.max(quad.order);
+                    let clipped = quad.bounds.intersect(&quad.content_mask.bounds);
+                    union_bounds = Some(union_bounds.map_or(clipped, |acc| acc.union(&clipped)));
                 }
                 PaintOperation::Primitive(primitive) => {
                     let order = primitive.order();
@@ -440,6 +477,10 @@ impl Scene {
                     self.paint_operations
                         .push(PaintOperation::Primitive(primitive));
                 }
+                PaintOperation::Live(quad, fill) => {
+                    let order = base + (quad.order - min_order);
+                    self.push_live_quad(Quad { order, ..*quad }, fill.clone());
+                }
                 other => self.paint_operations.push(other.clone()),
             }
         }
@@ -452,6 +493,7 @@ impl Scene {
             PaintOperation::Primitive(primitive) => self.insert_primitive(primitive),
             PaintOperation::StartLayer(bounds) => self.push_layer(bounds),
             PaintOperation::EndLayer => self.pop_layer(),
+            PaintOperation::Live(quad, fill) => self.insert_live_quad(quad, fill),
             marker => self.paint_operations.push(marker),
         }
     }
@@ -595,9 +637,15 @@ pub(crate) enum PrimitiveKind {
     FilterBoundaryEnd,
 }
 
+/// What a live quad is filled with at the moment it is drawn (P-LIVE-FILL).
+#[derive(Clone)]
+pub(crate) struct LiveFill(pub(crate) Rc<dyn Fn() -> Option<crate::Background>>);
+
 #[derive(Clone)]
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    /// Powermove P-LIVE-FILL: a quad filled anew each time it is drawn.
+    Live(Quad, LiveFill),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
     /// Powermove P-SCROLL-LAYER: a scroll layer's content follows, up to the

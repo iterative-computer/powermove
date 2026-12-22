@@ -89,6 +89,57 @@ fn legacy_text_uses_close_camera_density(fonts: Box<dyn pm_render::text::TextFon
     println!("25%-scale legacy text paints at {exact:.3}× settled and {preview:.3}× in playback");
 }
 
+/// Text too large for the raster cache is painted for every motion-blur
+/// sample; what one sample's painting takes is given back before the next.
+#[cfg(target_os = "macos")]
+fn large_blurred_text_holds_one_sample_at_a_time(fonts: Box<dyn pm_render::text::TextFonts>) {
+    use pm_protocol::{color::Precision, common::Size};
+    use pm_render::motion::MotionBlur;
+    use pm_render::{MapResolver, RenderRequest, Renderer};
+    use serde_json::json;
+    use support::doc::{ch, keys, layer, load, no_fill, project, set};
+    use support::ticks;
+
+    let mut renderer = Renderer::headless().unwrap();
+    renderer.set_text_fonts(Some(fonts));
+    let mut text = layer(
+        "t",
+        "text",
+        json!({ "text": "LARGE", "font": "Helvetica", "size": 360, "weight": 700, "color": "#FFFFFF",
+            "animators": [{ "id": "a", "name": "blur", "enabled": true, "mode": "stagger", "unit": "characters",
+                "order": "forward", "direction": "in", "easing": "linear", "p": {
+                    "amount": ch(json!(100)), "delay": ch(json!(0)), "duration": ch(json!(4)),
+                    "stagger": ch(json!(0)), "opacity": ch(json!(100)), "blur": ch(json!(12)) } }] }),
+        640.0,
+        360.0,
+        4.0,
+    );
+    set(
+        &mut text,
+        "position.x",
+        keys(json!(400), &[(0.0, json!(400)), (2.0, json!(900))]),
+    );
+    text["mblur"] = json!(true);
+    let doc = load(&project(1280, 720, 4.0, no_fill(), vec![text]));
+    let mut created = |samples| {
+        renderer.trim(0);
+        let before = renderer.target_pool_created();
+        let mut request = RenderRequest::sized(Size::new(1280, 720), Precision::Float16);
+        request.motion_blur = MotionBlur::Samples(samples);
+        let frame = renderer
+            .render(&doc, "Ptest-root", ticks(1.0), &request, &MapResolver::default())
+            .unwrap();
+        assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+        assert!(renderer.read_rgba(&frame).unwrap().iter().any(|v| *v > 0.1), "text draws");
+        renderer.target_pool_created() - before
+    };
+    let (few, many) = (created(4), created(24));
+    assert!(few > 0);
+    // The blur is animated, so some samples need a size of their own; most
+    // paint into the targets of the sample before.
+    assert!(many < few + 20, "{few} targets for 4 samples, {many} for 24");
+}
+
 #[cfg(target_os = "macos")]
 fn moving_ancestors_keep_local_draws_bit_exact(
     fonts: impl Fn() -> Box<dyn pm_render::text::TextFonts>,
@@ -240,6 +291,7 @@ fn main() {
     }
     legacy_text_uses_close_camera_density(fonts());
     moving_ancestors_keep_local_draws_bit_exact(fonts);
+    large_blurred_text_holds_one_sample_at_a_time(fonts());
     frame_prefix_large_plane_groups_under_adjustment();
     packed_glow_specialization_preserves_gpu_bits();
     density_replay_keeps_compat_passthrough_layers(fonts());

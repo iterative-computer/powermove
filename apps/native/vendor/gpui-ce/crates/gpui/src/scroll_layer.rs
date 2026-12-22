@@ -87,6 +87,8 @@ pub(crate) struct ScrollLayer {
     /// recorded: a plain draw places the content at this plus the offset,
     /// snapped to device pixels (`Window::layout_bounds`).
     pub base: Point<Pixels>,
+    /// Where the content was recorded: the clip then, grown by the reach.
+    pub drawn: Bounds<Pixels>,
     /// The content as drawn, clipped only to the recording's reach.
     pub ops: Vec<PaintOperation>,
     pub hitboxes: Vec<Hitbox>,
@@ -154,6 +156,28 @@ impl ScrollLayer {
     pub fn covers(&self, offset: Point<Pixels>) -> bool {
         (offset.x - self.recorded.x).abs() <= self.reach.x
             && (offset.y - self.recorded.y).abs() <= self.reach.y
+    }
+
+    /// A moved view's layer ([`crate::ViewElement::moves`]) shown at `bounds`
+    /// under `clip`: false when that shows something past the recording.
+    pub fn move_to(&mut self, bounds: Bounds<Pixels>, clip: ContentMask<Pixels>) -> bool {
+        let shown = clip.bounds.intersect(&bounds);
+        let then = Bounds::new(shown.origin - (bounds.origin - self.recorded), shown.size);
+        let covered = shown.is_empty()
+            || (then.left() >= self.drawn.left()
+                && then.top() >= self.drawn.top()
+                && then.right() <= self.drawn.right()
+                && then.bottom() <= self.drawn.bottom());
+        if !self.shiftable || !covered {
+            return false;
+        }
+        *self.offset.borrow_mut() = bounds.origin;
+        self.clip = clip;
+        // The clip can change where the place does not.
+        self.replayed = None;
+        self.replayed_hitboxes = None;
+        self.generation += 1;
+        true
     }
 
     /// The recorded hitboxes shifted to the current offset and clipped.
@@ -234,6 +258,13 @@ impl ScrollLayer {
                     }
                     clip_to(&mut primitive, &clip);
                     scene.insert_primitive(primitive);
+                }
+                PaintOperation::Live(quad, fill) => {
+                    let mut quad = *quad;
+                    shift_bounds(&mut quad.bounds, delta);
+                    shift_mask(&mut quad.content_mask, delta);
+                    quad.content_mask = intersect(&quad.content_mask, &clip);
+                    scene.insert_live_quad(quad, fill.clone());
                 }
                 PaintOperation::StartLayer(bounds) => {
                     let shifted = if zero_delta {

@@ -732,6 +732,15 @@ impl Backend {
             "binding":fields["project.masteringPeak"],"disabled":!hdr}),
         );
         rows.extend(self.export_default_rows(root, comp)?);
+        // Only a project an earlier version kept notes in has this row. What
+        // they say stays out of the publication: the app reads it on Show.
+        if pm_kernel::memory_metadata::has_notes(root) {
+            rows.push(json!({"id":"project.notes","section":"project","group":"Project Notes",
+                "label":"Old Notes","control":"action",
+                "secondaryAction":"notes.show","secondaryActionLabel":"Show…",
+                "action":"notes.delete","actionLabel":"Delete Notes…",
+                "detail":"Kept in this project file by an earlier version of Powermove. Save backups and earlier undo history may still contain them after you delete them."}));
+        }
         rows.extend(media);
         Ok(rows)
     }
@@ -1016,6 +1025,14 @@ impl Backend {
                 self.native
                     .platform
                     .push(("media.settings".into(), json!({"action":action["action"]})));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("row") if matches!(action["action"].as_str(), Some("notes.show" | "notes.delete")) => {
+                let p = self.published().ok_or("No open project")?;
+                self.native.platform.push((
+                    "project.notes".into(),
+                    json!({"action":action["action"],"project":p.project,"document":p.snapshot.doc_id}),
+                ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("row")
@@ -1521,6 +1538,7 @@ fn destructive(action: &str) -> bool {
             | "account.delete"
             | "provider.disconnect"
             | "agents.remove"
+            | "notes.delete"
             | "providers.openai.sign-out"
             | "providers.claude.sign-out"
             | "providers.anthropic.remove"
