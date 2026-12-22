@@ -4496,6 +4496,21 @@ fn a_time_in_a_reply_sends_the_playhead_there(cx: &mut TestAppContext) {
             "runs":[{"t":"0:12","at":true,"href":"timeline:0:12"},{"t":" is the cut"}]}}),
         &[],
     ));
+    // Another message beside it: a press belongs to the one it began on.
+    ops.extend(node_ops(
+        3,
+        0,
+        "div",
+        json!({"id":"quote-source-asked","metadata":{"quoteSource":"thread:asked"}}),
+        &["select"],
+    ));
+    ops.extend(node_ops(
+        4,
+        3,
+        "div",
+        json!({"metadata":{"quoteText":"Which cut?","runs":[{"t":"Which cut?","b":true}]}}),
+        &[],
+    ));
     let mut surface = Surface::default();
     surface.apply(Commit { base_revision: 0, ops }).unwrap();
     publication.surface = Arc::new(surface);

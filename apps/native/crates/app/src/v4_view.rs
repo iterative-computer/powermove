@@ -6154,11 +6154,14 @@ impl SurfaceView {
                 .on_mouse_up_out(
                     MouseButton::Left,
                     cx.listener(move |v, _, _, cx| {
+                        // The press may be another message's, released on it.
                         let mut selected = v.quote_selection.borrow_mut();
-                        selected.dragging = false;
-                        selected.down_position = None;
-                        selected.down_link = None;
-                        cx.notify();
+                        if selected.owner == Some(id) {
+                            selected.dragging = false;
+                            selected.down_position = None;
+                            selected.down_link = None;
+                            cx.notify();
+                        }
                     }),
                 );
         }
