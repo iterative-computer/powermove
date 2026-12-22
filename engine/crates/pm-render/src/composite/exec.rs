@@ -671,7 +671,7 @@ impl Exec<'_> {
                 // scenes can share a coverage pass. Nested targets stay
                 // live until the pending draws that read them are recorded.
                 let (resolved, groups) =
-                    self.resolve_draws_owned(encoder, plan, run, source_region);
+                    self.resolve_draws_owned(encoder, plan, run, source_region, true);
                 pending.draws.extend(resolved);
                 for target in groups {
                     pending.hold(target);
@@ -768,6 +768,7 @@ impl Exec<'_> {
                         view: Some(res.view.clone()),
                         depth,
                         alpha: n.alpha,
+                        opaque: false,
                         solid: None,
                         from_fbo: true,
                         encoded: false,
@@ -1405,7 +1406,7 @@ impl Exec<'_> {
             None
         } else {
             let (resolved, groups) =
-                self.resolve_draws_owned(encoder, plan, &n.content, pass_region);
+                self.resolve_draws_owned(encoder, plan, &n.content, pass_region, true);
             // A 3D layer keeps its linear view depth over the whole output.
             let depth = match resolved.as_slice() {
                 [only] if pass_region.is_none() => only.depth.clone(),
