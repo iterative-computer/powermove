@@ -318,6 +318,7 @@ pub struct Build<'r> {
     /// inside motion-blur samples (the center time of their level).
     pub(crate) video_center: Option<f64>,
     pub(crate) studio_shutters: u32,
+    pub(crate) studio_sample: u32,
     /// The resampler of level 2 raster content.
     pub(crate) sampling: crate::sampling::Sampling,
     /// A playing viewer frame ([`BuildOptions::read_ahead`]).
@@ -593,6 +594,7 @@ pub(crate) fn build_reusing<'r>(
         blur: options.blur,
         video_center: None,
         studio_shutters: 1,
+        studio_sample: 0,
         sampling: options.sampling,
         origin: options.origin.unwrap_or((0.0, 0.0)),
         windowed: options.origin.is_some(),
@@ -1458,7 +1460,13 @@ fn draw_layer<'d>(
         None
     };
     let matted = js::flag(layer, "matteSource");
-    let dof = {
+    let dof = if b.options3d.studio.is_some() && is_studio_3d_layer(layer) {
+        // Native Studio 3D objects and extruded geometry trace physical
+        // thin-lens depth of field directly in Studio; applying the flat 2.5D
+        // card plane DoF pass on top double-blurs them with a bogus plane and
+        // forces N offscreen blur passes + breaks multi-layer coalescing.
+        None
+    } else {
         let is_3d = scope.is_3d_layer(layer)?;
         let camera_dof = if is_3d {
             scope.camera_dof_3d(time)?
@@ -2704,7 +2712,7 @@ fn native_content_quad<'d>(
                             width,
                             height,
                         },
-                        settings,
+                        settings: settings.for_shutter(b.studio_sample),
                         final_output: b.options3d.studio_final,
                         shutter_samples: b.studio_shutters,
                     },
@@ -3400,7 +3408,7 @@ fn native_content_quad<'d>(
                                     width,
                                     height,
                                 },
-                                settings,
+                                settings: settings.for_shutter(b.studio_sample),
                                 final_output: b.options3d.studio_final,
                                 shutter_samples: b.studio_shutters,
                             },

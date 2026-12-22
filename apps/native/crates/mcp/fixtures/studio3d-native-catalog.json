@@ -11,6 +11,19 @@
           "target": {
             "type": "string"
           },
+          "recipes": {
+            "type": "boolean",
+            "description": "Return layer identities, inert modeling recipes and transform channels only. Excludes mesh arrays."
+          },
+          "measure": {
+            "type": "boolean",
+            "description": "Return only active Studio models' world bounds and conservative camera framing in composition pixels. No occlusion test."
+          },
+          "time": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Composition seconds for measure. Defaults to the playhead."
+          },
           "pick": {
             "type": "array",
             "description": "Optional [x, y] in composition pixels: returns pick {layerId, materialIndex, slotName, point, distance} for the imported-model part under that point through the shot camera (the material slot edit_3d's materialIndex addresses), or null.",

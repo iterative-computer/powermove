@@ -544,9 +544,12 @@ impl Exec<'_> {
             cover = Some((at, r));
         }
         let mut out = Vec::with_capacity(draws.len());
-        for (i, draw) in draws.iter().enumerate() {
+        let mut idx = 0usize;
+        while idx < draws.len() {
+            let draw = &draws[idx];
             // Drawn by `composite::exec`, never resolved as a quad.
             if matches!(draw.content, Content::Composite(_)) {
+                idx += 1;
                 continue;
             }
             // A frame drawn in slices gives way here: the layers after
@@ -560,14 +563,129 @@ impl Exec<'_> {
             ) {
                 break;
             }
-            if let Some((_, r)) = cover.take_if(|(at, _)| *at == i) {
+            // Coalesce contiguous plain unmodified Studio 3D layers into one
+            // combined texture so multi-layer scenes pack, copy, and composite
+            // once instead of N times per frame. Falls back cleanly if any
+            // layer uses splats, Fast rasterization, or per-layer failures.
+            if !self.depth_id
+                && let Content::Texture {
+                    source: Source::Object3d(first_obj),
+                    uv,
+                    alpha,
+                } = &draw.content
+                && *uv == [0.0, 0.0, 1.0, 1.0]
+                && *alpha == 1.0
+                && let crate::scene3d::Render3d::Studio {
+                    request,
+                    settings,
+                    final_output,
+                    shutter_samples,
+                } = &first_obj.kind
+            {
+                let mut end = idx + 1;
+                while end < draws.len() {
+                    let next = &draws[end];
+                    if next.matrix == draw.matrix
+                        && let Content::Texture {
+                            source: Source::Object3d(next_obj),
+                            uv: next_uv,
+                            alpha: next_alpha,
+                        } = &next.content
+                        && *next_uv == [0.0, 0.0, 1.0, 1.0]
+                        && *next_alpha == 1.0
+                        && let crate::scene3d::Render3d::Studio {
+                            request: nr,
+                            settings: ns,
+                            final_output: nf,
+                            shutter_samples: nsh,
+                        } = &next_obj.kind
+                        && nr == request
+                        && ns == settings
+                        && nf == final_output
+                        && nsh == shutter_samples
+                    {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end - idx >= 2 {
+                    let group_layers: Vec<&str> = draws[idx..end]
+                        .iter()
+                        .filter_map(|d| match &d.content {
+                            Content::Texture {
+                                source: Source::Object3d(o),
+                                ..
+                            } => Some(o.layer.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    match self.scene3d.render_studio_layers(
+                        self.device,
+                        self.queue,
+                        encoder,
+                        self.pool,
+                        &group_layers,
+                        request,
+                        *settings,
+                        *final_output,
+                        *shutter_samples,
+                    ) {
+                        Ok(Some(rendered)) => {
+                            let r = Resolved {
+                                transient_source: self.pool.playback_retention(),
+                                sample_bounds: None,
+                                matrix: draw.matrix,
+                                view: Some(rendered.color.view.clone()),
+                                depth: rendered.depth.as_ref().map(|d| d.view.clone()),
+                                alpha: 1.0,
+                                opaque: false,
+                                solid: None,
+                                from_fbo: true,
+                                encoded: true,
+                                scene: None,
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                layer: draw.layer.clone(),
+                                plane: None,
+                                level2: None,
+                                pyramid: None,
+                            };
+                            self.taken.push(rendered.color);
+                            if let Some(d) = rendered.depth {
+                                self.taken.push(d);
+                            }
+                            out.push(r);
+                            idx = end;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(crate::scene3d::Error3d::Unsupported(feature)) => {
+                            for d in &draws[idx..end] {
+                                self.fail(plan, d, MediaFailure::Unsupported(feature.clone()));
+                            }
+                            idx = end;
+                            continue;
+                        }
+                        Err(crate::scene3d::Error3d::Failed(message)) => {
+                            for d in &draws[idx..end] {
+                                self.fail(plan, d, MediaFailure::Failed(message.clone()));
+                            }
+                            idx = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some((_, r)) = cover.take_if(|(at, _)| *at == idx) {
                 out.push(r);
+                idx += 1;
                 continue;
             }
-            self.media.hidden = i < hidden;
+            self.media.hidden = idx < hidden;
             let r = self.resolve_draw(encoder, plan, draw, region);
             self.media.hidden = false;
             out.push(r);
+            idx += 1;
         }
         out
     }

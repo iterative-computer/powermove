@@ -2015,6 +2015,45 @@ fn viewer_repeated_publications_keep_usable_native_tickets_until_model_changes()
 /// viewer publishes no transport (no play buttons, no timecode); without one,
 /// it carries both. Unknown (before the first layout) keeps the viewer's.
 #[test]
+fn viewer_studio_badge_requires_active_work_even_without_a_progress_report() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let call = pm_kernel::Call::Transact {
+        label: None,
+        expected_revision: None,
+        body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Scene3dCommand::Apply {
+            comp: None,
+            args: data::model(&json!({
+                "operation":"add_object","id":"box","object":{"source":{"primitive":"box"}}
+            })).unwrap(),
+            selection: vec![],
+            time: 0.,
+            autokey: false,
+        }.into()]),
+    };
+    kernel.call("synthetic", Request::new(Caller::native(), call)).wait().unwrap().unwrap();
+    let identity = pm_surface::host_api::Identity {
+        realm: "viewer-render-status".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(kernel, identity, "viewer", false).unwrap();
+    let mut publish = |facts: Value| {
+        backend.native.facts = Arc::new(facts);
+        backend.viewer_snapshot().unwrap()["model"]["studio"].clone()
+    };
+    let idle = publish(json!({"playing":false}));
+    assert_eq!(idle["hasScene"], true);
+    assert!(idle["render"].is_null());
+    let job = json!({"id":1,"width":1920,"height":1080});
+    let active = publish(json!({"studioRender":job}));
+    assert_eq!(active["render"], job);
+    assert_eq!(publish(json!({"studioRender":job,"playing":true})), idle);
+    assert_eq!(publish(json!({"studioRefineProgress":{"stage":"sampling"}})), idle);
+    assert_eq!(publish(json!({})), idle);
+}
+
+#[test]
 fn the_viewer_shows_transport_only_when_no_timeline_is_shown() {
     let actor = actor();
     let kernel = actor.handle();
@@ -4855,6 +4894,11 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
     );
     assert!(row(&p, "3d.dof.focusTarget").is_none());
     assert!(row(&p, "3d.dof.irisShape").is_none());
+    let pick = |row: &str| json!({"type":"row-action", "row":row, "action":"pick-focus"});
+    assert!(presenter.intent(&mut model, Caller::native(), &pick("camera.blur"), 0.).is_err());
+    assert!(presenter.intent(&mut model, Caller::native(), &pick("camera.focusDistance"), 0.)
+        .unwrap().is_none());
+    assert_eq!(presenter.commands.pop(), Some(("properties.pickFocus".into(), vec![json!("cam")])));
     for id in ["camera.focusDistance", "camera.blur", "environment.exposure"] {
         let request = presenter
             .intent(&mut model, Caller::native(), &json!({"type":"key","row":id}), 0.)

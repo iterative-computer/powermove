@@ -177,7 +177,7 @@ fn compare_range(
     let mut renderer = Renderer::headless().unwrap();
     renderer.set_document_effects(doc, &[]).unwrap();
     fonts.sync(&mut renderer, &mut None);
-    studio::attach_with_export_options_fonts(
+    studio::attach_with_export_options(
         &mut renderer,
         doc.clone(),
         media,
@@ -185,6 +185,7 @@ fn compare_range(
         None,
         1.,
         Some(fonts),
+        false,
     )
     .unwrap();
     let job = ExportJob {

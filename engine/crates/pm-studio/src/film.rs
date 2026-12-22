@@ -14,6 +14,19 @@ impl Default for PixelFilter {
     }
 }
 impl PixelFilter {
+    /// Match the variance of the offline film with four axial neighbours.
+    /// A unit box contributes 1/12 per axis, each neighbour pair adds 2w.
+    /// The Blackman-Harris kernel on [-1, 1] has second moment 0.07673711.
+    #[cfg(any(test, all(feature = "oidn", target_os = "macos")))]
+    pub(crate) fn neighbour_weight(self) -> f32 {
+        match self {
+            Self::Box => 0.,
+            Self::BlackmanHarris { width } => {
+                ((0.07673711 * width * width - 1. / 12.) * 0.5).clamp(0., 0.2)
+            }
+        }
+    }
+
     /// Inverse CDF in pixel offsets; uniform samples have equal radiance weight.
     /// Accumulation, emission, coverage and guides share this footprint before
     /// denoising or tone mapping. Live retains its temporal frame jitter.
@@ -63,6 +76,22 @@ impl PixelFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_filter_matches_default_film_variance_without_negative_weights() {
+        let filter = PixelFilter::default();
+        let table = filter.quantiles().unwrap();
+        // Exclude the two endpoints, which have negligible probability.
+        let interior = &table[1..table.len() - 1];
+        let variance = interior.iter().map(|x| x * x).sum::<f32>() / interior.len() as f32;
+        let native = 1. / 12. + 2. * filter.neighbour_weight();
+        assert!((native - variance).abs() < 0.005);
+        assert_eq!(PixelFilter::Box.neighbour_weight(), 0.);
+        for width in [0.25, 1., 1.5, 2., 4.] {
+            let weight = PixelFilter::BlackmanHarris { width }.neighbour_weight();
+            assert!(weight >= 0. && 1. - 4. * weight > 0.);
+        }
+    }
+
     #[test]
     fn reconstruction_is_symmetric_monotonic_and_has_cycles_support() {
         let table = PixelFilter::default().quantiles().unwrap();

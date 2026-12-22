@@ -508,13 +508,138 @@ pub(super) fn scissors(
     definition: &DefinitionSnapshot,
     input: Rect,
     size: (u32, u32),
+    origin: [f64; 2],
 ) -> Option<Scissor> {
     let kind = kind_of(definition)?;
     if kind == Kind::DeepGlow {
         return deep_glow_scissors(step, input, size);
     }
+    if kind == Kind::Shadow2 && step.owner.as_ref().is_some_and(|o| !o.planar) {
+        return shadow2_perspective_scissors(step, input, size, origin);
+    }
     Some(Scissor {
         output: grow(input, reach(kind, step)?, size),
+        packed: None,
+    })
+}
+
+/// Bounds a `Kind::Shadow2` step on a 2.5D/3D perspective plane by projecting
+/// the input envelope onto the owner's UV plane, expanding by the exact shader
+/// offset and blur kernel in owner UV space, and projecting back into target
+/// pixels. Falls back to `None` (unbounded) if any corner approaches or crosses
+/// the vanishing horizon.
+fn shadow2_perspective_scissors(
+    step: &EffectStep,
+    input: Rect,
+    size: (u32, u32),
+    origin: [f64; 2],
+) -> Option<Scissor> {
+    if !keeps_zero(Kind::Shadow2, step) || step.raster_space || !step.viewport_safe {
+        return None;
+    }
+    if input.2 == 0 || input.3 == 0 {
+        return Some(Scissor {
+            output: input,
+            packed: None,
+        });
+    }
+    let owner = step.owner.as_ref()?;
+    if !owner.valid
+        || !owner.size[0].is_finite()
+        || !owner.size[1].is_finite()
+        || owner.size[0] <= 0.
+        || owner.size[1] <= 0.
+        || !origin[0].is_finite()
+        || !origin[1].is_finite()
+    {
+        return None;
+    }
+    let angle = value(step, "angle")?.to_radians();
+    let distance = value(step, "distance")?;
+    let sigma = value(step, "softness")?.max(0.) * 0.5;
+    let inv = super::resources::from_uv(owner);
+    if !owner.uv.iter().all(|v| v.is_finite()) || !inv.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let project = |m: &[f32; 9], pts: [[f64; 2]; 4]| -> Option<[[f64; 2]; 4]> {
+        let m = m.map(f64::from);
+        let mut out = [[0.0; 2]; 4];
+        let mut sign: Option<bool> = None;
+        for (i, [x, y]) in pts.into_iter().enumerate() {
+            let w = m[2] * x + m[5] * y + m[8];
+            if !w.is_finite() || w.abs() <= 1e-4 {
+                return None;
+            }
+            let pos = w > 0.0;
+            if *sign.get_or_insert(pos) != pos {
+                return None;
+            }
+            let px = (m[0] * x + m[3] * y + m[6]) / w;
+            let py = (m[1] * x + m[4] * y + m[7]) / w;
+            if !px.is_finite() || !py.is_finite() {
+                return None;
+            }
+            out[i] = [px, py];
+        }
+        Some(out)
+    };
+    let (x0, y0) = (f64::from(input.0) + origin[0], f64::from(input.1) + origin[1]);
+    let (x1, y1) = (x0 + f64::from(input.2), y0 + f64::from(input.3));
+    let uvs = project(&owner.uv, [[x0, y0], [x1, y0], [x0, y1], [x1, y1]])?;
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for [u, v] in uvs {
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    let du_shift = angle.sin() * distance / owner.size[0];
+    let dv_shift = -angle.cos() * distance / owner.size[1];
+    // Pass 1/2 blur samples up to `ceil(3*sigma / stride) * stride` (at most
+    // 33/32 * 3*sigma when stride is capped by 3*sigma/32; when stride is
+    // bounded by 2^lod in screen pixels, the post-projection margin below covers it).
+    let blur = if sigma >= 0.01 {
+        3.0 * sigma * (33.0 / 32.0)
+    } else {
+        0.0
+    };
+    let blur_u = blur / owner.size[0];
+    let blur_v = blur / owner.size[1];
+    let su_min = u_min.min(u_min + du_shift - blur_u);
+    let su_max = u_max.max(u_max + du_shift + blur_u);
+    let sv_min = v_min.min(v_min + dv_shift - blur_v);
+    let sv_max = v_max.max(v_max + dv_shift + blur_v);
+    let projected = project(
+        &inv,
+        [
+            [su_min, sv_min],
+            [su_max, sv_min],
+            [su_min, sv_max],
+            [su_max, sv_max],
+        ],
+    )?;
+    let mut px_min = f64::from(input.0);
+    let mut py_min = f64::from(input.1);
+    let mut px_max = f64::from(input.0) + f64::from(input.2);
+    let mut py_max = f64::from(input.1) + f64::from(input.3);
+    for [px, py] in projected {
+        px_min = px_min.min(px - origin[0]);
+        py_min = py_min.min(py - origin[1]);
+        px_max = px_max.max(px - origin[0]);
+        py_max = py_max.max(py - origin[1]);
+    }
+    let lod = step.spatial.map_or(0, |s| s.lod.min(16));
+    // Cover bilinear taps, pixel-center rounding, and the minimum 2^lod blur stride.
+    let margin = f64::from(3u32.saturating_add(if lod > 0 { 5u32 << lod } else { 1 }));
+    let rx0 = (px_min - margin).floor().clamp(0.0, f64::from(size.0)) as u32;
+    let ry0 = (py_min - margin).floor().clamp(0.0, f64::from(size.1)) as u32;
+    let rx1 = (px_max + margin).ceil().clamp(0.0, f64::from(size.0)) as u32;
+    let ry1 = (py_max + margin).ceil().clamp(0.0, f64::from(size.1)) as u32;
+    Some(Scissor {
+        output: (rx0, ry0, rx1.saturating_sub(rx0), ry1.saturating_sub(ry0)),
         packed: None,
     })
 }
@@ -964,23 +1089,23 @@ pub(crate) mod tests {
 
         let size = (501, 301);
         let input = (171, 97, 23, 26);
-        let clipped = scissors(&step, &def, input, size).unwrap();
+        let clipped = scissors(&step, &def, input, size, [0., 0.]).unwrap();
         assert_eq!(clipped.output, (113, 39, 139, 142));
         let tiles = clipped.packed.unwrap();
         assert_eq!(tiles[0], [(84, 47, 15, 16), (334, 47, 15, 16)]);
         assert_eq!(tiles[6], [(59, 22, 65, 66), (309, 22, 65, 66)]);
-        let edge = scissors(&step, &def, (18, 97, 8, 26), size).unwrap();
+        let edge = scissors(&step, &def, (18, 97, 8, 26), size, [0., 0.]).unwrap();
         assert_eq!(edge.output, (0, 39, 501, 142));
         assert_eq!(edge.packed.unwrap()[0][0], (0, 47, 501, 16));
 
         step.raster_space = false;
         step.density = [0.5, 0.5];
         assert_eq!(
-            scissors(&step, &def, input, size).unwrap().output,
+            scissors(&step, &def, input, size, [0., 0.]).unwrap().output,
             (123, 49, 119, 122)
         );
         step.density = [3., 1.];
-        assert!(scissors(&step, &def, input, size).is_none());
+        assert!(scissors(&step, &def, input, size, [0., 0.]).is_none());
         step.density = [1., 1.];
         step.params
             .iter_mut()
@@ -988,7 +1113,53 @@ pub(crate) mod tests {
             .unwrap()
             .value = Binding::Float(0.);
         assert!(!preserves_zero(&step, &def));
-        assert!(scissors(&step, &def, input, size).is_none());
+        assert!(scissors(&step, &def, input, size, [0., 0.]).is_none());
+    }
+
+    #[test]
+    fn perspective_shadow2_scissors_bound_3d_plane_and_bail_near_horizon() {
+        let set = super::super::versions::builtin_snapshot();
+        let def = set
+            .definitions
+            .iter()
+            .find(|d| d.id.as_str() == "pm.history.main.shadow.2")
+            .unwrap();
+        let mut s = step(def);
+        // Slightly tilted 3D plane centered near (960, 540), 200x200 layer pixels.
+        s.owner = Some(std::sync::Arc::new(super::super::plan::Owner {
+            valid: true,
+            uv: [
+                1. / 200.,
+                0.,
+                1e-5,
+                0.,
+                1. / 200.,
+                0.,
+                -860. / 200.,
+                -440. / 200.,
+                1. - 860. * 1e-5,
+            ],
+            size: [200., 200.],
+            bounds: [0., 0., 200., 200.],
+            pixel_scale: [1., 1.],
+            planar: false,
+        }));
+        let out = scissors(&s, def, (860, 440, 200, 200), (1920, 1080), [0., 0.])
+            .unwrap()
+            .output;
+        // Tightly bounded around the logo instead of shading all 1920x1080 pixels.
+        assert!(out.0 > 700 && out.1 > 300);
+        assert!(out.2 < 400 && out.3 < 400);
+        // Crossing the vanishing line (w = 0) falls back to unbounded.
+        s.owner = Some(std::sync::Arc::new(super::super::plan::Owner {
+            valid: true,
+            uv: [1. / 200., 0., 0.01, 0., 1. / 200., 0., -4.3, -2.2, -9.6],
+            size: [200., 200.],
+            bounds: [0., 0., 200., 200.],
+            pixel_scale: [1., 1.],
+            planar: false,
+        }));
+        assert!(scissors(&s, def, (860, 440, 200, 200), (1920, 1080), [0., 0.]).is_none());
     }
 
     /// Whole chains: empty, reviewed built-ins, the pinned extension; not

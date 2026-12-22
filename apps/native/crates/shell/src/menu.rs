@@ -699,7 +699,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 k("Fit Selected Curves", "graph.fit", ""),
                 sep(),
                 Item::command("Tools", "tools", ""),
-                r_args("2D / 3D", "studio.view", json!(["look", "toggle"])),
+                r_args("Camera / Free View", "studio.view", json!(["look", "toggle"])),
                 Item::command("3D", "view3d", ""),
                 sep(),
                 // Suppresses every extension look, under any look (§5).

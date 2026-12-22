@@ -263,6 +263,7 @@ export type Alignment =
   | "vcenter"
   | "bottom";
 export type RowAction =
+  | "pick-focus"
   | "toggle-smart-control"
   | "add-key"
   | "remove-animation"

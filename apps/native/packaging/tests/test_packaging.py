@@ -316,6 +316,8 @@ class PackagingTests(unittest.TestCase):
         def ok_run(argv, **_):
             if argv[0] == "codesign":
                 return unittest.mock.Mock(returncode=0, stdout=entitlements)
+            if argv[0] == "otool":
+                return unittest.mock.Mock(returncode=0, stdout="")
             return unittest.mock.Mock(returncode=1, stdout=ready_frame)
 
         with patch.object(package, "macos"), patch.object(package.subprocess, "run", side_effect=ok_run):
@@ -586,6 +588,7 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         env = {
             "PATH": os.environ.get("PATH", ""),
             "CARGO_TARGET_DIR": str(self.root / "target"),
+            "OIDN_DIR": str(self.root / "oidn"),
             "PM_CARGO": str(fake_cargo),
             "PM_BUILD_COMMIT": "0123456789",
         }
@@ -593,6 +596,7 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = log.read_text().splitlines()
         self.assertEqual(len(lines), 3)
+        self.assertIn("pm-engine-service/studio-oidn", lines[0])
         for line in lines:
             self.assertIn("--profile dist", line)
             self.assertNotIn("--release", line)
@@ -694,6 +698,135 @@ releaseDate: '2026-11-27T09:30:00.000Z'
             package.bundle(binary, app, "cutover", "2.0.6", "2.0.6", compile_assets=False)
         self.assertFalse((app / "Contents/Resources/codex").exists())
         self.assertFalse((app / "Contents/Resources/claude").exists())
+
+    def test_package_bundles_and_verifies_oidn_runtime_and_rejects_missing_parts(self):
+        import json, struct
+        app = self.root / "Oidn.app"
+        macos_dir = app / "Contents/MacOS"
+        fw_dir = app / "Contents/Frameworks"
+        res_dir = app / "Contents/Resources"
+        macos_dir.mkdir(parents=True)
+        fw_dir.mkdir(parents=True)
+        (res_dir / "oidn-notices").mkdir(parents=True)
+        exe = macos_dir / "Powermove"
+        exe.write_bytes(b"macho")
+        exe.chmod(0o755)
+        for h in package.HELPERS:
+            p = macos_dir / h
+            p.write_bytes(b"helper")
+            p.chmod(0o755)
+        for tool in ("ffmpeg", "ffprobe"):
+            p = macos_dir / tool
+            p.write_bytes(b"tool")
+            p.chmod(0o755)
+        for dylib in (
+            "libOpenImageDenoise.2.5.1.dylib",
+            "libOpenImageDenoise_core.2.5.1.dylib",
+            "libOpenImageDenoise_device_cpu.2.5.1.dylib",
+            "libOpenImageDenoise_device_metal.2.5.1.dylib",
+            "libtbb.12.19.dylib",
+            "libavformat.63.dylib",
+        ):
+            (fw_dir / dylib).write_bytes(b"dylib")
+        (fw_dir / "libOpenImageDenoise.2.dylib").symlink_to("libOpenImageDenoise.2.5.1.dylib")
+        (fw_dir / "libtbb.12.dylib").symlink_to("libtbb.12.19.dylib")
+        (res_dir / "oidn-notices/LICENSE.txt").write_text("Apache-2.0\n")
+
+        ready = json.dumps({"kind": "ready", "confinement": {"seatbelt": True}}).encode("utf-8")
+        ready_frame = struct.pack("<I", len(ready)) + ready
+        ent_plist = (package.HERE / "entitlements/store-helper.plist").read_bytes()
+        bad_rpath = [False]
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[0] == "codesign":
+                return package.subprocess.CompletedProcess(cmd, 0, stdout=ent_plist, stderr=b"")
+            if Path(cmd[0]).name == "pm-store-helper":
+                return package.subprocess.CompletedProcess(cmd, 0, stdout=ready_frame, stderr=b"")
+            if cmd[0] == "otool" and cmd[1] == "-L":
+                target = Path(cmd[2]).name
+                out = "\t@rpath/libOpenImageDenoise.2.dylib (compatibility version 2.0.0)\n" if target == "Powermove" else "\t/usr/lib/libSystem.B.dylib\n"
+                return package.subprocess.CompletedProcess(cmd, 0, stdout=out if kwargs.get("text") else out.encode(), stderr="" if kwargs.get("text") else b"")
+            if cmd[0] == "otool" and cmd[1] == "-l":
+                out = "cmd LC_RPATH\n  path @executable_path/../Frameworks (offset 12)\n"
+                if bad_rpath[0]:
+                    out += "cmd LC_RPATH\n  path /opt/homebrew/lib (offset 12)\n"
+                return package.subprocess.CompletedProcess(cmd, 0, stdout=out if kwargs.get("text") else out.encode(), stderr="" if kwargs.get("text") else b"")
+            return package.subprocess.CompletedProcess(cmd, 0, stdout="" if kwargs.get("text") else b"", stderr="" if kwargs.get("text") else b"")
+
+        with patch.object(package.subprocess, "run", side_effect=fake_run):
+            # Complete 5-dylib + notices + @executable_path/../Frameworks passes.
+            package.verify_helpers(app)
+            # Leaked build-machine rpath fails verification.
+            bad_rpath[0] = True
+            with self.assertRaisesRegex(ValueError, "build-machine rpath"):
+                package.verify_helpers(app)
+            bad_rpath[0] = False
+            # Missing notices fails verification.
+            shutil.rmtree(res_dir / "oidn-notices")
+            with self.assertRaisesRegex(ValueError, "oidn-notices"):
+                package.verify_helpers(app)
+            (res_dir / "oidn-notices").mkdir()
+            (res_dir / "oidn-notices/LICENSE.txt").write_text("Apache-2.0\n")
+            # Missing TBB dylib fails verification.
+            (fw_dir / "libtbb.12.19.dylib").unlink()
+            (fw_dir / "libtbb.12.dylib").unlink()
+            with self.assertRaisesRegex(ValueError, "libtbb"):
+                package.verify_helpers(app)
+
+    def test_bundle_invokes_oidn_bundler_scrubs_rpath_and_requires_oidn_dir(self):
+        repo = self.root / "fixture-oidn"
+        native = repo / "apps/native"
+        shutil.copytree(package.HERE / "tests/fixtures/Assets.xcassets", native / "bundle/Assets.xcassets")
+        for name in ("icon.icns", "document.icns"):
+            (native / "bundle" / name).write_bytes(b"synthetic icon input")
+        binary = self.root / "bin-oidn"
+        binary.write_bytes(bytes.fromhex("cffaedfe") + b"synthetic native binary")
+        binary.chmod(0o755)
+        for helper in package.HELPERS:
+            (self.root / helper).write_bytes(binary.read_bytes())
+            (self.root / helper).chmod(0o755)
+        ffmpeg_dir = self.root / "ffmpeg-oidn"
+        (ffmpeg_dir / "bin").mkdir(parents=True)
+        for tool in ("ffmpeg", "ffprobe"):
+            shutil.copy2(binary, ffmpeg_dir / "bin" / tool)
+        (ffmpeg_dir / "lib").mkdir()
+        shutil.copy2(binary, ffmpeg_dir / "lib/libavformat.63.dylib")
+        oidn_dir = self.root / "oidn-2.5.1"
+        oidn_dir.mkdir()
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[0] == "otool" and cmd[1] == "-L":
+                out = "\t@rpath/libOpenImageDenoise.2.dylib (compatibility version 2.0.0)\n"
+                return package.subprocess.CompletedProcess(cmd, 0, stdout=out if kwargs.get("text") else out.encode(), stderr="" if kwargs.get("text") else b"")
+            if cmd[0] == "otool" and cmd[1] == "-l":
+                out = "cmd LC_RPATH\n  path /Users/ci/oidn/lib (offset 12)\ncmd LC_RPATH\n  path @executable_path/../Frameworks (offset 12)\n"
+                return package.subprocess.CompletedProcess(cmd, 0, stdout=out if kwargs.get("text") else out.encode(), stderr="" if kwargs.get("text") else b"")
+            return package.subprocess.CompletedProcess(cmd, 0, stdout="" if kwargs.get("text") else b"", stderr="" if kwargs.get("text") else b"")
+
+        # 1) Missing OIDN_DIR raises ValueError when executable links OIDN.
+        app_missing = self.root / "NeedsOidn.app"
+        with patch.object(package, "ROOT", repo), patch.object(package, "NATIVE", native), \
+                patch.object(package, "run", lambda cmd: None), \
+                patch.object(package.subprocess, "run", side_effect=fake_run), \
+                patch.dict(os.environ, {"PM_FFMPEG_DIR": str(ffmpeg_dir)}, clear=False):
+            os.environ.pop("OIDN_DIR", None)
+            with self.assertRaisesRegex(ValueError, "OIDN_DIR"):
+                package.bundle(binary, app_missing, "cutover", "2.0.6", "2.0.6", compile_assets=True)
+
+        # 2) Passing oidn_dir invokes bundle-oidn.py --no-sign and scrubs absolute rpath.
+        calls = []
+        app_ok = self.root / "WithOidn.app"
+        with patch.object(package, "ROOT", repo), patch.object(package, "NATIVE", native), \
+                patch.object(package, "run", calls.append), \
+                patch.object(package.subprocess, "run", side_effect=fake_run), \
+                patch.dict(os.environ, {"PM_FFMPEG_DIR": str(ffmpeg_dir)}, clear=False):
+            package.bundle(binary, app_ok, "cutover", "2.0.6", "2.0.6", compile_assets=True, oidn_dir=oidn_dir)
+        oidn_calls = [c for c in calls if any("bundle-oidn.py" in str(a) for a in c)]
+        self.assertEqual(len(oidn_calls), 1)
+        self.assertIn("--no-sign", oidn_calls[0])
+        self.assertIn(str(oidn_dir), oidn_calls[0])
+        scrub_calls = [c for c in calls if c[:2] == ["install_name_tool", "-delete_rpath"]]
+        self.assertTrue(any("/Users/ci/oidn/lib" in c for c in scrub_calls))
 
 
 if __name__ == "__main__":

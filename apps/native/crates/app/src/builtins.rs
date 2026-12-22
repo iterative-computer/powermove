@@ -1246,7 +1246,9 @@ impl Controller {
             .unwrap_or(1.);
         let interface_mods = self.builtins.interface_mods.clone();
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
-            "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
+            "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,
+            "studioRender": status.as_ref().and_then(|s| s.studio_render),
+            "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
@@ -6614,7 +6616,9 @@ impl crate::gizmo::Host for ControllerDelegate {
     fn focus_canvas(&self, window: &mut Window, cx: &mut App) {
         let shell = self.0.upgrade().and_then(|c| c.read(cx).shell.clone());
         if let Some(shell) = shell {
-            let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+            window.defer(cx, move |window, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+            });
         }
     }
     fn effect_visible(&self, layer: &str, effect: &str, cx: &App) -> Option<bool> {
@@ -6723,18 +6727,14 @@ impl crate::gizmo::Host for ControllerDelegate {
     fn pick_surface(
         &self,
         at: [f32; 2],
+        kind: pm_engine_service::SurfaceQueryKind,
         cx: &App,
     ) -> Option<async_channel::Receiver<Result<pm_engine_service::SurfaceReply, String>>> {
         let c = self.0.upgrade()?;
         let viewer = c.read(cx).viewer.as_ref()?;
         let frame = viewer.status().frame?;
         viewer
-            .pick_surface(
-                frame.stamp,
-                frame.time,
-                at,
-                pm_engine_service::SurfaceQueryKind::Click,
-            )
+            .pick_surface(frame.stamp, frame.time, at, kind)
             .ok()
     }
     fn open_composition(&self, comp: String, cx: &mut App) {

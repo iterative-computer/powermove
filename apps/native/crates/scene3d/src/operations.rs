@@ -495,6 +495,11 @@ pub fn plan(
             }
             patch.as_object_mut().unwrap().remove("p");
             if role == Role::Object {
+                // Replacing a baked mesh outside the modeling API detaches the
+                // recipe. A later assembly edit must not resurrect stale data.
+                if patch.get("source").is_some() && patch.get("modeling").is_none() {
+                    data["object"].as_object_mut().unwrap().remove("modeling");
+                }
                 if let Some(mat) = patch.get_mut("material") {
                     if let Some(p) = mat.get("p") {
                         for (k, v) in p

@@ -260,6 +260,7 @@ impl Host for Recording {
     fn pick_surface(
         &self,
         _: [f32; 2],
+        _: pm_engine_service::SurfaceQueryKind,
         _: &App,
     ) -> Option<SurfacePick> {
         self.0.surface_pick.take()

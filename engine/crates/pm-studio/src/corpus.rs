@@ -1,4 +1,5 @@
 //! Procedural environment corpus: no external or licensed binary assets.
+mod studies;
 use crate::{
     environment::{Sky, World},
     math::{Vec3, v3},
@@ -62,6 +63,9 @@ fn base(sky: &str) -> Scene {
 }
 pub fn scene(name: &str) -> Option<Scene> {
     Some(match name {
+        "skin" | "fiber" | "glass" | "smoke" | "interior" | "interior-night" | "interior-white" => {
+            studies::study(name)
+        }
         "env-room" => room(),
         "env-street" => street(),
         "env-landscape" => landscape(50_000),

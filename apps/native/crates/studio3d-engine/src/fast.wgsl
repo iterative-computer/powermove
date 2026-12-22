@@ -34,7 +34,7 @@ fn light_incident(light: Light, point: vec3f) -> vec4f {
     }
     let d = light.pos.xyz - point;
     let distance2 = max(dot(d, d), 0.000001);
-    var scale = max(light.u.w, 0.0001) / distance2;
+    var scale = max(abs(light.u.w), 0.0001) / distance2;
     if light.pos.w != 0. {
         let sine2 = min(light.u.x * light.u.x / distance2, 1.);
         let one_minus_cos = sine2 / (1. + sqrt(1. - sine2));

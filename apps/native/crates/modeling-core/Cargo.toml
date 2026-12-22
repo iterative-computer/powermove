@@ -1,0 +1,11 @@
+[package]
+name = "pm-modeling-core"
+description = "Zero-dependency no_std high-performance procedural 3D modeling kernel"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+default = ["std"]
+std = []
