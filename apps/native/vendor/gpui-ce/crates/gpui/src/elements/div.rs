@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use crate::asked::Question;
 #[cfg(debug_assertions)]
 use crate::{PaintQuad, TextAlign};
 
@@ -3032,7 +3033,7 @@ impl Interactivity {
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
                 if let Some(element_state) = element_state.as_ref()
-                    && cx.has_active_drag()
+                    && cx.active_drag.is_some()
                 {
                     if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
                         *pending_mouse_down.borrow_mut() = None;
@@ -3135,10 +3136,10 @@ impl Interactivity {
                 if let Some(global_id) = global_id {
                     let node_id = global_id.accesskit_node_id();
                     window.a11y.set_focusable(node_id, focus_handle.id);
-                    if focus_handle.is_focused(window) {
+                    if focus_handle.id.holds_focus(window) {
                         window.a11y.set_focus(node_id);
                     }
-                } else if focus_handle.is_focused(window) {
+                } else if focus_handle.id.holds_focus(window) {
                     // Focusable, but with no element id it can't have an
                     // accessibility node, so screen readers fall back to the
                     // whole window.
@@ -3637,8 +3638,7 @@ impl Interactivity {
         let is_focused = self
             .tracked_focus_handle
             .as_ref()
-            .map(|handle| handle.is_focused(window))
-            .unwrap_or(false);
+            .is_some_and(|handle| handle.id.holds_focus(window));
 
         // If this element can be focused, register a mouse down listener
         // that will automatically transfer focus when hitting the element.
@@ -3896,6 +3896,7 @@ impl Interactivity {
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
                     let has_aux_click_listeners = !aux_click_listeners.is_empty();
+                    let view = window.current_view();
                     move |event: &MouseDownEvent, phase, window, _cx| {
                         if disabled {
                             return;
@@ -3906,7 +3907,7 @@ impl Interactivity {
                             && hitbox.is_hovered(window)
                         {
                             *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
+                            window.redraw_view(view);
                         }
                     }
                 });
@@ -4023,6 +4024,7 @@ impl Interactivity {
                 window.on_mouse_event({
                     let mut captured_mouse_down = None;
                     let hitbox = hitbox.clone();
+                    let view = window.current_view();
                     move |event: &MouseUpEvent, phase, window, cx| {
                         if disabled {
                             return;
@@ -4036,7 +4038,7 @@ impl Interactivity {
                                 let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                                 if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                     captured_mouse_down = pending_mouse_down.take();
-                                    window.refresh();
+                                    window.redraw_view(view);
                                 } else if pending_mouse_down.is_some() {
                                     // Clear the pending mouse down event (without firing click handlers)
                                     // if the hitbox is not being hovered.
@@ -4044,7 +4046,7 @@ impl Interactivity {
                                     // immediately after being clicked.
                                     // See https://github.com/zed-industries/zed/issues/24600 for more details
                                     pending_mouse_down.take();
-                                    window.refresh();
+                                    window.redraw_view(view);
                                 }
                             }
                             // Fire click handlers during the bubble phase.
@@ -4164,10 +4166,11 @@ impl Interactivity {
 
             {
                 let active_state = active_state.clone();
+                let view = window.current_view();
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();
-                        window.refresh();
+                        window.redraw_view(view);
                     }
                 });
             }
@@ -4178,6 +4181,7 @@ impl Interactivity {
                     .as_ref()
                     .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
                 let hitbox = hitbox.clone();
+                let view = window.current_view();
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Bubble && !window.default_prevented() {
                         let group_hovered = active_group_hitbox
@@ -4188,7 +4192,7 @@ impl Interactivity {
                                 group: group_hovered,
                                 element: element_hovered,
                             };
-                            window.refresh();
+                            window.redraw_view(view);
                         }
                     }
                 });
@@ -4412,24 +4416,25 @@ impl Interactivity {
             }
 
             if let Some(focus_style) = self.focus_style.as_ref()
-                && focus_handle.is_focused(window)
+                && focus_handle.id.holds_focus(window)
             {
                 style.refine(focus_style);
             }
 
             if let Some(focus_visible_style) = self.focus_visible_style.as_ref()
-                && focus_handle.is_focused(window)
+                && focus_handle.id.holds_focus(window)
                 && window.last_input_was_keyboard()
             {
                 style.refine(focus_visible_style);
             }
         }
 
-        if !cx.has_active_drag() && !window.pointer_hover_suppressed() {
+        let mut hover = ElementHoverState::default();
+        if cx.active_drag.is_none() && !window.pointer_hover_suppressed() {
             if let Some(group_hover) = self.group_hover_style.as_ref() {
                 let is_group_hovered =
                     if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
-                        !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
+                        group_hitbox_id.is_hovered(window) && !window.last_input_was_touch()
                     } else if let Some(element_state) = element_state.as_ref() {
                         element_state
                             .hover_state
@@ -4439,14 +4444,17 @@ impl Interactivity {
                         false
                     };
 
+                hover.group = is_group_hovered;
                 if is_group_hovered {
                     style.refine(&group_hover.style);
                 }
             }
 
             if let Some(hover_style) = self.hover_style.as_ref() {
+                // Hit first: only a view under the pointer asks for the
+                // kind of input (P-ASKED).
                 let is_hovered = if let Some(hitbox) = hitbox {
-                    !window.last_input_was_touch() && hitbox.is_hovered(window)
+                    hitbox.is_hovered(window) && !window.last_input_was_touch()
                 } else if let Some(element_state) = element_state.as_ref() {
                     element_state
                         .hover_state
@@ -4456,10 +4464,21 @@ impl Interactivity {
                     false
                 };
 
+                hover.element = is_hovered;
                 if is_hovered {
                     style.refine(hover_style);
                 }
             }
+        }
+        // Powermove P-ASKED: the hover as drawn, whatever drew it. An element
+        // that came up under a still pointer drew hovered without a move, and
+        // kept the look when the pointer left.
+        if hitbox.is_some()
+            && let Some(state) = element_state
+                .as_ref()
+                .and_then(|state| state.hover_state.as_ref())
+        {
+            *state.borrow_mut() = hover;
         }
 
         if let Some(hitbox) = hitbox {
@@ -4498,6 +4517,9 @@ impl Interactivity {
                     }
                 };
 
+                if self.can_drop_predicate.is_some() || relevant_drop_listener.is_some() {
+                    window.asks(Question::Drag);
+                }
                 if let Some((_, drop_listener)) = relevant_drop_listener {
                     for (state_type, group_drag_style) in &self.group_drag_over_styles {
                         if let Some(group_hitbox_id) =
@@ -4765,6 +4787,7 @@ pub(crate) fn clear_active_tooltip(
 
 pub(crate) fn clear_active_tooltip_if_not_hoverable(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    view: EntityId,
     window: &mut Window,
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
@@ -4775,7 +4798,7 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
     };
     if should_clear {
         active_tooltip.borrow_mut().take();
-        window.refresh();
+        window.redraw_view(view);
     }
 }
 
@@ -4828,7 +4851,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
         let active_tooltip = active_tooltip.clone();
         move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, current_view, window);
             }
         }
     });
@@ -4837,7 +4860,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
         let active_tooltip = active_tooltip.clone();
         move |_: &ScrollWheelEvent, _phase, window: &mut Window, _cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, current_view, window);
             }
         }
     });
@@ -4961,7 +4984,7 @@ fn handle_tooltip_mouse_move(
                                 }
                             });
                         *active_tooltip.borrow_mut() = new_tooltip;
-                        window.refresh();
+                        window.redraw_view(current_view);
                     })
                     .ok();
                 }

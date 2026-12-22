@@ -23,6 +23,9 @@ use pm_builtins::{Builtins, Publication};
 use pm_shell::view::Editor;
 use std::{collections::HashMap, sync::Arc};
 
+#[path = "ui_full_draw_tests.rs"]
+mod full_draw;
+
 /// The window's tokens, with `PM_UI_LATENCY_LOOK=<file>` (a
 /// `themes.register` input's `controls`, `materials` and `scopes`) as their
 /// look: the PM-698 cases measured under a look (looks slice 5). Stock

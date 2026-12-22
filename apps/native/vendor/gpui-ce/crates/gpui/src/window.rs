@@ -1,4 +1,5 @@
 // Powermove modified: native S2 interop; see vendor/gpui-ce/POWERMOVE.md.
+use crate::asked::Question;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, BackdropFilter, Background, BorderStyle, Bounds,
@@ -524,6 +525,13 @@ pub(crate) struct FocusRef {
 impl FocusId {
     /// Obtains whether the element associated with this handle is currently focused.
     pub fn is_focused(&self, window: &Window) -> bool {
+        window.asks(Question::Focused(*self));
+        self.holds_focus(window)
+    }
+
+    /// [`Self::is_focused`] for the element that tracks this handle, whose
+    /// view draws again whenever it gains or loses the focus.
+    pub(crate) fn holds_focus(&self, window: &Window) -> bool {
         window.focus == Some(*self)
     }
 
@@ -928,10 +936,8 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
-            return false;
-        }
-        self.hit_test(window)
+        // The input's kind matters only under the pointer (P-ASKED).
+        self.hit_test(window) && !window.last_input_was_keyboard()
     }
 
     /// Checks if the hitbox with this ID is currently hovered, regardless of the last
@@ -1353,6 +1359,8 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    /// Powermove P-ASKED: what each view's drawing asked the window.
+    pub(crate) asked_views: crate::asked::AskedViews,
     /// Powermove P-SCROLL-LAYER: recorded scroll content (`crate::scroll_layer`).
     pub(crate) scroll_layers: FxHashMap<crate::scroll_layer::ScrollLayerKey, crate::scroll_layer::ScrollLayer>,
     /// Inside a scroll layer's recording: cached views draw in full there
@@ -2206,6 +2214,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            asked_views: crate::asked::AskedViews::new(cx),
             scroll_layers: FxHashMap::default(),
             scroll_layer_depth: 0,
             scroll_layer_frame: 0,
@@ -2465,7 +2474,7 @@ mod content_mask_tests {
 }
 
 impl Window {
-    fn mark_view_dirty(&mut self, view_id: EntityId) {
+    pub(crate) fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.
         for view_id in self
@@ -2556,6 +2565,7 @@ impl Window {
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
+        self.asks(Question::Focus);
         self.focus
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
@@ -2577,11 +2587,11 @@ impl Window {
             return;
         }
 
-        self.focus = Some(handle.id);
+        let from = self.focus.replace(handle.id);
         self.focus_generation = self.focus_generation.wrapping_add(1);
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        self.focus_moved(from);
     }
 
     /// Remove focus from all elements within this context's window.
@@ -2595,8 +2605,8 @@ impl Window {
         if self.focus.is_some() {
             self.focus_generation = self.focus_generation.wrapping_add(1);
         }
-        self.focus = None;
-        self.refresh();
+        let from = self.focus.take();
+        self.focus_moved(from);
     }
 
     /// Blur the window and don't allow anything in it to be focused again.
@@ -3098,6 +3108,51 @@ impl Window {
         self.rendered_frame.scene.filter_boundaries.clone()
     }
 
+    /// Everything the most recently rendered frame shows (tests), sorted and
+    /// without its place in the drawing order: two frames that look alike
+    /// answer alike, however much of each was replayed.
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn painted_primitives(&self) -> Vec<String> {
+        fn shown<'a, T: std::fmt::Debug + 'a>(
+            all: &'a [T],
+            clip: impl Fn(&T) -> (Bounds<ScaledPixels>, Bounds<ScaledPixels>) + 'a,
+        ) -> impl Iterator<Item = String> + 'a {
+            all.iter()
+                .filter(move |one| {
+                    let (bounds, mask) = clip(one);
+                    !bounds.intersect(&mask).is_empty()
+                })
+                .map(|one| {
+                    let mut text = format!("{one:?}");
+                    for field in ["id: PathId(", "order: "] {
+                        if let Some(at) = text.find(field)
+                            && let Some(end) = text[at..].find(", ")
+                        {
+                            text.replace_range(at..at + end + 2, "");
+                        }
+                    }
+                    text
+                })
+        }
+        let scene = &self.rendered_frame.scene;
+        let mut all: Vec<String> = shown(&scene.shadows, |s| (s.bounds, s.content_mask.bounds))
+            .chain(shown(&scene.quads, |q| (q.bounds, q.content_mask.bounds)))
+            .chain(shown(&scene.paths, |p| (p.bounds, p.content_mask.bounds)))
+            .chain(shown(&scene.underlines, |u| (u.bounds, u.content_mask.bounds)))
+            .chain(shown(&scene.monochrome_sprites, |s| (s.bounds, s.content_mask.bounds)))
+            .chain(shown(&scene.subpixel_sprites, |s| (s.bounds, s.content_mask.bounds)))
+            .chain(shown(&scene.polychrome_sprites, |s| (s.bounds, s.content_mask.bounds)))
+            .chain(shown(&scene.surfaces, |s| (s.bounds, s.content_mask.bounds)))
+            .chain(scene.filter_boundaries.iter().map(|f| {
+                let mut f = f.clone();
+                f.order = 0;
+                format!("{f:?}")
+            }))
+            .collect();
+        all.sort();
+        all
+    }
+
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
@@ -3507,6 +3562,7 @@ impl Window {
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
+        self.asks(Question::Input);
         self.last_input_modality == InputModality::Keyboard
     }
 
@@ -3516,11 +3572,12 @@ impl Window {
     pub fn note_keyboard_input(&mut self) {
         if self.last_input_modality != InputModality::Keyboard {
             self.last_input_modality = InputModality::Keyboard;
-            self.refresh();
+            self.input_kind_changed();
         }
     }
 
     pub(crate) fn last_input_was_touch(&self) -> bool {
+        self.asks(Question::Input);
         self.last_input_modality == InputModality::Touch
     }
 
@@ -3690,7 +3747,7 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
-            self.refresh();
+            self.focus_moved(focus_before_listeners);
         }
         self.needs_present.set(true);
         self.platform_window.painted();
@@ -6317,7 +6374,7 @@ impl Window {
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _: &App) {
         self.invalidator.debug_assert_prepaint();
-        if focus_handle.is_focused(self) {
+        if focus_handle.id.holds_focus(self) {
             self.next_frame.focus = Some(focus_handle.id);
         }
         self.next_frame.dispatch_tree.set_focus_id(focus_handle.id);
@@ -6346,7 +6403,11 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.rendered_entity_stack.push(id);
+        let drag = self.asked_views.drag.replace(false);
         let result = f(self);
+        if self.asked_views.drag.replace(drag) {
+            self.asks(Question::Drag);
+        }
         self.rendered_entity_stack.pop();
         result
     }
@@ -6617,7 +6678,7 @@ impl Window {
             _ => self.last_input_modality,
         };
         if self.last_input_modality != old_modality {
-            self.refresh();
+            self.input_kind_changed();
         }
 
         // Handlers may set this to false by calling `stop_propagation`.
@@ -7035,9 +7096,9 @@ impl Window {
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
-                // If this was a mouse move event, redraw the window so that the
-                // active drag can follow the mouse cursor.
-                self.refresh();
+                // The dragged view follows the pointer; it is drawn with the
+                // window, over the views.
+                self.drag_moved();
             } else if event.is::<MouseUpEvent>() {
                 // If this was a mouse up event, cancel the active drag and redraw
                 // the window.
@@ -7414,6 +7475,7 @@ impl Window {
     }
 
     fn focus_node_id_in_rendered_frame(&self, focus_id: Option<FocusId>) -> DispatchNodeId {
+        self.asks(Question::Focus);
         focus_id
             .and_then(|focus_id| {
                 self.rendered_frame

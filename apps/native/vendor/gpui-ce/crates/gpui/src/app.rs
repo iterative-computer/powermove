@@ -731,6 +731,8 @@ pub struct App {
 
     pub(crate) actions: Rc<ActionRegistry>,
     pub(crate) active_drag: Option<AnyDrag>,
+    /// Powermove P-ASKED: a drawing asked about the drag.
+    pub(crate) drag_asked: Rc<Cell<bool>>,
     platform_owned_drag: Option<PlatformOwnedDrag>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
@@ -866,6 +868,7 @@ impl App {
                 flushing_effects: false,
                 pending_updates: 0,
                 active_drag: None,
+                drag_asked: Default::default(),
                 platform_owned_drag: None,
                 background_executor,
                 foreground_executor,
@@ -2615,11 +2618,13 @@ impl App {
 
     /// Is there currently something being dragged?
     pub fn has_active_drag(&self) -> bool {
+        self.drag_asked.set(true);
         self.active_drag.is_some()
     }
 
     /// Returns a reference to the current drag payload.
     pub fn active_drag(&self) -> Option<&AnyDrag> {
+        self.drag_asked.set(true);
         self.active_drag.as_ref()
     }
 

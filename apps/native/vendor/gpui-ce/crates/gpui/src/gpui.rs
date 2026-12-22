@@ -11,6 +11,7 @@ mod animated;
 mod app;
 
 mod arena;
+mod asked;
 mod asset_cache;
 mod assets;
 mod bounds_tree;
