@@ -9080,7 +9080,9 @@ impl SurfaceView {
         let tokens = &self.table.tokens;
         let minimum = tokens.agent_panel_minimum_height();
         if self.prepared.semantics.contains_key("agent-composer") {
-            minimum.max(self.agent_composer_height.get() + tokens.metrics.header + tokens.metrics.text_padding)
+            // Docked, the thread's row stands under the dock's tab row.
+            let row = if self.has_header() { 0. } else { tokens.metrics.control };
+            minimum.max(self.agent_composer_height.get() + tokens.metrics.header + row + tokens.metrics.text_padding)
         } else {
             minimum
         }
