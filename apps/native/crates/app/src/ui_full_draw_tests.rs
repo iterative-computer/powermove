@@ -17,12 +17,7 @@ fn compare(ws: &mut Workspace, step: &str, wrong: &mut Vec<String>) {
     }
     // Fades and springs run to their end: one still moving differs between
     // any two draws.
-    let until = Instant::now() + Duration::from_secs(30);
-    while ws.vcx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
-        ws.vcx.run_until_parked();
-        assert!(Instant::now() < until, "{step}: something never comes to rest");
-        std::thread::sleep(Duration::from_millis(4));
-    }
+    comes_to_rest(ws, step);
     let shown = ws.vcx.update(|window, _| window.painted_primitives());
     ws.vcx.update(|window, _| window.refresh());
     ws.vcx.run_until_parked();
@@ -38,6 +33,33 @@ fn compare(ws: &mut Workspace, step: &str, wrong: &mut Vec<String>) {
             shown.len(),
             full.len()
         ));
+    }
+}
+
+/// Delivers frames until the window asks for no more. An animation ends after
+/// so much time and a slow machine draws fewer frames of it, so only many
+/// frames over a long time mean a view that keeps asking. Time alone does not:
+/// a run stopped for a minute (another lane's quiet timing) came back past
+/// any limit in seconds.
+fn comes_to_rest(ws: &mut Workspace, step: &str) {
+    let start = Instant::now();
+    let mut frames = 0;
+    let mut asked = std::collections::BTreeMap::new();
+    loop {
+        for at in ws.vcx.update(|window, _| window.next_frame_askers()) {
+            *asked.entry((at.file(), at.line())).or_insert(0) += 1;
+        }
+        if ws.vcx.update(|window, cx| window.simulate_next_frame(cx)) == 0 {
+            return;
+        }
+        ws.vcx.run_until_parked();
+        frames += 1;
+        assert!(
+            frames < 1000 || start.elapsed() < Duration::from_secs(30),
+            "{step}: something never comes to rest, {frames} frames in {:?}, asked for by {asked:#?}",
+            start.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(4));
     }
 }
 
