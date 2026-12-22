@@ -867,6 +867,23 @@ pub fn spec_for(registry: &Registry) -> Value {
 pub fn spec() -> Value {
     spec_for(&registry(&StateSnapshot::seeded(), None))
 }
+/// What `tools/list` shows an agent: `run_script`, typed against `registry`,
+/// and the few tools a script can't replace. Every other tool stays callable
+/// by name for clients that already use it.
+pub fn listing_for(registry: &Registry) -> Value {
+    let mut tools = vec![spec_for(registry)];
+    tools.extend(
+        catalog::served_tools()
+            .into_iter()
+            .filter(|t| AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))),
+    );
+    json!(tools)
+}
+/// The listing before a host is attached (built-in registry only). Clients
+/// keep the first list they get, so it has the tools a session lists.
+pub fn listing() -> Value {
+    listing_for(&registry(&StateSnapshot::seeded(), None))
+}
 pub const DEFAULT_SECONDS: u64 = 300;
 pub const MAX_SECONDS: u64 = 1800;
 

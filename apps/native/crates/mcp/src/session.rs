@@ -473,15 +473,9 @@ impl McpSession {
     pub fn take_rolled_back(&mut self) -> bool {
         std::mem::take(&mut self.rolled_back)
     }
-    /// What an agent sees: `run_script` (typed against this session's live
-    /// registry) and the few tools a script can't replace. Every other tool
-    /// stays callable by name for clients that already use it.
+    /// What an agent sees, typed against this session's live registry.
     pub fn tools(&self) -> Value {
-        let mut tools = vec![crate::script::spec_for(&self.script_registry())];
-        tools.extend(catalog::served_tools().into_iter().filter(|t| {
-            crate::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))
-        }));
-        json!(tools)
+        crate::script::listing_for(&self.script_registry())
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
         if let Some(active) = &mut self.active {
