@@ -85,7 +85,6 @@ pub(crate) fn blur_layer<'d>(
     let fps = level_fps(scope.comp);
     let sample_alpha = alpha / f64::from(n);
     let outer_center = b.video_center;
-    let outer_blur_precomps = std::mem::take(&mut b.blur_precomps);
     b.video_center = Some(outer_center.unwrap_or(time));
     let mut draws = Vec::with_capacity(n as usize);
     let mut result = Ok(());
@@ -113,7 +112,6 @@ pub(crate) fn blur_layer<'d>(
         }
     }
     b.video_center = outer_center;
-    b.blur_precomps = outer_blur_precomps;
     b.studio_shutters = outer_shutters;
     result?;
     if draws.is_empty() {
@@ -164,7 +162,6 @@ pub(crate) fn blur_group<'d>(
     let fps = level_fps(scope.comp);
     let outer_blur = b.blur.take();
     let outer_center = b.video_center;
-    let outer_blur_precomps = std::mem::take(&mut b.blur_precomps);
     b.video_center = Some(outer_center.unwrap_or(time));
     let mut draws = Vec::with_capacity(n as usize);
     for s in 0..n {
@@ -181,7 +178,6 @@ pub(crate) fn blur_group<'d>(
         });
     }
     b.video_center = outer_center;
-    b.blur_precomps = outer_blur_precomps;
     b.studio_shutters = outer_shutters;
     b.blur = outer_blur;
     Draw {

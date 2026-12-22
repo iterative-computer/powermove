@@ -754,9 +754,8 @@ fn upcoming_precomp_scale(
     let lh = dim("h", ch);
     let base_x = scale.0 * (lw / if cw.is_finite() && cw > 0. { cw } else { lw });
     let base_y = scale.1 * (lh / if ch.is_finite() && ch > 0. { ch } else { lh });
-    let continuous = truthy(member(Some(layer), "collapse"))
-        || truthy(member(Some(layer), "continuous"))
-        || truthy(member(data, "continuous"));
+    let continuous = crate::sampling::is_level2(layer)
+        || truthy(member(Some(layer), "continuousRaster"));
     if !continuous {
         return (base_x.clamp(0.05, 4.), base_y.clamp(0.05, 4.));
     }
@@ -822,6 +821,12 @@ fn upcoming_edge(
         dimension("w", "scale.x", parent_sx)?,
         dimension("h", "scale.y", parent_sy)?,
     );
+    // A perspective or an expression can need more pixels than this guess; a
+    // still small enough to decode ahead whole needs no guess.
+    let native = |key| to_number(member(Some(record), key));
+    if uncertain && native("w") * native("h") * 4. <= crate::media::stills::MAX_READY_BYTES as f64 {
+        return None;
+    }
     let margin = if uncertain { 1.5 } else { 1. };
     crate::exec::source_edge(
         &[w * density * margin, 0., 0., h * density * margin, 0., 0.],
@@ -1170,9 +1175,9 @@ mod upcoming_tests {
                 {"id":"pc","type":"precomp","on":true,"from":0,"dur":2,"d":{"comp":"child","w":1080,"h":1920}}
             ],
             "comps":{"child":{"w":1080,"h":1920,"layers":[
-                {"id":"rig","type":"null","on":true,"from":0,"dur":2,"p":{"scale.x":{"v":50},"scale.y":{"v":50}}},
+                {"id":"rig","type":"null","on":true,"from":0,"dur":2,"p":{"scale.x":{"v":50,"kf":[]},"scale.y":{"v":50,"kf":[]}}},
                 {"id":"ui","type":"image","on":true,"from":0,"dur":2,"parent":"rig","is3D":true,
-                    "d":{"asset":"shell","w":1500,"h":1040},"p":{"scale.x":{"v":100},"scale.y":{"v":100}}}
+                    "d":{"asset":"shell","w":1500,"h":1040},"p":{"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]}}}
             ]}},
             "assets":{"shell":{"w":6000,"h":4160,"format":"png"}}
         });
@@ -1201,6 +1206,58 @@ mod upcoming_tests {
             edge <= 2048,
             "preview edge {edge} should stay well below native 6000px"
         );
+    }
+
+    /// The edges asked for stills in a precomp whose layer is `precomp`.
+    fn nested_edge(precomp: serde_json::Value, still: serde_json::Value) -> Option<u32> {
+        let mut project = json!({
+            "id":"root","w":1000,"h":1000,"layers":[
+                {"id":"pc","type":"precomp","on":true,"from":0,"dur":2,"d":{"comp":"child","w":1000,"h":1000}}
+            ],
+            "comps":{"child":{"w":1000,"h":1000,"layers":[
+                {"id":"ui","type":"image","on":true,"from":0,"dur":2,"d":{"asset":"shell","w":1000,"h":1000}}
+            ]}},
+            "assets":{"shell":{"w":8000,"h":8000,"format":"png"}}
+        });
+        let merge = |into: &mut serde_json::Value, from: serde_json::Value| {
+            for (key, value) in from.as_object().unwrap() {
+                into[key] = value.clone();
+            }
+        };
+        merge(&mut project["layers"][0], precomp);
+        if let Some(size) = still.get("native") {
+            project["assets"]["shell"] = json!({"w":size,"h":size,"format":"png"});
+        }
+        merge(&mut project["comps"]["child"]["layers"][0], still);
+        let doc = Document::new(Some(pm_model::json::parse(&project.to_string()).unwrap()), 1);
+        let comp = Comp::resolve(&doc, "root").unwrap();
+        let mut edge = None;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        visit_upcoming(&comp, 0.5, (1., 1.), 0, until, &mut |c, layer, kind, seconds, scale| {
+            if kind == "image" {
+                let record = c.root().get("assets").unwrap().get("shell").unwrap();
+                edge = Some(upcoming_edge(c, layer, record, seconds, scale));
+            }
+        });
+        edge.expect("the nested still is visited")
+    }
+
+    /// A continuously rasterized precomp draws at its own density, so what it
+    /// holds is asked for at that density; one that is not keeps its target.
+    #[test]
+    fn stills_in_a_scaled_up_precomp_are_asked_at_the_density_it_draws() {
+        let p = json!({"scale.x":{"v":300,"kf":[]},"scale.y":{"v":300,"kf":[]}});
+        assert_eq!(nested_edge(json!({"p":p}), json!({})), Some(1024));
+        assert_eq!(nested_edge(json!({"p":p,"compat":2}), json!({})), Some(4096));
+        assert_eq!(nested_edge(json!({"p":p,"continuousRaster":true}), json!({})), Some(4096));
+    }
+
+    /// The size of a still in 3D is a guess. One small enough to be decoded
+    /// ahead whole is, so the guess cannot leave the frame to decode it again.
+    #[test]
+    fn a_small_still_of_unknown_size_is_decoded_ahead_whole() {
+        assert_eq!(nested_edge(json!({}), json!({"is3D":true,"native":2000})), None);
+        assert_eq!(nested_edge(json!({}), json!({"is3D":true})), Some(2048));
     }
 
     #[test]

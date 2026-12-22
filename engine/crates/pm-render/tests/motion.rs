@@ -822,53 +822,108 @@ fn stationary_blurred_layer_skips_accumulation_with_exact_parity() {
     assert_eq!(blurred, sharp, "stationary blurred layer must match sharp render");
 }
 
-#[test]
-fn playback_blurred_precomp_reuses_center_time_comp_across_shutter_samples() {
-    let mut inner = layer(
-        "i",
-        "solid",
-        json!({ "color": "#FF6B1A", "w": 100.0, "h": 100.0 }),
-        10.0,
-        10.0,
-        4.0,
-    );
-    set(
-        &mut inner,
-        "rotation",
-        keys(json!(0), &[(0.0, json!(0)), (2.0, json!(180))]),
-    );
-    let mut pc = layer(
-        "pc",
-        "precomp",
-        json!({ "comp": "K", "w": 200, "h": 160 }),
-        0.0,
-        0.0,
-        4.0,
-    );
-    set(
-        &mut pc,
-        "position.x",
-        keys(json!(0), &[(0.0, json!(0)), (2.0, json!(200))]),
-    );
+/// A precomp layer sliding under motion blur, showing composition `comp`.
+fn sliding(id: &str, comp: &str, x: f64) -> serde_json::Value {
+    let mut pc = layer(id, "precomp", json!({ "comp": comp, "w": 200, "h": 160 }), 0.0, 0.0, 4.0);
+    set(&mut pc, "position.x", keys(json!(x), &[(0.0, json!(x)), (2.0, json!(x + 200.0))]));
     pc["mblur"] = json!(true);
-    let mut doc = project(400, 200, 60.0, no_fill(), vec![pc]);
-    composition(&mut doc, "K", 200, 160, 60.0, vec![inner]);
+    pc
+}
+
+fn spinning() -> serde_json::Value {
+    let solid = json!({ "color": "#FF6B1A", "w": 100.0, "h": 100.0 });
+    let mut inner = layer("i", "solid", solid, 50.0, 30.0, 4.0);
+    set(&mut inner, "rotation", keys(json!(0), &[(0.0, json!(0)), (2.0, json!(720))]));
+    inner
+}
+
+fn playing(size: Size) -> RenderRequest {
+    let mut playing = RenderRequest::sized(size, Precision::Float16);
+    playing.motion_blur = MotionBlur::Kind(MotionBlurKind::PreviewPlaying);
+    playing.read_ahead = true;
+    playing
+}
+
+/// Playback takes fewer samples than a paused frame, and nothing else: what
+/// moves inside a blurred precomp blurs while it plays too.
+#[test]
+fn a_playing_blurred_precomp_is_the_paused_picture_with_playback_samples() {
+    let mut doc = project(400, 200, 30.0, no_fill(), vec![sliding("pc", "K", 0.0)]);
+    composition(&mut doc, "K", 200, 160, 30.0, vec![spinning()]);
     let doc = load(&doc);
-
     let mut renderer = Renderer::headless().unwrap();
-    let mut playback = RenderRequest::sized(Size::new(400, 200), Precision::Float16);
-    playback.motion_blur = MotionBlur::Kind(MotionBlurKind::PreviewPlaying);
-    playback.read_ahead = true;
-    let blurred = render(&mut renderer, &doc, 0.5, &playback);
+    let size = Size::new(400, 200);
+    let mut paused = RenderRequest::sized(size, Precision::Float16);
+    paused.motion_blur = MotionBlur::Samples(6);
+    let paused = render(&mut renderer, &doc, 0.5, &paused);
+    let playing = render(&mut renderer, &doc, 0.5, &playing(size));
+    let off = paused.iter().zip(&playing).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(off < 1.0 / 255.0, "largest difference {off}");
+}
 
-    let mut sharp_req = playback.clone();
-    sharp_req.motion_blur = MotionBlur::Off;
-    let sharp = render(&mut renderer, &doc, 0.5, &sharp_req);
+/// Two instances of one composition at different source times each show
+/// their own frame of what is nested inside it.
+#[test]
+fn playing_retimed_instances_in_a_blurred_precomp_keep_their_own_frames() {
+    let scene = |ids: &[&str]| {
+        let instances = [("early", 0.0, 0.0), ("late", 200.0, -1.0)]
+            .into_iter()
+            .filter(|(id, ..)| ids.contains(id))
+            .map(|(id, x, from)| {
+                let shown = json!({ "comp": "K", "w": 200, "h": 160 });
+                let mut l = layer(id, "precomp", shown, x, 0.0, 6.0);
+                l["from"] = json!(from);
+                l
+            })
+            .collect();
+        let mut pc = layer("pc", "precomp", json!({ "comp": "M", "w": 400, "h": 200 }), 0.0, 0.0, 4.0);
+        pc["mblur"] = json!(true);
+        let mut doc = project(400, 200, 30.0, no_fill(), vec![pc]);
+        composition(&mut doc, "M", 400, 200, 30.0, instances);
+        let nested = layer("n", "precomp", json!({ "comp": "J", "w": 200, "h": 160 }), 0.0, 0.0, 6.0);
+        composition(&mut doc, "K", 200, 160, 30.0, vec![nested]);
+        let mut inner = spinning();
+        set(&mut inner, "rotation", keys(json!(0), &[(0.0, json!(0)), (4.0, json!(180))]));
+        composition(&mut doc, "J", 200, 160, 30.0, vec![inner]);
+        load(&doc)
+    };
+    let mut renderer = Renderer::headless().unwrap();
+    let request = playing(Size::new(400, 200));
+    let both = render(&mut renderer, &scene(&["early", "late"]), 0.5, &request);
+    for (id, half) in [("early", 0..200), ("late", 200..400)] {
+        let alone = render(&mut renderer, &scene(&[id]), 0.5, &request);
+        assert!(alone.iter().any(|v| *v > 0.5), "{id} draws");
+        for y in 0..200 {
+            for x in half.clone() {
+                let i = (y * 400 + x) * 4;
+                assert_eq!(both[i..i + 4], alone[i..i + 4], "{id}: pixel {x},{y}");
+            }
+        }
+    }
+}
 
-    // Outer transform must still blur across shutter samples while reusing
-    // the center-time precomp target within the pool budget.
-    assert_ne!(blurred, sharp, "playback precomp should retain outer motion blur");
-    let sample = 200 * 160 * 8;
-    let frame = 400 * 200 * 8;
-    assert!(renderer.pooled_bytes() <= (2 * frame + 2 * sample) as u64);
+/// A composition drawn twice in every sample is shared within the sample; its
+/// target is not kept through the samples that draw other pictures.
+#[test]
+fn blurred_twins_hold_one_sample_at_a_time() {
+    let mut group = layer("g", "group", json!({}), 0.0, 0.0, 4.0);
+    group["mblur"] = json!(true);
+    let mut layers = vec![group];
+    for (id, x) in [("a", 0.0), ("b", 200.0)] {
+        let mut l = sliding(id, "K", x);
+        l["mblur"] = json!(false);
+        l["group"] = json!("g");
+        layers.push(l);
+    }
+    let mut doc = project(400, 200, 30.0, no_fill(), layers);
+    composition(&mut doc, "K", 200, 160, 30.0, vec![spinning()]);
+    let doc = load(&doc);
+    let targets = |samples| {
+        let mut renderer = Renderer::headless().unwrap();
+        let mut request = RenderRequest::sized(Size::new(400, 200), Precision::Float16);
+        request.motion_blur = MotionBlur::Samples(samples);
+        let _ = render(&mut renderer, &doc, 0.5, &request);
+        renderer.target_pool_created()
+    };
+    assert_eq!(targets(4), targets(24));
 }

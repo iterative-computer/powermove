@@ -269,8 +269,8 @@ pub(crate) struct Exec<'a> {
     /// Targets of the first of such compositions this frame rendered
     /// (`resolve_content`): a composition drawn twice with the same plan (a
     /// precomp used by two layers at one time) samples one target. An entry
-    /// lives as long as its target is in `taken` (a motion-blur sample gives
-    /// its targets back early and drops its entries).
+    /// lives as long as its target is in `taken`, or until the last
+    /// motion-blur sample drawing it ([`Exec::render_accumulation`]).
     pub comps: Vec<RenderedComp>,
     pub groups: Option<&'a mut crate::frame_prefix::GroupCache>,
 }
@@ -286,46 +286,51 @@ pub(crate) struct RenderedComp {
     view: wgpu::TextureView,
 }
 
+/// Calls `visit` with every nested composition (not group passes) `draws`
+/// render, in drawing order; the compositions inside one follow when `visit`
+/// answers true.
+fn nested_comps<'p>(draws: &'p [Draw], visit: &mut impl FnMut(&'p CompPlan) -> bool) {
+    fn content<'p>(c: &'p Content, visit: &mut impl FnMut(&'p CompPlan) -> bool) {
+        match c {
+            Content::Placed(p) => content(&p.content, visit),
+            Content::Texture {
+                source: Source::Comp(child),
+                ..
+            } => {
+                if child.group || visit(child) {
+                    nested_comps(&child.draws, visit);
+                }
+            }
+            Content::Texture {
+                source: Source::Accumulate(child),
+                ..
+            } => nested_comps(&child.draws, visit),
+            _ => {}
+        }
+    }
+    for d in draws {
+        content(&d.content, visit);
+    }
+}
+
 /// The nested compositions (not group passes) of `plan` whose plans equal an
 /// earlier one's: (its address, the earlier one's). The addresses are
 /// identities within the plan, which outlives the frame's `Exec`; they are
 /// never read through.
 pub(crate) fn comp_twins(plan: &CompPlan) -> Vec<(usize, usize)> {
-    fn content<'p>(c: &'p Content, out: &mut Vec<&'p CompPlan>) {
-        match c {
-            Content::Placed(p) => content(&p.content, out),
-            Content::Texture {
-                source: Source::Comp(child),
-                ..
-            } => {
-                if !child.group {
-                    out.push(child);
-                }
-                walk(child, out);
-            }
-            Content::Texture {
-                source: Source::Accumulate(child),
-                ..
-            } => walk(child, out),
-            _ => {}
-        }
-    }
-    fn walk<'p>(plan: &'p CompPlan, out: &mut Vec<&'p CompPlan>) {
-        for d in &plan.draws {
-            content(&d.content, out);
-        }
-    }
     let mut comps = Vec::new();
-    walk(plan, &mut comps);
+    nested_comps(&plan.draws, &mut |comp| {
+        comps.push(comp);
+        true
+    });
     let mut twins = Vec::new();
     for (j, later) in comps.iter().enumerate() {
         if let Some(first) = comps[..j].iter().find(|first| {
-            std::ptr::eq(**first, *later)
-                || (first.width == later.width
-                    && first.height == later.height
-                    && first.draws.len() == later.draws.len()
-                    && first.composition == later.composition
-                    && ***first == **later)
+            first.width == later.width
+                && first.height == later.height
+                && first.draws.len() == later.draws.len()
+                && first.composition == later.composition
+                && ***first == **later
         }) {
             twins.push((plan_address(later), plan_address(first)));
         }
@@ -1111,7 +1116,8 @@ impl Exec<'_> {
     /// (`drawSample(true)`: `ONE, ONE`) into a cleared target, one pass per
     /// sample: each sample's sources (nested compositions, group passes)
     /// go back to the pool once its pass is recorded, so a blurred precomp
-    /// holds one sample's targets at a time, as today's `free(sample)`.
+    /// holds one sample's targets at a time, as today's `free(sample)`. Only
+    /// a composition that a later sample draws unchanged stays until then.
     pub fn render_accumulation(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1131,11 +1137,25 @@ impl Exec<'_> {
             );
             return;
         }
-        let acc_comps = self.comps.len();
-        let mut shared_targets = Vec::new();
+        // The last sample drawing each shared composition again.
+        let mut last_use = std::collections::HashMap::new();
+        if !self.twins.is_empty() {
+            for (i, draw) in plan.draws.iter().enumerate() {
+                nested_comps(std::slice::from_ref(draw), &mut |comp| {
+                    let address = plan_address(comp);
+                    let twin = self.twins.iter().find(|(later, _)| *later == address);
+                    if let Some((_, first)) = twin {
+                        last_use.insert(*first, i);
+                    }
+                    // A twin draws the first one's target, not its own layers.
+                    twin.is_none()
+                });
+            }
+        }
+        let outer_comps = self.comps.len();
+        let mut held: Vec<Target> = Vec::new();
         for (i, draw) in plan.draws.iter().enumerate() {
             let mark = self.taken.len();
-            let sample_comps = self.comps.len();
             self.render_draws(
                 encoder,
                 plan,
@@ -1145,33 +1165,31 @@ impl Exec<'_> {
                 PassBlend::Additive,
                 i == 0,
             );
-            let done: Vec<Target> = self.taken.drain(mark..).collect();
-            for t in done {
-                // Keep targets backing a shared twin composition alive until
-                // this accumulation completes so later shutter samples reuse
-                // the rendered texture instead of re-executing the precomp.
-                if self.comps[sample_comps..]
+            // A composition a later sample draws again keeps its target;
+            // the pool hands out all the others again, so they are no longer
+            // there to share.
+            let mut at = 0;
+            self.comps.retain(|c| {
+                at += 1;
+                at <= outer_comps || last_use.get(&c.first).is_some_and(|last| *last > i)
+            });
+            held.extend(self.taken.drain(mark..));
+            let (kept, done): (Vec<_>, Vec<_>) = held.drain(..).partition(|t| {
+                self.comps[outer_comps..]
                     .iter()
                     .any(|c| c.texture == t.texture)
-                {
-                    shared_targets.push(t);
-                } else if self.recycle {
-                    // Kept for the next sample past the free budget, which
-                    // would destroy a full-frame target as soon as it is given.
+            });
+            held = kept;
+            for t in done {
+                // Kept for the next sample past the free budget, which
+                // would destroy a full-frame target as soon as it is given.
+                if self.recycle {
                     self.pool.recycle(t);
                 } else {
                     self.pool.give(t);
                 }
             }
         }
-        for t in shared_targets {
-            if self.recycle {
-                self.pool.recycle(t);
-            } else {
-                self.pool.give(t);
-            }
-        }
-        self.comps.truncate(acc_comps);
     }
 
     /// [`Self::render_comp`] of a plan without compositing nodes, with the

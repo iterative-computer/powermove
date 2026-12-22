@@ -317,10 +317,6 @@ pub struct Build<'r> {
     /// The composition time at which video sources select their frame
     /// inside motion-blur samples (the center time of their level).
     pub(crate) video_center: Option<f64>,
-    /// Center-time precomp quads reused across motion-blur samples during
-    /// interactive playback (`read_ahead && !final_output`), keyed by
-    /// `(layer_ptr, width, height, scale_bits)`.
-    pub(crate) blur_precomps: Vec<(usize, u32, u32, (u64, u64), Quad)>,
     pub(crate) studio_shutters: u32,
     /// The resampler of level 2 raster content.
     pub(crate) sampling: crate::sampling::Sampling,
@@ -596,7 +592,6 @@ pub(crate) fn build_reusing<'r>(
         text,
         blur: options.blur,
         video_center: None,
-        blur_precomps: Vec::new(),
         studio_shutters: 1,
         sampling: options.sampling,
         origin: options.origin.unwrap_or((0.0, 0.0)),
@@ -3216,32 +3211,7 @@ fn native_content_quad<'d>(
                 None
             };
 
-            let playback_blur_center = (b.read_ahead && !b.final_output)
-                .then_some(b.video_center)
-                .flatten();
-            let blur_cache_key = (playback_blur_center.is_some() && windowed_rect.is_none()).then(
-                || {
-                    (
-                        std::ptr::from_ref(layer) as usize,
-                        width,
-                        height,
-                        (scale.0.to_bits(), scale.1.to_bits()),
-                    )
-                },
-            );
-            if let Some(key) = blur_cache_key
-                && let Some((_, _, _, _, cached)) =
-                    b.blur_precomps.iter().find(|entry| {
-                        entry.0 == key.0
-                            && entry.1 == key.1
-                            && entry.2 == key.2
-                            && entry.3 == key.3
-                    })
-            {
-                return Ok(Some(cached.clone()));
-            }
-            let sample_time = playback_blur_center.unwrap_or(time);
-            let child_time = scope.source_time(layer, sample_time, Some(&mut b.retime))?;
+            let child_time = scope.source_time(layer, time, Some(&mut b.retime))?;
             let child_time = crate::retime::keep_frame_rate(layer, &sub, child_time);
             // The child's video frames follow the center time of this level
             // inside motion-blur samples.
@@ -3299,7 +3269,7 @@ fn native_content_quad<'d>(
                 let density = if is_source_raster {
                     scale
                 } else {
-                    crate::sampling::precomp_density(scope, layer, sample_time, scale, w, hh)?
+                    crate::sampling::precomp_density(scope, layer, time, scale, w, hh)?
                 };
                 (
                     js::max(2.0, js::round(w * js::max(scale.0, density.0))),
@@ -3359,19 +3329,14 @@ fn native_content_quad<'d>(
             b.origin = outer_origin;
             b.windowed = outer_windowed;
             b.video_center = outer_center;
-            let quad = Quad::Texture {
+            Ok(Some(Quad::Texture {
                 source: Source::Comp(Arc::new(inner)),
                 w,
                 h: hh,
                 ax: 0.0,
                 ay: 0.0,
                 uv: [0.0, 0.0, 1.0, 1.0],
-            };
-            if let Some(key) = blur_cache_key {
-                b.blur_precomps
-                    .push((key.0, key.1, key.2, key.3, quad.clone()));
-            }
-            Ok(Some(quad))
+            }))
         }
         "shader" => {
             let planned = crate::shader_layers::plan::shader_layer(

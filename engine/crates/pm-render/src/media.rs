@@ -38,7 +38,7 @@ use crate::pipelines::{Pipelines, SourceUniform, bytes_of};
 
 #[path = "media/prewarm.rs"]
 mod prewarm;
-mod stills;
+pub(crate) mod stills;
 pub(crate) use prewarm::PlannedVideoDraw;
 
 /// Why a media file cannot be drawn.
@@ -428,21 +428,35 @@ static STILL_FACTS: StampCache<Result<StillFacts, ProbeIssue>> = OnceLock::new()
 /// preview edge is requested: probes the header, decodes only the requested
 /// thumbnail via ImageIO, validates it with [`crate::stills::check`], and
 /// populates `STILL_FACTS` without decoding the full-resolution image first.
+/// A file that does not end as its format does (still being copied, or cut
+/// off) is left to the whole decode, which reports it.
 pub(super) fn try_preview_first(
     path: &Path,
     pool: &FramePool,
     ask: stills::StillAsk,
 ) -> Option<(pm_media::image::StillImage, u32)> {
     use pm_media::image::{ImageFormat, icc::IccClass};
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
 
     let edge = ask.edge?;
     if ask.interpreted || ask.rendition != pm_media::image::Rendition::default() {
         return None;
     }
     let mut head = [0u8; 29];
-    let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(&mut head).ok()?;
     let format = pm_media::image::sniff(&head[..n]);
+    let ending: &[u8] = match format {
+        ImageFormat::Png => b"IEND\xAE\x42\x60\x82",
+        ImageFormat::Jpeg => b"\xFF\xD9",
+        _ => return None,
+    };
+    let mut tail = vec![0u8; ending.len()];
+    file.seek(SeekFrom::End(-(ending.len() as i64))).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    if tail != ending {
+        return None;
+    }
     match format {
         ImageFormat::Png => {
             if n < 29 || &head[12..16] != b"IHDR" || head[24] > 8 {
@@ -459,7 +473,13 @@ pub(super) fn try_preview_first(
                 return None;
             }
         }
-        ImageFormat::Jpeg => {}
+        ImageFormat::Jpeg => {
+            // Deep and CMYK JPEGs keep their native reader; ImageIO reports
+            // the depth it decodes them to.
+            if !matches!(pm_media::image::jpeg::samples(path), Ok((8, 1 | 3))) {
+                return None;
+            }
+        }
         _ => return None,
     }
     let (native_w, native_h, depth) = pm_media::image::imageio::preview_probe(path)?;

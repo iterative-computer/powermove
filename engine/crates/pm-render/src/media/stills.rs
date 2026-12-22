@@ -692,6 +692,74 @@ mod tests {
             .collect()
     }
 
+    /// A still first seen as a preview is described exactly as its whole
+    /// decode describes it: a later exact frame or export reads those facts.
+    #[test]
+    fn a_preview_first_still_keeps_the_facts_of_its_whole_decode() {
+        let dir = std::env::temp_dir().join(format!("pm-preview-facts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        let kinds = [
+            ("rgba", png::ColorType::Rgba, 4),
+            ("rgb", png::ColorType::Rgb, 3),
+            ("gray", png::ColorType::Grayscale, 1),
+            ("gray-alpha", png::ColorType::GrayscaleAlpha, 2),
+            ("palette", png::ColorType::Indexed, 1),
+        ];
+        for (name, color, channels) in kinds {
+            for srgb in [false, true] {
+                let path = dir.join(format!("{name}-{srgb}.png"));
+                let file = std::fs::File::create(&path).unwrap();
+                let mut encoder = png::Encoder::new(file, 300, 200);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                if color == png::ColorType::Indexed {
+                    encoder.set_palette(vec![10u8; 768]);
+                }
+                if srgb {
+                    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+                }
+                let pixels: Vec<u8> = (0..300 * 200 * channels).map(|i| (i % 251) as u8).collect();
+                encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+                paths.push(path);
+            }
+        }
+        for root in ["tests/fixtures/stills2", "tests/fixtures/video"] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(root);
+            paths.extend(std::fs::read_dir(root).unwrap().flatten().map(|f| f.path()).filter(|p| {
+                p.extension().is_some_and(|e| e == "png" || e == "jpg")
+            }));
+        }
+        // A copy in progress is unreadable, not a partial picture.
+        let jpeg = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stills2/arithmetic8.jpg");
+        for cut in [dir.join("rgba-true.png"), dir.join("rgb-false.png"), jpeg.into()] {
+            let whole = std::fs::read(&cut).unwrap();
+            let path = dir.join(format!("cut-{}", cut.file_name().unwrap().to_string_lossy()));
+            std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+            paths.push(path);
+        }
+        // What the renderer asks of a still's facts.
+        let used = |path: &Path| {
+            let facts = crate::media::still_facts(path).ok()?;
+            let reading = crate::media::probe_image(path).is_ok();
+            Some((facts.previewed(false), facts.deep, facts.color.gain_map, facts.size, reading))
+        };
+        let mut quick = 0;
+        for path in paths {
+            // A copy no other test has read: facts are kept per path.
+            let copy = dir.join(format!("copy-{}", path.file_name().unwrap().to_string_lossy()));
+            std::fs::copy(&path, &copy).unwrap();
+            let ask = StillAsk { edge: Some(4), ..StillAsk::default() };
+            if crate::media::try_preview_first(&copy, &FramePool::new(0), ask).is_none() {
+                continue;
+            }
+            quick += 1;
+            assert_eq!(used(&copy), used(&path), "{}", path.display());
+        }
+        assert!(quick >= 10, "{quick} stills took the preview path");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A still the worker decoded is the one a direct read gives; another
     /// stamp of the file is never answered.
     #[test]

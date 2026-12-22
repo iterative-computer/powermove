@@ -3132,6 +3132,58 @@ fn material_capture_deduplicates_same_frame_receivers_and_caches_static_fx() {
     );
 }
 
+/// An extension may replace a built-in effect. Its shader can read the time
+/// whatever its id says, so what it draws is captured again for every frame.
+#[test]
+fn material_capture_redraws_a_replaced_builtin_effect_every_frame() {
+    use pm_protocol::definitions::{DefinitionKind, DefinitionOrigin};
+    use pm_studio3d_engine::compositor::Source;
+    use studio::SceneSource;
+    let mut project = captured_project(json!({"layerId":"art"}));
+    let paint = project["comps"]["test"]["layers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|l| l["id"] == "paint")
+        .unwrap();
+    paint["fx"] = json!([{"id":"grad","type":"gradient","on":true,"p":{}}]);
+    let doc = project_document(&project);
+    let mut renderer = Renderer::headless().unwrap();
+    renderer.set_document_effects(&doc, &[]).unwrap();
+    let mut fork = renderer
+        .definitions()
+        .definitions
+        .into_iter()
+        .find(|d| d.kind == DefinitionKind::Effect && d.id.as_str() == "gradient")
+        .unwrap();
+    fork.origin = DefinitionOrigin::Fork;
+    let glsl = fork.glsl.as_mut().unwrap();
+    glsl.source = "#version 300 es\nprecision highp float;\nin vec2 v_st;\nuniform sampler2D u_tex;\nuniform float u_time;\nout vec4 o;\nvoid main(){ o = vec4(u_time, 0., 0., 1.) * texture(u_tex, v_st).a; }".into();
+    glsl.body_utf8_len = glsl.source.len() as u32;
+    glsl.body_utf16_len = glsl.source.len() as u32;
+    renderer.set_document_effects(&doc, &[fork]).unwrap();
+    let source = studio::DocumentSource::new(doc.clone(), Default::default())
+        .with_capture_definitions(renderer.definitions());
+    let mut red = |ticks| {
+        let request = studio::SceneRequest {
+            composition: "test".into(),
+            revision: doc.revision(),
+            ticks,
+            width: 64,
+            height: 64,
+        };
+        source
+            .prepare_materials(&mut renderer, &request, studio::Tier::QualityLive)
+            .unwrap();
+        let input = source.scene(&request).unwrap();
+        assert!(source.layer_failures(&request).unwrap().is_empty());
+        let pixels = &input.maps.as_ref().unwrap().layers[0];
+        pixels[pixels.len() / 2]
+    };
+    let second = pm_protocol::common::TICKS_PER_SECOND;
+    assert_ne!(red(second / 4), red(second * 3 / 4));
+}
+
 #[test]
 fn studio_view_cameras_select_named_layers_and_all_six_orthographic_axes() {
     use studio::{Axis, SceneSource, ViewCamera};

@@ -152,6 +152,33 @@ fn header(h: &Handle, bytes: &[u8]) -> Result<JpegInfo> {
     })
 }
 
+/// The sample precision and the number of components of the JPEG at `path`,
+/// from its frame header.
+pub fn samples(path: &Path) -> Result<(u8, u8)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut at = 2u64;
+    loop {
+        file.seek(SeekFrom::Start(at))?;
+        let mut segment = [0u8; 10];
+        file.read_exact(&mut segment)?;
+        if segment[0] != 0xFF {
+            return Err(MediaError::invalid("JPEG marker"));
+        }
+        match segment[1] {
+            // Fill bytes before a marker, and markers without a length.
+            0xFF => at += 1,
+            0x01 | 0xD0..=0xD8 => at += 2,
+            // Every SOF marker; DHT, JPG and DAC share its range.
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                return Ok((segment[4], segment[9]));
+            }
+            0xD9 | 0xDA => return Err(MediaError::invalid("JPEG without a frame header")),
+            _ => at += 2 + u64::from(u16::from_be_bytes([segment[2], segment[3]])),
+        }
+    }
+}
+
 /// Whether libjpeg-turbo decodes this JPEG's colors here (CMYK and YCCK
 /// with a CMYK profile go to ImageIO, which converts them through it).
 pub fn handles(info: &JpegInfo) -> bool {
