@@ -2960,6 +2960,49 @@ fn a_timeline_strip_keeps_its_open_hand_cursor_after_a_click(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn staggering_layers_keeps_the_pressed_clip_selected(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let first = s.at(0, 1.);
+    let second = s.at(1, 2.);
+    let command = Modifiers {
+        platform: true,
+        ..Modifiers::none()
+    };
+    let stagger = Modifiers {
+        alt: true,
+        ..command
+    };
+    s.vcx.simulate_click(first, Modifiers::none());
+    s.idle(cx);
+    s.vcx.simulate_click(second, command);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l0", "l1"]);
+    let anchor = s.start_of("l0");
+    let before = s.start_of("l1");
+
+    s.vcx
+        .simulate_mouse_down(second, MouseButton::Left, stagger);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l0", "l1"]);
+    let to = second + point(px(60.), px(0.));
+    s.vcx.simulate_mouse_move(to, MouseButton::Left, stagger);
+    s.idle(cx);
+    s.vcx.simulate_mouse_up(to, MouseButton::Left, stagger);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l0", "l1"]);
+    assert_eq!(s.start_of("l0"), anchor);
+    assert!(s.start_of("l1") > before);
+
+    // Releasing before the drag threshold must also keep the group intact.
+    s.vcx.simulate_click(first, stagger);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l0", "l1"]);
+    s.vcx.simulate_click(first, command);
+    s.idle(cx);
+    assert_selected_strips(&s, &["l1"]);
+}
+
+#[gpui::test]
 fn dragging_a_clip_moves_it_through_the_kernel_and_undo_restores_it(cx: &mut TestAppContext) {
     let mut s = stage(cx, 3);
     let before = s.start_of("l1");

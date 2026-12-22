@@ -66,9 +66,9 @@ struct Recorder {
     /// The comments over the viewer, which the Comment tool writes in.
     comments: RefCell<Option<Entity<CommentsSurface>>>,
     seeks: RefCell<Vec<f64>>,
-    /// Where comments keep their files, and what each posted hands over.
+    /// Where comments keep their files.
     folder: RefCell<Option<std::path::PathBuf>>,
-    posted: RefCell<Vec<crate::comment_attach::Posted>>,
+    posted: Cell<usize>,
 }
 /// The canvas editor without AppKit: typing is an event, as from NSTextView.
 #[derive(Default)]
@@ -162,8 +162,8 @@ impl Host for Recording {
     fn comment_folder(&self, id: &str, _: &App) -> Option<std::path::PathBuf> {
         Some(self.0.folder.borrow().as_ref()?.join(id))
     }
-    fn comment_posted(&self, posted: crate::comment_attach::Posted, _: &mut App) {
-        self.0.posted.borrow_mut().push(posted);
+    fn comment_posted(&self, _: &mut App) {
+        self.0.posted.set(self.0.posted.get() + 1);
     }
     fn focus_canvas(&self, _: &mut gpui::Window, _: &mut App) {
         self.0.canvas_focuses.set(self.0.canvas_focuses.get() + 1);
@@ -5535,7 +5535,7 @@ fn folders(kept: &tempfile::TempDir) -> usize {
     std::fs::read_dir(kept.path()).unwrap().count()
 }
 #[gpui::test]
-fn a_dropped_comment_is_drawn_on_and_goes_to_the_agent_with_its_frame(cx: &mut TestAppContext) {
+fn a_drawn_comment_keeps_its_frame_and_files_on_the_thread(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let kept = drop_comment(&mut s, cx);
     // Nothing yet to say: nothing is written.
@@ -5567,10 +5567,48 @@ fn a_dropped_comment_is_drawn_on_and_goes_to_the_agent_with_its_frame(cx: &mut T
     assert_eq!(frame.dimensions(), (320, 180));
     let red = frame.get_pixel(70, 50).0;
     assert!(red[0] > 200 && red[2] < 120, "{red:?}");
-    let posted = s.recorder.posted.borrow();
-    assert_eq!(posted.len(), 1);
-    assert_eq!((posted[0].id.as_str(), posted[0].drawn, posted[0].files.len()), (thread.id.as_str(), true, 1));
+    assert_eq!(s.recorder.posted.get(), 1);
 }
+#[gpui::test]
+fn pasted_images_and_files_stay_with_the_comment(cx: &mut TestAppContext) {
+    use crate::platform::AttachmentPaste;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+    use objc2_foundation::{NSData, NSString};
+
+    let mut s = stage(cx);
+    let kept = drop_comment(&mut s, cx);
+    let tx = s.comments.update(&mut s.vcx, |c, cx| c.paste_queue(cx).unwrap());
+    let board = NSPasteboard::pasteboardWithName(&NSString::from_str("com.powermove.tests.paste.comment"));
+    board.clearContents();
+    let png = crate::comment_attach::encode_png(2, 2, &[255; 16]).unwrap();
+    board.setData_forType(Some(&NSData::with_bytes(&png)), unsafe { NSPasteboardTypePNG });
+    for _ in 0..2 {
+        tx.try_send(AttachmentPaste::Image {
+            board: board.name().to_string(),
+            change_count: board.changeCount(),
+        }).unwrap();
+    }
+    let notes = kept.path().join("notes.txt");
+    std::fs::write(&notes, "Notes").unwrap();
+    tx.try_send(AttachmentPaste::Files(vec![notes.clone()])).unwrap();
+    drop(tx);
+    s.vcx.run_until_parked();
+    board.clearContents();
+    std::fs::remove_file(notes).unwrap();
+    comment(&mut s, cx, "", 1);
+    let thread = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].clone());
+    assert_eq!(thread.messages[0].text, "See the attached files.");
+    let names: Vec<_> = thread.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Pasted image.png", "Pasted image 2.png", "notes.txt"]);
+    for file in &thread.files[..2] {
+        assert_eq!(file.mime, "image/png");
+        assert_eq!(std::fs::read(&file.path).unwrap(), png);
+    }
+    assert_eq!(std::fs::read_to_string(&thread.files[2].path).unwrap(), "Notes");
+    assert_eq!(folders(&kept), 1);
+    assert_eq!(s.recorder.posted.get(), 1);
+}
+
 /// Another composition opened while a comment is written: its card waits with
 /// the first one, and it is posted there.
 #[gpui::test]
@@ -5619,7 +5657,7 @@ fn a_comment_given_up_leaves_no_files(cx: &mut TestAppContext) {
     assert!(!s.comments.read_with(&s.vcx, |c, _| c.drafting()));
     assert_eq!(folders(&kept), 0);
     assert!(path.is_file(), "the person's own file stays");
-    assert!(s.recorder.posted.borrow().is_empty());
+    assert_eq!(s.recorder.posted.get(), 0);
 }
 /// The whole recording without a microphone or a window: a drawn camera and
 /// a silent voice.

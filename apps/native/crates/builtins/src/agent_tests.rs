@@ -1626,7 +1626,7 @@ fn reconfiguring_a_running_thread_restarts_it_and_cancel_stops_it() {
     panel.panels.close();
 }
 /// The composer's Comment: the panel asks the window for the viewer's
-/// Comment tool; what is posted there comes back through `agent_attach_for`.
+/// Comment tool.
 #[test]
 fn comment_asks_the_window_for_the_viewers_comment_tool() {
     let root = tempfile::tempdir().unwrap();

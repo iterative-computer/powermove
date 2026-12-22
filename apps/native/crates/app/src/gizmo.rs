@@ -340,8 +340,8 @@ pub trait Host: 'static {
     ) -> Option<async_channel::Receiver<Option<bool>>> {
         None
     }
-    /// A comment was added: it goes to the Agent's message.
-    fn comment_posted(&self, _: crate::comment_attach::Posted, _: &mut App) {}
+    /// The project saved a new comment.
+    fn comment_posted(&self, _: &mut App) {}
     /// Whether the viewer shows the 3D free view rather than the shot.
     fn free_view(&self, _: &App) -> bool {
         false

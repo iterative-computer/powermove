@@ -8,9 +8,10 @@
 //! (`comment_recording`). Threads are the document's
 //! (`pm_kernel::CommentCommand`), so they save, sync and undo with it, and
 //! agents read and resolve them through `pm.comments`.
-use crate::comment_attach::{self, Folder, PEN, PEN_WIDTH, Posted};
+use crate::comment_attach::{self, Folder, PEN, PEN_WIDTH};
 use crate::comment_recording::{self as film, Recorder, Shot, View};
 use crate::gizmo::{Host, Still, Tool, ViewFrame};
+use crate::platform::{AttachmentPaste, PastedMedia};
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};
 use pm_kernel::{
@@ -36,9 +37,8 @@ const PIN: f32 = 24.;
 const CARD: f32 = 280.;
 /// A composer grows to this many lines before it scrolls.
 const LINES: f32 = 8.;
-/// The files a comment carries beside its annotated frame: the Agent's
-/// message takes six attachments, the frame one of them.
-const FILES: usize = 5;
+/// Reserve a file slot for the annotated frame.
+const FILES: usize = pm_kernel::commands::comments::FILES_MAX - 1;
 /// The largest file a message takes.
 const LARGEST: u64 = 20 * 1024 * 1024;
 /// The most points a comment's drawing keeps (two numbers each).
@@ -279,20 +279,26 @@ fn file_symbol(file: &CommentFile) -> &'static str {
         _ => "doc",
     }
 }
-/// Copies `paths` into `folder`, each under a name of its own; at most
-/// `room` of them. Blocking.
-fn bring(paths: Vec<PathBuf>, folder: &Path, room: usize) -> Result<Vec<CommentFile>, String> {
-    if paths.len() > room {
+/// Copy files and pasted pictures into the draft's folder. Blocking.
+fn bring(media: PastedMedia, folder: &Path, room: usize) -> Result<Vec<CommentFile>, String> {
+    let count = match &media {
+        PastedMedia::Files(paths) => paths.len(),
+        PastedMedia::Image { .. } => 1,
+    };
+    if count > room {
         return Err(format!("A comment carries at most {FILES} files."));
     }
-    let mut files = vec![];
-    for from in paths {
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let save = |from: &Path, bytes: Option<&[u8]>| -> Result<CommentFile, String> {
         let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let unreadable = |e: std::io::Error| format!("“{name}” can’t be read: {e}");
-        if std::fs::metadata(&from).map_err(unreadable)?.len() > LARGEST {
+        let size = match bytes {
+            Some(data) => data.len() as u64,
+            None => std::fs::metadata(from).map_err(unreadable)?.len(),
+        };
+        if size > LARGEST {
             return Err(format!("“{name}” is larger than 20 MB, too large to attach."));
         }
-        std::fs::create_dir_all(folder).map_err(unreadable)?;
         let stem = from.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tail = from.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         // The annotated frame and the recording are written beside these.
@@ -303,15 +309,30 @@ fn bring(paths: Vec<PathBuf>, folder: &Path, room: usize) -> Result<Vec<CommentF
             .find(free)
             .unwrap_or_else(|| name.clone());
         let to = folder.join(&kept);
-        std::fs::copy(&from, &to).map_err(unreadable)?;
-        files.push(CommentFile {
+        match bytes {
+            Some(data) => std::fs::write(&to, data).map_err(|e| e.to_string())?,
+            None => {
+                std::fs::copy(from, &to).map_err(unreadable)?;
+            }
+        }
+        Ok(CommentFile {
             name: kept,
             mime: mime(&to).into(),
             path: to.to_string_lossy().into_owned(),
             note: None,
-        });
+        })
+    };
+    match media {
+        PastedMedia::Files(paths) => paths.iter().map(|path| save(path, None)).collect(),
+        PastedMedia::Image { data, png } => {
+            let bytes = if png {
+                data
+            } else {
+                crate::platform::tiff_to_png(&data).ok_or("The pasted image could not be converted.")?
+            };
+            Ok(vec![save(Path::new("Pasted image.png"), Some(&bytes))?])
+        }
     }
-    Ok(files)
 }
 
 /// A comment being written.
@@ -417,7 +438,7 @@ pub struct CommentsSurface {
     words: String,
     pressed: Option<Pressed>,
     film: Option<Film>,
-    /// The microphone is being asked for, or a recording written.
+    /// Waiting for a recording or an attachment to finish.
     busy: Option<&'static str>,
     asking: bool,
     reading: bool,
@@ -525,7 +546,7 @@ impl CommentsSurface {
     }
     #[cfg(test)]
     pub(crate) fn idle(&self) -> bool {
-        !self.reading
+        !self.reading && self.busy.is_none()
     }
     #[cfg(test)]
     pub fn opened(&self) -> Option<&str> {
@@ -890,26 +911,70 @@ impl CommentsSurface {
         })
         .detach();
     }
-    /// Copies `paths` beside the comment, so it keeps them wherever they go.
     pub(crate) fn attach(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(draft) = &self.draft else { return };
-        let Some(folder) = draft.folder.clone() else { return };
-        let (id, room) = (draft.id.clone(), FILES - draft.files.len().min(FILES));
-        let room = room.saturating_sub(usize::from(draft.take.is_some()));
+        if let Some(task) = self.attach_media(AttachmentPaste::Files(paths), cx) {
+            task.detach();
+        }
+    }
+
+    /// Keep pastes bound to this draft. Finish each copy before checking
+    /// the available slots and choosing file names for the next paste.
+    pub(crate) fn paste_queue(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<async_channel::Sender<AttachmentPaste>> {
+        let id = self.draft.as_ref()?.id.clone();
+        let (tx, rx) = async_channel::unbounded();
         cx.spawn(async move |this, cx| {
-            let into = folder.clone();
-            let brought = cx.background_executor().spawn(async move { bring(paths, &into.path, room) }).await;
+            while let Ok(media) = rx.recv().await {
+                let Ok(task) = this.update(cx, |s, cx| {
+                    if s.draft.as_ref()?.id != id {
+                        return None;
+                    }
+                    s.attach_media(media, cx)
+                }) else { break };
+                if let Some(task) = task {
+                    task.await;
+                }
+            }
+        })
+        .detach();
+        Some(tx)
+    }
+
+    fn attach_media(
+        &mut self,
+        source: AttachmentPaste,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        let draft = self.draft.as_ref()?;
+        if self.busy.is_some() || self.film.is_some() {
+            self.host.report("Wait for the current operation to finish before attaching files.".into(), cx);
+            return None;
+        }
+        let Some(folder) = draft.folder.clone() else {
+            self.host.report("This comment has no folder for attachments.".into(), cx);
+            return None;
+        };
+        let id = draft.id.clone();
+        let room = FILES.saturating_sub(draft.files.len() + usize::from(draft.take.is_some()));
+        self.busy = Some("Attaching…");
+        cx.notify();
+        Some(cx.spawn(async move |this, cx| {
+            let brought = cx
+                .background_executor()
+                .spawn(async move { bring(source.into_media()?, &folder.path, room) })
+                .await;
             let _ = this.update(cx, |s, cx| {
+                s.busy = None;
                 match (brought, s.draft.as_mut().filter(|d| d.id == id)) {
                     (Ok(files), Some(draft)) => draft.files.extend(files),
-                    (Err(error), _) => s.host.report(error, cx),
+                    (Err(error), Some(_)) => s.host.report(error, cx),
                     _ => {}
                 }
                 cx.notify();
             });
-            drop(folder);
-        })
-        .detach();
+        }))
     }
 
     /// Where `at` (window points) is on the picture, kept on it.
@@ -1017,20 +1082,10 @@ impl CommentsSurface {
                     } else {
                         (None, None)
                     };
-                    let still = frame_of(&draft, accent);
-                    let mut files = draft.files.clone();
-                    files.extend(draft.take.iter().map(|(file, _)| file.clone()));
-                    let posted = Posted {
-                        id: draft.id.clone(),
-                        time: draft.time,
-                        area: draft.area,
-                        text: text.clone(),
-                        still: still.clone(),
-                        drawn: !draft.ink.is_empty(),
-                        files: files.clone(),
-                        folder: draft.folder.clone(),
-                    };
-                    if let Some(still) = still.filter(|_| !draft.ink.is_empty()) {
+                    let still = if draft.ink.is_empty() { None } else { frame_of(&draft, accent) };
+                    let mut files = draft.files;
+                    files.extend(draft.take.map(|(file, _)| file));
+                    if let Some(still) = still {
                         files.insert(0, CommentFile {
                             name: FRAME.into(),
                             mime: "image/png".into(),
@@ -1038,6 +1093,7 @@ impl CommentsSurface {
                             note: None,
                         });
                     }
+                    let folder = if files.is_empty() { None } else { draft.folder };
                     let command = CommentCommand::Add(Box::new(NewComment {
                         id: draft.id,
                         message_id: pm_kernel::new_id("message"),
@@ -1052,7 +1108,7 @@ impl CommentsSurface {
                         ink: draft.ink,
                         files,
                     }));
-                    (command, Some(posted))
+                    (command, folder)
                 },
                 Some((kept, words)),
                 cx,
@@ -1090,12 +1146,11 @@ impl CommentsSurface {
         }
         self.write(move |_| (CommentCommand::Remove { id }, None), None, cx);
     }
-    /// One undo step, planned and written off the main thread. A comment
-    /// just added goes to the Agent's message; one that couldn't be comes
-    /// back with its words (`draft`).
+    /// Keep attachment files only after the project accepts the comment.
+    /// Restore the draft and its words on failure.
     fn write(
         &mut self,
-        plan: impl FnOnce(&Published) -> (CommentCommand, Option<Posted>) + Send + 'static,
+        plan: impl FnOnce(&Published) -> (CommentCommand, Option<Arc<Folder>>) + Send + 'static,
         draft: Option<(Draft, String)>,
         cx: &mut Context<Self>,
     ) {
@@ -1105,7 +1160,7 @@ impl CommentsSurface {
                 .background_executor()
                 .spawn(async move {
                     let published = kernel.published(&project).ok_or("No open project")?;
-                    let (command, posted) = plan(&published);
+                    let (command, folder) = plan(&published);
                     let call = Call::Transact {
                         label: Some(command.label()),
                         body: WriteBody::Commands(vec![command.into()]),
@@ -1119,20 +1174,18 @@ impl CommentsSurface {
                     match ack.reply {
                         Reply::Throw(error) => Err(error.to_string()),
                         _ => {
-                            if let Some(p) = posted.as_ref().filter(|p| p.drawn || !p.files.is_empty())
-                                && let Some(folder) = &p.folder
-                            {
+                            if let Some(folder) = folder {
                                 folder.keep();
                             }
-                            Ok::<Option<Posted>, String>(posted)
+                            Ok::<(), String>(())
                         }
                     }
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 match result {
-                    Ok(Some(posted)) => s.host.comment_posted(posted, cx),
-                    Ok(None) => {}
+                    Ok(()) if draft.is_some() => s.host.comment_posted(cx),
+                    Ok(()) => {}
                     Err(error) => {
                         if let Some((draft, words)) = draft.filter(|_| s.draft.is_none()) {
                             s.open = None;
@@ -1191,6 +1244,13 @@ impl CommentsSurface {
             field.set_placeholder(hint);
             field
         });
+        if new && let Some(tx) = self.paste_queue(cx) {
+            field.update(cx, |f, _| {
+                f.set_paste_handler(Rc::new(move || {
+                    crate::platform::comment_pasteboard().is_some_and(|media| tx.try_send(media).is_ok())
+                }));
+            });
+        }
         let events = cx.subscribe(&field, |s: &mut Self, _, event: &TextEvent, cx| match event {
             TextEvent::Submitted(text) => s.submit(text, cx),
             TextEvent::Key("escape") | TextEvent::Cancelled => {
@@ -1409,8 +1469,8 @@ impl CommentsSurface {
         let full = draft.files.len() + usize::from(taken) >= FILES;
         let clip = kit
             .icon_button("comment-attach", "paperclip", "Attach Files", false)
-            .when(full, |d| d.opacity(0.4))
-            .when(!full, |d| d.on_click(cx.listener(|s, _, _, cx| s.choose(cx))));
+            .when(full || !idle, |d| d.opacity(0.4))
+            .when(!full && idle, |d| d.on_click(cx.listener(|s, _, _, cx| s.choose(cx))));
         // Powermove mobile's record button: an accent waveform on a raised
         // disc.
         let record = kit.wash(
@@ -1860,7 +1920,7 @@ impl Render for CommentsSurface {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` would come with it.
-    use super::{ago, beside, bring, moment, timecode};
+    use super::{PastedMedia, ago, beside, bring, moment, timecode};
 
     #[test]
     fn a_card_stays_in_the_viewer_beside_what_it_is_about() {
@@ -1880,12 +1940,21 @@ mod tests {
         assert_eq!([0., 192.45].map(timecode), ["00:00.000", "03:12.450"]);
     }
     #[test]
+    fn pasted_pictures_obey_comment_limits() {
+        let kept = tempfile::tempdir().unwrap();
+        let image = |size| PastedMedia::Image { data: vec![0; size], png: true };
+        assert!(bring(image(1), kept.path(), 0).unwrap_err().contains("at most"));
+        assert!(bring(image(super::LARGEST as usize + 1), kept.path(), 1).unwrap_err().contains("20 MB"));
+        assert_eq!(std::fs::read_dir(kept.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn a_comments_files_are_copies_with_names_of_their_own() {
         let (from, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let folder = kept.path().join("comment");
         let logo = from.path().join("logo.png");
         std::fs::write(&logo, b"one").unwrap();
-        let files = bring(vec![logo.clone(), logo.clone()], &folder, 5).unwrap();
+        let files = bring(PastedMedia::Files(vec![logo.clone(), logo.clone()]), &folder, 5).unwrap();
         assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["logo.png", "logo 2.png"]);
         assert!(files.iter().all(|f| f.mime == "image/png" && std::path::Path::new(&f.path).starts_with(&folder)));
         std::fs::remove_file(&logo).unwrap();
@@ -1894,10 +1963,10 @@ mod tests {
         for name in ["Annotated frame.png", "recording.mp4"] {
             let file = from.path().join(name);
             std::fs::write(&file, b"mine").unwrap();
-            let kept = bring(vec![file], &folder, 5).unwrap();
+            let kept = bring(PastedMedia::Files(vec![file]), &folder, 5).unwrap();
             assert!(!kept[0].name.eq_ignore_ascii_case(name), "{}", kept[0].name);
         }
-        assert!(bring(vec![logo.clone()], &folder, 5).unwrap_err().contains("logo.png"));
-        assert!(bring(vec![logo.clone(), logo], &folder, 1).unwrap_err().contains("at most"));
+        assert!(bring(PastedMedia::Files(vec![logo.clone()]), &folder, 5).unwrap_err().contains("logo.png"));
+        assert!(bring(PastedMedia::Files(vec![logo.clone(), logo]), &folder, 1).unwrap_err().contains("at most"));
     }
 }

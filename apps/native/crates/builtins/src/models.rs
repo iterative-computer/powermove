@@ -2849,9 +2849,6 @@ impl Backend {
                     }
                     if action["type"] == "comment" {
                         // The viewer's Comment tool, or Select once it is on.
-                        // What is posted there
-                        // comes back as this message's attachments, through
-                        // `Builtins::agent_attach_for`.
                         let on = self.native.facts["tool"]["tool"] == "comment";
                         let tool = if on { "toolSelect" } else { "toolComment" };
                         drop(state);

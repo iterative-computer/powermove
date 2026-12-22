@@ -6956,8 +6956,11 @@ impl crate::gizmo::Host for ControllerDelegate {
         let buttons = vec![Button::new(confirm, true).destructive(), Button::new("Cancel", false).cancel()];
         Some(Alert::new(question, "", buttons).sheet(&window))
     }
-    fn comment_posted(&self, posted: crate::comment_attach::Posted, cx: &mut App) {
-        let _ = self.0.update(cx, |v, cx| v.attach_comment(posted, cx));
+    fn comment_posted(&self, cx: &mut App) {
+        let _ = self.0.update(cx, |v, cx| {
+            v.message = "Comment added".into();
+            cx.notify();
+        });
     }
     fn free_view(&self, cx: &App) -> bool {
         self.0
