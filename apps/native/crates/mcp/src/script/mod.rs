@@ -325,6 +325,20 @@ fn interface_fields(name: &str) -> Vec<String> {
     fields
 }
 
+/// The functions `namespace <name>` declares in api.d.ts, by name.
+fn function_names(name: &str) -> Vec<&'static str> {
+    API_DTS
+        .lines()
+        .skip_while(|l| l.trim() != format!("namespace {name} {{"))
+        .take_while(|l| *l != "  }")
+        .filter_map(|l| l.trim().strip_prefix("function ")?.split(['(', '<']).next())
+        .collect()
+}
+
+/// Namespaces the overview lists by function name only; `types: ["<name>"]`
+/// has their signatures and rules.
+const NAMED_ONLY: [&str; 1] = ["comments"];
+
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.
 pub fn overview(registry: &Registry) -> String {
@@ -370,7 +384,11 @@ pub fn overview(registry: &Registry) -> String {
             } else {
                 name.to_owned()
             };
-            let _ = writeln!(out, "pm.{namespace}:");
+            if NAMED_ONLY.contains(&name) {
+                let _ = writeln!(out, "pm.{name} (types [\"{name}\"]): {}", function_names(name).join(", "));
+            } else {
+                let _ = writeln!(out, "pm.{namespace}:");
+            }
         } else if let Some(name) = trimmed
             .strip_prefix("const ")
             .and_then(|r| r.strip_suffix(": {"))
@@ -381,6 +399,9 @@ pub fn overview(registry: &Registry) -> String {
         } else if in_const_ns && trimmed == "};" {
             in_const_ns = false;
         } else if let Some(sig) = trimmed.strip_prefix("function ") {
+            if NAMED_ONLY.contains(&namespace.as_str()) && line.starts_with("    ") {
+                continue;
+            }
             if line.starts_with("  function") {
                 let _ = writeln!(out, "pm.{sig}");
                 // The fields agents misname (w247: `review.loudness.integrated`
