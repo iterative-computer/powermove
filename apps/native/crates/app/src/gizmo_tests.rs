@@ -5531,7 +5531,12 @@ fn a_comment_stays_with_the_composition_it_was_started_in(cx: &mut TestAppContex
     s.vcx.run_until_parked();
     assert!(s.vcx.debug_bounds("comment.card").is_none(), "not over the other composition");
     // Posted as the other one opened.
-    comment(&mut s, cx, "Too dark", 0);
+    s.comments.update(&mut s.vcx, |c, cx| c.submit("Too dark", cx));
+    // Written off the main thread.
+    let kernel = s.rig.kernel.clone();
+    settle(cx, move |_| {
+        kernel.published(PROJECT).unwrap().snapshot.root().unwrap().get("comments").is_some()
+    });
     let published = s.rig.kernel.published(PROJECT).unwrap();
     let threads = published.snapshot.root().unwrap().get("comments").unwrap().to_value();
     let comp = threads.as_array().unwrap()[0].get("comp").and_then(|c| c.as_str().map(str::to_owned));
