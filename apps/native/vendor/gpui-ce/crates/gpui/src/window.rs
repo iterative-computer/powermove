@@ -1132,7 +1132,7 @@ pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
     parent_node: DispatchNodeId,
-    element_id_stack: SmallVec<[ElementId; 32]>,
+    element_id: GlobalElementId,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
@@ -1354,7 +1354,8 @@ pub struct Window {
     pub(crate) collecting_inline: bool,
     pub(crate) current_inline_fragments: Option<Arc<[Bounds<Pixels>]>>,
     pub(crate) root: Option<AnyView>,
-    pub(crate) element_id_stack: SmallVec<[ElementId; 32]>,
+    /// The element being drawn (P-ID-PATH).
+    pub(crate) element_id: GlobalElementId,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) measurement_direction: ResolvedDirection,
     pub(crate) measurement_unicode_bidi: UnicodeBidi,
@@ -2219,7 +2220,7 @@ impl Window {
             collecting_inline: false,
             current_inline_fragments: None,
             root: None,
-            element_id_stack: SmallVec::default(),
+            element_id: GlobalElementId::default(),
             text_style_stack: Vec::new(),
             measurement_direction: ResolvedDirection::LeftToRight,
             measurement_unicode_bidi: UnicodeBidi::Normal,
@@ -3377,7 +3378,7 @@ impl Window {
         f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
     ) -> R {
         self.with_id(element_id, |this| {
-            let global_id = GlobalElementId(Arc::from(&*this.element_id_stack));
+            let global_id = this.element_id.clone();
 
             f(&global_id, this)
         })
@@ -3390,9 +3391,9 @@ impl Window {
         element_id: impl Into<ElementId>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.element_id_stack.push(element_id.into());
+        self.element_id = self.element_id.child(element_id.into());
         let result = f(self);
-        self.element_id_stack.pop();
+        self.element_id = self.element_id.parent();
         result
     }
 
@@ -4105,7 +4106,7 @@ impl Window {
     }
 
     fn prepaint_deferred_draws(&mut self, cx: &mut App) {
-        assert_eq!(self.element_id_stack.len(), 0);
+        assert!(self.element_id.is_empty());
 
         // Process deferred draws in multiple rounds to support nesting.
         // Each round processes all current deferred draws, which may push new ones.
@@ -4143,8 +4144,7 @@ impl Window {
                     prepaint_range,
                 ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
-                    self.element_id_stack
-                        .clone_from(&deferred_draw.element_id_stack);
+                    self.element_id.clone_from(&deferred_draw.element_id);
                     self.text_style_stack
                         .clone_from(&deferred_draw.text_style_stack);
                     (
@@ -4179,14 +4179,14 @@ impl Window {
                     prepaint_start..prepaint_end;
             }
 
-            self.element_id_stack.clear();
+            self.element_id = GlobalElementId::default();
             self.text_style_stack.clear();
             round_start = round_end;
         }
     }
 
     fn paint_deferred_draws(&mut self, cx: &mut App) {
-        assert_eq!(self.element_id_stack.len(), 0);
+        assert!(self.element_id.is_empty());
 
         // Paint all deferred draws in priority order.
         // Since prepaint has already processed nested deferreds, we just paint them all.
@@ -4203,8 +4203,7 @@ impl Window {
         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
         for deferred_draw_ix in traversal_order {
             let mut deferred_draw = &mut deferred_draws[deferred_draw_ix];
-            self.element_id_stack
-                .clone_from(&deferred_draw.element_id_stack);
+            self.element_id.clone_from(&deferred_draw.element_id);
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -4226,7 +4225,7 @@ impl Window {
             deferred_draw.paint_range = paint_start..paint_end;
         }
         self.next_frame.deferred_draws = deferred_draws;
-        self.element_id_stack.clear();
+        self.element_id = GlobalElementId::default();
     }
 
     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
@@ -4298,7 +4297,7 @@ impl Window {
                 .map(|deferred_draw| DeferredDraw {
                     current_view: deferred_draw.current_view,
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
-                    element_id_stack: deferred_draw.element_id_stack.clone(),
+                    element_id: deferred_draw.element_id.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
@@ -5113,9 +5112,9 @@ impl Window {
         element_id: impl Into<ElementId>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.element_id_stack.push(element_id.into());
+        self.element_id = self.element_id.child(element_id.into());
         let result = f(self);
-        self.element_id_stack.pop();
+        self.element_id = self.element_id.parent();
         result
     }
 
@@ -5351,7 +5350,7 @@ impl Window {
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
             parent_node,
-            element_id_stack: self.element_id_stack.clone(),
+            element_id: self.element_id.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
