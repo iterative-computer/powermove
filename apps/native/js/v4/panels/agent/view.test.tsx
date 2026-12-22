@@ -122,8 +122,9 @@ test("a direction going in reads Steering once, however both say so", async () =
 test("sent prompts stay in right-aligned chat bubbles before, during and after a run", async () => {
   const { root } = mount();
   const p = states.selected();
+  const reply = "Answering your question:\n\nAdd narration and lower the music?\n→ Yes, lower the music during speech.";
   const first = p.snapshot.rows.items[0]!;
-  p.snapshot.rows.items = [first, { ...first, id: "history:again", commandId: "history:again", value: { ...(first.value as object), text: "Then the subtitle" } }];
+  p.snapshot.rows.items = [first, { ...first, id: "history:again", commandId: "history:again", value: { ...(first.value as object), text: reply } }];
   p.snapshot.rows.count = 2;
   p.snapshot.rows.range = [0, 2];
   for (const runId of [null, "run", null]) {
@@ -133,7 +134,7 @@ test("sent prompts stay in right-aligned chat bubbles before, during and after a
     await root.render(<AgentView publication={p} send={() => {}} />);
     const outer = (label: string) => byLabel(root, label).props.style as Record<string, unknown>;
     const byId_ = (id: number) => node(root, (n) => n.id === id);
-    for (const label of ["You said: Make the headline", "You said: Then the subtitle"]) {
+    for (const label of ["You said: Make the headline", "You said: " + reply]) {
       const message = byLabel(root, label);
       // Its Copy stands left of it, over the message only.
       const [copy, content] = message.children.map(byId_);
@@ -143,6 +144,10 @@ test("sent prompts stay in right-aligned chat bubbles before, during and after a
       expect(bubble.props.style).toMatchObject({
         background: { token: "colors.field" },
         borderRadius: { token: "metrics.panel_radius" },
+        paddingLeft: { token: "space.xl" },
+        paddingRight: { token: "space.xl" },
+        paddingTop: { token: "space.lg" },
+        paddingBottom: { token: "space.lg" },
       });
       expect(content.props.style).not.toHaveProperty("background");
     }
@@ -1548,10 +1553,10 @@ test("region chips and floating sent thumbnails open from their images", async (
   const bubble = byNodeId(withText.children[1]!);
   expect(style(bubble)).toMatchObject({
     background: { token: "colors.field" },
-    paddingLeft: { token: "space.lg" },
-    paddingRight: { token: "space.lg" },
-    paddingTop: { token: "space.md" },
-    paddingBottom: { token: "space.md" },
+    paddingLeft: { token: "space.xl" },
+    paddingRight: { token: "space.xl" },
+    paddingTop: { token: "space.lg" },
+    paddingBottom: { token: "space.lg" },
   });
   expect(texts(bubble)).toEqual(["Use this"]);
   expect(style(byNodeId(bubble.children[0]!)).justifyContent).toBe("center");
@@ -3502,7 +3507,7 @@ test("a direction the run refused can be sent again while the turn still runs (S
   expect(has(root, "Send Again")).toBe(false);
   await root.dispose();
 });
-test("a Remembered row says it opens Project Settings and holds its notes whole (S2, S3)", async () => {
+test("historical tool results do not add a Remembered row", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const trace = { id: "t", durationMs: 6_000, steering: false };
@@ -3515,18 +3520,8 @@ test("a Remembered row says it opens Project Settings and holds its notes whole 
       value: { id: "b", kind: "text", text: "Kept it." } } as Row,
   ]);
   await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
-  const kept = node(root, (n) => String(n.props.label ?? "").startsWith("Remembered:"));
-  expect(kept.props.label).toBe("Remembered: Keep the acoustic guitar bed under every cut. Opens Project Settings");
-  expect(kept.props.title).toBe("Keep the acoustic guitar bed under every cut\nShow in Project Settings");
-  const glyphs = kept.children.map(
-    (id: number) => (root.inspect().nodes.find((n) => n.id === id)?.props.metadata as any)?.symbol,
-  );
-  expect(glyphs).toContain("chevron.right");
-  // The work row leaves the note to it.
-  expect(has(root, "Worked for 6s")).toBe(true);
-  await root.drive(kept.id, "click");
-  // It names the notes it kept, for Settings to mark (S6).
-  expect(actions.at(-1)).toEqual({ type: "openSettings", section: "memory", keptNotes: ["m1"] });
+  expect(root.inspect().nodes.some((n) => String(n.props.label ?? "").startsWith("Remembered:"))).toBe(false);
+  expect(root.inspect().nodes.some((n) => n.text === "Kept it.")).toBe(true);
   assertWire(commits);
   await root.dispose();
 });

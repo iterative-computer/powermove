@@ -481,7 +481,7 @@ fn edit_path(
     let fps = cx.fps(loc.comp_id.as_deref());
     let local = track::local_time(layer, time);
     let (steps, prefix) = locate_path(layer, path_id)?;
-    if cx.origin().is_generated() && properties::locked_intent(layer, &format!("{prefix}.path")) {
+    if cx.origin().preserves_hand_edits(false) && properties::locked_intent(layer, &format!("{prefix}.path")) {
         return Err(invalid("This Path has protected hand edits."));
     }
     let (comp, project, source_layer) = source_scope(cx.root(), loc)?;

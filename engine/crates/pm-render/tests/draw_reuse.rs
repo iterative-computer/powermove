@@ -870,3 +870,59 @@ fn a_preview_frame_never_seeds_a_final_one() {
         "a capture after previews differs from a fresh final frame"
     );
 }
+
+/// Large stills under a moving layer are kept however few they are, and one
+/// that joins them is kept with them; small ones are drawn again, which
+/// costs less than a copy of the frame.
+#[test]
+fn a_few_large_stills_are_kept() {
+    let fixtures = support::repo_root().join("engine/fixtures");
+    let paths = Paths::new(vec![fixtures.join("still-alpha.png")]);
+    // Draws taken from the kept bottom by each of four frames: the last of
+    // them with all of the stills, one of which is off until then.
+    let kept = |w: u32, h: u32| {
+        let still = |id: &str, x: f64| {
+            let d = format!("{{\"asset\":\"a1\",\"fit\":\"stretch\",\"w\":{w},\"h\":{h}}}");
+            layer(id, "image", &d, x, 350.0, "")
+        };
+        let layers = [
+            solid("moving", 0.0, 300.0, ""),
+            still("third", 700.0).replace("\"on\":true", "\"on\":false"),
+            still("second", 500.0),
+            still("first", 640.0),
+        ];
+        let text = format!(
+            "{{\"id\":\"Pstills\",\"name\":\"Stills\",\"compId\":\"C\",\"assets\":{{\"a1\":{{\"id\":\"a1\",\"kind\":\"image\",\"name\":\"a.png\",\"format\":\"png\",\"w\":160,\"h\":90}}}},\"comps\":{{\"C\":{{\"name\":\"Main\",\"w\":1280,\"h\":720,\"fps\":30,\"dur\":10,\"bg\":\"#141821\",\"layers\":[{}]}}}}}}",
+            layers.join(",")
+        );
+        let mut doc = Document::new(Some(parse(&text).unwrap()), 1);
+        let mut with = Renderer::headless().expect("a Metal device");
+        let mut without = Renderer::headless().expect("a Metal device");
+        with.set_draw_reuse(true);
+        let request = RenderRequest::at_scale(Size::new(1280, 720), 0.5, Precision::Float16);
+        let time = Ticks::new(TICKS_PER_SECOND).unwrap();
+        let mut seen = 0;
+        (0..7)
+            .map(|frame| {
+                if frame == 4 {
+                    doc.apply(&[Patch::set(at("C", 1, &["on"]), Value::Bool(true))])
+                        .unwrap();
+                }
+                let x = at("C", 0, &["p", "position.x", "v"]);
+                doc.apply(&[Patch::set(x, Value::Number(40.0 * f64::from(frame)))])
+                    .unwrap();
+                let a = with.render(&doc, "C", time, &request, &paths).unwrap();
+                let b = without.render(&doc, "C", time, &request, &paths).unwrap();
+                let (a, b) = (with.read_rgba(&a).unwrap(), without.read_rgba(&b).unwrap());
+                assert!(
+                    a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{w} x {h}, frame {frame}"
+                );
+                let draws = with.draw_reuse_stats().prefix_draws;
+                std::mem::replace(&mut seen, draws).abs_diff(draws)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kept(900, 500), [0, 0, 2, 2, 2, 2, 3]);
+    assert_eq!(kept(90, 50), [0; 7]);
+}

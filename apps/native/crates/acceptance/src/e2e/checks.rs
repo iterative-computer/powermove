@@ -826,22 +826,6 @@ pub fn pending_tools_are_explicit() -> Check {
             continue;
         }
         let args = crate::scenarios::pending_arguments(&spec["inputSchema"])?;
-        if name == "project_memory" {
-            assert_eq!(f.call(name, args)?, json!({"memory":[],"total":0}));
-            let error = tool_error(
-                &mut f.session,
-                name,
-                json!({
-                    "operation":"add", "kind":"goal", "text":"Synthetic durable goal"
-                }),
-            )?;
-            assert_eq!(error["code"], "not_available_in_this_build");
-            assert_eq!(
-                error["backing"],
-                "kernel durable project-memory metadata admission without edit revision/Undo; preserve memory across rollback"
-            );
-            continue;
-        }
         let error = tool_error(&mut f.session, name, args)?;
         assert_eq!(error["code"], "not_available_in_this_build");
         assert_eq!(error["backing"], pm_mcp::catalog::backing(name));

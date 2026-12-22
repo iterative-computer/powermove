@@ -2051,10 +2051,10 @@ function UserMessageView({
               ...shrink,
               background: t("colors.field"),
               borderRadius: t("metrics.panel_radius"),
-              paddingLeft: t("space.lg"),
-              paddingRight: t("space.lg"),
-              paddingTop: t("space.md"),
-              paddingBottom: t("space.md"),
+              paddingLeft: t("space.xl"),
+              paddingRight: t("space.xl"),
+              paddingTop: t("space.lg"),
+              paddingBottom: t("space.lg"),
               gap: t("space.xs"),
             }}
           >
@@ -3813,63 +3813,6 @@ function Conversation({
     (e) => e.kind === "message" && e.message.role === "user" && !e.message.steering,
   )?.key;
   const render = (e: Entry): ComponentChildren => {
-    if (e.kind === "kept")
-      // What the turn kept in project memory, quietly under its reply, in
-      // the work row's shape; pressed, Settings opens at the project's notes.
-      // It leaves the panel, so it says so as Welcome's rows do (a trailing
-      // chevron), and its tooltip holds its notes whole.
-      return (
-        <button
-          key={e.key}
-          id={e.key}
-          role="button"
-          label={`Remembered: ${e.notes.join("; ")}. Opens Project Settings`}
-          title={[...e.notes, "Show in Project Settings"].join("\n")}
-          tabIndex={0}
-          onClick={() =>
-            send({
-              type: "openSettings",
-              section: "memory",
-              ...(e.ids.length ? { keptNotes: e.ids } : {}),
-            })}
-          metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
-          style={{
-            ...target,
-            ...row,
-            height: t("metrics.hit"),
-            paddingRight: t("metrics.gap"),
-            borderRadius: t("metrics.inner_radius"),
-          }}
-        >
-          <div style={glyphColumn}>
-            <div
-              metadata={{ symbol: "bookmark.fill" }}
-              style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }}
-            />
-          </div>
-          <text style={{ ...quiet, flexShrink: 0 }}>Remembered</text>
-          <text
-            style={{
-              ...faint,
-              ...shrink,
-              whiteSpace: "nowrap",
-              textOverflow: "ellipsis",
-              paddingLeft: t("metrics.gap"),
-            }}
-          >
-            {e.notes.join(" · ")}
-          </text>
-          <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
-          <div
-            metadata={{ symbol: "chevron.right" }}
-            style={{
-              color: t("colors.muted"),
-              symbolSize: t("metrics.symbol_inline"),
-              flexShrink: 0,
-            }}
-          />
-        </button>
-      );
     if (e.kind === "work") {
       // A turn's work, folded behind how long it took and what it did;
       // pressed, the whole history opens in place. While the turn runs the

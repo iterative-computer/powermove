@@ -372,3 +372,34 @@ fn a_cold_video_cut_holds_the_frame_instead_of_flashing_black() {
         "clip B drew non-black video pixels"
     );
 }
+
+/// Frames that draw a still from a stand-in never keep it as the bottom of
+/// the ones after (`crate::frame_prefix`): the still shows once it is read.
+#[test]
+fn a_stand_in_is_not_kept() {
+    let s = still_project();
+    let mut renderer = Renderer::headless().unwrap();
+    renderer.set_preview_media(true, true);
+    renderer.set_draw_reuse(true);
+    let (frame, _, _) = render(&mut renderer, &s);
+    let first = renderer.read_rgba(&frame.unwrap().1).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    write_still(&s.path, 200);
+    let (go, holder) = stall(&renderer);
+    prepare(&mut renderer, &s);
+    let landed = renderer.media_landed();
+    for _ in 0..4 {
+        renderer.set_playback(Some(Instant::now() + Duration::from_millis(20)));
+        let (frame, _, _) = render(&mut renderer, &s);
+        let (rendered, _) = frame.expect("drawn from the earlier picture");
+        assert_eq!(rendered.stand_ins.len(), 1, "a stand-in is reported");
+    }
+    drop(go);
+    holder.join().unwrap();
+    wait_landed(&renderer, landed);
+    let (frame, _, _) = render(&mut renderer, &s);
+    renderer.set_playback(None);
+    let (rendered, frame) = frame.unwrap();
+    assert!(rendered.stand_ins.is_empty());
+    assert!(renderer.read_rgba(&frame).unwrap() != first);
+}

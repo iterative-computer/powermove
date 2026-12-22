@@ -2570,7 +2570,7 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
 }
 
 #[test]
-fn forgetting_a_project_note_is_a_user_metadata_edit_even_with_memory_off() {
+fn legacy_project_notes_are_neither_published_nor_editable_in_settings() {
     let dir = tempfile::tempdir().unwrap();
     let actor = KernelActor::spawn(KernelConfig {
         journal_root: Some(dir.path().join("journals")),
@@ -2590,140 +2590,16 @@ fn forgetting_a_project_note_is_a_user_metadata_edit_even_with_memory_off() {
     };
     let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
     let before = backend.settings_snapshot().unwrap();
-    assert_eq!(before["memory"]["forget"], true);
-    assert_eq!(before["memory"]["enabled"], false);
-    let p = kernel.published("P").unwrap();
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({
-        "revision":before["revision"],"action":{"type":"row","id":"memory.forget","action":"remove"}
-    })).unwrap() else { panic!("metadata request") };
-    assert_eq!(request.expected_document, Some(p.snapshot.doc_id));
-    assert_eq!(request.caller.origin, pm_kernel::Origin::Interface);
-    let ack = kernel.call_blocking("P", request).unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { total: 1, .. }),
-        "{ack:?}"
-    );
-    let after = backend.settings_snapshot().unwrap();
-    assert_eq!(after["memory"]["enabled"], false);
-    assert_eq!(after["memory"]["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(after["memory"]["entries"][0]["id"], "keep");
-    assert_eq!(kernel.published("P").unwrap().revision(), p.revision());
-}
-
-#[test]
-fn memory_settings_follow_durable_metadata_without_history_or_edited_changes() {
-    let dir = tempfile::tempdir().unwrap();
-    let actor = KernelActor::spawn(KernelConfig {
-        journal_root: Some(dir.path().join("journals")),
-        ..Default::default()
-    });
-    let kernel = actor.handle();
-    let project=pm_model::json::parse(r#"{"id":"P","name":"Synthetic","w":320,"h":180,"fps":30,"dur":2,"layers":[],"assets":{},"comps":{},"future":"\ud800"}"#).unwrap();
-    kernel
-        .open("P", OpenSource::Untitled(project))
-        .wait()
-        .unwrap()
-        .unwrap();
-    let identity = pm_surface::host_api::Identity {
-        realm: "settings-memory".into(),
-        generation: 1,
-        project: "P".into(),
-    };
-    let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
-    let initial = backend.settings_snapshot().unwrap();
-    let before = kernel.published("P").unwrap();
-    let ack = kernel
-        .call(
-            "P",
-            Request::new(
-                Caller::realm(7, 1, pm_kernel::Origin::Mcp),
-                pm_kernel::MemoryCall::Mutate {
-                    expected: None,
-                    operation: pm_model::memory::Operation::Add {
-                        kind: "decision".into(),
-                        text: "Synthetic intent".into(),
-                        why: Some("Synthetic reason".into()),
-                        resolved: true,
-                    },
-                    now: 1000.,
-                    id: "note".into(),
-                },
-            )
-            .with_document(before.snapshot.doc_id),
-        )
-        .wait()
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    let noted = backend.settings_snapshot().unwrap();
-    assert!(noted["revision"].as_u64().unwrap() > initial["revision"].as_u64().unwrap());
-    assert_eq!(noted["memory"]["entries"][0]["text"], "Synthetic intent");
-    assert_eq!(noted["memory"]["entries"][0]["why"], "Synthetic reason");
-    assert_eq!(noted["memory"]["entries"][0]["resolved"], true);
-    assert!(backend.native_command("panel.settings", &json!({"revision":initial["revision"],"action":{"type":"write","id":"memory.enabled","value":false}})).is_err());
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({"revision":noted["revision"],"action":{"type":"write","id":"memory.enabled","value":false}})).unwrap() else { panic!("metadata request") };
-    assert_eq!(request.expected_document, Some(before.snapshot.doc_id));
-    let ack = kernel.call("P", request).wait().unwrap().unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    assert!(ack.notice.is_none(), "{ack:?}");
-    let disabled = backend.settings_snapshot().unwrap();
-    assert_eq!(disabled["memory"]["enabled"], false);
-    assert_eq!(disabled["memory"]["entries"], noted["memory"]["entries"]);
-    let after = kernel.published("P").unwrap();
-    assert_eq!(after.revision(), before.revision());
-    assert_eq!(after.history.entries, before.history.entries);
-    assert_eq!(after.dirty, before.dirty);
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({"revision":disabled["revision"],"action":{"type":"write","id":"memory.enabled","value":true}})).unwrap() else { panic!("metadata request") };
-    let ack = kernel.call("P", request).wait().unwrap().unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    assert!(
-        kernel
-            .published("P")
-            .unwrap()
-            .snapshot
-            .root()
-            .unwrap()
-            .get("memoryEnabled")
-            .is_none()
-    );
-    let mut panels = Builtins::new(kernel.clone(), "P", || {}).unwrap();
-    finish(panels.mount("settings").unwrap());
-    finish(panels.show("settings").unwrap());
-    // Settings' AppKit sidebar selects the page through the panel model.
-    panels.take_publications();
-    finish(panels.panel_act("settings", &json!({"select":"memory"})).unwrap());
-    let publication = panels.take_publications().pop().unwrap();
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text == "Synthetic intent")
-    );
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text == "Synthetic reason")
-    );
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text.contains("Resolved"))
-    );
-    assert!(panels.take_errors().is_empty());
+    assert!(before.get("memory").is_none());
+    assert!(before["rows"].as_array().unwrap().iter().all(|r| r["id"] != "memory.enabled"));
+    for action in [
+        json!({"type":"row","id":"memory.forget","action":"remove"}),
+        json!({"type":"write","id":"memory.enabled","value":true}),
+    ] {
+        assert!(backend.native_command("panel.settings", &json!({
+            "revision":before["revision"],"action":action
+        })).is_err());
+    }
     actor.shutdown();
 }
 

@@ -269,12 +269,10 @@ export type Action =
     }
   /** Sign In Again: the provider's sign-in even while it reports the old one. */
   | { type: "connect"; again: true }
-  /** Settings › Providers (default), Account, Transcription (from a step that needs a speech model), or the project's memory notes. */
+  /** Settings › Providers (default), Account or Transcription. */
   | {
       type: "openSettings";
-      section?: "providers" | "account" | "transcription" | "memory";
-      /** With "memory": the notes the pressed turn kept, for Settings to mark. */
-      keptNotes?: string[];
+      section?: "providers" | "account" | "transcription";
     }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }

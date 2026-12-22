@@ -371,6 +371,12 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
+    /// The agent overwrites the showing toast offers to undo, and that toast:
+    /// another one lands in the same toast while it is still up.
+    agent_overwrites: (
+        Option<Entity<crate::action_toast::ToastView>>,
+        Vec<pm_mcp::overwrite::Overwrite>,
+    ),
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -1907,6 +1913,7 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
+            agent_overwrites: (None, Vec::new()),
             path: None,
             recent: vec![],
             frame_facts: Default::default(),
@@ -3193,6 +3200,59 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         self.run_layer_plan_with_svg(plan, revision, None, cx);
+    }
+
+    /// Tells the person a held agent write replaced values they changed while
+    /// it waited, with Undo to put theirs back.
+    fn show_overwrite_toast(
+        &mut self,
+        project: String,
+        overwrites: Vec<pm_mcp::overwrite::Overwrite>,
+        cx: &mut Context<Self>,
+    ) {
+        let (shown, all) = &mut self.agent_overwrites;
+        let still_up = shown.as_ref().is_some_and(|toast| {
+            self.action_toast.as_ref() == Some(toast) && toast.read(cx).live()
+        });
+        if !still_up {
+            all.clear();
+        }
+        all.extend(overwrites);
+        let all = all.clone();
+        let message = pm_mcp::overwrite::Overwrite::message(&all);
+        let kernel = self.kernel.clone();
+        let toast = cx.new(|cx| {
+            crate::action_toast::ToastView::new(
+                message,
+                move |cx| {
+                    let Some(publication) = kernel.published(&project) else {
+                        return;
+                    };
+                    let ops = pm_mcp::overwrite::Overwrite::restore(&all, &publication.snapshot);
+                    if ops.is_empty() {
+                        return;
+                    }
+                    let request = pm_kernel::Request::new(
+                        pm_kernel::Caller::native(),
+                        pm_kernel::Call::Transact {
+                            label: Some("Undo Agent Change".into()),
+                            body: pm_kernel::WriteBody::Ops(ops),
+                            expected_revision: Some(publication.revision()),
+                        },
+                    )
+                    .with_document(publication.snapshot.doc_id);
+                    let pending = kernel.call(&project, request);
+                    cx.spawn(async move |_| {
+                        let _ = pending.await;
+                    })
+                    .detach();
+                },
+                cx,
+            )
+        });
+        self.agent_overwrites.0 = Some(toast.clone());
+        self.action_toast = Some(toast);
+        cx.notify();
     }
 
     pub(crate) fn run_layer_plan_with_svg(
@@ -4686,6 +4746,14 @@ impl Controller {
                 if let Some(timeline) = &self.builtins.timeline {
                     timeline.update(cx, |t, cx| t.agent_presence(events, cx));
                 }
+            }
+            let mut overwrites = self.mcp.take_overwrites(&session.project);
+            // One from before the project was reopened has nothing to undo.
+            let open = self.kernel.published(&session.project);
+            overwrites.retain(|o| open.as_ref().is_some_and(|p| p.snapshot.doc_id == o.document));
+            if !overwrites.is_empty() {
+                let project = session.project.clone();
+                self.show_overwrite_toast(project, overwrites, cx);
             }
         }
         if self.opening || self.close_pending {

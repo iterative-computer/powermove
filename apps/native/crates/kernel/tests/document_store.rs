@@ -179,10 +179,7 @@ fn invalid_commands_change_nothing() {
         (opacity("bare", 1.0), Origin::Interface, |e| {
             matches!(e, CommandError::PropertyNotFound { .. })
         }),
-        (opacity("marked", 1.0), Origin::Agent, |e| {
-            matches!(e, CommandError::PreservedHandEdit { .. })
-        }),
-        (opacity("marked", 1.0), Origin::Mcp, |e| {
+        (opacity("marked", 1.0), Origin::Extension, |e| {
             matches!(e, CommandError::PreservedHandEdit { .. })
         }),
         (
@@ -198,7 +195,7 @@ fn invalid_commands_change_nothing() {
                 layer_id: "locked".into(),
                 locked: false,
             },
-            Origin::Agent,
+            Origin::Extension,
             |e| matches!(e, CommandError::Locked { .. }),
         ),
     ];
@@ -237,14 +234,14 @@ fn lock_policy_follows_the_old_app() {
         .execute(opacity("member", 10.0), Origin::Interface)
         .unwrap()
         .unwrap();
-    // A human may unlock; an agent may lock but not unlock.
+    // Agents must unlock explicitly before editing a locked layer.
     store
         .execute(
             Command::SetLayerLocked {
                 layer_id: "locked".into(),
                 locked: false,
             },
-            Origin::Interface,
+            Origin::Mcp,
         )
         .unwrap()
         .unwrap();
@@ -267,11 +264,9 @@ fn lock_policy_follows_the_old_app() {
             .execute(opacity("s1", 5.0), Origin::Interface)
             .is_err()
     );
-    // A human edit may overwrite a hand-edit marker.
-    store
-        .execute(opacity("marked", 10.0), Origin::Interface)
-        .unwrap()
-        .unwrap();
+    for (origin, value) in [(Origin::Interface, 10.), (Origin::Agent, 20.), (Origin::Mcp, 30.)] {
+        store.execute(opacity("marked", value), origin).unwrap().unwrap();
+    }
     // Layers of another composition are found by id.
     store
         .execute(

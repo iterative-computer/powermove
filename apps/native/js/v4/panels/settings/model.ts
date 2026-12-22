@@ -124,15 +124,6 @@ export interface SpeechModel {
   /** Another app on this Mac has it (Handy, Hex): Download clones that copy. */
   foundIn?: string;
 }
-export interface MemoryNote {
-  id: string;
-  kind: "goal" | "constraint" | "fact" | "open" | "decision" | "rejected" | "feedback";
-  text: string;
-  why?: string;
-  author: string;
-  updatedAt?: number;
-  resolved: boolean;
-}
 /** Settings › Shortcuts, built by the app from the keymap it uses. */
 export interface ShortcutRow {
   id: string;
@@ -173,14 +164,6 @@ export interface Publication {
   multiWindow: boolean;
   /** This app updates itself: General shows Download Updates Automatically. */
   updates?: boolean;
-  memory?: {
-    enabled: boolean;
-    entries: readonly MemoryNote[];
-    /** The host forgets a note: `{type:"row", id:"memory.forget", action:<note id>}`. */
-    forget?: boolean;
-    /** The notes the turn whose Remembered row opened Settings kept. */
-    keptNotes?: readonly string[];
-  };
   rows?: Row[];
   extensions: readonly Extension[];
   extensionsState: "ready" | "loading" | "error" | "unavailable";
@@ -231,9 +214,7 @@ export interface SettingsWindow {
   present(section: Section): void;
   closeAndRestoreFocus(): void;
   title(section: Section): void;
-  /** A section, "memory": Project's memory notes, or "kept": the first of
-   * them a turn kept (`memory.keptNotes`). */
-  scrollTo(section: Section | "memory" | "kept", options: { reduceMotion: boolean }): void;
+  scrollTo(section: Section, options: { reduceMotion: boolean }): void;
   focusSearch(): void;
   announce(message: string): void;
 }
@@ -286,10 +267,8 @@ export class SettingsModel {
   private alive = true;
   private filtered: readonly Extension[] = [];
   private extensionGroups = new Map<ExtensionCategory, Extension[]>();
-  /** A page asked for before the project that shows it was published (a
-   * cold open from the Agent's Remembered row): shown when it arrives,
-   * unless the person goes elsewhere first. */
-  private awaited?: { target: Section; at?: "memory" };
+  /** A requested page may become available after the project opens. */
+  private awaited?: Section;
   /** An extension whose page was asked for before the host listed it (the
    * Store's Show History, as Settings opens): its page opens when it is. */
   private awaitedExtension?: string;
@@ -465,7 +444,7 @@ export class SettingsModel {
     );
     this.changed();
   }
-  show(target?: Section, at?: "memory") {
+  show(target?: Section) {
     if (!this.alive) return;
     this.open = true;
     this.query = "";
@@ -475,17 +454,10 @@ export class SettingsModel {
         ? target
         : "general";
     this.awaited =
-      target && target !== this.active ? { target, ...(at ? { at } : {}) } : undefined;
+      target && target !== this.active ? target : undefined;
     this.window.present(this.active);
-    this.window.scrollTo(at && this.active === "project" ? this.notesAnchor() : this.active, { reduceMotion: true });
+    this.window.scrollTo(this.active, { reduceMotion: true });
     this.changed();
-  }
-  /** Where Project's notes open: at the first note the turn kept, while one
-   * is listed, else at the notes. */
-  private notesAnchor(): "memory" | "kept" {
-    const memory = this.publication.memory;
-    const kept = new Set(memory?.keptNotes ?? []);
-    return memory?.entries.some((note) => kept.has(note.id)) ? "kept" : "memory";
   }
   close() {
     if (!this.alive || !this.open) return;
@@ -600,17 +572,6 @@ export class SettingsModel {
         matches.sections.add(row.section);
         matches.count++;
       }
-    for (const note of this.publication.memory?.entries ?? []) {
-      if (
-        !query ||
-        `${note.text} ${note.why ?? ""} ${note.kind}`
-          .toLocaleLowerCase()
-          .includes(query)
-      ) {
-        matches.sections.add("project");
-        matches.count++;
-      }
-    }
     for (const mod of this.publication.interfaceMods?.mods ?? []) {
       const text = `${mod.name} ${mod.subtitle} ${mod.id} ${mod.kind}`.toLocaleLowerCase();
       if (!query || text.includes(query)) {
@@ -768,26 +729,12 @@ export class SettingsModel {
       this.queued.clear();
       this.failures.clear();
     }
-    const keptBefore = (this.publication.memory?.keptNotes ?? []).join("\n");
     this.publication = publication;
     if (!this.availableSections.includes(this.active)) this.active = "general";
-    const awaited = this.awaited;
-    if (this.open && awaited && this.availableSections.includes(awaited.target)) {
+    if (this.open && this.awaited && this.availableSections.includes(this.awaited)) {
+      this.active = this.awaited;
       this.awaited = undefined;
-      this.active = awaited.target;
-      this.window.scrollTo(
-        awaited.at && awaited.target === "project" ? this.notesAnchor() : awaited.target,
-        { reduceMotion: true },
-      );
-    } else if (
-      this.open &&
-      this.active === "project" &&
-      (publication.memory?.keptNotes ?? []).join("\n") !== keptBefore &&
-      this.notesAnchor() === "kept"
-    ) {
-      // Another turn's Remembered row, pressed with Settings open: its notes
-      // arrive after the window shows.
-      this.window.scrollTo("kept", { reduceMotion: true });
+      this.window.scrollTo(this.active, { reduceMotion: true });
     }
     if (!this.publication.extensions.some((e) => e.id === this.detailId))
       this.detailId = undefined;
@@ -889,13 +836,7 @@ export class SettingsModel {
       );
       if (!row || row.fixed) return false;
     }
-    if (action.type === "row" && action.id === "memory.forget") {
-      // Forget on a project note (`memory.forget`): a note the host lists
-      // and offers to let go, not a row of the catalogue.
-      const memory = this.publication.memory;
-      if (!memory?.forget || !memory.entries.some((note) => note.id === action.action))
-        return false;
-    } else if (action.type === "row") {
+    if (action.type === "row") {
       const row = this.rows.find((r) => r.id === id);
       // A row offers its action and, while a sign-in waits on the browser,
       // two more (Enter Code… and Open Sign-In Page beside Cancel).
