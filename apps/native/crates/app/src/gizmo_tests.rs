@@ -3244,7 +3244,8 @@ fn selected_2d_layer_drags_without_waiting_for_a_3d_surface(cx: &mut TestAppCont
     // after mouse-up so the drag cannot depend on the render worker.
     let (_sender, reply) = async_channel::bounded(1);
     s.recorder.surface_pick.set(Some(reply));
-    s.drag(cx, at, point(px(40.), px(-10.)), Modifiers::none());
+    // Command: the box's outline is close enough to snap to.
+    s.drag(cx, at, point(px(40.), px(-10.)), Modifiers::command());
     assert_eq!(s.pose().position, [before[0] + 40., before[1] - 10.]);
     assert!(s.recorder.surface_pick.take().is_some());
     s.undo(cx);
