@@ -1007,6 +1007,53 @@ fn select_case(ws: &mut Workspace, playback: &mut Option<Playback>, id: &str, na
     case
 }
 
+/// An input that changes nothing by itself: a click where no control is, or a
+/// key with no shortcut, pressed with the pointer over a timeline row.
+fn idle_input_case(
+    ws: &mut Workspace,
+    playback: &mut Option<Playback>,
+    id: &str,
+    name: &str,
+    key: bool,
+) -> Case {
+    let mut case = Case::new(id, "workspace", name);
+    let Some(row) = ws.rows.get("l1").copied() else {
+        return case.skip("timeline rows were not painted");
+    };
+    // The margin left of the docks: a press in the title bar moves the window.
+    let outside = point(px(2.), px(500.));
+    for k in 0..iterations() {
+        if key {
+            // The pointer was used last, as between two shortcuts.
+            let at = point(row.origin.x + px(12. + (k % 2) as f32), row.center().y);
+            ws.vcx.simulate_mouse_move(at, None, Modifiers::none());
+            let mut probe = Probe::start();
+            ws.settle(&mut probe, None);
+        }
+        let sample = step(
+            ws,
+            playback,
+            |ws, probe| {
+                if key {
+                    probe.run(|| {
+                        ws.vcx.simulate_event(gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse("f13").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        });
+                    });
+                } else {
+                    ws.click(probe, outside);
+                }
+            },
+            false,
+        );
+        case.samples.push(sample);
+    }
+    ws.vcx.simulate_mouse_move(outside, None, Modifiers::none());
+    case
+}
+
 fn tabs_case(ws: &mut Workspace, playback: &mut Option<Playback>, id: &str, name: &str) -> Case {
     let mut case = Case::new(id, "workspace", name);
     for k in 0..iterations() {
@@ -1237,6 +1284,24 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
             playback,
             &format!("K4{tag}"),
             &format!("Resize the right dock (per move){when}"),
+        );
+        push(case, ws, playback);
+    }
+    for (id, name, key) in [
+        ("K5", "Click where no control is", false),
+        ("K6", "Press a key with no shortcut", true),
+    ] {
+        if !wanted(&format!("{id}{tag}")) {
+            continue;
+        }
+        pause(ws, playback);
+        ws.published.clear();
+        let case = idle_input_case(
+            ws,
+            playback,
+            &format!("{id}{tag}"),
+            &format!("{name}{when}"),
+            key,
         );
         push(case, ws, playback);
     }
