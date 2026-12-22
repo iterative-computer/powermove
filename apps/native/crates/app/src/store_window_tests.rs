@@ -159,8 +159,42 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     if id == "soft-glow" {
         files.push(("shaders/glow.frag".into(), GLOW_FRAG.as_bytes().to_vec()));
     }
+    if id == "shot-notes" {
+        files.push(("README.md".into(), NOTES_README.as_bytes().to_vec()));
+    }
     files
 }
+/// What the listing's page reads under its table.
+const NOTES_README: &str = "# Shot Notes
+
+Notes beside every shot. They stay with the **project**, and `Add Shot Note` puts one at \
+the playhead.
+
+## Use it
+
+1. Park the playhead on a shot.
+2. Choose **Add Shot Note** from the command palette.
+3. Type, then press Return.
+   - Notes sort by timecode.
+   - An empty note removes itself.
+
+> Works best with one note a shot.
+
+### Fields
+
+| Name | Shown as | What it does |
+| --- | --- | --- |
+| Note | Text | What to remember about the shot |
+| Status | Tag | Whether it still needs work |
+
+```ts
+api.commands.register({ id: 'note', label: 'Add Shot Note' });
+```
+
+## Credits
+
+Based on the [slate notes](https://example.com/slate).
+";
 /// A shader in a folder, so the Store page's file list has one to open.
 const GLOW_FRAG: &str = "precision mediump float;
 
@@ -1094,11 +1128,14 @@ fn shown(cx: &mut VisualTestContext, selector: &'static str) {
 fn store_source_browses_folders_and_opens_files_in_the_page() {
     let f = fixture();
     let mut cx = TestAppContext::single();
-    let (_view, cx) = open(&mut cx, services(&f, true));
+    let (view, cx) = open(&mut cx, services(&f, true));
     shown(cx, "store-row-soft-glow");
     click(cx, "store-row-soft-glow");
     shown(cx, "store-source-toggle");
+    settle(&view, cx, "files ahead", |v| v.source_ready());
+    // A release without a README has its listing's About.
     assert!(cx.debug_bounds("store-about").is_some());
+    assert!(cx.debug_bounds("store-readme").is_none());
     assert!(cx.debug_bounds("store-api").is_some());
 
     // Read 3 Files: the facts and About give way to the tree, open on the
@@ -1126,6 +1163,13 @@ fn store_source_browses_folders_and_opens_files_in_the_page() {
     assert!(cx.debug_bounds("store-source-toggle").is_some());
     assert!(cx.debug_bounds("store-code").is_none());
     assert!(cx.debug_bounds("store-about").is_some());
+
+    // One with a README shows that, not About.
+    click(cx, "store-back");
+    shown(cx, "store-row-shot-notes");
+    click(cx, "store-row-shot-notes");
+    shown(cx, "store-readme");
+    assert!(cx.debug_bounds("store-about").is_none());
 }
 
 #[::core::prelude::v1::test]

@@ -9,6 +9,8 @@
 mod owner_page;
 #[path = "store_publish_page.rs"]
 mod publish_page;
+#[path = "store_readme.rs"]
+mod readme;
 use pm_services::store::SourceChange;
 use publish_page::{PublishPage, PublishPhase};
 
@@ -55,6 +57,8 @@ struct Code {
     text: SharedString,
     lines: usize,
     spans: Spans,
+    /// The file read as Markdown, when it is.
+    prose: Vec<readme::Block>,
 }
 impl Code {
     fn new(path: &str, text: &str) -> Self {
@@ -62,6 +66,7 @@ impl Code {
         Self {
             lines: text.split('\n').count(),
             spans: code_highlight::highlight(path, &text),
+            prose: readme::parse(path, &text),
             text: text.into(),
         }
     }
@@ -499,6 +504,8 @@ pub struct StoreWindow {
     source_file: Option<(String, Load<Code>)>,
     /// The last release whose files were read, by id: read once per release.
     source_release: Option<(String, Arc<SourceFiles>)>,
+    /// `source_release`'s README.
+    readme: Option<Code>,
     /// The release whose files are on their way.
     source_fetching: Option<String>,
     /// The folders closed in the release's file tree.
@@ -625,6 +632,7 @@ impl StoreWindow {
             source_paths: None,
             source_file: None,
             source_release: None,
+            readme: None,
             source_fetching: None,
             source_closed: HashSet::new(),
             source_generation: 0,
@@ -1417,6 +1425,9 @@ impl StoreWindow {
                 let paths = match result {
                     Ok(files) => {
                         let paths = files.keys().cloned().collect();
+                        self.readme = readme::find(files.keys()).and_then(|path| {
+                            Some(Code::new(path, &source_text(&files[path])?))
+                        });
                         self.source_release = Some((release, files));
                         Load::Ready(paths)
                     }
@@ -1425,6 +1436,8 @@ impl StoreWindow {
                 if waited {
                     self.source_paths = Some(paths);
                     self.read_main_source(cx);
+                } else {
+                    self.transitions.swap(Swap::Card, &self.tokens);
                 }
             }
             Reply::Library(generation, mut items, yours, note, checked)
@@ -4617,29 +4630,47 @@ impl StoreWindow {
                 .child(body.opacity(self.transitions.swap_opacity(Swap::Rows)))
                 .into_any_element(),
         );
-        // About reads under the table, in its own card, like a readme; the
+        // The README reads under the table, as a repository's does; the
+        // listing's own About stands in for a release without one. The
         // source has the page to itself.
-        let card = detail
+        let release = latest.map(|release| release.id.as_str());
+        let read = self.source_release.as_ref().map(|(id, _)| id.as_str()) == release;
+        let readme = self
+            .readme
+            .as_ref()
+            .filter(|readme| read && !readme.prose.is_empty());
+        let about = detail
             .about
             .as_ref()
-            .filter(|about| {
-                self.source_paths.is_none()
-                    && !about.trim().is_empty()
-                    && about.trim() != listing.tagline.trim()
+            .filter(|about| !about.trim().is_empty() && about.trim() != listing.tagline.trim());
+        // Neither, while the files are on their way: the card fades in once,
+        // with nothing under it to move.
+        let reading = release.is_some() && self.source_fetching.as_deref() == release;
+        let card = if self.source_paths.is_some() || (reading && readme.is_none()) {
+            None
+        } else if let Some(readme) = readme {
+            Some(
+                self.outline_card()
+                    .debug_selector(|| "store-readme".into())
+                    .child(self.card_header("book", "README".into()))
+                    .child(self.kit().separator())
+                    .child(self.prose(&readme.prose, Some(&listing.name))),
+            )
+        } else {
+            about.map(|about| {
+                self.outline_card()
+                    .debug_selector(|| "store-about".into())
+                    .child(self.card_header("book", "About".into()))
+                    .child(self.kit().separator())
+                    .child(
+                        div()
+                            .p(px(t.space.lg))
+                            .text_role(t, Text::Reading)
+                            .text_color(rgb(c.text))
+                            .child(about.clone()),
+                    )
             })
-            .map(|about| {
-                    self.outline_card()
-                        .debug_selector(|| "store-about".into())
-                        .child(self.card_header("book", "About".into()))
-                        .child(self.kit().separator())
-                        .child(
-                            div()
-                                .p(px(t.space.lg))
-                                .text_role(t, Text::Reading)
-                                .text_color(rgb(c.text))
-                                .child(about.clone()),
-                        )
-                });
+        };
         out.extend(card.map(|card| {
             card.opacity(self.transitions.swap_opacity(Swap::Card))
                 .into_any_element()
@@ -5132,6 +5163,8 @@ impl StoreWindow {
                 div()
                     .flex_1()
                     .min_w(px(0.))
+                    // Level with the file's text under it.
+                    .pl(px(t.space.lg - t.space.md))
                     .truncate()
                     .flex()
                     .when(!folder.is_empty(), |d| {
@@ -5139,7 +5172,9 @@ impl StoreWindow {
                     })
                     .child(name.to_owned()),
             );
-            if let Load::Ready(code) = code {
+            if let Load::Ready(code) = code
+                && code.prose.is_empty()
+            {
                 nav = nav.child(
                     div()
                         .flex_none()
@@ -5174,7 +5209,8 @@ impl StoreWindow {
                         .min_w(px(0.))
                         .opacity(self.transitions.swap_opacity(Swap::Card))
                         .children(self.source_file.as_ref().map(|(_, code)| match code {
-                            Load::Ready(code) => self.code_lines(code),
+                            Load::Ready(code) if code.prose.is_empty() => self.code_lines(code),
+                            Load::Ready(code) => self.prose(&code.prose, None),
                             Load::Failed(error) => self.card_status(error),
                             Load::Loading => self.card_status("Loading file…"),
                         })),
@@ -5310,11 +5346,6 @@ impl StoreWindow {
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let dark = t.scheme == pm_design::Scheme::Dark;
-        let spans = code.spans.iter().map(|(range, ink)| {
-            let color = rgb(ink.color(dark).unwrap_or(c.muted));
-            (range.clone(), HighlightStyle::color(gpui::rgb_to_hsla(color)))
-        });
         div()
             .debug_selector(|| "store-code".into())
             .flex()
@@ -5343,14 +5374,27 @@ impl StoreWindow {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .pr(px(t.space.lg))
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_color(rgb(c.text))
-                            .child(StyledText::new(code.text.clone()).with_highlights(spans)),
-                    ),
+                    .child(self.code_text(code)),
             )
+    }
+
+    /// Code in its language's colours, its lines unbroken.
+    fn code_text(&self, code: &Code) -> Div {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let dark = t.scheme == pm_design::Scheme::Dark;
+        let spans = code.spans.iter().map(|(range, ink)| {
+            let color = rgb(ink.color(dark).unwrap_or(c.muted));
+            (range.clone(), HighlightStyle::color(gpui::rgb_to_hsla(color)))
+        });
+        div()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_role(t, Text::Body)
+            .line_height(px(CODE_LINE))
+            .font_family(pm_design::CODE_FONT)
+            .text_color(rgb(c.text))
+            .child(StyledText::new(code.text.clone()).with_highlights(spans))
     }
 
     /// A quiet line in a card's body while it loads or when it can't.
