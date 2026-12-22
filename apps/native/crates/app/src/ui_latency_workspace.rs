@@ -152,8 +152,6 @@ impl pm_shell::integration::Integration for Dock {
         });
         // As `Controller::builtin_panel` draws a side panel: its body view, a
         // scroll layer (`PanelBody`), and its scroll thumb (`PanelThumb`).
-        let panel_body = crate::builtins::PanelBody::around(id, &view, &handle, body, cx)
-            .sync(&mut self.bodies.borrow_mut(), id, cx);
         let thumb = crate::builtins::PanelThumb::sync(
             &mut self.thumbs.borrow_mut(),
             id,
@@ -162,7 +160,8 @@ impl pm_shell::integration::Integration for Dock {
             &self.tokens,
             cx,
         );
-        let scrolled = thumb.clone();
+        let panel_body = crate::builtins::PanelBody::around(id, &view, &handle, &thumb, body, cx)
+            .sync(&mut self.bodies.borrow_mut(), id, cx);
         let keep = {
             let view = view.clone();
             gpui::canvas(
@@ -177,9 +176,6 @@ impl pm_shell::integration::Integration for Dock {
                 .relative()
                 .w_full()
                 .h(px(body))
-                .on_scroll_wheel(move |_, _, cx| {
-                    scrolled.update(cx, |thumb, cx| thumb.scrolled(cx));
-                })
                 .child(crate::builtins::PanelBody::shown(&panel_body))
                 .child(keep)
                 .child(thumb)

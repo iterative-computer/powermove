@@ -130,6 +130,8 @@ mod panel_bridge;
 #[cfg(all(test, target_os = "macos"))]
 mod panel_capture_tests;
 #[cfg(all(test, target_os = "macos"))]
+mod panel_thumb_tests;
+#[cfg(all(test, target_os = "macos"))]
 mod project_capture_tests;
 mod project_extensions;
 mod panel_library;
