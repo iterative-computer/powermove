@@ -30,6 +30,17 @@ pub struct Scene {
 /// The viewer's rendered-frame cache (RGBA16F surfaces).
 const FRAME_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
+/// Playing frames wait finished for this long, beside the one on screen: what
+/// a frame dearer than its time (a scene cut in, a still decoded) may take
+/// before one is dropped.
+const PLAYING_AHEAD_SECONDS: f64 = 0.15;
+/// The frames that may wait drawn ahead when each shows for `frame` seconds:
+/// none while they are drawn at their turn only, or while memory is short.
+fn playing_ahead(frame: Option<f64>, pressure: crate::memory::Pressure) -> usize {
+    frame
+        .filter(|_| pressure == crate::memory::Pressure::Normal)
+        .map_or(0, |frame| (PLAYING_AHEAD_SECONDS / frame).ceil() as usize)
+}
 fn focus_group_key(group: Option<&str>) -> u64 {
     let Some(group) = group else {
         return 0;
@@ -596,6 +607,10 @@ struct CachedFrame {
     /// zoomed/panned viewer `Output` can sample its crop directly in the
     /// display pass (`params.whole = 1`) without re-rendering.
     whole: bool,
+    /// Drawn ahead of its turn and not shown yet ([`Readback::Ahead`]).
+    ahead: bool,
+    /// Its count in `Engine::draws`, when this engine drew it.
+    drawn: Option<u64>,
 }
 /// What a settled picture's renderer may keep of the cache remainder of the
 /// engine's grant (`cache`): an eighth, the worker's caches the rest.
@@ -630,7 +645,18 @@ pub struct Engine {
     renderer: Renderer,
     metal: metal::Device,
     queue: metal::CommandQueue,
+    /// Presents run on a queue of their own, in order, each once its picture
+    /// is drawn (`drawn`): a frame drawn ahead of its turn never waits for
+    /// the heavier ones queued after it.
+    present_queue: metal::CommandQueue,
+    /// Signalled with each count of `draws` when the GPU has drawn it.
+    drawn: metal::Event,
+    draws: u64,
+    /// When the queue's last drawn frame left the GPU (seconds, bits).
     gpu_free: Arc<std::sync::atomic::AtomicU64>,
+    /// How long a playing frame shows (seconds), while frames are drawn ahead
+    /// of their turn.
+    pub(crate) playing_frame: Option<f64>,
     pipeline: metal::RenderPipelineState,
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
@@ -779,6 +805,9 @@ pub enum Readback {
     Capture,
     /// The picture presented, as presented (the trace's picture hash).
     Presented,
+    /// Nothing is presented: a playing frame drawn ahead of its turn, kept in
+    /// the output cache for it ([`Engine::frames_ahead`]).
+    Ahead,
 }
 impl From<bool> for Readback {
     fn from(capture: bool) -> Self {
@@ -819,14 +848,207 @@ pub struct Maintained {
     pub idle: bool,
 }
 
+/// A drawn picture, as it is presented.
+struct Drawn {
+    surface: Arc<ExportedSurface>,
+    failures: Arc<[LayerFailure]>,
+    size: Size,
+    /// The whole composition, presented as the output's window of it.
+    whole: bool,
+    /// Its count in `Engine::draws`, when that engine drew it.
+    at: Option<u64>,
+    stand_ins: bool,
+    compat_late: Vec<CompatNeed>,
+}
+/// All it takes to put a drawn picture on a layer, on any thread.
+pub(crate) struct Present {
+    picture: Drawn,
+    drawn: metal::Event,
+    drawn_at: u64,
+    metal: metal::Device,
+    queue: metal::CommandQueue,
+    pipeline: metal::RenderPipelineState,
+    layer: Option<metal::MetalLayer>,
+    offscreen: Option<metal::Texture>,
+    params: crate::OverlayParams,
+    output: Output,
+    read: Readback,
+    pub(crate) trace: Arc<std::sync::Mutex<Trace>>,
+}
+/// A private texture an output's picture is presented in.
+fn picture_texture(device: &metal::Device, output: Output) -> metal::Texture {
+    let desc = metal::TextureDescriptor::new();
+    desc.set_texture_type(metal::MTLTextureType::D2);
+    desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
+    desc.set_width(output.width as u64);
+    desc.set_height(output.height as u64);
+    desc.set_storage_mode(metal::MTLStorageMode::Private);
+    desc.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+    device.new_texture(&desc)
+}
+impl Present {
+    /// Takes a drawable and encodes the present pass. `None`: no drawable.
+    pub(crate) fn encode(self, capture_target: &mut Option<metal::Texture>) -> Option<Submission> {
+        let Self {
+            picture,
+            mut params,
+            output,
+            read,
+            trace,
+            ..
+        } = self;
+        let source = unsafe {
+            let hal = picture
+                .surface
+                .texture
+                .as_hal::<wgpu_hal::api::Metal>()
+                .unwrap();
+            metal::TextureRef::from_ptr(
+                (hal.raw_handle() as *const _ as *mut metal::MTLTexture).cast(),
+            )
+            .to_owned()
+        };
+        trace.lock().unwrap().drawable_asked = now();
+        let drawable = if let Some(layer) = &self.layer {
+            // A rebuilt engine has a new device; the layer follows it.
+            if layer.device().as_ptr() != self.metal.as_ptr() {
+                layer.set_device(&self.metal);
+            }
+            Some(layer.next_drawable()?.to_owned())
+        } else {
+            None
+        };
+        trace.lock().unwrap().drawable_acquired = now();
+        // The drawable is what is shown. A layer resized after the last
+        // configure (its size publication can lag or be refused) is drawn at
+        // its real size: dropping the drawable would retry this frame forever
+        // and never show another.
+        let output = match &drawable {
+            Some(d) => output.resized(d.texture().width() as u32, d.texture().height() as u32),
+            None => output,
+        };
+        let destination = drawable.as_ref().map_or_else(
+            || self.offscreen.as_ref().unwrap().as_ref(),
+            |d| d.texture(),
+        );
+        let command = self.queue.new_command_buffer().to_owned();
+        command.encode_wait_for_event(&self.drawn, self.drawn_at);
+        params.reduced = u32::from(picture.size != Size::new(output.width, output.height));
+        params.drawable = [output.width as f32, output.height as f32];
+        params.canvas = match output.crop {
+            Some(c) => [
+                c.x as f32,
+                c.y as f32,
+                c.canvas_width as f32,
+                c.canvas_height as f32,
+            ],
+            None => [0., 0., output.width as f32, output.height as f32],
+        };
+        // A capture reads the engine's frame, not the display's picture: the
+        // SDR delivery clip (mode 3) and the channel view are presentation
+        // only, so a capture of such a view is drawn again without them.
+        let unclipped_capture =
+            read == Readback::Capture && (params.output[0] == 3. || params.channels != 0);
+        if unclipped_capture
+            && capture_target.as_ref().is_none_or(|t| {
+                t.width() != output.width as u64 || t.height() != output.height as u64
+            })
+        {
+            *capture_target = Some(picture_texture(&self.metal, output));
+        }
+        let present = |target: &metal::TextureRef, params: &crate::OverlayParams| {
+            let desc = metal::RenderPassDescriptor::new();
+            let color = desc.color_attachments().object_at(0).unwrap();
+            color.set_texture(Some(target));
+            color.set_load_action(metal::MTLLoadAction::Clear);
+            color.set_store_action(metal::MTLStoreAction::Store);
+            let pass = command.new_render_command_encoder(desc);
+            pass.set_render_pipeline_state(&self.pipeline);
+            pass.set_fragment_texture(0, Some(&source));
+            pass.set_fragment_bytes(
+                0,
+                size_of_val(params) as u64,
+                (params as *const crate::OverlayParams).cast(),
+            );
+            pass.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+            pass.end_encoding();
+        };
+        present(destination, &params);
+        let read_texture = |texture: &metal::TextureRef| {
+            let b = self.metal.new_buffer(
+                output.width as u64 * output.height as u64 * 8,
+                metal::MTLResourceOptions::StorageModeShared,
+            );
+            let blit = command.new_blit_command_encoder();
+            blit.copy_from_texture_to_buffer(
+                texture,
+                0,
+                0,
+                metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                metal::MTLSize {
+                    width: output.width as u64,
+                    height: output.height as u64,
+                    depth: 1,
+                },
+                &b,
+                0,
+                output.width as u64 * 8,
+                output.width as u64 * output.height as u64 * 8,
+                metal::MTLBlitOption::None,
+            );
+            blit.end_encoding();
+            b
+        };
+        #[cfg(test)]
+        let mut presented = None;
+        let readback = if unclipped_capture {
+            let target = capture_target.as_ref().unwrap();
+            present(
+                target,
+                &crate::OverlayParams {
+                    output: if params.output[0] == 3. {
+                        [0.; 4]
+                    } else {
+                        params.output
+                    },
+                    channels: 0,
+                    ..params
+                },
+            );
+            #[cfg(test)]
+            {
+                presented = Some(read_texture(destination));
+            }
+            Some(read_texture(target))
+        } else if read != Readback::None {
+            // What was presented, exactly: the drawable itself.
+            Some(read_texture(destination))
+        } else {
+            None
+        };
+        trace.lock().unwrap().encode_end = now();
+        Some(Submission {
+            drawable,
+            trace,
+            command,
+            surface: picture.surface,
+            readback,
+            #[cfg(test)]
+            presented,
+            #[cfg(test)]
+            before_completed: None,
+            width: output.width,
+            height: output.height,
+            failures: picture.failures,
+            stand_ins: picture.stand_ins,
+            compat_late: picture.compat_late,
+        })
+    }
+}
 pub struct Submission {
     pub drawable: Option<metal::MetalDrawable>,
     pub trace: Arc<std::sync::Mutex<Trace>>,
     pub command: metal::CommandBuffer,
-    /// The engine's queue.
-    queue: metal::CommandQueue,
-    /// When the queue's last completed frame left the GPU (seconds, bits).
-    gpu_free: Arc<std::sync::atomic::AtomicU64>,
     pub surface: Arc<ExportedSurface>,
     pub readback: Option<metal::Buffer>,
     /// Tests: the presented picture of a capture whose readback skipped the
@@ -1460,9 +1682,12 @@ impl Engine {
         Ok(Self {
             mastering: Default::default(),
             gpu_free: Default::default(),
-            // Use the producer's actual queue. Metal tracks the shared source
-            // texture between producer and consumer command buffers. No CPU
-            // completion wait or cross-queue race is needed (§3.3 / N8).
+            present_queue: metal.new_command_queue(),
+            drawn: metal.new_event(),
+            draws: 0,
+            playing_frame: None,
+            // The producer's actual queue: `drawn` is signalled on it after
+            // each frame, so presents need no CPU completion wait (N8).
             queue: unsafe {
                 let hal = gpu.queue.as_hal::<wgpu_hal::api::Metal>().unwrap();
                 metal::CommandQueueRef::from_ptr(
@@ -2399,7 +2624,8 @@ impl Engine {
         let current = |c: &CachedFrame| {
             c.key.content != key.content
                 || c.key.same_content(key)
-                || (c.whole && c.key.same_scene_content(key))
+                // Drawn ahead, perhaps before Auto changed the resolution.
+                || ((c.whole || c.ahead) && c.key.same_scene_content(key))
         };
         // A frame is of its key and its composition.
         let of = |c: &CachedFrame| c.key == key && c.composition == scene.comp;
@@ -2492,7 +2718,9 @@ impl Engine {
             && self.setup_edition(scene) == scene.doc.edition()
             && self.focus_group.is_none()
             && self.point_edit_layer.is_none()
-            && self.studio_view == crate::studio::ViewCamera::Active;
+            && self.studio_view == crate::studio::ViewCamera::Active
+            // Its own read-ahead uploads the next frame on disk.
+            && read != Readback::Ahead;
         // A playing or paused frame waits a moment for its frame on disk
         // rather than drawing what was rendered because it can't be drawn
         // in time (a dragged one never waits).
@@ -2566,6 +2794,7 @@ impl Engine {
             (true, false) => 1,
             (true, true) => 2,
         };
+        let mut drawn = None;
         let mut size = disk.as_ref().map_or(size, |(size, _)| *size);
         size = uploaded.as_ref().map_or(size, |next| next.size);
         let (surface, failures) = if let Some(next) = uploaded {
@@ -2576,7 +2805,9 @@ impl Engine {
             size = shown.0.size;
             shown
         } else if let Some(index) = hit {
-            let entry = self.cache.remove(index).unwrap();
+            let mut entry = self.cache.remove(index).unwrap();
+            entry.ahead = false;
+            drawn = entry.drawn;
             let found = (entry.surface.clone(), entry.failures.clone());
             size = entry.surface.size;
             self.cache.push_back(entry);
@@ -2702,6 +2933,7 @@ impl Engine {
                     }
                     t.images_over = self.renderer.image_over_budget();
                 }
+                drawn = Some(self.mark_drawn(Some(&trace)));
                 let effect_program_us = self.renderer.take_effect_program_build_us();
                 if count_work && effect_program_us > 0 {
                     eprintln!(
@@ -2743,11 +2975,31 @@ impl Engine {
                         surface: surface.clone(),
                         failures: failures.clone(),
                         whole: is_whole,
+                        ahead: read == Readback::Ahead,
+                        drawn,
                     });
                 }
                 (surface, failures)
             }
         };
+        if read == Readback::Ahead {
+            return Ok(Some(Submission {
+                drawable: None,
+                trace,
+                command: self.queue.new_command_buffer().to_owned(),
+                surface,
+                readback: None,
+                #[cfg(test)]
+                presented: None,
+                #[cfg(test)]
+                before_completed: None,
+                width: output.width,
+                height: output.height,
+                failures,
+                stand_ins,
+                compat_late,
+            }));
+        }
         // Keep every viewer's current good surface, including frames drawn
         // directly rather than by the settler. Idle/cache eviction must not
         // return visible storage to the reusable pool.
@@ -2775,6 +3027,8 @@ impl Engine {
                     surface: surface.clone(),
                     failures: failures.clone(),
                     whole: is_whole,
+                    ahead: false,
+                    drawn: None,
                 },
             ));
         }
@@ -2797,56 +3051,37 @@ impl Engine {
                 .get_or_insert_with(|| crate::scopes::Tap::new(self.gpu.device.clone()))
                 .frame(&self.gpu.device, &self.gpu.queue, &surface, config, frames);
         }
-        let source = unsafe {
-            let hal = surface.texture.as_hal::<wgpu_hal::api::Metal>().unwrap();
-            metal::TextureRef::from_ptr(
-                (hal.raw_handle() as *const _ as *mut metal::MTLTexture).cast(),
-            )
-            .to_owned()
+        let picture = Drawn {
+            surface,
+            failures,
+            size,
+            whole,
+            at: drawn,
+            stand_ins,
+            compat_late,
         };
-        trace.lock().unwrap().drawable_asked = now();
-        let drawable = if let Some(layer) = layer {
-            // A rebuilt engine has a new device; the layer follows it.
-            if layer.device().as_ptr() != self.metal.as_ptr() {
-                layer.set_device(&self.metal);
-            }
-            let Some(d) = layer.next_drawable() else {
-                return Ok(None);
-            };
-            Some(d.to_owned())
-        } else {
-            None
-        };
-        trace.lock().unwrap().drawable_acquired = now();
-        // The drawable is what is shown. A layer resized after the last
-        // configure (its size publication can lag or be refused) is drawn at
-        // its real size: dropping the drawable would retry this frame forever
-        // and never show another.
-        let output = match &drawable {
-            Some(d) => output.resized(d.texture().width() as u32, d.texture().height() as u32),
-            None => output,
-        };
-        if drawable.is_none()
+        let present = self.present(picture, output, layer, overlays, hdr, read, trace)?;
+        Ok(present.encode(&mut self.capture_target))
+    }
+    /// The present of `picture` in `output` on `layer` (or offscreen).
+    #[allow(clippy::too_many_arguments)]
+    fn present(
+        &mut self,
+        picture: Drawn,
+        output: Output,
+        layer: Option<&metal::MetalLayer>,
+        overlays: &crate::OverlayGeometry,
+        hdr: Option<crate::color::HdrView>,
+        read: Readback,
+        trace: Arc<std::sync::Mutex<Trace>>,
+    ) -> Result<Present> {
+        if layer.is_none()
             && self.offscreen.as_ref().is_none_or(|t| {
                 t.width() != output.width as u64 || t.height() != output.height as u64
             })
         {
-            let desc = metal::TextureDescriptor::new();
-            desc.set_texture_type(metal::MTLTextureType::D2);
-            desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
-            desc.set_width(output.width as u64);
-            desc.set_height(output.height as u64);
-            desc.set_storage_mode(metal::MTLStorageMode::Private);
-            desc.set_usage(
-                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
-            );
-            self.offscreen = Some(self.metal.new_texture(&desc));
+            self.offscreen = Some(picture_texture(&self.metal, output));
         }
-        let destination = drawable.as_ref().map_or_else(
-            || self.offscreen.as_ref().unwrap().as_ref(),
-            |d| d.texture(),
-        );
-        let command = self.queue.new_command_buffer().to_owned();
         let mut params = overlays.params();
         params.output = hdr
             .map_or(self.mastering, |v| v.mastering(self.mastering))
@@ -2858,127 +3093,81 @@ impl Engine {
             Some(v) if params.output[0] != 3. => [v.mastering_peak / 203., 1.],
             _ => [1., 0.],
         };
-        params.reduced = u32::from(size != Size::new(output.width, output.height));
-        params.whole = u32::from(whole);
-        params.drawable = [output.width as f32, output.height as f32];
-        params.canvas = match output.crop {
-            Some(c) => [
-                c.x as f32,
-                c.y as f32,
-                c.canvas_width as f32,
-                c.canvas_height as f32,
-            ],
-            None => [0., 0., output.width as f32, output.height as f32],
-        };
-        // A capture reads the engine's frame, not the display's picture: the
-        // SDR delivery clip (mode 3) and the channel view are presentation
-        // only, so a capture of such a view is drawn again without them.
-        let unclipped_capture = capture && (params.output[0] == 3. || params.channels != 0);
-        if unclipped_capture
-            && self.capture_target.as_ref().is_none_or(|t| {
-                t.width() != output.width as u64 || t.height() != output.height as u64
-            })
-        {
-            let desc = metal::TextureDescriptor::new();
-            desc.set_texture_type(metal::MTLTextureType::D2);
-            desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
-            desc.set_width(output.width as u64);
-            desc.set_height(output.height as u64);
-            desc.set_storage_mode(metal::MTLStorageMode::Private);
-            desc.set_usage(
-                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
-            );
-            self.capture_target = Some(self.metal.new_texture(&desc));
-        }
-        let present = |target: &metal::TextureRef, params: &crate::OverlayParams| {
-            let desc = metal::RenderPassDescriptor::new();
-            let color = desc.color_attachments().object_at(0).unwrap();
-            color.set_texture(Some(target));
-            color.set_load_action(metal::MTLLoadAction::Clear);
-            color.set_store_action(metal::MTLStoreAction::Store);
-            let pass = command.new_render_command_encoder(desc);
-            pass.set_render_pipeline_state(&self.pipeline);
-            pass.set_fragment_texture(0, Some(&source));
-            pass.set_fragment_bytes(
-                0,
-                size_of_val(params) as u64,
-                (params as *const crate::OverlayParams).cast(),
-            );
-            pass.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
-            pass.end_encoding();
-        };
-        present(destination, &params);
-        let read_texture = |texture: &metal::TextureRef| {
-            let b = self.metal.new_buffer(
-                output.width as u64 * output.height as u64 * 8,
-                metal::MTLResourceOptions::StorageModeShared,
-            );
-            let blit = command.new_blit_command_encoder();
-            blit.copy_from_texture_to_buffer(
-                texture,
-                0,
-                0,
-                metal::MTLOrigin { x: 0, y: 0, z: 0 },
-                metal::MTLSize {
-                    width: output.width as u64,
-                    height: output.height as u64,
-                    depth: 1,
-                },
-                &b,
-                0,
-                output.width as u64 * 8,
-                output.width as u64 * output.height as u64 * 8,
-                metal::MTLBlitOption::None,
-            );
-            blit.end_encoding();
-            b
-        };
-        #[cfg(test)]
-        let mut presented = None;
-        let readback = if unclipped_capture {
-            let target = self.capture_target.as_ref().unwrap();
-            present(
-                target,
-                &crate::OverlayParams {
-                    output: if params.output[0] == 3. {
-                        [0.; 4]
-                    } else {
-                        params.output
-                    },
-                    channels: 0,
-                    ..params
-                },
-            );
-            #[cfg(test)]
-            {
-                presented = Some(read_texture(destination));
-            }
-            Some(read_texture(target))
-        } else if read != Readback::None {
-            // What was presented, exactly: the drawable itself.
-            Some(read_texture(destination))
-        } else {
-            None
-        };
-        trace.lock().unwrap().encode_end = now();
-        Ok(Some(Submission {
-            drawable,
+        params.whole = u32::from(picture.whole);
+        Ok(Present {
+            // One not drawn here (settled or uploaded) follows all work so far.
+            drawn_at: picture.at.unwrap_or_else(|| self.mark_drawn(None)),
+            drawn: self.drawn.clone(),
+            metal: self.metal.clone(),
+            queue: self.present_queue.clone(),
+            pipeline: self.pipeline.clone(),
+            offscreen: self.offscreen.clone().filter(|_| layer.is_none()),
+            layer: layer.cloned(),
+            picture,
+            params,
+            output,
+            read,
             trace,
-            command,
-            queue: self.queue.clone(),
-            gpu_free: self.gpu_free.clone(),
-            surface,
-            readback,
-            #[cfg(test)]
-            presented,
-            #[cfg(test)]
-            before_completed: None,
-            width: output.width,
-            height: output.height,
-            failures,
-            stand_ins,
-            compat_late,
-        }))
+        })
+    }
+    /// The present, at its turn, of the playing frame of `spec` that waits
+    /// drawn ahead; it goes on waiting until [`Self::shown`].
+    pub(crate) fn present_ahead(
+        &mut self,
+        scene: &Scene,
+        spec: &FrameSpec,
+        layer: Option<&metal::MetalLayer>,
+        overlays: &crate::OverlayGeometry,
+        read: Readback,
+        trace: Arc<std::sync::Mutex<Trace>>,
+    ) -> Option<Present> {
+        let hdr = self.sync_hdr(scene);
+        let size = spec.size_in(scene);
+        let key = self.cache_key(scene, spec, size);
+        let c = self
+            .cache
+            .iter()
+            .find(|c| c.ahead && c.key == key && c.composition == scene.comp)?;
+        let picture = Drawn {
+            surface: c.surface.clone(),
+            failures: c.failures.clone(),
+            size: c.surface.size,
+            whole: spec.whole_composition(scene).is_some(),
+            at: c.drawn,
+            stand_ins: false,
+            compat_late: Vec::new(),
+        };
+        trace.lock().unwrap().cache_hit = true;
+        self.present(picture, spec.output, layer, overlays, hdr, read, trace)
+            .ok()
+    }
+    /// A frame drawn ahead was shown from its [`Present`].
+    pub(crate) fn shown(&mut self, surface: &Arc<ExportedSurface>) {
+        for c in &mut self.cache {
+            c.ahead &= !Arc::ptr_eq(&c.surface, surface);
+        }
+    }
+    /// Counts a frame drawn, signalling `drawn` when the GPU has drawn it
+    /// (and all submitted before it), and notes in `trace` its own GPU time.
+    fn mark_drawn(&mut self, trace: Option<&Arc<std::sync::Mutex<Trace>>>) -> u64 {
+        self.draws += 1;
+        let marker = self.queue.new_command_buffer();
+        marker.encode_signal_event(&self.drawn, self.draws);
+        let (trace, gpu_free) = (trace.cloned(), self.gpu_free.clone());
+        marker.add_completed_handler(
+            &block::ConcreteBlock::new(move |_: &metal::CommandBufferRef| {
+                let done = now();
+                let free = gpu_free.swap(done.to_bits(), std::sync::atomic::Ordering::AcqRel);
+                if let Some(trace) = &trace {
+                    let mut t = trace.lock().unwrap();
+                    let start = t.render_submitted.max(f64::from_bits(free));
+                    t.render_gpu_ms = Some(((done - start) * 1e3).max(0.));
+                }
+            })
+            .copy(),
+        );
+        marker.commit();
+        self.draws
     }
     #[cfg(test)]
     pub(crate) fn invalidate_submission(&self, submission: &mut Submission) {
@@ -2987,7 +3176,9 @@ impl Engine {
         // Releasing its buffer before commit gives a real Invalid Resource
         // completion, without executing a faulting shader.
         submission.command = objc2::rc::autoreleasepool(|_| {
-            let command = self.queue.new_command_buffer_with_unretained_references();
+            let command = self
+                .present_queue
+                .new_command_buffer_with_unretained_references();
             let buffer = self.metal.new_buffer(4096, metal::MTLResourceOptions::StorageModePrivate);
             let blit = command.new_blit_command_encoder();
             blit.fill_buffer(&buffer, metal::NSRange::new(0, 4096), 0);
@@ -3003,12 +3194,19 @@ impl Engine {
             .then(|| FrameSpec::text_grid_scale(scene, output, self.memory_client.grant()))
             .flatten()
     }
-    /// A pooled surface of `size` for a frame the cache will hold, making
-    /// room in the cache first.
-    fn cache_surface(&mut self, size: Size) -> Result<Arc<ExportedSurface>> {
-        self.cache_surface_for(size, false)
+    /// How many playing frames of `spec`'s size may wait finished in the
+    /// output cache beside the one on screen: none when memory is short.
+    pub(crate) fn frames_ahead(&self, spec: &FrameSpec) -> usize {
+        let most = playing_ahead(self.playing_frame, crate::memory::pressure());
+        most.min(self.output_capacity(spec.render_size(), true) - 1)
     }
-    fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
+    /// Lets go of the oldest cached frame that is not waiting for its turn.
+    fn drop_shown(&mut self) -> bool {
+        let shown = self.cache.iter().position(|c| !c.ahead);
+        shown.and_then(|at| self.cache.remove(at)).is_some()
+    }
+    /// How many output surfaces of `size` the cache holds.
+    fn output_capacity(&self, size: Size, playing: bool) -> usize {
         let bytes = u64::from(size.width) * u64::from(size.height) * 8;
         // PM_FIX_OUT_HALF: the output frame cache keeps within half the
         // engine's grant, leaving the rest to decode and conversion.
@@ -3024,10 +3222,25 @@ impl Engine {
         // A linear playback run needs its current and upcoming surfaces,
         // not a long cache of frames it has already passed. Returning those
         // bytes lets the same grant retain the live video working set.
-        let capacity =
-            ((limit / bytes).clamp(1, if playing { 3 } else { CACHED_OUTPUT_FRAMES })) as usize;
+        let most = if playing {
+            let ahead = playing_ahead(self.playing_frame, crate::memory::pressure());
+            (ahead as u64 + 1).clamp(3, CACHED_OUTPUT_FRAMES)
+        } else {
+            CACHED_OUTPUT_FRAMES
+        };
+        (limit / bytes.max(1)).clamp(1, most) as usize
+    }
+    /// A pooled surface of `size` for a frame the cache will hold, making
+    /// room in the cache first.
+    fn cache_surface(&mut self, size: Size) -> Result<Arc<ExportedSurface>> {
+        self.cache_surface_for(size, false)
+    }
+    fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
+        let capacity = self.output_capacity(size, playing);
         while self.cache.len() >= capacity {
-            self.cache.pop_front();
+            if !self.drop_shown() {
+                self.cache.pop_front();
+            }
         }
         self.pool
             .retain(|s| s.size == size || Arc::strong_count(s) > 1);
@@ -3060,9 +3273,10 @@ impl Engine {
                 .iter()
                 .any(|s| s.size == size && Arc::strong_count(s) == 1)
         {
-            if self.cache.pop_front().is_none() {
-                // Only pinned surfaces remain. A frame in flight cannot be
-                // reclaimed; the existing eleven-surface bound still applies.
+            if !self.drop_shown() {
+                // Only pinned surfaces and frames waiting for their turn
+                // remain. A frame in flight cannot be reclaimed; the
+                // existing eleven-surface bound still applies.
                 break;
             }
         }
@@ -3258,6 +3472,8 @@ impl Engine {
                         surface: done.surface,
                         failures: failures.into(),
                         whole: is_whole,
+                        ahead: false,
+                        drawn: None,
                     });
                     Settled::Kept
                 } else {
@@ -3475,28 +3691,6 @@ impl Submission {
             objc2_quartz_core::CATransaction::flush();
         });
     }
-    /// The render's own GPU time, from an empty command buffer between it and
-    /// the present pass: the queue completes them in order. (The present
-    /// pass's start says too little, as its vertex work starts while the
-    /// render's last pixels are drawn; its end too much, as it can wait for
-    /// the display to let go of the drawable.)
-    fn time_render(&self) {
-        if self.trace.lock().unwrap().render_submitted == 0. {
-            return;
-        }
-        let marker = self.queue.new_command_buffer();
-        let (trace, gpu_free) = (self.trace.clone(), self.gpu_free.clone());
-        marker.add_completed_handler(
-            &block::ConcreteBlock::new(move |_: &metal::CommandBufferRef| {
-                let done = now();
-                let free = f64::from_bits(gpu_free.load(std::sync::atomic::Ordering::Acquire));
-                let mut t = trace.lock().unwrap();
-                t.render_gpu_ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
-            })
-            .copy(),
-        );
-        marker.commit();
-    }
     fn submit_inner(
         &self,
         due: Option<f64>,
@@ -3504,7 +3698,6 @@ impl Submission {
         synced: bool,
     ) {
         let synced = synced && self.drawable.is_some();
-        self.time_render();
         if let Some(drawable) = &self.drawable {
             presents_with_transaction(drawable, synced);
             self.trace.lock().unwrap().present_requested = now();
@@ -3543,7 +3736,6 @@ impl Submission {
         );
         let t = self.trace.clone();
         let lease = self.surface.clone();
-        let gpu_free = self.gpu_free.clone();
         #[cfg(test)]
         let before_completed = self.before_completed.clone();
         self.command.add_completed_handler(
@@ -3560,7 +3752,6 @@ impl Submission {
                 let mut t = t.lock().unwrap();
                 t.gpu_start = gpu_time(b, true);
                 t.gpu_done = gpu_time(b, false);
-                gpu_free.store(t.gpu_done.to_bits(), std::sync::atomic::Ordering::Release);
                 t.completed = now();
                 t.gpu_ok = b.status() == metal::MTLCommandBufferStatus::Completed;
                 drop(t);
@@ -4693,6 +4884,8 @@ mod playback_pool_tests {
                 surface: surface.clone(),
                 failures: Arc::default(),
                 whole: true,
+                ahead: false,
+                drawn: None,
             });
         };
         // Paused pictures cached, and the settled picture shown and the
@@ -4828,6 +5021,8 @@ mod playback_pool_tests {
                     surface: surface.clone(),
                     failures: Arc::default(),
                     whole: true,
+                    ahead: false,
+                    drawn: None,
                 });
             }
             // Alternate exact cached pictures and uncached stand-ins, with
@@ -4900,6 +5095,94 @@ mod paused_media_tests {
             assert!(Instant::now() < deadline, "the clip's frame never landed");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    #[test]
+    fn frames_wait_ahead_only_while_memory_allows() {
+        use crate::memory::Pressure::{Critical, Normal, Warning};
+        assert_eq!(playing_ahead(Some(1. / 30.), Normal), 5);
+        assert_eq!(playing_ahead(Some(1. / 60.), Normal), 9);
+        for (frame, pressure) in [
+            (None, Normal),
+            (Some(1. / 30.), Warning),
+            (Some(1. / 30.), Critical),
+        ] {
+            assert_eq!(playing_ahead(frame, pressure), 0);
+        }
+    }
+    /// A playing frame drawn ahead is shown at its turn without being drawn
+    /// again, and is the picture its turn would have drawn. It waits through
+    /// a change of resolution, and an edit retires it.
+    #[test]
+    fn a_frame_drawn_ahead_is_the_picture_of_its_turn() {
+        let mut engine = Engine::new(Gpu::new("ahead-test").unwrap()).unwrap();
+        engine.keep_playback_loop = false;
+        let mut scene = stripes();
+        let output = Output {
+            width: 64,
+            height: 64,
+            display: 0,
+            headroom: 1.,
+            crop: None,
+        };
+        let at = |frame: i64, scale: f64| FrameSpec {
+            exact: false,
+            moment: Moment::Playing,
+            scale,
+            ..FrameSpec::exact(
+                Ticks::new(frame * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap(),
+                output,
+            )
+        };
+        let ahead = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let none = Default::default();
+                let sub = engine
+                    .frame(scene, spec, None, &none, Readback::Ahead, Arc::default())
+                    .unwrap()
+                    .unwrap();
+                sub.commit();
+                sub.complete().unwrap();
+                if !sub.stand_ins {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the clip's frame never landed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let hit = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
+            let trace = Arc::new(std::sync::Mutex::new(Trace::default()));
+            let none = Default::default();
+            let sub = engine
+                .frame(scene, spec, None, &none, true, trace.clone())
+                .unwrap()
+                .unwrap();
+            sub.commit();
+            sub.complete().unwrap();
+            let hit = trace.lock().unwrap().cache_hit;
+            (hit, sub.pixels())
+        };
+        let shown = drawn(&mut engine, &scene, at(0, 1.));
+        assert!(!shown.is_empty());
+        for (frame, scale) in [(1, 1.), (2, 0.5), (3, 1.)] {
+            ahead(&mut engine, &scene, at(frame, scale));
+        }
+        let mut apart = Engine::new(Gpu::new("at-its-turn-test").unwrap()).unwrap();
+        for (frame, scale) in [(1, 1.), (2, 0.5), (3, 1.)] {
+            let (cached, pixels) = hit(&mut engine, &scene, at(frame, scale));
+            assert!(cached, "frame {frame} was drawn again");
+            assert!(
+                pixels == drawn(&mut apart, &scene, at(frame, scale)),
+                "frame {frame}"
+            );
+        }
+        ahead(&mut engine, &scene, at(4, 1.));
+        scene.content += 1;
+        assert!(
+            !hit(&mut engine, &scene, at(4, 1.)).0,
+            "an edit draws it again"
+        );
+        assert!(engine.cache.len() <= 6 && engine.pool.len() <= POOL_BOUND);
     }
     /// A paused frame shows a large clip drawn small exactly as an export
     /// (a capture) draws it: the source read through the export's path, not

@@ -326,6 +326,72 @@ fn a_drag_shows_stand_ins_and_the_exact_frame_lands_without_another_input() {
     assert_eq!(landed.error, None);
 }
 
+/// Playing frames are drawn ahead of their turn and shown at it; an edit made
+/// while playing retires them, and shows without playback stopping.
+#[test]
+fn playing_frames_are_drawn_ahead_until_an_edit() {
+    let shapes = |x: f64| {
+        snapshot(&format!(
+            r##"{{"id":"P","name":"P","compId":"C","compName":"C","w":640,"h":360,"fps":30,"dur":3,"bg":"#101820",
+            "layers":[{}],"comps":{{}},"assets":{{}},"markers":[],"work":[0,3],"params":{{}}}}"##,
+            shape("top", "#FF0000", x)
+        ))
+    };
+    let first = shapes(100.);
+    let service = service("drawn-ahead");
+    let v = service
+        .viewer(config(
+            first.clone(),
+            MediaCatalog::default(),
+            output(320, 180),
+        ))
+        .unwrap();
+    wait(&v, "first frame", |s| s.frame.is_some());
+    v.command(C::Play {
+        rate: PlaybackRate::NORMAL,
+    })
+    .unwrap();
+    // Eight different frames of `revision` that waited finished for their turn.
+    let ahead = |revision: u64| {
+        let mut times = std::collections::BTreeSet::new();
+        let start = Instant::now();
+        while times.len() < 8 {
+            let status = v.status();
+            assert_eq!(status.error, None);
+            if let Some(f) = status.frame.filter(|f| {
+                f.moment == Moment::Playing && f.cache_hit && f.stamp.revision == revision
+            }) {
+                assert_eq!(f.scale, 1.);
+                times.insert(f.time.get());
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "drawn ahead at revision {revision}: {times:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    ahead(first.revision);
+    let mut edited = shapes(200.);
+    edited.doc_id = first.doc_id;
+    edited.revision = first.revision + 1;
+    let revision = edited.revision;
+    v.snapshot(edited).unwrap();
+    let shown = wait(&v, "the edit, playing", |s| {
+        s.frame
+            .as_ref()
+            .is_some_and(|f| f.stamp.revision == revision)
+    });
+    assert_eq!(shown.frame.unwrap().moment, Moment::Playing);
+    ahead(revision);
+    v.command(C::Pause).unwrap();
+    wait(&v, "the exact stopped frame", |s| {
+        s.frame
+            .as_ref()
+            .is_some_and(|f| f.moment == Moment::Paused && f.stamp.revision == revision)
+    });
+}
+
 #[test]
 fn a_fixed_quality_renders_every_frame_at_that_resolution() {
     let s = project("clip");
