@@ -1,8 +1,20 @@
 //! Three-way merge of two sides' files against the version they share: whole
 //! files by path, text files line by line. Anything both sides changed in
 //! ways that can't be combined is a clash, never a guess.
+//!
+//! manifest.json is the one file read for what it says: the fields a
+//! release owns are never a side's edit, and when its lines clash its keys
+//! merge one by one.
 use crate::{File, Files};
+use serde_json::{Map, Value};
 use std::{collections::BTreeSet, ops::Range};
+
+/// The manifest at the top of every extension.
+const MANIFEST: &str = "manifest.json";
+/// Manifest fields a release owns: publishing writes them into what uploads
+/// (its version, and a fork's lineage), and an update brings its own. A side
+/// whose manifest differs from the base only in these made no edit to it.
+const RELEASE_OWNED: [&str; 2] = ["version", "forkedFrom"];
 
 /// Two texts further apart than this many changed lines aren't merged line by
 /// line (bounds the work and memory of the line diff).
@@ -21,14 +33,24 @@ pub fn files(
         .collect();
     let mut out = Files::new();
     let mut clashes = BTreeSet::new();
+    // Our manifest with the release's own fields as the base has them.
+    let release_owned = match (base.get(MANIFEST), ours.get(MANIFEST)) {
+        (Some(b), Some(o)) => as_base(b, o),
+        _ => None,
+    };
     for path in paths {
-        let (b, o, t) = (base.get(path), ours.get(path), theirs.get(path));
+        let (b, mut o, t) = (base.get(path), ours.get(path), theirs.get(path));
+        if path == MANIFEST && release_owned.is_some() {
+            o = release_owned.as_ref();
+        }
         let merged = match (b, o, t) {
             _ if o == t || t == b => Some(o.cloned()),
             _ if o == b => Some(t.cloned()),
             // Both changed it. Deleted on one side, or added on both sides
             // differently (nothing to merge against), clashes.
-            (Some(b), Some(o), Some(t)) => file(b, o, t).map(Some),
+            (Some(b), Some(o), Some(t)) => file(b, o, t)
+                .or_else(|| (path == MANIFEST).then(|| manifest_keys(b, o, t)).flatten())
+                .map(Some),
             _ => None,
         };
         match merged {
@@ -81,6 +103,140 @@ fn file(base: &File, ours: &File, theirs: &File) -> Option<File> {
             return None;
         }
         None => lines(&base.data, &ours.data, &theirs.data)?,
+    };
+    Some(File { data, executable })
+}
+
+fn object(file: &File) -> Option<Map<String, Value>> {
+    match serde_json::from_slice(&file.data) {
+        Ok(Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+/// `ours`, a manifest, with the fields a release owns as `base` has them,
+/// when they differ: `base` itself when nothing else differs, else `ours`
+/// with only those values written back into its text, so its lines (and the
+/// person's edits on them) stay as they are. `None`: nothing to change, or
+/// a text this can't rewrite (the keys then merge one by one).
+fn as_base(base: &File, ours: &File) -> Option<File> {
+    let (b, mut o) = (object(base)?, object(ours)?);
+    let differ: Vec<&str> = RELEASE_OWNED
+        .into_iter()
+        .filter(|key| b.get(*key) != o.get(*key))
+        .collect();
+    if differ.is_empty() {
+        return None;
+    }
+    for key in &differ {
+        match b.get(*key) {
+            Some(value) => o.insert((*key).to_owned(), value.clone()),
+            None => o.remove(*key),
+        };
+    }
+    if o == b {
+        return Some(File {
+            data: base.data.clone(),
+            executable: ours.executable,
+        });
+    }
+    let mut data = ours.data.clone();
+    for key in differ {
+        data = set_value(&data, key, b.get(key)?)?;
+    }
+    Some(File {
+        data,
+        executable: ours.executable,
+    })
+}
+
+/// `text`, a JSON object, with its top-level `key` set to `value` where it
+/// is written, nothing else changed. `None` if no spelling of it is that.
+fn set_value(text: &[u8], key: &str, value: &Value) -> Option<Vec<u8>> {
+    let mut expected = serde_json::from_slice::<Map<String, Value>>(text).ok()?;
+    expected.insert(key.to_owned(), value.clone());
+    let needle = serde_json::to_string(key).ok()?;
+    let token = serde_json::to_string(value).ok()?;
+    let space = |at: &mut usize| {
+        while text.get(*at).is_some_and(u8::is_ascii_whitespace) {
+            *at += 1;
+        }
+    };
+    let mut from = 0;
+    while let Some(found) = text[from..]
+        .windows(needle.len())
+        .position(|w| w == needle.as_bytes())
+    {
+        let mut at = from + found + needle.len();
+        from += found + 1;
+        space(&mut at);
+        if text.get(at) != Some(&b':') {
+            continue;
+        }
+        at += 1;
+        space(&mut at);
+        let Some(end) = value_end(text, at) else {
+            continue;
+        };
+        let out = [&text[..at], token.as_bytes(), &text[end..]].concat();
+        if serde_json::from_slice::<Map<String, Value>>(&out).ok() == Some(expected.clone()) {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Where a string, number, true, false or null starting at `start` ends.
+fn value_end(text: &[u8], start: usize) -> Option<usize> {
+    if text.get(start) == Some(&b'"') {
+        let mut at = start + 1;
+        loop {
+            match text.get(at)? {
+                b'\\' => at += 2,
+                b'"' => return Some(at + 1),
+                _ => at += 1,
+            }
+        }
+    }
+    let end = text[start..]
+        .iter()
+        .position(|c| matches!(c, b',' | b'}' | b']') || c.is_ascii_whitespace())
+        .map_or(text.len(), |n| start + n);
+    (end > start && !matches!(text[start], b'{' | b'[')).then_some(end)
+}
+
+/// A manifest both sides changed on the same lines, merged key by key: a
+/// key both changed differently clashes; the release's own fields are the
+/// new release's. Written out whole, in our order of keys.
+fn manifest_keys(base: &File, ours: &File, theirs: &File) -> Option<File> {
+    let (b, o, t) = (object(base)?, object(ours)?, object(theirs)?);
+    let executable = if ours.executable == theirs.executable || base.executable == theirs.executable {
+        ours.executable
+    } else if base.executable == ours.executable {
+        theirs.executable
+    } else {
+        return None;
+    };
+    let mut merged = o.clone();
+    let keys: BTreeSet<&String> = b.keys().chain(o.keys()).chain(t.keys()).collect();
+    for key in keys {
+        let (bv, ov, tv) = (b.get(key), o.get(key), t.get(key));
+        let value = if RELEASE_OWNED.contains(&key.as_str()) || ov == tv || ov == bv {
+            tv
+        } else if tv == bv {
+            ov
+        } else {
+            return None;
+        };
+        match value {
+            Some(value) => merged.insert(key.clone(), value.clone()),
+            None => merged.remove(key),
+        };
+    }
+    let data = if merged == t {
+        theirs.data.clone()
+    } else {
+        format!("{}\n", serde_json::to_string_pretty(&merged).ok()?).into_bytes()
     };
     Some(File { data, executable })
 }
@@ -285,6 +441,87 @@ mod tests {
         assert_eq!(
             merged("a\nb\nc", "A\nb\nc", "a\nb\nC").as_deref(),
             Some("A\nb\nC")
+        );
+    }
+
+    fn manifests(base: &str, ours: &str, theirs: &str) -> Result<String, Vec<String>> {
+        let one = |text: &str| {
+            Files::from([(
+                MANIFEST.to_owned(),
+                File {
+                    data: text.into(),
+                    executable: false,
+                },
+            )])
+        };
+        files(&one(base), &one(ours), &one(theirs))
+            .map(|merged| String::from_utf8(merged[MANIFEST].data.clone()).unwrap())
+    }
+
+    /// Hand run 2: a folder whose manifest names another version than the
+    /// release it was installed as (a restore, or a fork published at its
+    /// own version) made no edit to it: the update's manifest comes in.
+    #[test]
+    fn a_manifest_differing_only_in_the_releases_own_fields_takes_the_update() {
+        let base = "{\n  \"id\": \"clip-notes\",\n  \"version\": \"1.0.2\",\n  \"name\": \"Clip Notes\"\n}\n";
+        let ours = base.replace("1.0.2", "1.0.1");
+        let theirs = base.replace("1.0.2", "1.0.3");
+        assert_eq!(manifests(base, &ours, &theirs).unwrap(), theirs);
+        // A fork's lineage is the release's too.
+        let forked = base.replace(
+            "\"name\"",
+            "\"forkedFrom\": \"mara/clip-notes@1.0.2\",\n  \"name\"",
+        );
+        assert_eq!(manifests(base, &forked, &theirs).unwrap(), theirs);
+    }
+
+    #[test]
+    fn edits_beside_the_version_are_kept_and_only_real_edits_clash() {
+        let base = "{\n  \"id\": \"clip-notes\",\n  \"version\": \"1.0.2\",\n  \"name\": \"Clip Notes\",\n  \"description\": \"Notes.\",\n  \"apiVersion\": 4\n}\n";
+        // Another line edited, apart from the version: merged line by line,
+        // in the person's own text.
+        let ours = base.replace("1.0.2", "1.0.1").replace("Notes.", "My notes.");
+        let theirs = base.replace("1.0.2", "1.0.3");
+        assert_eq!(
+            manifests(base, &ours, &theirs).unwrap(),
+            base.replace("1.0.2", "1.0.3").replace("Notes.", "My notes.")
+        );
+        // The neighbouring line edited on each side: the keys merge.
+        let ours = base.replace("Clip Notes", "My Clip Notes");
+        let theirs = base.replace("1.0.2", "1.0.3").replace("Notes.", "Their notes.");
+        let merged: Value = serde_json::from_str(&manifests(base, &ours, &theirs).unwrap()).unwrap();
+        assert_eq!(merged["name"], "My Clip Notes");
+        assert_eq!(merged["description"], "Their notes.");
+        assert_eq!(merged["version"], "1.0.3");
+        // One line each (as written compactly): the keys merge.
+        let compact = r#"{"id":"glow","version":"1.1.0","permissions":["network"]}"#;
+        let merged = manifests(
+            compact,
+            r#"{"id":"glow","version":"1.0.0","permissions":[]}"#,
+            r#"{"id":"glow","version":"1.2.0","permissions":["network"]}"#,
+        )
+        .unwrap();
+        let merged: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(merged["version"], "1.2.0");
+        assert_eq!(merged["permissions"], serde_json::json!([]));
+        // The same field changed differently on each side clashes.
+        let ours = base.replace("Notes.", "Mine.");
+        let theirs = base.replace("Notes.", "Theirs.");
+        assert_eq!(manifests(base, &ours, &theirs), Err(vec![MANIFEST.to_owned()]));
+    }
+
+    #[test]
+    fn a_value_is_set_where_it_is_written_and_nowhere_else() {
+        let text = br#"{ "nested": {"version": "9"}, "version" : "1.0.1", "x": 1 }"#;
+        let out = set_value(text, "version", &Value::from("1.0.2")).unwrap();
+        assert_eq!(
+            out,
+            br#"{ "nested": {"version": "9"}, "version" : "1.0.2", "x": 1 }"#
+        );
+        let escaped = br#"{"version":"1.0\"1"}"#;
+        assert_eq!(
+            set_value(escaped, "version", &Value::from("2")).unwrap(),
+            br#"{"version":"2"}"#
         );
     }
 

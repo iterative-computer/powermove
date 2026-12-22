@@ -437,8 +437,12 @@ pub struct Host {
     pub settings_page: Option<String>,
     settings_kept_notes: Vec<String>,
     /// Settings › Extensions › History: the versions of the extension whose
-    /// page asked last, by its id.
-    pub(crate) extension_history: Option<(String, Value)>,
+    /// page asked last, by its id, and what its files wait on the person's
+    /// OK for (permission names).
+    pub(crate) extension_history: Option<(String, Value, Vec<String>)>,
+    /// The watch that reads that History again when it changes: a newer
+    /// one ends the older.
+    pub(crate) history_watch: u64,
     /// A section Settings asked to scroll to while its window still opened:
     /// the form takes it once made.
     pub(crate) settings_reveal: Option<String>,
@@ -721,23 +725,7 @@ impl Controller {
                 .ok()?.catalog.originals.remove(asset)
         }));
         runtime.set_agent_environment(environment, open);
-        let observation_kernel = self.kernel.clone();
         runtime.set_agent_media_preview(Arc::new(crate::media_thumbs::reply_preview));
-        runtime.set_agent_capture(Arc::new(move |project, document, revision, times| {
-            let matches = || {
-                observation_kernel
-                    .published(project)
-                    .is_some_and(|p| p.snapshot.doc_id == document && p.revision() == revision)
-            };
-            if !matches() {
-                return Err("Document changed before frame capture".into());
-            }
-            let pngs = crate::mcp::stills(project, times, 960)?;
-            if !matches() {
-                return Err("Document changed during frame capture".into());
-            }
-            Ok(pngs)
-        }));
         let coedit_host = self.mcp.clone();
         runtime.set_agent_completion(Arc::new(move |operation, project, run, payload| {
             if operation == "begin" {
@@ -1173,7 +1161,8 @@ impl Controller {
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             "settingsKeptNotes":self.builtins.settings_kept_notes,
-            "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions)| json!({"id":id,"versions":versions})),
+            "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
+                "waiting":(!waiting.is_empty()).then(|| pm_services::surfaces::store::waiting_text(waiting))})),
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
             "agentPopover":self.builtins.opening_windows.contains("agent")
                 || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w)),
@@ -3393,7 +3382,13 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.builtins.settings_page = Some(page.into());
+        let page = page.into();
+        // An extension's page (the Store's Show History): its History is
+        // read now, not only once the page asks for it.
+        if let Some(id) = page.strip_prefix("extension:") {
+            self.load_extension_history(id.to_owned(), cx);
+        }
+        self.builtins.settings_page = Some(page);
         self.show_builtin("settings", window, cx);
     }
     /// Settings › General › Bring My Workspace…: Settings gives way to the
@@ -4857,16 +4852,34 @@ impl Controller {
                         .unwrap_or_default()
                         .to_owned();
                     let runtime = self.builtins.runtime.clone();
+                    // The Project panel's items: the files they play from.
+                    let originals = (request.input["media"] == true)
+                        .then(|| self.media_base.originals.clone());
                     cx.spawn(async move |this, cx| {
+                        let dragged = originals.is_some();
                         let outcome = cx
                             .background_executor()
                             .spawn(async move {
-                                let records = crate::media::attachment_records(&paths)?;
-                                runtime
-                                    .ok_or("The Agent panel closed.")?
-                                    .agent_attach_for(&project, &thread, records)
+                                let runtime = runtime.ok_or("The Agent panel closed.")?;
+                                let records = match originals {
+                                    Some(originals) => crate::media::project_attachment_records(
+                                        &runtime.project_dropped(),
+                                        &originals,
+                                    )?,
+                                    None => crate::media::attachment_records(&paths)?,
+                                };
+                                runtime.agent_attach_for(&project, &thread, records)
                             })
                             .await;
+                        if dragged {
+                            let _ = this.update(cx, |v, cx| {
+                                if let Some(view) =
+                                    v.builtins.views.get(pm_builtins::PROJECT_PANEL).cloned()
+                                {
+                                    view.update(cx, |v, cx| v.end_drag(cx));
+                                }
+                            });
+                        }
                         if let Err(message) = outcome {
                             let _ = this.update(cx, |v, cx| {
                                 v.errors.borrow_mut().tell("Agent", &message);
@@ -4941,6 +4954,11 @@ impl Controller {
                     // An ordinary window: forward only while Powermove is
                     // active, otherwise behind the other apps (P-CHILD).
                     gpui_macos::child_window::present(&viewer, true);
+                    Ok(Value::Null)
+                }
+                "agent.copy" => {
+                    let text = request.input["text"].as_str().unwrap_or_default();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
                     Ok(Value::Null)
                 }
                 "agent.media" => {

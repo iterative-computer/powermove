@@ -651,7 +651,6 @@ fn timeline_owned(name: &str) -> bool {
             | "prevSelectedEvent"
             | "nextSelectedEvent"
             | "timeline.addKeyframe"
-            | "timeline.addMarker"
             | "timeline.toggleHold"
             | "timeline.toggleSnapping"
             | "timeline.toggleLink"
@@ -2750,7 +2749,6 @@ const DOCUMENT: &[&str] = &[
     "fitView",
     "prevEdge",
     "nextEdge",
-    "timeline.addMarker",
     "timeline.toggleHold",
     "timeline.toggleSnapping",
     "timeline.toggleLink",

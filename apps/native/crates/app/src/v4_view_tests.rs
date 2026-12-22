@@ -249,6 +249,41 @@ fn press_drag_release_stays_on_the_captured_node_outside_its_bounds(cx: &mut Tes
     assert_eq!(log[1].2.buttons, Some(1));
     assert_eq!(log[2].2.buttons, Some(0));
 }
+/// A Project panel item released on a file target reaches it only where the
+/// target asks for media (`dropMedia`), and says that is what it is.
+#[gpui::test]
+fn a_project_item_drops_only_on_a_target_that_takes_media(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":100,"height":80}}), &[]);
+    for (id, name, media) in [(2, "files", false), (3, "media", true)] {
+        ops.extend(node_ops(
+            id,
+            1,
+            "div",
+            json!({"id":name,"data-pm-drop":"files","metadata":{"dropMedia":media},"style":{"width":60,"height":20}}),
+            &["drop"],
+        ));
+    }
+    let (view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    for target in ["files", "media"] {
+        let at = bounds(&mut vcx, target).center();
+        vcx.update(|_, cx| {
+            let drag = crate::v4_view::PanelDrag::of(pm_builtins::PROJECT_PANEL, "clip.mov", None);
+            let image = cx.new(|_| drag.clone());
+            cx.start_drag(gpui::AnyDrag::new(drag, image));
+        });
+        vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    let log = view.update(&mut vcx, |v, _| std::mem::take(&mut v.log));
+    let drops: Vec<_> = log.iter().filter(|(_, event, _)| event == "drop").collect();
+    assert_eq!(drops.len(), 1, "{log:?}");
+    assert_eq!(drops[0].0, 3);
+    assert_eq!(drops[0].2.drag.as_ref().unwrap().types, ["app.powermove.media"]);
+}
 /// A reloaded extension or a swapped fork reuses node ids under a new
 /// generation: nothing bound to the old tree (here a pointer capture) carries over.
 #[gpui::test]
@@ -1730,6 +1765,46 @@ fn a_side_panel_taller_than_its_body_gives_the_body_something_to_scroll(cx: &mut
             assert_eq!(f32::from(bounds(&mut vcx, "n3").size.height), 10.);
         }
     }
+}
+/// An extension's panel docked in a side column is as tall as its content,
+/// as a built-in's is, so the dock's body scrolls to its last button: its
+/// inset never shrinks to the slot it was first given.
+#[gpui::test]
+fn a_docked_extension_panel_gives_its_body_something_to_scroll(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"display":"flex","flexDirection":"column"}}), &[]);
+    ops.extend(node_ops(2, 1, "div", json!({"style":{"height":300,"flexShrink":0}}), &[]));
+    ops.extend(node_ops(3, 1, "div", json!({"style":{"height":20,"flexShrink":0}}), &[]));
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let first = synthetic(&rig, ops);
+    let scroll = gpui::ScrollHandle::new();
+    let handle = scroll.clone();
+    let (_, mut vcx) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| {
+            let mut v = SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx);
+            v.grows = true;
+            v.inset_body = true;
+            v
+        });
+        ScrollingBody {
+            view,
+            scroll: handle,
+        }
+    });
+    vcx.simulate_resize(size(px(400.), px(300.)));
+    for _ in 0..3 {
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+    }
+    vcx.run_until_parked();
+    let inset = tokens().metrics.inset;
+    let reach = f32::from(scroll.max_offset().y);
+    assert!(
+        reach >= 320. + inset - 60. - 0.5,
+        "the body reaches the last row: {reach}"
+    );
 }
 /// S3: a real panel and its real V8 worker under the production gate.
 #[gpui::test]
@@ -4232,6 +4307,45 @@ fn panel_layout_inputs_follow_the_published_tree() {
     assert!(after.anchors.is_empty());
     assert!(after.presences.is_empty());
     assert!(after.native_subtrees.is_empty());
+}
+
+/// Hand run 2: `<text>Marked {count} clips</text>` arrives as one text node
+/// per piece. They draw as one run (not a line each), 0 included; a text
+/// holding anything but words keeps its children.
+#[test]
+fn words_around_a_value_are_one_run() {
+    let piece = |id: u64, parent: u64, words: &str| {
+        let mut ops = node_ops(id, parent, "text", json!({}), &[]);
+        ops.push(Op::SetText {
+            id,
+            text: words.into(),
+        });
+        ops
+    };
+    let mut ops = node_ops(1, 0, "div", json!({}), &[]);
+    ops.extend(node_ops(2, 1, "text", json!({"id":"marked"}), &[]));
+    ops.extend(piece(3, 2, "Marked "));
+    ops.extend(piece(4, 2, "0"));
+    ops.extend(piece(5, 2, " clips"));
+    ops.extend(node_ops(6, 1, "text", json!({"id":"mixed"}), &[]));
+    ops.extend(piece(7, 6, "Deleted "));
+    ops.extend(node_ops(8, 6, "div", json!({}), &[]));
+    let mut surface = Surface::default();
+    surface
+        .apply(Commit {
+            base_revision: 0,
+            ops,
+        })
+        .unwrap();
+    let table = crate::v4_compile::TokenTable::with_controls(tokens(), Default::default());
+    let prepared =
+        crate::v4_compile::Prepared::new_for_panel(Arc::new(surface), "inspector", &table);
+    let marked = prepared.node(2).unwrap();
+    assert_eq!(marked.text.as_deref(), Some("Marked 0 clips"));
+    assert!(marked.children.is_empty());
+    let mixed = prepared.node(6).unwrap();
+    assert_eq!(mixed.text, None);
+    assert_eq!(mixed.children, vec![7, 8]);
 }
 
 /// Where each text block of a transcript starts in its message's quoted text:

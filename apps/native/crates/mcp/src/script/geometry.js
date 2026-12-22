@@ -1,7 +1,7 @@
 // Pure geometry runs in the same bounded script isolate as the calling agent.
 // The only host capability is the composition-scoped, undoable edit_3d call.
 function makeGeometry(edit) {
-  const { abs, cos, sin, min, max, hypot, PI } = Math;
+  const { abs, atan2, cos, sin, min, max, hypot, PI } = Math;
   const check = (condition, message) => {
     if (!condition) throw new Error("pm.geometry: " + message);
   };
@@ -67,7 +67,17 @@ function makeGeometry(edit) {
       const v = cross(sub(point(m, b), p), sub(point(m, c), p));
       for (const i of [a, b, c]) sums[i] = add(sums[i], v);
     }
-    return { ...m, normals: sums.flatMap((v) => unit(v).map((x) => max(-1, min(1, x)))) };
+    check(
+      sums.some((v) => hypot(...v) > 1e-12),
+      "degenerate geometry",
+    );
+    // A cone's tip or an unused vertex spans no area. Any unit normal does.
+    return {
+      ...m,
+      normals: sums.flatMap((v) =>
+        hypot(...v) > 1e-12 ? unit(v).map((x) => max(-1, min(1, x))) : [0, 1, 0],
+      ),
+    };
   }
 
   // Negative inside. A rounded union blends distances only within the fillet.
@@ -241,17 +251,24 @@ function makeGeometry(edit) {
     const closed = !!options.closed,
       n = path.length;
     let u;
-    const rings = path.map((p, i) => {
+    const frames = path.map((_, i) => {
       const t = unit(
         sub(path[closed ? (i + 1) % n : min(n - 1, i + 1)], path[closed ? (i + n - 1) % n : max(0, i - 1)]),
       );
       if (!u || abs(dot(u, t)) > 0.99999) u = abs(t[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
       u = unit(sub(u, mul(t, dot(t, u))));
-      const v = cross(t, u);
+      return { u, v: cross(t, u) };
+    });
+    // Carried once around a loop that leaves its plane, the frame comes back
+    // rotated. Spread that turn along the loop so its ends meet.
+    const last = frames[n - 1].u;
+    const turn = closed ? atan2(dot(last, frames[0].v), dot(last, frames[0].u)) / n : 0;
+    const rings = path.map((p, i) => {
+      const { u, v } = frames[i];
       const r = finite(typeof radius === "function" ? radius(i / (n - 1), i) : radius);
       check(r > 0, "positive sweep radius required");
       return Array.from({ length: sides }, (_, j) => {
-        const a = (2 * PI * j) / sides;
+        const a = (2 * PI * j) / sides - i * turn;
         return add(p, add(mul(u, r * cos(a)), mul(v, r * sin(a))));
       });
     });

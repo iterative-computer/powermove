@@ -149,7 +149,7 @@ pub fn without_revision(mut doc: Value) -> Value {
 /// No media decoder is exercised by this fixture: it describes exact authored
 /// source timing and animation; decoded frame/audio oracles remain macOS gates.
 pub fn clip_project() -> Value {
-    json!({"id":"P-synthetic","name":"Synthetic source handles","compId":"C-main","compName":"Main","w":320,"h":180,"fps":30,"dur":12,"bg":"#000000","work":[0,12],"markers":[],"comps":{},"assets":{"A-video":{"id":"A-video","kind":"video","name":"synthetic-frames.mov","dur":12}},"layers":[{"id":"L-clip","type":"video","name":"Synthetic numbered frames","from":2,"dur":3,"on":true,"d":{"asset":"A-video","fit":"cover","trim":1,"speed":2,"w":320,"h":180},"p":{"opacity":{"v":100,"kf":[{"i":"K-a","t":0,"v":25},{"i":"K-b","t":2,"v":75}],"expr":null}}}]})
+    json!({"id":"P-synthetic","name":"Synthetic source handles","compId":"C-main","compName":"Main","w":320,"h":180,"fps":30,"dur":12,"bg":"#000000","work":[0,12],"comps":{},"assets":{"A-video":{"id":"A-video","kind":"video","name":"synthetic-frames.mov","dur":12}},"layers":[{"id":"L-clip","type":"video","name":"Synthetic numbered frames","from":2,"dur":3,"on":true,"d":{"asset":"A-video","fit":"cover","trim":1,"speed":2,"w":320,"h":180},"p":{"opacity":{"v":100,"kf":[{"i":"K-a","t":0,"v":25},{"i":"K-b","t":2,"v":75}],"expr":null}}}]})
 }
 
 /// Public synthetic projects in every container version the app has written.

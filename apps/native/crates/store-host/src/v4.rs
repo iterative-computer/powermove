@@ -67,19 +67,6 @@ pub fn allowlist() -> impl Iterator<Item = (&'static str, Requirement)> {
         .map(|(op, requirement)| (op.as_str(), *requirement))
 }
 
-/// An op as extension code wrote it, for a refusal the author reads:
-/// `platform.enqueue/ext.net.fetch` is `net.fetch`, `host.enqueue/edit` is
-/// `host.edit`. Never used to look anything up.
-pub fn display(op: &str) -> String {
-    if let Some(rest) = op.strip_prefix("platform.enqueue/") {
-        return rest.strip_prefix("ext.").unwrap_or(rest).to_owned();
-    }
-    match op.strip_prefix("host.enqueue/") {
-        Some(rest) => format!("host.{}", rest.replace('/', " ")),
-        None => op.to_owned(),
-    }
-}
-
 /// The grants a confined v4 extension's calls are checked against: one
 /// method per op that may run confined.
 pub fn method_policy() -> Result<MethodPolicy> {
@@ -148,18 +135,6 @@ mod tests {
             assert_eq!(requirement(op), None, "{op}");
         }
         method_policy().unwrap();
-    }
-
-    #[test]
-    fn a_refusal_names_the_call_as_code_wrote_it() {
-        assert_eq!(display("platform.enqueue/ext.net.fetch"), "net.fetch");
-        assert_eq!(display("platform.enqueue/activatePanel"), "activatePanel");
-        assert_eq!(display("host.enqueue/edit"), "host.edit");
-        assert_eq!(
-            display("host.enqueue/command/panel.project"),
-            "host.command panel.project"
-        );
-        assert_eq!(display("commands.set"), "commands.set");
     }
 
     /// The scan's member names and the runtime's ops describe one API: a

@@ -1269,7 +1269,8 @@ impl Controller {
             Some("import") => match request["file"].as_str().and_then(|t| t.parse::<u64>().ok()) {
                 Some(file) => {
                     let definition = request["layerDefinition"].as_str().map(str::to_owned);
-                    self.import_for_extension(token, file, definition, cx)
+                    let kind = request["type"].as_str().unwrap_or_default().to_owned();
+                    self.import_for_extension(token, file, definition, kind, cx)
                 }
                 None => {
                     if let Some(host) = &self.extensions.host {

@@ -406,7 +406,7 @@ tells you which permissions to declare.
 - `project:write`: undoable edits (`host.edit`, `host.apply`, gestures,
   `host.select`), `workspace.setLayout`, and `workspace.runCommand` for the
   app's editing commands (undo, redo, split, duplicate, delete, trims,
-  nudges, keyframes, markers, new layers, selection, arrange) and your own
+  nudges, keyframes, new layers, selection, arrange) and your own
   commands. Any other command, another extension's included, needs full
   access.
 - `full-access`: `fs`, `shell`, `dialogs` and `media.importFiles`. A Store

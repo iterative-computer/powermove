@@ -61,7 +61,6 @@ pub const EDIT_COMMANDS: &[&str] = &[
     "slideLayer",
     "slipLayers",
     "timeline.addKeyframe",
-    "timeline.addMarker",
     "timeline.toggleHold",
     "addDefaultTransition",
     "newNull",
@@ -169,7 +168,7 @@ impl Rate {
         }
         if self.count >= limit {
             return Err(Error::Host(format!(
-                "Too many {what}: a Store extension makes at most {limit} a second"
+                "Too many {what} at once: a Store extension makes at most {limit} a second"
             )));
         }
         self.count += 1;
@@ -228,9 +227,10 @@ impl Guard {
                     .is_some_and(|(panel, _)| panel == self.id);
                 match own || EDIT_COMMANDS.contains(&name) {
                     true => Ok(()),
-                    false => Err(Error::Host(format!(
-                        "workspace.runCommand runs only editing commands and the extension's own; {name} needs full access"
-                    ))),
+                    false => Err(Error::Host(
+                        "Without full access, an extension runs only editing commands and its own."
+                            .into(),
+                    )),
                 }
             }
             "platform.enqueue/ext.workspace.setTool" => {
@@ -245,9 +245,10 @@ impl Guard {
                 };
                 match allowed {
                     true => Ok(()),
-                    false => Err(Error::Host(format!(
-                        "workspace.setTool picks the app's tools and the extension's own, not {tool}"
-                    ))),
+                    false => Err(Error::Host(
+                        "Without full access, an extension picks only the app’s tools and its own."
+                            .into(),
+                    )),
                 }
             }
             _ => Ok(()),
@@ -343,7 +344,7 @@ mod tests {
             "panel:show:agent",
         ] {
             let refused = check(name).unwrap_err().to_string();
-            assert!(refused.contains("needs full access"), "{name}: {refused}");
+            assert!(refused.contains("Without full access"), "{name}: {refused}");
         }
     }
 

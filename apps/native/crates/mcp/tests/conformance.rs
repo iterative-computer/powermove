@@ -107,8 +107,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
                 "content":{"shape":"rect","w":600,"h":140}},
             {"type":"add_layer","id":"title","name":"Title text","layerType":"text","duration":5,
                 "content":{"text":"Opening title"}},
-            {"type":"group_layers","targets":["plate","title"],"name":"Headline"},
-            {"type":"add_marker","time":0,"name":"Title appears"}
+            {"type":"group_layers","targets":["plate","title"],"name":"Headline"}
         ]}),
     );
     tool("finish_session", json!({"commit":true}));
@@ -131,7 +130,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
         assert_eq!(layer["type"], kind);
         assert_eq!(layer["group"], group["id"]);
     }
-    assert_eq!(state["markers"][0]["name"], "Title appears");
+    assert!(state.get("markers").is_none());
     tool("finish_session", json!({"commit":true}));
 }
 
@@ -1063,8 +1062,6 @@ fn legacy_command_result_bodies_match_tag_source() {
     let commands = json!([
         {"type":"set_layer","target":"L-a","patch":{"visible":false,"name":"Renamed fixture"}},
         {"type":"set_composition","patch":{"name":"Renamed composition","width":1280}},
-        {"type":"add_marker","id":"marker-fixture","time":1.25,"name":"Cue"},
-        {"type":"remove_marker","index":0},
         {"type":"create_section","section":{"id":"section-fixture","layers":[]}},
         {"type":"update_section","sectionId":"section-fixture","layers":[{"id":"Saved-layer","type":"solid"}],"at":1000,"version":{"id":"SV-fixture"}}
     ]);

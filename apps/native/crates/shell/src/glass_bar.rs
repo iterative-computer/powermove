@@ -34,6 +34,10 @@ const INSET: f64 = 4.;
 const LEAD: f64 = 14.;
 /// A symbol button's width: the toolbar's tool segment.
 const SYMBOL_SEGMENT: f64 = 34.;
+/// How much lower a titled button stands than a symbol one: the toolbar
+/// bezel draws its title above its middle, and this centres the title's
+/// capitals in the capsule, as the label's are.
+const TITLE_DROP: f64 = 0.5;
 /// How far a line's end fades when it is longer than its room (the
 /// timeline's text fade).
 const FADE: f64 = 20.;
@@ -92,7 +96,7 @@ define_class!(
 pub(crate) struct Capsule {
     pub(crate) root: Retained<NSView>,
     glass: Retained<NSGlassEffectView>,
-    label: Retained<NSTextField>,
+    pub(crate) label: Retained<NSTextField>,
     /// The quieter second line (hidden while empty).
     detail: Retained<NSTextField>,
     pub(crate) controls: Retained<NSView>,
@@ -381,10 +385,21 @@ impl Capsule {
                 ));
             }
         }
+        // Beside the label the buttons centre by what they draw, not their
+        // frames: a toolbar bezel keeps more room under it than over it.
+        let mut below = 0.;
+        for view in self.controls.subviews().iter() {
+            let Some(b) = view.downcast_ref::<NSButton>() else { continue };
+            let insets = b.alignmentRectInsets();
+            below = (insets.bottom - insets.top) / 2.;
+            let symbol = b.imagePosition() == NSCellImagePosition::ImageOnly;
+            let drop = if stacked || symbol { 0. } else { TITLE_DROP };
+            b.setFrameOrigin(NSPoint::new(b.frame().origin.x, -drop));
+        }
         self.controls.setFrameOrigin(if stacked {
             NSPoint::new(width - CARD_INSET - seg.width, CARD_INSET)
         } else {
-            NSPoint::new(width - INSET - seg.width, ((height - seg.height) / 2.).round())
+            NSPoint::new(width - INSET - seg.width, (height - seg.height) / 2. - below)
         });
         (width, height)
     }

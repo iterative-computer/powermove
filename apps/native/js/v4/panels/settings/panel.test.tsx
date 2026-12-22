@@ -577,6 +577,74 @@ test("an extension's History lists its versions and restores an earlier one", as
   root.dispose();
   f.model.dispose();
 });
+test("an extension waiting on the person's OK says so and asks with Allow…", async () => {
+  const waiting = "Waiting for your OK to use the clipboard";
+  const f = fixture({ extensions: [{ ...extension(), waiting }, { ...extension(), id: "fixture-1", name: "Other" }] });
+  f.model.show("extensions");
+  f.model.viewExtension("fixture-0");
+  await Promise.resolve();
+  f.actions.length = 0;
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  find(root, "Extension status");
+  expect(JSON.stringify(root.inspect().nodes)).toContain(waiting);
+  await event(root, find(root, "Allow…", "push-button").id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "extension.allow", id: "fixture-0" }]);
+  // One that waits on nothing isn't asked.
+  expect(await f.model.perform({ type: "extension.allow", id: "fixture-1" })).toBe(false);
+  root.dispose();
+  f.model.dispose();
+});
+test("a row waiting on the person's OK reads quietly; one that couldn't start reads as an error", async () => {
+  const waiting = "Waiting for your OK to use the internet";
+  const f = fixture({
+    extensions: [
+      { ...extension(), type: "Effects", waiting },
+      { ...extension(), id: "fixture-1", name: "Broken", type: "Effects", attention: "error" as const },
+    ],
+  });
+  f.model.show();
+  f.model.select("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
+  f.model.viewport("Effects", 0, 10);
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const nodes = root.inspect().nodes;
+  // A text node's words are its child's.
+  const words = (node: any) => node.children.map((id: number) => nodes.find((n: any) => n.id === id)?.text).join("");
+  const status = (text: string) =>
+    nodes.find((node: any) => node.props?.role === "status" && words(node).includes(text)) as any;
+  expect(status(waiting).props.metadata.settingsLayout).toBe("secondary");
+  expect(status("Couldn't start").props.metadata.settingsLayout).toBe("error");
+  root.dispose();
+  f.model.dispose();
+});
+test("a Store extension's row shows the Store's picture of it and what it does, else who made it", async () => {
+  const f = fixture({
+    extensions: [
+      { ...extension(), type: "Effects", store: true, about: "Adds a note layer at the playhead.", author: "@mara" },
+      { ...extension(), id: "fixture-1", name: "Quiet", type: "Effects", store: true, about: "", author: "@mara" },
+      { ...extension(), id: "fixture-2", name: "Local", type: "Effects", author: "You", source: "Custom" },
+    ],
+  });
+  f.model.show();
+  f.model.select("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
+  f.model.viewport("Effects", 0, 10);
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const nodes = root.inspect().nodes;
+  const row = (id: string) => nodes.find((node: any) => node.props?.id === `settings.extension.${id}`) as any;
+  expect(row("fixture-0").props.metadata.extensionArt).toBe("fixture-0");
+  expect(row("fixture-2").props.metadata.extensionArt).toBeUndefined();
+  const text = JSON.stringify(nodes);
+  expect(text).toContain("Adds a note layer at the playhead.");
+  expect(text).not.toContain("@mara · Installed");
+  expect(text).toContain("You · Custom");
+  root.dispose();
+  f.model.dispose();
+});
 test("an extension's row turns it on or off with its own switch, without opening its page", async () => {
   const f = fixture({
     extensions: [

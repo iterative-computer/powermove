@@ -735,6 +735,19 @@ test("extension disclosure starts collapsed, persists across navigation, and aut
   expect(model.extensionGroupOpen("Panels")).toBe(true);
   model.dispose();
 });
+test("an extension's page asked for before the host lists it opens, with its History, when it is", async () => {
+  const { model, actions } = fixture({ extensions: [] });
+  model.openExtension("fixture-0");
+  await Promise.resolve();
+  expect(model.active).toBe("extensions");
+  expect(model.detailId).toBeUndefined();
+  expect(actions).toEqual([]);
+  model.publish(publication({ revision: 5, extensions: [extension()] }));
+  await Promise.resolve();
+  expect(model.detailId).toBe("fixture-0");
+  expect(actions).toEqual([{ type: "extension.history", id: "fixture-0" }]);
+  model.dispose();
+});
 test("an extension's page opens from elsewhere whatever the list's filter hides, and asks for its History", async () => {
   const { model, actions } = fixture({ extensions: [{ ...extension(), enabled: false }] });
   model.show();

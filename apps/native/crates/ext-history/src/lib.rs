@@ -182,6 +182,18 @@ pub struct File {
 /// An extension's source files by relative path.
 pub type Files = BTreeMap<String, File>;
 
+/// Changes to any history in this process: bumped each time a version is
+/// made or a name moved, so a view of History reads it again.
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many times a history in this process has changed. A view that read
+/// History when this said `n` is still current while it says `n`.
+pub fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Acquire)
+}
+fn changed() {
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// Runs a history step so that nothing in it, not even a panic, reaches the
 /// change it observes. History is best effort; the change always wins.
 pub fn quietly<T>(step: impl FnOnce() -> T) -> Option<T> {
@@ -355,6 +367,9 @@ pub struct Version {
     /// The first parent, when it is here (a release arrives without its past).
     pub parent: Option<ObjectId>,
     pub author: String,
+    /// Written on this Mac (the person, an agent, the Store's install,
+    /// Powermove), not by a release's publisher.
+    pub local: bool,
     /// Seconds since 1970.
     pub time: i64,
     pub message: String,
@@ -1218,6 +1233,7 @@ fn set_ref(
         Some(app.to_ref(&mut c)),
     )
     .map_err(fail)?;
+    changed();
     Ok(())
 }
 /// Writes a commit of `tree` and makes it the newest version. The first of
@@ -1245,6 +1261,7 @@ fn make_commit(
             parents.iter().copied(),
         )
         .map_err(fail)?;
+    changed();
     Ok(id.detach())
 }
 /// The parents of a version that are here: one that isn't (a release
@@ -1299,6 +1316,7 @@ fn version(repo: &gix::Repository, id: ObjectId) -> Result<Version> {
         tree: decoded.tree(),
         parent: decoded.parents().next().filter(|p| repo.has_object(p)),
         author: author.name.to_string(),
+        local: author.email.ends_with(b"@local.powermove"),
         time: author.seconds(),
         message: decoded.message.to_str_lossy().into_owned(),
     })

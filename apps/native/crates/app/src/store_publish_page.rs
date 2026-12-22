@@ -32,7 +32,12 @@ impl PublishPhase {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Where text starts in a field: a text view's own inset, which the one-line
+/// fields and the menus in the table take too.
+const FIELD_INSET: f32 = 9.;
+
+/// In the order the page shows them, which Tab follows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Field {
     Name,
     Tagline,
@@ -148,6 +153,11 @@ impl PublishPage {
     }
 }
 
+/// The publish page's note on code loaded at run time (`path:line` each).
+pub(super) fn dynamic_imports_note(places: &[String]) -> String {
+    format!("Loads code at run time from: {}.", places.join(", "))
+}
+
 pub(super) fn publish_fix_prompt(
     name: &str,
     id: &str,
@@ -236,7 +246,7 @@ impl StoreWindow {
         }
         let plan = &prepared.plan;
         let mut fields = vec![
-            (Field::Version, "Version", TextKind::Form),
+            (Field::Version, "Version", TextKind::DenseText),
             (
                 Field::Notes,
                 if plan.first_publish {
@@ -249,37 +259,47 @@ impl StoreWindow {
         ];
         if plan.first_publish {
             fields.extend([
-                (Field::Name, "Name", TextKind::Form),
-                (Field::Tagline, "Tagline", TextKind::Form),
+                (Field::Name, "Name", TextKind::DenseText),
+                (Field::Tagline, "Tagline", TextKind::DenseText),
             ]);
         }
         fields.extend(plan.waivable_findings.iter().map(|finding| {
             (
                 Field::Waiver(finding.key()),
                 "Why it’s safe",
-                TextKind::Form,
+                TextKind::DenseText,
             )
         }));
+        // The table's text size, so what is typed matches the row beside it.
+        let mut tokens = self.tokens.clone();
+        tokens.typography.body = tokens.typography.reading;
+        tokens.metrics.gap = FIELD_INSET;
         for (key, label, kind) in fields {
             let field = cx.new(|cx| {
                 let mut field = TextField::new(
                     kind,
                     label,
                     key.value(&page.draft),
-                    self.tokens.clone(),
+                    tokens.clone(),
                     window,
                     cx,
                 );
-                field.set_escape_cancels(true);
+                field.set_host_navigation(true);
+                field.set_placeholder(match key {
+                    Field::Name => "Extension name",
+                    Field::Tagline => "What it does, in one line",
+                    Field::Version => "1.0.0",
+                    Field::Notes if plan.first_publish => "What it does and how to use it",
+                    Field::Notes => "What changed in this version",
+                    Field::Waiver(_) => "Say why, in a sentence",
+                });
                 if key == Field::Notes {
                     field.set_fill(true);
-                }
-                if key == Field::Version {
-                    field.set_code(pm_design::MONO_FONT);
                 }
                 field
             });
             let field_key = key.clone();
+            let next_from = key.clone();
             cx.subscribe(
                 &field,
                 move |v: &mut Self, _, event: &TextEvent, cx| match event {
@@ -300,12 +320,30 @@ impl StoreWindow {
                             v.close_publish(cx);
                         }
                     }
+                    TextEvent::Key("tab") => v.step_publish_field(&next_from, true, cx),
+                    TextEvent::Key("backtab") => v.step_publish_field(&next_from, false, cx),
                     _ => {}
                 },
             )
             .detach();
             page.fields.insert(key, field);
         }
+    }
+
+    /// Tab and Shift-Tab: the next field down or up the table, round again.
+    fn step_publish_field(&mut self, from: &Field, forward: bool, cx: &mut Context<Self>) {
+        let Some(page) = &self.publishing else {
+            return;
+        };
+        let mut order: Vec<_> = page.fields.keys().cloned().collect();
+        order.sort();
+        let Some(at) = order.iter().position(|key| key == from) else {
+            return;
+        };
+        let step = if forward { 1 } else { order.len() - 1 };
+        let next = page.fields[&order[(at + step) % order.len()]].clone();
+        // The field that sent the key is still in its own update.
+        cx.defer(move |cx| next.update(cx, |field, cx| field.begin_editing(cx)));
     }
 
     pub(super) fn open_publish_agent(&mut self, cx: &mut Context<Self>) {
@@ -349,201 +387,262 @@ impl StoreWindow {
         cx.notify();
     }
 
-    pub(super) fn render_publish_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Publish, on the listing's own page: what is typed shows as the
+    /// listing will, over the table it is typed in.
+    pub(super) fn publish_page(&self, cx: &mut Context<Self>) -> Div {
         let page = self.publishing.as_ref().expect("Publish page is open");
         let t = &self.tokens;
-        let c = &t.colors;
-        if page.phase == PublishPhase::Preparing && !t.accessibility.reduce_motion {
-            window.request_animation_frame();
-        }
-        let name = if page.draft.name.trim().is_empty() {
-            &page.name
-        } else {
-            &page.draft.name
+        let (c, m) = (&t.colors, &t.metrics);
+        let column = || div().flex().flex_col().gap(px(t.space.xl));
+        let icon = || self.icon_well(&page.id, page.icon.clone(), m.control * 2.);
+        let Some(prepared) = &page.prepared else {
+            let rows = Check::ALL
+                .into_iter()
+                .map(|check| {
+                    self.check_row(self.check_spinner(page), check.title(), "Checking…".into())
+                        .into_any_element()
+                })
+                .collect();
+            return column()
+                .child(self.title_block(
+                    Some(icon()),
+                    page.name.clone().into(),
+                    [div().child("Checking the extension").into_any_element()],
+                    None,
+                ))
+                .child(self.rows_card(rows));
         };
-        let header = div()
+        let plan = &prepared.plan;
+        let problems = page.draft.problems(plan);
+        let editable = page.phase == PublishPhase::Editing;
+        let first = plan.first_publish;
+        let or = |text: &str, empty: &str| {
+            SharedString::from(if text.trim().is_empty() { empty } else { text }.to_owned())
+        };
+        let title = self.title_block(
+            Some(icon()),
+            or(&page.draft.name, "Extension name"),
+            [div().child(or(&page.draft.tagline, "What it does")).into_any_element()],
+            None,
+        );
+        let (label, enabled) = self.publish_label(page, plan, &problems);
+        let controls = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(t.space.md))
-            .px(px(t.space.xxl))
-            .h(px(t.metrics.toolbar))
-            .bg(rgb(c.panel_secondary))
+            .gap(px(t.space.xl))
+            .text_role(t, Text::Title)
+            .child(self.version_chip(page.draft.version.trim()))
+            .child(self.meta_item(
+                "square.stack.3d.up",
+                kind_label(&page.draft.category).to_owned(),
+                "",
+            ))
             .child(div().flex_1())
-            .child(
+            .children(page.saved.then(|| {
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.sm))
-                    .child(
-                        div()
-                            .text_role(t, Text::Label)
-                            .truncate()
-                            .child(format!("Publish {name}")),
-                    )
-                    .children(
-                        page.saved
-                            .then(|| div().text_color(rgb(c.muted)).child("· Draft saved")),
-                    ),
-            )
+                    .text_role(t, Text::Reading)
+                    .text_color(rgb(c.muted))
+                    .child("Draft saved")
+            }))
             .child(
-                div().flex().flex_1().justify_end().child(
-                    self.button("store-publish-close", "Close", page.phase.closable(), false)
-                        .on_click(cx.listener(|v, _, _, cx| v.close_publish(cx))),
-                ),
+                self.button("store-publish-submit", &label, enabled, true)
+                    .on_click(cx.listener(|v, _, _, cx| v.submit_publish(cx))),
             );
-        let body = if let Some(prepared) = &page.prepared {
-            let viewport = window.viewport_size();
-            let width = f32::from(viewport.width);
-            let top_chrome = t.metrics.toolbar
-                + if self.embedded { 0. } else { t.metrics.toolbar }
-                + t.metrics.border;
-            let body_height = (f32::from(viewport.height) - top_chrome).max(0.);
-            let sidebar_progress = self.transitions.agent_sidebar();
-            let target_agent_width = (width * 0.34)
-                .clamp(360., t.metrics.agent_width)
-                .min((width * 0.45).max(320.));
-            let agent_width = target_agent_width * sidebar_progress;
-            let available = (width - agent_width).max(0.);
-            let form_ratio = 0.44 + 0.04 * sidebar_progress;
-            let form_width = (available * form_ratio)
-                .max(t.settings.sidebar + t.space.section)
-                .min((available * 0.56).max(t.settings.sidebar));
-            let plan = &prepared.plan;
-            let problems = page.draft.problems(plan);
-            let editable = page.phase == PublishPhase::Editing;
-            let form = div()
-                .id("store-publish-form")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .p(px(t.space.xxl))
-                .child(self.publish_form(page, plan, &problems, editable, cx));
-            let footer = self.publish_checks(page, prepared, &problems, cx);
-            let has_agent_sidebar = page.agent_open || agent_width > 0.5;
-            let preview_width = (available
-                - form_width
-                - t.metrics.border
-                - if has_agent_sidebar {
-                    t.metrics.border
-                } else {
-                    0.
-                })
-            .max(0.);
-            let agent_sidebar = has_agent_sidebar.then(|| {
-                self.publish_agent_sidebar(
-                    page,
-                    agent_width,
-                    target_agent_width,
-                    body_height,
-                    window,
-                    cx,
-                )
-            });
+        let count = format!("{} / 160", page.draft.tagline.encode_utf16().count());
+        let mut rows = Vec::new();
+        if first {
+            rows.push(self.publish_row(
+                "photo",
+                "Icon",
+                self.link("store-draft-icon", "Choose Image…")
+                    .when(editable, |d| {
+                        d.on_click(
+                            cx.listener(|v, _, window, cx| v.choose_publish_icon(window, cx)),
+                        )
+                    })
+                    .px(px(FIELD_INSET))
+                    .into_any_element(),
+                None,
+            ));
+            rows.push(self.publish_row(
+                "textformat",
+                "Name",
+                self.publish_input(page, Field::Name, editable),
+                None,
+            ));
+            rows.push(self.publish_row(
+                "doc.text",
+                "Tagline",
+                self.publish_input(page, Field::Tagline, editable),
+                editable.then_some(count),
+            ));
+            rows.push(self.publish_row("square.stack.3d.up", "Kind", self.publish_kind(page, editable, cx), None));
+        }
+        rows.push(self.publish_row(
+            "tag",
+                "Version",
             div()
-                .flex()
-                .flex_1()
-                .min_h(px(0.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .w(px(form_width))
-                        .child(form)
-                        .child(self.kit().separator())
-                        .child(footer),
-                )
-                .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
-                .child(self.publish_preview(page, prepared, preview_width))
-                .children(agent_sidebar)
-        } else {
-            div().flex_1().flex().items_center().justify_center().child(
+                .w(px(m.value_column))
+                .child(self.publish_input(page, Field::Version, editable))
+                .into_any_element(),
+            plan.last_version.as_ref().map(|last| format!("Last published {last}")),
+        ));
+        rows.push(
+            self.publish_row(
+                "book",
+                if first { "About" } else { "What’s new" },
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(t.space.md))
-                    .child(
-                        div()
-                            .text_role(t, Text::Heading)
-                            .child("Checking extension…"),
-                    )
-                    .children(Check::ALL.into_iter().map(|check| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.sm))
-                            .text_color(rgb(c.muted))
-                            .child(self.check_spinner(page))
-                            .child(check.title())
-                    })),
+                    .h(px(m.field * 4.))
+                    .child(self.publish_input(page, Field::Notes, editable))
+                    .into_any_element(),
+                None,
+            ),
+        );
+        let warnings = problems
+            .iter()
+            .filter(|problem| {
+                !matches!(
+                    problem.problem,
+                    Problem::SandboxNotPassed
+                        | Problem::PermissionFinding
+                        | Problem::BlockedFinding
+                        | Problem::WaiverTooShort
+                        | Problem::WaiverTooLong
+                )
+            })
+            .map(|problem| {
+                if first && problem.problem == Problem::NotesTooLong {
+                    "About can be up to 4,000 characters.".into()
+                } else {
+                    problem_text(problem, plan, &page.draft.version)
+                }
+            })
+            .chain(page.problem.clone());
+        rows.extend(warnings.map(|warning| {
+            self.table_row()
+                .text_color(rgb(c.warning))
+                .child(self.kit().symbol(
+                    "exclamationmark.triangle.fill",
+                    ROW_SYMBOL,
+                    Weight::Regular,
+                    c.warning,
+                ))
+                .child(warning)
+                .into_any_element()
+        }));
+        column()
+            .child(title)
+            .child(controls)
+            .child(self.rows_card(rows))
+            .child(self.publish_checks(page, prepared, &problems, cx))
+            .child(
+                div()
+                    .text_role(t, Text::Body)
+                    .text_color(rgb(c.muted))
+                    .child(footer_note(page.phase, first)),
             )
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .text_role(t, Text::Body)
-            .font_family(pm_design::TEXT_FONT)
-            .text_color(rgb(c.text))
-            .bg(rgb(c.window))
-            .when(!self.embedded, |d| d.pt(px(t.metrics.toolbar)))
-            .child(header)
-            .child(self.kit().separator())
-            .child(body)
-            .child(self.kit().settle())
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
     }
 
-    fn publish_form(
+    /// What the page's button says now, and whether it can be pressed.
+    fn publish_label(
         &self,
         page: &PublishPage,
         plan: &Plan,
         problems: &[FieldProblem],
+    ) -> (String, bool) {
+        let extra = Check::ALL
+            .into_iter()
+            .map(|check| check.failures(plan, problems).saturating_sub(1))
+            .sum::<usize>();
+        let blocked = problems.len() + extra;
+        if let Some(progress) = page.phase.progress() {
+            return (progress, false);
+        }
+        match blocked {
+            0 => (format!("Publish {}", page.draft.version.trim()), true),
+            1 => ("Fix 1 Thing to Publish".into(), false),
+            n => (format!("Fix {n} Things to Publish"), false),
+        }
+    }
+
+    /// A row of the listing's table with something to type or choose in it.
+    fn publish_row(
+        &self,
+        symbol: &str,
+        name: &str,
+        value: AnyElement,
+        note: Option<String>,
+    ) -> AnyElement {
+        let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
+        self.table_row()
+            .py(px(t.space.md))
+            .items_start()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(m.field))
+                    .child(self.kit().symbol(symbol, ROW_SYMBOL, Weight::Regular, c.muted)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(m.field))
+                    .w(px(m.value_column * 1.5 - FIELD_INSET))
+                    .font_weight(FontWeight(t.typography.medium_weight))
+                    .child(name.to_owned()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(m.field))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(value),
+            )
+            .children(note.map(|note| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(m.field))
+                    .font_features(kit::tabular())
+                    .text_color(rgb(c.muted))
+                    .child(note)
+            }))
+            .into_any_element()
+    }
+
+    fn publish_kind(
+        &self,
+        page: &PublishPage,
         editable: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> AnyElement {
         let t = &self.tokens;
-        let c = &t.colors;
-        let icon = div()
+        if !editable {
+            return div()
+                .px(px(FIELD_INSET))
+                .child(kind_label(&page.draft.category).to_owned())
+                .into_any_element();
+        }
+        div()
             .flex()
-            .flex_col()
-            .flex_none()
-            .items_center()
-            .gap(px(t.space.xs))
-            .child(self.icon_well(&page.id, page.icon.clone(), self.hero_size()))
-            .children((plan.first_publish && editable).then(|| {
-                self.link("store-draft-icon", "Change")
-                    .on_click(cx.listener(|v, _, window, cx| v.choose_publish_icon(window, cx)))
-            }));
-        let tagline_count = format!("{} / 160", page.draft.tagline.encode_utf16().count());
-        let name = self.publish_field(
-            page,
-            Field::Name,
-            "Name",
-            None,
-            plan.first_publish && editable,
-        );
-        let tagline = self.publish_field(
-            page,
-            Field::Tagline,
-            "Tagline",
-            Some(tagline_count),
-            plan.first_publish && editable,
-        );
-        let kind = if plan.first_publish && editable {
-            self.kit()
-                .button(
+            .child(
+                self.inline_action(
                     "store-publish-kind",
                     kind_label(&page.draft.category).to_owned(),
-                    Button::Neutral,
-                    None,
-                    Some("chevron.down"),
+                    "chevron.down",
+                    false,
                 )
-                .w_full()
                 .h(px(t.metrics.field))
-                .justify_between()
+                .px(px(FIELD_INSET))
                 .on_click(cx.listener(|v, _, window, cx| {
                     let current = v.publishing.as_ref().map(|p| p.draft.category.as_str());
                     let options = CATEGORIES
@@ -563,169 +662,89 @@ impl StoreWindow {
                             }
                         });
                     });
-                }))
-                .into_any_element()
-        } else {
-            self.readonly_field(kind_label(&page.draft.category), !plan.first_publish)
-                .w_full()
-                .into_any_element()
-        };
-        let version = self
-            .publish_field(page, Field::Version, "Version", None, editable)
-            .w(px(t.metrics.value_column))
-            .children(plan.last_version.as_ref().map(|last| {
-                div()
-                    .text_role(t, Text::Caption)
-                    .text_color(rgb(c.muted))
-                    .child(format!("Last published {last}"))
-            }));
-        let notes = if plan.first_publish {
-            "About"
-        } else {
-            "What’s new"
-        };
-        let form_problems = problems.iter().filter(|problem| {
-            !matches!(
-                problem.problem,
-                Problem::SandboxNotPassed
-                    | Problem::PermissionFinding
-                    | Problem::BlockedFinding
-                    | Problem::WaiverTooShort
-                    | Problem::WaiverTooLong
+                })),
             )
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(t.space.xl))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(t.space.lg))
-                    .child(icon)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(t.space.sm))
-                            .child(name)
-                            .child(tagline),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(t.space.lg))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_start()
-                            .flex_1()
-                            .gap(px(t.space.xs))
-                            .child(
-                                div()
-                                    .text_role(t, Text::Caption)
-                                    .text_color(rgb(c.secondary))
-                                    .child("Kind"),
-                            )
-                            .child(kind),
-                    )
-                    .child(version),
-            )
-            .child(self.publish_field(page, Field::Notes, notes, None, editable))
-            .children(form_problems.map(|problem| {
-                div().text_color(rgb(c.warning)).child(
-                    if plan.first_publish && problem.problem == Problem::NotesTooLong {
-                        "About can be up to 4,000 characters.".into()
-                    } else {
-                        problem_text(problem, plan)
-                    },
-                )
-            }))
-            .children(
-                page.problem
-                    .clone()
-                    .map(|problem| div().text_color(rgb(c.warning)).child(problem)),
-            )
+            .into_any_element()
     }
 
-    fn publish_field(
+    /// A field's text, or its words while they can't be edited.
+    fn publish_input(&self, page: &PublishPage, key: Field, editable: bool) -> AnyElement {
+        match page.fields.get(&key).filter(|_| editable) {
+            Some(field) => field.clone().into_any_element(),
+            None => div()
+                .px(px(FIELD_INSET))
+                .child(key.value(&page.draft).to_owned())
+                .into_any_element(),
+        }
+    }
+
+    /// The agent beside the page it is fixing.
+    pub(super) fn publish_agent_column(
         &self,
-        page: &PublishPage,
-        key: Field,
-        title: &str,
-        detail: Option<String>,
-        editable: bool,
-    ) -> Div {
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let page = self.publishing.as_ref()?;
         let t = &self.tokens;
-        let readonly = page
-            .prepared
-            .as_ref()
-            .is_some_and(|p| !p.plan.first_publish)
-            && matches!(key, Field::Name | Field::Tagline);
-        let control = page
-            .fields
-            .get(&key)
-            .filter(|_| editable)
-            .map(|field| field.clone().into_any_element())
-            .unwrap_or_else(|| {
-                self.readonly_field(key.value(&page.draft), readonly)
-                    .when(key == Field::Version, |d| {
-                        d.font_family(pm_design::CODE_FONT)
-                    })
-                    .when(key == Field::Notes, |d| d.h_full().items_start())
-                    .into_any_element()
-            });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(t.space.xs))
+        let target = (width * 0.34)
+            .clamp(360., t.metrics.agent_width)
+            .min((width * 0.45).max(320.));
+        let shown = target * self.transitions.agent_sidebar();
+        if !page.agent_open && shown <= 0.5 {
+            return None;
+        }
+        let height = f32::from(window.viewport_size().height)
+            - if self.embedded { 0. } else { t.metrics.toolbar }
+            - t.metrics.dock_gap;
+        Some(self.publish_agent_sidebar(page, shown, target, height.max(0.), window, cx))
+    }
+
+    /// A check: its mark, its name and what it found.
+    fn check_row(&self, mark: AnyElement, title: &str, found: String) -> Div {
+        let t = &self.tokens;
+        self.table_row()
             .child(
                 div()
                     .flex()
-                    .justify_between()
-                    .text_role(t, Text::Caption)
-                    .text_color(rgb(t.colors.secondary))
-                    .child(title.to_owned())
-                    .children(detail.map(|text| div().text_color(rgb(t.colors.muted)).child(text))),
+                    .flex_none()
+                    .justify_center()
+                    .w(px(ROW_SYMBOL))
+                    .child(mark),
             )
             .child(
                 div()
-                    .when(key == Field::Notes, |d| d.h(px(t.metrics.field * 3.)))
-                    .child(control),
+                    .flex_none()
+                    .w(px(t.metrics.value_column * 1.5))
+                    .font_weight(FontWeight(t.typography.medium_weight))
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_color(rgb(t.colors.muted))
+                    .child(found),
             )
     }
 
-    fn readonly_field(&self, text: &str, locked: bool) -> Stateful<Div> {
+    fn waiver(&self, page: &PublishPage, key: String) -> Div {
         let t = &self.tokens;
-        let icon = self.kit().symbol(
-            "info.circle",
-            t.metrics.symbol_inline,
-            Weight::Medium,
-            t.colors.muted,
-        );
         div()
-            .id(SharedString::from(format!("readonly-{text}")))
             .flex()
             .items_center()
-            .gap(px(t.space.xs))
-            .min_h(px(t.metrics.field))
-            .px(px(t.space.sm))
-            .py(px(t.space.xs))
-            .corner(t, t.radius.md)
-            .bg(rgb(t.colors.fill))
-            .child(div().flex_1().child(text.to_owned()))
-            .when(locked, |d| {
-                d.child(icon).tooltip(kit::tooltip(
-                    t,
-                    "Edit listing details from the published page.",
-                ))
-            })
+            .gap(px(t.space.md))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(t.colors.muted))
+                    .child("Why it’s safe"),
+            )
+            .child(div().flex_1().min_w(px(0.)).child(self.publish_input(
+                page,
+                Field::Waiver(key),
+                page.phase == PublishPhase::Editing,
+            )))
     }
 
     fn publish_checks(
@@ -767,65 +786,19 @@ impl StoreWindow {
                         .map(|check| self.publish_passing_check(check, page, prepared, false)),
                 );
             }
+            // A note, not a check: what it loads at run time isn't scanned.
+            if !plan.dynamic_imports.is_empty() {
+                rows.push(
+                    self.table_row()
+                        .id("store-publish-dynamic-imports")
+                        .debug_selector(|| "store-publish-dynamic-imports".into())
+                        .text_color(rgb(c.muted))
+                        .child(dynamic_imports_note(&plan.dynamic_imports))
+                        .into_any_element(),
+                );
+            }
         }
-        let extra = Check::ALL
-            .into_iter()
-            .map(|check| check.failures(plan, problems).saturating_sub(1))
-            .sum::<usize>();
-        let blocked = problems.len() + extra;
-        let progress = page.phase.progress();
-        let enabled = blocked == 0 && progress.is_none();
-        let label = if let Some(progress) = progress {
-            progress
-        } else if blocked == 1 {
-            "Fix 1 thing to publish".into()
-        } else if blocked > 1 {
-            format!("Fix {blocked} things to publish")
-        } else {
-            format!("Publish {}", page.draft.version.trim())
-        };
-        let licence = if blocked > 0 && page.saved {
-            "Saved draft"
-        } else {
-            "Shared under the MIT licence, so anyone can install and fork it. You can edit the listing or take it down later."
-        };
-        div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .max_h(relative(0.52))
-            .px(px(t.space.xxl))
-            .py(px(t.space.xl))
-            .gap(px(t.space.md))
-            .child(
-                div()
-                    .id("store-publish-checks")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(div().flex().flex_col().gap(px(t.space.xs)).children(rows)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.md))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_role(t, Text::Caption)
-                            .text_color(rgb(c.muted))
-                            .child(licence),
-                    )
-                    .child(
-                        self.button("store-publish-submit", &label, enabled, enabled)
-                            .rounded_full()
-                            .when(enabled, |d| {
-                                d.on_click(cx.listener(|v, _, _, cx| v.submit_publish(cx)))
-                            }),
-                    ),
-            )
+        self.rows_card(rows)
     }
 
     fn check_spinner(&self, page: &PublishPage) -> AnyElement {
@@ -855,9 +828,9 @@ impl StoreWindow {
         let plan = &prepared.plan;
         let full = check == Check::Sandbox && plan.sandbox == SandboxState::FullAccess;
         let (symbol, color) = if full {
-            ("exclamationmark", c.warning)
+            ("exclamationmark.triangle.fill", c.warning)
         } else {
-            ("checkmark", c.success)
+            ("checkmark.circle.fill", c.success)
         };
         let title = if full {
             "Needs full access"
@@ -893,42 +866,15 @@ impl StoreWindow {
             }
         };
         let id = format!("store-publish-check-{check:?}");
-        div()
+        let mark = if checking {
+            self.check_spinner(page)
+        } else {
+            self.kit()
+                .symbol(symbol, ROW_SYMBOL, Weight::Regular, color)
+        };
+        self.check_row(mark, title, summary)
             .id(id.clone())
             .debug_selector(move || id.clone())
-            .flex()
-            .items_center()
-            .gap(px(t.space.sm))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(t.metrics.symbol_toolbar))
-                    .rounded_full()
-                    .bg(ink(color, t.ink.tint))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(if checking {
-                        self.check_spinner(page)
-                    } else {
-                        self.kit()
-                            .symbol(symbol, t.metrics.symbol_inline, Weight::Semibold, color)
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(t.metrics.value_column))
-                    .text_role(t, Text::Label)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_color(rgb(c.muted))
-                    .child(summary),
-            )
             .into_any_element()
     }
 
@@ -949,9 +895,9 @@ impl StoreWindow {
             .sum();
         let has_failure = total_failures > 0;
         let (symbol, color) = if has_failure {
-            ("xmark", c.danger)
+            ("exclamationmark.triangle.fill", c.warning)
         } else {
-            ("checkmark", c.success)
+            ("checkmark.circle.fill", c.success)
         };
         let title = if failed.len() > 1 {
             format!("{} checks need a fix", failed.len())
@@ -966,41 +912,29 @@ impl StoreWindow {
             }
         };
         let expanded = page.issues_expanded || !plan.waivable_findings.is_empty();
-        let heading = div()
+        let fix = self
+            .button("store-fix-with-agent", "Fix with Agent", true, false)
+            .on_click(cx.listener(|v, _, _, cx| v.open_publish_agent(cx)));
+        let toggle = div()
             .id("store-publish-issues-toggle")
             .debug_selector(|| "store-publish-issues-toggle".into())
             .role(Role::Button)
             .aria_label(title.clone())
-            .cursor_pointer()
             .flex()
+            .flex_1()
+            .min_w(px(0.))
             .items_center()
-            .gap(px(t.space.sm))
+            .gap(px(t.space.md))
+            .child(self.kit().symbol(symbol, ROW_SYMBOL, Weight::Regular, color))
             .child(
                 div()
-                    .flex_none()
-                    .size(px(t.metrics.symbol_toolbar))
-                    .rounded_full()
-                    .bg(ink(color, t.ink.tint))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.kit().symbol(
-                        symbol,
-                        t.metrics.symbol_inline,
-                        Weight::Semibold,
-                        color,
-                    )),
+                    .font_weight(FontWeight(t.typography.medium_weight))
+                    .child(title),
             )
-            .child(div().text_role(t, Text::Label).child(title))
-            .child(div().flex_1())
             .child(self.kit().symbol(
-                if expanded {
-                    "chevron.down"
-                } else {
-                    "chevron.right"
-                },
-                t.metrics.symbol_inline,
-                Weight::Medium,
+                if expanded { "chevron.down" } else { "chevron.right" },
+                t.metrics.symbol_inline * 0.75,
+                Weight::Semibold,
                 c.muted,
             ))
             .on_click(cx.listener(|v, _, _, cx| {
@@ -1086,49 +1020,22 @@ impl StoreWindow {
                     .flex_col()
                     .gap(px(t.space.xs))
                     .child(self.finding_code_inset(prepared, &finding.path, finding.line))
-                    .child(self.publish_field(
-                        page,
-                        Field::Waiver(finding.key()),
-                        "Why it’s safe",
-                        None,
-                        page.phase == PublishPhase::Editing,
-                    ))
+                    .child(self.waiver(page, finding.key()))
                     .into_any_element(),
             );
         }
-
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap(px(t.space.xs))
-            .when(expanded, |d| d.pt(px(t.space.xs)))
-            .child(
-                self.kit()
-                    .button(
-                        "store-fix-with-agent",
-                        "Fix with Agent",
-                        Button::Neutral,
-                        Some("sparkles"),
-                        None,
-                    )
-                    .debug_selector(|| "store-fix-with-agent".into())
-                    .h(px(t.metrics.field))
-                    .on_click(cx.listener(|v, _, _, cx| v.open_publish_agent(cx))),
-            );
 
         div()
             .id("store-publish-issues")
             .debug_selector(|| "store-publish-issues".into())
             .flex()
             .flex_col()
-            .gap(px(t.space.sm))
-            .p(px(t.space.sm))
-            .corner(t, t.radius.nested(t.radius.xl, t.space.xs))
-            .bg(ink(
-                if has_failure { c.danger } else { c.success },
-                t.translucency.hover,
-            ))
-            .child(heading)
+            .child(
+                self.table_row()
+                    .py(px(t.space.md))
+                    .child(toggle)
+                    .child(fix),
+            )
             .when(expanded, |d| {
                 d.child(
                     div()
@@ -1136,11 +1043,14 @@ impl StoreWindow {
                         .debug_selector(|| "store-publish-issues-details".into())
                         .flex()
                         .flex_col()
-                        .gap(px(t.space.xs))
+                        .gap(px(t.space.lg))
+                        .pl(px(t.space.lg + ROW_SYMBOL + t.space.md))
+                        .pr(px(t.space.lg))
+                        .pb(px(t.space.lg))
+                        .text_role(t, Text::Reading)
                         .children(detail_items),
                 )
             })
-            .child(actions)
             .into_any_element()
     }
 
@@ -1161,11 +1071,15 @@ impl StoreWindow {
             |source| format!("{location}  {source}"),
         );
         div()
-            .px(px(t.space.sm))
-            .py(px(t.space.xs))
-            .corner(t, t.radius.nested(t.radius.xl, t.space.sm))
-            .bg(rgb(t.colors.window))
-            .child(self.version_text(code).truncate())
+            .px(px(t.space.md))
+            .py(px(t.space.sm))
+            .corner(t, t.radius.md)
+            .bg(rgb(t.colors.fill))
+            .font_family(pm_design::CODE_FONT)
+            .text_role(t, Text::Body)
+            .text_color(rgb(t.colors.secondary))
+            .truncate()
+            .child(code)
     }
 
     fn publish_agent_sidebar(
@@ -1216,7 +1130,7 @@ impl StoreWindow {
                 "sparkles",
                 t.metrics.symbol_inline,
                 Weight::Medium,
-                c.accent_text,
+                c.muted,
             ))
             .child(div().text_role(t, Text::Label).child("Agent"))
             .child(div().flex_1())
@@ -1250,7 +1164,8 @@ impl StoreWindow {
             .flex()
             .flex_none()
             .h_full()
-            .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
+            .pb(px(t.metrics.dock_gap))
+            .pr(px(t.metrics.dock_gap * (animated_width / target_width).clamp(0., 1.)))
             .child(
                 div()
                     .id("store-publish-agent-sidebar")
@@ -1259,6 +1174,9 @@ impl StoreWindow {
                     .flex_none()
                     .w(px(animated_width))
                     .h_full()
+                    // A sheet beside the page's own, set in the same way.
+                    .corner(t, t.metrics.panel_radius)
+                    .elevated(t, pm_design::Elevation::Panel)
                     .overflow_hidden()
                     .bg(rgb(c.panel))
                     .child(
@@ -1275,76 +1193,35 @@ impl StoreWindow {
             )
             .into_any_element()
     }
+}
 
-    /// How many installs the listing being updated has: none before its
-    /// first release.
-    pub(crate) fn published_installs(&self, coordinate: &str) -> u64 {
-        self.known_listings()
-            .iter()
-            .find(|listing| listing.coordinate() == coordinate)
-            .map_or(0, |listing| listing.install_count)
-    }
-
-    fn publish_preview(
-        &self,
-        page: &PublishPage,
-        prepared: &crate::publish::Prepared,
-        width: f32,
-    ) -> Stateful<Div> {
-        let t = &self.tokens;
-        let c = &t.colors;
-        let draft = &page.draft;
-        let content_width = (width - 2. * t.space.xxl).max(0.);
-        let maker = prepared
-            .plan
-            .coordinate
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        let kind = kind_label(&draft.category);
-        let name = if draft.name.trim().is_empty() {
-            "Extension name"
-        } else {
-            &draft.name
-        };
-        // Its row as the Store's lists will show it. (The page itself is the
-        // repository page, which only the Store draws once it's published.)
-        let tile_width = self
-            .row_preview_width()
-            .min((content_width * 0.35).max(80.));
-        let preview = self.list_row(
-            "store-publish-preview-row",
-            self.preview_tile(&page.id, page.icon.clone(), tile_width),
-            name,
-            &draft.tagline,
-            div().child(format!("{kind} · {maker}")),
-            div().child(installs_text(self.published_installs(&prepared.plan.coordinate))),
-            self.button("store-preview-get", "Get", true, false)
-                .rounded_full()
-                .into_any_element(),
-        );
-        div()
-            .id("store-publish-preview")
-            .flex_1()
-            .min_w(px(0.))
-            .overflow_y_scroll()
-            .px(px(t.space.xxl))
-            .pt(px(t.space.xl))
-            .pb(px(t.space.xxl))
-            .bg(rgb(c.window))
-            .child(
-                div()
-                    .pb(px(t.space.md))
-                    .text_role(t, Text::Caption)
-                    .text_color(rgb(c.muted))
-                    .child("In the list"),
-            )
-            .child(preview)
+/// The line beside Publish. A first release waits on the Store's check (a
+/// browser check that a person is publishing): said, so the wait isn't a
+/// mystery.
+fn footer_note(phase: PublishPhase, first_publish: bool) -> &'static str {
+    if phase == PublishPhase::Publishing && first_publish {
+        "The Store is checking your first release. This can take a minute."
+    } else {
+        "Shared under the MIT licence, so anyone can install and fork it. You can edit the listing or take it down later."
     }
 }
 
 #[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_first_publish_says_the_store_is_checking_it() {
+    let checking = footer_note(PublishPhase::Publishing, true);
+    assert!(checking.contains("checking your first release"), "{checking}");
+    assert!(checking.contains("a minute"));
+    assert!(footer_note(PublishPhase::Publishing, false).contains("MIT licence"));
+    assert!(footer_note(PublishPhase::Editing, true).contains("MIT licence"));
+}
+
+#[cfg(test)]
 impl PublishPage {
+    pub(super) fn expand_issues(&mut self, expanded: bool) {
+        self.issues_expanded = expanded;
+    }
+
     pub(super) fn fixture(profile: &Path, failed: bool, progress: bool) -> Self {
         let prepared = Arc::new(crate::publish::store_publish_fixture(profile, failed));
         let mut page = Self::new("spectrum".into(), "Spectrum".into());
@@ -1359,6 +1236,15 @@ impl PublishPage {
         };
         page
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn the_dynamic_import_note_names_each_place_plainly() {
+    assert_eq!(
+        dynamic_imports_note(&["index.ts:4".into(), "panel.ts:9".into()]),
+        "Loads code at run time from: index.ts:4, panel.ts:9."
+    );
 }
 
 #[cfg(test)]

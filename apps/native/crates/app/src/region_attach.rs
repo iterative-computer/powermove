@@ -95,7 +95,7 @@ fn region_record(
     };
     let (width, height) = pixels.dimensions();
     let png = encode_png(width, height, pixels.as_raw())?;
-    let thumbnail = crate::media_thumbs::capture_thumbnail(&png, width, height, pixels.as_raw());
+    let preview = crate::media_thumbs::capture_preview(&png, &pixels);
     let data = base64::engine::general_purpose::STANDARD.encode(&png);
     Ok(json!({
         "id": pm_kernel::new_id("attachment"),
@@ -103,7 +103,9 @@ fn region_record(
         "size": png.len(),
         "type": "image/png",
         "dataUrl": format!("data:image/png;base64,{data}"),
-        "thumbnail": thumbnail,
+        "thumbnail": preview.as_ref().map(|p| &p.key),
+        "width": width,
+        "height": height,
         "targetContext": target_context,
         "screenPick": true,
         "caption": caption,

@@ -93,3 +93,31 @@ test("procedural tints are bounded and repeatable, and tracks reject duplicate t
   assert.throws(() => g.track([0, 0], (t) => t), /increase/);
   assert.throws(() => g.paint(m, () => [0, 0, NaN]), /finite/);
 });
+
+test("a shape may end in a point", () => {
+  const cone = g.loft([
+    g.array(8, (_, u) => [Math.cos(u * 2 * Math.PI), 0, Math.sin(u * 2 * Math.PI)]),
+    g.array(8, () => [0, 1, 0]),
+  ]);
+  for (let i = 0; i < cone.normals.length; i += 3)
+    assert.ok(Math.abs(Math.hypot(...cone.normals.slice(i, i + 3)) - 1) < 1e-9);
+  assert.throws(() => g.normals({ positions: [0, 0, 0, 1, 0, 0, 2, 0, 0], indices: [0, 1, 2] }), /degenerate/);
+});
+
+test("a closed sweep that leaves its plane meets itself without a pinch", () => {
+  const n = 120,
+    sides = 8;
+  const knot = g.array(n, (_, u) => {
+    const t = u * 2 * Math.PI;
+    return [Math.sin(t) + 2 * Math.sin(2 * t), Math.cos(t) - 2 * Math.cos(2 * t), -Math.sin(3 * t)];
+  });
+  const { positions } = g.sweep(knot, 0.2, sides, { closed: true });
+  // How far the spoke to one side turns between neighbouring rings.
+  const spoke = (ring, side) =>
+    positions.slice((ring * sides + side) * 3).slice(0, 3).map((x, k) => x - knot[ring][k]);
+  for (let i = 0; i < n; i++) {
+    const a = spoke(i, 0),
+      b = spoke((i + 1) % n, 0);
+    assert.ok(Math.hypot(...a.map((x, k) => x - b[k])) < 0.05, `ring ${i}`);
+  }
+});

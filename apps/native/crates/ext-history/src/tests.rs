@@ -1194,3 +1194,20 @@ fn a_version_kept_aside_is_named_but_not_the_newest() {
     assert_eq!(history.head("local~tool").unwrap().unwrap().id, mine);
     assert_eq!(history.version("local~tool", aside).unwrap().tree, tree);
 }
+
+/// Hand run 2: Settings' History stayed as first read. Every new version
+/// and every name moved counts as a change a view reads again on.
+#[test]
+fn every_new_version_and_name_counts_as_a_change() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let folder = extension(root.path(), "tool", "export default 1;\n");
+    let history = History::new(profile.path());
+    let key = key(&folder, "tool");
+    let before = changes();
+    let first = history.record(&key, &folder, &YOU, "Edited on this Mac").unwrap().unwrap();
+    let recorded = changes();
+    assert!(recorded > before);
+    history.set_tag(&key, "1.0.0", first).unwrap();
+    assert!(changes() > recorded);
+}

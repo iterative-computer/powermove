@@ -25,6 +25,9 @@ pub const GLOW_REPO: &str = "5a1c0000-0000-4000-8000-000000000001";
 pub const NOTES_REPO: &str = "5a1c0000-0000-4000-8000-000000000002";
 pub const GLOW_OLD: &str = "5a1c0000-0000-4000-8000-0000000000a1";
 pub const GLOW_NEW: &str = "5a1c0000-0000-4000-8000-0000000000a2";
+/// Soft Glow 1.2.0: served by id only, never listed, for a test that needs
+/// the original's next release after 1.1.0.
+pub const GLOW_NEXT: &str = "5a1c0000-0000-4000-8000-0000000000a3";
 pub const NOTES_ONE: &str = "5a1c0000-0000-4000-8000-0000000000b1";
 pub const TALLY_REPO: &str = "5a1c0000-0000-4000-8000-000000000003";
 pub const TALLY_ONE: &str = "5a1c0000-0000-4000-8000-0000000000c1";
@@ -50,7 +53,7 @@ type Release = (
     &'static str,
     &'static str,
 );
-const RELEASES: [Release; 4] = [
+const RELEASES: [Release; 5] = [
     (
         GLOW_OLD,
         GLOW_REPO,
@@ -82,6 +85,14 @@ const RELEASES: [Release; 4] = [
         "Tally",
         "1.0.0",
         "2026-10-20T09:00:00Z",
+    ),
+    (
+        GLOW_NEXT,
+        GLOW_REPO,
+        "soft-glow",
+        "Soft Glow",
+        "1.2.0",
+        "2026-12-01T09:00:00Z",
     ),
 ];
 /// The extension API a release is written for: Tally is a v4 surface.
@@ -132,7 +143,7 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
             ("index.tsx".into(), TALLY_TSX.as_bytes().to_vec()),
         ];
     }
-    let network = release.0 == GLOW_NEW;
+    let network = release.0 == GLOW_NEW || release.0 == GLOW_NEXT;
     let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":3,
         "permissions": if network { vec!["network"] } else { Vec::new() },
         "links": if network { vec!["https://preview.example"] } else { Vec::new() }});
@@ -148,8 +159,42 @@ fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     if id == "soft-glow" {
         files.push(("shaders/glow.frag".into(), GLOW_FRAG.as_bytes().to_vec()));
     }
+    if id == "shot-notes" {
+        files.push(("README.md".into(), NOTES_README.as_bytes().to_vec()));
+    }
     files
 }
+/// What the listing's page reads under its table.
+const NOTES_README: &str = "# Shot Notes
+
+Notes beside every shot. They stay with the **project**, and `Add Shot Note` puts one at \
+the playhead.
+
+## Use it
+
+1. Park the playhead on a shot.
+2. Choose **Add Shot Note** from the command palette.
+3. Type, then press Return.
+   - Notes sort by timecode.
+   - An empty note removes itself.
+
+> Works best with one note a shot.
+
+### Fields
+
+| Name | Shown as | What it does |
+| --- | --- | --- |
+| Note | Text | What to remember about the shot |
+| Status | Tag | Whether it still needs work |
+
+```ts
+api.commands.register({ id: 'note', label: 'Add Shot Note' });
+```
+
+## Credits
+
+Based on the [slate notes](https://example.com/slate).
+";
 /// A shader in a folder, so the Store page's file list has one to open.
 const GLOW_FRAG: &str = "precision mediump float;
 
@@ -276,7 +321,9 @@ static BEFORE_UPDATE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 fn released() -> impl DoubleEndedIterator<Item = &'static Release> {
     let before = BEFORE_UPDATE.load(std::sync::atomic::Ordering::Relaxed);
-    RELEASES.iter().filter(move |r| !(before && r.0 == GLOW_NEW))
+    RELEASES
+        .iter()
+        .filter(move |r| r.0 != GLOW_NEXT && !(before && r.0 == GLOW_NEW))
 }
 fn listing(repo: &str) -> Value {
     let latest = released().rev().find(|r| r.1 == repo).unwrap();
@@ -284,7 +331,8 @@ fn listing(repo: &str) -> Value {
         GLOW_REPO => (
             "effects",
             "A soft bloom for highlights.",
-            json!(["network"]),
+            // Only 1.1.0 asks for it.
+            if latest.0 == GLOW_NEW { json!(["network"]) } else { json!([]) },
         ),
         TALLY_REPO => (
             "panels",
@@ -1080,43 +1128,48 @@ fn shown(cx: &mut VisualTestContext, selector: &'static str) {
 fn store_source_browses_folders_and_opens_files_in_the_page() {
     let f = fixture();
     let mut cx = TestAppContext::single();
-    let (_view, cx) = open(&mut cx, services(&f, true));
+    let (view, cx) = open(&mut cx, services(&f, true));
     shown(cx, "store-row-soft-glow");
     click(cx, "store-row-soft-glow");
     shown(cx, "store-source-toggle");
+    settle(&view, cx, "files ahead", |v| v.source_ready());
+    // A release without a README has its listing's About.
     assert!(cx.debug_bounds("store-about").is_some());
+    assert!(cx.debug_bounds("store-readme").is_none());
+    assert!(cx.debug_bounds("store-api").is_some());
 
-    // Read 3 Files: the facts give way to the release's top folder.
+    // Read 3 Files: the facts and About give way to the tree, open on the
+    // release's entry file.
     click(cx, "store-source-toggle");
-    shown(cx, "store-folder-shaders");
+    shown(cx, "store-code-lines");
     assert!(cx.debug_bounds("store-source-toggle").is_none());
-    assert!(cx.debug_bounds("store-file-1").is_some(), "index.ts");
-    let folder = cx.debug_bounds("store-folder-shaders").unwrap();
-    let file = cx.debug_bounds("store-file-1").unwrap();
-    assert!(folder.origin.y < file.origin.y, "folders come first");
-    assert!(cx.debug_bounds("store-file-2").is_none());
+    assert!(cx.debug_bounds("store-about").is_none());
+    let bounds = |cx: &mut VisualTestContext, id| cx.debug_bounds(id);
+    let folder = bounds(cx, "store-folder-shaders").unwrap();
+    let nested = bounds(cx, "store-file-2").unwrap();
+    let file = bounds(cx, "store-file-1").expect("index.ts");
+    assert!(folder.top() < nested.top() && nested.top() < file.top());
 
-    // Into the folder: its path shows beside Details.
+    // A folder closes over its files and opens again; the text stays.
     click(cx, "store-folder-shaders");
-    assert!(cx.debug_bounds("store-source-crumb-1").is_some());
-    assert!(cx.debug_bounds("store-file-1").is_none());
-
-    // A file opens in place of About.
+    assert!(cx.debug_bounds("store-file-2").is_none());
+    assert!(cx.debug_bounds("store-code").is_some());
+    click(cx, "store-folder-shaders");
     click(cx, "store-file-2");
     shown(cx, "store-code-lines");
-    assert!(cx.debug_bounds("store-about").is_none());
 
-    // Back to the top folder, then Details: the facts and About return.
-    click(cx, "store-source-crumb-0");
-    assert!(cx.debug_bounds("store-file-1").is_some());
-    assert!(
-        cx.debug_bounds("store-code").is_some(),
-        "the file stays open"
-    );
+    // Details: the facts and About return.
     click(cx, "store-source-back");
     assert!(cx.debug_bounds("store-source-toggle").is_some());
     assert!(cx.debug_bounds("store-code").is_none());
     assert!(cx.debug_bounds("store-about").is_some());
+
+    // One with a README shows that, not About.
+    click(cx, "store-back");
+    shown(cx, "store-row-shot-notes");
+    click(cx, "store-row-shot-notes");
+    shown(cx, "store-readme");
+    assert!(cx.debug_bounds("store-about").is_none());
 }
 
 #[::core::prelude::v1::test]
@@ -1158,19 +1211,7 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
     settle(&view, cx, "detail", |v| {
         v.detail.as_ref().is_some_and(|(_, load)| ready(load))
     });
-    let info = cx.debug_bounds("store-trust-info").expect("trust info");
-    assert!(cx.debug_bounds("store-trust-popover").is_none());
-    cx.simulate_mouse_move(info.center(), None, Modifiers::default());
-    cx.run_until_parked();
-    let popover = cx
-        .debug_bounds("store-trust-popover")
-        .expect("permission popover");
-    assert!(popover.top() >= info.bottom());
-    assert!(popover.left() < info.left());
-    let back = cx.debug_bounds("store-back").expect("breadcrumb");
-    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("store-trust-popover").is_none());
+    assert!(cx.debug_bounds("store-trust-info").is_some());
     // Version history shows every release, newest first.
     click(cx, "store-version-history");
     assert!(cx.debug_bounds("store-version-1.1.0").is_some());
@@ -1373,14 +1414,14 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     assert_eq!(request.input["name"], "newNull");
     // The home folder is outside what a Store extension can reach.
     press(&panels, &counted, "tally:home");
-    let refused = "fs.homeDir needs full access, which a Store extension runs without";
+    // The panel shows one plain sentence, never the host's error chain.
+    let refused = "Tally needs full access to do this.";
     let shown = until(&mut panels, refused);
+    let texts: Vec<_> = shown.surface.nodes().values().map(|n| &n.text).collect();
+    assert!(texts.iter().any(|text| *text == refused), "{texts:?}");
     assert!(
-        shown
-            .surface
-            .nodes()
-            .values()
-            .any(|node| node.text == format!("Host({refused:?})"))
+        !texts.iter().any(|text| text.contains("Host(")),
+        "{texts:?}"
     );
     panels.unmount_extension("tally-panel");
     panels.close();
@@ -1407,12 +1448,8 @@ fn kinds_and_search_narrow_the_catalog() {
     view.update(cx, |v, cx| v.set_query("glow", cx));
     settle(&view, cx, "search", |v| cx_rows(v) == ["soft-glow"]);
     assert!(cx.debug_bounds("store-row-soft-glow").is_some());
-    assert!(cx.debug_bounds("store-count").is_some());
     view.update(cx, |v, cx| v.set_query("nothing like it", cx));
     settle(&view, cx, "no results", |v| cx_rows(v).is_empty());
-    // "No extensions found." says it: no "0 extensions" above it.
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("store-count").is_none());
 }
 /// The Store's count after an install or uninstall shows at once in every
 /// copy of its listing, not after the cached pages expire: the count it
@@ -1656,6 +1693,26 @@ fn a_store_without_release_objects_still_installs_from_its_archive() {
     shown(cx, "store-folder-shaders");
 }
 
+/// The files are fetched when the listing opens, so reading them shows them
+/// at once.
+#[::core::prelude::v1::test]
+fn a_listings_files_are_ready_before_they_are_asked_for() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    settle(&view, cx, "files ahead", |v| v.source_ready());
+    assert!(cx.debug_bounds("store-folder-shaders").is_none());
+    click(cx, "store-source-toggle");
+    assert!(cx.debug_bounds("store-folder-shaders").is_some());
+    // Two highlights in the tree never touch.
+    let upper = cx.debug_bounds("store-folder-shaders").unwrap();
+    let lower = cx.debug_bounds("store-file-2").unwrap();
+    assert!(lower.top() - upper.bottom() >= gpui::px(1.));
+}
+
 /// A release not installed here, on a Store that doesn't send git objects,
 /// still shows its files: read from its archive, held to the registry's
 /// record of it.
@@ -1837,27 +1894,52 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
     });
 }
 
-/// The Safety row's permissions open on a press and stay open until
-/// pressed again; hovering only peeks.
+/// Hand run D: an install whose files ask for access the person hasn't
+/// allowed (an edit here) says it waits for their OK, with Allow…; allowed,
+/// it is listed as any other.
 #[::core::prelude::v1::test]
-fn the_permissions_popover_opens_on_a_press_and_stays() {
+fn an_install_waiting_on_the_persons_ok_says_so_with_allow() {
     let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let manifest_path = profile.join("extensions/soft-glow/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["permissions"] = json!(["clipboard"]);
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
-    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
-    click(cx, "store-row-soft-glow");
-    settle(&view, cx, "detail", |v| {
-        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-allow-soft-glow");
+    assert_eq!(
+        pm_services::surfaces::store::waiting_text(&["clipboard".into()]),
+        "Waiting for your OK to use the clipboard"
+    );
+    assert_eq!(
+        crate::store_window::waiting_words("Soft Glow", &["clipboard".into()]).0,
+        "Allow Soft Glow to use the clipboard?"
+    );
+    store_install::allow_waiting(f.kernel.as_ref(), &profile, "soft-glow", &["clipboard".into()]).unwrap();
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    settle(&view, cx, "allowed", |v| {
+        matches!(&v.library, crate::store_window::Load::Ready(items)
+            if items.iter().any(|item| item.id == "soft-glow" && item.waiting.is_empty()))
     });
-    click(cx, "store-trust-info");
-    let back = cx.debug_bounds("store-back").expect("breadcrumb");
-    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("store-trust-popover").is_some(), "pinned");
-    click(cx, "store-trust-info");
-    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("store-trust-popover").is_none(), "closed again");
+    assert!(cx.debug_bounds("store-allow-soft-glow").is_none());
 }
 
 /// PM-503: Turn Off / Turn On (the card menu's rows, the switch) never waits
@@ -2202,9 +2284,13 @@ fn the_storefront_last_seen_draws_at_once_and_stays_up_offline() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    // The storefront stays; under it, the one offline state with Try Again.
+    // The storefront stays; the one offline state with Try Again leads the
+    // list, seen without scrolling (hand run 2: it sat under the last row).
     shown(cx, "store-retry");
     assert_eq!(view.read_with(cx, |v, _| shelf_titles(v)), Some(seen));
+    if let Some(row) = cx.debug_bounds("store-row-soft-glow") {
+        assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+    }
 }
 
 /// What the Store installed here is listed before the Store has answered
@@ -2644,6 +2730,30 @@ fn store_window_fetches_and_caches_listing_icons_and_omits_new_shelf() {
     });
 }
 
+const SOURCE_SAMPLE: &str = r##"import { defineEffect, type Params } from "@powermove/api";
+import frag from "./shaders/glow.frag";
+
+/** How far the glow spreads, in pixels. */
+const MAX_RADIUS = 128;
+
+interface GlowParams extends Params {
+  radius: number;
+  tint?: string;
+}
+
+// One pass: blur what's bright, then add it back.
+export default defineEffect<GlowParams>({
+  id: "soft-glow",
+  name: "Soft Glow",
+  params: { radius: { type: "number", default: 24, max: MAX_RADIUS } },
+  async render(ctx, { radius, tint = "#ffffff" }) {
+    const pass = await ctx.shader(frag);
+    if (radius <= 0 || !pass) return null;
+    return pass.draw({ u_radius: Math.min(radius, MAX_RADIUS), tint: `${tint}ff` });
+  },
+});
+"##;
+
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_store_redesign() {
@@ -2704,11 +2814,6 @@ fn capture_store_redesign() {
     });
     for (name, hover, owner) in [
         ("store-redesign-detail", None, false),
-        (
-            "store-redesign-sandbox-info",
-            Some("store-trust-info"),
-            false,
-        ),
         ("store-redesign-owner", None, true),
     ] {
         capture_with_hover(name, hover, |_, cx| {
@@ -2731,13 +2836,9 @@ fn capture_store_redesign() {
         .into_iter()
         .map(|(path, _)| path)
         .collect();
-    for (name, folder, file) in [
-        ("store-redesign-source", "", None),
-        (
-            "store-redesign-source-file",
-            "shaders",
-            Some(("shaders/glow.frag".to_owned(), GLOW_FRAG.to_owned())),
-        ),
+    for (name, file) in [
+        ("store-redesign-source", ("index.ts", SOURCE_SAMPLE)),
+        ("store-redesign-source-shader", ("shaders/glow.frag", GLOW_FRAG)),
     ] {
         capture(name, |_, cx| {
             cx.new(|cx| {
@@ -2746,7 +2847,32 @@ fn capture_store_redesign() {
                 let item =
                     pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
                 view.open_detail(item, cx);
-                view.store_capture_source(paths.clone(), folder, file.clone());
+                view.store_capture_source(paths.clone(), (file.0.into(), file.1.into()));
+                view
+            })
+        });
+    }
+
+    // The same pages while the Store hasn't answered.
+    let slow = Fixture {
+        origin: Box::leak(
+            serve_delayed(0, Arc::default(), Duration::from_secs(60)).into_boxed_str(),
+        ),
+        ..fixture()
+    };
+    for (name, detail) in [
+        ("store-redesign-loading", false),
+        ("store-redesign-detail-loading", true),
+    ] {
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(services(&slow, true), pm_shell::tokens(), cx);
+                if detail {
+                    let item =
+                        pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO))
+                            .unwrap();
+                    view.open_detail(item, cx);
+                }
                 view
             })
         });
@@ -2761,6 +2887,9 @@ fn capture_store_redesign() {
             cx.new(|cx| {
                 let mut view = StoreWindow::new(services(&f, false), pm_shell::tokens(), cx);
                 view.store_capture_publish(failed, progress);
+                if failed {
+                    view.store_capture_issues();
+                }
                 view
             })
         });
@@ -2930,6 +3059,25 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
     assert!(cx.debug_bounds("store-publish-issues").is_some());
 }
 
+/// Code loaded at run time is named under the checks as a note: the checks
+/// still pass and publishing stays open.
+#[::core::prelude::v1::test]
+fn publish_notes_code_loaded_at_run_time_without_failing_a_check() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, false));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
+    view.update(cx, |v, cx| {
+        v.store_capture_publish(false, false);
+        v.store_capture_dynamic_imports(&["index.ts:4", "panel.ts:9"]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-publish-dynamic-imports").is_some());
+    assert!(cx.debug_bounds("store-publish-check-Access").is_some());
+    assert!(cx.debug_bounds("store-publish-issues").is_none());
+}
+
 /// An original and its fork share an extension id: the fork's listing isn't
 /// "Installed" because the original is, Get asks before replacing it, and
 /// the original's history stays in History.
@@ -3069,6 +3217,13 @@ fn updates_offline_with_installs_shows_the_offline_state() {
     let (view, cx) = open(&mut cx, offline_services(&f));
     view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     shown(cx, "store-retry");
+    // Installed works offline: the same state leads its page, above the
+    // installs, and no toast says it again.
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-retry");
+    let row = cx.debug_bounds("store-installed-soft-glow").unwrap();
+    assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
+    assert_eq!(view.read_with(cx, |v, _| v.message.clone()), None);
 }
 
 #[::core::prelude::v1::test]
@@ -3085,8 +3240,9 @@ fn made_by_you_offline_shows_the_offline_state() {
     let (view, cx) = open(&mut cx, offline_services(&f));
     view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
     shown(cx, "store-retry");
-    // What was made here still shows above it.
-    assert!(cx.debug_bounds("store-yours-my-ext").is_some());
+    // What was made here still shows, under it.
+    let row = cx.debug_bounds("store-yours-my-ext").unwrap();
+    assert!(cx.debug_bounds("store-retry").unwrap().top() < row.top());
 }
 
 /// Leaving the catalogue clears its search: no other page filters by it.
@@ -3098,23 +3254,6 @@ fn another_section_clears_the_catalogue_search() {
     view.update(cx, |v, cx| v.set_query("glow", cx));
     view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
     assert_eq!(view.read_with(cx, |v, _| v.query.clone()), "");
-}
-
-/// A pinned Safety popover closes on a click anywhere else on the page.
-#[::core::prelude::v1::test]
-fn a_pinned_permissions_popover_closes_on_a_click_elsewhere() {
-    let f = fixture();
-    let mut cx = TestAppContext::single();
-    let (view, cx) = open(&mut cx, services(&f, true));
-    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
-    click(cx, "store-row-soft-glow");
-    settle(&view, cx, "detail", |v| {
-        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
-    });
-    click(cx, "store-trust-info");
-    assert!(cx.debug_bounds("store-trust-popover").is_some(), "pinned");
-    click(cx, "store-about");
-    assert!(cx.debug_bounds("store-trust-popover").is_none(), "closed");
 }
 
 /// Back from an editor or Finder: the page that is open reads this Mac again
@@ -3141,27 +3280,4 @@ fn returning_to_the_store_reads_this_mac_again() {
         v.yours.iter().any(|item| item.id == "made-elsewhere")
     });
     shown(cx, "store-yours-made-elsewhere");
-}
-
-/// The publish preview's row counts the listing's installs when it updates
-/// one, and none before the first release.
-#[::core::prelude::v1::test]
-fn the_publish_preview_counts_the_listings_installs() {
-    let f = fixture();
-    let mut cx = TestAppContext::single();
-    let (view, cx) = open(&mut cx, services(&f, true));
-    settle(&view, cx, "catalogue", |v| {
-        v.known_listings().iter().any(|l| l.repo_id == TALLY_REPO)
-    });
-    let (coordinate, count) = view.read_with(cx, |v, _| {
-        let tally = v
-            .known_listings()
-            .into_iter()
-            .find(|l| l.repo_id == TALLY_REPO)
-            .unwrap();
-        (tally.coordinate(), tally.install_count)
-    });
-    assert!(count > 0);
-    assert_eq!(view.read_with(cx, |v, _| v.published_installs(&coordinate)), count);
-    assert_eq!(view.read_with(cx, |v, _| v.published_installs("mara/never-published")), 0);
 }

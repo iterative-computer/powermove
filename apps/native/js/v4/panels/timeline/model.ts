@@ -18,17 +18,11 @@ export type Modifiers = Pick<
   "shiftKey" | "altKey" | "metaKey" | "ctrlKey"
 >;
 export type Announcement =
-  | { kind: "markerAdded"; timecode: string }
-  | { kind: "markerRemoved" }
   | { kind: "keyCollision" }
   | { kind: "outsideComposition" }
   | { kind: "locked" };
 export function announcementText(value: Announcement): string {
   switch (value.kind) {
-    case "markerAdded":
-      return `Added marker at ${value.timecode}`;
-    case "markerRemoved":
-      return "Removed marker";
     case "keyCollision":
       return "Keyframe time is taken by another keyframe";
     case "outsideComposition":

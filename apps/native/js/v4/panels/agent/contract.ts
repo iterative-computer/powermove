@@ -60,7 +60,7 @@ export interface NativeResult {
 export interface QueuedMessage {
   id: string;
   text: string;
-  attachments: number;
+  attachments: Record<string, Json>[];
   /** Its words are in the composer for an edit; Return saves it in place. */
   editing: boolean;
 }
@@ -86,9 +86,6 @@ export interface Snapshot {
   saveError: string | null;
   stopError: string | null;
   elapsedMs: number | null;
-  /** What the next request is handed from the editor (the playhead, in
-   * seconds, and the selected clips), shown beside the draft. */
-  context?: { time: number; clips: { id: string; name: string }[]; selected: number } | null;
   /** What the run is doing before its first step lands. */
   activity?: string;
   /** The provider has sent nothing for a while: offer Keep Waiting (`keepWaiting`) and Restart Turn (`restartTurn`). */
@@ -109,6 +106,9 @@ export interface Snapshot {
     payloadAvailable: boolean;
     thumbnail?: string | null;
     duration?: string | null;
+    /** The preview's size in pixels, for its shape. */
+    width?: number | null;
+    height?: number | null;
     screenPick?: boolean | null;
     caption?: string | null;
   }[];
@@ -226,7 +226,8 @@ export type Action =
   /** Keep the interrupted run's work in the thread and close its notice. */
   | { type: "dismissInterrupted"; runId: string }
   | { type: "openResultPanel"; extensionId: string; panelId: string }
-  | { type: "attachInput"; paths: string[] }
+  /** Dropped or pasted files, or (`media`) the Project panel's dragged items. */
+  | { type: "attachInput"; paths: string[]; media?: true }
   | {
       type: "draft";
       text: string;
@@ -265,6 +266,8 @@ export type Action =
     }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }
+  /** Puts a message's words on the clipboard. */
+  | { type: "copy"; text: string }
   | {
       type: "shell";
       action: "open" | "close" | "pin" | "beginDrag" | "cancelDrag";
