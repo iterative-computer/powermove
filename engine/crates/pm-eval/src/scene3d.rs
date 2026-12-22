@@ -306,6 +306,17 @@ fn placed_object(v: Option<&Node>, placement_only: bool) -> Map {
     out
 }
 
+/// `evaluated`, if the rasterizer can draw it.
+fn valid_scene(evaluated: EvaluatedScene) -> JsResult<EvaluatedScene> {
+    if let Value::Object(scene) = &evaluated.scene {
+        pm_geom3d::scene_validation::validate_scene(scene).map_err(|message| JsThrow {
+            kind: "ZodError",
+            message: format!("Invalid 3D scene: {message}"),
+        })?;
+    }
+    Ok(evaluated)
+}
+
 /// A camera's placement as `compositionRuntime` sets it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraPose {
@@ -399,14 +410,22 @@ impl<'d> Scope<'_, 'd> {
 
     /// `compositionScene(PM, time, comp)`.
     pub fn composition_scene(&mut self, time: f64) -> JsResult<EvaluatedScene> {
-        self.evaluate_scene(time, false)
+        valid_scene(self.evaluate_scene(time, false)?)
     }
 
     /// [`Self::composition_scene`] for ordering layers whose geometry another
     /// renderer owns: an inline mesh becomes a box, because copying every
     /// vertex on every frame costs far more than the rest of the scene.
     pub fn composition_placement(&mut self, time: f64) -> JsResult<EvaluatedScene> {
-        self.evaluate_scene(time, true)
+        valid_scene(self.evaluate_scene(time, true)?)
+    }
+
+    /// [`Self::composition_scene`] without the check that the rasterizer can
+    /// draw it. Studio writes settings that check does not know (a camera's
+    /// Auto-Orient, a world light), and they say nothing about where objects
+    /// are.
+    pub(crate) fn evaluated_scene(&mut self, time: f64) -> JsResult<EvaluatedScene> {
+        self.evaluate_scene(time, false)
     }
 
     fn evaluate_scene(&mut self, time: f64, placement_only: bool) -> JsResult<EvaluatedScene> {
@@ -699,10 +718,6 @@ impl<'d> Scope<'_, 'd> {
         scene.insert("camera", camera);
         scene.insert("environment", environment);
         raster_defaults(&mut scene);
-        pm_geom3d::scene_validation::validate_scene(&scene).map_err(|message| JsThrow {
-            kind: "ZodError",
-            message: format!("Invalid 3D scene: {message}"),
-        })?;
         Ok(EvaluatedScene {
             scene: Value::Object(scene),
             recipe_parts,
