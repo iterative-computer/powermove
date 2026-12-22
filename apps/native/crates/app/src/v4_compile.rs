@@ -2084,6 +2084,9 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "minWidth" => e = with(e, len, |e, v| e.min_w(Length::from(v))),
             "maxHeight" => e = with(e, len, |e, v| e.max_h(Length::from(v))),
             "maxWidth" => e = with(e, len, |e, v| e.max_w(Length::from(v))),
+            "aspectRatio" => {
+                e.style().aspect_ratio = n.filter(|n| n.is_finite() && *n > 0.);
+            }
             "flexGrow" => {
                 if let Some(n) = n.filter(|n| *n > 0.) {
                     // Spare room in proportion to the factor (a Changes

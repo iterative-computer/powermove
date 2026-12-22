@@ -144,11 +144,15 @@ const ROLES: &[(&str, &str)] = &[
     ("welcome.field_radius", "The welcome well's and cells' corner"),
     (
         "metrics.agent_attachment",
-        "Square draft attachment thumbnail edge",
+        "A row of the files a reply names",
+    ),
+    (
+        "metrics.agent_preview",
+        "An attachment preview's height, in the composer and beside others in a message",
     ),
     (
         "metrics.agent_attachment_sent",
-        "Square sent attachment thumbnail edge",
+        "The poster of a file a reply names",
     ),
     (
         "colors.timeline_selected",

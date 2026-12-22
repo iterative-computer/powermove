@@ -437,6 +437,7 @@ pub struct Metrics {
     pub agent_width: f32,
     /// Agent attachment and pop-up geometry, shared by light and dark themes.
     pub agent_attachment: f32,
+    pub agent_preview: f32,
     pub agent_attachment_sent: f32,
     /// The Agent popover's height when the window has room (the original
     /// app's 680 pt conversation).
@@ -1171,6 +1172,7 @@ impl Tokens {
                 // tool group's mono chips without wrapping every line.
                 agent_width: 440.,
                 agent_attachment: 56.,
+                agent_preview: 72.,
                 agent_attachment_sent: 40.,
                 agent_height: 680.,
                 agent_gap: space.xl,
@@ -1464,7 +1466,7 @@ impl Tokens {
         metrics.control_radius: size, metrics.inner_radius: size, metrics.header: size,
         metrics.tab: size, metrics.pill_radius: size, metrics.pill_inset: size,
         metrics.segment_radius: size,
-        metrics.agent_attachment: size, metrics.agent_attachment_sent: size,
+        metrics.agent_attachment: size, metrics.agent_preview: size, metrics.agent_attachment_sent: size,
         metrics.row: size, metrics.control: size, metrics.field: size,
         metrics.value_column: size, metrics.border: size, metrics.track_row: size,
         metrics.layer_column: size, metrics.keyframe: size, metrics.toolbar: size,

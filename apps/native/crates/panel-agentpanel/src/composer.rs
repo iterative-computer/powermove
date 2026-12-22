@@ -41,10 +41,15 @@ impl Attachment {
                 | "image/bmp"
         ) && (self.0["dataUrl"].is_string() || self.stored())
     }
+    /// A file too large to carry: its path stands for its bytes.
+    fn linked(&self) -> bool {
+        !self.stored() && self.0["sourcePath"].is_string()
+    }
     pub fn payload_available(&self) -> bool {
         ["dataUrl", "dataBase64", "content"]
             .iter()
             .any(|k| self.0[*k].is_string())
+            || self.linked()
     }
 }
 #[derive(Clone, Debug, PartialEq)]
