@@ -102,7 +102,7 @@ fn keymap_matches_every_w1_cell() {
     let bindings = shipped();
     // The 195 W1 cells, then native additions (`main.*`, `native.*`,
     // `vector.*` ids).
-    assert_eq!(bindings.len(), 311);
+    assert_eq!(bindings.len(), 312);
     let camera = bindings
         .iter()
         .find(|b| b.id == "native.newCamera")

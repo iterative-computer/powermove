@@ -330,6 +330,7 @@ pub fn tool_selected(command: &str) {
         "toolShape" => "shape",
         "toolPen" => "pen",
         "toolText" => "text",
+        "toolComment" => "comment",
         _ => return,
     };
     pm_telemetry::capture(pm_telemetry::Event::ToolSelected(

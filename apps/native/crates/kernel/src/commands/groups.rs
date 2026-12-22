@@ -13,7 +13,7 @@ use pm_eval::parenting::ParentSpace;
 use pm_eval::query3d::ModelBoxes;
 use pm_model::{Map, Node, Value};
 
-use super::{Cx, layers, values};
+use super::{Cx, channels, layers, values};
 use crate::error::CommandError;
 
 /// Measure Studio objects directly from the scratch document. Mixed groups
@@ -71,6 +71,16 @@ pub enum GroupCommand {
         name: Option<String>,
         time: f64,
     },
+    /// Create an Agent Group, or publish controls on an existing group (no new members).
+    Smart {
+        group_id: String,
+        members: Option<Vec<String>>,
+        name: Option<String>,
+        controls: Value,
+        time: f64,
+    },
+    /// Scale member offsets, spans and layer-local animation about the group in point.
+    Stretch { group_id: String, factor: f64 },
     /// `ungroup_layers` (Cmd+Shift+G): dissolves the groups, moving members
     /// to the group's own parent group with world pose, aim, opacity and
     /// visibility preserved (animated groups are baked to keys). Label
@@ -89,6 +99,8 @@ impl GroupCommand {
     pub fn label(&self) -> String {
         match self {
             GroupCommand::Group { .. } => "Group Layers",
+            GroupCommand::Smart { .. } => "Set Agent Group",
+            GroupCommand::Stretch { .. } => "Stretch Agent Group",
             GroupCommand::Ungroup { .. } => "Ungroup",
             GroupCommand::MoveToGroup { .. } => "Move to Group",
         }
@@ -103,6 +115,25 @@ impl GroupCommand {
                 name,
                 time,
             } => group(cx, layer_ids, group_id, name.as_deref(), *time),
+            GroupCommand::Smart {
+                group_id,
+                members,
+                name,
+                controls,
+                time,
+            } => {
+                if let Some(ids) = members {
+                    group(
+                        cx,
+                        ids,
+                        group_id,
+                        Some(name.as_deref().unwrap_or("Agent Group")),
+                        *time,
+                    )?;
+                }
+                publish_controls(cx, group_id, controls)
+            }
+            GroupCommand::Stretch { group_id, factor } => stretch(cx, group_id, *factor),
             GroupCommand::Ungroup { group_ids, time } => ungroup(cx, group_ids, *time),
             GroupCommand::MoveToGroup {
                 layer_ids,
@@ -421,7 +452,8 @@ fn ungroup(cx: &mut Cx<'_>, ids: &[String], time: f64) -> Result<(), CommandErro
         cx.delete_layer(comp.as_deref(), id)?;
     }
     let next = layers::normalize_group_stack(next);
-    layers::write_order(cx, comp.as_deref(), &next)
+    layers::write_order(cx, comp.as_deref(), &next)?;
+    prune_controls(cx, comp.as_deref())
 }
 
 /// `hasVisualStyle(layer)`.
@@ -531,4 +563,202 @@ fn move_to_group(
     )?;
     let next = layers::normalize_group_stack(cx.layer_stack(comp.as_deref()));
     layers::write_order(cx, comp.as_deref(), &next)
+}
+
+/// Only direct property addresses are stored. A group never owns a second
+/// copy of a child value, keyframe or expression.
+fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), CommandError> {
+    let (loc, mut group) = cx.layer_mut_checked(id)?;
+    if values::text(&group, "type") != Some("group") {
+        return Err(CommandError::Invalid("Select a group".into()));
+    }
+    let controls = controls
+        .as_array()
+        .ok_or_else(|| CommandError::Invalid("Expected a list of Agent Group controls".into()))?;
+    let stack = cx.layer_stack(loc.comp_id.as_deref());
+    let members: HashSet<_> = layers::expand_groups(&stack, &HashSet::from([id]))
+        .into_iter()
+        .collect();
+    let mut seen = HashSet::new();
+    let mut clean = Vec::new();
+    for control in controls {
+        let target = values::text(control, "layer").unwrap_or("");
+        let path = values::text(control, "path").unwrap_or("");
+        let label = values::text(control, "label").unwrap_or("").trim();
+        if target == id
+            || !members.contains(target)
+            || label.is_empty()
+            || !seen.insert((target, path))
+        {
+            return Err(CommandError::Invalid(
+                "Each Agent Group control needs a label and a unique descendant property".into(),
+            ));
+        }
+        let (_, child) = cx.layer(target)?;
+        let supported = if let Some(field) = path.strip_prefix("c.") {
+            channels::can_animate_content(&child, field)
+                && matches!(
+                    field,
+                    "text"
+                        | "font"
+                        | "size"
+                        | "tracking"
+                        | "leading"
+                        | "color"
+                        | "w"
+                        | "h"
+                        | "radius"
+                        | "stroke"
+                        | "strokeColor"
+                        | "points"
+                        | "gain"
+                        | "audioGain"
+                        | "fadeIn"
+                        | "fadeOut"
+                        | "speed"
+                )
+        } else {
+            channels::find(&child, path)
+                .and_then(|p| channels::get(&child, &p))
+                .and_then(|p| p.get("v"))
+                .is_some_and(|v| {
+                    v.as_f64().is_some()
+                        || v.as_bool().is_some()
+                        || v.as_str().is_some_and(|s| s.starts_with('#'))
+                })
+        };
+        if !supported {
+            return Err(CommandError::Invalid(format!(
+                "Unsupported Agent Group property: {target}.{path}"
+            )));
+        }
+        let mut item = Map::new();
+        for (k, v) in [("layer", target), ("path", path), ("label", label)] {
+            item.insert(k, values::s(v));
+        }
+        clean.push(Value::Object(item));
+    }
+    if group.get("smartControls").is_none() {
+        values::obj(&mut group).insert("collapsed", Value::Bool(true));
+    }
+    values::obj(&mut group).insert("smartControls", Value::Array(clean));
+    cx.put_layer(&loc, group)
+}
+
+pub(crate) fn remap_controls(layer: &mut Value, mapped: impl Fn(&str) -> Option<String>) {
+    if let Some(items) = values::obj(layer)
+        .get_mut("smartControls")
+        .and_then(Value::as_array_mut)
+    {
+        items.retain_mut(|item| {
+            let Some(id) = values::text(item, "layer").and_then(&mapped) else {
+                return false;
+            };
+            values::obj(item).insert("layer", values::s(&id));
+            true
+        });
+    }
+}
+
+fn stretch(cx: &mut Cx<'_>, id: &str, factor: f64) -> Result<(), CommandError> {
+    let (loc, group) = cx.layer_mut_checked(id)?;
+    if group.get("smartControls").is_none() || !factor.is_finite() || factor <= 0.0 {
+        return Err(CommandError::Invalid(
+            "Select an Agent Group and use a positive stretch factor".into(),
+        ));
+    }
+    let origin = values::num(&group, "from").unwrap_or(0.);
+    let stack = cx.layer_stack(loc.comp_id.as_deref());
+    let ids = layers::expand_groups(&stack, &HashSet::from([id]));
+    for member in ids {
+        let (loc, mut layer) = cx.layer_mut_checked(&member)?;
+        let start = values::num(&layer, "from").unwrap_or(0.);
+        let duration = values::num(&layer, "dur").unwrap_or(0.) * factor;
+        if !duration.is_finite() || duration < 1. / cx.fps(loc.comp_id.as_deref()) - 1e-9 {
+            return Err(CommandError::Invalid(
+                "Stretch must leave each layer at least one frame".into(),
+            ));
+        }
+        super::timing::stretch_source(&mut layer, factor)?;
+        let from = values::finite(origin + (start - origin) * factor, "Start")?;
+        values::obj(&mut layer).insert("from", Value::Number(from));
+        values::obj(&mut layer).insert("dur", Value::Number(duration));
+        for (_, path) in channels::keyed(&layer) {
+            if let Some(keys) = channels::get_mut(&mut layer, &path)
+                .and_then(Value::as_object_mut)
+                .and_then(|p| p.get_mut("kf"))
+                .and_then(Value::as_array_mut)
+            {
+                for key in keys {
+                    if let Some(t) = values::num(key, "t") {
+                        values::obj(key)
+                            .insert("t", Value::Number(values::finite(t * factor, "Key time")?));
+                        // Ease speeds are in value units per second.
+                        for side in ["inEase", "outEase"] {
+                            if let Some(ease) = values::obj(key)
+                                .get_mut(side)
+                                .and_then(Value::as_object_mut)
+                                && let Some(speed) = ease.get("speed").and_then(Value::as_f64)
+                            {
+                                ease.insert(
+                                    "speed",
+                                    Value::Number(values::finite(speed / factor, "Ease speed")?),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx.put_layer(&loc, layer)?;
+    }
+    Ok(())
+}
+
+/// Membership changes must retire displaced bindings in the same undo step.
+/// Read only layer heads so a reparent does not copy media or geometry.
+pub(super) fn prune_controls(cx: &mut Cx<'_>, comp: Option<&str>) -> Result<(), CommandError> {
+    use crate::model::{layers_of, str_of};
+    let root = cx.comp_node(comp)?;
+    if !layers_of(root).any(|l| l.get("smartControls").is_some()) {
+        return Ok(());
+    }
+    let parents: std::collections::HashMap<_, _> = layers_of(root)
+        .filter_map(|node| Some((str_of(node.get("id")?)?, str_of(node.get("group")?)?)))
+        .collect();
+    let mut changes = Vec::new();
+    for (index, node) in layers_of(root).enumerate() {
+        let Some(owner) = node.get("id").and_then(str_of) else {
+            continue;
+        };
+        let Some(mut list) = node.get("smartControls").map(Node::to_value) else {
+            continue;
+        };
+        let Some(items) = list.as_array_mut() else {
+            continue;
+        };
+        let old = items.len();
+        items.retain(|item| {
+            let Some(mut id) = values::text(item, "layer") else {
+                return false;
+            };
+            for _ in 0..parents.len() {
+                let Some(&parent) = parents.get(id) else {
+                    break;
+                };
+                if parent == owner {
+                    return true;
+                }
+                id = parent;
+            }
+            false
+        });
+        if items.len() != old {
+            changes.push((index, list));
+        }
+    }
+    for (index, list) in changes {
+        cx.set(layers::layer_field(cx, comp, index, "smartControls"), list)?;
+    }
+    Ok(())
 }
