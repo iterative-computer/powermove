@@ -404,7 +404,7 @@ impl SurfaceView {
         if self.cull.wheeling.is_none() {
             // The scroll moves the rows under the pointer: washes stop where
             // they head (PM-732: one fading out drew the panel every frame).
-            self.motion.hovers.finish();
+            self.washes.finish();
         }
         // A panel that left no row out has every row built already: wider
         // margins would build nothing more (PM-710).

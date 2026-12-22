@@ -573,6 +573,8 @@ pub struct SurfaceView {
     keyboard_focused_user_message: Option<Id>,
     /// Hover washes (pm-design springs), stepped once per render.
     motion: pm_shell::motion::Motion<Id>,
+    /// The controls' hover washes, painted as live fills.
+    washes: pm_shell::motion::Washes<Id>,
     /// Floating surfaces marked `pmKit.presence` (the Light panel): how far
     /// in they are this frame, 0–1. Set before the motion frame steps.
     presence: HashMap<Id, f32>,
@@ -760,14 +762,14 @@ fn scroll_edges(
 impl SurfaceView {
     /// Seed a synthetic hover for headless captures without OS input.
     #[cfg(test)]
-    pub(crate) fn capture_composition_tab_hover(&mut self, hovered: bool) {
+    pub(crate) fn capture_composition_tab_hover(&mut self, hovered: bool, window: &Window) {
         if !hovered { return; }
         let tabs = || self.publication.surface.nodes().values()
             .filter(|n| n.props.get("role").and_then(Value::as_str) == Some("tab"));
         let id = tabs().find(|n| n.props.get("aria-selected") == Some(&Value::Bool(false)))
             .or_else(|| tabs().next()).map(|n| n.id);
         if let Some(id) = id {
-            self.motion.hovers.hover(id, true, &self.table.tokens);
+            self.washes.set(id, true, window);
         }
     }
 
@@ -854,6 +856,7 @@ impl SurfaceView {
             focus: BTreeMap::new(),
             keyboard_focused_user_message: None,
             motion: Default::default(),
+            washes: Default::default(),
             pressed: None,
             ready_text: None,
             presence: HashMap::new(),
@@ -5197,7 +5200,7 @@ impl SurfaceView {
                 })
             })
             .collect();
-        pill::lit(&parts, self.motion.hovers.current())
+        pill::lit(&parts, self.washes.current())
     }
     /// A pill's reveal (the model's chevron): it opens when its own part is
     /// lit and holds while the pill shows (`pm_shell::pill::revealed`),
@@ -6263,54 +6266,62 @@ impl SurfaceView {
         // animation must not paint a wash behind a ring-only grid card.
         // A split pill's part washes through the pill its row draws.
         let own_wash = !node.selection_ring_only && node.pill != Some(pm_shell::pill::Role::Part);
-        let wash = if own_wash {
-            self.motion.hovers.amount(id)
-        } else {
-            0.
-        };
         let pressed = self.pressed == Some(id) && own_wash;
-        if let Some(cs) = node.control_style.as_ref().filter(|cs| cs.has_override) {
+        let (text, translucency) = (self.table.tokens.colors.text, self.table.tokens.translucency);
+        let styled = node.control_style.as_ref().filter(|cs| cs.has_override);
+        if let Some(cs) = styled {
             if pressed && let Some(atc) = cs.active_text_color {
                 element = element.text_color(rgb(atc));
             }
             if cs.shadow == Some(false) {
                 element.style().box_shadow = None;
             }
-            if (wash > 0. || pressed) && !node.disabled {
-                let mut layer = div().absolute().inset_0();
-                layer.style().corner_radii = node.style.corner_radii.clone();
-                if pressed && let Some(af) = cs.active_fill {
-                    children.push(layer.bg(rgb(af)).into_any_element());
-                } else if wash > 0. && let Some(hf) = cs.hover_fill {
-                    let alpha = if cs.reduce_motion { 1.0 } else { wash };
-                    children.push(layer.bg(pm_shell::kit::ink(hf, alpha)).into_any_element());
-                } else {
-                    let t = &self.table.tokens;
-                    let alpha = if pressed {
-                        (t.translucency.selected * 255.).round() as u32
-                    } else {
-                        (t.translucency.hover * wash * 255.).round() as u32
-                    };
-                    children.push(
-                        layer
-                            .bg(rgba(t.colors.text << 8 | alpha))
-                            .into_any_element(),
-                    );
-                }
-            }
-        } else if (wash > 0. || pressed) && !node.disabled {
-            let t = &self.table.tokens;
-            let alpha = if pressed {
-                (t.translucency.selected * 255.).round() as u32
-            } else {
-                (t.translucency.hover * wash * 255.).round() as u32
-            };
+        }
+        let (active, hover) = styled.map_or((None, None), |cs| {
+            (cs.active_fill, cs.hover_fill.map(|fill| (fill, cs.reduce_motion)))
+        });
+        let selected = move || pm_shell::kit::ink(text, translucency.selected);
+        if pressed && !node.disabled && (active.is_some() || hover.is_none()) {
             let mut layer = div().absolute().inset_0();
             layer.style().corner_radii = node.style.corner_radii.clone();
+            children.push(layer.bg(active.map_or_else(selected, rgb)).into_any_element());
+        } else if own_wash && washes(node) && !node.disabled {
+            // The wash fills itself again as it fades (P-LIVE-FILL): neither
+            // its frames nor the pointer's crossing draw the panel.
+            let washes = self.washes.clone();
+            let mut corners = gpui::Style::default();
+            corners.refine(&StyleRefinement {
+                corner_radii: node.style.corner_radii.clone(),
+                ..Default::default()
+            });
             children.push(
-                layer
-                    .bg(rgba(t.colors.text << 8 | alpha))
-                    .into_any_element(),
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let radii = corners
+                            .corner_radii
+                            .to_pixels(window.rem_size())
+                            .clamp_radii_for_quad_size(bounds.size);
+                        window.paint_live_quad(PaintQuad::new(bounds).corner_radii(radii), move || {
+                            let wash = washes.amount(id);
+                            if wash <= 0. {
+                                return pressed.then(|| selected().into());
+                            }
+                            Some(
+                                match hover {
+                                    Some((fill, still)) => {
+                                        pm_shell::kit::ink(fill, if still { 1. } else { wash })
+                                    }
+                                    None => pm_shell::kit::ink(text, translucency.hover * wash),
+                                }
+                                .into(),
+                            )
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element(),
             );
         }
         if let Some(geometry) = node.virtual_window {
@@ -6748,16 +6759,7 @@ impl SurfaceView {
         let id = node.id;
         let events = node.events;
         let disabled = node.disabled;
-        let clickable = events.click
-            || matches!(
-                node.component,
-                Some(
-                    Component::PopUpButton
-                        | Component::Checkbox
-                        | Component::Toggle
-                        | Component::ColourWell
-                )
-            );
+        let clickable = clickable(node);
         let opens_field = node.opens_field;
         if !disabled
             && self.prepared.panel.agent_surface
@@ -7138,8 +7140,7 @@ impl SurfaceView {
         // Effect Controls) is not one.
         // A selectable item (a media row is a `cell` with `aria-selected`)
         // or a control by role washes; a plain container does not.
-        let wash = clickable && (node.component.is_some() || node.control_role)
-            && !node.selection_ring_only;
+        let wash = washes(node);
         if wash {
             // Pressed while the button is down on it; any release ends it.
             element = element
@@ -7168,6 +7169,7 @@ impl SurfaceView {
                 );
         }
         let group = node.hover_group;
+        let part = node.pill == Some(pm_shell::pill::Role::Part);
         if wash || events.hover || group {
             element = element.on_hover(cx.listener(move |v, hovered: &bool, window, cx| {
                 // The pointer crossed a group: draw again, which finds the
@@ -7183,12 +7185,14 @@ impl SurfaceView {
                     // pointer is the moment the scroll stops (PM-710 on
                     // screen: deferring it to the scroll's end showed none).
                     if v.scrolling() {
-                        v.motion.hovers.set(id, *hovered);
+                        v.washes.set(id, *hovered, window);
                     } else {
-                        let tokens = v.table.tokens.clone();
-                        v.motion.hovers.hover(id, *hovered, &tokens);
+                        v.washes.hover(id, *hovered, &v.table.tokens, window);
                     }
-                    cx.notify();
+                    // A split pill's part lights the pill its row draws.
+                    if part {
+                        cx.notify();
+                    }
                 }
                 if events.hover {
                     let event = if *hovered {
@@ -8062,6 +8066,28 @@ const LIT_KEY: Id = 1 << 61;
 /// Marks a revealed node's spring-in value in the motion values.
 const REVEAL_KEY: Id = 1 << 60;
 const FOLDER_KEY: Id = 1 << 59;
+
+/// Whether a click on the node does something.
+fn clickable(node: &NodeView) -> bool {
+    node.events.click
+        || matches!(
+            node.component,
+            Some(
+                Component::PopUpButton
+                    | Component::Checkbox
+                    | Component::Toggle
+                    | Component::ColourWell
+            )
+        )
+}
+/// Whether the node washes under the pointer: a control does (a selectable
+/// item, a media row, is one by its role), a container that listens to
+/// clicks to keep them from its list does not.
+fn washes(node: &NodeView) -> bool {
+    clickable(node)
+        && (node.component.is_some() || node.control_role)
+        && !node.selection_ring_only
+}
 
 /// A token colour as GPUI holds it, back to 0xRRGGBB.
 fn ink_of(color: Hsla) -> u32 {
