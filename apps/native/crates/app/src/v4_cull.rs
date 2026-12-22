@@ -63,6 +63,12 @@ pub(super) struct Cull {
     /// panel), and its offset when the panel was last laid out: a wheel step
     /// moves the panel before it is drawn again, by the difference.
     outer: Option<(ScrollHandle, Rc<std::cell::Cell<f32>>)>,
+    /// Where the dock put the panel's top, now and when the panel was last
+    /// laid out: its column moves the panel without drawing it (P-MOVED-VIEW).
+    placed: (f32, Rc<std::cell::Cell<f32>>),
+    /// How far past what shows this frame builds every row, while it leaves
+    /// some out.
+    margin: f32,
     /// That body is being scrolled: rows are kept a viewport past each
     /// edge, as its layer records, until the steps stop (counted, so only
     /// the last step's rest ends it).
@@ -74,9 +80,13 @@ impl Cull {
     /// out (with [`SurfaceView::scrolls_in`]).
     pub(super) fn outer_mark(&self) -> Option<AnyElement> {
         let (handle, then) = self.outer.clone()?;
+        let (top, placed) = self.placed.clone();
         Some(
             canvas(
-                move |_, _, _| then.set(clamped(&handle)),
+                move |_, _, _| {
+                    then.set(clamped(&handle));
+                    placed.set(top);
+                },
                 |_, _, _, _| {},
             )
             .absolute()
@@ -138,6 +148,7 @@ impl SurfaceView {
         self.cull.culled_in.clear();
         self.cull.measured.clear();
         self.cull.pending = false;
+        self.cull.margin = f32::MAX;
         if !voiceover_running() {
             let focused = self
                 .focus
@@ -185,7 +196,8 @@ impl SurfaceView {
                 // past its end (or above the top) until the next layout.
                 let moved = self.cull.outer.as_ref().map_or(0., |(outer, then)| {
                     clamped(outer) - then.get()
-                });
+                }) + self.cull.placed.0
+                    - self.cull.placed.1.get();
                 let (top, offset) = (f32::from(bounds.origin.y) + moved, clamped(&handle));
                 let from = top.max(0.) - top - offset;
                 let to = (top + f32::from(bounds.size.height)).min(window_height) - top - offset;
@@ -195,6 +207,7 @@ impl SurfaceView {
                 // on each step and only need spare rows around the edges
                 // for content still being measured.
                 let margin = if self.layered() { shown } else { shown * NEAR };
+                self.cull.margin = self.cull.margin.min(margin);
                 let near = (from - margin, to + margin);
                 let mut budget = MEASURE_PER_FRAME;
                 let before = self.cull.culled.len();
@@ -370,6 +383,14 @@ impl SurfaceView {
         if self.cull.outer.is_none() {
             self.cull.outer = Some((body.clone(), Default::default()));
         }
+    }
+    /// Where the dock puts the panel's top, before the panel is drawn there.
+    pub(crate) fn placed_at(&mut self, top: f32) {
+        self.cull.placed.0 = top;
+    }
+    /// How far above and below what shows every row was built.
+    pub(crate) fn built_past(&self) -> gpui::Pixels {
+        px(if self.culls() { self.cull.margin } else { f32::MAX })
     }
     /// Whether this frame leaves rows of scroller `id` out.
     pub(super) fn culls_in(&self, id: Id) -> bool {
