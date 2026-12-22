@@ -739,6 +739,8 @@ pub struct TimelineSurface {
     /// A badge's tooltip shown after `motion.tooltip_delay` (text, local point).
     tip: Option<(SharedString, (f64, f64))>,
     tip_wait: Option<Task<()>>,
+    /// Layer owning a pending or visible change tooltip.
+    mark_tip: Option<String>,
     row_scroll: Option<Task<()>>,
     /// A wheel or pinch view change waiting for the gesture to rest.
     idle_persist: Option<Task<()>>,
@@ -787,6 +789,12 @@ pub struct TimelineSurface {
     /// opened, the change the bar last stepped to, and the
     /// bar's and card's control motion.
     review: Arc<pm_panel_timeline::changes::Review>,
+    /// Only paint and hit-test recent marks. The review bar keeps the full history.
+    review_overlay: Arc<pm_panel_timeline::changes::Review>,
+    // Keep expired marks until they leave the review. A fresh publication
+    // of the same agent turn must not light up the whole timeline again.
+    mark_deadlines: BTreeMap<String, (pm_panel_timeline::changes::Mark, std::time::Instant)>,
+    mark_timer: Option<Task<()>>,
     review_starts: std::collections::HashMap<String, f64>,
     looking: pm_panel_timeline::changes::Looking,
     review_step: Option<usize>,
@@ -961,6 +969,7 @@ impl TimelineSurface {
             cursor: CursorStyle::Arrow,
             tip: None,
             tip_wait: None,
+            mark_tip: None,
             row_scroll: None,
             idle_persist: None,
             decorations: Default::default(),
@@ -987,6 +996,9 @@ impl TimelineSurface {
             media_over: None,
             effect_over: None,
             review: Default::default(),
+            review_overlay: Default::default(),
+            mark_deadlines: Default::default(),
+            mark_timer: None,
             review_starts: Default::default(),
             looking: Default::default(),
             review_step: None,
@@ -3290,6 +3302,7 @@ impl TimelineSurface {
             let (x, y) = self.local(at);
             self.effect_over = None;
             self.tip_wait = None;
+            self.mark_tip = None;
             self.tip = Some((reason.clone().into(), (x, y)));
             self.cursor = CursorStyle::OperationNotAllowed;
             if changed {
@@ -6517,8 +6530,12 @@ impl TimelineSurface {
             self.cursor = cursor;
             cx.notify();
         }
-        let text = self.frame.as_ref().and_then(|f| f.tooltip_at(x, y))
-            .or_else(|| review_hit.map(|(_, tip)| tip).filter(|tip| !tip.is_empty()));
+        let ordinary = self.frame.as_ref().and_then(|f| f.tooltip_at(x, y));
+        self.mark_tip = match &review_hit {
+            Some((pm_panel_timeline::changes::Step::Mark(id), _)) if ordinary.is_none() => Some(id.clone()),
+            _ => None,
+        };
+        let text = ordinary.or_else(|| review_hit.map(|(_, tip)| tip).filter(|tip| !tip.is_empty()));
         let shown = self.tip.as_ref().map(|(t, _)| t.to_string());
         if text != shown {
             if self.tip.take().is_some() {
@@ -7806,7 +7823,7 @@ impl Render for TimelineSurface {
         let column = self.view.layer_column;
         let decorations = self.decorations.clone();
         let (review, looking, tracks_mode) = (
-            self.review.clone(),
+            self.review_overlay.clone(),
             self.looking.clone(),
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
         );
@@ -8063,7 +8080,7 @@ impl Render for TimelineSurface {
         let rows_thumb_tokens = self.tokens.clone();
         let rows_thumb_controls = self.controls.clone();
         let (ax_review, ax_looking, ax_tracks, ax_tokens) = (
-            self.review.clone(),
+            self.review_overlay.clone(),
             self.looking.clone(),
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
             self.tokens.clone(),
@@ -8978,6 +8995,73 @@ fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
                 )),
         )
 }
+#[cfg(test)]
+mod review_tests {
+    use gpui::{AppContext, TestAppContext};
+    use std::sync::Arc;
+    #[gpui::test]
+    fn layer_marks_expire_independently_without_dismissing_cuts(cx: &mut TestAppContext) {
+        use pm_panel_timeline::changes::{Ghost, Mark, Review, Treatment};
+        use std::time::Duration;
+
+        let mut s = crate::timeline_tests::stage(cx, 2);
+        let hold = s.surface.read_with(&s.vcx, |t, _| {
+            Duration::from_secs_f64(t.tokens.motion.note_hold)
+        });
+        let mut review = Review {
+            ghosts: vec![Ghost {
+                id: "cut".into(),
+                layer: "l1".into(),
+                time: 2.,
+                ..Default::default()
+            }],
+            marks: vec![Mark {
+                layer: "l0".into(),
+                treatment: Treatment::Added,
+                lines: vec![],
+            }],
+            ..Default::default()
+        };
+        s.surface.update(&mut s.vcx, |t, cx| {
+            t.set_review(Arc::new(review.clone()), Default::default(), cx)
+        });
+        s.idle(cx);
+        let point = s.at(0, 1.);
+        s.surface.update(&mut s.vcx, |t, cx| t.hover(point, cx));
+        s.vcx.run_until_parked();
+        s.vcx.executor().advance_clock(hold / 2);
+        s.vcx.run_until_parked();
+        s.surface.read_with(&s.vcx, |t, _| {
+            assert_eq!(t.mark_tip.as_deref(), Some("l0"));
+            assert!(t.tip.is_some());
+        });
+        review.marks.push(Mark {
+            layer: "l1".into(),
+            treatment: Treatment::Added,
+            lines: vec![],
+        });
+        s.surface.update(&mut s.vcx, |t, cx| {
+            t.set_review(Arc::new(review.clone()), Default::default(), cx)
+        });
+        s.vcx.executor().advance_clock(hold * 3 / 4);
+        s.vcx.run_until_parked();
+        s.surface.read_with(&s.vcx, |t, _| {
+            assert!(t.review_overlay.mark("l0").is_none());
+            assert!(t.tip.is_none());
+            assert!(t.review_overlay.mark("l1").is_some());
+        });
+        s.vcx.executor().advance_clock(hold / 2);
+        s.vcx.run_until_parked();
+        s.surface.update(&mut s.vcx, |t, cx| {
+            t.set_review(Arc::new(review), Default::default(), cx);
+            assert!(t.review_overlay.marks.is_empty());
+            assert!(t.mark_timer.is_none());
+            assert_eq!(t.review.marks.len(), 2, "review navigation keeps both layers");
+            assert!(t.review.ghost("cut").is_some());
+        });
+    }
+}
+
 /// What an agent's run changed, on the timeline (`see_changes`).
 impl TimelineSurface {
     /// Replay both the glass slots and any popup covering native controls.
@@ -9015,10 +9099,57 @@ impl TimelineSurface {
         if self.looking.open.is_none() {
             self.ghost_glass = None;
         }
-        self.review = review;
+        self.review = review.clone();
+        let mut overlay = review;
+        let now = cx.background_executor().now();
+        let until = now + std::time::Duration::from_secs_f64(self.tokens.motion.note_hold);
+        let previous = std::mem::take(&mut self.mark_deadlines);
+        Arc::make_mut(&mut overlay).marks.retain(|mark| {
+            let deadline = previous
+                .get(&mark.layer)
+                .filter(|(old, _)| old == mark)
+                .map_or(until, |(_, deadline)| *deadline);
+            self.mark_deadlines.insert(mark.layer.clone(), (mark.clone(), deadline));
+            deadline > now
+        });
+        if self.mark_tip.as_deref().is_some_and(|id| self.review_overlay.mark(id) != overlay.mark(id)) {
+            self.clear_mark_tip();
+        }
+        self.review_overlay = overlay;
+        self.schedule_mark_expiry(cx);
         self.frame = None;
         self.rows = None;
         cx.notify();
+    }
+    fn clear_mark_tip(&mut self) {
+        self.mark_tip = None;
+        self.tip_wait = None;
+        self.tip = None;
+    }
+    /// Wake only at the next expiry. Cut markers and seams have their own
+    /// review lifecycle and stay in place when the layer highlights vanish.
+    fn schedule_mark_expiry(&mut self, cx: &mut Context<Self>) {
+        let next = self.review_overlay.marks.iter()
+            .map(|m| self.mark_deadlines[&m.layer].1)
+            .min();
+        self.mark_timer = next.map(|deadline| {
+            let executor = cx.background_executor();
+            let timer = executor.timer(deadline.saturating_duration_since(executor.now()));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |s, cx| {
+                    let now = cx.background_executor().now();
+                    Arc::make_mut(&mut s.review_overlay)
+                        .marks
+                        .retain(|m| s.mark_deadlines[&m.layer].1 > now);
+                    if s.mark_tip.as_deref().is_some_and(|id| s.review_overlay.mark(id).is_none()) {
+                        s.clear_mark_tip();
+                    }
+                    s.schedule_mark_expiry(cx);
+                    cx.notify();
+                });
+            })
+        });
     }
     /// A prepared frame as the review shows it: in Tracks a cut's pieces
     /// read as one clip, and an open fold makes room for its ghost.
@@ -9037,13 +9168,13 @@ impl TimelineSurface {
     /// The cut marker (in the ruler band), open ghost or changed layer
     /// under `(x, y)` (panel points), and its tip.
     fn review_hit(&self, x: f64, y: f64) -> Option<(pm_panel_timeline::changes::Step, String)> {
-        if self.review.is_empty() || x < self.view.layer_column || y < 0. {
+        if self.review_overlay.is_empty() || x < self.view.layer_column || y < 0. {
             return None;
         }
         let frame = self.frame.as_ref()?;
         let ops = pm_panel_timeline::changes::ops(
             frame,
-            &self.review,
+            &self.review_overlay,
             &self.looking,
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
             &self.tokens,

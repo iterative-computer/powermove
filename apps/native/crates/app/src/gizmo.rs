@@ -2391,7 +2391,9 @@ impl GizmoSurface {
                 _ => None,
             },
             Tool::Select if event.click_count == 2 => {
-                self.double_click(press, window, cx);
+                if !self.studio_pick(press, frame, true, cx) {
+                    self.double_click(press, window, cx);
+                }
                 None
             }
             Tool::Select => {
@@ -2410,7 +2412,7 @@ impl GizmoSurface {
                             ..press
                         }),
                     ))
-                } else if inside_selection {
+                } else if self.studio_pick(press, frame, false, cx) || inside_selection {
                     None
                 } else {
                     self.picking = Some(event.position);
@@ -2422,7 +2424,7 @@ impl GizmoSurface {
         self.drag = drag;
     }
     /// Select-tool double-click: edit text, descend into a group, or open a
-    /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_down`.
+    /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_pick`.
     fn double_click(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
         let handle = window.window_handle();
@@ -3092,6 +3094,14 @@ impl GizmoSurface {
             self.queue.push_back(Job::Finish(commit));
             self.pump(cx);
         } else if let Some(press) = drag.click.filter(|_| commit) {
+            // This was a click through the selection, not a move. Let an
+            // overlapping model take it just as it would outside the box.
+            if self.studio.active()
+                && let Some(frame) = self.host.frame(self.bounds, cx)
+                && self.studio_pick(press, frame, false, cx)
+            {
+                return;
+            }
             self.pick(press, cx);
         }
     }
