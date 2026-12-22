@@ -249,6 +249,41 @@ fn press_drag_release_stays_on_the_captured_node_outside_its_bounds(cx: &mut Tes
     assert_eq!(log[1].2.buttons, Some(1));
     assert_eq!(log[2].2.buttons, Some(0));
 }
+/// A Project panel item released on a file target reaches it only where the
+/// target asks for media (`dropMedia`), and says that is what it is.
+#[gpui::test]
+fn a_project_item_drops_only_on_a_target_that_takes_media(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":100,"height":80}}), &[]);
+    for (id, name, media) in [(2, "files", false), (3, "media", true)] {
+        ops.extend(node_ops(
+            id,
+            1,
+            "div",
+            json!({"id":name,"data-pm-drop":"files","metadata":{"dropMedia":media},"style":{"width":60,"height":20}}),
+            &["drop"],
+        ));
+    }
+    let (view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    for target in ["files", "media"] {
+        let at = bounds(&mut vcx, target).center();
+        vcx.update(|_, cx| {
+            let drag = crate::v4_view::PanelDrag::of(pm_builtins::PROJECT_PANEL, "clip.mov", None);
+            let image = cx.new(|_| drag.clone());
+            cx.start_drag(gpui::AnyDrag::new(drag, image));
+        });
+        vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    let log = view.update(&mut vcx, |v, _| std::mem::take(&mut v.log));
+    let drops: Vec<_> = log.iter().filter(|(_, event, _)| event == "drop").collect();
+    assert_eq!(drops.len(), 1, "{log:?}");
+    assert_eq!(drops[0].0, 3);
+    assert_eq!(drops[0].2.drag.as_ref().unwrap().types, ["app.powermove.media"]);
+}
 /// A reloaded extension or a swapped fork reuses node ids under a new
 /// generation: nothing bound to the old tree (here a pointer capture) carries over.
 #[gpui::test]
