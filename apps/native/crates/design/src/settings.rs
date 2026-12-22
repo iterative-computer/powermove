@@ -117,9 +117,6 @@ pub struct Settings {
     pub picker_ring: f32,
     pub picker_radius: f32,
     pub picker_window_radius: f32,
-    /// A picker option's column (its tile and its label under it): every
-    /// picker is one left-aligned grid of these, `space.lg` apart.
-    pub picker_column: f32,
     /// Settings › Account's credits: the meter's thickness, the daily
     /// chart's height, a day's bar width (at most) and its caps' corner,
     /// today's marker, the least room between bars (also a quiet day's tick
@@ -186,7 +183,6 @@ impl Settings {
             picker_ring: 2.,
             picker_radius: 9.,
             picker_window_radius: 4.,
-            picker_column: 120.,
             credits_meter: 6.,
             credits_chart: 52.,
             credits_bar: 6.,
