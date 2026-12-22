@@ -402,6 +402,8 @@ const CitationContext = createContext<{
   reveal: (q: Citation) => void;
 } | null>(null);
 const ProseSendContext = createContext<Send | null>(null);
+/** The colour the conversation stands on: a wide table fades into it. */
+const GroundContext = createContext("colors.panel");
 function QuoteSource({
   id,
   text,
@@ -670,6 +672,19 @@ const Prose = memo(function Prose({
   );
 });
 
+/** Space between a table's columns. */
+const CELL_GAP = 14;
+/** What a table's column asks for, from its cells' words: room in proportion
+ * to its longest cell, and never less than its longest word. A character of
+ * reading text is about 7 pt; prose wraps past a comfortable measure. */
+function columnWidth(cells: string[]) {
+  const longest = (parts: string[]) => Math.max(3, ...parts.map((p) => p.length));
+  return {
+    wants: Math.min(longest(cells), 36),
+    least: Math.min(longest(cells.flatMap((c) => c.split(/\s+/))), 18) * 7.5,
+  };
+}
+
 function ProseBlock({
   block: b,
   style,
@@ -805,18 +820,29 @@ function ProseBlock({
         </div>
       );
     }
-    case "table":
+    case "table": {
+      const ground = useContext(GroundContext);
+      const rows = [b.headers, ...b.rows];
+      const widths = b.headers.map((_, col) =>
+        columnWidth(rows.map((cells) => cells[col]!.map((r) => r.t).join(""))),
+      );
       return (
         <div
           role="table"
           label="Table"
-          style={{ ...column, overflow: "scroll" }}
+          style={{ ...column, overflowX: "scroll" }}
+          metadata={{ scrollEdge: ground }}
         >
-          {[b.headers, ...b.rows].map((cells, index) => (
+          {rows.map((cells, index) => (
             <div
               key={index}
               role="row"
-              style={{ ...row, alignItems: "start", gap: t("metrics.gap") }}
+              style={{
+                ...row,
+                alignItems: "start",
+                minWidth: widths.reduce((sum, w) => sum + w.least + CELL_GAP, -CELL_GAP),
+                gap: CELL_GAP,
+              }}
             >
               {cells.map((runs, col) => (
                 <div
@@ -824,9 +850,10 @@ function ProseBlock({
                   role={index === 0 ? "columnheader" : "cell"}
                   style={{
                     ...shrink,
-                    flexGrow: 1,
-                    minWidth: t("metrics.value_column"),
-                    padding: t("metrics.gap"),
+                    flexGrow: widths[col]!.wants,
+                    minWidth: widths[col]!.least,
+                    paddingTop: t("metrics.gap"),
+                    paddingBottom: t("metrics.gap"),
                   }}
                 >
                   <Para
@@ -844,6 +871,7 @@ function ProseBlock({
           ))}
         </div>
       );
+    }
     case "rule":
       return <div style={hairline} />;
   }
@@ -3471,6 +3499,8 @@ function Question({
   const answers = obj(v.answers);
   // One question with one answer: pressing an option answers it.
   const quick = questions.length === 1 && questions[0]!.multiSelect !== true;
+  // Then Answer is only for one typed instead.
+  const typed = !quick || questions[0]!.allowOther !== false;
   const [sent, setSent] = useState(false);
   const typedKey = (q: string) => `${r.id}:${q}`;
   const answered =
@@ -3684,7 +3714,7 @@ function Question({
           </div>
         );
       })}
-      {open && (
+      {open && (typed || v.transport === "reply") && (
         <div
           style={{
             ...row,
@@ -3702,18 +3732,20 @@ function Question({
               }
             />
           )}
-          <UI.PushButton
-            id={`${r.id}-answer`}
-            style={cardControl}
-            role="default"
-            label="Answer"
-            disabled={!answered}
-            onClick={
-              answered
-                ? () => send({ type: "answer", step: r.commandId, skip: false })
-                : undefined
-            }
-          />
+          {typed && (
+            <UI.PushButton
+              id={`${r.id}-answer`}
+              style={cardControl}
+              role="default"
+              label="Answer"
+              disabled={!answered}
+              onClick={
+                answered
+                  ? () => send({ type: "answer", step: r.commandId, skip: false })
+                  : undefined
+              }
+            />
+          )}
         </div>
       )}
     </div>
@@ -5861,11 +5893,13 @@ export function AgentView({
     </div>
   );
   return (
-    <ProseSendContext.Provider value={send}>
-      <CitationContext.Provider value={citationContext}>
-        {content}
-      </CitationContext.Provider>
-    </ProseSendContext.Provider>
+    <GroundContext.Provider value={popover ? "colors.floating" : "colors.panel"}>
+      <ProseSendContext.Provider value={send}>
+        <CitationContext.Provider value={citationContext}>
+          {content}
+        </CitationContext.Provider>
+      </ProseSendContext.Provider>
+    </GroundContext.Provider>
   );
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */
