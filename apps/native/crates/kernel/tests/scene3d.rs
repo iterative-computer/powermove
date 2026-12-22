@@ -1800,6 +1800,15 @@ fn inline_meshes_resolve_once_and_keep_the_vertex_budget() {
         from_model(&first.meshes["leaf"].source.to_value()).unwrap(),
         layer(&s, "leaf")["d"]["data"]["object"]["source"],
     );
+    // A model that also keeps its recipe draws like any other mesh.
+    let mut modeled = project(&s);
+    let layers = modeled["comps"]["C"]["layers"].as_array_mut().unwrap();
+    let leaf = layers.iter_mut().find(|l| l["id"] == "leaf").unwrap();
+    leaf["d"]["data"]["object"]["modeling"] = json!({"version":1,"solid":{"shape":{}}});
+    let modeled = DocumentStore::new_untitled(to_model(&modeled));
+    let modeled = resolve_scene(&modeled.snapshot(), None, 0.).unwrap();
+    assert_eq!(object(&modeled, "leaf"), object(&first, "leaf"));
+    assert_eq!(modeled.meshes["leaf"].key, first.meshes["leaf"].key);
     // Editing a material changes the frame, not the mesh's identity.
     s.execute(
         PropertyCommand::Set(SetProperty::new("leaf", "m.roughness", 0.9, 0.)).into(),

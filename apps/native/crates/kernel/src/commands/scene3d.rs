@@ -1501,10 +1501,10 @@ fn split_mesh(
         (std::sync::Weak<Fields>, std::sync::Arc<str>, usize),
     >;
     static KNOWN: std::sync::OnceLock<std::sync::Mutex<Known>> = std::sync::OnceLock::new();
-    let except = |fields: &Fields, skip: &str| -> pm_model::Map {
+    let except = |fields: &Fields, skip: &[&str]| -> pm_model::Map {
         fields
             .iter()
-            .filter(|(key, _)| key.as_bytes() != skip.as_bytes())
+            .filter(|(key, _)| !skip.iter().any(|skip| key.as_bytes() == skip.as_bytes()))
             .map(|(key, value)| (key.clone(), value.to_value()))
             .collect()
     };
@@ -1542,9 +1542,10 @@ fn split_mesh(
             (key, vertices)
         }
     };
-    let mut object = except(object, "source");
+    // A model's recipe describes the mesh taken out here; frames do not read it.
+    let mut object = except(object, &["source", "modeling"]);
     object.insert("source", pm_scene3d::to_model(&SharedMesh::stand_in()));
-    let mut data = except(data, "object");
+    let mut data = except(data, &["object"]);
     data.insert("object", Value::Object(object));
     let mut fields = pm_scene3d::node_fields(content, &["definition"]);
     fields.insert("data", Value::Object(data));
