@@ -209,26 +209,6 @@ fn maximize_tracks_group_across_tab_selection_without_persisting_geometry() {
     assert_eq!(restored, original);
 }
 #[test]
-fn dock_tabs_keep_every_tab_in_a_scrollable_track() {
-    let group = Group {
-        tabs: (0..12).map(|i| format!("tab-{i}")).collect(),
-        active: 10,
-        size: None,
-        collapsed: false,
-    };
-    let widths: Vec<f32> = (0..12).map(|i| 40. + 6. * i as f32).collect();
-    for width in [24., 144., 300., 1200.] {
-        let track = group.tab_track(width, &widths);
-        assert_eq!(track.widths.len(), group.tabs.len());
-        assert!(track.widths.iter().all(|w| *w >= 72.));
-        assert_eq!(
-            track.scroll,
-            (72. * (group.tabs.len() - 1) as f32 + widths[10] - width).max(0.)
-        );
-    }
-    assert_eq!(group.tab_track(1200., &widths).widths[10], widths[10]);
-}
-#[test]
 fn main_menu_has_system_show_all_delete_and_one_new_window() {
     let menus = pm_shell::menu::menus();
     let all: Vec<_> = menus.iter().flat_map(|(_, items)| items).collect();

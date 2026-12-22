@@ -3641,6 +3641,27 @@ impl Properties {
             .any(|field| self.handles.get(field).is_some_and(|h| h == handle))
     }
 
+    pub fn scrub(
+        &mut self,
+        model: &mut Inspector,
+        caller: Caller,
+        handle: &str,
+        gesture: u64,
+        value: pm_model::Value,
+        time: f64,
+    ) -> Result<Request, String> {
+        if let Some(number) = value.as_f64()
+            && let Some(request) = self.adapter
+                .scrub_position(model, caller, handle, gesture, number, time)
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(request);
+        }
+        self.write(model, caller, handle, value, time)
+    }
+    pub fn finish_scrub(&mut self, gesture: u64) {
+        self.adapter.finish_scrub(gesture);
+    }
     pub fn write(
         &self,
         model: &mut Inspector,

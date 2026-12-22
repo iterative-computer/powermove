@@ -76,8 +76,9 @@ impl Group {
         &self.tabs[self.active.min(self.tabs.len() - 1)]
     }
 }
+/// A tab with a longer title gives way down to this, and no further: then
+/// the strip scrolls.
 pub const MIN_TAB_WIDTH: f32 = 72.;
-pub const MAX_ACTIVE_TAB_FLOOR: f32 = 120.;
 
 /// Widths in tab order. The caller reserves space for gaps and header tools.
 pub struct TabTrack {
@@ -85,42 +86,27 @@ pub struct TabTrack {
     pub scroll: f32,
 }
 
-impl Group {
-    pub fn tab_track(&self, available: f32, widths: &[f32]) -> TabTrack {
-        let Some(active) = self.tabs.len().checked_sub(1).map(|last| self.active.min(last)) else {
-            return TabTrack { widths: Vec::new(), scroll: 0. };
-        };
-        let count = self.tabs.len();
-        let active_natural = widths.get(active).copied().unwrap_or(MIN_TAB_WIDTH);
-        let active_floor = active_natural.min(MAX_ACTIVE_TAB_FLOOR);
-        let inactive_floor = MIN_TAB_WIDTH * (count - 1) as f32;
-        let floor = inactive_floor + active_floor;
-        let mut widths: Vec<_> = (0..count)
-            .map(|i| widths.get(i).copied().unwrap_or(MIN_TAB_WIDTH).max(MIN_TAB_WIDTH))
-            .collect();
+impl TabTrack {
+    /// Shares `available` between tabs of these natural widths: each its own
+    /// width while they all fit, else the longest give way first, all to the
+    /// same width. Which tab shows makes no difference, so showing another
+    /// never moves a tab.
+    pub fn new(available: f32, natural: &[f32]) -> Self {
+        let floor: f32 = natural.iter().map(|w| w.min(MIN_TAB_WIDTH)).sum();
         let available = available.max(0.);
-        if available <= floor {
-            widths.fill(MIN_TAB_WIDTH);
-            widths[active] = active_floor;
-            return TabTrack {
-                widths,
-                scroll: floor - available,
-            };
-        }
-
-        // Reserve the active label as long as all the inactive tabs can still
-        // have their minimum. Share the rest, returning surplus from short tabs
-        // to their neighbours with longer names.
-        widths[active] = active_natural.min(available - inactive_floor);
-        let mut remaining = available - widths[active];
-        let mut inactive: Vec<_> = (0..widths.len()).filter(|&i| i != active).collect();
-        inactive.sort_by(|&a, &b| widths[a].total_cmp(&widths[b]));
-        for (index, i) in inactive.iter().copied().enumerate() {
-            let share = remaining / (inactive.len() - index) as f32;
+        let mut widths = natural.to_vec();
+        let mut shortest: Vec<_> = (0..widths.len()).collect();
+        shortest.sort_by(|&a, &b| widths[a].total_cmp(&widths[b]));
+        let mut left = available;
+        for (index, &i) in shortest.iter().enumerate() {
+            let share = left / (widths.len() - index) as f32;
             widths[i] = widths[i].min(share.max(MIN_TAB_WIDTH));
-            remaining -= widths[i];
+            left -= widths[i];
         }
-        TabTrack { widths, scroll: 0. }
+        Self {
+            widths,
+            scroll: (floor - available).max(0.),
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3994,63 +3980,32 @@ mod restored_panel_title_tests {
 
 #[cfg(test)]
 mod tab_track_tests {
-    use super::*;
+    use super::TabTrack;
     #[test]
-    fn dock_tabs_reach_each_floor_before_scrolling() {
-        let mut group = Group {
-            tabs: (0..5).map(|index| index.to_string()).collect(),
-            active: 4,
-            size: None,
-            collapsed: false,
-        };
-        let widths = [89., 104., 152., 128., 64.];
-        let all = group.tab_track(352., &widths);
-        assert_eq!(all.widths, [72., 72., 72., 72., 64.]);
-        assert_eq!(all.scroll, 0.);
-        assert_eq!(group.tab_track(351., &widths).scroll, 1.);
-        group.active = 2;
-        let above_floor = group.tab_track(433., &widths);
-        assert_eq!(above_floor.widths, [72., 72., 145., 72., 72.]);
-        assert_eq!(above_floor.scroll, 0.);
-        let beyond_floor = group.tab_track(392., &widths);
-        assert_eq!(beyond_floor.widths, [72., 72., 120., 72., 72.]);
-        assert_eq!(beyond_floor.scroll, 16.);
+    fn tabs_keep_their_own_widths_while_they_fit() {
+        let widths = [76., 100., 60., 46., 80.];
+        for available in [362., 500., 2000.] {
+            let track = TabTrack::new(available, &widths);
+            assert_eq!(track.widths, widths);
+            assert_eq!(track.scroll, 0.);
+        }
     }
     #[test]
-    fn dock_tabs_compress_in_order_and_scroll_only_at_the_minimum() {
-        let group = Group {
-            tabs: ["Properties", "Anchor Point", "Pexels", "Pong", "Voiceover"]
-                .map(str::to_owned)
-                .into(),
-            active: 4,
-            size: None,
-            collapsed: false,
-        };
+    fn the_longest_tabs_give_way_first_and_the_strip_scrolls_only_at_the_floor() {
         let widths = [76., 100., 60., 46., 80.];
-        assert_eq!(
-            group.tab_track(500., &widths).widths,
-            [76., 100., 72., 72., 80.]
-        );
-        assert_eq!(
-            group.tab_track(350., &widths).widths,
-            [72., 72., 72., 72., 80.]
-        );
-        assert_eq!(
-            group.tab_track(370., &widths).widths,
-            [73., 73., 72., 72., 80.]
-        );
+        assert_eq!(TabTrack::new(352., &widths).widths, [76., 90., 60., 46., 80.]);
+        assert_eq!(TabTrack::new(334., &widths).widths, [76., 76., 60., 46., 76.]);
         for available in 0..=450 {
             let available = available as f32;
-            let track = group.tab_track(available, &widths);
-            assert_eq!(track.widths.len(), widths.len());
-            assert!(track.widths.iter().all(|&w| w >= 72.));
-            assert_eq!(track.scroll, (368. - available).max(0.));
+            let track = TabTrack::new(available, &widths);
             let total: f32 = track.widths.iter().sum();
+            assert_eq!(track.scroll, (322. - available).max(0.));
             assert!(total <= available + track.scroll + 0.01);
-            if track.scroll > 0. {
-                assert_eq!(track.widths, [72., 72., 72., 72., 80.]);
+            for (width, natural) in track.widths.iter().zip(widths) {
+                assert!(*width >= natural.min(72.) && *width <= natural);
             }
         }
+        assert!(TabTrack::new(100., &[]).widths.is_empty());
     }
 }
 

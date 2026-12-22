@@ -17,6 +17,7 @@ use std::{
     slice,
 };
 
+mod flatten;
 mod plan;
 pub use plan::*;
 mod abi;
@@ -76,6 +77,8 @@ pub struct Scene {
     surface_opacities: Vec<f32>,
     pub backdrop_filters: Vec<BackdropFilter>,
     pub filter_boundaries: Vec<FilterBoundary>,
+    /// Which of `filter_boundaries` mark a group drawn in place (P-FLAT-OPACITY).
+    flat_boundaries: Vec<bool>,
     render_plan: ScenePlan,
     is_finished: bool,
 }
@@ -98,6 +101,7 @@ impl Scene {
         self.surface_opacities.clear();
         self.backdrop_filters.clear();
         self.filter_boundaries.clear();
+        self.flat_boundaries.clear();
         self.render_plan.clear();
         self.is_finished = false;
     }
@@ -241,20 +245,31 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
-        self.replay_layers(range, prev_scene, |_| None);
+        self.replay_layers(range, prev_scene, |_, _| false);
     }
 
-    /// Copies a cached view's operations from the last frame. A scroll layer
-    /// among them is drawn from its recording at its offset now (`layer`
-    /// returns those operations; `None` keeps what the last frame drew).
+    /// Copies a cached view's operations from the last frame. `layer` is called
+    /// with `None` to probe whether a scroll layer needs shifting (returning
+    /// `true` if so), and with `Some(scene)` to insert shifted ops. When no
+    /// scroll layer in `range` needs shifting and the scene is outside active
+    /// layers and filter groups, replays the slice in one linear pass preserving
+    /// its precomputed relative draw orders instead of re-inserting every
+    /// primitive into `primitive_bounds` (Powermove P-FAST-REPLAY).
     pub(crate) fn replay_layers(
         &mut self,
         range: Range<usize>,
         prev_scene: &Scene,
-        mut layer: impl FnMut(crate::scroll_layer::ScrollLayerKey) -> Option<Vec<PaintOperation>>,
+        mut layer: impl FnMut(crate::scroll_layer::ScrollLayerKey, Option<&mut Scene>) -> bool,
     ) {
+        let ops = &prev_scene.paint_operations[range.clone()];
+        if self.layer_stack.is_empty()
+            && self.filter_depth == 0
+            && self.try_fast_replay(ops, &mut layer)
+        {
+            return;
+        }
         let mut skipping = 0usize;
-        for operation in &prev_scene.paint_operations[range] {
+        for operation in ops {
             match operation {
                 PaintOperation::ScrollLayerStart(key) => {
                     if skipping > 0 {
@@ -262,10 +277,7 @@ impl Scene {
                         continue;
                     }
                     self.paint_operations.push(PaintOperation::ScrollLayerStart(*key));
-                    if let Some(ops) = layer(*key) {
-                        for op in ops {
-                            self.insert_operation(op);
-                        }
+                    if layer(*key, Some(self)) {
                         skipping = 1;
                     }
                 }
@@ -282,6 +294,156 @@ impl Scene {
                 op => self.insert_operation(op.clone()),
             }
         }
+    }
+
+    fn try_fast_replay(
+        &mut self,
+        ops: &[PaintOperation],
+        layer: &mut impl FnMut(crate::scroll_layer::ScrollLayerKey, Option<&mut Scene>) -> bool,
+    ) -> bool {
+        let mut min_order = DrawOrder::MAX;
+        let mut max_order = 0u32;
+        let mut has_filter_boundary = false;
+        let mut layer_depth = 0i32;
+        let mut filter_depth = 0i32;
+        let mut union_bounds: Option<Bounds<ScaledPixels>> = None;
+
+        for op in ops {
+            match op {
+                PaintOperation::ScrollLayerStart(key) => {
+                    if layer(*key, None) {
+                        return false;
+                    }
+                }
+                PaintOperation::ScrollLayerEnd => {}
+                PaintOperation::StartLayer(_) => {
+                    layer_depth += 1;
+                }
+                PaintOperation::EndLayer => {
+                    layer_depth -= 1;
+                    if layer_depth < 0 {
+                        return false;
+                    }
+                }
+                PaintOperation::Primitive(primitive) => {
+                    let order = primitive.order();
+                    min_order = min_order.min(order);
+                    max_order = max_order.max(order);
+                    let clipped = primitive
+                        .bounds()
+                        .intersect(&primitive.content_mask().bounds);
+                    let order_bounds = match primitive {
+                        Primitive::FilterBoundary(boundary) => {
+                            has_filter_boundary = true;
+                            if boundary.is_start {
+                                filter_depth += 1;
+                            } else {
+                                filter_depth -= 1;
+                                if filter_depth < 0 {
+                                    return false;
+                                }
+                            }
+                            if clipped.is_empty() {
+                                *primitive.bounds()
+                            } else {
+                                clipped
+                            }
+                        }
+                        _ => {
+                            if clipped.is_empty() {
+                                continue;
+                            }
+                            clipped
+                        }
+                    };
+                    union_bounds = Some(match union_bounds {
+                        Some(acc) => acc.union(&order_bounds),
+                        None => order_bounds,
+                    });
+                }
+            }
+        }
+
+        if layer_depth != 0 || filter_depth != 0 {
+            return false;
+        }
+
+        self.is_finished = false;
+        if min_order == DrawOrder::MAX {
+            self.paint_operations.extend(ops.iter().cloned());
+            return true;
+        }
+
+        let union_bounds = union_bounds.unwrap_or_default();
+        let base = if has_filter_boundary {
+            (self.primitive_bounds.max_order() + 1).max(self.primitive_bounds.order_floor())
+        } else {
+            (self.primitive_bounds.find_max_ordering(&union_bounds) + 1)
+                .max(self.primitive_bounds.order_floor())
+        };
+        let new_max = base + (max_order - min_order);
+        self.primitive_bounds.insert_summary(union_bounds, new_max);
+        if has_filter_boundary {
+            self.primitive_bounds.set_order_floor(new_max + 1);
+        }
+
+        self.paint_operations.reserve(ops.len());
+        for op in ops {
+            match op {
+                PaintOperation::Primitive(primitive) => {
+                    let mut primitive = primitive.clone();
+                    let order = base + (primitive.order() - min_order);
+                    match &mut primitive {
+                        Primitive::Shadow(shadow) => {
+                            shadow.order = order;
+                            self.shadows.push(*shadow);
+                        }
+                        Primitive::Quad(quad) => {
+                            quad.order = order;
+                            self.quads.push(*quad);
+                        }
+                        Primitive::Path(path) => {
+                            path.order = order;
+                            path.id = PathId(self.paths.len());
+                            self.paths.push(path.clone());
+                        }
+                        Primitive::Underline(underline) => {
+                            underline.order = order;
+                            self.underlines.push(*underline);
+                        }
+                        Primitive::MonochromeSprite(sprite) => {
+                            sprite.order = order;
+                            self.monochrome_sprites.push(*sprite);
+                        }
+                        Primitive::SubpixelSprite(sprite) => {
+                            sprite.order = order;
+                            self.subpixel_sprites.push(*sprite);
+                        }
+                        Primitive::PolychromeSprite(sprite) => {
+                            sprite.order = order;
+                            self.polychrome_sprites.push(*sprite);
+                        }
+                        Primitive::Surface(surface) => {
+                            surface.order = order;
+                            self.surfaces.push(surface.clone());
+                            self.surface_opacities.push(1.0);
+                        }
+                        Primitive::BackdropFilter(filter) => {
+                            filter.order = order;
+                            self.backdrop_filters.push(filter.clone());
+                        }
+                        Primitive::FilterBoundary(boundary) => {
+                            boundary.order = order;
+                            self.filter_boundaries.push(boundary.clone());
+                        }
+                    }
+                    self.paint_operations
+                        .push(PaintOperation::Primitive(primitive));
+                }
+                other => self.paint_operations.push(other.clone()),
+            }
+        }
+        true
     }
 
     /// Inserts one recorded operation (a primitive or a layer bound).
@@ -320,6 +482,7 @@ impl Scene {
         // the start (false = 0) ahead of the end (true = 1) so the pair stays well-formed.
         self.filter_boundaries
             .sort_by_key(|boundary| (boundary.order, !boundary.is_start));
+        self.flatten_opacity_groups();
         let commands = std::mem::take(&mut self.render_plan.commands);
         self.render_plan = ScenePlan::build(self, commands);
         self.is_finished = true;
@@ -461,6 +624,21 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    pub fn order(&self) -> DrawOrder {
+        match self {
+            Primitive::Shadow(shadow) => shadow.order,
+            Primitive::Quad(quad) => quad.order,
+            Primitive::Path(path) => path.order,
+            Primitive::Underline(underline) => underline.order,
+            Primitive::MonochromeSprite(sprite) => sprite.order,
+            Primitive::SubpixelSprite(sprite) => sprite.order,
+            Primitive::PolychromeSprite(sprite) => sprite.order,
+            Primitive::Surface(surface) => surface.order,
+            Primitive::BackdropFilter(filter) => filter.order,
+            Primitive::FilterBoundary(boundary) => boundary.order,
+        }
+    }
+
     pub fn bounds(&self) -> &Bounds<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.bounds,
@@ -1685,6 +1863,139 @@ mod tests {
         assert!(!scene.requires_offscreen_rendering());
     }
 
+    fn opacity_group(scene: &mut Scene, opacity: f32, content: impl FnOnce(&mut Scene)) {
+        // As `Window::with_element_opacity` marks it: the whole window.
+        let window = Bounds::new(Point::default(), Size::new(scaled(900.0), scaled(900.0)));
+        let marker = |is_start| FilterBoundary {
+            bounds: window,
+            content_mask: ContentMask { bounds: window, ..Default::default() },
+            filters: Default::default(),
+            opacity,
+            ..boundary(is_start)
+        };
+        scene.insert_primitive(marker(true));
+        content(scene);
+        scene.insert_primitive(marker(false));
+    }
+
+    fn red(quad: Quad) -> Quad {
+        Quad {
+            background: crate::hsla(0., 1., 0.5, 0.8).into(),
+            ..quad
+        }
+    }
+
+    fn alphas(scene: &Scene) -> Vec<f32> {
+        scene.quads.iter().map(|q| q.background.colors[0].color.a).collect()
+    }
+
+    #[test]
+    fn an_opacity_group_of_separate_primitives_needs_no_target() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(red(quad()));
+        opacity_group(&mut scene, 0.5, |scene| {
+            scene.insert_primitive(red(quad()));
+            opacity_group(scene, 0.5, |scene| scene.insert_primitive(red(detached_quad())));
+        });
+        scene.insert_primitive(red(quad()));
+        scene.finish();
+        assert!(!scene.requires_offscreen_rendering());
+        assert!(
+            scene
+                .render_commands()
+                .iter()
+                .all(|command| matches!(command, RenderCommand::Batch(PrimitiveBatch::Quads { .. })))
+        );
+        assert_eq!(alphas(&scene), [0.8, 0.4, 0.2, 0.8]);
+
+        // Finished again, or replayed into the next frame, it looks the same.
+        scene.finish();
+        assert_eq!(alphas(&scene), [0.8, 0.4, 0.2, 0.8]);
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        replay.finish();
+        assert_eq!(alphas(&replay), [0.8, 0.4, 0.2, 0.8]);
+        assert!(!replay.requires_offscreen_rendering());
+    }
+
+    #[test]
+    fn an_opacity_group_at_zero_is_not_drawn() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(red(quad()));
+        opacity_group(&mut scene, 0., |scene| {
+            scene.insert_primitive(red(quad()));
+            scene.insert_primitive(red(quad()));
+        });
+        scene.insert_primitive(red(quad()));
+        scene.finish();
+        assert!(!scene.requires_offscreen_rendering());
+        assert_eq!(scene.quads.len(), 2);
+        // Shown in the next frame, it is there to replay.
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        assert_eq!(replay.quads.len(), 4);
+    }
+
+    #[test]
+    fn a_group_clipped_by_its_scroller_is_drawn_in_place_only_inside_the_clip() {
+        for (clip, isolated) in [(100., 0), (50., 1)] {
+            let mut scene = Scene::default();
+            let marker = |is_start| FilterBoundary {
+                filters: Default::default(),
+                opacity: 0.5,
+                bounds: Bounds::new(Point::default(), Size::new(scaled(900.), scaled(900.))),
+                content_mask: ContentMask {
+                    bounds: Bounds::new(Point::default(), Size::new(scaled(clip), scaled(clip))),
+                    ..Default::default()
+                },
+                ..boundary(is_start)
+            };
+            scene.insert_primitive(marker(true));
+            scene.insert_primitive(red(quad()));
+            scene.insert_primitive(marker(false));
+            scene.finish();
+            assert_eq!(scene.render_plan().requirements().isolated_filter_count, isolated);
+        }
+    }
+
+    #[test]
+    fn an_opacity_group_keeps_its_target_when_fading_each_primitive_would_show() {
+        let bordered = Quad {
+            border_color: crate::hsla(0., 0., 1., 1.).into(),
+            border_widths: Edges::all(scaled(1.)),
+            ..red(quad())
+        };
+        let contents: [&dyn Fn(&mut Scene); 4] = [
+            // One over the other: the lower would show through.
+            &|scene| {
+                scene.insert_primitive(red(quad()));
+                scene.insert_primitive(red(quad()));
+            },
+            // A border is drawn over the background.
+            &|scene| scene.insert_primitive(bordered),
+            // Video takes no opacity of its own.
+            &|scene| scene.insert_primitive(surface()),
+            &|scene| scene.insert_primitive(backdrop()),
+        ];
+        for content in contents {
+            let mut scene = Scene::default();
+            opacity_group(&mut scene, 0.5, content);
+            scene.finish();
+            assert_eq!(scene.render_plan().requirements().isolated_filter_count, 1);
+            assert!(alphas(&scene).iter().all(|alpha| *alpha == 0.8));
+        }
+        // Nor does a group fade what a target inside it composites.
+        let mut scene = Scene::default();
+        opacity_group(&mut scene, 0.5, |scene| {
+            scene.insert_primitive(red(detached_quad()));
+            scene.insert_primitive(boundary(true));
+            scene.insert_primitive(red(quad()));
+            scene.insert_primitive(boundary(false));
+        });
+        scene.finish();
+        assert_eq!(scene.render_plan().requirements().isolated_filter_count, 2);
+    }
+
     #[test]
     fn finish_rebuilds_the_plan_after_direct_primitive_mutation() {
         let mut scene = Scene::default();
@@ -1756,6 +2067,8 @@ mod tests {
                 scene.insert_primitive(backdrop());
             }
 
+            // Two quads, one over the other: a group of them keeps its target.
+            scene.insert_primitive(quad());
             scene.insert_primitive(quad());
 
             if group {
@@ -1777,5 +2090,221 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn fast_replay_preserves_order_and_filter_isolation() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: Size {
+                width: ScaledPixels(w),
+                height: ScaledPixels(h),
+            },
+        };
+        let make_quad = |x: f32, y: f32, w: f32, h: f32, alpha: f32| Quad {
+            bounds: rect(x, y, w, h),
+            content_mask: ContentMask {
+                bounds: rect(0., 0., 400., 400.),
+                ..Default::default()
+            },
+            background: Background::from(crate::hsla(0.2, 0.5, 0.5, alpha)).into(),
+            ..Default::default()
+        };
+
+        // Build a cached panel slice with overlapping quads AND an isolated opacity group.
+        let mut prev = Scene::default();
+        prev.insert_primitive(make_quad(0., 0., 100., 100., 1.0));
+        let slice_start = prev.len();
+        prev.insert_primitive(make_quad(120., 10., 80., 80., 1.0));
+        prev.insert_primitive(make_quad(130., 20., 40., 40., 0.8));
+        let group = FilterBoundary {
+            order: 0,
+            bounds: rect(120., 100., 80., 80.),
+            content_mask: ContentMask {
+                bounds: rect(0., 0., 400., 400.),
+                ..Default::default()
+            },
+            corner_radii: Corners::default(),
+            corner_smoothing: 0.,
+            filters: SmallVec::new(),
+            opacity: 0.5,
+            is_start: true,
+        };
+        prev.insert_primitive(group.clone());
+        prev.insert_primitive(make_quad(125., 105., 50., 50., 1.0));
+        prev.insert_primitive(make_quad(130., 110., 50., 50., 1.0));
+        prev.insert_primitive(FilterBoundary {
+            is_start: false,
+            ..group
+        });
+        prev.insert_primitive(make_quad(120., 200., 60., 30., 1.0));
+        let slice_end = prev.len();
+        prev.finish();
+
+        // Replay into a new scene after a prior panel and before a later panel.
+        let mut next = Scene::default();
+        next.insert_primitive(make_quad(0., 0., 100., 100., 1.0));
+        next.insert_primitive(make_quad(10., 10., 80., 80., 1.0));
+        next.replay(slice_start..slice_end, &prev);
+        next.insert_primitive(make_quad(250., 10., 60., 60., 1.0));
+        next.finish();
+
+        // Every primitive in the replayed slice preserves relative order and
+        // stays strictly separated from the earlier and later panels around the group.
+        assert_eq!(next.filter_boundaries.len(), 2);
+        let start_ord = next.filter_boundaries[0].order;
+        let end_ord = next.filter_boundaries[1].order;
+        assert!(start_ord < end_ord);
+        // The two quads inside the group are strictly between start_ord and end_ord.
+        let inside = next
+            .quads
+            .iter()
+            .filter(|q| q.order > start_ord && q.order < end_ord)
+            .count();
+        assert_eq!(inside, 2, "exactly the two overlapping group quads fall inside the group");
+        // The trailing quad from the later panel sorts strictly after the group.
+        let trailing = next
+            .quads
+            .iter()
+            .find(|q| q.bounds.origin.x == ScaledPixels(250.))
+            .unwrap();
+        assert!(trailing.order > end_ord);
+        // The earlier panel's quads stay strictly before the group.
+        for q in next
+            .quads
+            .iter()
+            .filter(|q| q.bounds.origin.x < ScaledPixels(100.))
+        {
+            assert!(q.order < start_ord);
+        }
+    }
+
+    /// A cached view replayed in one pass stacks as it does when each
+    /// primitive is inserted again, for random overlapping content.
+    #[test]
+    fn fast_replay_stacks_like_inserting_each_primitive() {
+        use crate::size;
+        let mut seed = 7u64;
+        let mut random = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut compared = 0;
+        for _ in 0..300 {
+            let mut quad = |scene: &mut Scene, id: usize| {
+                let at = |v: u64| ScaledPixels(v as f32);
+                scene.insert_primitive(Quad {
+                    bounds: Bounds::new(
+                        point(at(random(300)), at(random(300))),
+                        size(at(10 + random(120)), at(10 + random(120))),
+                    ),
+                    content_mask: ContentMask {
+                        bounds: Bounds::new(
+                            point(at(random(100)), at(random(100))),
+                            size(at(250), at(250)),
+                        ),
+                        ..Default::default()
+                    },
+                    // Names the quad in the finished, sorted scene.
+                    corner_smoothing: id as f32,
+                    ..Default::default()
+                });
+                random(6)
+            };
+            let boundary = |is_start| FilterBoundary {
+                order: 0,
+                bounds: Bounds::new(Point::default(), size(ScaledPixels(400.), ScaledPixels(400.))),
+                content_mask: ContentMask {
+                    bounds: Bounds::new(Point::default(), size(ScaledPixels(400.), ScaledPixels(400.))),
+                    ..Default::default()
+                },
+                corner_radii: Corners::default(),
+                corner_smoothing: 0.,
+                filters: SmallVec::new(),
+                opacity: 0.5,
+                is_start,
+            };
+            let mut prev = Scene::default();
+            for id in 1000..1006 {
+                quad(&mut prev, id);
+            }
+            let start = prev.len();
+            let (mut layer, mut group) = (false, false);
+            for id in 0..16 {
+                match quad(&mut prev, id) {
+                    0 if !layer => {
+                        // A layer's bounds cover what it draws.
+                        prev.push_layer(boundary(true).bounds);
+                        layer = true;
+                    }
+                    1 if layer => {
+                        prev.pop_layer();
+                        layer = false;
+                    }
+                    2 if !layer => {
+                        group = !group;
+                        prev.insert_primitive(boundary(group));
+                    }
+                    _ => {}
+                }
+            }
+            if layer {
+                prev.pop_layer();
+            }
+            if group {
+                prev.insert_primitive(boundary(false));
+            }
+            let range = start..prev.len();
+
+            // The same scene around it, replayed in one pass and one by one.
+            let mut fast = Scene::default();
+            for id in 2000..2008 {
+                quad(&mut fast, id);
+            }
+            let before = fast.paint_operations.clone();
+            let mut slow = Scene::default();
+            for op in before {
+                slow.insert_operation(op);
+            }
+            assert!(fast.try_fast_replay(&prev.paint_operations[range.clone()], &mut |_, _| false));
+            for op in &prev.paint_operations[range] {
+                slow.insert_operation(op.clone());
+            }
+            let replayed = fast.len();
+            for id in 3000..3008 {
+                quad(&mut fast, id);
+            }
+            for op in fast.paint_operations[replayed..].to_vec() {
+                slow.insert_operation(op);
+            }
+
+            let drawn = |scene: &Scene| -> Vec<(u32, Bounds<ScaledPixels>, DrawOrder)> {
+                let mut all: Vec<_> = scene
+                    .quads
+                    .iter()
+                    .map(|q| {
+                        let shown = q.bounds.intersect(&q.content_mask.bounds);
+                        (q.corner_smoothing as u32, shown, q.order)
+                    })
+                    .chain(scene.filter_boundaries.iter().enumerate().map(|(i, b)| {
+                        (10_000 + i as u32, b.bounds, b.order)
+                    }))
+                    .collect();
+                all.sort_by_key(|(id, ..)| *id);
+                all
+            };
+            let (fast, slow) = (drawn(&fast), drawn(&slow));
+            assert_eq!(fast.len(), slow.len());
+            for (i, a) in slow.iter().enumerate() {
+                assert_eq!((a.0, a.1), (fast[i].0, fast[i].1));
+                for (j, b) in slow.iter().enumerate().skip(i + 1) {
+                    if a.1.intersects(&b.1) {
+                        assert_eq!(a.2.cmp(&b.2), fast[i].2.cmp(&fast[j].2), "{} and {}", a.0, b.0);
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000, "{compared}");
     }
 }

@@ -2652,6 +2652,14 @@ impl Builtins {
             _ => true,
         }
     }
+    fn publish_priority(id: &str) -> u8 {
+        match id {
+            "timeline" => 0,
+            "inspector" => 1,
+            "viewer" => 2,
+            _ => 3,
+        }
+    }
     /// `publish` while a pointer gesture (a drag, a scrub) holds an edit
     /// open: a shipped built-in panel publishes only when `live(id)`; the
     /// others keep their last tree until the next full `publish`, which the
@@ -2664,7 +2672,7 @@ impl Builtins {
         let forked: std::collections::BTreeSet<String> =
             self.forks.shared().keys().cloned().collect();
         let mut waited = false;
-        let realms: Vec<_> = {
+        let mut realms: Vec<_> = {
             let extensions = self.extension_realms.shared();
             let realms = self.realms.shared();
             realms
@@ -2682,6 +2690,7 @@ impl Builtins {
                 .map(|(id, realm)| (id.clone(), realm.clone()))
                 .collect()
         };
+        realms.sort_by_key(|(id, _)| Self::publish_priority(id));
         let tickets = realms
             .into_iter()
             .map(|(id, realm)| {
@@ -2696,7 +2705,7 @@ impl Builtins {
     pub fn publish(&self) -> Vec<(String, Result<Ticket<Evaluation>>)> {
         let forked: std::collections::BTreeSet<String> =
             self.forks.shared().keys().cloned().collect();
-        let realms: Vec<_> = {
+        let mut realms: Vec<_> = {
             let extensions = self.extension_realms.shared();
             let realms = self.realms.shared();
             realms
@@ -2706,6 +2715,7 @@ impl Builtins {
                 .map(|(id, realm)| (id.clone(), realm.clone()))
                 .collect()
         };
+        realms.sort_by_key(|(id, _)| Self::publish_priority(id));
         realms
             .into_iter()
             .map(|(id, realm)| {
@@ -3593,15 +3603,13 @@ impl Builtins {
     ) -> Result<pm_kernel::Pending<std::result::Result<pm_kernel::Ack, pm_kernel::KernelFailure>>>
     {
         let backend = self.backend(panel)?;
-        let (caller, command) = {
+        let (caller, request) = {
             let mut backend = backend.shared();
-            let command = backend
-                .native_command("panel.binding", &json!({"handle":handle,"value":value}))
+            backend.sync().map_err(Error::Host)?;
+            let request = backend
+                .binding_request(handle, &value, Some(gesture))
                 .map_err(Error::Host)?;
-            (backend.caller, command)
-        };
-        let models::NativeCommand::Kernel(request) = command else {
-            return Err(Error::Invalid("binding is not a document property"));
+            (backend.caller, request)
         };
         let pm_kernel::Call::Transact { body, .. } = request.call else {
             return Err(Error::Invalid("binding is not a scrubbable edit"));
@@ -3625,7 +3633,12 @@ impl Builtins {
         commit: bool,
     ) -> Result<pm_kernel::Pending<std::result::Result<pm_kernel::Ack, pm_kernel::KernelFailure>>>
     {
-        let caller = self.backend(panel)?.shared().caller;
+        let caller = {
+            let backend = self.backend(panel)?;
+            let mut backend = backend.shared();
+            backend.native.properties.finish_scrub(gesture);
+            backend.caller
+        };
         let call = if commit {
             pm_kernel::GestureCall::Commit { gesture }
         } else {

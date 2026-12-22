@@ -379,6 +379,21 @@ impl<'d> Scope<'_, 'd> {
 
     /// `compositionScene(PM, time, comp)`.
     pub fn composition_scene(&mut self, time: f64) -> JsResult<EvaluatedScene> {
+        let evaluated = self.evaluated_scene(time)?;
+        if let Value::Object(scene) = &evaluated.scene {
+            pm_geom3d::scene_validation::validate_scene(scene).map_err(|message| JsThrow {
+                kind: "ZodError",
+                message: format!("Invalid 3D scene: {message}"),
+            })?;
+        }
+        Ok(evaluated)
+    }
+
+    /// [`Self::composition_scene`] without the check that the rasterizer can
+    /// draw it. Studio writes settings that check does not know (a camera's
+    /// Auto-Orient, a world light), and they say nothing about where objects
+    /// are.
+    pub(crate) fn evaluated_scene(&mut self, time: f64) -> JsResult<EvaluatedScene> {
         let layers = self.scene_layers();
         let mut active = Vec::new();
         for (l, r) in &layers {
@@ -668,10 +683,6 @@ impl<'d> Scope<'_, 'd> {
         scene.insert("camera", camera);
         scene.insert("environment", environment);
         raster_defaults(&mut scene);
-        pm_geom3d::scene_validation::validate_scene(&scene).map_err(|message| JsThrow {
-            kind: "ZodError",
-            message: format!("Invalid 3D scene: {message}"),
-        })?;
         Ok(EvaluatedScene {
             scene: Value::Object(scene),
             recipe_parts,
