@@ -327,7 +327,8 @@ export class InspectorSession {
         (intent.type === "collapse" ||
           intent.type === "vector-action" ||
           (intent.type === "set-value" &&
-            intent.row.startsWith("vector-control."))) &&
+            (intent.row.startsWith("vector-control.") ||
+              intent.row.startsWith("3d.organize.")))) &&
         this.alive &&
         value &&
         typeof value === "object" &&
@@ -353,6 +354,18 @@ export class InspectorSession {
         parts.items.some((part) => part.v === intent.value)
       );
     if (target.first.locked) return false;
+    if (parts.editableLabels && parts.active !== null) {
+      const prefix = `3d.organize.${parts.active}.`;
+      if (intent.row === prefix + "undo")
+        return !!parts.canUndoLabels && intent.value === null;
+      if (intent.row === prefix + "restore") return intent.value === null;
+      if (intent.row === prefix + "label" || intent.row === prefix + "group")
+        return (
+          typeof intent.value === "string" &&
+          (intent.row.endsWith(".group") || !!intent.value.trim()) &&
+          [...intent.value].length <= 64
+        );
+    }
     if (
       typeof intent.value === "boolean" &&
       parts.items.some((part) => intent.row === `3d.part.${part.v}.visible`)

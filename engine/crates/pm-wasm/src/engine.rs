@@ -420,6 +420,11 @@ impl Engine {
         self.doc.revision()
     }
 
+    /// A stand-in for 3D model `id` ([`crate::geometry::Models::stand_in`]).
+    pub fn stand_in_model(&mut self, id: &str, asset: Option<pm_eval::query3d::ModelAsset>) {
+        self.models.stand_in(id, asset);
+    }
+
     pub fn document(&self) -> &Document {
         &self.doc
     }

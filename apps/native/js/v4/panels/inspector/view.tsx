@@ -1,6 +1,6 @@
 import { EffectControls } from "../effect-controls/panel";
 import type { EffectsController } from "../effect-controls/controller";
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Fragment, type ComponentChildren } from "preact";
 import {
   Checkbox,
@@ -29,6 +29,7 @@ import type {
   MenuItem,
   MorphShape,
   PartsSectionData,
+  ModelPartItem,
   Row,
   RowAction,
   Section,
@@ -848,6 +849,61 @@ const partIcon = {
 };
 const disclosureSpace = { width: token("metrics.hit"), flexShrink: 0 };
 
+// Folders are inspector rows only. Never route a folder id to the model.
+function partRows(items: ModelPartItem[], original: boolean, search: string) {
+  const normalize = (s: string) => s.toLowerCase().replace(/[\s._-]+/g, "");
+  const query = normalize(search);
+  const folders = new Set<string>();
+  const grouped = !original && items.some((p) => p.group);
+  const groups = new Map<string, ModelPartItem[]>();
+  const rows: ModelPartItem[] = [];
+  for (const part of items) {
+    if (
+      query &&
+      ![part.label, part.raw, part.alias, part.material, part.group].some(
+        (s) => s && normalize(s).includes(query),
+      )
+    )
+      continue;
+    const label = (original ? part.raw : part.alias) || part.label;
+    if (!grouped) {
+      rows.push(
+        query
+          ? { ...part, label, depth: 0, parent: null, children: 0 }
+          : { ...part, label },
+      );
+      continue;
+    }
+    const name = part.group || "Other";
+    let children = groups.get(name);
+    if (!children) groups.set(name, (children = []));
+    children.push({
+      ...part,
+      label,
+      parent: `group:${name}`,
+      depth: 1,
+      children: 0,
+    });
+  }
+  for (const [name, children] of groups) {
+    const v = `group:${name}`;
+    folders.add(v);
+    rows.push(
+      {
+        v,
+        label: name,
+        depth: 0,
+        parent: null,
+        children: children.length,
+        visible: true,
+        edited: false,
+      },
+      ...children,
+    );
+  }
+  return { rows, folders };
+}
+
 function PartsTree({
   parts,
   rows,
@@ -863,15 +919,37 @@ function PartsTree({
   const [, redraw] = useState(0);
   const [hovered, setHovered] = useState<string>();
   const [focusedEye, setFocusedEye] = useState<string>();
-  const { layer, active, activeName, activeEdited, items } = parts;
+  const [query, setQuery] = useState("");
+  const [original, setOriginal] = useState(false);
+  const [editing, setEditing] = useState<string>();
+  const { layer, active, activeEdited } = parts;
+  const current = parts.items.find((item) => item.v === active);
+  const activeName =
+    (original ? current?.raw : current?.alias) || parts.activeName;
+  const { rows: items, folders } = useMemo(
+    () => partRows(parts.items, original, query),
+    [parts.items, original, query],
+  );
+  const activeGroup = items.find((p) => p.v === active)?.parent;
+  const previous = useRef(active);
+  useLayoutEffect(() => {
+    if (previous.current !== active && active !== null) {
+      setEditing(undefined);
+      if (activeGroup && folders.has(activeGroup)) setOpen(activeGroup, true);
+      if (query && !items.some((p) => p.v === active)) setQuery("");
+    }
+    previous.current = active;
+  }, [active]);
   const byKey = new Map(items.map((part) => [part.v, part]));
   const siblings = new Map<string | null, number>();
   for (const { parent } of items)
     siblings.set(parent, (siblings.get(parent) ?? 0) + 1);
 
   const isOpen = (key: string) => {
+    if (query.trim()) return true;
     const remembered = expandedParts.get(`${layer}:${key}`);
     if (remembered !== undefined) return remembered;
+    if (folders.has(key)) return key === activeGroup;
     if (active === key || active?.startsWith(`${key}_`)) return true;
     const part = byKey.get(key);
     return (
@@ -889,6 +967,12 @@ function PartsTree({
       if (!isOpen(key)) return false;
     return true;
   });
+  // Whole Model occupies the first row. Keep a few screens of rows mounted
+  // around the native viewport, even when a search matches every part.
+  const count = 1 + Math.max(1, shown.length);
+  const [window, setWindow] = useState<[number, number]>([0, 48]);
+  const start = window[0] < count ? window[0] : 0;
+  const end = Math.min(count, window[0] < count ? window[1] : 48);
   const setValue = (row: string, value: string | boolean | null) => {
     const target = session.inspect().target;
     if (target.kind === "layers" && target.first.id === layer)
@@ -897,8 +981,58 @@ function PartsTree({
 
   return (
     <>
-      <scroll
+      {parts.items.length > 1 ? (
+        <div
+          style={{
+            ...horizontal,
+            gap: token("metrics.gap"),
+            paddingLeft: token("metrics.inset"),
+            paddingRight: token("metrics.inset"),
+            paddingBottom: token("metrics.gap"),
+          }}
+        >
+          <TextField
+            id="parts:search"
+            label="Find a part or material"
+            binding={parts.fields?.["parts.search"] ?? ""}
+            value={query}
+            style={{ flexGrow: 1, flexShrink: 1 }}
+            metadata={{ search: true, placeholder: "Find a part or material" }}
+            onInput={(event) => setQuery(String(event.value ?? ""))}
+            onChange={(event) => setQuery(String(event.value ?? ""))}
+          />
+          <Action
+            id="parts:original"
+            label={
+              original ? "Show organized parts" : "Show original hierarchy"
+            }
+            symbol="list.bullet.indent"
+            active={original}
+            onActivate={() => {
+              setEditing(undefined);
+              setOriginal(!original);
+            }}
+          />
+        </div>
+      ) : null}
+      <virtual-list
         id="parts:scroll"
+        count={count}
+        range={[start, end]}
+        metadata={{ rowHeightToken: "metrics.row", fixedItems: true }}
+        onRangeChange={({ range }) => {
+          if (!range) return;
+          const [first, last] = range;
+          if (
+            first < 0 ||
+            last <= first ||
+            last > count ||
+            (first >= start && last <= end)
+          )
+            return;
+          const buffer = Math.max(16, last - first);
+          setWindow([Math.max(0, first - buffer), last + buffer]);
+        }}
         role="tree"
         label="Model parts"
         style={{
@@ -911,43 +1045,86 @@ function PartsTree({
           paddingBottom: token("metrics.pill_inset"),
         }}
       >
-        <TreeItem
-          id="parts:whole"
-          label="Whole Model"
-          metadata={{ selectionRingOnly: true }}
-          selected={active === null}
-          onSelect={() => setValue("3d.part.select", null)}
-          style={{
-            ...partRow,
-            background: token(
-              active === null ? "colors.accent_wash" : "colors.panel",
-            ),
-          }}
-        >
-          <div style={disclosureSpace} />
-          <text
-            attr={{ symbol: "cube" }}
+        {start === 0 ? (
+          <TreeItem
+            key="whole"
+            id="parts:whole"
+            label="Whole Model"
+            metadata={{ selectionRingOnly: true }}
+            selected={active === null}
+            onSelect={() => setValue("3d.part.select", null)}
             style={{
-              ...partIcon,
-              color: token(
-                active === null ? "colors.accent_text" : "colors.muted",
-              ),
-            }}
-          />
-          <text
-            style={{
-              ...partName,
-              paddingLeft: token("metrics.gap"),
-              color: token(
-                active === null ? "colors.accent_text" : "colors.text",
+              ...partRow,
+              background: token(
+                active === null ? "colors.accent_wash" : "colors.panel",
               ),
             }}
           >
-            Whole Model
+            <div style={disclosureSpace} />
+            <text
+              attr={{ symbol: "cube" }}
+              style={{
+                ...partIcon,
+                color: token(
+                  active === null ? "colors.accent_text" : "colors.muted",
+                ),
+              }}
+            />
+            <text
+              style={{
+                ...partName,
+                paddingLeft: token("metrics.gap"),
+                color: token(
+                  active === null ? "colors.accent_text" : "colors.text",
+                ),
+              }}
+            >
+              Whole Model
+            </text>
+          </TreeItem>
+        ) : null}
+        {!shown.length ? (
+          <text
+            role="status"
+            style={{
+              ...partName,
+              color: token("colors.muted"),
+              paddingLeft: token("metrics.inset"),
+            }}
+          >
+            No matching parts
           </text>
-        </TreeItem>
-        {shown.map((part) => {
+        ) : null}
+        {shown.slice(Math.max(0, start - 1), end - 1).map((part) => {
           const open = isOpen(part.v);
+          if (folders.has(part.v)) {
+            return (
+              <TreeItem
+                key={part.v}
+                id={`parts:folder:${part.v}`}
+                label={part.label}
+                expanded={open}
+                onSelect={() => setOpen(part.v, !open)}
+                onExpand={(next) => setOpen(part.v, next)}
+                style={partRow}
+              >
+                <text
+                  attr={{ symbol: open ? "chevron.down" : "chevron.right" }}
+                  style={partIcon}
+                />
+                <text
+                  style={{
+                    ...partName,
+                    paddingLeft: token("metrics.gap"),
+                    color: token("colors.text"),
+                    fontWeight: token("typography.semibold_weight"),
+                  }}
+                >
+                  {part.label}
+                </text>
+              </TreeItem>
+            );
+          }
           const selected = part.v === active;
           const hasChildren = part.children > 0;
           const eyeShown =
@@ -958,7 +1135,9 @@ function PartsTree({
               id={`parts:item:${part.v}`}
               label={part.label}
               value={part.edited ? "Changed" : undefined}
-              title={part.label}
+              title={[part.raw || part.label, part.material]
+                .filter(Boolean)
+                .join(" · ")}
               metadata={{ selectionRingOnly: true }}
               selected={selected}
               expanded={hasChildren ? open : undefined}
@@ -979,7 +1158,7 @@ function PartsTree({
                 ),
               }}
             >
-              {Array.from({ length: part.depth + 1 }, (_, level) => (
+              {Array.from({ length: part.depth }, (_, level) => (
                 <div
                   key={level}
                   style={{ width: token("metrics.tree_indent"), flexShrink: 0 }}
@@ -997,7 +1176,27 @@ function PartsTree({
                   }}
                 />
               ) : (
-                <div style={disclosureSpace} />
+                <div
+                  style={{
+                    ...disclosureSpace,
+                    ...horizontal,
+                    justifyContent: "center",
+                  }}
+                >
+                  {part.swatch ? (
+                    <div
+                      role="presentation"
+                      metadata={{ materialSwatch: part.swatch }}
+                      style={{
+                        width: token("metrics.symbol_inline"),
+                        height: token("metrics.symbol_inline"),
+                        borderRadius: token("metrics.symbol_inline"),
+                        borderWidth: token("metrics.border"),
+                        borderColor: token("colors.separator"),
+                      }}
+                    />
+                  ) : null}
+                </div>
               )}
               <text
                 style={{
@@ -1042,7 +1241,7 @@ function PartsTree({
             </TreeItem>
           );
         })}
-      </scroll>
+      </virtual-list>
       {active !== null ? (
         <>
           <div
@@ -1065,6 +1264,18 @@ function PartsTree({
             >
               {activeName}
             </text>
+            {parts.editableLabels && !original ? (
+              <Action
+                id="parts:edit"
+                label="Edit part name and group"
+                symbol="pencil"
+                disabled={locked}
+                active={editing === active}
+                onActivate={() =>
+                  setEditing(editing === active ? undefined : active)
+                }
+              />
+            ) : null}
             {activeEdited ? (
               <Action
                 id="parts:reset"
@@ -1081,6 +1292,69 @@ function PartsTree({
               </Action>
             ) : null}
           </div>
+          {current &&
+          editing === active &&
+          !original &&
+          parts.editableLabels ? (
+            <>
+              {(["label", "group"] as const).map((field) => {
+                const title = field === "label" ? "Name" : "Group";
+                return (
+                  <InspectorRow key={field} label={title}>
+                    <TextField
+                      id={`parts:${field}`}
+                      label={title}
+                      key={active}
+                      binding={parts.fields?.[`parts.${field}`] ?? ""}
+                      value={
+                        field === "label"
+                          ? current.alias || current.label
+                          : current.group || ""
+                      }
+                      disabled={locked}
+                      onChange={(event) => {
+                        if (typeof event.value === "string")
+                          setValue(
+                            `3d.organize.${active}.${field}`,
+                            event.value,
+                          );
+                      }}
+                    />
+                  </InspectorRow>
+                );
+              })}
+              <div
+                style={{
+                  ...horizontal,
+                  paddingLeft: token("metrics.inset"),
+                  gap: token("metrics.gap"),
+                }}
+              >
+                <Action
+                  id="parts:restore"
+                  disabled={locked}
+                  label="Restore automatic name and group"
+                  onActivate={() =>
+                    setValue(`3d.organize.${active}.restore`, null)
+                  }
+                >
+                  Restore
+                </Action>
+                {parts.canUndoLabels ? (
+                  <Action
+                    id="parts:undo"
+                    disabled={locked}
+                    label="Undo last organization edit"
+                    onActivate={() =>
+                      setValue(`3d.organize.${active}.undo`, null)
+                    }
+                  >
+                    Undo
+                  </Action>
+                ) : null}
+              </div>
+            </>
+          ) : null}
           {rows
             .filter((row) => !row.hidden)
             .map((row) => (

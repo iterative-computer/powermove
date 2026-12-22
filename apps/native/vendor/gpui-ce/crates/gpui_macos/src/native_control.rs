@@ -28,25 +28,31 @@ struct State {
 }
 impl State {
     /// The region slot's settled key for this present, when its placement is
-    /// a region's (`apply` places the container to find its content view).
+    /// a visible region slot (`apply` places the container to find its content
+    /// view). Hidden/off-screen slots do not activate their region's container.
     fn region_key(&self, apply: bool) -> Option<(crate::slot_region::Placement, u64, f64, bool)> {
         let placement = self.placed()?;
         let region = placement.region?;
-        crate::slot_region::content_view(&self.gpui, region, apply)?;
-        let serial = crate::slot_region::serial(&self.gpui, region)?;
         let last = crate::composition::last_paint(self.key());
         if let Some(paint) = last
             && is_occluded(self.key(), paint, &self.gpui, placement)
         {
             return None;
         }
+        let own = Self::visible_rect(placement.bounds, placement.clip);
+        let shows = own.size.width > 0.
+            && own.size.height > 0.
+            && crate::slot_region::shows(&self.gpui, region, own);
+        if !shows {
+            return None;
+        }
+        crate::slot_region::content_view(&self.gpui, region, apply)?;
+        let serial = crate::slot_region::serial(&self.gpui, region)?;
         let alpha = self
             .alpha
             .get()
             .filter(|(paint, _)| Some(*paint) == last)
             .map_or(self.staged_alpha.get(), |(_, a)| a);
-        let visible = Self::visible_rect(placement.bounds, placement.clip);
-        let shows = crate::slot_region::shows(&self.gpui, region, visible);
         Some((placement, serial, alpha, shows))
     }
     fn key(&self) -> usize {
@@ -114,15 +120,20 @@ impl State {
         let visible = Self::visible_rect(bled(bounds), clip);
         let x = visible.origin.x;
         let y = visible.origin.y;
-        let (frame, parent, outside) = match placement.region {
-            None => (crate::composition::hosted_rect(&self.gpui, visible), None, false),
+        let outside = placement
+            .region
+            .is_some_and(|region| !crate::slot_region::shows(&self.gpui, region, own));
+        let hidden = outside || own.size.width <= 0. || own.size.height <= 0.;
+        let (frame, parent) = match placement.region {
+            None => (crate::composition::hosted_rect(&self.gpui, visible), None),
             // Top-down content coordinates; hidden while its region's view
             // (cut by the regions around it) shows none of it, so it takes no
             // keys and is not read out while scrolled away (PM-696 review).
+            // A hidden slot never activates or moves its region's container.
+            Some(_) if hidden => (visible, None),
             Some(region) => (
                 visible,
                 Some(crate::slot_region::content_view(&self.gpui, region, apply)?),
-                !crate::slot_region::shows(&self.gpui, region, own),
             ),
         };
         let visible = visible.size;
@@ -133,8 +144,7 @@ impl State {
             ),
             bounds.size,
         );
-        let own = own.size;
-        Some((frame, local, outside || own.width <= 0. || own.height <= 0., parent))
+        Some((frame, local, hidden, parent))
     }
 }
 /// Powermove P-SLOT-BLEED: room around a control inside its wrapper. A
@@ -370,19 +380,32 @@ pub(crate) fn pending(key: usize) -> bool {
                 return false;
             }
             match state.target(false) {
-            None => !state.wrapper.isHidden() || state.placed().is_some_and(|p| p.region.is_some()),
-            Some((frame, local, hidden, parent)) => {
-                crate::slot_region::misplaced(&state.gpui, &state.wrapper, parent.as_deref())
-                    || state.wrapper.frame() != frame
-                    || state.control.frame() != local
-                    || state.wrapper.isHidden() != hidden
-                    || (!hidden && state.place_fade(false))
-                    || state.alpha.get().is_some_and(|(paint, alpha)| {
-                        Some(paint) == crate::composition::last_paint(key)
-                            && state.control.alphaValue() != alpha
-                    })
+                None => {
+                    !state.wrapper.isHidden() || state.placed().is_some_and(|p| p.region.is_some())
+                }
+                Some((frame, local, hidden, parent)) => {
+                    let unseen = hidden && state.wrapper.isHidden();
+                    if unseen {
+                        false
+                    } else {
+                        (!hidden
+                            && (crate::slot_region::misplaced(
+                                &state.gpui,
+                                &state.wrapper,
+                                parent.as_deref(),
+                            ) || (parent.is_some()
+                                && unsafe { state.wrapper.superview() }.is_none())))
+                            || state.wrapper.frame() != frame
+                            || state.control.frame() != local
+                            || state.wrapper.isHidden() != hidden
+                            || (!hidden && state.place_fade(false))
+                            || state.alpha.get().is_some_and(|(paint, alpha)| {
+                                Some(paint) == crate::composition::last_paint(key)
+                                    && state.control.alphaValue() != alpha
+                            })
+                    }
+                }
             }
-        }
         })
 }
 pub(crate) fn present(key: usize) -> crate::composition::SlotChange {
@@ -407,16 +430,26 @@ pub(crate) fn present(key: usize) -> crate::composition::SlotChange {
         // P-HIDDEN-MOVES: a wrapper hidden before and after (scrolled out
         // of its clip) follows its row unseen, with no synchronous present.
         let unseen = hidden && state.wrapper.isHidden();
-        // Into its region's container, or back out of one.
-        let (adopted, frame) =
-            crate::slot_region::reparent(&state.gpui, &state.wrapper, parent.as_deref(), frame, !hidden);
-        if adopted {
-            moved = true;
-            // In a region its container's clip fades, not its own mask.
-            if parent.is_some() {
-                state.scroll_fade.clear(&state.wrapper);
+        // Into its region's container, or back out of one (only when shown).
+        let frame = if !hidden {
+            let (adopted, frame) = crate::slot_region::reparent(
+                &state.gpui,
+                &state.wrapper,
+                parent.as_deref(),
+                frame,
+                true,
+            );
+            if adopted {
+                moved = true;
+                // In a region its container's clip fades, not its own mask.
+                if parent.is_some() {
+                    state.scroll_fade.clear(&state.wrapper);
+                }
             }
-        }
+            frame
+        } else {
+            frame
+        };
         if state.wrapper.frame() != frame {
             state.wrapper.setFrame(frame);
             moved |= !unseen;
@@ -430,7 +463,7 @@ pub(crate) fn present(key: usize) -> crate::composition::SlotChange {
                 && state.control.alphaValue() != alpha
             {
                 state.control.setAlphaValue(alpha);
-                moved = true;
+                moved |= !unseen;
             }
         }
         if !hidden {

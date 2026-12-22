@@ -4451,6 +4451,87 @@ fn parent_pick_links_the_target_row_and_undo_restores_it(cx: &mut TestAppContext
     assert_eq!(parent(&s, "l0"), None);
 }
 
+fn pick_parent(s: &mut Stage, child: &str, from: Point<Pixels>, to: Point<Pixels>, cx: &mut TestAppContext) {
+    s.surface
+        .update(&mut s.vcx, |t, cx| t.press_parent(child.into(), from, cx));
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    s.vcx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+}
+fn parents_of(s: &Stage, ids: &[&str]) -> Vec<Option<String>> {
+    s.surface.read_with(&s.vcx, |t, _| {
+        ids.iter()
+            .map(|id| t.model().index.layer(id).unwrap().parent.clone())
+            .collect()
+    })
+}
+
+/// Select All, then a link dragged onto the null: the null is one of the
+/// selected layers, and the rest follow it.
+#[gpui::test]
+fn parent_pick_onto_a_selected_layer_links_the_rest_of_the_selection(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 3);
+    s.surface.update(&mut s.vcx, |t, cx| t.select_all(cx));
+    s.idle(cx);
+    assert_eq!(
+        s.surface
+            .read_with(&s.vcx, |t, _| t.model().selection.layers().len()),
+        3
+    );
+    let (null, link) = (s.at(0, 0.5), s.at(2, 1.5));
+    pick_parent(&mut s, "l2", link, null, cx);
+    assert_eq!(
+        parents_of(&s, &["l0", "l1", "l2"]),
+        [None, Some("l0".into()), Some("l0".into())]
+    );
+    assert!(s.recorder.reports.borrow().is_empty());
+    // One drop, one Undo.
+    s.undo(cx);
+    assert_eq!(parents_of(&s, &["l0", "l1", "l2"]), [None, None, None]);
+}
+
+/// A drop that can't link says why, rather than leaving the layers unlinked
+/// without a word; a drop back on its own row just ends the pick.
+#[gpui::test]
+fn parent_pick_says_why_a_layer_cannot_be_the_parent(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let (first, second) = (s.at(0, 0.5), s.at(1, 1.));
+    pick_parent(&mut s, "l0", first, second, cx);
+    assert_eq!(parents_of(&s, &["l0"]), [Some("l1".into())]);
+    pick_parent(&mut s, "l1", second, first, cx);
+    assert_eq!(parents_of(&s, &["l1"]), [None]);
+    assert_eq!(
+        *s.recorder.reports.borrow(),
+        ["A layer can't be linked to its own group or to a layer that follows it."]
+    );
+    let away = s.at(1, 1.6);
+    pick_parent(&mut s, "l1", second, away, cx);
+    assert_eq!(s.recorder.reports.borrow().len(), 1);
+}
+
+/// A click on a link (no drag) asks for the menu with the layers it links
+/// and the one that was clicked.
+#[gpui::test]
+fn clicking_a_link_asks_for_the_menu_of_the_clicked_layer(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    s.surface.update(&mut s.vcx, |t, cx| t.select_all(cx));
+    s.idle(cx);
+    let at = s.at(1, 1.);
+    s.surface
+        .update(&mut s.vcx, |t, cx| t.press_parent("l1".into(), at, cx));
+    s.vcx
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let runs = s.recorder.runs.borrow();
+    let (name, args) = runs.last().unwrap();
+    assert_eq!(name, "timeline.parentMenu");
+    assert_eq!(args[1], "l1");
+    assert_eq!(args[0].as_array().unwrap().len(), 2);
+}
+
 #[gpui::test]
 fn clicking_an_axis_value_opens_its_editor_without_an_edit(cx: &mut TestAppContext) {
     let mut s = stage_project(cx, axis_project());
@@ -6930,4 +7011,104 @@ fn quick_easing_pair_stops_at_neighbour_and_escape_cancels(cx: &mut TestAppConte
         s.surface
             .read_with(&s.vcx, |t, _| t.easing_graph().is_none())
     );
+}
+
+/// An extension's beat grid draws through the tracks (#324): the panel reads
+/// the window's `timeline.chrome`, follows it on a wake that brings no
+/// publication, and the grid leaves when the extension withdraws it (null)
+/// or unloads.
+#[gpui::test]
+fn an_extensions_beat_grid_draws_through_the_tracks_and_leaves_with_it(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    fn done(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                result.expect("the extension ran");
+                return;
+            }
+            assert!(Instant::now() < deadline, "the extension did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    /// What a wake does (`drain_builtins`), then the grid the scene draws.
+    fn drawn(s: &mut Stage, cx: &mut TestAppContext) -> (Vec<f64>, Vec<f64>) {
+        s.surface.update(&mut s.vcx, |t, cx| t.follow_chrome(cx));
+        s.idle(cx);
+        s.surface.read_with(&s.vcx, |t, _| {
+            let scene = t.scene().unwrap();
+            (scene.beats.clone(), scene.downbeats.clone())
+        })
+    }
+    fn until(s: &mut Stage, cx: &mut TestAppContext, want: (Vec<f64>, Vec<f64>)) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = drawn(s, cx);
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the timeline drew {got:?}, not {want:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut s = stage(cx, 2);
+    assert_eq!(drawn(&mut s, cx), (vec![], vec![]));
+    let source = "export function activate({ timeline, commands }) {
+        timeline.chrome({ beatGrid: { beats: [0, 0.5, 1], downbeats: [0] } });
+        commands.register({ id: 'show', title: 'Show' }, () => timeline.chrome({ beatGrid: { beats: [2], downbeats: [] } }));
+        commands.register({ id: 'clear', title: 'Clear' }, () => timeline.chrome({ beatGrid: null }));
+    }";
+    let graph = serde_json::json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    /// The window's chrome shows a grid (or none), before the timeline does.
+    fn chrome_has_grid(s: &Stage, shown: bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while s
+            .rig
+            .runtime
+            .timeline_published(s.rig.kernel.published(PROJECT).unwrap())
+            .workspace
+            .get("chrome")
+            .and_then(|c| c.get("timeline"))
+            .and_then(|t| t.get("beatGrid"))
+            .is_some()
+            != shown
+        {
+            assert!(Instant::now() < deadline, "the window's chrome never changed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let runtime = s.rig.runtime.clone();
+    done(runtime.mount_extension("beats", &graph, None).unwrap());
+    chrome_has_grid(&s, true);
+    // Wakes before the scene installs ask for it once: the first starts a
+    // sync, the rest queue nothing behind it.
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.follow_chrome(cx);
+        t.follow_chrome(cx);
+        t.follow_chrome(cx);
+        assert_eq!(t.queued_jobs(), 0);
+    });
+    until(&mut s, cx, (vec![0., 0.5, 1.], vec![0.]));
+    done(runtime.run_command("beats", "clear", &[]).unwrap());
+    until(&mut s, cx, (vec![], vec![]));
+    // A grid comes and goes while the sync that read it is in flight: the
+    // timeline already shows none, but one more sync follows, so the
+    // withdrawn grid can't install and stay.
+    done(runtime.run_command("beats", "show", &[]).unwrap());
+    chrome_has_grid(&s, true);
+    s.surface.update(&mut s.vcx, |t, cx| t.follow_chrome(cx));
+    done(runtime.run_command("beats", "clear", &[]).unwrap());
+    chrome_has_grid(&s, false);
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.follow_chrome(cx);
+        assert_eq!(t.queued_jobs(), 1);
+    });
+    until(&mut s, cx, (vec![], vec![]));
+    done(runtime.run_command("beats", "show", &[]).unwrap());
+    until(&mut s, cx, (vec![2.], vec![]));
+    runtime.unmount_extension("beats");
+    until(&mut s, cx, (vec![], vec![]));
 }

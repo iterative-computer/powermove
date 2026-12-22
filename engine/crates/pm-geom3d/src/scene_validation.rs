@@ -357,7 +357,7 @@ fn mesh(value: &Value, path: &str) -> Result<usize, String> {
     keys(
         m,
         path,
-        &["positions", "indices", "groups", "normals", "uvs"],
+        &["positions", "indices", "groups", "normals", "uvs", "colors"],
     )?;
     let p = numeric_array(
         required(m, "positions", path)?,
@@ -401,6 +401,9 @@ fn mesh(value: &Value, path: &str) -> Result<usize, String> {
         if n != p {
             return Err("Each vertex needs one normal".into());
         }
+    }
+    if let Some(v) = m.get("colors") {
+        numeric_array(v, &format!("{path}.colors"), p, p, 0.0, 1.0, false)?;
     }
     if let Some(v) = m.get("uvs") {
         let n = numeric_array(
@@ -939,6 +942,11 @@ fn material(v: &Value, path: &str) -> Check {
         boolean(v, &format!("{path}.doubleSided"))?;
     }
     Ok(())
+}
+
+/// Validate one object's source as [`validate_scene`] does.
+pub fn validate_source(source: &Value) -> Check {
+    self::source(source, "source").map(|_| ())
 }
 
 /// Validate a scene object at the same boundary as `parseScene`.

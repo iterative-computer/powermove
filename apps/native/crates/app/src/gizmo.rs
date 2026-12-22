@@ -903,6 +903,22 @@ fn group_descendants(list: &[pm_kernel::model::LayerInfo], group_id: &str) -> Ve
     out
 }
 
+/// Where a group member's box shows in the frame, and whether the member is 3D.
+fn member_corners(
+    p: &pm_kernel::Published,
+    mirror: &mut QueryMirror,
+    id: &str,
+    time: f64,
+) -> Option<([[f64; 2]; 4], bool)> {
+    let b = geometry_query(p, mirror, |q| q.bounds_with_boxes(None, id, time)).ok()??;
+    // A 3D object's bounds are already where it shows.
+    if is_studio(p, id) {
+        let corners = [[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]];
+        return Some((corners, true));
+    }
+    project_box(mirror.queries(), id, time, b).map(|(corners, plane)| (corners, plane.is_some()))
+}
+
 /// Project a 2D box `[x0, y0, x1, y1]` through `plane_matrix` for 2.5D 3D
 /// layers or 2D `world_matrix` for flat layers.
 pub(crate) fn project_box(
@@ -1071,7 +1087,7 @@ fn read_poses(
             continue;
         }
         let bounds = if matches!(kind, "text" | "captions" | "group") {
-            crate::text_host::query(p, |q| q.bounds(None, id, time))
+            crate::text_host::query(p, |q| q.bounds_with_boxes(None, id, time))
         } else {
             q.bounds(None, id, time)
         };
@@ -1229,7 +1245,7 @@ fn read_poses(
                 );
                 let descendants = group_descendants(list, id);
                 let child_has_depth = descendants.iter().any(|child| {
-                    layer_node(child)
+                    is_studio(p, child) || layer_node(child)
                         .and_then(|layer| layer.get("threeD"))
                         .and_then(|value| value.to_value().as_bool())
                         == Some(true)
@@ -1261,6 +1277,14 @@ fn read_poses(
                 {
                     for child in descendants {
                         if !mirror.queries().active(None, &child, time).unwrap_or(false) {
+                            continue;
+                        }
+                        if is_studio(p, &child) {
+                            let corners = member_corners(p, mirror, &child, time);
+                            for [x, y] in corners.into_iter().flat_map(|(corners, _)| corners) {
+                                lo = [lo[0].min(x), lo[1].min(y)];
+                                hi = [hi[0].max(x), hi[1].max(y)];
+                            }
                             continue;
                         }
                         let Ok(Some(bounds)) =
@@ -1332,14 +1356,8 @@ fn read_poses(
                     if !mirror.queries().active(None, &child_id, time).unwrap_or(false) {
                         continue;
                     }
-                    let cb_res = geometry_query(p, mirror, |q| q.bounds(None, &child_id, time));
-                    let Ok(Some(cb)) = cb_res else {
-                        continue;
-                    };
-                    if let Some((cc, child_plane)) =
-                        project_box(mirror.queries(), &child_id, time, cb)
-                    {
-                        any_3d_child |= child_plane.is_some();
+                    if let Some((cc, child_3d)) = member_corners(p, mirror, &child_id, time) {
+                        any_3d_child |= child_3d;
                         for pt in cc {
                             lo[0] = lo[0].min(pt[0]);
                             lo[1] = lo[1].min(pt[1]);
@@ -2443,7 +2461,9 @@ impl GizmoSurface {
                 _ => None,
             },
             Tool::Select if event.click_count == 2 => {
-                self.double_click(press, window, cx);
+                if !self.studio_pick(press, frame, true, cx) {
+                    self.double_click(press, window, cx);
+                }
                 None
             }
             Tool::Select => {
@@ -2462,7 +2482,7 @@ impl GizmoSurface {
                             ..press
                         }),
                     ))
-                } else if inside_selection {
+                } else if self.studio_pick(press, frame, false, cx) || inside_selection {
                     None
                 } else {
                     self.picking = Some(event.position);
@@ -2474,7 +2494,7 @@ impl GizmoSurface {
         self.drag = drag;
     }
     /// Select-tool double-click: edit text, descend into a group, or open a
-    /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_down`.
+    /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_pick`.
     fn double_click(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
         let handle = window.window_handle();
@@ -3149,6 +3169,14 @@ impl GizmoSurface {
             self.queue.push_back(Job::Finish(commit));
             self.pump(cx);
         } else if let Some(press) = drag.click.filter(|_| commit) {
+            // This was a click through the selection, not a move. Let an
+            // overlapping model take it just as it would outside the box.
+            if self.studio.active()
+                && let Some(frame) = self.host.frame(self.bounds, cx)
+                && self.studio_pick(press, frame, false, cx)
+            {
+                return;
+            }
             self.pick(press, cx);
         }
     }
@@ -4217,7 +4245,14 @@ fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4
             if !mirror.queries().active(None, child_id, time).unwrap_or(false) {
                 continue;
             }
-            if let Ok(true) = mirror.queries().is_3d_layer(None, child_id, time)
+            if is_studio(p, child_id) {
+                let corners = member_corners(p, &mut mirror, child_id, time);
+                for pt in corners.into_iter().flat_map(|(corners, _)| corners) {
+                    any_3d_child = true;
+                    lo = [lo[0].min(pt[0]), lo[1].min(pt[1])];
+                    hi = [hi[0].max(pt[0]), hi[1].max(pt[1])];
+                }
+            } else if let Ok(true) = mirror.queries().is_3d_layer(None, child_id, time)
                 && let Ok(cp) = mirror.queries().plane_matrix(None, child_id, time, false)
                 && let Ok(Some(cb)) =
                     geometry_query(p, &mut mirror, |q| q.bounds(None, child_id, time))
@@ -4247,7 +4282,7 @@ fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4
             ]);
         }
     }
-    let b = geometry_query(p, &mut mirror, |q| q.bounds(None, id, time)).ok()??;
+    let b = geometry_query(p, &mut mirror, |q| q.bounds_with_boxes(None, id, time)).ok()??;
     project_box(mirror.queries(), id, time, b).map(|(corners, _)| corners)
 }
 /// What a Select-tool double-click does, in viewer.ts order (onDown's

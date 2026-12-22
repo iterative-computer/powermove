@@ -43,6 +43,8 @@ pub(crate) struct Pass3d {
     /// ([`Pass3d::at_time`]).
     ordered: Vec<usize>,
     root_comp: bool,
+    /// Studio draws the objects, so this pass only orders them.
+    placement_only: bool,
 }
 
 /// The view override as the 3D pass applies it.
@@ -230,10 +232,15 @@ pub(crate) fn composition_scene<'d>(
     assets: &dyn AssetResolver,
     view: Option<&View3d>,
     root_comp: bool,
+    placement_only: bool,
 ) -> JsResult<Result<Scene3d, String>> {
     // Recipe parts of an animated model group carry the recipe's geometry
     // and base offset (`animatedPart`, `pm_eval::recipe`).
-    let evaluated = match scope.composition_scene(time) {
+    let evaluated = match if placement_only {
+        scope.composition_placement(time)
+    } else {
+        scope.composition_scene(time)
+    } {
         Ok(scene) => scene,
         Err(error) if error.kind == "ZodError" => return Ok(Err(error.message)),
         Err(error) => return Err(error),
@@ -346,6 +353,7 @@ pub(crate) fn order_pass<'d>(
     root_comp: bool,
     skip_inactive_planes: bool,
     has_3d: bool,
+    studio: bool,
     mut geometry: Option<&mut crate::reuse::FrameGeometry>,
 ) -> JsResult<(Vec<&'d Node>, Pass3d)> {
     let mut ctx = Pass3d::default();
@@ -402,7 +410,8 @@ pub(crate) fn order_pass<'d>(
     let scene = match shared {
         Some(s) => s,
         None => {
-            composition_scene(scope, time, width, height, assets, view, root_comp)?.map(Arc::new)
+            composition_scene(scope, time, width, height, assets, view, root_comp, studio)?
+                .map(Arc::new)
         }
     };
     ctx.key = Some(key);
@@ -446,6 +455,7 @@ pub(crate) fn order_pass<'d>(
         .filter_map(|l| scope.comp.layer_position(l))
         .collect();
     ctx.root_comp = root_comp;
+    ctx.placement_only = studio;
     ctx.scene = Some(scene);
     Ok((ordered, ctx))
 }
@@ -532,6 +542,7 @@ impl Pass3d {
         let mut ctx = Pass3d {
             ordered: self.ordered.clone(),
             root_comp: self.root_comp,
+            placement_only: self.placement_only,
             ..Pass3d::default()
         };
         if self.scene.is_none() {
@@ -539,8 +550,10 @@ impl Pass3d {
         }
         let comp_id = scope.comp.id().to_string_lossy();
         ctx.key = Some((comp_id, time.to_bits(), width, height));
-        let scene = composition_scene(scope, time, width, height, assets, view, self.root_comp)?
-            .map(Arc::new);
+        let scene = composition_scene(
+            scope, time, width, height, assets, view, self.root_comp, self.placement_only,
+        )?
+        .map(Arc::new);
         let layers = scope.layers();
         let ordered: Vec<&'d Node> = self.ordered.iter().filter_map(|&i| layers.get(i)).collect();
         if let Ok(sc) = &scene {

@@ -7,6 +7,7 @@ Your projects, media and renders are stored on your Mac. Powermove's usage repor
 Things that do go over the internet:
 
 - what you ask an agent, and what it needs to do the task (see below),
+- part descriptions for automatic grouping when you import a 3D model with a connected AI provider,
 - anonymous usage and crash reports, if sharing is on,
 - signing in, billing and the Store, when you use them,
 - update checks.
@@ -17,7 +18,7 @@ Powermove sends anonymous usage, crash, hang and performance reports so the team
 
 Settings › Privacy › What We Collect › Read More opens the complete list of events and properties. Nothing outside that list is sent.
 
-## What is never sent?
+## What is never sent in usage reports?
 
 - Your projects or anything in them.
 - The names of layers, files, media, compositions or projects.
@@ -30,7 +31,7 @@ Your IP address is discarded by the server that receives the reports.
 
 ## How do I turn it off?
 
-Open Settings › Privacy and turn off Share Anonymous Usage and Crash Reports. When it's off, nothing is sent, and anything waiting to be sent is deleted.
+Open Settings › Privacy and turn off Share Anonymous Usage and Crash Reports. This stops reporting and deletes any queued reports.
 
 ## How am I identified?
 
@@ -46,6 +47,14 @@ A crash is read from the macOS crash report at the next launch, and only if that
 ## Who receives the reports?
 
 They are sent to PostHog in the US. While you're offline, Powermove keeps them on your Mac (at most 200 files, 8 MB) and sends them later.
+
+## How are 3D model parts organized?
+
+When you import a GLB or glTF model with multiple parts, Powermove can send part and material names, parent relationships, and approximate positions and sizes to an AI provider. The organizer keeps the model file, textures and file path on your Mac.
+
+In Settings › General › 3D Models › Organize Parts on Import, **Automatic** tries your Claude subscription with Sonnet first, then your ChatGPT subscription with GPT Terra, then Aero credits with GPT Sol. Choose **Local only** to group parts on your Mac without using a subscription or credits. This setting is independent of usage reporting.
+
+Groups and name edits are saved on this Mac and reused for identical models. You can search by the original name, switch back to the original hierarchy or edit a selected part's name and group without changing its animation.
 
 ## What happens when I use an agent?
 

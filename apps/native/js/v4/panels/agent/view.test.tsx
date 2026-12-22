@@ -995,7 +995,7 @@ test("a failed sign-in offers Sign In Again, which starts the provider's sign-in
   assertWire(commits);
   root.dispose();
 });
-test("question cards choose, answer and skip through the model; Answer waits for a choice", async () => {
+test("question cards choose, answer and skip through the model; one press answers a single question", async () => {
   const { root } = mount();
   const sent: Action[] = [];
   const question: Row = {
@@ -1022,8 +1022,8 @@ test("question cards choose, answer and skip through the model; Answer waits for
     <AgentView publication={withRows([question])} send={send} />,
   );
   expect(byId(root, "live:q-answer").props.disabled).toBe(true);
-  await root.drive(byId(root, "live:q-a-Make Your Move").id, "click");
   await root.drive(byId(root, "live:q-skip").id, "click");
+  await root.drive(byId(root, "live:q-a-Make Your Move").id, "click");
   await root.render(
     <AgentView
       publication={withRows([
@@ -1035,17 +1035,34 @@ test("question cards choose, answer and skip through the model; Answer waits for
   expect(byId(root, "live:q-a-Make Your Move").props["aria-pressed"]).toBe(
     true,
   );
-  await root.drive(byId(root, "live:q-answer").id, "click");
+  await root.drive(byId(root, "live:q-a-Make Your Move").id, "click");
   expect(sent).toEqual([
+    { type: "answer", step: "q", skip: true },
     {
       type: "chooseAnswer",
       step: "q",
       question: "a",
       option: "Make Your Move",
     },
-    { type: "answer", step: "q", skip: true },
     { type: "answer", step: "q", skip: false },
   ]);
+
+  // With no answer of one's own to type, there is nothing for Answer to send.
+  const [only] = question.value.questions as object[];
+  const closed = { ...question.value, questions: [{ ...only, allowOther: false }] };
+  await root.render(
+    <AgentView publication={withRows([{ ...question, value: closed }])} send={send} />,
+  );
+  expect(has(root, "Answer")).toBe(false);
+  expect(byId(root, "live:q-skip")).toBeDefined();
+  // One of several answers waits for Answer.
+  sent.length = 0;
+  const several = structuredClone(question);
+  several.id = "live:m";
+  (several.value.questions as { multiSelect?: boolean }[])[0]!.multiSelect = true;
+  await root.render(<AgentView publication={withRows([several])} send={send} />);
+  await root.drive(byId(root, "live:m-a-Make Your Move").id, "click");
+  expect(sent.map((a) => a.type)).toEqual(["chooseAnswer"]);
   root.dispose();
 });
 test("settled questions show the answer, Skipped or Not answered, with no actions", async () => {
@@ -2873,6 +2890,17 @@ test("a harness waiting on the browser or restoring a saved sign-in never reads 
       "signInPage:",
       { type: "openSignInPage" },
     ],
+    // Claude's page may show a code: its menu takes one too.
+    [
+      "waiting",
+      [
+        ["status", "Finish signing in to Claude in your browser."],
+        ["action", "Open Sign-In Page"],
+        ["action", "Enter Code…"],
+      ],
+      "signInCode:",
+      { type: "enterSignInCode" },
+    ],
     [
       "checking",
       [["status", "Checking your Claude sign-in…"], ["action", "Connect a provider…"]],
@@ -2888,6 +2916,7 @@ test("a harness waiting on the browser or restoring a saved sign-in never reads 
     p.snapshot.settings.model = "";
     p.native.connection = connection;
     p.native.signInPage = connection === "waiting";
+    p.native.signInCode = action === "signInCode:";
     const asked: Parameters<Menu>[0][] = [];
     await root.render(
       <AgentView
@@ -3610,4 +3639,29 @@ test("the composer's row fits the panel's measured width without clipping a cont
   expect(minimum.inspect().nodes.some((n: any) => n.props.id === "agent-effort")).toBe(false);
   expect(byId(minimum, "agent-model").props.label).toBe("Model, GPT-6.1");
   minimum.dispose();
+});
+
+test("a table shares its width by its words and scrolls sideways past the panel", async () => {
+  const { root } = mount();
+  const reply = (text: string) =>
+    withRows([
+      { id: "history:t", commandId: "t", chosen: {}, open: false, value: { role: "assistant", text } },
+    ]);
+  await root.render(
+    <AgentView
+      publication={reply("| Layer | In | What changes |\n| --- | --- | --- |\n| Title | 0:01 | It lands on the beat |")}
+      send={() => {}}
+    />,
+  );
+  const table = byLabel(root, "Table");
+  expect(table.props.style).toMatchObject({ overflowX: "scroll" });
+  expect(table.props.metadata).toMatchObject({ scrollEdge: "colors.floating" });
+  const cells = root.inspect().nodes.filter((n) => n.props.role === "columnheader")
+    .map((n) => n.props.style as { flexGrow: number; minWidth: number });
+  // The words' own proportions; no column under its longest word.
+  expect(cells.map((c) => c.flexGrow)).toEqual([5, 4, 20]);
+  expect(cells.map((c) => c.minWidth)).toEqual([37.5, 30, 52.5]);
+  const header = root.inspect().nodes.find((n) => n.props.role === "row")!;
+  expect(header.props.style).toMatchObject({ minWidth: 148 });
+  root.dispose();
 });

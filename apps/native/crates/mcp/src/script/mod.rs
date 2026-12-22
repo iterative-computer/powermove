@@ -21,7 +21,7 @@ pub use registry::{Registry, entries as visible};
 
 pub const TOOL: &str = "run_script";
 const API_DTS: &str = include_str!("api.d.ts");
-const API_JS: &str = include_str!("api.js");
+const API_JS: &str = concat!(include_str!("geometry.js"), "\n", include_str!("api.js"));
 
 /// Everything a run lists besides `run_script`: the seeing tools a script
 /// can't replace (`render_frames`, `capture_panel`, `render_effect_lab`),
@@ -240,7 +240,11 @@ return { removed: t.summary, findings: review.findings.map((f) => f.message), lo
 pub fn namespace_index() -> Value {
     json!({
         "drillIn": "run_script({ types: [\"compact\"|\"overview\"|\"control\"|\"<namespace>\"|\"effect:<id>\"] })",
-        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "comments", "scene3d", "exports", "commands", "extensions", "change", "context"],
+<<<<<<< origin/main
+        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "scene3d", "geometry", "exports", "commands", "extensions", "change", "context"],
+=======
+        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "comments", "scene3d", "geometry", "exports", "commands", "extensions", "change", "context"],
+>>>>>>> land-379
         "control": ["tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "controls", "ui"],
     })
 }
@@ -252,7 +256,11 @@ pub fn compact_overview(registry: &Registry) -> String {
     let lt_count = registry.data["layerTypes"].as_array().map_or(0, Vec::len);
     format!(
         "Powermove `pm` compact index (strict TS; 1 Undo step/script; atomic rollback unless keepPartial:true).\n\
-Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, comments, scene3d, exports(video/status/project), commands, extensions(+staging), change, context.\n\
+<<<<<<< origin/main
+Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, scene3d, geometry, exports(video/status/project), commands, extensions(+staging), change, context.\n\
+=======
+Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, comments, scene3d, geometry, exports(video/status/project), commands, extensions(+staging), change, context.\n\
+>>>>>>> land-379
 Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/export/import/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/home/projectTitle/projectMenu/settingsButton/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), controls(inventory/get/set/setMany/preset/mount/unmount/reset; chrome.* rails/timeline:mode), ui.\n\
 Drill in: run_script({{ types: [\"overview\"|\"control\"|\"effects\"|\"effect:<id>\"|\"<ns>\"] }}) or pm.help(topic). Verify UI: capture_panel(\"window\"|\"toolbar\")."
     )
@@ -337,7 +345,11 @@ fn function_names(name: &str) -> Vec<&'static str> {
 
 /// Namespaces the overview lists by function name only; `types: ["<name>"]`
 /// has their signatures and rules.
-const NAMED_ONLY: [&str; 1] = ["comments"];
+<<<<<<< origin/main
+const NAMED_ONLY: [&str; 1] = ["geometry"];
+=======
+const NAMED_ONLY: [&str; 2] = ["comments", "geometry"];
+>>>>>>> land-379
 
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.
@@ -841,7 +853,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             "additionalProperties": false,
             "properties": {
                 "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, scene3d, exports, commands, extensions, panels, controls, ui, results, commands-raw, registry, toolargs), effect:<id>, transition:<id>, or any pm function or type by name (TightenOptions, CaptionStyle, PropertyPath). A name not found is listed in `missing`; the others still come back."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, scene3d, geometry, exports, commands, extensions, panels, controls, ui, results, commands-raw, registry, toolargs), effect:<id>, transition:<id>, or any pm function or type by name (TightenOptions, CaptionStyle, PropertyPath). A name not found is listed in `missing`; the others still come back."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}

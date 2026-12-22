@@ -102,6 +102,10 @@ pub(crate) struct Backend {
     pub(crate) service_revision: u64,
     last_effects_hash: Option<u64>,
     pub(crate) last_publication: Option<super::publication::Inputs>,
+    /// When a panel skipped republishing across unchanged revisions, this
+    /// temporarily records the panel's last published revision while an
+    /// incoming command/edit is validated against the current revision.
+    pub(crate) promoted_from_revision: Option<u64>,
     pub(crate) properties_reads_time: bool,
     effects_read_time: bool,
     pub(crate) presets: Vec<Value>,
@@ -192,6 +196,7 @@ impl Backend {
             service_revision: 0,
             last_effects_hash: None,
             last_publication: None,
+            promoted_from_revision: None,
             properties_reads_time: true,
             effects_read_time: true,
             presets: Vec::new(),
@@ -1083,12 +1088,17 @@ impl KernelData for Data {
     }
     fn enqueue(&mut self, request: HostRequest, reply: SyncSender<HostAck>) -> Result<(), String> {
         let mut b = self.0.shared();
-        if matches!(
+        let skipped_last = if matches!(
             &request.operation,
-            HostOperation::Command { .. } | HostOperation::Edit { .. } | HostOperation::Gesture { .. }
+            HostOperation::Command { .. }
+                | HostOperation::Edit { .. }
+                | HostOperation::Gesture { .. }
+                | HostOperation::SetSetting { .. }
         ) {
-            b.last_publication = None;
-        }
+            b.last_publication.take()
+        } else {
+            None
+        };
         if b.retired {
             return Err("built-in retired".into());
         }
@@ -1099,6 +1109,20 @@ impl KernelData for Data {
             );
         }
         let revision = b.published().as_ref().map_or(0, |p| p.revision());
+        let state_revision = b.kernel.state().revision;
+        let unchanged_from_last = skipped_last
+            .as_ref()
+            .filter(|last| {
+                (last.revision() != revision || last.state_revision() != state_revision)
+                    && super::publication::Inputs::read(&b)
+                        .is_some_and(|current| last.unchanged(&current, &b.panel_id, b.reads_time()))
+            })
+            .map(|last| (last.revision(), last.state_revision()));
+        let effective_revision = if unchanged_from_last.map(|(r, _)| r) == Some(request.expected_revision) {
+            revision
+        } else {
+            request.expected_revision
+        };
         let needs_current = match &request.operation {
             HostOperation::Edit { .. } => true,
             // The Export sheet's commands edit no document (Cancel, above
@@ -1117,13 +1141,14 @@ impl KernelData for Data {
             }
             _ => false,
         };
-        if needs_current && request.expected_revision != revision {
+        if needs_current && effective_revision != revision {
             return b.reply(
                 request,
                 reply,
                 Err("Kernel changed; retry from its latest publication".into()),
             );
         }
+        b.promoted_from_revision = unchanged_from_last.map(|(r, _)| r);
         let mut plan = None;
         let mut kernel = None;
         let mut asynchronous = false;
@@ -1171,7 +1196,10 @@ impl KernelData for Data {
                 }
                 HostOperation::SetSetting { key, value } => {
                     let state = b.kernel.state();
-                    if request.expected_state_revision != Some(state.revision) {
+                    let promoted_state = unchanged_from_last
+                        .map(|(_, s)| s)
+                        .is_some_and(|s| request.expected_state_revision == Some(s));
+                    if request.expected_state_revision != Some(state.revision) && !promoted_state {
                         return Err("Kernel settings changed".into());
                     }
                     let mut storage = state
@@ -1303,7 +1331,7 @@ impl KernelData for Data {
                         pm_kernel::Call::Transact {
                             label: Some(label.clone()),
                             body: pm_kernel::WriteBody::Commands(all),
-                            expected_revision: Some(request.expected_revision),
+                            expected_revision: Some(effective_revision),
                         },
                     ));
                 }
@@ -1311,6 +1339,20 @@ impl KernelData for Data {
                     let caller = b.caller;
                     let time = b.time();
                     b.ensure_model()?;
+                    let promoted_args;
+                    let plan_args = if unchanged_from_last
+                        .map(|(r, _)| r)
+                        .is_some_and(|r| args.get("revision").and_then(Value::as_u64) == Some(r))
+                    {
+                        let mut updated = args.clone();
+                        if let Some(obj) = updated.as_object_mut() {
+                            obj.insert("revision".into(), json!(revision));
+                        }
+                        promoted_args = updated;
+                        &promoted_args
+                    } else {
+                        args
+                    };
                     let Backend {
                         panel, model: m, ..
                     } = &mut *b;
@@ -1318,7 +1360,7 @@ impl KernelData for Data {
                         .plan(
                             m.as_mut().ok_or("No open project")?,
                             caller,
-                            &model(args)?,
+                            &model(plan_args)?,
                             time,
                         )
                         .map_err(|e| e.to_string())?;
@@ -1418,6 +1460,7 @@ impl KernelData for Data {
             }
             Ok(Value::Null)
         })();
+        b.promoted_from_revision = None;
         if let Some(mut next) = kernel {
             if let Some(published) = b.published() {
                 let view = b.native.timeline_view.shared().clone();
@@ -1430,7 +1473,10 @@ impl KernelData for Data {
                 expected_revision, ..
             } = &mut next.call
             {
-                *expected_revision = Some(request.expected_revision);
+                // The revision the plan was checked against: the latest one
+                // when the panel skipped publications that showed it nothing
+                // new, so its own older revision is still current for it.
+                *expected_revision = Some(effective_revision);
             }
             let pending = b.kernel.call(&b.identity.project, next);
             let delete_message = if matches!(&request.operation, HostOperation::Command { command, .. } if command == "panel.project") {
@@ -1628,6 +1674,128 @@ mod tests {
             publish(SelectionCall::Clear, "section:composition");
         }
         panels.close();
+        actor.shutdown();
+    }
+
+    /// A panel that skipped a publication because it showed nothing new still
+    /// edits from the revision it last saw: the edit lands on the latest one.
+    #[test]
+    fn an_edit_after_a_skipped_publication_lands() {
+        use pm_kernel::Call;
+        use pm_surface::host_api::{EditCommand, HostOperation, HostRequest};
+        use pm_surface::host_data::KernelData;
+        use std::sync::mpsc;
+
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let layer = |id: &str| {
+            format!(
+                r##"{{"id":"{id}","type":"solid","name":"{id}","from":0,"dur":6,"on":true,"lock":false,"p":{{"opacity":{{"v":100,"kf":[]}}}},"d":{{"w":10,"h":10,"color":"#112233"}},"fx":[]}}"##
+            )
+        };
+        let project = pm_model::json::parse(&format!(
+            r##"{{"id":"synthetic","name":"Skip test","compId":"c","w":640,"h":360,"fps":30,"dur":6,"bg":"#000000","assets":{{}},"comps":{{}},"layers":[{},{}]}}"##,
+            layer("a"),
+            layer("b")
+        ))
+        .unwrap();
+        kernel.open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+        kernel
+            .call(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    SelectionCall::Layers { ids: vec!["a".into()], add: false },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        let identity = pm_surface::host_api::Identity {
+            realm: "test-skip".into(),
+            generation: 1,
+            project: "synthetic".into(),
+        };
+        let mut data = super::Data(std::sync::Arc::new(std::sync::Mutex::new(
+            super::Backend::new(kernel.clone(), identity.clone(), "layer-effects", false).unwrap(),
+        )));
+        // The Layer Effects panel's last publication, at the revision it saw.
+        let seen = {
+            let mut b = data.0.lock().unwrap();
+            b.sync().unwrap();
+            b.last_publication = crate::publication::Inputs::read(&b);
+            b.published().unwrap().revision()
+        };
+        // Renaming a layer the panel doesn't show skips its publication.
+        let ack = kernel
+            .call(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    Call::Transact {
+                        label: Some("Rename".into()),
+                        expected_revision: Some(seen),
+                        body: vec![pm_kernel::Command::SetLayerName {
+                            layer_id: "b".into(),
+                            name: "renamed".into(),
+                        }]
+                        .into(),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ack.reply, pm_kernel::Reply::Applied { changed: true, .. }),
+            "{:?}",
+            ack.reply
+        );
+        {
+            let mut b = data.0.lock().unwrap();
+            b.sync().unwrap();
+            assert!(b.published().unwrap().revision() > seen);
+            let now = crate::publication::Inputs::read(&b).unwrap();
+            assert!(
+                b.last_publication.as_ref().unwrap().unchanged(&now, "layer-effects", false),
+                "the rename must be one the panel skips"
+            );
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        data.enqueue(
+            HostRequest {
+                version: 1,
+                realm: identity.realm.clone(),
+                generation: identity.generation,
+                project: identity.project.clone(),
+                request_id: 1,
+                expected_revision: seen,
+                expected_state_revision: None,
+                operation: HostOperation::Edit {
+                    label: "Add Blur".into(),
+                    commands: vec![EditCommand {
+                        command: "effect.add".into(),
+                        args: serde_json::json!({"target": "a", "definition": "blur"}),
+                    }],
+                },
+            },
+            tx,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ack = loop {
+            data.0.lock().unwrap().tick().unwrap();
+            if let Ok(ack) = rx.try_recv() {
+                break ack;
+            }
+            assert!(std::time::Instant::now() < deadline, "the edit timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(ack.accepted, "{:?}", ack.error);
+        let published = kernel.published("synthetic").unwrap();
+        let root = crate::data::wire(&published.snapshot.root().unwrap().to_value());
+        let fx = &root["comps"]["c"]["layers"].as_array().unwrap().iter().find(|l| l["id"] == "a").unwrap()["fx"];
+        assert_eq!(fx.as_array().map(Vec::len), Some(1), "{fx}");
         actor.shutdown();
     }
 

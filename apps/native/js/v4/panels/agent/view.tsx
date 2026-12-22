@@ -402,6 +402,8 @@ const CitationContext = createContext<{
   reveal: (q: Citation) => void;
 } | null>(null);
 const ProseSendContext = createContext<Send | null>(null);
+/** The colour the conversation stands on: a wide table fades into it. */
+const GroundContext = createContext("colors.panel");
 function QuoteSource({
   id,
   text,
@@ -582,7 +584,7 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
 /** A paragraph of styled runs, wrapped natively as one text. */
 function Para({ runs, style }: { runs: Run[]; style?: Style }) {
   const text = runs.map((r) => r.t).join("");
-  const styled = runs.some((r) => r.b || r.i || r.c || r.a);
+  const styled = runs.some((r) => r.b || r.i || r.c || r.a || r.at);
   // Long unbroken tokens (paths, links, JSON) get places to wrap.
   const shown = runs.map((r) => ({
     ...r,
@@ -669,6 +671,19 @@ const Prose = memo(function Prose({
     </div>
   );
 });
+
+/** Space between a table's columns. */
+const CELL_GAP = 14;
+/** What a table's column asks for, from its cells' words: room in proportion
+ * to its longest cell, and never less than its longest word. A character of
+ * reading text is about 7 pt; prose wraps past a comfortable measure. */
+function columnWidth(cells: string[]) {
+  const longest = (parts: string[]) => Math.max(3, ...parts.map((p) => p.length));
+  return {
+    wants: Math.min(longest(cells), 36),
+    least: Math.min(longest(cells.flatMap((c) => c.split(/\s+/))), 18) * 7.5,
+  };
+}
 
 function ProseBlock({
   block: b,
@@ -805,18 +820,29 @@ function ProseBlock({
         </div>
       );
     }
-    case "table":
+    case "table": {
+      const ground = useContext(GroundContext);
+      const rows = [b.headers, ...b.rows];
+      const widths = b.headers.map((_, col) =>
+        columnWidth(rows.map((cells) => cells[col]!.map((r) => r.t).join(""))),
+      );
       return (
         <div
           role="table"
           label="Table"
-          style={{ ...column, overflow: "scroll" }}
+          style={{ ...column, overflowX: "scroll" }}
+          metadata={{ scrollEdge: ground }}
         >
-          {[b.headers, ...b.rows].map((cells, index) => (
+          {rows.map((cells, index) => (
             <div
               key={index}
               role="row"
-              style={{ ...row, alignItems: "start", gap: t("metrics.gap") }}
+              style={{
+                ...row,
+                alignItems: "start",
+                minWidth: widths.reduce((sum, w) => sum + w.least + CELL_GAP, -CELL_GAP),
+                gap: CELL_GAP,
+              }}
             >
               {cells.map((runs, col) => (
                 <div
@@ -824,9 +850,10 @@ function ProseBlock({
                   role={index === 0 ? "columnheader" : "cell"}
                   style={{
                     ...shrink,
-                    flexGrow: 1,
-                    minWidth: t("metrics.value_column"),
-                    padding: t("metrics.gap"),
+                    flexGrow: widths[col]!.wants,
+                    minWidth: widths[col]!.least,
+                    paddingTop: t("metrics.gap"),
+                    paddingBottom: t("metrics.gap"),
                   }}
                 >
                   <Para
@@ -844,6 +871,7 @@ function ProseBlock({
           ))}
         </div>
       );
+    }
     case "rule":
       return <div style={hairline} />;
   }
@@ -1615,6 +1643,14 @@ function Gate({
                 send(local ? { type: "openSettings" } : { type: "connect" })
               }
             />
+            {waiting && n.signInCode && (
+              <UI.PushButton
+                id="agent-connect-enter-code"
+                style={cardControl}
+                label="Enter Code…"
+                onClick={() => send({ type: "enterSignInCode" })}
+              />
+            )}
             {waiting && n.signInPage && (
               <UI.PushButton
                 id="agent-connect-open-page"
@@ -3461,6 +3497,11 @@ function Question({
   const open = status === "open";
   const questions = (Array.isArray(v.questions) ? v.questions : []).map(obj);
   const answers = obj(v.answers);
+  // One question with one answer: pressing an option answers it.
+  const quick = questions.length === 1 && questions[0]!.multiSelect !== true;
+  // Then Answer is only for one typed instead.
+  const typed = !quick || questions[0]!.allowOther !== false;
+  const [sent, setSent] = useState(false);
   const typedKey = (q: string) => `${r.id}:${q}`;
   const answered =
     Object.values(r.chosen).some((a) => a.length > 0) ||
@@ -3471,9 +3512,9 @@ function Question({
       label={`Question from the agent: ${plain(str(questions[0]?.question))}`}
       metadata={{ rowId: r.id }}
       style={{
-        ...card,
+        // Open, its options stand on the panel itself; settled, it is a card.
+        ...(open ? column : { ...card, background: t("colors.fill") }),
         gap: t("metrics.inset"),
-        ...(open ? {} : { background: t("colors.fill") }),
       }}
     >
       {questions.map((q) => {
@@ -3505,7 +3546,7 @@ function Question({
                   <div
                     role="radiogroup"
                     label={plain(str(q.question))}
-                    style={{ ...column, gap: t("metrics.pill_inset") }}
+                    style={{ ...column, gap: t("metrics.gap") }}
                   >
                     {options.map((o) => {
                       const label = str(o.label);
@@ -3518,14 +3559,20 @@ function Question({
                           label={plain(label)}
                           aria-pressed={on}
                           tabIndex={0}
-                          onClick={() =>
-                            send({
-                              type: "chooseAnswer",
-                              step: r.commandId,
-                              question: id,
-                              option: label,
-                            })
-                          }
+                          onClick={() => {
+                            if (sent) return;
+                            if (!quick || !on)
+                              send({
+                                type: "chooseAnswer",
+                                step: r.commandId,
+                                question: id,
+                                option: label,
+                              });
+                            if (!quick) return;
+                            setSent(true);
+                            send({ type: "answer", step: r.commandId, skip: false });
+                          }}
+                          metadata={{ hoverStyle: { background: t("colors.fill_strong") } }}
                           style={{
                             ...target,
                             ...row,
@@ -3536,37 +3583,41 @@ function Question({
                             paddingBottom: t("metrics.gap"),
                             paddingLeft: t("metrics.text_padding"),
                             paddingRight: t("metrics.text_padding"),
-                            borderRadius: t("radius.xs"),
+                            borderRadius: t("metrics.inner_radius"),
                             ...(on
                               ? { background: t("colors.fill_strong") }
-                              : {}),
+                              : quick
+                                ? { background: t("colors.field") }
+                                : {}),
                           }}
                         >
-                          <div
-                            metadata={{
-                              symbol: multiple
-                                ? on
-                                  ? "checkmark.square.fill"
-                                  : "square"
-                                : on
-                                  ? "largecircle.fill.circle"
-                                  : "circle",
-                            }}
-                            style={{
-                              color: t(
-                                on ? "colors.accent_text" : "colors.muted",
-                              ),
-                              symbolSize: t("metrics.symbol_panel"),
-                              flexShrink: 0,
-                            }}
-                          />
+                          {!quick && (
+                            <div
+                              metadata={{
+                                symbol: multiple
+                                  ? on
+                                    ? "checkmark.square.fill"
+                                    : "square"
+                                  : on
+                                    ? "largecircle.fill.circle"
+                                    : "circle",
+                              }}
+                              style={{
+                                color: t(
+                                  on ? "colors.accent_text" : "colors.muted",
+                                ),
+                                symbolSize: t("metrics.symbol_panel"),
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
                           <div style={{ ...column, ...shrink, flexGrow: 1 }}>
                             <Para
                               runs={[{ t: plain(label) }]}
                               style={{
                                 ...reading,
                                 color: t(
-                                  on ? "colors.text" : "colors.secondary",
+                                  on || quick ? "colors.text" : "colors.secondary",
                                 ),
                               }}
                             />
@@ -3663,7 +3714,7 @@ function Question({
           </div>
         );
       })}
-      {open && (
+      {open && (typed || v.transport === "reply") && (
         <div
           style={{
             ...row,
@@ -3681,18 +3732,20 @@ function Question({
               }
             />
           )}
-          <UI.PushButton
-            id={`${r.id}-answer`}
-            style={cardControl}
-            role="default"
-            label="Answer"
-            disabled={!answered}
-            onClick={
-              answered
-                ? () => send({ type: "answer", step: r.commandId, skip: false })
-                : undefined
-            }
-          />
+          {typed && (
+            <UI.PushButton
+              id={`${r.id}-answer`}
+              style={cardControl}
+              role="default"
+              label="Answer"
+              disabled={!answered}
+              onClick={
+                answered
+                  ? () => send({ type: "answer", step: r.commandId, skip: false })
+                  : undefined
+              }
+            />
+          )}
         </div>
       )}
     </div>
@@ -4591,6 +4644,9 @@ function Composer({
             ? { kind: "action", label: "Sign In to Powermove…", value: "providers:" }
             : { kind: "action", label: "Connect a provider…", value: "providers:" },
       );
+      // Its page may show a code instead of coming back to Powermove.
+      if (waiting && n.signInCode)
+        options.push({ kind: "action", label: "Enter Code…", value: "signInCode:" });
       return { options };
     }
     const shown = harnessModel(s, n);
@@ -4694,6 +4750,9 @@ function Composer({
       } else if (kind === "signInPage") {
         setOpenPicker(null);
         send({ type: "openSignInPage" });
+      } else if (kind === "signInCode") {
+        setOpenPicker(null);
+        send({ type: "enterSignInCode" });
       } else if (kind === "provider") {
         if (value === now.settings.provider) return modelMenu(anchor, true);
         awaiting.current = { anchor, provider: value, epoch };
@@ -5839,11 +5898,13 @@ export function AgentView({
     </div>
   );
   return (
-    <ProseSendContext.Provider value={send}>
-      <CitationContext.Provider value={citationContext}>
-        {content}
-      </CitationContext.Provider>
-    </ProseSendContext.Provider>
+    <GroundContext.Provider value={popover ? "colors.floating" : "colors.panel"}>
+      <ProseSendContext.Provider value={send}>
+        <CitationContext.Provider value={citationContext}>
+          {content}
+        </CitationContext.Provider>
+      </ProseSendContext.Provider>
+    </GroundContext.Provider>
   );
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */

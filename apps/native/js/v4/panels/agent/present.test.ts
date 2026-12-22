@@ -277,6 +277,17 @@ test("Markdown tables keep headers, inline emphasis, escaped pipes and missing c
   expect(blocks[0].rows[0]?.[1]).toEqual([{ t: "a|b" }]);
   expect(markdown("not a table | text\nplain text")[0]?.kind).toBe("p");
 });
+test("times in a reply name a moment; frame shapes, clock times and links do not", () => {
+  const times = (text: string) => inline(text).filter((r) => r.at).map((r) => r.href);
+  expect(times("Cut 0:06–0:09, then 1:02:03.5 and `00:00:12:05`.")).toEqual([
+    "timeline:0:06", "timeline:0:09", "timeline:1:02:03.5", "timeline:00:00:12:05",
+  ]);
+  expect(times("Exported 9:16 and 16:10 at 3:20 pm, take 4:75, v1:20a")).toEqual([]);
+  expect(times("[the 0:12 mark](https://example.com/0:12) https://example.com/1:20")).toEqual([]);
+  expect(inline("**at 0:12**").map((r) => [r.t, !!r.b, !!r.at])).toEqual([
+    ["at ", true, false], ["0:12", true, true],
+  ]);
+});
 test("adjacent Markdown links retain distinct destinations", () => {
   expect(
     inline("[One](https://example.com/one)[Two](https://example.com/two)"),

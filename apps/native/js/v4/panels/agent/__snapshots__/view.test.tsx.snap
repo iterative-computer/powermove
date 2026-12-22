@@ -16484,11 +16484,11 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
     9,
     11,
     23,
-    29,
+    28,
+    33,
     35,
-    37,
-    42,
-    59,
+    40,
+    57,
   ],
   "nodes": {
     "0": {
@@ -16507,7 +16507,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "children": [
         2,
         10,
-        41,
+        39,
       ],
       "id": 1,
       "input": null,
@@ -16703,7 +16703,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
     "16": {
       "children": [
         17,
-        36,
+        34,
       ],
       "id": 16,
       "input": null,
@@ -16716,18 +16716,9 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
         },
         "role": "group",
         "style": {
-          "background": {
-            "token": "colors.panel_secondary",
-          },
-          "borderRadius": {
-            "token": "metrics.panel_radius",
-          },
           "display": "flex",
           "flexDirection": "column",
           "gap": {
-            "token": "metrics.inset",
-          },
-          "padding": {
             "token": "metrics.inset",
           },
         },
@@ -16740,7 +16731,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
         18,
         19,
         22,
-        35,
+        33,
       ],
       "id": 17,
       "input": null,
@@ -16872,7 +16863,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
     "22": {
       "children": [
         23,
-        29,
+        28,
       ],
       "id": 22,
       "input": null,
@@ -16885,7 +16876,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "display": "flex",
           "flexDirection": "column",
           "gap": {
-            "token": "metrics.pill_inset",
+            "token": "metrics.gap",
           },
         },
       },
@@ -16895,7 +16886,6 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
     "23": {
       "children": [
         24,
-        25,
       ],
       "id": 23,
       "input": null,
@@ -16912,11 +16902,21 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
         "aria-pressed": false,
         "id": "live:q-q-Yes",
         "label": "Yes",
+        "metadata": {
+          "hoverStyle": {
+            "background": {
+              "token": "colors.fill_strong",
+            },
+          },
+        },
         "role": "button",
         "style": {
           "alignItems": "start",
+          "background": {
+            "token": "colors.field",
+          },
           "borderRadius": {
-            "token": "radius.xs",
+            "token": "metrics.inner_radius",
           },
           "display": "flex",
           "flexDirection": "row",
@@ -16948,34 +16948,11 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "type": "button",
     },
     "24": {
-      "children": [],
-      "id": 24,
-      "input": null,
-      "listeners": {},
-      "parent": 23,
-      "props": {
-        "metadata": {
-          "symbol": "circle",
-        },
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 0,
-          "symbolSize": {
-            "token": "metrics.symbol_panel",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "25": {
       "children": [
-        26,
-        28,
+        25,
+        27,
       ],
-      "id": 25,
+      "id": 24,
       "input": null,
       "listeners": {},
       "parent": 23,
@@ -16991,21 +16968,21 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "26": {
+    "25": {
       "children": [
-        27,
+        26,
       ],
-      "id": 26,
+      "id": 25,
       "input": null,
       "listeners": {},
-      "parent": 25,
+      "parent": 24,
       "props": {
         "metadata": {
           "quoteText": "Yes",
         },
         "style": {
           "color": {
-            "token": "colors.secondary",
+            "token": "colors.text",
           },
           "flexShrink": 1,
           "fontSize": {
@@ -17020,32 +16997,31 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "text",
     },
+    "26": {
+      "children": [],
+      "id": 26,
+      "input": null,
+      "listeners": {},
+      "parent": 25,
+      "props": {},
+      "text": "Yes",
+      "type": "text",
+    },
     "27": {
       "children": [],
       "id": 27,
       "input": null,
       "listeners": {},
-      "parent": 26,
-      "props": {},
-      "text": "Yes",
-      "type": "text",
-    },
-    "28": {
-      "children": [],
-      "id": 28,
-      "input": null,
-      "listeners": {},
-      "parent": 25,
+      "parent": 24,
       "props": {},
       "text": "",
       "type": "text",
     },
-    "29": {
+    "28": {
       "children": [
-        30,
-        31,
+        29,
       ],
-      "id": 29,
+      "id": 28,
       "input": null,
       "listeners": {
         "click": {
@@ -17060,11 +17036,21 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
         "aria-pressed": false,
         "id": "live:q-q-No",
         "label": "No",
+        "metadata": {
+          "hoverStyle": {
+            "background": {
+              "token": "colors.fill_strong",
+            },
+          },
+        },
         "role": "button",
         "style": {
           "alignItems": "start",
+          "background": {
+            "token": "colors.field",
+          },
           "borderRadius": {
-            "token": "radius.xs",
+            "token": "metrics.inner_radius",
           },
           "display": "flex",
           "flexDirection": "row",
@@ -17094,6 +17080,27 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       },
       "text": "",
       "type": "button",
+    },
+    "29": {
+      "children": [
+        30,
+        32,
+      ],
+      "id": 29,
+      "input": null,
+      "listeners": {},
+      "parent": 28,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "flexGrow": 1,
+          "flexShrink": 1,
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "div",
     },
     "3": {
       "children": [
@@ -17153,64 +17160,20 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "type": "button",
     },
     "30": {
-      "children": [],
+      "children": [
+        31,
+      ],
       "id": 30,
       "input": null,
       "listeners": {},
       "parent": 29,
       "props": {
         "metadata": {
-          "symbol": "circle",
-        },
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 0,
-          "symbolSize": {
-            "token": "metrics.symbol_panel",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "31": {
-      "children": [
-        32,
-        34,
-      ],
-      "id": 31,
-      "input": null,
-      "listeners": {},
-      "parent": 29,
-      "props": {
-        "style": {
-          "display": "flex",
-          "flexDirection": "column",
-          "flexGrow": 1,
-          "flexShrink": 1,
-          "overflow": "hidden",
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "32": {
-      "children": [
-        33,
-      ],
-      "id": 32,
-      "input": null,
-      "listeners": {},
-      "parent": 31,
-      "props": {
-        "metadata": {
           "quoteText": "No",
         },
         "style": {
           "color": {
-            "token": "colors.secondary",
+            "token": "colors.text",
           },
           "flexShrink": 1,
           "fontSize": {
@@ -17225,29 +17188,29 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "text",
     },
-    "33": {
+    "31": {
       "children": [],
-      "id": 33,
+      "id": 31,
       "input": null,
       "listeners": {},
-      "parent": 32,
+      "parent": 30,
       "props": {},
       "text": "No",
       "type": "text",
     },
-    "34": {
+    "32": {
       "children": [],
-      "id": 34,
+      "id": 32,
       "input": null,
       "listeners": {},
-      "parent": 31,
+      "parent": 29,
       "props": {},
       "text": "",
       "type": "text",
     },
-    "35": {
+    "33": {
       "children": [],
-      "id": 35,
+      "id": 33,
       "input": {
         "composing": false,
         "composition": null,
@@ -17317,12 +17280,12 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "input",
     },
-    "36": {
+    "34": {
       "children": [
+        35,
         37,
-        39,
       ],
-      "id": 36,
+      "id": 34,
       "input": null,
       "listeners": {},
       "parent": 16,
@@ -17340,11 +17303,11 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "37": {
+    "35": {
       "children": [
-        38,
+        36,
       ],
-      "id": 37,
+      "id": 35,
       "input": null,
       "listeners": {
         "click": {
@@ -17354,7 +17317,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "preventDefault": false,
         },
       },
-      "parent": 36,
+      "parent": 34,
       "props": {
         "data-pm-component": "push-button",
         "id": "live:q-skip",
@@ -17388,24 +17351,24 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "38": {
+    "36": {
       "children": [],
-      "id": 38,
+      "id": 36,
       "input": null,
       "listeners": {},
-      "parent": 37,
+      "parent": 35,
       "props": {},
       "text": "Skip",
       "type": "text",
     },
-    "39": {
+    "37": {
       "children": [
-        40,
+        38,
       ],
-      "id": 39,
+      "id": 37,
       "input": null,
       "listeners": {},
-      "parent": 36,
+      "parent": 34,
       "props": {
         "data-pm-component": "push-button",
         "disabled": true,
@@ -17440,50 +17403,22 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "4": {
-      "children": [
-        5,
-      ],
-      "id": 4,
-      "input": null,
-      "listeners": {},
-      "parent": 3,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.text",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "40": {
+    "38": {
       "children": [],
-      "id": 40,
+      "id": 38,
       "input": null,
       "listeners": {},
-      "parent": 39,
+      "parent": 37,
       "props": {},
       "text": "Answer",
       "type": "text",
     },
-    "41": {
+    "39": {
       "children": [
-        42,
-        43,
+        40,
+        41,
       ],
-      "id": 41,
+      "id": 39,
       "input": null,
       "listeners": {
         "dragleave": {
@@ -17548,9 +17483,37 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "42": {
+    "4": {
+      "children": [
+        5,
+      ],
+      "id": 4,
+      "input": null,
+      "listeners": {},
+      "parent": 3,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "40": {
       "children": [],
-      "id": 42,
+      "id": 40,
       "input": {
         "composing": false,
         "composition": null,
@@ -17582,7 +17545,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "preventDefault": false,
         },
       },
-      "parent": 41,
+      "parent": 39,
       "props": {
         "control": "text",
         "data-pm-component": "text-field",
@@ -17628,19 +17591,19 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "textarea",
     },
-    "43": {
+    "41": {
       "children": [
-        44,
-        45,
-        55,
+        42,
+        43,
+        53,
+        57,
+        58,
         59,
-        60,
-        61,
       ],
-      "id": 43,
+      "id": 41,
       "input": null,
       "listeners": {},
-      "parent": 41,
+      "parent": 39,
       "props": {
         "id": "agent-options",
         "style": {
@@ -17670,9 +17633,9 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "44": {
+    "42": {
       "children": [],
-      "id": 44,
+      "id": 42,
       "input": null,
       "listeners": {
         "click": {
@@ -17691,7 +17654,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "preventDefault": true,
         },
       },
-      "parent": 43,
+      "parent": 41,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -17744,15 +17707,15 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "45": {
+    "43": {
       "children": [
-        46,
-        51,
+        44,
+        49,
       ],
-      "id": 45,
+      "id": 43,
       "input": null,
       "listeners": {},
-      "parent": 43,
+      "parent": 41,
       "props": {
         "id": "agent-chooser",
         "metadata": {
@@ -17769,13 +17732,13 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "46": {
+    "44": {
       "children": [
-        47,
+        45,
+        46,
         48,
-        50,
       ],
-      "id": 46,
+      "id": 44,
       "input": null,
       "listeners": {
         "click": {
@@ -17794,7 +17757,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "preventDefault": true,
         },
       },
-      "parent": 45,
+      "parent": 43,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -17843,12 +17806,12 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "47": {
+    "45": {
       "children": [],
-      "id": 47,
+      "id": 45,
       "input": null,
       "listeners": {},
-      "parent": 46,
+      "parent": 44,
       "props": {
         "metadata": {
           "symbol": "provider.chatgpt",
@@ -17875,14 +17838,14 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "48": {
+    "46": {
       "children": [
-        49,
+        47,
       ],
-      "id": 48,
+      "id": 46,
       "input": null,
       "listeners": {},
-      "parent": 46,
+      "parent": 44,
       "props": {
         "style": {
           "color": {
@@ -17900,32 +17863,22 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "text",
     },
-    "49": {
+    "47": {
       "children": [],
-      "id": 49,
+      "id": 47,
       "input": null,
       "listeners": {},
-      "parent": 48,
+      "parent": 46,
       "props": {},
       "text": "GPT-6.1",
       "type": "text",
     },
-    "5": {
+    "48": {
       "children": [],
-      "id": 5,
+      "id": 48,
       "input": null,
       "listeners": {},
-      "parent": 4,
-      "props": {},
-      "text": "New thread",
-      "type": "text",
-    },
-    "50": {
-      "children": [],
-      "id": 50,
-      "input": null,
-      "listeners": {},
-      "parent": 46,
+      "parent": 44,
       "props": {
         "metadata": {
           "pill": "reveal",
@@ -17954,12 +17907,12 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "51": {
+    "49": {
       "children": [
+        50,
         52,
-        54,
       ],
-      "id": 51,
+      "id": 49,
       "input": null,
       "listeners": {
         "click": {
@@ -17978,7 +17931,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "preventDefault": true,
         },
       },
-      "parent": 45,
+      "parent": 43,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -18027,14 +17980,24 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "52": {
-      "children": [
-        53,
-      ],
-      "id": 52,
+    "5": {
+      "children": [],
+      "id": 5,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 4,
+      "props": {},
+      "text": "New thread",
+      "type": "text",
+    },
+    "50": {
+      "children": [
+        51,
+      ],
+      "id": 50,
+      "input": null,
+      "listeners": {},
+      "parent": 49,
       "props": {
         "style": {
           "color": {
@@ -18052,22 +18015,22 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "text",
     },
-    "53": {
+    "51": {
       "children": [],
-      "id": 53,
+      "id": 51,
       "input": null,
       "listeners": {},
-      "parent": 52,
+      "parent": 50,
       "props": {},
       "text": "High",
       "type": "text",
     },
-    "54": {
+    "52": {
       "children": [],
-      "id": 54,
+      "id": 52,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 49,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -18095,12 +18058,12 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "55": {
+    "53": {
       "children": [
+        54,
         56,
-        58,
       ],
-      "id": 55,
+      "id": 53,
       "input": null,
       "listeners": {
         "click": {
@@ -18119,7 +18082,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "preventDefault": true,
         },
       },
-      "parent": 43,
+      "parent": 41,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -18168,14 +18131,14 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "56": {
+    "54": {
       "children": [
-        57,
+        55,
       ],
-      "id": 56,
+      "id": 54,
       "input": null,
       "listeners": {},
-      "parent": 55,
+      "parent": 53,
       "props": {
         "style": {
           "color": {
@@ -18193,22 +18156,22 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "text",
     },
-    "57": {
+    "55": {
       "children": [],
-      "id": 57,
+      "id": 55,
       "input": null,
       "listeners": {},
-      "parent": 56,
+      "parent": 54,
       "props": {},
       "text": "Composition only",
       "type": "text",
     },
-    "58": {
+    "56": {
       "children": [],
-      "id": 58,
+      "id": 56,
       "input": null,
       "listeners": {},
-      "parent": 55,
+      "parent": 53,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -18236,9 +18199,9 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "59": {
+    "57": {
       "children": [],
-      "id": 59,
+      "id": 57,
       "input": null,
       "listeners": {
         "click": {
@@ -18257,7 +18220,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "preventDefault": true,
         },
       },
-      "parent": 43,
+      "parent": 41,
       "props": {
         "aria-pressed": false,
         "id": "agent-comment",
@@ -18306,35 +18269,12 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "6": {
+    "58": {
       "children": [],
-      "id": 6,
+      "id": 58,
       "input": null,
       "listeners": {},
-      "parent": 3,
-      "props": {
-        "metadata": {
-          "symbol": "chevron.up.chevron.down",
-        },
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 0,
-          "symbolSize": {
-            "token": "metrics.symbol_inline",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "60": {
-      "children": [],
-      "id": 60,
-      "input": null,
-      "listeners": {},
-      "parent": 43,
+      "parent": 41,
       "props": {
         "style": {
           "flexGrow": 1,
@@ -18346,11 +18286,11 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "61": {
+    "59": {
       "children": [
-        62,
+        60,
       ],
-      "id": 61,
+      "id": 59,
       "input": null,
       "listeners": {
         "click": {
@@ -18360,7 +18300,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "preventDefault": false,
         },
       },
-      "parent": 43,
+      "parent": 41,
       "props": {
         "disabled": true,
         "id": "agent-send",
@@ -18394,12 +18334,35 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "62": {
+    "6": {
       "children": [],
-      "id": 62,
+      "id": 6,
       "input": null,
       "listeners": {},
-      "parent": 61,
+      "parent": 3,
+      "props": {
+        "metadata": {
+          "symbol": "chevron.up.chevron.down",
+        },
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "60": {
+      "children": [],
+      "id": 60,
+      "input": null,
+      "listeners": {},
+      "parent": 59,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -18636,10 +18599,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
     "setProps",
     "setListeners",
     "setProps",
-    "create",
     "setProps",
-    "setProps",
-    "insertBefore",
     "create",
     "setProps",
     "create",
@@ -18661,10 +18621,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
     "setProps",
     "setListeners",
     "setProps",
-    "create",
     "setProps",
-    "setProps",
-    "insertBefore",
     "create",
     "setProps",
     "create",

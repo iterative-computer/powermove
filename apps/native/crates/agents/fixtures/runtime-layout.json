@@ -530,14 +530,14 @@
       ]
     },
     {
-      "package": "@anthropic-ai/claude-code-darwin-arm64@2.1.334",
-      "integrity": "sha512-azMyWQtTR4f3I5rdlTHXu++Uj/4R0uW6hyZO/S1gD/b2EmTJAOb42wg9kD0ForO8kJJ7quGueTYv9s+sIDGUNw==",
+      "package": "@anthropic-ai/claude-code-darwin-arm64@2.1.354",
+      "integrity": "sha512-ssJKq5FuFMEhszkBsV61YFcT0slAqs6cpok9pzAVDIyW4V1lEFy+nnPfIxhXETD2DwMPHw7SexmAIRKNro++yQ==",
       "entries": [
         {
           "name": "package/claude",
           "kind": "0",
           "mode": "0o755",
-          "size": 401383040
+          "size": 339628400
         },
         {
           "name": "package/package.json",
@@ -560,14 +560,14 @@
       ]
     },
     {
-      "package": "@anthropic-ai/claude-code-darwin-x64@2.1.334",
-      "integrity": "sha512-qTPUABFnIlOutg+ZBZV7efU9CRpYxfj27aLEn/lkC7SGTZOexHZ9U6tM2MsYg2QveWo3HO4ubXtTQTdfUaqsuw==",
+      "package": "@anthropic-ai/claude-code-darwin-x64@2.1.354",
+      "integrity": "sha512-TTAWcs9aGo/vL7mjM75ELcvUOLmTyKEyKbjQmjtr54JV+WjKPGyJc7OqA379L3xiUmXVJIRaz4+/n4sTfeTqyQ==",
       "entries": [
         {
           "name": "package/claude",
           "kind": "0",
           "mode": "0o755",
-          "size": 415468368
+          "size": 318132368
         },
         {
           "name": "package/package.json",

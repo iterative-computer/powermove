@@ -152,6 +152,8 @@ export interface NativeFacts {
   signedOut?: boolean;
   /** A sign-in waits on the browser and its page can be opened again. */
   signInPage?: boolean;
+  /** That sign-in takes the code its page may show. */
+  signInCode?: boolean;
   /** Why the last sign-in (or its runtime's download) stopped. */
   signInFailure?: string | null;
   /** The provider is currently discovering its models. */
@@ -256,6 +258,7 @@ export type Action =
         | "undoResult"
         | "connect"
         | "openSignInPage"
+        | "enterSignInCode"
         | "cancelSignIn";
     }
   /** Sign In Again: the provider's sign-in even while it reports the old one. */
