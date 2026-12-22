@@ -108,9 +108,7 @@ impl StudioResourceCache {
                 inner.resources.remove(pos);
             }
             inner.resources.push((stamp, resource));
-            while inner.resources.len() > 32 {
-                inner.resources.remove(0);
-            }
+            trim_oldest(&mut inner.resources, 32, |((_, bytes, _), _)| *bytes as usize);
         }
     }
     fn retain_warmed(&self, meshes: Vec<Arc<Mesh>>, images: Vec<Arc<Vec<u8>>>) {
@@ -120,19 +118,44 @@ impl StudioResourceCache {
                     inner.meshes.push(mesh);
                 }
             }
-            while inner.meshes.len() > 512 {
-                inner.meshes.remove(0);
-            }
+            trim_oldest(&mut inner.meshes, 512, |mesh| mesh_bytes(mesh));
             for img in images {
                 if !inner.images.iter().any(|i| Arc::ptr_eq(i, &img)) {
                     inner.images.push(img);
                 }
             }
-            while inner.images.len() > 256 {
-                inner.images.remove(0);
-            }
+            trim_oldest(&mut inner.images, 256, |image| image.len());
         }
     }
+}
+
+/// Most bytes each list of a [`StudioResourceCache`] keeps alive.
+const SHARED_CACHE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Drop the oldest entries over `count` or [`SHARED_CACHE_BYTES`]. The newest
+/// always stays, so one large model is not read again for every edit.
+fn trim_oldest<T>(entries: &mut Vec<T>, count: usize, bytes: impl Fn(&T) -> usize) {
+    let mut kept = 0;
+    let first = entries
+        .iter()
+        .rev()
+        .take(count)
+        .position(|entry| {
+            let before = kept;
+            kept += bytes(entry);
+            before > 0 && kept > SHARED_CACHE_BYTES
+        })
+        .unwrap_or(entries.len().min(count));
+    entries.drain(..entries.len() - first);
+}
+
+fn mesh_bytes(mesh: &Mesh) -> usize {
+    std::mem::size_of_val(&*mesh.positions)
+        + std::mem::size_of_val(&*mesh.normals)
+        + std::mem::size_of_val(&*mesh.uvs)
+        + std::mem::size_of_val(&*mesh.indices)
+        + std::mem::size_of_val(&*mesh.colors)
+        + std::mem::size_of_val(&*mesh.triangle_materials)
 }
 
 /// Keep the last four environment maps, within 32 MB.
@@ -2158,6 +2181,30 @@ mod immutable_mesh_cache_tests {
         let retired = Arc::downgrade(&parts[0].geometry);
         drop(parts);
         assert!(retired.upgrade().is_none(), "aliases must release retired source data");
+    }
+
+    #[test]
+    fn shared_models_are_held_within_a_byte_budget() {
+        let cache = StudioResourceCache::default();
+        let model = Arc::new(pm_scene3d::render::Resource::new(pm_scene3d::import::Model::Obj(
+            pm_geom3d::obj::parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3").unwrap(),
+        )));
+        let stamp = |i: u32, bytes| (std::path::PathBuf::from(format!("{i}.glb")), bytes, None);
+        const LARGE: u64 = 200 * 1024 * 1024;
+        for i in 0..32 {
+            cache.put_resource(stamp(i, LARGE), model.clone());
+        }
+        let held = |cache: &StudioResourceCache| -> u64 {
+            cache.inner.lock().unwrap().resources.iter().map(|((_, bytes, _), _)| bytes).sum()
+        };
+        assert!(held(&cache) <= SHARED_CACHE_BYTES as u64, "{} bytes held", held(&cache));
+        assert!(cache.get_resource(&stamp(31, LARGE)).is_some());
+        assert!(cache.get_resource(&stamp(30, LARGE)).is_some());
+        // A model over the budget on its own is still kept while it is in use.
+        let huge = stamp(99, SHARED_CACHE_BYTES as u64 + 1);
+        cache.put_resource(huge.clone(), model);
+        assert!(cache.get_resource(&huge).is_some());
+        assert_eq!(cache.inner.lock().unwrap().resources.len(), 1);
     }
 
     #[test]
