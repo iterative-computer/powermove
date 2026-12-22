@@ -447,7 +447,11 @@ pub(crate) fn matches_record(entry: &MediaEntry, record: &Value) -> bool {
 
 /// An omitted duplicate version is reconstructed only from matching embedded
 /// bytes. File paths and saved string IDs alone do not certify a match.
-pub(crate) fn hydrate_embedded(root: &Node, media: &mut MediaTable) {
+pub(crate) fn hydrate_embedded(
+    root: &Node,
+    media: &mut MediaTable,
+    saved: Option<&std::sync::Arc<crate::project_io::FileVersion>>,
+) {
     let Some(manifest) = root.get(FIELD).map(Node::to_value) else {
         return;
     };
@@ -457,45 +461,47 @@ pub(crate) fn hydrate_embedded(root: &Node, media: &mut MediaTable) {
     let Some(originals) = manifest.get("originals").and_then(Value::as_object) else {
         return;
     };
-    for (id, record) in originals.iter() {
-        let Some(id) = id.as_str() else { continue };
+    // A save omits the duplicate version of an active asset. Refresh that
+    // alias from the newly written range even if the old container still
+    // has matching bytes, or retarget would restore the stale file handle.
+    for (asset, value) in root
+        .get("assets")
+        .and_then(object)
+        .into_iter()
+        .flat_map(|m| m.iter())
+    {
+        let Some(asset) = asset.as_str() else {
+            continue;
+        };
+        let selected = value
+            .get("originalVersion")
+            .and_then(crate::model::str_of)
+            .or_else(|| {
+                let baseline = manifest.get("baselines")?.get(asset)?;
+                baseline
+                    .get("descriptor")?
+                    .identical(&descriptor(&value.to_value()))
+                    .then(|| baseline.get("original")?.as_str())
+                    .flatten()
+            });
+        let Some(id) = selected else { continue };
+        let Some(record) = originals.get(id) else {
+            continue;
+        };
         if validate_record(id, record).is_err() {
             continue;
         }
-        if media.get(id).is_some_and(|entry| {
-            matches!(entry.source, MediaSource::Embedded { .. }) && matches_record(entry, record)
-        }) {
-            continue;
-        }
-        let found = root
-            .get("assets")
-            .and_then(object)
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .find_map(|(asset, value)| {
-                let asset = asset.as_str()?;
-                let selected = value.get("originalVersion").and_then(crate::model::str_of)
-                    == Some(id)
-                    || manifest
-                        .get("baselines")
-                        .and_then(|b| b.get(asset))
-                        .is_some_and(|b| {
-                            b.get("original").and_then(Value::as_str) == Some(id)
-                                && b.get("descriptor")
-                                    .is_some_and(|d| d.identical(&descriptor(&value.to_value())))
-                        });
-                if !selected {
-                    return None;
-                }
-                media
-                    .get(asset)
-                    .filter(|entry| {
-                        matches!(entry.source, MediaSource::Embedded { .. })
-                            && matches_record(entry, record)
-                    })
-                    .cloned()
-            });
-        if let Some(mut entry) = found {
+        if let Some(mut entry) = media
+            .get(asset)
+            .filter(|entry| {
+                // An edit or Undo during a save may still select another
+                // container. Only refresh aliases from this save's receipt.
+                matches!(&entry.source, MediaSource::Embedded { file, .. }
+                    if saved.is_none_or(|v| std::sync::Arc::ptr_eq(file, v)))
+                    && matches_record(entry, record)
+            })
+            .cloned()
+        {
             entry.id = id.into();
             media.insert(entry);
         }
@@ -508,7 +514,7 @@ pub(crate) fn hydrate_archive(
     media: &mut MediaTable,
     archive: &crate::media_archive::Archive,
 ) {
-    hydrate_embedded(root, media);
+    hydrate_embedded(root, media, None);
     let Some(manifest) = root.get(FIELD).map(Node::to_value) else {
         return;
     };

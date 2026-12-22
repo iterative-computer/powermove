@@ -4750,6 +4750,69 @@ fn quoted_blocks_are_placed_once_for_the_whole_tree() {
     assert!(other.quotes.block(2).is_none());
 }
 
+/// A time in a reply is pressed as a link is: the playhead is sent there,
+/// and words around it stay words to select.
+#[gpui::test]
+fn a_time_in_a_reply_sends_the_playhead_there(cx: &mut TestAppContext) {
+    let rig = rig("agent", 1);
+    let mut publication = publication(&rig);
+    let mut ops = node_ops(
+        1,
+        0,
+        "div",
+        json!({"id":"quote-source-reply","metadata":{"quoteSource":"thread:reply"}}),
+        &["select"],
+    );
+    ops.extend(node_ops(
+        2,
+        1,
+        "div",
+        json!({"id":"said","style":{"width":400},"metadata":{"quoteText":"0:12 is the cut",
+            "runs":[{"t":"0:12","at":true,"href":"timeline:0:12"},{"t":" is the cut"}]}}),
+        &[],
+    ));
+    // Another message beside it: a press belongs to the one it began on.
+    ops.extend(node_ops(
+        3,
+        0,
+        "div",
+        json!({"id":"quote-source-asked","metadata":{"quoteSource":"thread:asked"}}),
+        &["select"],
+    ));
+    ops.extend(node_ops(
+        4,
+        3,
+        "div",
+        json!({"metadata":{"quoteText":"Which cut?","runs":[{"t":"Which cut?","b":true}]}}),
+        &[],
+    ));
+    let mut surface = Surface::default();
+    surface.apply(Commit { base_revision: 0, ops }).unwrap();
+    publication.surface = Arc::new(surface);
+    cx.executor().allow_parking();
+    let runtime = rig.runtime.clone();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        SurfaceView::new(runtime, publication, tokens(), Default::default(), window, cx)
+    });
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let seen = sent.clone();
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, go: &crate::v4_view::GoTo, _| {
+            seen.borrow_mut().push(go.0.clone());
+        })
+    });
+    cx.simulate_resize(size(px(500.), px(300.)));
+    cx.run_until_parked();
+    let said = bounds(cx, "said");
+    let y = said.origin.y + said.size.height / 2.;
+    cx.simulate_click(point(said.origin.x + px(60.), y), Default::default());
+    cx.run_until_parked();
+    assert!(sent.borrow().is_empty(), "the words beside it");
+    cx.simulate_click(point(said.origin.x + px(8.), y), Default::default());
+    cx.run_until_parked();
+    assert_eq!(*sent.borrow(), ["0:12"]);
+}
+
 /// Each block used to walk the whole message on every redraw. Exercise
 /// real frames and leave a wide margin for slower debug builds.
 #[gpui::test]
