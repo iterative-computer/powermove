@@ -352,6 +352,39 @@ fn authored_effect_controls_mount_and_follow_kernel_selection() {
     );
     assert!(panels.take_errors().is_empty());
 }
+/// Another layer's rows wait until their fields are bound, its effects do
+/// not: Properties shows both in one commit, never a mix of two layers, and
+/// builds one tree per selection.
+#[test]
+fn a_selection_changes_properties_in_one_commit() {
+    let actor = actor();
+    let project = pm_model::json::parse(r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[
+        {"id":"a","type":"shape","name":"Headline","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]}},"d":{"w":100,"h":100},"fx":[]},
+        {"id":"b","type":"text","name":"Caption","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":50,"kf":[]}},"d":{"text":"Hello","size":40},"fx":[{"id":"f","type":"gblur","on":true,"p":{}}]}]}"##).unwrap();
+    actor.handle().open("two", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let select = |id: &str| {
+        let call = SelectionCall::Layers { ids: vec![id.into()], add: false };
+        actor.handle().call("two", Request::new(Caller::native(), call)).wait().unwrap().unwrap();
+    };
+    select("a");
+    let mut panels = Builtins::new(actor.handle(), "two", || {}).unwrap();
+    finish(panels.mount("inspector").unwrap());
+    let mut shown = publication(&panels, |p| p.panel == "inspector");
+    for (id, name, others, blurred) in [("b", "Caption", "Headline", true), ("a", "Headline", "Caption", false)] {
+        select(id);
+        for (_, ticket) in panels.publish() {
+            finish(ticket.unwrap());
+        }
+        let next = publication(&panels, |p| p.panel == "inspector");
+        let texts: Vec<_> = next.surface.nodes().values().map(|n| n.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains(name)), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains(others)), "{texts:?}");
+        assert_eq!(texts.contains(&"Gaussian Blur"), blurred, "{texts:?}");
+        assert_eq!(next.surface.revision(), shown.surface.revision() + 1, "one commit for {id}");
+        shown = next;
+    }
+    assert!(panels.take_errors().is_empty());
+}
 #[test]
 fn effects_mounts_in_a_separate_v4_isolate() {
     let actor = actor();
