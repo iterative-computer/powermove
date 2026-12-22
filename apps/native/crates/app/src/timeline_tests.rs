@@ -2353,7 +2353,12 @@ fn a_marquee_dragged_past_the_panel_selects_the_rows_it_covers_off_screen(cx: &m
     assert_eq!(selected.layers().len(), 61, "{selected:?}");
     assert!(selected.contains("l60"), "{selected:?}");
     assert!(!selected.contains("l61"), "{selected:?}");
-    assert!(selected.keys().is_empty(), "{selected:?}");
+    // A box across keyed rows takes the keys it covers: the rows' own, on
+    // screen and off, and no others.
+    let keys: std::collections::BTreeSet<String> =
+        selected.keys().iter().map(|k| k.to_string()).collect();
+    let covered: std::collections::BTreeSet<String> = (0..=60).map(|i| format!("k{i}")).collect();
+    assert_eq!(keys, covered);
 }
 /// PM-310: a wheel step through the rows moves the strips and the outline
 /// as they were drawn (their scroll layers), with no render of the panel;
@@ -2488,9 +2493,12 @@ fn a_sideways_wheel_step_moves_the_tracks_and_ruler_without_rendering_the_panel(
     let (x, _) = s.surface.read_with(&s.vcx, |t, _| t.skimmer_mark()).unwrap();
     let skims = s.recorder.skims.borrow().len();
     let rendered = renders(&s);
+    // The skimmer stands on frames: a step of one and a half moves it at any
+    // zoom.
+    let step = pps / 30. * 1.5;
     s.vcx.simulate_event(ScrollWheelEvent {
         position: over,
-        delta: ScrollDelta::Pixels(point(px(-120.), px(0.))),
+        delta: ScrollDelta::Pixels(point(px(-step as f32), px(0.))),
         ..Default::default()
     });
     s.vcx.run_until_parked();
@@ -3089,26 +3097,35 @@ fn double_clicking_a_name_renames_through_the_kernel_and_escape_cancels(cx: &mut
     let edit = |s: &mut Stage, cx: &mut TestAppContext, value: serde_json::Value| {
         let row = s
             .view
-            .read_with(&s.vcx, |v, _| v.id_of_text("Layer 0"))
+            .read_with(&s.vcx, |v, _| v.semantic_id_starting("timeline:name:"))
             .unwrap();
         s.view.update(&mut s.vcx, |v, cx| {
-            v.send(row, "doubleclick", Default::default(), cx);
+            v.review_send(&row, "doubleclick", cx);
         });
-        s.idle(cx);
-        s.idle(cx);
-        let field = s
-            .view
-            .read_with(&s.vcx, |v, _| v.cancellable_field())
-            .expect("name field");
+        // The panel answers from its own thread: the field is there when its
+        // next picture is.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let field = loop {
+            s.idle(cx);
+            if let Some(field) = s.view.read_with(&s.vcx, |v, _| v.cancellable_field()) {
+                break field;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no name field for {value}: {:?}",
+                s.view.read_with(&s.vcx, |v, _| v.error.clone())
+            );
+        };
         s.view
             .update(&mut s.vcx, |v, cx| v.change(field, value, cx));
-        s.idle(cx);
-        s.idle(cx);
-        assert!(
-            s.view
-                .read_with(&s.vcx, |v, _| v.cancellable_field())
-                .is_none()
-        );
+        while s
+            .view
+            .read_with(&s.vcx, |v, _| v.cancellable_field())
+            .is_some()
+        {
+            assert!(std::time::Instant::now() < deadline, "the name field stays");
+            s.idle(cx);
+        }
     };
     edit(&mut s, cx, serde_json::json!(""));
     assert_eq!(name(&s), "Layer 0");

@@ -58,14 +58,15 @@ window still shows. A windowless host uses slot 0.
   `thread_read` adds a live run's trace (`activity`, last 20,000 units) and open
   questions from the window's Agent panel (`Builtins::agent_thread_live`).
 
-Of the 68 tools, 52 have bodies in the app. The other 16 refuse with
-`not_available_in_this_build` and a reason. `mcp_transport.rs` holds this table to
+The tools below refuse with `not_available_in_this_build` and a reason; every
+other tool has a body in the app. `list_commands` answers without a window too,
+with the commands a script can run. `mcp_transport.rs` holds this table to
 the running binary in both directions.
 
 <!-- refused-tools -->
 | Tools | What is missing |
 |---|---|
-| `capture_panel`, `computer_use_panel`, `get_panel_state`, `get_workspace_state`, `interact_panel`, `list_commands`, `open_panel`, `run_command`, `set_panel_layout` | A window: only the headless `--powermove-mcp` host refuses these. The running app answers them on its main thread (`app/src/panel_bridge.rs`). |
+| `capture_panel`, `computer_use_panel`, `get_panel_state`, `get_workspace_state`, `interact_panel`, `open_panel`, `run_command`, `set_panel_layout` | A window: only the headless `--powermove-mcp` host refuses these. The running app answers them on its main thread (`app/src/panel_bridge.rs`). |
 | `store_install`, `store_library`, `store_publish`, `store_publish_prepare`, `store_uninstall`, `store_update` | Install and update: the Store serves no release signature yet (`GET /v1/store/releases/<id>/signature`, [store-host.md](store-host.md)), and public hashes come over the same channel as the bytes, so nothing can be verified. Library, uninstall and publish: main's provenance, update checks and publish confirmation aren't ported. |
 | `thread_launch`, `thread_send`, `thread_cancel` | A window: only the headless host refuses these. The app runs them on the window's Agent panel (`Builtins::agent_thread_control`). |
 | `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_send`, `task_cancel`, `thread_watch`, `thread_unwatch`, `publish_visual_reply` | A window: only the headless host refuses these. The app runs them for the calling provider run (`--agent-run`) on its window's Agent panel (`builtins/src/agent_tasks.rs`). |
