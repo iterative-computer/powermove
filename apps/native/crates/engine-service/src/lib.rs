@@ -4582,6 +4582,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     scale: v.quality.scale(&r.auto, Moment::Playing),
                     ..FrameSpec::exact(Ticks::ZERO, v.config.output)
                 };
+                engine.playing_frame = frame;
                 let depth = engine.frames_ahead(&spec);
                 // The times shown at the coming refreshes.
                 let mut coming = Vec::with_capacity(depth + 1);
@@ -5613,7 +5614,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 let next = runtime
                     .values()
                     .filter_map(|r| {
-                        if r.transport.clock.is_playing() && flights.len() < 3 {
+                        if r.transport.clock.is_playing() && flights.len() < MOST_FLIGHTS {
                             Some((r.next - r.ahead * r.interval - now).max(0.0001))
                         } else if r.transport.running() && !r.transport.clock.is_playing() {
                             Some(0.001) // waiting for the first audio epoch

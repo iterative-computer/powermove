@@ -30,8 +30,10 @@ pub struct Scene {
 /// The viewer's rendered-frame cache (RGBA16F surfaces).
 const FRAME_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
-/// While playing: the frame on screen and the finished ones ahead of it.
-const PLAYING_OUTPUT_FRAMES: u64 = 4;
+/// Playing frames wait finished for this long, beside the one on screen: what
+/// a frame dearer than its time (a scene cut in, a still decoded) may take
+/// before one is dropped.
+const PLAYING_AHEAD_SECONDS: f64 = 0.15;
 fn focus_group_key(group: Option<&str>) -> u64 {
     let Some(group) = group else {
         return 0;
@@ -627,6 +629,8 @@ pub struct Engine {
     draws: u64,
     /// When the queue's last drawn frame left the GPU (seconds, bits).
     gpu_free: Arc<std::sync::atomic::AtomicU64>,
+    /// How long a playing frame shows (seconds).
+    pub(crate) playing_frame: f64,
     pipeline: metal::RenderPipelineState,
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
@@ -1646,6 +1650,7 @@ impl Engine {
             present_queue: metal.new_command_queue(),
             drawn: metal.new_event(),
             draws: 0,
+            playing_frame: 1. / 30.,
             // The producer's actual queue: `drawn` is signalled on it after
             // each frame, so presents need no CPU completion wait (N8).
             queue: unsafe {
@@ -3099,7 +3104,8 @@ impl Engine {
         // not a long cache of frames it has already passed. Returning those
         // bytes lets the same grant retain the live video working set.
         let most = if playing {
-            PLAYING_OUTPUT_FRAMES
+            let ahead = (PLAYING_AHEAD_SECONDS / self.playing_frame).ceil() as u64;
+            (ahead + 1).clamp(3, CACHED_OUTPUT_FRAMES)
         } else {
             CACHED_OUTPUT_FRAMES
         };
@@ -4995,7 +5001,7 @@ mod paused_media_tests {
                 output,
             )
         };
-        assert_eq!(engine.frames_ahead(&at(0, 1.)), 3);
+        assert_eq!(engine.frames_ahead(&at(0, 1.)), 5);
         let ahead = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
@@ -5045,7 +5051,7 @@ mod paused_media_tests {
             !hit(&mut engine, &scene, at(4, 1.)).0,
             "an edit draws it again"
         );
-        assert!(engine.cache.len() <= 4 && engine.pool.len() <= POOL_BOUND);
+        assert!(engine.cache.len() <= 6 && engine.pool.len() <= POOL_BOUND);
     }
     /// A paused frame shows a large clip drawn small exactly as an export
     /// (a capture) draws it: the source read through the export's path, not
