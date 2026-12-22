@@ -3368,6 +3368,9 @@ impl Editor {
         let resized = std::mem::take(&mut self.resize_live);
         self.resize_geometry = None;
         if let Gesture::Resize(d, _, original) = &g {
+            // Lit again by the next move over it: a pointer already gone
+            // reports no leaving.
+            self.split_hover = None;
             if resized && self.layout != *original {
                 if !d.horizontal {
                     let draft = self.layout.clone();
@@ -7018,6 +7021,12 @@ impl Editor {
                 })
                 // The glow follows the pointer along the gap.
                 .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                    // Something dragged across the gap (media on its way to
+                    // another panel) is not a hand on the splitter, and no
+                    // leaving is reported for it.
+                    if e.pressed_button.is_some() {
+                        return;
+                    }
                     let along = if hover_divider.horizontal {
                         f32::from(e.position.x) - hover_divider.rect.x
                     } else {
@@ -10693,7 +10702,17 @@ mod tests {
             CursorStyle::ResizeLeftRight
         };
         assert_eq!(cx.cursor_style(), wanted, "while dragging");
+        let lit = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |v, _| v.split_hover.is_some());
+        assert!(lit(cx), "the glow follows the drag");
         cx.simulate_mouse_up(point(px(away.0), px(away.1)), MouseButton::Left, none);
+        assert!(!lit(cx), "the glow goes with the drag");
+        // Something carried across the gap does not light it.
+        let d = view.read_with(cx, |v, _| v.geometry.dividers[0].clone());
+        let (x, y) = (d.rect.x + d.rect.w / 2., d.rect.y + d.rect.h / 2.);
+        cx.simulate_mouse_move(point(px(x), px(y)), MouseButton::Left, none);
+        assert!(!lit(cx), "a drag across the gap");
+        cx.simulate_mouse_move(point(px(x), px(y)), None, none);
+        assert!(lit(cx), "the pointer over the gap");
     }
 
     #[gpui::test]

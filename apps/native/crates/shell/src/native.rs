@@ -12270,6 +12270,7 @@ impl Host {
             let mut p = self.fields.borrow_mut();
             p.model.choices = field_choices();
             p.model.grouped = false;
+            p.spans = false;
             (p.anchor, p.model.page, p.dismiss) = (None, None, None);
             p.trigger = None;
             p.other_triggers.clear();
@@ -12308,6 +12309,30 @@ impl Host {
             placeholder,
             composer,
             false,
+            false,
+        );
+    }
+    /// The menu a composer opens as its owner types: as wide as `anchor`,
+    /// the card it stands on.
+    pub fn open_typed_menu(
+        &mut self,
+        owner: Option<Retained<NSWindow>>,
+        choices: Vec<Choice>,
+        anchor: Option<crate::layout::Rect>,
+        dismiss: Option<String>,
+        placeholder: &str,
+    ) {
+        self.open_field_menu(
+            owner,
+            choices,
+            anchor,
+            Vec::new(),
+            None,
+            dismiss,
+            placeholder,
+            None,
+            false,
+            true,
         );
     }
     pub fn open_add_menu(&mut self, choices: Vec<Choice>, anchor: Option<crate::layout::Rect>) {
@@ -12326,6 +12351,7 @@ impl Host {
             "Search…",
             None,
             true,
+            false,
         );
     }
     fn open_field_menu(
@@ -12339,6 +12365,7 @@ impl Host {
         placeholder: &str,
         composer: Option<(ComposerPicker, bool)>,
         grouped: bool,
+        spans: bool,
     ) {
         if self.palette.borrow().model.open {
             self.palette.borrow_mut().hide();
@@ -12368,6 +12395,7 @@ impl Host {
         p.parent = owner;
         p.model.choices = choices;
         p.model.grouped = grouped;
+        p.spans = spans;
         (p.anchor, p.model.page, p.dismiss) = (anchor, page, dismiss);
         p.configure_field(composer);
         p.search
@@ -13680,6 +13708,8 @@ pub struct Popup {
     /// Where a menu a control opened hangs from (screen points: the
     /// control's frame); `None` places it as the palette.
     anchor: Option<NSRect>,
+    /// As wide as `anchor` (`open_typed_menu`).
+    spans: bool,
     /// Hit targets in the owner's window coordinates.
     trigger: Option<NSRect>,
     other_triggers: Vec<NSRect>,
@@ -13790,6 +13820,7 @@ impl Popup {
             provider_state: None,
             stale: false,
             anchor: None,
+            spans: false,
             trigger: None,
             other_triggers: Vec::new(),
             dismiss: None,
@@ -13893,6 +13924,9 @@ impl Popup {
         }) as f64 + 2. * POPUP_SHADOW_PAD;
         if self.model.grouped {
             frame.size.width = f64::from(ADD_MENU_WIDTH) + 2. * POPUP_SHADOW_PAD;
+        }
+        if let Some(anchor) = self.anchor.filter(|_| self.spans) {
+            frame.size.width = anchor.size.width + 2. * POPUP_SHADOW_PAD;
         }
         self.max_height = if let Some(anchor) = self.anchor.filter(|_| self.composer == Some(ComposerPicker::Model)) {
             model_picker_frame(popup_rect(owner), popup_rect(anchor), (0., m.field_menu_height)).h

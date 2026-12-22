@@ -12,7 +12,8 @@
 struct Refine {
   dims: vec4u,      // width, height, regular and fine-detail budgets
   unused: vec4f,
-  limits: vec4f,    // doubt times structure: where to start, where to add most
+  limits: vec4f,    // doubt times structure: where to start, where to add
+                    // most, then the same two for the samples of fine detail
 }
 @group(0) @binding(0) var<uniform> Q: Refine;
 // The filter's output, free until it runs: a row per block, then one per tile.
@@ -90,8 +91,10 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
   // ceiling even when averaged tile contrast misses it. Estimate density
   // in the surrounding 768 pixels, so a tiny cluster of curved surfaces
   // doesn't get the lower budget intended for large fields of detail.
+  // Nor does detail that is hardly in doubt, or hardly shows, like an edge
+  // out of focus: more samples there cost time and change nothing.
   if (details > 0. && doubt > 0.) {
-    let sets = mix(7., 2., smoothstep(96., 192., surrounding));
+    let sets = mix(2., 7., smoothstep(Q.limits.z, Q.limits.w, need) * (1. - smoothstep(96., 192., surrounding)));
     extra = max(extra, min(f32(Q.dims.w), 16. * round(sets)));
   }
   let id = tile.y * tiles().x + tile.x;

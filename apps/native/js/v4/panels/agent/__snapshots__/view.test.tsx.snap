@@ -122,10 +122,10 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,
@@ -2262,10 +2262,10 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,
@@ -4402,10 +4402,10 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,
@@ -6541,10 +6541,10 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,
@@ -25337,10 +25337,10 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,
@@ -29699,10 +29699,10 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,
@@ -40627,10 +40627,10 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,
@@ -42767,10 +42767,10 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,
@@ -44907,10 +44907,10 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           },
           "overflow": "scroll",
           "paddingLeft": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
           "paddingRight": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.text_padding",
           },
         },
         "tabIndex": 0,

@@ -1988,7 +1988,7 @@ impl Renderer {
             // patterns keep the subpixel coverage balanced on both paths.
             dims: [w, h, 16, self.detail_samples.saturating_sub(16) / 16 * 16],
             backdrop: [0.; 4],
-            exposure: [0.004, 0.006, 0., 0.],
+            exposure: [0.004, 0.006, 0.0005, 0.0012],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
         let output = zc.output.as_ref().unwrap();

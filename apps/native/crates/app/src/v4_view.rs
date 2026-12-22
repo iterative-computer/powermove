@@ -5704,6 +5704,9 @@ impl SurfaceView {
                 })
             {
                 element.flex_none().h(px(4. * self.table.tokens.metrics.agent_attachment))
+            } else if node.scroll_x && !node.scroll_y {
+                // Sideways only (a reply's table): as tall as its content.
+                element.flex_none()
             } else if node.style.max_size.height.is_some() {
                 element.flex_grow(1.).flex_shrink(1.)
             } else if self.grows {
