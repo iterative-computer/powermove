@@ -4994,3 +4994,66 @@ fn an_extension_panel_taller_than_its_dock_scrolls(cx: &mut TestAppContext) {
     let last = bounds(&mut vcx, "n3");
     assert!(last.bottom() <= body.bottom(), "wheeled to the end, it shows: {last:?} {body:?}");
 }
+
+/// A panel body's scroll thumb asks for a drawing when it moves or comes up,
+/// not for each wheel event of a flick that goes on at the panel's end.
+#[gpui::test]
+fn a_wheel_at_the_end_of_a_panel_draws_no_thumb_again(cx: &mut gpui::TestAppContext) {
+    use crate::builtins::PanelThumb;
+    use gpui::{
+        AppContext as _, InteractiveElement as _, IntoElement, ParentElement as _,
+        StatefulInteractiveElement as _, Styled as _, div, point, px,
+    };
+    struct Panel {
+        tall: f32,
+        handle: gpui::ScrollHandle,
+        thumbs: std::collections::BTreeMap<String, gpui::Entity<PanelThumb>>,
+    }
+    impl gpui::Render for Panel {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let t = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+            let thumb =
+                PanelThumb::sync(&mut self.thumbs, "p", &self.handle, (100., 100.), &t, cx);
+            let scrolled = thumb.clone();
+            div()
+                .size(px(100.))
+                .on_scroll_wheel(move |_, _, cx| scrolled.update(cx, |t, cx| t.scrolled(cx)))
+                .child(
+                    div()
+                        .id("body")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.handle)
+                        .child(div().h(px(self.tall))),
+                )
+                .child(thumb)
+        }
+    }
+    for (tall, expected) in [(130., [false, true, false, false]), (90., [false; 4])] {
+        let (panel, vcx) = cx.add_window_view(|_, _| Panel {
+            tall,
+            handle: Default::default(),
+            thumbs: Default::default(),
+        });
+        vcx.run_until_parked();
+        let thumb = panel.read_with(vcx, |p, _| p.thumbs["p"].clone());
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let heard = asked.clone();
+        let _hears = vcx.update(|_, cx| cx.observe(&thumb, move |_, _| heard.set(true)));
+        // 20, which the panel takes whole (the thumb hears of none of it),
+        // then the last 10 and 10 over, then two past the end.
+        for (step, expected) in expected.into_iter().enumerate() {
+            vcx.simulate_event(gpui::ScrollWheelEvent {
+                position: point(px(50.), px(50.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                ..Default::default()
+            });
+            vcx.run_until_parked();
+            assert_eq!(asked.take(), expected, "{tall} tall, step {step}");
+        }
+    }
+}

@@ -143,6 +143,10 @@ path = "../../../../engine/crates/pm-render"
 [dev-dependencies.pm-glsl]
 path = "../../../../engine/crates/pm-glsl"
 features = ["test-admission"]
+# Tests read the shell's panel rects; a release test build has them only so.
+[dev-dependencies.pm-shell]
+path = "../shell"
+features = ["test-support"]
 # Tests stop a project with an injected kernel panic (never in the app).
 [dev-dependencies.pm-kernel]
 path = "../kernel"

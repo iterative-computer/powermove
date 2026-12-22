@@ -36,7 +36,6 @@ use crate::{
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
     util::FluentBuilder, window::with_element_arena,
 };
-use derive_more::{Deref, DerefMut};
 use std::{
     any::Any,
     fmt::{self, Debug, Display},
@@ -249,27 +248,112 @@ pub trait ParentElement {
 }
 
 /// A globally unique identifier for an element, used to track state across frames.
-#[derive(Deref, DerefMut, Clone, Default, Debug, Eq, PartialEq, Hash)]
-pub struct GlobalElementId(pub(crate) Arc<[ElementId]>);
+///
+/// Powermove P-ID-PATH: an element's own id and its parent's global id, with
+/// the hash of the whole path taken once. Upstream copies the path for each
+/// element and hashes all of it at every look-up of the element's state.
+#[derive(Clone, Default)]
+pub struct GlobalElementId(Option<Arc<IdPath>>);
+
+struct IdPath {
+    parent: GlobalElementId,
+    id: ElementId,
+    hash: u64,
+}
+
+impl GlobalElementId {
+    /// The id of an element drawn inside this one.
+    pub(crate) fn child(&self, id: ElementId) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::default();
+        hasher.write_u64(self.path_hash());
+        id.hash(&mut hasher);
+        Self(Some(Arc::new(IdPath {
+            parent: self.clone(),
+            id,
+            hash: hasher.finish(),
+        })))
+    }
+
+    /// The id around this one; outside every element, itself.
+    pub(crate) fn parent(&self) -> Self {
+        self.0.as_ref().map(|path| path.parent.clone()).unwrap_or_default()
+    }
+
+    /// Whether this is outside every element.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The element's own id.
+    #[cfg(debug_assertions)]
+    pub(crate) fn last(&self) -> Option<&ElementId> {
+        self.0.as_ref().map(|path| &path.id)
+    }
+
+    fn path_hash(&self) -> u64 {
+        self.0.as_ref().map_or(0, |path| path.hash)
+    }
+
+    /// The ids from the outermost element's to its own.
+    fn ids(&self) -> Vec<&ElementId> {
+        let mut ids: Vec<_> =
+            std::iter::successors(self.0.as_deref(), |path| path.parent.0.as_deref())
+                .map(|path| &path.id)
+                .collect();
+        ids.reverse();
+        ids
+    }
+
+    pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
+        accesskit::NodeId(self.path_hash())
+    }
+}
+
+impl PartialEq for GlobalElementId {
+    fn eq(&self, other: &Self) -> bool {
+        let (mut a, mut b) = (&self.0, &other.0);
+        loop {
+            match (a, b) {
+                (None, None) => return true,
+                (Some(x), Some(y)) => {
+                    if Arc::ptr_eq(x, y) {
+                        return true;
+                    }
+                    if x.hash != y.hash || x.id != y.id {
+                        return false;
+                    }
+                    (a, b) = (&x.parent.0, &y.parent.0);
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl Eq for GlobalElementId {}
+
+impl std::hash::Hash for GlobalElementId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.path_hash());
+    }
+}
+
+impl fmt::Debug for GlobalElementId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("GlobalElementId").field(&self.ids()).finish()
+    }
+}
 
 impl Display for GlobalElementId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, element_id) in self.0.iter().enumerate() {
+        for (i, element_id) in self.ids().into_iter().enumerate() {
             if i > 0 {
                 write!(f, ".")?;
             }
             write!(f, "{}", element_id)?;
         }
         Ok(())
-    }
-}
-
-impl GlobalElementId {
-    pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::hash::DefaultHasher::default();
-        self.hash(&mut hasher);
-        accesskit::NodeId(hasher.finish())
     }
 }
 
@@ -339,8 +423,8 @@ impl<E: Element> Drawable<E> {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::Start => {
                 let global_id = self.element.id().map(|element_id| {
-                    window.element_id_stack.push(element_id);
-                    GlobalElementId(Arc::from(&*window.element_id_stack))
+                    window.element_id = window.element_id.child(element_id);
+                    window.element_id.clone()
                 });
 
                 let inspector_id;
@@ -348,7 +432,7 @@ impl<E: Element> Drawable<E> {
                 {
                     inspector_id = self.element.source_location().map(|source| {
                         let path = crate::InspectorElementPath {
-                            global_id: GlobalElementId(Arc::from(&*window.element_id_stack)),
+                            global_id: window.element_id.clone(),
                             source_location: source,
                         };
                         window.build_inspector_element_id(path)
@@ -385,7 +469,7 @@ impl<E: Element> Drawable<E> {
                 );
 
                 if global_id.is_some() {
-                    window.element_id_stack.pop();
+                    window.element_id = window.element_id.parent();
                 }
 
                 self.phase = ElementDrawPhase::RequestLayout {
@@ -415,9 +499,9 @@ impl<E: Element> Drawable<E> {
                 mut request_layout,
                 ..
             } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(&*global_id.as_ref().unwrap().0, &*window.element_id_stack);
+                if let Some(global_id) = &global_id {
+                    debug_assert_eq!(global_id.parent(), window.element_id);
+                    window.element_id = global_id.clone();
                 }
 
                 let bounds = window.layout_bounds(layout_id);
@@ -456,7 +540,7 @@ impl<E: Element> Drawable<E> {
                                     crate::window::a11y::debug::NodeDebugInfo {
                                         synthetic: false,
                                         view,
-                                        element_id: global_id.0.last().map(|id| format!("{id:?}")),
+                                        element_id: global_id.last().map(|id| format!("{id:?}")),
                                         source_location,
                                     },
                                 );
@@ -520,7 +604,7 @@ impl<E: Element> Drawable<E> {
                                 .view_type_names
                                 .get(&window.current_view())
                                 .copied(),
-                            element_id: global_id.0.last().map(|id| format!("{id:?}")),
+                            element_id: global_id.last().map(|id| format!("{id:?}")),
                             source_location: self.element.source_location(),
                         };
                         let scale = window.scale_factor();
@@ -542,7 +626,7 @@ impl<E: Element> Drawable<E> {
                 }
 
                 if global_id.is_some() {
-                    window.element_id_stack.pop();
+                    window.element_id = window.element_id.parent();
                 }
 
                 self.phase = ElementDrawPhase::Prepaint {
@@ -575,9 +659,9 @@ impl<E: Element> Drawable<E> {
                 inline_fragments,
                 ..
             } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(&*global_id.as_ref().unwrap().0, &*window.element_id_stack);
+                if let Some(global_id) = &global_id {
+                    debug_assert_eq!(global_id.parent(), window.element_id);
+                    window.element_id = global_id.clone();
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);
@@ -616,7 +700,7 @@ impl<E: Element> Drawable<E> {
                 );
 
                 if global_id.is_some() {
-                    window.element_id_stack.pop();
+                    window.element_id = window.element_id.parent();
                 }
 
                 window.current_inline_fragments = previous_fragments;

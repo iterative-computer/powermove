@@ -798,6 +798,32 @@ fn blurred_precomps_hold_one_sample_at_a_time() {
     assert!(pooled <= (2 * frame + 2 * sample) as u64, "{pooled}");
 }
 
+/// Samples that render no target of their own share a pass: more of them
+/// are more draws, not more loads and stores of the frame.
+#[test]
+fn samples_of_a_plain_layer_share_a_pass() {
+    let solid = json!({ "color": "#FF6B1A", "w": 100.0, "h": 100.0 });
+    let mut moving = layer("s", "solid", solid, 60.0, 90.0, 4.0);
+    set(
+        &mut moving,
+        "position.x",
+        keys(json!(60), &[(0.0, json!(60)), (2.0, json!(400))]),
+    );
+    moving["mblur"] = json!(true);
+    let doc = load(&project(600, 300, 4.0, no_fill(), vec![moving]));
+    let mut renderer = Renderer::headless().unwrap();
+    let [few, many] = [4, 20].map(|samples| {
+        let mut request = RenderRequest::sized(Size::new(600, 300), Precision::Float16);
+        request.motion_blur = MotionBlur::Samples(samples);
+        let before = pm_perf::snapshot();
+        let _ = render(&mut renderer, &doc, 0.5, &request);
+        pm_perf::snapshot()
+            .since(&before)
+            .get(pm_perf::Counter::RenderPasses)
+    });
+    assert_eq!(few, many);
+}
+
 #[test]
 fn stationary_blurred_layer_skips_accumulation_with_exact_parity() {
     let mut still = layer(
@@ -922,6 +948,26 @@ fn blurred_twins_hold_one_sample_at_a_time() {
         let mut renderer = Renderer::headless().unwrap();
         let mut request = RenderRequest::sized(Size::new(400, 200), Precision::Float16);
         request.motion_blur = MotionBlur::Samples(samples);
+        let _ = render(&mut renderer, &doc, 0.5, &request);
+        renderer.target_pool_created()
+    };
+    assert_eq!(targets(4), targets(24));
+}
+
+/// The depth and id surface shares no composition between samples: each
+/// sample's target is given back before the next one renders.
+#[test]
+fn blurred_precomps_with_ids_hold_one_sample_at_a_time() {
+    let solid = json!({ "color": "#FF6B1A", "w": 100.0, "h": 100.0 });
+    let mut doc = project(400, 200, 30.0, no_fill(), vec![sliding("pc", "K", 0.0)]);
+    let inner = layer("i", "solid", solid, 50.0, 30.0, 4.0);
+    composition(&mut doc, "K", 200, 160, 30.0, vec![inner]);
+    let doc = load(&doc);
+    let targets = |samples| {
+        let mut renderer = Renderer::headless().unwrap();
+        let mut request = RenderRequest::sized(Size::new(400, 200), Precision::Float16);
+        request.motion_blur = MotionBlur::Samples(samples);
+        request.depth_id = true;
         let _ = render(&mut renderer, &doc, 0.5, &request);
         renderer.target_pool_created()
     };

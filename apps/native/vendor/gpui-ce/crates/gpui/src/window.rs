@@ -1132,7 +1132,7 @@ pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
     parent_node: DispatchNodeId,
-    element_id_stack: SmallVec<[ElementId; 32]>,
+    element_id: GlobalElementId,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
@@ -1161,7 +1161,7 @@ pub(crate) struct Frame {
     /// a reused view's paint, a replayed scroll layer's included).
     pub(crate) slot_regions: Vec<usize>,
     #[cfg(any(test, feature = "headless-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    pub(crate) debug_bounds: DebugBounds,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1182,9 +1182,28 @@ pub(crate) struct PrepaintStateIndex {
     a11y_index: usize,
 }
 
+/// The bounds painted under each debug selector, in paint order: a replayed
+/// view's are carried over by range like the rest of its paint.
+#[cfg(any(test, feature = "headless-support"))]
+#[derive(Default)]
+pub(crate) struct DebugBounds(Vec<(String, Bounds<Pixels>)>);
+
+#[cfg(any(test, feature = "headless-support"))]
+impl DebugBounds {
+    pub(crate) fn insert(&mut self, selector: String, bounds: Bounds<Pixels>) {
+        self.0.push((selector, bounds));
+    }
+    /// The last painted under `selector`.
+    pub(crate) fn get(&self, selector: &str) -> Option<&Bounds<Pixels>> {
+        self.0.iter().rev().find(|(s, _)| s == selector).map(|(_, bounds)| bounds)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
+    #[cfg(any(test, feature = "headless-support"))]
+    debug_bounds_index: usize,
     mouse_listeners_index: usize,
     pointer_observers_index: usize,
     input_handlers_index: usize,
@@ -1215,7 +1234,7 @@ impl Frame {
             slot_regions: Vec::new(),
 
             #[cfg(any(test, feature = "headless-support"))]
-            debug_bounds: FxHashMap::default(),
+            debug_bounds: DebugBounds::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1245,7 +1264,7 @@ impl Frame {
 
         #[cfg(any(test, feature = "headless-support"))]
         {
-            self.debug_bounds.clear();
+            self.debug_bounds.0.clear();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1335,7 +1354,8 @@ pub struct Window {
     pub(crate) collecting_inline: bool,
     pub(crate) current_inline_fragments: Option<Arc<[Bounds<Pixels>]>>,
     pub(crate) root: Option<AnyView>,
-    pub(crate) element_id_stack: SmallVec<[ElementId; 32]>,
+    /// The element being drawn (P-ID-PATH).
+    pub(crate) element_id: GlobalElementId,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) measurement_direction: ResolvedDirection,
     pub(crate) measurement_unicode_bidi: UnicodeBidi,
@@ -1382,6 +1402,10 @@ pub struct Window {
     scroll_layer_rest: FxHashMap<crate::scroll_layer::ScrollLayerKey, u64>,
     /// The edge fades of the scroll layer about to begin (set by its div).
     pub(crate) scroll_layer_edges: Option<crate::scroll_layer::EdgeFades>,
+    /// Counts the divs that would record a layer (P-MOVED-VIEW).
+    pub(crate) scroll_layers_begun: u64,
+    /// Powermove P-MOVED-VIEW: the moved view whose recording is being painted.
+    pub(crate) moved_view_layer: Option<crate::scroll_layer::ScrollLayerKey>,
     /// Powermove P-SLOT-REGION: scrolling divs' regions (`crate::slot_region`).
     pub(crate) slot_regions: FxHashMap<usize, crate::slot_region::RegionRecord>,
     pub(crate) slot_regions_open: Vec<crate::slot_region::OpenRegion>,
@@ -2196,7 +2220,7 @@ impl Window {
             collecting_inline: false,
             current_inline_fragments: None,
             root: None,
-            element_id_stack: SmallVec::default(),
+            element_id: GlobalElementId::default(),
             text_style_stack: Vec::new(),
             measurement_direction: ResolvedDirection::LeftToRight,
             measurement_unicode_bidi: UnicodeBidi::Normal,
@@ -2224,6 +2248,8 @@ impl Window {
             scroll_layer_pending_deferred: Vec::new(),
             scroll_layer_rest: FxHashMap::default(),
             scroll_layer_edges: None,
+            scroll_layers_begun: 0,
+            moved_view_layer: None,
             slot_regions: FxHashMap::default(),
             slot_regions_open: Vec::new(),
             slot_regions_sent: false,
@@ -3352,7 +3378,7 @@ impl Window {
         f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
     ) -> R {
         self.with_id(element_id, |this| {
-            let global_id = GlobalElementId(Arc::from(&*this.element_id_stack));
+            let global_id = this.element_id.clone();
 
             f(&global_id, this)
         })
@@ -3365,9 +3391,9 @@ impl Window {
         element_id: impl Into<ElementId>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.element_id_stack.push(element_id.into());
+        self.element_id = self.element_id.child(element_id.into());
         let result = f(self);
-        self.element_id_stack.pop();
+        self.element_id = self.element_id.parent();
         result
     }
 
@@ -4080,7 +4106,7 @@ impl Window {
     }
 
     fn prepaint_deferred_draws(&mut self, cx: &mut App) {
-        assert_eq!(self.element_id_stack.len(), 0);
+        assert!(self.element_id.is_empty());
 
         // Process deferred draws in multiple rounds to support nesting.
         // Each round processes all current deferred draws, which may push new ones.
@@ -4118,8 +4144,7 @@ impl Window {
                     prepaint_range,
                 ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
-                    self.element_id_stack
-                        .clone_from(&deferred_draw.element_id_stack);
+                    self.element_id.clone_from(&deferred_draw.element_id);
                     self.text_style_stack
                         .clone_from(&deferred_draw.text_style_stack);
                     (
@@ -4154,14 +4179,14 @@ impl Window {
                     prepaint_start..prepaint_end;
             }
 
-            self.element_id_stack.clear();
+            self.element_id = GlobalElementId::default();
             self.text_style_stack.clear();
             round_start = round_end;
         }
     }
 
     fn paint_deferred_draws(&mut self, cx: &mut App) {
-        assert_eq!(self.element_id_stack.len(), 0);
+        assert!(self.element_id.is_empty());
 
         // Paint all deferred draws in priority order.
         // Since prepaint has already processed nested deferreds, we just paint them all.
@@ -4178,8 +4203,7 @@ impl Window {
         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
         for deferred_draw_ix in traversal_order {
             let mut deferred_draw = &mut deferred_draws[deferred_draw_ix];
-            self.element_id_stack
-                .clone_from(&deferred_draw.element_id_stack);
+            self.element_id.clone_from(&deferred_draw.element_id);
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -4201,7 +4225,7 @@ impl Window {
             deferred_draw.paint_range = paint_start..paint_end;
         }
         self.next_frame.deferred_draws = deferred_draws;
-        self.element_id_stack.clear();
+        self.element_id = GlobalElementId::default();
     }
 
     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
@@ -4273,7 +4297,7 @@ impl Window {
                 .map(|deferred_draw| DeferredDraw {
                     current_view: deferred_draw.current_view,
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
-                    element_id_stack: deferred_draw.element_id_stack.clone(),
+                    element_id: deferred_draw.element_id.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
@@ -4353,26 +4377,51 @@ impl Window {
             self.scroll_layers.remove(&key);
             return None;
         }
-        let frame_now = self.scroll_layer_frame;
-        if self.scroll_layer_rest.get(&key).is_some_and(|until| *until > frame_now) {
+        self.scroll_layers_begun += 1;
+        if !driven && self.scroll_layer_rests(key) {
             return None;
         }
+        let base = self.element_offset() - *offset.borrow();
+        let max = self.last_scroll_max;
+        self.record_scroll_layer(offset, base, reach, max, edges);
+        Some(key)
+    }
+
+    /// Whether a layer rests: recorded a few frames in a row with no step
+    /// between, it draws without recording for a while.
+    fn scroll_layer_rests(&mut self, key: crate::scroll_layer::ScrollLayerKey) -> bool {
+        let frame_now = self.scroll_layer_frame;
+        if self.scroll_layer_rest.get(&key).is_some_and(|until| *until > frame_now) {
+            return true;
+        }
         self.scroll_layer_rest.remove(&key);
-        if !driven && let Some(layer) = self.scroll_layers.get_mut(&key) {
+        if let Some(layer) = self.scroll_layers.get_mut(&key) {
             let idle = layer.frame + 1 == frame_now && layer.generation == layer.recorded_at;
             layer.idle_records = if idle { layer.idle_records + 1 } else { 0 };
             if layer.idle_records >= crate::scroll_layer::IDLE_RECORDS {
                 self.scroll_layer_rest
                     .insert(key, frame_now + crate::scroll_layer::REST);
                 self.scroll_layers.remove(&key);
-                return None;
+                return true;
             }
         }
+        false
+    }
+
+    /// Starts recording a layer: what follows prepaints against the
+    /// recording's mask, until [`Self::end_scroll_layer_prepaint`].
+    fn record_scroll_layer(
+        &mut self,
+        offset: &Rc<RefCell<Point<Pixels>>>,
+        base: Point<Pixels>,
+        reach: Point<Pixels>,
+        max: Point<Pixels>,
+        edges: Option<crate::scroll_layer::EdgeFades>,
+    ) {
+        let key = crate::scroll_layer::key(offset);
         let clip = self.content_mask();
         let mask = crate::scroll_layer::recording_mask(&clip, reach);
-        let max = self.last_scroll_max;
         let view = self.current_view();
-        let element_offset = self.element_offset();
         let frame = self.scroll_layer_frame;
         let start = self.next_frame.hitboxes.len();
         let deferred = self.next_frame.deferred_draws.len();
@@ -4388,6 +4437,7 @@ impl Window {
                 clip: clip.clone(),
                 edges: None,
                 base: Point::default(),
+                drawn: Bounds::default(),
                 ops: Vec::new(),
                 hitboxes: Vec::new(),
                 hitbox_range: 0..0,
@@ -4403,7 +4453,8 @@ impl Window {
         layer.view = view;
         layer.offset = offset.clone();
         layer.recorded = *offset.borrow();
-        layer.base = element_offset - layer.recorded;
+        layer.base = base;
+        layer.drawn = mask.bounds;
         layer.reach = reach;
         layer.max = max;
         layer.clip = clip;
@@ -4421,7 +4472,56 @@ impl Window {
         self.scroll_layer_pending_deferred.push(deferred);
         self.content_mask_stack.push(mask);
         self.scroll_layer_depth += 1;
+    }
+
+    /// Powermove P-MOVED-VIEW: a cached view that its parent moves is about
+    /// to prepaint at the place in `place`: it records what it draws as a
+    /// layer of its own, `reach` past its clip above and below. `moved` when
+    /// the last frame drew it elsewhere (a layer at rest records again).
+    pub(crate) fn begin_view_layer(
+        &mut self,
+        place: &Rc<RefCell<Point<Pixels>>>,
+        reach: Pixels,
+        moved: bool,
+    ) -> Option<crate::scroll_layer::ScrollLayerKey> {
+        let key = crate::scroll_layer::key(place);
+        if moved {
+            self.scroll_layer_rest.remove(&key);
+        } else if self.scroll_layer_rests(key) {
+            return None;
+        }
+        let reach = reach.min(self.content_mask().bounds.size.height * crate::scroll_layer::REACH);
+        self.record_scroll_layer(
+            place,
+            Point::default(),
+            Point::new(px(0.), reach),
+            Point::default(),
+            None,
+        );
         Some(key)
+    }
+
+    /// Powermove P-MOVED-VIEW: shows a cached view's recording at `bounds`
+    /// under the clip now, instead of drawing the view there. False when it
+    /// has none, or not of what shows there.
+    pub(crate) fn move_view_layer(
+        &mut self,
+        place: &Rc<RefCell<Point<Pixels>>>,
+        bounds: Bounds<Pixels>,
+        cx: &mut App,
+    ) -> bool {
+        let key = crate::scroll_layer::key(place);
+        let clip = self.content_mask();
+        let previous = self.scroll_layer_frame - 1;
+        let Some(layer) = self.scroll_layers.get_mut(&key).filter(|l| l.frame == previous) else {
+            return false;
+        };
+        if !layer.move_to(bounds, clip) {
+            return false;
+        }
+        let (view, generation) = (layer.view, layer.generation);
+        self.settle_scroll_layer(key, view, generation, cx);
+        true
     }
 
     /// Ends a scroll layer's prepaint: its hitboxes are kept as drawn and
@@ -4565,8 +4665,21 @@ impl Window {
         }
         layer.generation += 1;
         let generation = layer.generation;
-        self.scroll_layer_moving = true;
         self.invalidator.set_dirty(true);
+        self.settle_scroll_layer(key, view, generation, cx);
+        true
+    }
+
+    /// The layer moved without drawing its view: the view draws in full once
+    /// the steps stop.
+    fn settle_scroll_layer(
+        &mut self,
+        key: crate::scroll_layer::ScrollLayerKey,
+        view: EntityId,
+        generation: u64,
+        cx: &mut App,
+    ) {
+        self.scroll_layer_moving = true;
         self.spawn(cx, async move |cx| {
             cx.background_executor()
                 .timer(crate::scroll_layer::SETTLE)
@@ -4592,12 +4705,13 @@ impl Window {
             .ok();
         })
         .detach();
-        true
     }
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
+            #[cfg(any(test, feature = "headless-support"))]
+            debug_bounds_index: self.next_frame.debug_bounds.0.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             pointer_observers_index: self.next_frame.pointer_observers.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
@@ -4610,6 +4724,15 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        // A step of a scroll layer moves what was painted in it: the bounds
+        // are known again once its view draws.
+        #[cfg(any(test, feature = "headless-support"))]
+        if !self.scroll_layer_moving {
+            self.next_frame.debug_bounds.0.extend_from_slice(
+                &self.rendered_frame.debug_bounds.0
+                    [range.start.debug_bounds_index..range.end.debug_bounds_index],
+            );
+        }
         Rc::make_mut(&mut self.next_frame.pointer_observers).extend(
             self.rendered_frame.pointer_observers
                 [range.start.pointer_observers_index..range.end.pointer_observers_index]
@@ -4989,9 +5112,9 @@ impl Window {
         element_id: impl Into<ElementId>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.element_id_stack.push(element_id.into());
+        self.element_id = self.element_id.child(element_id.into());
         let result = f(self);
-        self.element_id_stack.pop();
+        self.element_id = self.element_id.parent();
         result
     }
 
@@ -5227,7 +5350,7 @@ impl Window {
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
             parent_node,
-            element_id_stack: self.element_id_stack.clone(),
+            element_id: self.element_id.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
@@ -5478,23 +5601,8 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
-        let snapped_bounds = self.snap_bounds(quad.bounds);
-        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
         let has_background = !quad.background.is_transparent();
-        let quad = Quad {
-            order: 0,
-            bounds: snapped_bounds,
-            content_mask: self.snapped_content_mask(),
-            background: quad.background.into(),
-            border_color: quad.border_color.into(),
-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
-            border_widths: snapped_border_widths,
-            border_style: quad.border_style,
-            border_dashed_length: quad.border_dashed_length,
-            border_dashed_gap: quad.border_dashed_gap,
-            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
-            padding: 0,
-        };
+        let quad = self.scene_quad(quad);
 
         if has_background {
             self.next_frame.scene.insert_primitive(quad);
@@ -5545,6 +5653,48 @@ impl Window {
                     ..quad
                 });
             }
+        }
+    }
+
+    /// Paints `quad` in whatever `fill` answers when it is drawn: now, and
+    /// each time the view holding it is replayed instead of painted
+    /// (P-LIVE-FILL). A change of the fill needs no view to draw again, only
+    /// a frame ([`Self::refresh_live_fills`]). Its own background and border
+    /// are not drawn.
+    pub fn paint_live_quad(
+        &mut self,
+        quad: PaintQuad,
+        fill: impl Fn() -> Option<Background> + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let quad = self.scene_quad(quad);
+        self.next_frame
+            .scene
+            .insert_live_quad(quad, crate::scene::LiveFill(Rc::new(fill)));
+    }
+
+    /// Asks for a frame that draws no view again: cached views replay, with
+    /// their live quads filled as they are then.
+    pub fn refresh_live_fills(&self) {
+        self.invalidator.set_dirty(true);
+    }
+
+    fn scene_quad(&self, quad: PaintQuad) -> Quad {
+        let snapped_bounds = self.snap_bounds(quad.bounds);
+        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
+        Quad {
+            order: 0,
+            bounds: snapped_bounds,
+            content_mask: self.snapped_content_mask(),
+            background: quad.background.into(),
+            border_color: quad.border_color.into(),
+            corner_radii: quad.corner_radii.scale(self.scale_factor()),
+            border_widths: snapped_border_widths,
+            border_style: quad.border_style,
+            border_dashed_length: quad.border_dashed_length,
+            border_dashed_gap: quad.border_dashed_gap,
+            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
+            padding: 0,
         }
     }
 
