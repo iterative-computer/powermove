@@ -67,6 +67,7 @@ fn delete_alert() -> Alert<bool> {
 }
 /// A scrolling text view to read, select and copy from, never to type in.
 fn text_view(text: &str) -> objc2::rc::Retained<objc2_app_kit::NSScrollView> {
+    use objc2_app_kit::NSAccessibility as _;
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     let mtm = objc2::MainThreadMarker::new().expect("main thread");
     let scroll = objc2_app_kit::NSTextView::scrollableTextView(mtm);
