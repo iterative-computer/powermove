@@ -1437,8 +1437,10 @@ impl Exec<'_> {
         }
     }
 
-    /// Whether a motion-blur sample renders no target of its own: its source
-    /// is in a cache, or an earlier sample's composition.
+    /// Whether a motion-blur sample renders no target of its own. Solids,
+    /// stills, video frames and vectors take none from the pool; text and a
+    /// composition do unless the one an earlier sample drew was kept (large
+    /// text and the depth and id surface's compositions are not).
     fn draws_what_is_there(&self, sample: &Draw) -> bool {
         let content = match &sample.content {
             Content::Placed(placed) => &placed.content,
@@ -1447,13 +1449,13 @@ impl Exec<'_> {
         match content {
             Content::Solid(_) => true,
             Content::Texture { source, .. } => match source {
-                Source::Image { .. }
-                | Source::Video { .. }
-                | Source::Vector(_)
-                | Source::Text(_) => true,
+                Source::Image { .. } | Source::Video { .. } | Source::Vector(_) => true,
+                Source::Text(text) => self.text.keeps(text, self.precision, self.working),
                 Source::Comp(comp) => {
                     let address = plan_address(comp);
-                    self.twins.iter().any(|(later, _)| *later == address)
+                    self.twins.iter().any(|(later, first)| {
+                        *later == address && self.comps.iter().any(|c| c.first == *first)
+                    })
                 }
                 _ => false,
             },

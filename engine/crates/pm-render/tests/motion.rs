@@ -953,3 +953,23 @@ fn blurred_twins_hold_one_sample_at_a_time() {
     };
     assert_eq!(targets(4), targets(24));
 }
+
+/// The depth and id surface shares no composition between samples: each
+/// sample's target is given back before the next one renders.
+#[test]
+fn blurred_precomps_with_ids_hold_one_sample_at_a_time() {
+    let solid = json!({ "color": "#FF6B1A", "w": 100.0, "h": 100.0 });
+    let mut doc = project(400, 200, 30.0, no_fill(), vec![sliding("pc", "K", 0.0)]);
+    let inner = layer("i", "solid", solid, 50.0, 30.0, 4.0);
+    composition(&mut doc, "K", 200, 160, 30.0, vec![inner]);
+    let doc = load(&doc);
+    let targets = |samples| {
+        let mut renderer = Renderer::headless().unwrap();
+        let mut request = RenderRequest::sized(Size::new(400, 200), Precision::Float16);
+        request.motion_blur = MotionBlur::Samples(samples);
+        request.depth_id = true;
+        let _ = render(&mut renderer, &doc, 0.5, &request);
+        renderer.target_pool_created()
+    };
+    assert_eq!(targets(4), targets(24));
+}

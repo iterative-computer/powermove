@@ -23,7 +23,7 @@ executor accumulates them with additive blending into a target of the frame's
 working format, so the sum is kept at float precision in the active encoding
 (`rgba16float` as today's target, or `rgba32float` at 32-bit precision), with no
 adaptive reduction. A sample that renders targets of its own (nested
-compositions, group passes) starts a pass, which the samples after it that
+compositions, group passes, text too large to keep) starts a pass, which the samples after it that
 render none share, and its targets go back to the target pool as soon as that
 pass is recorded, so a blurred precomp holds one sample's targets at a time, as today's
 `free(sample)` does (`blurred_precomps_hold_one_sample_at_a_time`). Samples

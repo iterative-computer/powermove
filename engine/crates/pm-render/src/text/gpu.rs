@@ -1933,6 +1933,16 @@ impl TextGpu {
         })
     }
 
+    /// Whether [`Self::render`] would return the kept raster of `plan`.
+    pub(crate) fn keeps(
+        &self,
+        plan: &TextPlan,
+        precision: Precision,
+        working: WorkingEncoding,
+    ) -> bool {
+        self.cache.contains_key(&(plan.key, precision, working))
+    }
+
     /// The painted raster of `plan`: a top-down working texture of the
     /// plan's crop, premultiplied.
     #[allow(clippy::too_many_arguments)]
