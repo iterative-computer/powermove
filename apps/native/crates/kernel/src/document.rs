@@ -468,7 +468,7 @@ impl DocumentStore {
         upgraded_on_open: bool,
     ) -> DocumentStore {
         if let Some(root) = current.root() {
-            crate::media_versions::hydrate_embedded(root, &mut file.media);
+            crate::media_versions::hydrate_embedded(root, &mut file.media, None);
         }
         let queries = QueryContext::new(&current);
         let layer_index = model::LayerIndex::new(current.root());
@@ -2137,7 +2137,11 @@ impl DocumentStore {
             }
         }
         if let Some(root) = self.root().cloned() {
-            crate::media_versions::hydrate_embedded(&root, &mut self.file.media);
+            crate::media_versions::hydrate_embedded(
+                &root,
+                &mut self.file.media,
+                Some(&receipt.version),
+            );
         }
         let was = self.is_dirty();
         self.saved_token = receipt.state_token;

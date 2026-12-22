@@ -216,6 +216,13 @@ const NEW_RUN_S: f64 = 0.5;
 const PLAY_FITS: f64 = 0.8;
 const QUICK_PLAYS: u32 = 24;
 const FITTING_PLAYS: u32 = 18;
+/// The GPU can cost far more than the pixels say at a higher resolution (a
+/// large picture sampled whole, where a smaller copy did below). What it cost
+/// is measured over this many frames after each change of resolution, and
+/// forgotten by this share a frame: a climb that failed is tried again once
+/// the content may have changed, sooner the less it missed by.
+const MEASURED_PLAYS: u32 = 8;
+const FORGOTTEN: f64 = 1. / 256.;
 /// A lower resolution that leaves the CPU with more than this share of its
 /// work does not help a CPU that is behind.
 const CPU_HELPED: f64 = 0.85;
@@ -231,7 +238,7 @@ pub struct PlayCost {
 }
 
 /// Auto's playback resolution, from what each stage sustains.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct AutoPlay {
     /// Index in [`PLAY_SCALES`].
     level: usize,
@@ -239,6 +246,12 @@ struct AutoPlay {
     behind: [f64; 2],
     /// The CPU's running mean cost at each resolution, once played (ms).
     cpu_at: [Option<f64>; PLAY_SCALES.len()],
+    /// What a frame costs the GPU at each resolution, against the lowest.
+    gpu_at: [f64; PLAY_SCALES.len()],
+    /// The GPU's running mean cost at this resolution (ms), and the last
+    /// resolution with its own, until they are compared.
+    gpu_mean: Option<f64>,
+    left: Option<(usize, f64)>,
     /// Of the last frames at this resolution (one bit each, newest lowest),
     /// which would have fit at each higher one, and how many there are.
     fitting: [u32; PLAY_SCALES.len()],
@@ -246,20 +259,60 @@ struct AutoPlay {
     warming: u32,
     last: Option<f64>,
 }
+impl Default for AutoPlay {
+    fn default() -> Self {
+        Self {
+            level: 0,
+            behind: [0.; 2],
+            cpu_at: Default::default(),
+            gpu_at: PLAY_SCALES.map(by_pixels),
+            gpu_mean: None,
+            left: None,
+            fitting: Default::default(),
+            plays: 0,
+            warming: 0,
+            last: None,
+        }
+    }
+}
+/// What a frame's pixels cost at `scale`, against the lowest resolution.
+fn by_pixels(scale: f64) -> f64 {
+    (scale / AUTO_FLOOR).powi(2)
+}
 impl AutoPlay {
     /// What a frame that cost `cost` here would cost each stage at `level`.
-    /// Pixels set the GPU's work; the CPU's is what it was seen to be there.
+    /// The GPU's work grows with the pixels or, once seen, by more; the CPU's
+    /// is what it was seen to be there.
     fn cost_at(&self, level: usize, cost: PlayCost) -> PlayCost {
-        let pixels = PLAY_SCALES[level] / PLAY_SCALES[self.level];
         let cpu = self.cpu_at[level]
             .zip(self.cpu_at[self.level].filter(|ms| *ms > 0.))
             .map_or(1., |(there, here)| there / here);
         PlayCost {
             cpu_ms: cost.cpu_ms * cpu,
-            gpu_ms: cost.gpu_ms * pixels * pixels,
+            gpu_ms: cost.gpu_ms * self.gpu_at[level] / self.gpu_at[self.level],
+        }
+    }
+    /// Compares the GPU's cost at this resolution with the one left for it.
+    fn measure(&mut self) {
+        let Some(((left, before), here)) = self.left.take().zip(self.gpu_mean) else {
+            return;
+        };
+        let (high, low, times) = if left < self.level {
+            (left, self.level, before / here.max(0.1))
+        } else {
+            (self.level, left, here / before.max(0.1))
+        };
+        let pixels = by_pixels(PLAY_SCALES[high]) / by_pixels(PLAY_SCALES[low]);
+        self.gpu_at[high] = self.gpu_at[low] * times.max(pixels);
+        // What is higher still costs no less than its pixels above this one.
+        for level in (0..high).rev() {
+            let pixels = by_pixels(PLAY_SCALES[level]) / by_pixels(PLAY_SCALES[high]);
+            self.gpu_at[level] = self.gpu_at[level].max(self.gpu_at[high] * pixels);
         }
     }
     fn go(&mut self, level: usize) {
+        self.measure();
+        self.left = self.gpu_mean.take().map(|ms| (self.level, ms));
         self.level = level;
         self.behind = [0.; 2];
         self.fitting = [0; PLAY_SCALES.len()];
@@ -295,6 +348,9 @@ impl AutoPlay {
         {
             self.warming = WARMING_PLAYS;
             self.behind = [0.; 2];
+            // Another place, perhaps: what it costs there is not known.
+            self.gpu_at = PLAY_SCALES.map(by_pixels);
+            (self.gpu_mean, self.left) = (None, None);
         }
         self.last = Some(at_s);
         if self.warming > 0 {
@@ -303,6 +359,10 @@ impl AutoPlay {
         }
         let mean = &mut self.cpu_at[self.level];
         *mean = Some(mean.map_or(cost.cpu_ms, |ms| ms + (cost.cpu_ms - ms) / 8.));
+        self.gpu_mean = Some(
+            self.gpu_mean
+                .map_or(cost.gpu_ms, |ms| ms + (cost.gpu_ms - ms) / 4.),
+        );
         for (behind, took) in self.behind.iter_mut().zip([cost.cpu_ms, cost.gpu_ms]) {
             *behind = (*behind + (took - frame_ms).min(frame_ms)).max(0.);
         }
@@ -321,6 +381,12 @@ impl AutoPlay {
             self.fitting[level] = ((self.fitting[level] << 1) | u32::from(fits)) & mask;
         }
         self.plays = (self.plays + 1).min(QUICK_PLAYS);
+        if self.plays == MEASURED_PLAYS {
+            self.measure();
+        }
+        for (at, scale) in self.gpu_at.iter_mut().zip(PLAY_SCALES) {
+            *at += (by_pixels(scale) - *at) * FORGOTTEN;
+        }
         if self.plays >= QUICK_PLAYS
             && let Some(level) =
                 (0..self.level).find(|l| self.fitting[*l].count_ones() >= FITTING_PLAYS)
@@ -580,6 +646,29 @@ mod tests {
         // From Full, far behind at once: straight to half.
         let mut p = Playing::new(false);
         assert_eq!(p.play(WARMING_PLAYS + 3, 20., 120.), AUTO_FLOOR);
+    }
+    /// Full costs the GPU fifty times half (a large picture's own pixels, not
+    /// a smaller copy's): playback tries it once, and again only after a
+    /// while; once the picture has gone it returns within that while.
+    #[test]
+    fn a_climb_that_costs_more_than_its_pixels_is_not_repeated_at_once() {
+        let mut p = Playing::new(false);
+        let mut play = |frames: u32, full: f64, reduced: f64| {
+            let mut climbs = 0;
+            for _ in 0..frames {
+                let before = p.scale();
+                let gpu = if before == 1. {
+                    full
+                } else {
+                    reduced / before.powi(2)
+                };
+                climbs += u32::from(p.play(1, 1., gpu) > before);
+            }
+            (climbs, p.scale())
+        };
+        let (climbs, _) = play(24 * 10, 60., 1.2);
+        assert!((1..=4).contains(&climbs), "{climbs} climbs in ten seconds");
+        assert_eq!(play(24 * 20, 5., 1.2).1, 1.);
     }
     /// A CPU that a lower resolution does not help goes back to Full and
     /// stays there; one it helps stays reduced without going up and down.
