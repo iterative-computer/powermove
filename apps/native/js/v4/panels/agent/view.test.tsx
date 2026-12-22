@@ -3660,3 +3660,67 @@ test("a table shares its width by its words and scrolls sideways past the panel"
   expect(header.props.style).toMatchObject({ minWidth: 148 });
   root.dispose();
 });
+
+test("@ is the first thing typed in a new composer", async () => {
+  const { root } = mount();
+  const asked: Parameters<Menu>[0][] = [];
+  await root.render(
+    <AgentView
+      publication={fixture()}
+      send={() => {}}
+      menu={async (r) => (asked.push(r), null)}
+    />,
+  );
+  const { id } = byId(root, "agent-composer-text");
+  await root.drive(id, "input", { value: "@" });
+  expect(asked).toMatchObject([{ anchor: id, typed: "names" }]);
+  root.dispose();
+});
+
+test("@ in the composer names something in the project, the caret after it", async () => {
+  const { root } = mount();
+  const actions: Action[] = [];
+  const asked: Parameters<Menu>[0][] = [];
+  let answer: unknown = "Background plate";
+  const p = fixture();
+  const render = () =>
+    root.render(
+      <AgentView
+        publication={{ ...p }}
+        send={(a) => void actions.push(a)}
+        menu={async (r) => (asked.push(r), answer)}
+      />,
+    );
+  const type = async (value: string) => {
+    await root.drive(byId(root, "agent-composer-text").id, "input", { value });
+    await Promise.resolve();
+  };
+  await render();
+  const anchor = byId(root, "agent-composer-text");
+  expect(byId(root, "agent-composer").props.metadata).toMatchObject({ menuAnchor: true });
+  await type("Darken ");
+  await type("Darken @");
+  expect(asked).toMatchObject([{ anchor: anchor.id, typed: "names", options: [] }]);
+  expect(actions.at(-1)).toMatchObject({
+    type: "draft",
+    text: "Darken @Background plate ",
+    selection: [25, 25],
+    base: "Darken @",
+    put: true,
+  });
+  // Put there by the host, the words reach a composer being typed in.
+  p.snapshot.draft = { ...p.snapshot.draft, text: "Darken @Background plate ", selection: [25, 25], put: 1 };
+  await render();
+  expect(byId(root, "agent-composer-text").props.metadata).toMatchObject({ hostValue: 1, hostCaret: 25 });
+  // An address is no name, and a menu closed unchosen leaves the draft.
+  await type("me");
+  await type("me@");
+  expect(asked).toHaveLength(1);
+  answer = null;
+  const before = actions.length;
+  await type("me@ ");
+  await type("me@ @");
+  expect(asked).toHaveLength(2);
+  expect(actions.slice(before).every((a) => !("put" in a))).toBe(true);
+  root.dispose();
+});

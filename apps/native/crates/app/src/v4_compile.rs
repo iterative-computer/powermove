@@ -2184,7 +2184,11 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             }
             "textOverflow" => {
                 if s == Some("ellipsis") {
-                    e = e.text_ellipsis().overflow_hidden();
+                    // One line fades out, as the timeline's names do; text
+                    // that wraps ends in an ellipsis.
+                    e = e
+                        .text_fade(px(crate::timeline_surface::NAME_FADE))
+                        .overflow_hidden();
                 } else if s == Some("middle") {
                     // A command or a path keeps its start and its end.
                     e = e.text_ellipsis_middle().overflow_hidden();
