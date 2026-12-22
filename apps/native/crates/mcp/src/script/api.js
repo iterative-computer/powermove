@@ -9641,8 +9641,6 @@
         },
       },
       geometry: makeGeometry((args) => run("edit_3d", args)),
-<<<<<<< origin/main
-=======
       comments: {
         list: async (o = {}) => {
           const pick = (key, allowed, base) => {
@@ -9687,7 +9685,6 @@
           await one({ type: "set_comment_status", comment: commentThread(id).id, status });
         },
       },
->>>>>>> land-379
       scene3d: {
         get: () => run("get_3d_scene", {}),
         edit: (args) => run("edit_3d", args),
