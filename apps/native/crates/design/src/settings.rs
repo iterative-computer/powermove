@@ -192,7 +192,7 @@ impl Settings {
             credits_air: 8.,
             app_icon: 20.,
             app_icon_gap: 10.,
-            dark_veil: 0.37,
+            dark_veil: 0.95,
             header_weight: 700.,
             heading_weight: 600.,
             group_weight: 600.,

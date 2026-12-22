@@ -782,22 +782,21 @@ impl Colors {
     /// and the accent. Every other neutral is the ink over a ground at an
     /// alpha step, raised where needed to clear its contrast floor.
     ///
-    /// Dark is graphite, as neutral as the system's own dark greys: a tint
-    /// this deep reads as mud, and beside a picture it skews its colour. The
-    /// grounds stand clear of black and step up from the viewer to the
-    /// floating surface, so elevation is tonal and a shadow still shows.
+    /// Dark is deep stone, one hue (56°) on every ground at a chroma of 0.005:
+    /// mixed hues this deep read as mud. A panel lies one small step above the
+    /// window, parted by its hairline more than by its fill.
     /// Light is a cool paper (hue 286°). The accent is Powermove orange; it
     /// marks one action or one state per view and is never a selected fill.
     pub fn of(scheme: Scheme) -> Self {
         let dark = scheme == Scheme::Dark;
         let (ink, window, panel, recess, viewer, floating) = if dark {
             (
-                oklch(0.955, 0., 0.),
-                oklch(0.178, 0., 0.),
-                oklch(0.243, 0.0012, 286.),
-                oklch(0.231, 0.0012, 286.),
-                oklch(0.16, 0., 0.),
-                oklch(0.298, 0.0015, 286.),
+                oklch(0.965, 0.002, 56.),
+                oklch(0.146, 0.005, 56.),
+                oklch(0.186, 0.005, 56.),
+                oklch(0.18, 0.005, 56.),
+                oklch(0.135, 0.004, 56.),
+                oklch(0.238, 0.006, 56.),
             )
         } else {
             (
@@ -1323,7 +1322,9 @@ impl Tokens {
                 match scheme {
                     Scheme::Dark => Translucency {
                         ground,
-                        window: if solid { 1. } else { 0.9 },
+                        // Less of the desktop than in light: at 0.9 a bright wallpaper
+                        // lifted the window onto the panel's own tone.
+                        window: if solid { 1. } else { 0.95 },
                         panel: 1.,
                         edge: 0.08,
                         line: 0.08,
@@ -1335,7 +1336,7 @@ impl Tokens {
                         selected: 0.1,
                         pressed: 0.14,
                         faint: 0.36,
-                        glass_tint: 0.9,
+                        glass_tint: 0.95,
                         glass_menu: 0.72,
                     },
                     Scheme::Light => Translucency {

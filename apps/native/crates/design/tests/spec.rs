@@ -1154,18 +1154,17 @@ fn neutrals_are_one_ink_over_a_ground() {
         assert!(steps.windows(2).all(|w| w[0] > w[1]), "{steps:?}");
         assert!(steps[3] >= 2., "faint still reads as text");
     }
-    // Dark is neutral graphite, light is cool paper.
+    // Dark is deep stone, light is cool paper: the identity v1 established.
     let panel = |scheme| pm_design::color::to_oklch(Colors::of(scheme).panel);
     assert!((250. ..300.).contains(&panel(Scheme::Light).2));
     let dark = Colors::of(Scheme::Dark);
     for ground in [dark.window, dark.panel, dark.panel_secondary, dark.viewer, dark.floating] {
-        let (_, chroma, _) = pm_design::color::to_oklch(ground);
-        assert!(chroma < 0.004, "#{ground:06x} is tinted ({chroma:.4})");
+        let (_, _, hue) = pm_design::color::to_oklch(ground);
+        assert!((30. ..90.).contains(&hue), "#{ground:06x} left the stone hue ({hue:.0})");
     }
-    // The grounds step up from the viewer, each clear of the one under it.
-    let steps = [dark.viewer, dark.window, dark.panel, dark.floating]
-        .map(|ground| pm_design::color::to_oklch(ground).0);
-    assert!(steps.windows(2).all(|w| w[1] - w[0] > 0.015), "{steps:?}");
+    // A panel is one small step above the window: seen, never a jump.
+    let step = panel(Scheme::Dark).0 - pm_design::color::to_oklch(dark.window).0;
+    assert!((0.03..0.05).contains(&step), "{step:.3}");
     assert_eq!(pm_design::color::oklch(1., 0., 0.), 0xffffff);
     assert_eq!(pm_design::color::oklch(0., 0., 0.), 0x000000);
 }

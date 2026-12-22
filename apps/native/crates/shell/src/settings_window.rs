@@ -9,7 +9,7 @@
 //! appearance and size from SVG: Pierre's glyphs (ours in its grammar where
 //! it has none) on a monochrome lit squircle.
 
-use crate::appkit::native_color_alpha;
+use crate::appkit::{native_color, native_color_alpha};
 use objc2::{
     AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     msg_send, rc::Retained, runtime::AnyObject, sel,
@@ -106,6 +106,9 @@ fn band(row: NSRect, width: f64) -> NSRect {
         NSSize::new(width - 2. * sidebar_inset(), row.size.height - gap),
     )
 }
+fn dark_colors() -> pm_design::Colors {
+    crate::theme::tokens(pm_design::Scheme::Dark, crate::tokens().accessibility).colors
+}
 fn dark_veil() -> f64 {
     st().dark_veil as f64
 }
@@ -120,18 +123,23 @@ pub fn is_settings(window: &NSWindow) -> bool {
         .is_some_and(|id| id.to_string() == IDENTIFIER)
 }
 
-/// The AppKit surface shades that give a Settings group a lighter face.
+/// The page's ground and the lighter face of a group on it. In dark they are
+/// the app's own panel and soft fill, so Settings and the main window are one
+/// palette; in light the system's paper pair already matches it.
 pub fn form_background(group: bool) -> Retained<NSColor> {
     let window = NSColor::windowBackgroundColor();
     let under_page = NSColor::underPageBackgroundColor();
+    let dark = dark_colors();
+    let (dark_page, dark_group) = (native_color(dark.panel), native_color(dark.fill));
     let provider = block2::RcBlock::new(move |appearance: std::ptr::NonNull<NSAppearance>| {
-        // Under-page is the softer ground in Aqua and the raised shade in Dark Aqua.
-        let color: &NSColor = if is_dark(unsafe { appearance.as_ref() }) == group {
-            &under_page
-        } else {
-            &window
+        let color: &NSColor = match (is_dark(unsafe { appearance.as_ref() }), group) {
+            (true, true) => &dark_group,
+            (true, false) => &dark_page,
+            (false, true) => &window,
+            // Under-page is the softer ground in Aqua.
+            (false, false) => &under_page,
         };
-        // The block retains both system colours for its lifetime.
+        // The block retains the colours for its lifetime.
         std::ptr::NonNull::from(color)
     });
     unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
@@ -1030,7 +1038,7 @@ impl SettingsChrome {
             veil.setHidden(!dark);
             if let Some(layer) = veil.layer() {
                 layer.setBackgroundColor(Some(
-                    &native_color_alpha(crate::scale().colors.black, dark_veil()).CGColor(),
+                    &native_color_alpha(dark_colors().window, dark_veil()).CGColor(),
                 ));
             }
         }
