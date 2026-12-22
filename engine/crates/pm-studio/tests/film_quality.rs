@@ -755,3 +755,66 @@ fn native_size_preview_retains_reflected_light_on_moving_print() {
         "mean integrated coverage {ratio}"
     );
 }
+
+/// A wide lens blurs the ground into the sky. The pixels it does that to show
+/// sky where the lens has no width, and still need the denoiser.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_blurred_horizon_has_no_specks() {
+    let (w, h) = (384, 216);
+    for visible in [true, false] {
+        let mut r = Renderer::new(w / 2, h / 2).unwrap();
+        if !r.has_hardware_rt() || !r.metalfx_enabled {
+            return;
+        }
+        r.synchronous_metalfx_init = true;
+        let mut s = edge();
+        // A visible sky, and a flat backdrop lit by the same one.
+        s.backdrop = Vec3::splat(0.7);
+        s.world.hdri = Some(pm_studio::environment::EnvironmentMap {
+            width: 8,
+            height: 4,
+            visible,
+            pixels: vec![Vec3::splat(0.7); 32],
+            ..Default::default()
+        });
+        s.materials[0] = Material::dielectric(Vec3::splat(0.08), 0.9);
+        s.objects[0].mesh.positions = vec![
+            v3(-900., 0., 9.),
+            v3(900., 0., 9.),
+            v3(900., 0., -900.),
+            v3(-900., 0., -900.),
+        ];
+        s.objects[0].mesh.normals = vec![v3(0., 1., 0.); 4];
+        let mut render = |f_stop: f32, frames: u32| {
+            let mut image = Vec::new();
+            for frame in 0..frames {
+                let x = frame as f32 * 0.02;
+                s.camera = Camera::lens(v3(x, 1., 5.), v3(x, 1., 0.), 35., f_stop);
+                s.camera.focus = Some(v3(x, 1., 3.));
+                r.set_scene(&s, &s.prepare());
+                r.set_void((!visible).then_some([0.7; 3]));
+                image = r.render_instant_metalfx(w, h, 1, 4, 2, frame == 0).unwrap().0;
+            }
+            image
+        };
+        let sharp = render(0., 1);
+        let image = render(0.7, 12);
+        let sky = (4 * 60 * w) as usize;
+        for (soft, sharp) in image[..sky].iter().zip(&sharp[..sky]) {
+            assert!(soft.abs_diff(*sharp) <= 1, "the open sky keeps its color");
+        }
+        // Every row crosses the same mix of sky and ground.
+        let rows: Vec<(f64, f64)> = (0..h)
+            .map(|y| {
+                let row = (0..w).map(|x| f64::from(image[4 * (y * w + x) as usize + 1]));
+                let mean = row.clone().sum::<f64>() / f64::from(w);
+                let spread = row.map(|v| (v - mean).powi(2)).sum::<f64>() / f64::from(w);
+                (mean, spread.sqrt())
+            })
+            .collect();
+        assert!(rows[60].0 - rows[150].0 > 40., "sky and ground differ");
+        let above = rows[90..108].iter().map(|r| r.1).fold(0., f64::max);
+        assert!(above < 5., "specks above the horizon {above}");
+    }
+}

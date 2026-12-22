@@ -698,6 +698,14 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   let ortho_z = (far - viewz) / (far - near);
   depth = select(clamp(select(persp_z, ortho_z, ortho), 0.0, 1.0), 0.0, is_flat_backdrop);
 
+  // An open lens mixes the ground and blurred objects into the sky next to
+  // them. MetalFX leaves a pixel at depth zero alone and keeps more noise
+  // where a surface turns away, so that mix flickered in a band of specks.
+  if (saved_lens > 0.0 && !found_hit && tf >= BIG) {
+    depth = max(depth, 1e-6);
+    normal = -ray1;
+  }
+
   var obj_disp = vec3f(0.0);
   var motion = vec2f(0.0);
   if (!is_flat_backdrop) {
