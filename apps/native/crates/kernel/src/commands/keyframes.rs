@@ -1032,7 +1032,7 @@ fn add_key(
     toggle: bool,
 ) -> Result<(), CommandError> {
     let (loc, mut layer, channel, path) =
-        properties::resolve(cx, layer_id, channel, properties::KeyMode::Keyframe)?;
+        properties::resolve(cx, layer_id, channel)?;
     let fps = track::safe_fps(cx.fps(loc.comp_id.as_deref()));
     let min_time = track::local_time(&layer, 0.0).min(0.0);
     let local = track::local_time(&layer, values::finite(time, "time")?.max(0.0));
@@ -1105,7 +1105,7 @@ fn clear_all(
     time: f64,
 ) -> Result<(), CommandError> {
     let (loc, mut layer, channel, path) =
-        properties::resolve(cx, layer_id, channel, properties::KeyMode::Keyframe)?;
+        properties::resolve(cx, layer_id, channel)?;
     let local = track::local_time(&layer, values::finite(time, "time")?);
     let prop = channels::get_mut(&mut layer, &path).expect("resolved");
     if track::keys_of(prop).is_empty() {
@@ -1298,7 +1298,7 @@ fn paste(
         return Err(CommandError::Invalid("new_ids must pair with keys".into()));
     }
     let (loc, mut layer, _, path) =
-        properties::resolve(cx, layer_id, channel, properties::KeyMode::Keyframe)?;
+        properties::resolve(cx, layer_id, channel)?;
     let comp = loc.comp_id.clone();
     let fps = cx.fps(comp.as_deref()).max(1.0);
     let duration = cx.duration(comp.as_deref()).max(0.0);
@@ -1349,8 +1349,8 @@ fn paste(
 /// `replaceKeyframes(command)`.
 fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), CommandError> {
     let (loc, mut layer, channel, path) =
-        properties::resolve(cx, &c.layer_id, &c.channel, properties::KeyMode::Keyframe)?;
-    if properties::preserves(cx, c.preserve_hand_edits, true)
+        properties::resolve(cx, &c.layer_id, &c.channel)?;
+    if cx.origin().preserves_hand_edits(c.preserve_hand_edits)
         && properties::locked_intent(&layer, &channel)
     {
         return Err(CommandError::PreservedHandEdit {

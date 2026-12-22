@@ -509,7 +509,6 @@ pub struct Host {
     pub(crate) steer_dismissed: Option<std::time::Instant>,
     /// The Settings page the next show asks for (Keyboard Shortcuts…).
     pub settings_page: Option<String>,
-    settings_kept_notes: Vec<String>,
     /// Settings › Extensions › History: the versions of the extension whose
     /// page asked last, by its id, and what its files wait on the person's
     /// OK for (permission names).
@@ -1247,7 +1246,6 @@ impl Controller {
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
-            "settingsKeptNotes":self.builtins.settings_kept_notes,
             "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
                 "waiting":(!waiting.is_empty()).then(|| pm_services::surfaces::store::waiting_text(waiting))})),
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
@@ -3816,16 +3814,6 @@ impl Controller {
         }
     }
     pub fn show_builtin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_builtin_with_notes(id, Vec::new(), window, cx);
-    }
-
-    fn show_builtin_with_notes(
-        &mut self,
-        id: &str,
-        kept_notes: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         // The Export sheet stands over a project in front: never over Home,
         // whatever asked for it (PM-472).
         if id == "export" && (self.session.is_none() || self.home_visible) {
@@ -3833,13 +3821,6 @@ impl Controller {
         }
         self.start_builtins(cx);
         if id == "settings" {
-            let notes_changed = self.builtins.settings_kept_notes != kept_notes;
-            self.builtins.settings_kept_notes = kept_notes;
-            // Settings republishes with the notes to mark, and the project's
-            // notes as they are now, open or not (its window outlives a close).
-            if notes_changed {
-                self.update_builtins(cx);
-            }
             // Settings › Media shows the protected folders as they are now,
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
@@ -3857,13 +3838,8 @@ impl Controller {
                 if let Some(page) = self.builtins.settings_page.take()
                     && let Some(runtime) = self.builtins.runtime.clone()
                 {
-                    let facts = notes_changed.then(|| self.facts_deferred(cx));
                     cx.background_executor()
                         .spawn(async move {
-                            if let Some((mut facts, io)) = facts {
-                                io.resolve(&mut facts);
-                                runtime.update_facts(facts);
-                            }
                             if let Ok(ticket) = runtime.show_section("settings", &page) {
                                 let _ = ticket.await;
                             }
@@ -4803,18 +4779,10 @@ impl Controller {
                     let page = match request.input["section"].as_str() {
                         Some("transcription") => "transcription",
                         Some("account") => "account",
-                        Some("memory") => "memory",
                         _ => "providers",
                     };
                     self.builtins.settings_page = Some(page.into());
-                    let kept_notes = request.input["keptNotes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                    self.show_builtin_with_notes("settings", kept_notes, window, cx);
+                    self.show_builtin("settings", window, cx);
                     Ok(Value::Null)
                 }
                 "agent.previewAttachment" => {
@@ -5163,10 +5131,7 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "settings.present" => {
-                    // Settings' own model brings its window forward: the
-                    // notes a Remembered row opened it at stay marked.
-                    let kept = self.builtins.settings_kept_notes.clone();
-                    self.show_builtin_with_notes("settings", kept, window, cx);
+                    self.show_builtin("settings", window, cx);
                     Ok(Value::Null)
                 }
                 "settings.close" => {

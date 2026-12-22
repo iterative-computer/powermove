@@ -531,12 +531,7 @@ impl Controller {
                                     let result = cx
                                         .background_executor()
                                         .spawn(async move {
-                                            let result =
-                                                runtime.agent_quick_prompt(&thread, &message);
-                                            if result.is_ok() {
-                                                pm_mcp::coedit::record_steer(runtime.project_id());
-                                            }
-                                            result
+                                            runtime.agent_quick_prompt(&thread, &message)
                                         })
                                         .await;
                                     let succeeded = result.is_ok();

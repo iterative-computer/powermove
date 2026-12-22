@@ -22,9 +22,11 @@ use crate::pipelines::PassBlend;
 use crate::plan::{Background, CompPlan, Content, Draw, OutputView, Source};
 use crate::shader_layers::ProgramRef;
 
-/// A split is made only above this many unchanged draws.
+/// A split is made only above this many unchanged draws, or above resampled
+/// ones that cost more than a copy ([`worth_copying`]).
 const MIN_KEPT: usize = 8;
-/// A kept copy is moved up only when this many more draws are unchanged.
+/// A kept copy is moved up only when this many more draws are unchanged, or
+/// resampled ones that cost more than a copy.
 const MIN_RAISE: usize = 32;
 
 /// What the kept pixels were drawn for.
@@ -58,6 +60,8 @@ struct Kept {
     stills: Vec<(std::path::PathBuf, Option<(u64, u128)>)>,
     shaders: Vec<pm_glsl::Key>,
     target: Target,
+    /// The last frame drawn from the copy, or the one that made it.
+    epoch: u64,
 }
 
 /// The stills `draws` read, once each, with their size and modification
@@ -209,6 +213,41 @@ fn equal_draw(a: &Draw, b: &Draw) -> bool {
     a.layer == b.layer && a.matrix == b.matrix && equal_content(&a.content, &b.content)
 }
 
+/// Whether not drawing `draws` again is worth a copy of the target: there
+/// are `count` of them, or the stills and nested compositions resampled
+/// among them cover a quarter of it. A resampled pixel reads 36 texels and
+/// more, a copied one a single one.
+fn worth_copying(draws: &[Draw], count: usize, plan: &CompPlan) -> bool {
+    let (w, h) = (f64::from(plan.width), f64::from(plan.height));
+    let area = |draw: &Draw| {
+        let Content::Placed(placed) = &draw.content else {
+            return 0.0;
+        };
+        let resampled = placed.plane.is_none()
+            && placed.level2 == Some(crate::sampling::Sampling::Final)
+            && matches!(
+                placed.content,
+                Content::Texture {
+                    source: Source::Image { .. } | Source::Comp(_),
+                    ..
+                }
+            );
+        if !resampled {
+            return 0.0;
+        }
+        let [a, b, c, d, e, f] = draw.matrix;
+        let span = |from: f64, u: f64, v: f64, max: f64| {
+            let (lo, hi) = (
+                from + u.min(0.0) + v.min(0.0),
+                from + u.max(0.0) + v.max(0.0),
+            );
+            (hi.min(max) - lo.max(0.0)).max(0.0)
+        };
+        (span(e, a, c, w) * span(f, b, d, h)).min((a * d - b * c).abs())
+    };
+    draws.len() >= count || draws.iter().map(area).sum::<f64>() >= w * h / 4.0
+}
+
 fn copy(encoder: &mut wgpu::CommandEncoder, from: &Target, to: &Target) {
     encoder.copy_texture_to_texture(
         from.texture.as_image_copy(),
@@ -244,7 +283,7 @@ pub(crate) fn seed(
         .zip(draws)
         .take_while(|(a, b)| !matches!(b.content, Content::Composite(_)) && equal_draw(a, b))
         .count();
-    let start = match &prefix.kept {
+    let start = match &mut prefix.kept {
         Some(kept)
             if kept.draws.len() <= draws.len()
                 && kept.draws.iter().zip(draws).all(|(a, b)| equal_draw(a, b))
@@ -258,6 +297,9 @@ pub(crate) fn seed(
                     .all(|key| exec.shaders.can_reuse_pixels(key, &exec.effects.watchdog)) =>
         {
             copy(encoder, &kept.target, target);
+            kept.epoch = exec
+                .media
+                .keep_stills(kept.stills.iter().map(|(p, _)| p.as_path()), kept.epoch);
             prefix.reused_frames += 1;
             prefix.reused_draws += kept.draws.len() as u64;
             pm_perf::bump(pm_perf::Counter::FramePrefixHits);
@@ -283,8 +325,9 @@ pub(crate) fn seed(
     } else {
         MAX_RETAINED_BYTES
     };
-    if same < min_kept
-        || (start != 0 && same < start + MIN_RAISE)
+    if same == start
+        || !worth_copying(&draws[..same], min_kept, plan)
+        || (start != 0 && !worth_copying(&draws[start..same], MIN_RAISE, plan))
         || target.bytes() + exec.groups.as_ref().map_or(0, |groups| groups.bytes()) > max_retained
     {
         if start == 0
@@ -301,7 +344,15 @@ pub(crate) fn seed(
         groups.prefix_bytes = target.bytes();
     }
     let stamps = stills(&draws[..same]);
-    let reported = (exec.failures.len(), exec.unsupported.len());
+    // A still drawn from a stand-in is drawn again once it is decoded.
+    let reports = |exec: &Exec<'_>| {
+        (
+            exec.failures.len(),
+            exec.unsupported.len(),
+            exec.media.stand_ins.len(),
+        )
+    };
+    let reported = reports(exec);
     let resolved = exec.render_draws(
         encoder,
         plan,
@@ -311,7 +362,7 @@ pub(crate) fn seed(
         PassBlend::Over,
         start == 0,
     );
-    let clean = (exec.failures.len(), exec.unsupported.len()) == reported
+    let clean = reports(exec) == reported
         && resolved
             .iter()
             .all(|r| r.solid.is_some() || r.view.is_some());
@@ -337,6 +388,7 @@ pub(crate) fn seed(
             stills: stamps,
             shaders,
             target: kept,
+            epoch: exec.media.frame_epoch,
         });
     } else if let Some(k) = prefix.kept.take() {
         exec.pool.give(k.target);

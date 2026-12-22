@@ -282,7 +282,7 @@ fn set_layer_refusals_have_the_old_messages() {
         Origin::Interface,
     );
     assert_eq!(e.to_string(), "Parenting would create a cycle");
-    // Humans may unlock; agents may not.
+    // Agents can explicitly unlock a layer.
     let unlock = patch(
         "locked",
         LayerPatch {
@@ -291,10 +291,10 @@ fn set_layer_refusals_have_the_old_messages() {
         },
     );
     assert!(matches!(
-        refused(&mut s, unlock.clone(), Origin::Agent),
+        refused(&mut s, unlock.clone(), Origin::Extension),
         CommandError::Locked { .. }
     ));
-    run(&mut s, unlock);
+    s.execute(unlock.into(), Origin::Agent).unwrap();
     assert_eq!(get(&layer(&s, "locked"), &["lock"]), &Value::Bool(false));
 }
 

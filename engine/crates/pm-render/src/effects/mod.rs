@@ -75,6 +75,8 @@ struct Entry {
     retry: Option<retry::Retry>,
     /// Its shader addresses physical texels ([`physical_idiom`]).
     physical: bool,
+    /// Its shader may read the clock ([`reads_clock`]).
+    clock: bool,
     /// True only when the fragment source matches a compiled-in shipped
     /// built-in shader verbatim, allowing in-process translation/finish.
     trusted_builtin: bool,
@@ -511,6 +513,14 @@ fn prepare_trusted_shared(
         }
     }
     prepared
+}
+
+/// Whether GLSL `source` may read `u_time` or `u_frame`: it names one again
+/// after declaring it, or splices lines (which could spell a name in parts).
+fn reads_clock(source: &str) -> bool {
+    source.matches("u_time").count() > 1
+        || source.matches("u_frame").count() > 1
+        || source.contains('\\')
 }
 
 /// Whether GLSL `source` addresses the physical raster: `texelFetch`,
@@ -1276,6 +1286,7 @@ impl Effects {
                     program: None,
                     retry: None,
                     physical: physical_idiom(&glsl.source),
+                    clock: reads_clock(&glsl.source),
                     trusted_builtin: true,
                     lazy_source: Some((glsl.source.clone(), glsl.body_line_offset)),
                     identity: Default::default(),
@@ -1323,6 +1334,7 @@ impl Effects {
                 program: None,
                 retry: None,
                 physical: physical_idiom(&glsl.source),
+                clock: reads_clock(&glsl.source),
                 trusted_builtin: false,
                 lazy_source: None,
                 identity: Default::default(),
@@ -1345,6 +1357,24 @@ impl Effects {
         self.entries
             .get(&(kind, DefinitionId::from(id)))
             .map(|e| &e.status)
+    }
+
+    /// The time a chain of `steps` is drawn with at `time`: zero when no step
+    /// reads the clock, so equal chains compare equal at every time (the
+    /// samples of a blurred frame, successive frames).
+    fn chain_time(&self, steps: &[plan::EffectStep], time: f64) -> f64 {
+        let clock = |step: &plan::EffectStep| {
+            step.temporal
+                || !step.references.is_empty()
+                || self
+                    .entries
+                    .get(&(
+                        DefinitionKind::Effect,
+                        DefinitionId::from(step.definition.as_str()),
+                    ))
+                    .is_none_or(|e| e.clock || !matches!(e.status, Status::Ready))
+        };
+        if steps.iter().any(clock) { time } else { 0. }
     }
 
     /// Whether `step` is statically proven to execute an early-return identity
@@ -1893,8 +1923,8 @@ impl crate::composite::EffectHost for Effects {
                 passes: exec::chain_passes(exec::Chain {
                     inputs: vec![],
                     layer: crate::js::layer_id(layer),
+                    time: self.chain_time(&steps, frame.time),
                     steps,
-                    time: frame.time,
                     sources,
                     // Source rasters (`effectSpace: source`) are never a
                     // boundary group's chain: not reviewed here.
@@ -1984,8 +2014,8 @@ impl crate::composite::EffectHost for Effects {
             passes: exec::chain_passes(exec::Chain {
                 inputs: vec![],
                 layer: crate::js::layer_id(layer),
+                time: self.chain_time(&steps, frame.time),
                 steps,
-                time: frame.time,
                 sources,
                 zero_preserving,
             }),
@@ -2190,6 +2220,44 @@ mod tests {
             pm_protocol::validate::Validate::validate(d)
                 .unwrap_or_else(|e| panic!("{}: {e:?}", d.id.as_str()));
         }
+    }
+
+    /// Only a step that can read the clock ties its chain to the time, so the
+    /// samples of a blurred frame share a still precomp with a blur inside.
+    #[test]
+    fn a_chain_is_drawn_with_the_time_only_when_a_shader_reads_it() {
+        let mut set = builtin_definitions();
+        let mut frame = set
+            .definitions
+            .iter()
+            .find(|d| d.id.as_str() == "blur")
+            .unwrap()
+            .clone();
+        frame.id = DefinitionId::from("acme.frame");
+        frame.origin = pm_protocol::definitions::DefinitionOrigin::Local;
+        let glsl = frame.glsl.as_mut().unwrap();
+        glsl.source = "#version 300 es\nprecision highp float;\nuniform float u_frame;\n\
+            out vec4 o;\nvoid main(){ o = vec4(fract(u_frame * .1)); }"
+            .into();
+        set.definitions.push(frame);
+        let mut effects = Effects::new("test");
+        effects.set_snapshot(&set).unwrap();
+        for def in set.definitions.iter().filter(|d| d.kind == DefinitionKind::Effect) {
+            let step = plan::effect_step(def, "x", &[]);
+            let clock = ["grain", "displace", "acme.frame"].contains(&def.id.as_str());
+            let time = effects.chain_time(&[step], 1.5);
+            assert_eq!(time, if clock { 1.5 } else { 0. }, "{}", def.id.as_str());
+        }
+        let mut step = plan::effect_step(
+            effects.get(DefinitionKind::Effect, "blur").unwrap(),
+            "x",
+            &[],
+        );
+        step.temporal = true;
+        assert_eq!(effects.chain_time(&[step.clone()], 1.5), 1.5);
+        step.temporal = false;
+        step.definition = "acme.unknown".into();
+        assert_eq!(effects.chain_time(&[step], 1.5), 1.5);
     }
 
     /// A build refused because every compiler slot was busy (prewarm at

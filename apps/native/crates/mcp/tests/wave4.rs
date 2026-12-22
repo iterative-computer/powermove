@@ -51,19 +51,8 @@ fn external_session_gates_replay_captured_cases_with_app_editor_admission() {
         assert_eq!(oracle["cases"].as_array().unwrap().len(), count);
         let f = Fixture::new();
         let mut covered = std::collections::HashSet::new();
-        let mut superseded_memory_cases = 0;
         let mut admitted_app_editor_cases = 0;
         for test in oracle["cases"].as_array().unwrap() {
-            // project_memory was implemented after v1.2.0. Its three old
-            // "unknown tool" bodies are superseded by the main memory contract;
-            // replay every session gate and every other legacy body unchanged.
-            if tag == "v1.2.0"
-                && test["tool"] == "project_memory"
-                && test["error"] == "Unknown Powermove tool: project_memory"
-            {
-                superseded_memory_cases += 1;
-                continue;
-            }
             let mut session = f.session();
             let state = test["state"].as_str().unwrap();
             if state == "closed" {
@@ -98,6 +87,8 @@ fn external_session_gates_replay_captured_cases_with_app_editor_admission() {
             // Keep frozen external admission evidence; only the refusal wording
             // changes so outside clients are not told they chose a plan mode.
             let expected = match test["error"].as_str().unwrap() {
+                _ if tool == "project_memory" && !matches!(state, "none" | "closed") =>
+                    "Unknown Powermove tool: project_memory",
                 "This planning run can only inspect the project."
                 | "Planning access cannot publish extensions." => {
                     "This connection can only inspect the project."
@@ -111,7 +102,6 @@ fn external_session_gates_replay_captured_cases_with_app_editor_admission() {
             );
             covered.insert(tool.to_owned());
         }
-        assert_eq!(superseded_memory_cases, if tag == "main" { 0 } else { 3 });
         assert_eq!(admitted_app_editor_cases, 1);
         let tools = if tag == "main" {
             catalog::catalog()
@@ -146,7 +136,7 @@ fn rpc_preserves_plain_error_content_and_transport_argument_precedence() {
 }
 
 #[test]
-fn project_memory_inventory_matches_pinned_main_and_retains_legacy_evidence() {
+fn project_memory_is_absent_from_the_live_catalog() {
     // A511/A512 remain named cutover requirements. A false tagged attribution
     // must neither silently grow the frozen catalog nor erase project data.
     let actual = std::process::Command::new("node")
@@ -165,7 +155,7 @@ fn project_memory_inventory_matches_pinned_main_and_retains_legacy_evidence() {
     assert_eq!(evidence["projectMemoryTool"], true);
     assert_eq!(evidence["projectStateMentionsMemory"], true);
     assert_eq!(evidence["projectStateReturnsMemory"], true);
-    assert!(catalog::spec("project_memory").is_some());
+    assert!(catalog::spec("project_memory").is_none());
     assert!(!catalog::permits("inspection", "project_memory"));
 }
 
@@ -496,9 +486,9 @@ fn remaining_16_bodies_remain_explicit_blockers_without_mutating_the_project() {
     assert_eq!(pending.len(), 14);
     let historical = evidence["cases"].as_array().unwrap();
     assert_eq!(historical.len(), 35);
-    // Studio and durable project-memory bodies have their own admitted regressions.
+    // Studio remains available. Agent notes have been retired.
     assert!(catalog::IMPLEMENTED.contains(&"edit_3d"));
-    assert!(catalog::IMPLEMENTED.contains(&"project_memory"));
+    assert!(!catalog::IMPLEMENTED.contains(&"project_memory"));
     let cases = historical
         .iter()
         .filter(|c| pending.contains(c["tool"].as_str().unwrap()))
