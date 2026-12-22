@@ -1099,6 +1099,7 @@ fn store_source_browses_folders_and_opens_files_in_the_page() {
     click(cx, "store-row-soft-glow");
     shown(cx, "store-source-toggle");
     assert!(cx.debug_bounds("store-about").is_some());
+    assert!(cx.debug_bounds("store-api").is_some());
 
     // Read 3 Files: the facts and About give way to the tree, open on the
     // release's entry file.
