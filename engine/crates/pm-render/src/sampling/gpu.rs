@@ -785,12 +785,23 @@ impl Resampler {
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
     ) {
-        let views: Vec<_> = (0..texture.mip_level_count())
-            .map(|level| mip_view(texture, level))
-            .collect();
+        self.fill_mips_from(device, encoder, texture, texture, texture.mip_level_count());
+    }
+
+    /// Fills levels 1 to `count - 1` of `texture` from level 0 of `source`,
+    /// which may be a texture of its own.
+    pub(crate) fn fill_mips_from(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        texture: &wgpu::Texture,
+        count: u32,
+    ) {
+        let views: Vec<_> = (1..count).map(|level| mip_view(texture, level)).collect();
         // Keep hardware UNORM quantization between levels.
         let batch = self.down[format_index(texture.format())].len();
-        self.write_levels(device, encoder, &views[0], &views[1..], 1, batch);
+        self.write_levels(device, encoder, &mip_view(source, 0), &views, 1, batch);
     }
 
     pub fn pipeline(&self, format: wgpu::TextureFormat, blend: PassBlend) -> &wgpu::RenderPipeline {

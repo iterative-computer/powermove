@@ -889,6 +889,9 @@ pub struct Effects {
     /// ([`versions::for_document`]).
     pub(crate) effect_types: crate::doc_walk::SubtreeMemo<String>,
     mips: Option<crate::sampling::gpu::Resampler>,
+    /// The reduced copy the frame's blurs sample ([`exec::Gpu::reduced`]);
+    /// dropped when the frame is recorded.
+    pub(crate) reduced: Option<pm_gpu::Target>,
     simple: PixelPipelines,
     /// Programs built ahead of their first frame (decision PROBE-1).
     prewarm: prewarm::Prewarm,
@@ -1077,6 +1080,7 @@ impl Effects {
             assets: Default::default(),
             effect_types: Default::default(),
             mips: None,
+            reduced: None,
             file_app_version: None,
             versioned_builtins: false,
             bypass_missing: false,
