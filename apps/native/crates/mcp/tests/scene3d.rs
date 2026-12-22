@@ -676,7 +676,13 @@ fn procedural_geometry_script_builds_editable_instances_and_replaces_only_the_me
 fn procedural_geometry_invalid_color_or_track_cannot_partially_edit_a_scene() {
     let f = Fixture::new();
     let mut s = f.session();
-    let before = f.read();
+    // A failed script is undone: the project is as it was, its revision later.
+    let content = || {
+        let mut project = f.read();
+        project.as_object_mut().unwrap().remove("revision");
+        project
+    };
+    let before = content();
     for failure in [
         "g.track([1,1], t=>t)",
         "g.surface(g.sphere(5), [1,1,1])",
@@ -700,7 +706,7 @@ fn procedural_geometry_invalid_color_or_track_cannot_partially_edit_a_scene() {
                 .contains("pm.geometry:"),
             "{result}"
         );
-        assert_eq!(f.read(), before);
+        assert_eq!(content(), before);
     }
     let bad = json!({"operation":"add_object","object":{"source":{"mesh":{
         "positions":[0,0,0,1,0,0,0,1,0],"colors":[1,0,0]
