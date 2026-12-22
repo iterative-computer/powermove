@@ -267,6 +267,42 @@ fn wide_reaches_stay_bit_identical() {
 
 /// Drop Shadow v1 and v2 are zero-preserving and scissor bit-identically
 /// across angles, distances, softness, shadow-only mode, rotation, and scale.
+/// The wide blurs sample a reduced copy of their source. The frame has one,
+/// whatever the number of passes: five passes used to make five.
+#[test]
+fn a_frame_of_wide_blurs_allocates_one_reduced_copy() {
+    let _gpu = gpu();
+    let mut r = Renderer::headless().unwrap();
+    let variant = Variant {
+        precision: Precision::Float16,
+        linear: false,
+        kind: OutputKind::Preview,
+        region: None,
+        scale: 1.,
+    };
+    let mut allocated = |radius: f64| {
+        let mut a = solid("a", "#F0C040", 40, 30, 60., 50.);
+        a["fx"] = json!([blur2(radius, false)]);
+        let mut b = solid("b", "#40A0F0", 30, 30, 180., 60.);
+        b["fx"] = json!([shadow2(6., 40., radius, 80., false)]);
+        let v = project(W, H, 2., no_fill(), vec![a, b]);
+        // The first frame fills the pools.
+        render(&mut r, &v, 0., &variant);
+        let before = pm_perf::snapshot();
+        render(&mut r, &v, 0.5, &variant);
+        pm_perf::snapshot()
+            .since(&before)
+            .get(pm_perf::Counter::TextureAllocBytes)
+    };
+    let (narrow, wide) = (allocated(4.), allocated(90.));
+    let copy = u64::from(W * H) * 8 * 4 / 3;
+    let extra = wide.saturating_sub(narrow);
+    assert!(
+        extra > copy / 2 && extra <= copy + copy / 8,
+        "{extra} bytes more than a frame of narrow blurs; one reduced copy is {copy}"
+    );
+}
+
 #[test]
 fn shadow_v1_and_v2_scissored_passes_are_bit_identical() {
     let _gpu = gpu();
