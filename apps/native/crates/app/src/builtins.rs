@@ -3342,8 +3342,22 @@ impl Controller {
         // is laid out only by the style it is given, so one there, asked for
         // the full width of a box sized by it, came out with none and the
         // panel's + and menu did not show. Drawn in place instead.
+        // The row already keeps its distances, so the room the panel's own
+        // header leaves at its ends is taken off.
         if tabbed {
-            return Some(div().flex().h_full().child(header).into_any_element());
+            let ends = self.host.borrow().tokens.metrics.inset;
+            return Some(
+                div()
+                    .flex()
+                    .h_full()
+                    .child(
+                        div()
+                            .flex_none()
+                            .when(id != "timeline", |d| d.mx(px(-ends)))
+                            .child(header),
+                    )
+                    .into_any_element(),
+            );
         }
         // Alone in its row: cached, drawn again only when its panel changes
         // (it observes the panel), not with every frame the window draws.

@@ -134,6 +134,13 @@ impl TabSlides {
         self.moving.clear();
         self.clock.rest();
     }
+    /// The next frame's tabs slide from `places` (each tab's left edge and
+    /// its header's top), where a drag last drew them.
+    pub(crate) fn resume(&mut self, places: Vec<(String, (f32, f32))>) {
+        self.moving.clear();
+        self.last.extend(places);
+        self.armed = true;
+    }
     /// Start of a frame: steps what is under way.
     pub fn begin(&mut self) {
         let now = now();

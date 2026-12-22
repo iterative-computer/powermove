@@ -183,6 +183,61 @@ fn tabbed_project_header_keeps_all_four_controls_visible(cx: &mut gpui::TestAppC
     assert_tabbed_header_fits(cx, 1, "assets", &["List", "Grid", "Search Media", "Add"]);
 }
 
+/// Showing another tab moves nothing: neither the tabs nor the “…” that ends
+/// their row, whatever tools the panel shown has and however narrow it is.
+#[gpui::test]
+fn showing_another_tab_moves_none(cx: &mut gpui::TestAppContext) {
+    for width in [480., 330., 220.] {
+        let probes = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+            let mut editor = Editor::new(tokens, None, cx);
+            editor.integration = Some(Rc::new(DockFixture(probes, true, RefCell::default())));
+            editor.layout.close_panel("assets").unwrap();
+            let right = editor.layout.docks.iter_mut().find(|dock| dock.id == "right").unwrap();
+            right.size = Some(width);
+            right.groups = vec![layout::Group {
+                tabs: ["agent", "assets", "notes"].map(str::to_owned).into(),
+                active: 0,
+                size: None,
+                collapsed: false,
+            }];
+            editor
+        });
+        let mut rows = vec![];
+        for active in [0, 1, 2, 0] {
+            view.update(cx, |editor, cx| {
+                let (dock, group, _) = editor.layout.find("agent").unwrap();
+                editor.layout.docks[dock].groups[group].active = active;
+                cx.notify();
+            });
+            for _ in 0..3 {
+                cx.run_until_parked();
+                view.update(cx, |_, cx| cx.notify());
+            }
+            cx.run_until_parked();
+            let tabs: Vec<_> = view.read_with(cx, |editor, _| {
+                let (dock, group, _) = editor.layout.find("agent").unwrap();
+                editor.rendered_tab_labels[&(dock, group)]
+                    .iter()
+                    .map(|label| (label.left, label.tab_width))
+                    .collect()
+            });
+            rows.push((tabs, cx.debug_bounds("panel-options-agent")));
+            assert!(rows[0].1.is_some(), "“…” shows for every panel");
+        }
+        if width > 300. {
+            assert!(rows.iter().all(|row| *row == rows[0]), "{width} pt: {rows:?}");
+        } else {
+            // A strip that scrolls brings the tab shown into view; its tabs
+            // keep their widths.
+            let widths = |row: usize| rows[row].0.iter().map(|tab| tab.1).collect::<Vec<_>>();
+            assert!((0..4).all(|row| widths(row) == widths(0) || widths(row).len() != widths(0).len()));
+            assert!(rows.iter().all(|row| row.1 == rows[0].1));
+        }
+    }
+}
+
 fn assert_tabbed_header_fits(cx: &mut gpui::TestAppContext, active: usize, id: &str, labels: &[&str]) {
     let probes = Rc::new(RefCell::new(Vec::new()));
     let recorded = probes.clone();

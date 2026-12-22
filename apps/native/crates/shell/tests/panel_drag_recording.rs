@@ -107,6 +107,33 @@ fn script() -> Vec<Step> {
         Wait(0.5),
         Mark,
         Wait(0.3),
+        // Along its own strip past a neighbour, out, and into the strip above.
+        Move(0.4, tab("fxbrowser")),
+        Press,
+        Move(
+            0.5,
+            Box::new(|v| {
+                let r = v.tab_rect("fxbrowser").expect("a tab");
+                (r.x + r.w * 1.35, r.y + r.h / 2. + 4.)
+            }),
+        ),
+        Mark,
+        Move(0.5, within("viewer", 0.9, 0.7)),
+        Mark,
+        Move(
+            0.7,
+            Box::new(|v| {
+                let r = v.tab_rect("pexels-fixture").expect("a tab");
+                (r.x + r.w, r.y + r.h / 2.)
+            }),
+        ),
+        Mark,
+        Wait(0.3),
+        Mark,
+        Release,
+        Mark,
+        Wait(0.5),
+        Mark,
         // A cancel: Project out under the viewer, then Escape.
         Move(0.6, tab("assets")),
         Wait(0.15),
