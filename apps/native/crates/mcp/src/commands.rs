@@ -49,6 +49,8 @@ pub const OPERATIONS: &[&str] = &[
     "delete_layers",
     "reorder_layer",
     "group_layers",
+    "set_smart_controls",
+    "stretch_smart_group",
     "ungroup_layers",
     "move_to_group",
     "add_effect",
@@ -1365,11 +1367,45 @@ fn plan_on_store(
             "group_layers" => {
                 let group_id = pm_kernel::new_id("L");
                 data = json!({"id":group_id});
-                GroupCommand::Group {
-                    layer_ids: targets(&c, &p, &batch.selection)?,
+                let layer_ids = targets(&c, &p, &batch.selection)?;
+                let name = text(&c, "name");
+                if let Some(controls) = c.get("smartControls") {
+                    GroupCommand::Smart {
+                        group_id,
+                        members: Some(layer_ids),
+                        name,
+                        controls: model(controls),
+                        time,
+                    }
+                    .into()
+                } else {
+                    GroupCommand::Group {
+                        layer_ids,
+                        group_id,
+                        name,
+                        time,
+                    }
+                    .into()
+                }
+            }
+            "set_smart_controls" => {
+                let group_id = target()?;
+                data = json!({"id":group_id});
+                GroupCommand::Smart {
                     group_id,
-                    name: text(&c, "name"),
+                    members: None,
+                    name: None,
+                    controls: model(&c["controls"]),
                     time,
+                }
+                .into()
+            }
+            "stretch_smart_group" => {
+                let group_id = target()?;
+                data = json!({"id":group_id});
+                GroupCommand::Stretch {
+                    group_id,
+                    factor: number(&c, "factor", 0.)?,
                 }
                 .into()
             }
@@ -2404,6 +2440,23 @@ fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+
+    #[test]
+    fn smart_group_commands_round_trip_through_planner() {
+        let project = json!({"id":"P","name":"Plan","compId":"C","compName":"Main","w":320,"h":180,
+            "fps":30,"dur":4,"bg":"#000000","assets":{},"comps":{},
+            "layers":[{"id":"t","type":"text","name":"Title","from":0,"dur":2,"on":true,
+                "d":{"text":"Headline"},"p":{"opacity":{"v":100,"kf":[],"expr":null}}}]});
+        let commands = super::clean_commands(&[
+            json!({"type":"group_layers","targets":["t"],"name":"Intro","smartControls":[{"layer":"t","path":"c.text","label":"Title"}]}),
+            json!({"type":"set_smart_controls","target":"$selection","controls":[{"layer":"t","path":"opacity","label":"Visibility"}]}),
+            json!({"type":"stretch_smart_group","target":"$selection","factor":1.5}),
+        ]).unwrap();
+        let batch =
+            super::plan_cleaned_with_definitions(&project, &[], &commands, 0., None).unwrap();
+        assert_eq!(batch.commands.len(), 3);
+        assert_eq!(batch.results[0]["data"]["id"], batch.selection[0]);
+    }
 
     #[test]
     fn label_color_patch_validates_names_hex_and_reset() {

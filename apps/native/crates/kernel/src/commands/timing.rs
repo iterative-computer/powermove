@@ -419,11 +419,11 @@ fn set_content(layer: &mut Value, key: &str, v: Value) {
 }
 
 /// `shiftAllCues(cues, by)`: every cue and word time moves by `by`.
-fn shift_cues(cues: &mut [Value], by: f64) {
+fn shift_and_scale_cues(cues: &mut [Value], by: f64, factor: f64) {
     for cue in cues {
         for k in ["start", "end"] {
             if let Some(t) = values::num(cue, k) {
-                values::obj(cue).insert(k, Value::Number(t + by));
+                values::obj(cue).insert(k, Value::Number(t * factor + by));
             }
         }
         if let Some(words) = cue
@@ -434,7 +434,7 @@ fn shift_cues(cues: &mut [Value], by: f64) {
             for w in words {
                 for k in ["start", "end"] {
                     if let Some(t) = values::num(w, k) {
-                        values::obj(w).insert(k, Value::Number(t + by));
+                        values::obj(w).insert(k, Value::Number(t * factor + by));
                     }
                 }
             }
@@ -462,7 +462,7 @@ pub(super) fn start_patch(layer: &mut Value, source: &Value, next_from: f64) {
     {
         let delta = next_from - from;
         if delta.is_finite() && delta != 0.0 {
-            shift_cues(cues, -delta);
+            shift_and_scale_cues(cues, -delta, 1.);
         }
     }
 }
@@ -1074,6 +1074,7 @@ fn split(
             });
 
             let tail = &mut layers[tail_idx];
+            super::groups::remap_controls(tail, |target| tail_by.get(target).cloned());
             values::obj(tail).insert("group", group_value);
             values::obj(tail).insert(
                 "parent",
@@ -1086,7 +1087,8 @@ fn split(
     }
     super::transition_edges::after_split(&mut layers, &transition_tails)?;
     let next = layers::normalize_group_stack(layers);
-    layers::write_layers(cx, comp.as_deref(), next)
+    layers::write_layers(cx, comp.as_deref(), next)?;
+    super::groups::prune_controls(cx, comp.as_deref())
 }
 
 /// Edits closer than this meet (abutting layers, a playhead on an edge).
@@ -1207,6 +1209,29 @@ fn media_rate(layer: &Value) -> Option<f64> {
             .filter(|s| *s > 0.0 && s.is_finite())
             .unwrap_or(1.0),
     )
+}
+
+/// Preserve the source interval and the relative placement of caption words
+/// when an Agent Group changes duration. Key times are scaled by the caller.
+pub(super) fn stretch_source(layer: &mut Value, factor: f64) -> Result<(), CommandError> {
+    if is_timed(layer) {
+        let rate = media_rate(layer).ok_or_else(|| {
+            CommandError::Invalid(
+                "Cannot stretch a group containing animated speed or time remapping.".into(),
+            )
+        })? / factor;
+        if !(0.05..=100.).contains(&rate) {
+            return Err(CommandError::Invalid(
+                "Stretch would exceed the clip speed range.".into(),
+            ));
+        }
+        set_content(layer, "speed", Value::Number(rate));
+    } else if values::text(layer, "type") == Some("captions")
+        && let Some(cues) = cues_mut(layer)
+    {
+        shift_and_scale_cues(cues, 0., factor);
+    }
+    Ok(())
 }
 
 /// The longest a video or audio clip may run before its media ends, at its

@@ -227,7 +227,12 @@ const [clip] = await pm.timeline.assemble([{ media: talk.asset }]);
 const t = await pm.timeline.tighten(clip);
 await pm.captions.generate(t.clips, { style: "boxed" });
 await pm.color.grade(t.clips, { look: "cinematic" });
-await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
+const title = await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
+await pm.layers.agentGroup([title.text, title.subtitle!, title.bar!], "Anne McClain", [
+  { layer: title.text, path: "c.text", label: "Name" },
+  { layer: title.subtitle!, path: "c.text", label: "Role" },
+  { layer: title.bar!, path: "c.color", label: "Bar color" }
+]);
 const music = files.find((f) => f.kind === "audio");
 if (music) await pm.audio.duck(await pm.audio.bed(music.asset));
 await pm.audio.mixLoudness({ target: -16 });

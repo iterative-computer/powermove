@@ -126,6 +126,7 @@ export interface Row {
   animation?: "static" | "animated" | "key-at-playhead";
   linked?: boolean;
   removable?: boolean;
+  smartControl?: "add" | "remove";
   separateDimensions?: boolean;
   expression?: { binding: Binding; source: string; error: string | null };
   error?: { kind: "number" } | { kind: "range"; min: number; max: number };
@@ -262,6 +263,7 @@ export type Alignment =
   | "vcenter"
   | "bottom";
 export type RowAction =
+  | "toggle-smart-control"
   | "add-key"
   | "remove-animation"
   | "edit-expression"

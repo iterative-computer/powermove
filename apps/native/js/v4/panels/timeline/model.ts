@@ -63,6 +63,7 @@ export interface LayerRow extends RowBase {
   lockRow?: string;
   containsLockedLayers?: boolean;
   layerKind?: string;
+  smartGroup?: boolean;
   storedLabelColor?: string | null;
   labelColorMode?: boolean;
   labelColor?:

@@ -246,6 +246,9 @@ pub fn catalog() -> &'static Value {
             }
         }
         transition_fields(&mut value);
+        value["commandFields"]["group_layers"] = serde_json::json!(["type", "targets", "name", "smartControls"]);
+        value["commandFields"]["set_smart_controls"] = serde_json::json!(["type", "target", "controls"]);
+        value["commandFields"]["stretch_smart_group"] = serde_json::json!(["type", "target", "factor"]);
         // A double-click for computer_use_panel (open, apply), as a person's.
         if let Some(tools) = value["tools"].as_array_mut()
             && let Some(tool) = tools.iter_mut().find(|t| t["name"] == "computer_use_panel")

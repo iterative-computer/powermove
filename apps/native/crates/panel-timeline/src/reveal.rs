@@ -238,8 +238,15 @@ impl TimelineModel {
                 } else {
                     target
                 };
-                d.collapsed = close || (shift && paths.is_empty());
-                d.paths = (!d.collapsed).then_some(paths);
+                // U reveals the group's published controls. P, S and the other
+                // explicit shortcuts still reach the group's own transforms.
+                if key == 'u' && !double && !shift && self.group_controls(l).next().is_some() {
+                    d.collapsed = !d.collapsed && d.paths.is_none();
+                    d.paths = None;
+                } else {
+                    d.collapsed = close || (shift && paths.is_empty());
+                    d.paths = (!d.collapsed).then_some(paths);
+                }
                 self.reveal.layers.insert(l.id.clone(), d);
                 let mut parent = l.group.clone();
                 let mut seen = HashSet::new();
