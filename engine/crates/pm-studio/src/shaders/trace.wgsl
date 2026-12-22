@@ -6057,7 +6057,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       jitter=film_jitter(film_sample(idx,sample_index));
     }
     let independent_budget = mode() == 2u && spec_on(32768u) && P.cam_pos.w > 0. &&
-        (P.dims.w < 4u || spec_on(131072u));
+        (P.opts.y & 32768u) == 0u && (P.dims.w < 4u || spec_on(131072u));
     if (i == 0u && independent_budget) {
       total_samples = max(total_samples, motion_lens_budget(vec2f(gid) + jitter));
     }
