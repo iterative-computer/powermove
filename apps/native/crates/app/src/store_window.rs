@@ -303,6 +303,8 @@ pub struct Installed {
     pub name: String,
     pub version: String,
     pub size_bytes: u64,
+    /// The extension API its manifest is written for.
+    api: Option<u32>,
     pub repo: Option<String>,
     pub release: Option<String>,
     /// (version, release id) of a newer release the Store has.
@@ -433,6 +435,8 @@ pub struct Yours {
     pub name: String,
     pub version: String,
     pub size_bytes: u64,
+    /// The extension API its manifest is written for.
+    api: Option<u32>,
     /// The version this Mac last published.
     pub published: Option<String>,
     /// The Store coordinate (`handle/slug`) this Mac last published to.
@@ -2348,6 +2352,7 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
                 name: text(manifest.and_then(|m| m.get("name"))).unwrap_or(found.id.clone()),
                 version,
                 size_bytes,
+                api: manifest.and_then(manifest_api),
                 published,
                 coordinate: text(record.get("coordinate")),
                 category: manifest
@@ -2382,6 +2387,7 @@ pub fn scan(kernel: &dyn StoreAuthority, profile: &std::path::Path) -> Vec<Insta
                 name: text(manifest.and_then(|m| m.get("name"))).unwrap_or(found.id.clone()),
                 version,
                 size_bytes,
+                api: manifest.and_then(manifest_api),
                 repo: text(marker.get("repoId")),
                 release: text(marker.get("releaseId")),
                 id: found.id,
@@ -2402,6 +2408,13 @@ pub fn scan(kernel: &dyn StoreAuthority, profile: &std::path::Path) -> Vec<Insta
             })
         })
         .collect()
+}
+fn manifest_api(manifest: &Value) -> Option<u32> {
+    manifest["apiVersion"].as_u64().and_then(|api| api.try_into().ok())
+}
+/// The end of a row's facts: the extension API it is written for.
+fn api_fact(api: Option<u32>) -> String {
+    api.map(|api| format!(" · API v{api}")).unwrap_or_default()
 }
 fn manifest_strings(manifest: &Value, field: &str) -> Vec<String> {
     manifest[field]
@@ -2465,7 +2478,7 @@ impl StoreWindow {
                 .child(bar(96.))
                 .child(div().flex_1())
                 .child(bar(48.));
-            let rows = [(48., 144.), (40., 72.), (72., 176.), (56., 32.), (48., 88.)]
+            let rows = [(48., 144.), (40., 72.), (88., 24.), (72., 176.), (56., 32.), (48., 88.)]
                 .map(|(name, value)| {
                     self.table_row()
                         .child(self.skeleton_block(ROW_SYMBOL, ROW_SYMBOL, t.radius.xs))
@@ -2891,10 +2904,11 @@ impl StoreWindow {
             .into_any_element()
         };
         let meta = format!(
-            "{} · {} · {}",
+            "{} · {} · {}{}",
             listing.handle,
             kind_label(&listing.category),
-            installs_text(listing.install_count)
+            installs_text(listing.install_count),
+            api_fact(listing.latest.as_ref().and_then(|latest| latest.2))
         );
         self.list_row(
             &id,
@@ -3390,7 +3404,12 @@ impl StoreWindow {
                     let facts = problem.unwrap_or_else(|| {
                         let by = listing.as_ref().map(|l| format!("{} · ", l.handle));
                         let by = by.unwrap_or_default();
-                        format!("{by}{} · {}", kind_label(category), item.version)
+                        format!(
+                            "{by}{} · {}{}",
+                            kind_label(category),
+                            item.version,
+                            api_fact(item.api)
+                        )
                     });
                     self.list_row(
                         &row_id,
@@ -4064,9 +4083,10 @@ impl StoreWindow {
                 };
                 let row_id = format!("store-yours-{id}");
                 let facts = format!(
-                    "{} · {} · ",
+                    "{} · {}{} · ",
                     kind_label(&item.category),
-                    format_size(item.size_bytes)
+                    format_size(item.size_bytes),
+                    api_fact(item.api)
                 );
                 self.list_row(
                     &row_id.clone(),
@@ -4488,8 +4508,21 @@ impl StoreWindow {
                 .into_any_element(),
             );
         }
-        let compatibility = match compatibility(listing.latest.as_ref().and_then(|latest| latest.2))
-        {
+        let api = listing.latest.as_ref().and_then(|latest| latest.2);
+        if let Some(api) = api {
+            facts.push(
+                self.repo_row(
+                    "file.data",
+                    c.muted,
+                    "Extension API".into(),
+                    div()
+                        .debug_selector(|| "store-api".into())
+                        .child(format!("v{api}")),
+                )
+                .into_any_element(),
+            );
+        }
+        let compatibility = match compatibility(api) {
             Compatibility::SupportedLegacy | Compatibility::NativeV4 => "This version of Powermove",
             _ => "A newer version of Powermove",
         };
@@ -5922,6 +5955,7 @@ mod redesign_tests {
             name: "Demo".into(),
             version: "1.0.0".into(),
             size_bytes: 0,
+            api: None,
             repo: None,
             release: None,
             update: None,
@@ -5982,6 +6016,7 @@ mod redesign_tests {
             name: "Demo".into(),
             version: "1.0.0".into(),
             size_bytes: 0,
+            api: None,
             repo: Some("repo".into()),
             release: Some("one".into()),
             update: None,
