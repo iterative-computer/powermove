@@ -124,9 +124,25 @@ where
         self.order_floor = self.order_floor.max(floor);
     }
 
+    /// The current minimum ordering floor.
+    pub fn order_floor(&self) -> u32 {
+        self.order_floor
+    }
+
     /// The highest ordering assigned to any bounds so far (0 if empty).
     pub fn max_order(&self) -> u32 {
         self.max_leaf.map_or(0, |idx| self.nodes[idx].max_order)
+    }
+
+    /// Inserts a pre-ordered summary bounding box (used when replaying a cached
+    /// view whose internal relative draw orders are already resolved).
+    pub fn insert_summary(&mut self, new_bounds: Bounds<U>, ordering: u32) {
+        let new_leaf_idx = self.insert_leaf(new_bounds, ordering);
+        self.max_leaf = match self.max_leaf {
+            None => Some(new_leaf_idx),
+            Some(old_idx) if self.nodes[old_idx].max_order < ordering => Some(new_leaf_idx),
+            some => some,
+        };
     }
 
     /// Inserts bounds with an ordering strictly greater than *every* existing bounds (not just
@@ -164,7 +180,7 @@ where
     }
 
     /// Finds the maximum ordering among all bounds that intersect with the query.
-    fn find_max_ordering(&mut self, query: &Bounds<U>) -> u32 {
+    pub fn find_max_ordering(&mut self, query: &Bounds<U>) -> u32 {
         let Some(root_idx) = self.root else {
             return 0;
         };

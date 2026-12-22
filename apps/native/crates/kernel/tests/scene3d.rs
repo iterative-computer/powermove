@@ -704,6 +704,14 @@ fn group(s: &mut DocumentStore, ids: &[&str]) {
     .unwrap();
 }
 
+/// Where a group's `key` channels, in the pixels it is placed in, are in the
+/// scene.
+fn in_scene(group: &Value, key: &str) -> [f64; 3] {
+    let m = pm_eval::space3d::pixel_to_scene(640., 360.);
+    let v = ["x", "y", "z"].map(|axis| group["p"][format!("{key}.{axis}")]["v"].as_f64().unwrap());
+    [0, 1, 2].map(|i| m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i])
+}
+
 #[test]
 fn group_studio_objects_centers_their_extents_and_preserves_world_poses() {
     let mut s = store();
@@ -732,9 +740,10 @@ fn group_studio_objects_centers_their_extents_and_preserves_world_poses() {
     let g = layer(&s, "group");
     assert_eq!(g["threeD"], true);
     // The union runs from (1, 2, 3) to (11, 12, 13).
-    for (axis, center) in [("x", 6.), ("y", 7.), ("z", 8.)] {
-        for key in ["anchor", "position"] {
-            assert_eq!(g["p"][format!("{key}.{axis}")]["v"], center);
+    for key in ["anchor", "position"] {
+        let center = in_scene(&g, key);
+        for (at, center) in center.into_iter().zip([6., 7., 8.]) {
+            assert!((at - center).abs() < 1e-9, "{key}: {at} != {center}");
         }
     }
     assert_eq!(worlds(&s), original);
@@ -765,14 +774,18 @@ fn group_imported_model_uses_retained_bounds_with_a_3d_null() {
     let layers = p["comps"]["C"]["layers"].as_array_mut().unwrap();
     layers[0]["d"]["data"]["object"]["source"] = json!({"assetId":"mesh"});
     layers.push(
+        // A null is placed in pixels: this one stands at 10 in the scene.
         json!({"id":"pivot","type":"null","threeD":true,"from":0,"dur":10,
-        "on":true,"p":{"position.z":{"v":10,"kf":[]}},"d":{}}),
+        "on":true,"p":{"position.z":{"v":-600,"kf":[]}},"d":{}}),
     );
     let mut s = DocumentStore::new_untitled(to_model(&p));
     group(&mut s, &["model", "pivot"]);
     let g = layer(&s, "group");
-    assert_eq!(g["p"]["anchor.z"]["v"], 4.);
-    assert_eq!(g["p"]["position.z"]["v"], 4.);
+    // The model reaches from -2 to 2.
+    for key in ["anchor", "position"] {
+        let z = in_scene(&g, key)[2];
+        assert!((z - 4.).abs() < 1e-9, "{key}: {z}");
+    }
 }
 
 #[test]
