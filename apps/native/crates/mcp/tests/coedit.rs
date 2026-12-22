@@ -1155,24 +1155,30 @@ fn an_overwrite_follows_its_layer_not_its_position() {
         kernel.published(&id).unwrap()
     };
     let person = Caller::native();
+    let comp = kernel.published(&id).unwrap().snapshot.open_comp().unwrap();
+    let list = || vec!["comps".into(), comp.as_str().into(), "layers".into()];
+    let layers = || {
+        let p = kernel.published(&id).unwrap();
+        let comps = p.snapshot.root().unwrap().get("comps").unwrap();
+        comps.get(&comp).unwrap().get("layers").unwrap().to_value()
+    };
     let agent = Caller::realm(9_999, 1, Origin::Mcp);
     let opacity = |layer: &str, value: f64| -> WriteBody {
         vec![Command::SetStaticOpacity { layer_id: layer.into(), value }].into()
     };
     let copy = |new: &str| -> WriteBody {
-        let mut layer = kernel.published(&id).unwrap().snapshot.root().unwrap()
-            .get("layers").unwrap().at(0).unwrap().to_value();
+        let mut layer = layers().as_array().unwrap()[0].clone();
         layer.as_object_mut().unwrap().insert("id", pm_model::Value::from(new));
         layer.as_object_mut().unwrap().insert("name", pm_model::Value::from(new));
         WriteBody::Ops(vec![pm_model::Op::Insert {
-            path: vec!["layers".into()],
+            path: list(),
             index: 0,
             value: layer,
         }])
     };
     let remove = |layer: &str| {
         WriteBody::Ops(vec![pm_model::Op::Delete {
-            path: vec!["layers".into()],
+            path: list(),
             id: layer.into(),
         }])
     };
@@ -1201,11 +1207,11 @@ fn an_overwrite_follows_its_layer_not_its_position() {
     write(person, remove("above"));
     write(person, copy("first"));
     let now = write(person, copy("second"));
-    let undone = write(
+    write(
         person,
         WriteBody::Ops(Overwrite::restore(std::slice::from_ref(&overwrite), &now.snapshot)),
     );
-    let doc = undone.snapshot.root().unwrap().get("layers").unwrap().to_value();
+    let doc = layers();
     let value = |layer: &str| {
         doc.as_array().unwrap().iter()
             .find(|l| l.get("id").unwrap().as_str() == Some(layer)).unwrap()
