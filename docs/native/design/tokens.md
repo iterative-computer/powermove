@@ -46,22 +46,22 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 |---|---|---|---|---|---|
 | `colors.accent` | Powermove orange: primary button, playhead, selection marks | `#F0580C` | `#FA6310` | `#F0580C` | `#FA6310` |
 | `colors.accent_text` | Accent as text or a thin mark on panels (4.5:1) | `#B93800` | `#FF8B4D` | `#9A2F00` | `#FFA073` |
-| `colors.accent_wash` | Opaque accent tint: drop targets, active guide bed | `#FCEDE6` | `#402617` | `#FCEDE6` | `#402617` |
+| `colors.accent_wash` | Opaque accent tint: drop targets, active guide bed | `#FCEDE6` | `#3A2012` | `#FCEDE6` | `#3A2012` |
 | `colors.black` | Pure black: veils, a clear window's backing | `#000000` | `#000000` | `#000000` | `#000000` |
 | `colors.brand_claude` | Anthropic's mark colour for the Claude Code mark | `#D97757` | `#D97757` | `#D97757` | `#D97757` |
 | `colors.channel_blue` | Blue channel ink on panels (curves, channel values) | `#3263C3` | `#70ADFB` | `#3263C3` | `#70ADFB` |
 | `colors.channel_green` | Green channel ink on panels (curves, channel values) | `#1D7D3E` | `#6FD087` | `#1D7D3E` | `#6FD087` |
 | `colors.channel_red` | Red channel ink on panels (curves, channel values) | `#BA3630` | `#F47B74` | `#BA3630` | `#F47B74` |
-| `colors.composer_send_idle` | Agent composer Send circle with nothing to send (derived) | `#FAFAFA` | `#2F2B2A` | `#F6F6F6` | `#332F2E` |
+| `colors.composer_send_idle` | Agent composer Send circle with nothing to send (derived) | `#FAFAFA` | `#272422` | `#F6F6F6` | `#2C2927` |
 | `colors.danger` | Destructive and error text, offline media | `#C22A1F` | `#F36357` | `#C22A1F` | `#F36357` |
-| `colors.faint` | Placeholders, shortcut hints, disabled labels (derived) | `#9FA0A3` | `#6A6867` | `#9FA0A3` | `#6A6867` |
-| `colors.field` | Value wells, text fields, segmented control track | `#F3F3F4` | `#282523` | `#F3F3F4` | `#282523` |
-| `colors.fill` | Soft neutral fill: segmented tracks, search fields (derived) | `#F3F3F4` | `#292624` | `#EBEBED` | `#322F2D` |
-| `colors.fill_strong` | Selected tab or segment over a raised track, never the accent (derived) | `#EFEFF0` | `#3D3A39` | `#E4E4E5` | `#4A4645` |
-| `colors.floating` | Solid fallback for floating surfaces; lifted above panel | `#FFFFFF` | `#292524` | `#FFFFFF` | `#292524` |
-| `colors.focus` | Keyboard focus ring | `#898A8D` | `#9A9997` | `#383A3F` | `#DBDBD9` |
-| `colors.hairline` | Opaque control and card edge (derived) | `#EBEBED` | `#2B2826` | `#86878B` | `#807E7D` |
-| `colors.hover` | Pointer hover fill on rows and borderless buttons | `#ECECED` | `#2E2C2A` | `#ECECED` | `#2E2C2A` |
+| `colors.faint` | Placeholders, shortcut hints, disabled labels (derived) | `#9FA0A3` | `#656362` | `#9FA0A3` | `#656362` |
+| `colors.field` | Value wells, text fields, segmented control track | `#F3F3F4` | `#211E1D` | `#F3F3F4` | `#211E1D` |
+| `colors.fill` | Soft neutral fill: segmented tracks, search fields (derived) | `#F3F3F4` | `#22201F` | `#EBEBED` | `#2B2928` |
+| `colors.fill_strong` | Selected tab or segment over a raised track, never the accent (derived) | `#EFEFF0` | `#363331` | `#E4E4E5` | `#43403E` |
+| `colors.floating` | Solid fallback for floating surfaces; lifted above panel | `#FFFFFF` | `#211E1C` | `#FFFFFF` | `#211E1C` |
+| `colors.focus` | Keyboard focus ring | `#898A8D` | `#969594` | `#383A3F` | `#D9D8D7` |
+| `colors.hairline` | Opaque control and card edge (derived) | `#EBEBED` | `#272423` | `#86878B` | `#7C7A79` |
+| `colors.hover` | Pointer hover fill on rows and borderless buttons | `#ECECED` | `#282524` | `#ECECED` | `#282524` |
 | `colors.labels.blue` | Label: default for text and shape layers | `#C9D4E8` | `#3B4250` | `#C9D4E8` | `#3B4250` |
 | `colors.labels.gray` | Label: guides, nulls, cameras | `#DCDCE0` | `#3A3A3A` | `#DCDCE0` | `#3A3A3A` |
 | `colors.labels.green` | Label: audio | `#C5E3D1` | `#24503A` | `#C5E3D1` | `#24503A` |
@@ -71,23 +71,23 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `colors.labels.violet` | Label: adjustment and effect layers | `#D8CFF0` | `#4A3B6B` | `#D8CFF0` | `#4A3B6B` |
 | `colors.labels.yellow` | Label: user colour | `#EFE0B2` | `#5C4A17` | `#EFE0B2` | `#5C4A17` |
 | `colors.media_badge` | Badge fill over media (duration, offline); always dark | `#000000` | `#000000` | `#000000` | `#000000` |
-| `colors.muted` | Captions, metadata, placeholder, units | `#66676B` | `#9C9B99` | `#57595D` | `#BDBCBB` |
-| `colors.panel` | Content tone: every docked work surface, Home's sheet and sheet content | `#FDFDFE` | `#1C1917` | `#FDFDFE` | `#1C1917` |
-| `colors.panel_secondary` | Recessed band inside a panel: timeline layer column, ruler | `#F5F5F7` | `#151311` | `#F5F5F7` | `#151311` |
-| `colors.raised` | Raised neutral surface: selected segment or tab, neutral button, card (derived) | `#FFFFFF` | `#373433` | `#FFFFFF` | `#373433` |
+| `colors.muted` | Captions, metadata, placeholder, units | `#66676B` | `#969594` | `#57595D` | `#BAB9B8` |
+| `colors.panel` | Content tone: every docked work surface, Home's sheet and sheet content | `#FDFDFE` | `#151211` | `#FDFDFE` | `#151211` |
+| `colors.panel_secondary` | Recessed band inside a panel: timeline layer column, ruler | `#F5F5F7` | `#13110F` | `#F5F5F7` | `#13110F` |
+| `colors.raised` | Raised neutral surface: selected segment or tab, neutral button, card (derived) | `#FFFFFF` | `#302D2B` | `#FFFFFF` | `#302D2B` |
 | `colors.scope_blue` | Blue channel scope trace on the dark viewer | `#6BA6FF` | `#6BA6FF` | `#6BA6FF` | `#6BA6FF` |
 | `colors.scope_green` | Green channel scope trace on the dark viewer | `#4FD58A` | `#4FD58A` | `#4FD58A` | `#4FD58A` |
 | `colors.scope_red` | Red channel scope trace on the dark viewer | `#FF6B62` | `#FF6B62` | `#FF6B62` | `#FF6B62` |
-| `colors.secondary` | Row labels, secondary text | `#515257` | `#B4B3B2` | `#3C3E43` | `#D7D6D5` |
+| `colors.secondary` | Row labels, secondary text | `#515257` | `#B1B0AF` | `#3C3E43` | `#D5D4D3` |
 | `colors.selected_danger` | Danger words on a selected row | `#A82319` | `#FF8A80` | `#A82319` | `#FF8A80` |
-| `colors.selected_fill` | Neutral selected row / segment fill | `#E6E6E7` | `#363332` | `#E6E6E7` | `#363332` |
-| `colors.selected_secondary` | Metadata on a selected row (muted fails there) | `#515257` | `#B4B3B2` | `#3C3E43` | `#D7D6D5` |
+| `colors.selected_fill` | Neutral selected row / segment fill | `#E6E6E7` | `#302D2C` | `#E6E6E7` | `#302D2C` |
+| `colors.selected_secondary` | Metadata on a selected row (muted fails there) | `#515257` | `#B1B0AF` | `#3C3E43` | `#D5D4D3` |
 | `colors.selected_text` | Text and glyphs on an accent fill | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` |
-| `colors.separator` | Hairline separators and panel edges | `#DCDDDE` | `#363332` | `#86878B` | `#807E7D` |
+| `colors.separator` | Hairline separators and panel edges | `#DCDDDE` | `#302D2C` | `#86878B` | `#7C7A79` |
 | `colors.success` | Completed, online, rendered | `#107A52` | `#40CF8E` | `#107A52` | `#40CF8E` |
-| `colors.text` | Primary text and glyphs | `#1D1F25` | `#F5F5F4` | `#1D1F25` | `#F5F5F4` |
-| `colors.timeline_selected` | Accent tint for selected timeline layer rows | `#FBDFD2` | `#452818` | `#FBDFD2` | `#452818` |
-| `colors.timeline_selected_hover` | Stronger accent tint for hovered selected timeline layer rows | `#FAD5C3` | `#522D18` | `#FAD5C3` | `#522D18` |
+| `colors.text` | Primary text and glyphs | `#1D1F25` | `#F4F3F2` | `#1D1F25` | `#F4F3F2` |
+| `colors.timeline_selected` | Accent tint for selected timeline layer rows | `#FBDFD2` | `#3F2213` | `#FBDFD2` | `#3F2213` |
+| `colors.timeline_selected_hover` | Stronger accent tint for hovered selected timeline layer rows | `#FAD5C3` | `#4D2713` | `#FAD5C3` | `#4D2713` |
 | `colors.verified` | A verified publisher's seal (Store), the system blue | `#007AFF` | `#0A84FF` | `#007AFF` | `#0A84FF` |
 | `colors.viewer` | Viewer surround; the darkest neutral so footage reads true | `#E6E6EA` | `#090807` | `#E6E6EA` | `#090807` |
 | `colors.viewer_grid` | The viewer's grid over the picture | `#D8D8D8` | `#D8D8D8` | `#D8D8D8` | `#D8D8D8` |
@@ -100,11 +100,12 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `colors.welcome_section_deep` | Welcome stage: the Your Interface section's violet field, deep end | `#241276` | `#241276` | `#241276` | `#241276` |
 | `colors.welcome_section_light` | Welcome stage: the Your Interface section's violet field, light end | `#8F7BFF` | `#8F7BFF` | `#8F7BFF` | `#8F7BFF` |
 | `colors.white` | Pure white: marks over the welcome field | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` |
-| `colors.window` | Chrome tone: the window ground under the toolbar, sidebar and status bar, around the content | `#EEEEF1` | `#0C0A09` | `#EEEEF1` | `#0C0A09` |
-| `metrics.agent_attachment` | Square draft attachment thumbnail edge | 56 | 56 | 56 | 56 |
-| `metrics.agent_attachment_sent` | Square sent attachment thumbnail edge | 40 | 40 | 40 | 40 |
+| `colors.window` | Chrome tone: the window ground under the toolbar, sidebar and status bar, around the content | `#EEEEF1` | `#0C0A08` | `#EEEEF1` | `#0C0A08` |
+| `metrics.agent_attachment` | A row of the files a reply names | 56 | 56 | 56 | 56 |
+| `metrics.agent_attachment_sent` | The poster of a file a reply names | 40 | 40 | 40 | 40 |
 | `metrics.agent_gap` | Space between turns in the Agent conversation | 16 | 16 | 16 | 16 |
 | `metrics.agent_height` | Agent popover height when the window has room | 680 | 680 | 680 | 680 |
+| `metrics.agent_preview` | An attachment preview's height, in the composer and beside others in a message | 72 | 72 | 72 | 72 |
 | `metrics.agent_width` | Default agent panel width | 440 | 440 | 440 | 440 |
 | `metrics.align_well` | Least width of an alignment well: three cells at the least hit target | 72 | 72 | 72 | 72 |
 | `metrics.anchor_mark` | Anchor point crosshair circle | 11 | 11 | 11 | 11 |
@@ -244,6 +245,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.splitter_reach` | How far a dock divider's grab reaches into the panels beside its gap | 4 | 4 | 4 | 4 |
 | `metrics.status` | Status bar height | 24 | 24 | 24 | 24 |
 | `metrics.status_dot` | Attention dot and drop insertion-line end circle | 6 | 6 | 6 | 6 |
+| `metrics.status_workspace_symbol` | Compact chevron in the status strip | 10 | 10 | 10 | 10 |
 | `metrics.store_column` | Store content column's greatest width | 960 | 960 | 960 | 960 |
 | `metrics.symbol_action` | SF Symbol size of a surface's one primary action glyph | 20 | 20 | 20 | 20 |
 | `metrics.symbol_inline` | SF Symbol size inside rows | 12 | 12 | 12 | 12 |
@@ -326,21 +328,21 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `motion.tooltip_delay` | Delay before a tooltip appears for hover or keyboard focus (s) | 0.38 | 0.38 | 0.38 | 0.38 |
 | `motion.tooltip_warm` | Time window for an immediate tooltip swap to a neighbouring control (s) | 0.6 | 0.6 | 0.6 | 0.6 |
 | `motion.wheel_rest` | Pointer rest before the scroll wheel edits a hovered value (s) | 0.5 | 0.5 | 0.5 | 0.5 |
-| `translucency.edge` | Panel hairline edge in `text` ink | 0.08 | 0.07 | 0.08 | 0.07 |
+| `translucency.edge` | Panel hairline edge in `text` ink | 0.08 | 0.08 | 0.08 | 0.08 |
 | `translucency.faint` | Third text step, as `text` ink | 0.42 | 0.36 | 0.42 | 0.36 |
 | `translucency.glass_menu` | Floating colour under a palette's or menu's rows on system glass | 0.84 | 0.72 | 0.84 | 0.72 |
-| `translucency.glass_tint` | Window-colour tint on system glass that carries labels | 0.9 | 0.9 | 0.9 | 0.9 |
+| `translucency.glass_tint` | Window-colour tint on system glass that carries labels | 0.9 | 0.95 | 0.9 | 0.95 |
 | `translucency.grid` | Time grid under the timeline tracks, as `text` ink | 0.04 | 0.04 | 0.04 | 0.04 |
-| `translucency.ground` | Window tint over the behind-window blur, darker than `window` so panels step above the composite | `#EEEEF1` | `#0C0A09` | `#EEEEF1` | `#0C0A09` |
+| `translucency.ground` | Window tint over the behind-window blur, darker than `window` so panels step above the composite | `#EEEEF1` | `#0C0A08` | `#EEEEF1` | `#0C0A08` |
 | `translucency.hover` | Hover wash and soft fills, as `text` ink | 0.045 | 0.06 | 0.08 | 0.1 |
-| `translucency.line` | Header, column and status dividers in `text` ink | 0.08 | 0.07 | 0.08 | 0.07 |
+| `translucency.line` | Header, column and status dividers in `text` ink | 0.08 | 0.08 | 0.08 | 0.08 |
 | `translucency.offline_hatch` | Media Offline hatch on timeline clips, as `danger` ink | 0.28 | 0.28 | 0.28 | 0.28 |
-| `translucency.panel` | Content panel over the chrome (1 = solid: light content is solid paper) | 1 | 0.72 | 1 | 0.72 |
+| `translucency.panel` | Content panel over the chrome (1 = solid: light content is solid paper) | 1 | 1 | 1 | 1 |
 | `translucency.pressed` | Pressed wash, as `text` ink | 0.1 | 0.14 | 0.16 | 0.2 |
 | `translucency.selected` | Neutral on state of a tab or segment, as `text` ink | 0.07 | 0.1 | 0.12 | 0.16 |
 | `translucency.tick_major` | Labelled ruler tick, as `text` ink | 0.3 | 0.3 | 0.3 | 0.3 |
 | `translucency.tick_minor` | Minor ruler tick, as `text` ink | 0.14 | 0.14 | 0.14 | 0.14 |
-| `translucency.window` | Chrome tint over the behind-window blur: title bar, sidebar and the ground around the content, one tone (1 = solid) | 0.9 | 0.9 | 0.9 | 0.9 |
+| `translucency.window` | Chrome tint over the behind-window blur: title bar, sidebar and the ground around the content, one tone (1 = solid) | 0.9 | 0.95 | 0.9 | 0.95 |
 | `settings.account_row` | Settings account row height | 40 | 40 | 40 | 40 |
 | `settings.account_weight` | Settings account name and initial weight | 600 | 600 | 600 | 600 |
 | `settings.app_icon` | Settings › Agents app mark side | 20 | 20 | 20 | 20 |
@@ -354,7 +356,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `settings.credits_chart` | Settings › Account daily credits chart height | 52 | 52 | 52 | 52 |
 | `settings.credits_meter` | Settings › Account credits meter thickness | 6 | 6 | 6 | 6 |
 | `settings.credits_today` | Today's marker under the daily credits chart | 3 | 3 | 3 | 3 |
-| `settings.dark_veil` | Dark Settings sidebar veil over the system material | 0.37 | 0.37 | 0.37 | 0.37 |
+| `settings.dark_veil` | Dark Settings sidebar veil over the system material | 0.95 | 0.95 | 0.95 | 0.95 |
 | `settings.filter_width` | A Settings filter field's least width | 175 | 175 | 175 | 175 |
 | `settings.group_radius` | A Settings group card's corner | 10 | 10 | 10 | 10 |
 | `settings.group_weight` | Settings sidebar group name weight | 600 | 600 | 600 | 600 |

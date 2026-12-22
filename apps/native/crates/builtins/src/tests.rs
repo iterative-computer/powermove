@@ -9509,6 +9509,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "agent.changes",
     "agent.close",
     "agent.consent",
+    "agent.copy",
     "agent.cut",
     "agent.delete",
     "agent.media",

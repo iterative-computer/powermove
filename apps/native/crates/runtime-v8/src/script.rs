@@ -264,8 +264,6 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
                         "duplicate_composition" => "Duplicate composition".into(),
                         "add_captions" => "Add captions".into(),
                         "edit_captions" => "Edit captions".into(),
-                        "add_marker" => "Add marker".into(),
-                        "remove_marker" => "Remove marker".into(),
                         "reply_comment" => "Reply to a comment".into(),
                         "set_comment_status" => {
                             if one["status"] == "resolved" { "Resolve a comment" } else { "Reopen a comment" }.into()

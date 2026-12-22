@@ -7698,7 +7698,6 @@
       project: {
         state: async () => {
           const s = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 });
-          const markers = s.markers ?? [];
           const c = s.composition;
           const comps = s.compositions ?? [];
           const own = (compId !== null ? comps.find((x) => x.id === compId) : comps.find((x) => x.open)) ?? comps[0];
@@ -7706,7 +7705,6 @@
             revision: c.revision, projectId: s.projectId ?? c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
             compositionChanged: s.compositionChanged?.message ?? null,
             composition: { id: own?.id ?? c.id, name: own?.name ?? c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: typeof c.background === "string" ? c.background : "", workArea: c.workArea ?? null },
-            markers: markers.map((m) => ({ time: m.t ?? m.time ?? 0, name: m.name ?? "" })),
             comments: { open: s.comments?.open ?? 0, resolved: s.comments?.resolved ?? 0 },
           };
         },
@@ -9685,11 +9683,6 @@
           if (status !== "open" && status !== "resolved") fail(`pm.comments.setStatus: status is "resolved" or "open"; got ${JSON.stringify(status)}.`);
           await one({ type: "set_comment_status", comment: commentThread(id).id, status });
         },
-      },
-      markers: {
-        list: async () => (call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0 }).markers ?? []).map((m) => ({ time: m.t ?? m.time ?? 0, name: m.name ?? "" })),
-        add: async (time, name) => void (await one({ type: "add_marker", time, ...(name ? { name } : {}) })),
-        remove: async (index) => void (await one({ type: "remove_marker", index })),
       },
       scene3d: {
         get: () => run("get_3d_scene", {}),

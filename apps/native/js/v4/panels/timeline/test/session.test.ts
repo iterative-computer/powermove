@@ -318,14 +318,10 @@ test("invalid native projection never replaces the last accepted frame", async (
 
 test("all VoiceOver announcements use exact spec copy", () => {
   expect([
-    announcementText({ kind: "markerAdded", timecode: "00:00:00:12" }),
-    announcementText({ kind: "markerRemoved" }),
     announcementText({ kind: "keyCollision" }),
     announcementText({ kind: "outsideComposition" }),
     announcementText({ kind: "locked" }),
   ]).toEqual([
-    "Added marker at 00:00:00:12",
-    "Removed marker",
     "Keyframe time is taken by another keyframe",
     "That time is outside the composition",
     "Layer is locked",

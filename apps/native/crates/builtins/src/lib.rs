@@ -1702,6 +1702,16 @@ impl Builtins {
         let backend = backend.shared();
         backend.native.project.panel.drag.clone()
     }
+    /// The files the Project panel last had dragged, for a target that hears
+    /// of the drop once that panel has let the drag go (the Agent composer).
+    pub fn project_dropped(&self) -> Vec<String> {
+        let Ok(backend) = self.backend(PROJECT_PANEL) else {
+            return vec![];
+        };
+        let backend = backend.shared();
+        let drag = backend.native.project.panel.last_drag.clone();
+        drag.map(|drag| drag.assets).unwrap_or_default()
+    }
     pub fn project_id(&self) -> &str {
         &self.broker.project
     }
@@ -2247,14 +2257,11 @@ impl Builtins {
     pub fn set_agent_media_preview(&self, preview: std::sync::Arc<agent_media::Preview>) {
         self.broker.agent.files.shared().preview = Some(preview);
     }
-    pub fn set_agent_capture(&self, capture: std::sync::Arc<agent_context::FrameCapture>) {
-        self.broker.agent.set_capture(capture);
-    }
     pub fn set_agent_original(&self, original: std::sync::Arc<agent_reader::Original>) {
         *self.broker.agent.original.shared() = Some(original);
     }
-    pub fn set_agent_focus(&self, focus: Value) {
-        self.broker.agent.set_focus(focus);
+    pub fn set_agent_panel(&self, panel: &str) {
+        self.broker.agent.set_panel(panel);
     }
     /// Host-owned final verification and result recovery on workers.
     pub fn set_agent_completion(&self, service: std::sync::Arc<agent_completion::Service>) {

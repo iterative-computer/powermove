@@ -911,7 +911,6 @@ impl Backend {
             if !review.is_null() {
                 snapshot["cutReview"] = review;
             }
-            snapshot["context"] = crate::agent_context::composer_context(&published);
         }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
         // What each of this thread's turns changed: its Changes card.
@@ -2853,7 +2852,7 @@ impl Backend {
                         {
                             return Err("The attachment's thread changed.".into());
                         }
-                        let input = json!({"paths":action["paths"], "project":state.panel.project(), "thread":thread});
+                        let input = json!({"paths":action["paths"], "media":action["media"], "project":state.panel.project(), "thread":thread});
                         drop(state);
                         self.native
                             .platform
@@ -2903,6 +2902,14 @@ impl Backend {
                         self.native
                             .platform
                             .push(("agent.changes".into(), change.to_json()));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if action["type"] == "copy" {
+                        let text = action["text"].as_str().unwrap_or_default().to_owned();
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.copy".into(), json!({ "text": text })));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openMedia" {
@@ -3100,14 +3107,6 @@ impl Backend {
                         && let Some(text) = action["text"].as_str()
                     {
                         link.typed(&thread, text);
-                        // Aero's session looks with its own tool: nothing to take ahead.
-                        if state
-                            .panel
-                            .session(&thread)
-                            .is_ok_and(|s| s.settings.provider != pm_agents::Provider::Aero)
-                        {
-                            link.look_ahead(&self.kernel, state.panel.project(), text);
-                        }
                     }
                     if sending {
                         link.reset_rows(&thread);

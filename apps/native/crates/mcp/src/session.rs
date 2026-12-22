@@ -158,6 +158,8 @@ pub(crate) struct Active {
     /// A private `transport.seek` set `time`: it no longer follows the
     /// user's playhead (external sessions otherwise track it per call).
     own_time: bool,
+    /// The person's last message, whose playhead and selection these are.
+    pub(crate) asked: Option<pm_agents::launch::Asked>,
     default_comp: Option<String>,
     focus_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
@@ -167,6 +169,23 @@ pub(crate) struct Active {
     steer_epoch: u64,
 }
 impl Active {
+    /// "Here" and "this" mean where the person was as they sent their
+    /// message, not where playback has got to since: the run's time and
+    /// selection start there, and move there again when they direct it.
+    fn follow(&mut self, host: &Automation, token: Option<&str>) {
+        let Some(asked) = token.and_then(|token| (host.agent_asked.as_ref()?)(token)) else {
+            return;
+        };
+        if self.project.as_deref() != Some(&asked.project)
+            || self.asked.as_ref().map(|a| a.message) == Some(asked.message)
+        {
+            return;
+        }
+        self.time = asked.time;
+        self.own_time = false;
+        self.focus = asked.selection.clone();
+        self.asked = Some(asked);
+    }
     fn editor_permits(&self, name: &str) -> bool {
         if self.internal {
             catalog::composition_names().iter().any(|tool| tool == name)
@@ -540,7 +559,18 @@ impl McpSession {
         );
         result
     }
+    /// Reads where the person was as they sent their last message, before a
+    /// call and never inside a script: its own time stays where it put it.
+    pub(crate) fn follow_the_person(&mut self) {
+        if let Some(active) = &mut self.active
+            && self.agent_token.is_some()
+            && let Ok(host) = self.host.lock()
+        {
+            active.follow(&host, self.agent_token.as_deref());
+        }
+    }
     fn call_tool(&mut self, name: &str, args: Value) -> Value {
+        self.follow_the_person();
         if name == crate::script::TOOL {
             return self.call_script(&args);
         }
@@ -2957,6 +2987,7 @@ impl McpSession {
             panel_actions: false,
             time,
             own_time: false,
+            asked: None,
             default_comp: default_comp.clone(),
             focus_comp: default_comp,
             comp_focus: Default::default(),
@@ -2966,6 +2997,9 @@ impl McpSession {
             steer_epoch,
             focus,
         });
+        if let Some(active) = &mut self.active {
+            active.follow(&host, self.agent_token.as_deref());
+        }
         Ok(result)
     }
     pub fn finish(&mut self, commit: bool) -> Result<Value> {
@@ -3253,6 +3287,7 @@ fn attach(
     active.observed_revision = baseline;
     active.time = host.playhead(id);
     active.own_time = false;
+    active.asked = None;
     active.focus = view.selection.layers().to_vec();
     active.focus_comp = default_comp.clone();
     active.default_comp = default_comp;

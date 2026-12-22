@@ -61,7 +61,6 @@ pub const EDIT_COMMANDS: &[&str] = &[
     "slideLayer",
     "slipLayers",
     "timeline.addKeyframe",
-    "timeline.addMarker",
     "timeline.toggleHold",
     "addDefaultTransition",
     "newNull",

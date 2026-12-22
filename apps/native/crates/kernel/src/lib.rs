@@ -91,7 +91,7 @@ pub mod tx;
 pub use commands::{
     CaptionCommand, Command, CommentAuthor, CommentCommand, CommentFile, CompCommand, ContentCommand,
     EffectCommand, GroupCommand,
-    KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand, MaskCommand, MediaCommand,
+    KeyframeCommand, LayerCommand, LibraryCommand, MaskCommand, MediaCommand,
     NewComment, Origin, PropertyCommand, Scene3dCommand, TextCommand, TimingCommand,
     TransformCommand, new_id,
 };

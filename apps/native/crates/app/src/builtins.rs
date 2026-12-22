@@ -739,23 +739,7 @@ impl Controller {
                 .ok()?.catalog.originals.remove(asset)
         }));
         runtime.set_agent_environment(environment, open);
-        let observation_kernel = self.kernel.clone();
         runtime.set_agent_media_preview(Arc::new(crate::media_thumbs::reply_preview));
-        runtime.set_agent_capture(Arc::new(move |project, document, revision, times| {
-            let matches = || {
-                observation_kernel
-                    .published(project)
-                    .is_some_and(|p| p.snapshot.doc_id == document && p.revision() == revision)
-            };
-            if !matches() {
-                return Err("Document changed before frame capture".into());
-            }
-            let pngs = crate::mcp::stills(project, times, 960)?;
-            if !matches() {
-                return Err("Document changed during frame capture".into());
-            }
-            Ok(pngs)
-        }));
         let coedit_host = self.mcp.clone();
         runtime.set_agent_completion(Arc::new(move |operation, project, run, payload| {
             if operation == "begin" {
@@ -4831,16 +4815,34 @@ impl Controller {
                         .unwrap_or_default()
                         .to_owned();
                     let runtime = self.builtins.runtime.clone();
+                    // The Project panel's items: the files they play from.
+                    let originals = (request.input["media"] == true)
+                        .then(|| self.media_base.originals.clone());
                     cx.spawn(async move |this, cx| {
+                        let dragged = originals.is_some();
                         let outcome = cx
                             .background_executor()
                             .spawn(async move {
-                                let records = crate::media::attachment_records(&paths)?;
-                                runtime
-                                    .ok_or("The Agent panel closed.")?
-                                    .agent_attach_for(&project, &thread, records)
+                                let runtime = runtime.ok_or("The Agent panel closed.")?;
+                                let records = match originals {
+                                    Some(originals) => crate::media::project_attachment_records(
+                                        &runtime.project_dropped(),
+                                        &originals,
+                                    )?,
+                                    None => crate::media::attachment_records(&paths)?,
+                                };
+                                runtime.agent_attach_for(&project, &thread, records)
                             })
                             .await;
+                        if dragged {
+                            let _ = this.update(cx, |v, cx| {
+                                if let Some(view) =
+                                    v.builtins.views.get(pm_builtins::PROJECT_PANEL).cloned()
+                                {
+                                    view.update(cx, |v, cx| v.end_drag(cx));
+                                }
+                            });
+                        }
                         if let Err(message) = outcome {
                             let _ = this.update(cx, |v, cx| {
                                 v.errors.borrow_mut().tell("Agent", &message);
@@ -4915,6 +4917,11 @@ impl Controller {
                     // An ordinary window: forward only while Powermove is
                     // active, otherwise behind the other apps (P-CHILD).
                     gpui_macos::child_window::present(&viewer, true);
+                    Ok(Value::Null)
+                }
+                "agent.copy" => {
+                    let text = request.input["text"].as_str().unwrap_or_default();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
                     Ok(Value::Null)
                 }
                 "agent.media" => {

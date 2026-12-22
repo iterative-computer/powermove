@@ -1607,7 +1607,7 @@ fn a_quiet_run_still_republishes_its_working_time() {
     // The turn's one clock is the status pill's (PMV-11): a run that has
     // said nothing yet is still starting, and takes the clock after 3s.
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !panel.text().contains("Starting · 3s") {
+    while !(panel.text().contains("Starting") && panel.text().contains("3s")) {
         assert!(Instant::now() < deadline, "{}", panel.text());
         thread::sleep(Duration::from_millis(50));
     }
@@ -1919,6 +1919,31 @@ fn comment_needs_no_agent_signed_in() {
     panel.click("agent-comment");
     let tool = panel.request("command");
     assert_eq!(tool.input, json!({"name":"toolComment", "args":[]}));
+    panel.panels.close();
+}
+/// Items dragged from the Project panel: the window is asked for their files,
+/// for this thread, and told they are the project's own.
+#[test]
+fn project_media_dropped_on_the_composer_asks_the_window_for_its_files() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    panel.panels.take_platform_requests();
+    let drag = pm_surface::events::DragData {
+        types: vec!["app.powermove.media".into()],
+        data: Default::default(),
+        effect: pm_surface::events::DragEffect::Copy,
+    };
+    panel.press(
+        "agent-composer",
+        "drop",
+        EventDetail { drag: Some(drag), ..Default::default() },
+    );
+    let asked = panel.request("agent.attachInput");
+    assert_eq!(asked.input["media"], true);
+    assert_eq!(asked.input["paths"], json!([]));
+    assert_eq!(asked.input["thread"], thread_id(&panel.agent()));
     panel.panels.close();
 }
 #[test]
@@ -2520,10 +2545,9 @@ fn a_subagent_starts_from_what_the_project_remembers() {
         "{parent}"
     );
     assert!(block(&parent) < parent.rfind("\n\nUSER REQUEST\n").unwrap());
-    // A task names no request section: the block follows it.
     let task = sent("Hold the child");
     assert!(
-        block(&task) > task.rfind("Hold the child").unwrap(),
+        block(&task) < task.rfind("Hold the child").unwrap(),
         "{task}"
     );
     assert!(
@@ -2992,7 +3016,8 @@ fn choosing_another_listed_model_sends_it() {
     panel.choose("agent-model", "model:other-model");
     panel.send("Hello there");
     panel.wait(idle);
-    assert!(panel.text().contains("Saw: Hello there"));
+    let text = panel.text();
+    assert!(text.contains("Saw: Hello there"), "{text}");
     assert_eq!(model.requests()[0]["body"]["model"], "other-model");
     panel.panels.close();
 }

@@ -634,7 +634,6 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 sep(),
                 r_args("Nudge Keyframes Earlier", "nudgeKeyframes", json!([-1])),
                 r_args("Nudge Keyframes Later", "nudgeKeyframes", json!([1])),
-                r("Add Marker", "timeline.addMarker"),
                 sep(),
                 r("Zoom In Timeline", "timeline.zoomIn"),
                 r("Zoom Out Timeline", "timeline.zoomOut"),

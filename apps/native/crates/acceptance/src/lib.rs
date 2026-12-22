@@ -53,7 +53,7 @@ pub fn cases() -> Vec<Case> {
         scenarios {
             list_projects, create_project, open_project, start_session, finish_session,
             select_layers, rollback, library, portable, journal, atomic, interleaved, locked,
-            disconnect, unavailable, selection_transient, work, markers, strips, keys, groups,
+            disconnect, unavailable, selection_transient, work, strips, keys, groups,
             properties, slip, split, actor_history, engine_hook, surface_hook,
             composition_settings, mask, text, easing, fractional_rate, saved_projects,
         }
@@ -68,7 +68,7 @@ pub fn cases() -> Vec<Case> {
         checks {
             revision_recovery, selection_preserves_redo, strip_move_and_library, speed_double,
             speed_half, speed_undo_redo, video_split_continuity, video_slip_bounds,
-            video_trim_bounds, keyframe_drag_values, markers_persist, live_drag_commit,
+            video_trim_bounds, keyframe_drag_values, live_drag_commit,
             live_drag_cancel, authored_fractional_rates, portable_opaque_data, portable_redo_tail,
             library_trash_retains_work, media_folder_undo, media_delete_lock, caption_srt,
             caption_vtt, capture_preserves_document, capture_rejects_stale,

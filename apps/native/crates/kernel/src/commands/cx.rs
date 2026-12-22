@@ -19,7 +19,7 @@ use crate::model::{self, LayerLoc, str_of};
 
 /// A fresh id with the old app's prefix and shape (`PM.uid`: the prefix and
 /// seven base-36 characters): `L` layers, `k` keyframes, `K` masks, `C`
-/// compositions, `marker` markers, `fx` effects.
+/// compositions, `fx` effects.
 pub fn new_id(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();

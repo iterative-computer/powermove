@@ -199,6 +199,10 @@ fn valid_style(key: &str, value: &Value, table: &Value) -> bool {
     if key == "gridTemplateColumns" && value.as_u64().is_some_and(|n| (1..=64).contains(&n)) {
         return true;
     }
+    // A picture's own shape: width over height.
+    if key == "aspectRatio" && value.as_f64().is_some_and(|n| n > 0.) {
+        return true;
+    }
     // A zero least size is structural, not a visual value: the item may
     // shrink below its content, which then wraps or truncates.
     if matches!(key, "minWidth" | "minHeight") && value.as_f64() == Some(0.) {

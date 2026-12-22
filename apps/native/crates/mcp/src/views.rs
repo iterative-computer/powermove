@@ -567,7 +567,6 @@ fn project_state_from_document(
         "memory": mem_json,
         "layers": page,
         "parameters": if index_only { json!({}) } else { comp_node.get("params").map_or_else(|| json!({}), |n| node_json(Some(n))) },
-        "markers": if index_only { json!([]) } else { comp_node.get("markers").map_or_else(|| json!([]), |n| node_json(Some(n))) },
         "availableOperations": crate::commands::OPERATIONS,
         "availableCapabilities": null,
         "pagination": {
