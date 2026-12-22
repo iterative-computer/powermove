@@ -3556,7 +3556,8 @@ fn right_click_runs_a_native_menu_action_on_the_kernel(cx: &mut TestAppContext) 
     let origin = s.origin();
     let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
     let at = origin + point(px(column + 90.), px(tokens().metrics.ruler / 2.));
-    *s.recorder.choice.borrow_mut() = Some("marker.add".into());
+    *s.recorder.time.borrow_mut() = 2.;
+    *s.recorder.choice.borrow_mut() = Some("work.start".into());
     s.vcx.simulate_event(MouseDownEvent {
         button: MouseButton::Right,
         position: at,
@@ -3571,18 +3572,18 @@ fn right_click_runs_a_native_menu_action_on_the_kernel(cx: &mut TestAppContext) 
         click_count: 1,
     });
     s.idle(cx);
-    let markers = |s: &Stage| {
+    let work_start = |s: &Stage| {
         s.surface
-            .read_with(&s.vcx, |t, _| t.model().index.markers.len())
+            .read_with(&s.vcx, |t, _| t.model().index.work[0])
     };
-    assert_eq!(markers(&s), 1);
+    assert_eq!(work_start(&s), 2.);
     assert!(
         s.recorder.menus.borrow()[0]
             .iter()
-            .any(|i| i["label"] == "Add Marker Here")
+            .any(|i| i["label"] == "Set Work Area Start")
     );
     s.undo(cx);
-    assert_eq!(markers(&s), 0);
+    assert_eq!(work_start(&s), 0.);
 }
 /// P from the keymap reveals Position under each selected layer, in both the
 /// native track rows and the outline beside them.
@@ -5092,125 +5093,6 @@ fn a_hold_key_draws_as_a_square(cx: &mut TestAppContext) {
     s.idle(cx);
     assert!(shapes(&s).contains(&"square"), "{:?}", shapes(&s));
 }
-/// v1's marker tooltip: its name, its time and how to remove it.
-#[gpui::test]
-fn a_marker_shows_its_name_and_time_in_a_tooltip(cx: &mut TestAppContext) {
-    let mut s = stage(cx, 1);
-    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
-    let at = s.origin() + point(px(column + 90.), px(tokens().metrics.ruler / 2.));
-    *s.recorder.choice.borrow_mut() = Some("marker.add".into());
-    s.vcx.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: at,
-        modifiers: Modifiers::none(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    s.idle(cx);
-    let marker = op_center(&mut s, "marker:");
-    s.vcx.simulate_mouse_move(marker, None, Modifiers::none());
-    s.idle(cx);
-    let tip = s.surface.read_with(&s.vcx, |t, _| t.marker_tip_for_test(marker));
-    let tip = tip.expect("a tooltip over the marker");
-    assert!(tip.contains(" · 00:00:00:") && tip.ends_with(" · Right-click to remove"), "{tip}");
-}
-
-#[gpui::test]
-fn dragging_a_placed_marker_moves_it_and_undo_restores_it(cx: &mut TestAppContext) {
-    let mut s = stage(cx, 1);
-    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
-    let at = s.origin() + point(px(column + 90.), px(tokens().metrics.ruler / 2.));
-    *s.recorder.choice.borrow_mut() = Some("marker.add".into());
-    s.vcx.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: at,
-        modifiers: Modifiers::none(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    s.idle(cx);
-    let marker_time = |s: &Stage| {
-        s.surface
-            .read_with(&s.vcx, |t, _| t.model().index.markers[0].time)
-    };
-    let before = marker_time(&s);
-    assert!(before > 0.2, "marker placed away from playhead: {before}");
-
-    // Hovering a placed marker away from the playhead offers OpenHand.
-    let marker = op_center(&mut s, "marker:");
-    s.vcx.simulate_mouse_move(marker, None, Modifiers::none());
-    s.idle(cx);
-    assert_eq!(
-        s.surface.read_with(&s.vcx, |t, _| t.cursor_style()),
-        gpui::CursorStyle::OpenHand
-    );
-
-    // Dragging the marker moves it without moving the playhead.
-    let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
-    s.drag(cx, marker, marker + point(px(80.), px(0.)), Modifiers::none());
-    let moved = marker_time(&s);
-    assert!(
-        (moved - (before + 80. / pps)).abs() <= 1. / 30. + 1e-6,
-        "marker moved to {moved}, expected ~{}",
-        before + 80. / pps
-    );
-    assert_eq!(*s.recorder.time.borrow(), 0.);
-    assert!(s.recorder.seeks.borrow().is_empty());
-
-    // Undo restores the original marker time.
-    s.undo(cx);
-    assert!((marker_time(&s) - before).abs() < 1e-6);
-
-    // Clicking the marker without dragging seeks the playhead to it.
-    let marker = op_center(&mut s, "marker:");
-    s.vcx.simulate_click(marker, Modifiers::none());
-    s.idle(cx);
-    assert!((*s.recorder.time.borrow() - before).abs() < 1e-6);
-    assert!((marker_time(&s) - before).abs() < 1e-6);
-}
-
-#[gpui::test]
-fn playhead_takes_priority_over_a_marker_at_the_same_position(cx: &mut TestAppContext) {
-    let mut s = stage(cx, 1);
-    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
-    let at = s.origin() + point(px(column + 90.), px(tokens().metrics.ruler / 2.));
-    *s.recorder.choice.borrow_mut() = Some("marker.add".into());
-    s.vcx.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: at,
-        modifiers: Modifiers::none(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    s.idle(cx);
-    let marker_time = |s: &Stage| {
-        s.surface
-            .read_with(&s.vcx, |t, _| t.model().index.markers[0].time)
-    };
-    let placed = marker_time(&s);
-    *s.recorder.time.borrow_mut() = placed;
-
-    // When the playhead sits on the marker, hovering shows the ruler scrub cursor.
-    let marker = op_center(&mut s, "marker:");
-    s.vcx.simulate_mouse_move(marker, None, Modifiers::none());
-    s.idle(cx);
-    assert_eq!(
-        s.surface.read_with(&s.vcx, |t, _| t.cursor_style()),
-        gpui::CursorStyle::ResizeLeftRight
-    );
-
-    // Dragging from the marker/playhead moves the playhead and leaves the marker put.
-    let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
-    s.drag(cx, marker, marker + point(px(80.), px(0.)), Modifiers::none());
-    let playhead_after = *s.recorder.time.borrow();
-    assert!(
-        (playhead_after - (placed + 80. / pps)).abs() <= 1. / 30. + 1e-6,
-        "playhead moved to {playhead_after}, expected ~{}",
-        placed + 80. / pps
-    );
-    assert!((marker_time(&s) - placed).abs() < 1e-6);
-}
-
 /// The ruler menu's "Switch to Track Timeline" and the Layers | Tracks
 /// control drive one state: the published view (the header's control and the
 /// layer column draw from it) follows the menu both ways.
@@ -5228,7 +5110,7 @@ fn the_ruler_menus_mode_switch_reaches_the_published_view(cx: &mut TestAppContex
     for (action, want) in [("mode.tracks", "tracks"), ("mode.layers", "layers")] {
         s.surface.update(&mut s.vcx, |t, cx| {
             t.choose_menu(
-                pm_panel_timeline::Context::Ruler { time: 0. },
+                pm_panel_timeline::Context::Ruler,
                 action,
                 cx,
             )

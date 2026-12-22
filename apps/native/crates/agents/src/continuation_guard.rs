@@ -567,7 +567,6 @@ fn script_mutates_project(script: &str) -> bool {
         "pm.audio.fade",
         "pm.audio.gain",
         "pm.compositions.",
-        "pm.markers.",
         "pm.layers.add",
         "pm.layers.set",
         "pm.layers.create",

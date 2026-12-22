@@ -57,7 +57,7 @@ inputs (`queries().engine_mut()`), then ask again.
 ## Changing
 
 Only typed `Command`s, addressed by **id** (layers, keyframes `i`,
-effects, masks, markers). One `Command` type wraps a domain enum per area;
+effects, masks). One `Command` type wraps a domain enum per area;
 each module in `src/commands/` owns its enum, docs and planning code, and
 `From` impls let you write `store.execute(LayerCommand::Delete { .. }.into(), origin)`.
 The rustdoc on each variant is the contract: parameters, validation, undo
@@ -67,7 +67,7 @@ Conventions: times are composition seconds unless a field says otherwise
 (key times are layer-local); commands that depend on the playhead take it
 as `time` (the core has no playhead); ids of things a command creates are
 passed in, made with `pm_kernel::new_id(prefix)` (`L` layers, `k` keys,
-`f` effects, `K` masks, `C` comps, `marker`), so the caller can select what
+`f` effects, `K` masks, `C` comps), so the caller can select what
 it made; channels are the old keys (`opacity`, `position.x`, `c.size`,
 `<fxId>.<param>`, `<fxId>.$enabled`, `m.<maskId>.<param>`, `l.blend`, ...).
 
@@ -140,8 +140,6 @@ headless kernel refuses it (`Text layout needs fonts that are not loaded`).
 | `Split`, `AddAnimator`, `RemoveAnimator` | Split Text, Text Animators section | done |
 | `SetStyleRange` | none yet: no UI or MCP route reaches it | kernel only |
 | **Content** `ContentCommand::Set` | `set_content` (not extension/captions/shader code) | done |
-| **Markers** `MarkerCommand` | | |
-| `Add`, `Remove` (index), `RemoveById`, `Move`, `Rename` | `add_marker`, `remove_marker`, ruler menu | done |
 | **Captions** `CaptionCommand` | | |
 | `Add(AddCaptions)`, `Edit { edit: CaptionEdit }` | `add_captions`, `edit_captions` | done |
 | **3D** `Scene3dCommand` | | |
@@ -242,7 +240,7 @@ selected layer (`PM.firstSel()`). Selection is never saved and never undone.
   * No `edits`/`revision` provenance log is written into the project (the
     store's revisions and history replace it).
   * A command's ids for what it creates are the caller's (Cmd+D, Paste,
-    Split, groups, effects, markers); keys and inner split tails get
+    Split, groups, effects); keys and inner split tails get
     `PM.uid`-shaped ids.
   * `set_property` with a named ease shapes the key against its
     neighbours at the end of that command, not at the end of a batch of

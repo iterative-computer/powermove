@@ -141,7 +141,7 @@ declare namespace pm {
   }
 
   namespace project {
-    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
+    /** The open composition, its size, rate, duration, playhead, selection and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
@@ -571,16 +571,6 @@ declare namespace pm {
     function source(of: MediaSource, times: readonly Seconds[], options?: { quality?: "small" | "medium" | "large" }): Promise<FrameHandle[]>;
   }
 
-  // #topic markers
-  namespace markers {
-    function list(): Promise<Marker[]>;
-    /** Not yet built: named sections (a marker with an end). */
-    const section: NotYetBuilt<"pm.markers.section: named sections, pm.markers.add(time, name, { end }) (w190 phase 3)">;
-    function add(time: Seconds, name?: string): Promise<void>;
-    /** Remove by position in pm.markers.list(). */
-    function remove(index: number): Promise<void>;
-  }
-
   // #topic scene3d
   namespace scene3d {
     /** 3D model, light and camera layers with geometry and materials. */
@@ -995,7 +985,6 @@ interface ProjectState {
   playhead: Seconds;
   selection: LayerId[];
   layerCount: number;
-  markers: Marker[];
 }
 interface ProjectCheck {
   ok: boolean;
@@ -1547,7 +1536,6 @@ interface WordsOptions { start?: Seconds; end?: Seconds; dialogue?: boolean }
 /** A cut made by hand: `at` is where the later piece begins; `clip` picks that piece when several begin there. */
 interface HandCut { at: Seconds; kind: CutKind; reason: string; words?: string; check?: "unsure" | "creative"; clip?: LayerId }
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
-interface Marker { time: Seconds; name: string }
 /** A finished export: `path` is the file written (in the project's export folder, named by `name`; `replace: true` overwrites an earlier file of that name). There is no option to write elsewhere: copy the file from `path`. */
 interface ExportResult { status: "done" | "running" | "failed" | string; /** the exported file, absolute; null until done */ path: string | null; projectId?: string; width?: number; height?: number; fps?: number; /** what the person would be told about the export */ notes?: string[]; /** burned-in captions read back from the written file (on-device text recognition at up to 6 cues): ok false means captions the project shows are missing from the file or cut off; each finding is blocking */ captions?: { ok: boolean; checked: number; seen: number; findings: { kind: "caption-missing" | "caption-cut-off"; rank: "blocking"; message: string; time: Seconds; expected: string; read: string }[] }; jobId?: string; /** what the file is: its codec ("H.264", "HEVC 10-bit", "ProRes …"), size (bytes, megabytes), length (seconds) and mean data rate (megabits a second) */ codec?: string; bytes?: number; megabytes?: number; seconds?: Seconds; bitrateMbps?: number; [key: string]: Json | undefined }
 type ToolbarStyle = "unified" | "unifiedCompact" | "expanded" | "preference" | "automatic";
@@ -1906,8 +1894,6 @@ type Command = HandEditOption & (
   | { type: "remove_effect"; target: LayerId; effect: EffectInstanceId }
   | { type: "set_effect"; target: LayerId; effect: EffectInstanceId; patch: { enabled?: boolean; open?: boolean; index?: number } }
   | { [T in TransitionId]: { type: "set_transition"; layer: LayerId; edge: "in" | "out"; pairedWith?: LayerId; offset?: Seconds; transition: { type: T; dur?: Seconds; p?: TransitionParams[T] } | null } }[TransitionId]
-  | { type: "add_marker"; id?: string; time?: Seconds; name?: string }
-  | { type: "remove_marker"; index: number }
   | { type: "add_composition"; id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
   | { type: "duplicate_composition"; target: CompositionId; id?: string }
   | { type: "rename_composition"; target: CompositionId; name: string }

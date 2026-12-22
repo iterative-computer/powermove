@@ -219,9 +219,6 @@
 {"id":"native.keyProperty.r","chord":"alt+shift+r","command":"timeline.keyProperty:r","args":[],"priority":90,"in_fields":false,"repeat":false,"loose":false}
 {"id":"native.keyProperty.t","chord":"alt+shift+t","command":"timeline.keyProperty:t","args":[],"priority":90,"in_fields":false,"repeat":false,"loose":false}
 {"id":"native.keyProperty.a","chord":"alt+shift+a","command":"timeline.keyProperty:a","args":[],"priority":90,"in_fields":false,"repeat":false,"loose":false}
-{"id":"native.addMarker","chord":"*","command":"timeline.addMarker","args":[],"priority":100,"in_fields":false,"repeat":false,"loose":false}
-{"id":"native.addMarker.shift","chord":"shift+8","command":"timeline.addMarker","args":[],"priority":100,"in_fields":false,"repeat":false,"loose":false}
-{"id":"native.addMarker.ctrl","chord":"ctrl+8","command":"timeline.addMarker","args":[],"priority":100,"in_fields":false,"repeat":false,"loose":false}
 {"id":"native.timelineZoomIn","chord":"=","command":"timeline.zoomIn","args":[],"priority":100,"in_fields":false,"repeat":true,"loose":false}
 {"id":"native.timelineZoomOut","chord":"-","command":"timeline.zoomOut","args":[],"priority":100,"in_fields":false,"repeat":true,"loose":false}
 {"id":"native.timelineFit","chord":"\\","command":"timeline.fit","args":[],"priority":100,"in_fields":false,"repeat":false,"loose":false}

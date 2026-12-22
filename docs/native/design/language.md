@@ -474,7 +474,7 @@ ruler 24, layer rows 30 (strip 26), property rows 22, bottom bar 24.
   scale's aspect link stands before its value, one glyph whose ink says
   linked or not.
 - The graph is the same piece: the tracks' ground, the ruler's time lines
-  and the markers' lines running on through it, curves and keys in the ink,
+  running on through it, curves and keys in the ink,
   value labels in the muted ink. Beside the dope sheet it takes the lower
   half from the first row edge there, so it never cuts a strip or a row of
   keys in two. With no curve to show it says how to get one, in its middle.
