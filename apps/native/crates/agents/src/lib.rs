@@ -31,6 +31,7 @@ pub mod media;
 pub mod monitor;
 pub mod stats;
 pub mod orchestration;
+pub mod part_labels;
 pub mod persistence;
 pub mod protocol;
 pub mod refresh_broker;
