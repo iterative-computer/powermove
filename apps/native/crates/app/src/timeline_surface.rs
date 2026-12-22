@@ -525,6 +525,9 @@ struct TransitionDrag {
 enum Gesture {
     Transition(TransitionDrag),
     ParentPick {
+        /// The layer whose link was pressed; `ids` are it and the selection
+        /// it is in.
+        layer: String,
         ids: Vec<String>,
         origin: Point<Pixels>,
         at: Point<Pixels>,
@@ -2116,6 +2119,7 @@ impl TimelineSurface {
             .scene
             .as_ref()
             .map(|scene| (scene.clone(), self.model.clone()));
+        let pending_model = self.pending_scene.as_ref().map(|(b, _)| b.model.clone());
         let previous_mode = self.model.mode;
         let can_reuse_scene = self.pending_scene.is_none() && !self.viewer_previewing
             && self.key_preview.is_none() && !matches!(self.gesture, Gesture::Transition(_));
@@ -2161,6 +2165,18 @@ impl TimelineSurface {
                                 && model.rebuilds == client.model.rebuilds
                                 && model.selection == client.model.selection
                         }) {
+                        None
+                    } else if sync
+                        && preview.is_none()
+                        && pending_model.as_ref().is_some_and(|pending| {
+                            same_timeline_layout(pending, &client.model)
+                                && pending.selection == client.model.selection
+                                && pending.key_selection_active == client.model.key_selection_active
+                                && pending.transition == client.model.transition
+                        })
+                    {
+                        // A command/disclosure already built this exact revision
+                        // and is waiting for its outline; skip duplicate rebuild.
                         None
                     } else if let Some(frame) = preview
                         .as_ref()
@@ -2226,7 +2242,10 @@ impl TimelineSurface {
                             })
                         }
                     } else {
-                        let outline = outline.as_deref().map(|runtime| (runtime, previous_mode, disclosure));
+                        let previous_model = previous_scene.as_ref().map(|(_, old)| old.as_ref());
+                        let outline = outline.as_deref().map(|runtime| {
+                            (runtime, previous_mode, disclosure, previous_model)
+                        });
                         let previous = previous_scene.as_ref()
                             .filter(|(_, old)| disclosure && can_reuse_scene
                                 && old.mode == TimelineMode::Layers
@@ -4306,6 +4325,7 @@ impl TimelineSurface {
             .collect();
         if !ids.is_empty() {
             self.gesture = Gesture::ParentPick {
+                layer: pressed_layer,
                 ids,
                 origin,
                 at: origin,
@@ -4321,7 +4341,8 @@ impl TimelineSurface {
             self.notify_locked(&pressed_layer, "change parent", false, cx);
         }
     }
-    fn parent_target(&self, ids: &[String], position: Point<Pixels>) -> Option<String> {
+    /// The layer whose row is at `position`.
+    fn layer_at(&self, position: Point<Pixels>) -> Option<String> {
         if !self.bounds.contains(&position) {
             return None;
         }
@@ -4333,57 +4354,34 @@ impl TimelineSurface {
             .scene
             .as_ref()?
             .layer_row_at(viewport, &self.tokens, y)?;
-        let RowId::Layer(id) = pm_panel_timeline::v4::parse_row(&row.id).ok()? else {
-            return None;
-        };
-        // v1 wouldCycle also rejects an ancestor group, and a group's descendants.
-        let ancestors = |start: &str| {
-            let mut result = BTreeSet::new();
-            let mut at = self
-                .model
-                .index
-                .layer(start)
-                .and_then(|l| l.group.as_deref());
-            while let Some(group) = at {
-                if !result.insert(group.to_owned()) {
-                    break;
-                }
-                at = self
-                    .model
-                    .index
-                    .layer(group)
-                    .and_then(|l| l.group.as_deref());
-            }
-            result
-        };
-        if ids.iter().any(|child| ancestors(child).contains(&id)) {
-            return None;
+        match pm_panel_timeline::v4::parse_row(&row.id).ok()? {
+            RowId::Layer(id) => Some(id),
+            _ => None,
         }
-        let mut candidate = Some(id.as_str());
-        let mut seen = BTreeSet::new();
-        if self.model.index.layer(&id)?.kind == "audio" {
-            return None;
+    }
+    /// Why `layer` can't be linked to `parent`.
+    fn parent_refusal(&self, layer: &str, ids: &[String], parent: &str) -> Option<&'static str> {
+        let model = &self.model;
+        if model.index.layer(parent).is_none_or(|l| l.kind == "audio") {
+            Some("An audio layer can't be a parent.")
+        } else if ids.iter().any(|id| id == layer) && model.would_cycle(layer, parent)
+            || model.linkable(ids, parent).is_empty()
+        {
+            Some("A layer can't be linked to its own group or to a layer that follows it.")
+        } else {
+            None
         }
-        while let Some(parent) = candidate {
-            if ids.iter().any(|child| child == parent) || !seen.insert(parent) {
-                return None;
-            }
-            if ids.iter().any(|child| {
-                self.model
-                    .index
-                    .layer(child)
-                    .is_some_and(|l| l.kind == "group")
-                    && ancestors(parent).contains(child)
-            }) {
-                return None;
-            }
-            candidate = self
-                .model
-                .index
-                .layer(parent)
-                .and_then(|l| l.parent.as_deref());
-        }
-        Some(id)
+    }
+    /// The layer `layer` (and the rest of `ids` that can) would follow if the
+    /// link were dropped at `position`.
+    fn parent_target(
+        &self,
+        layer: &str,
+        ids: &[String],
+        position: Point<Pixels>,
+    ) -> Option<String> {
+        self.layer_at(position)
+            .filter(|parent| self.parent_refusal(layer, ids, parent).is_none())
     }
     pub fn press_property(
         &mut self,
@@ -4803,8 +4801,11 @@ impl TimelineSurface {
             }
             return true;
         }
-        if let Gesture::ParentPick { ids, origin, .. } = &self.gesture {
-            let target = self.parent_target(ids, event.position);
+        if let Gesture::ParentPick {
+            layer, ids, origin, ..
+        } = &self.gesture
+        {
+            let target = self.parent_target(layer, ids, event.position);
             let delta = event.position - *origin;
             let travel = f32::from(delta.x).hypot(f32::from(delta.y));
             if let Gesture::ParentPick {
@@ -5438,7 +5439,12 @@ impl TimelineSurface {
                 self.queue.push_back(Job::SwitchFinish(true));
             }
             Gesture::ParentPick {
-                ids, target, moved, ..
+                layer,
+                ids,
+                at,
+                target,
+                moved,
+                ..
             } => {
                 if moved {
                     if let Some(target) = target {
@@ -5447,10 +5453,18 @@ impl TimelineSurface {
                             Some(target),
                             self.delegate.time(cx),
                         )));
+                    } else if let Some(row) = self.layer_at(at).filter(|row| *row != layer)
+                        && let Some(why) = self.parent_refusal(&layer, &ids, &row)
+                    {
+                        // Dropped on a layer that can't take it: say so.
+                        self.delegate.report(why.into(), cx);
                     }
                 } else {
-                    self.delegate
-                        .run("timeline.parentMenu", vec![serde_json::json!(ids)], cx);
+                    self.delegate.run(
+                        "timeline.parentMenu",
+                        vec![serde_json::json!(ids), serde_json::json!(layer)],
+                        cx,
+                    );
                 }
             }
             // A click on a name stays the row's own (it selects).
@@ -7648,7 +7662,7 @@ fn build_with(
     offline: Arc<BTreeSet<String>>,
     sources: Sources,
     preview: Option<&pm_kernel::Snapshot>,
-    outline: Option<(&pm_builtins::Builtins, TimelineMode, bool)>,
+    outline: Option<(&pm_builtins::Builtins, TimelineMode, bool, Option<&TimelineModel>)>,
     previous: Option<&Scene>,
 ) -> Option<Built> {
     let mut published = client.kernel.published(&client.project)?;
@@ -7658,10 +7672,12 @@ fn build_with(
     }
     model.sync(&published);
     let model = Arc::new(model);
-    // Disclosure and mode switches change the row window. Start fetching
-    // its outline while the scene is built, then swap after checking row IDs.
-    let outline_requested = outline.is_some_and(|(runtime, previous_mode, disclosure)| {
-        (disclosure || model.mode != previous_mode)
+    // Disclosure, mode switches, and row-changing commands (e.g. revealing a
+    // property via keyProperty:s) change the row window. Start fetching its
+    // outline while the scene is built, then swap after checking row IDs.
+    let outline_requested = outline.is_some_and(|(runtime, previous_mode, disclosure, previous_model)| {
+        let rows_changed = previous_model.is_some_and(|old| old.rows() != model.rows());
+        (disclosure || model.mode != previous_mode || rows_changed)
             && runtime.update_timeline_outline(model.clone(), true)
     });
     let layers = published.snapshot.root()
@@ -8807,8 +8823,8 @@ impl Render for TimelineSurface {
                                         *at = event.position;
                                         s.marquee();
                                     }
-                                    if let Gesture::ParentPick { ids, origin, .. } = &s.gesture {
-                                        let next = s.parent_target(ids, event.position);
+                                    if let Gesture::ParentPick { layer, ids, origin, .. } = &s.gesture {
+                                        let next = s.parent_target(layer, ids, event.position);
                                         let delta = event.position - *origin;
                                         let travel = f32::from(delta.x).hypot(f32::from(delta.y));
                                         let threshold = s.tokens.metrics.panel_drag_threshold;

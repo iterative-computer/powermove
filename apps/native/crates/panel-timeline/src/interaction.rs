@@ -1137,7 +1137,64 @@ impl TimelineModel {
         };
         self.set_switch(&ids, switch, target)
     }
+    /// The groups around a layer, from the inside out.
+    fn enclosing_groups(&self, id: &str) -> Vec<&str> {
+        let group = |id: &str| self.index.layer(id).and_then(|l| l.group.as_deref());
+        let mut out: Vec<&str> = Vec::new();
+        let mut at = group(id);
+        while let Some(id) = at
+            && !out.contains(&id)
+        {
+            out.push(id);
+            at = group(id);
+        }
+        out
+    }
+    /// Whether `parent` already follows `child` (or is `child`, or a group
+    /// around it), so `child` can't follow `parent`: the kernel's `wouldCycle`.
+    pub fn would_cycle(&self, child: &str, parent: &str) -> bool {
+        if self.enclosing_groups(child).contains(&parent) {
+            return true;
+        }
+        let is_group = self.index.layer(child).is_some_and(|l| l.kind == "group");
+        let mut seen = HashSet::new();
+        let mut at = Some(parent);
+        while let Some(id) = at.filter(|id| seen.insert(*id)) {
+            if id == child || is_group && self.enclosing_groups(id).contains(&child) {
+                return true;
+            }
+            at = self.index.layer(id).and_then(|l| l.parent.as_deref());
+        }
+        false
+    }
+    /// The layers of `ids` that can follow `parent`. A selection often holds
+    /// the parent itself (Select All, or a null just made): it and the layers
+    /// it follows are left out rather than refusing the rest. So is a member
+    /// whose group is linked too: it moves with the group, and following the
+    /// parent as well would move it twice.
+    pub fn linkable(&self, ids: &[String], parent: &str) -> Vec<String> {
+        let able: Vec<&String> = ids
+            .iter()
+            .filter(|id| !self.would_cycle(id, parent))
+            .collect();
+        able.iter()
+            .filter(|id| {
+                !self
+                    .enclosing_groups(id)
+                    .iter()
+                    .any(|group| able.iter().any(|id| id == group))
+            })
+            .map(|id| (*id).clone())
+            .collect()
+    }
+    /// Links `ids` to `parent` (`linkable` ones), or unlinks them all. With
+    /// none that can, the kernel is asked anyway and says why.
     pub fn parent(&self, ids: &[String], parent: Option<String>, time: f64) -> Plan {
+        let ids = match &parent {
+            Some(parent) => Some(self.linkable(ids, parent)).filter(|ids| !ids.is_empty()),
+            None => None,
+        }
+        .unwrap_or_else(|| ids.to_vec());
         let commands = ids
             .iter()
             .map(|id| {

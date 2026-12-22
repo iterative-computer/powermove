@@ -1819,11 +1819,9 @@ impl Controller {
                 self.thumbs.on = true;
             }
             self.want_thumbnails(cx);
-            // An agent published a mod's extension: the window takes it in.
-            let stamp = std::fs::metadata(self.profile.join("mod-extensions.json"))
-                .and_then(|m| m.modified())
-                .ok();
-            if self.extensions.mod_seen.as_ref().is_none_or(|(_, seen)| *seen != stamp) {
+            // First startup reconciles synchronously; subsequent publishes check
+            // `mod-extensions.json` off the main thread to avoid per-edit stat().
+            if self.extensions.mod_seen.is_none() {
                 self.reconcile_interface(cx);
             }
         }
@@ -1834,6 +1832,12 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
+        let mod_check = full.then(|| {
+            self.extensions
+                .mod_seen
+                .as_ref()
+                .map(|(_, seen)| (self.profile.join("mod-extensions.json"), *seen))
+        }).flatten();
         let (facts, io) = self.facts_deferred(cx);
         let media = full.then(|| (self.media.originals.clone(), self.rendition_runtime()));
         let show_missing = std::mem::take(&mut self.builtins.show_missing);
@@ -1847,9 +1851,13 @@ impl Controller {
         self.builtins.updating = true;
         let check = runtime.clone();
         cx.spawn(async move |this, cx| {
-            let tickets = cx
+            let (tickets, mod_changed) = cx
                 .background_executor()
                 .spawn(async move {
+                    let mod_changed = mod_check.is_some_and(|(path, seen)| {
+                        let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                        stamp != seen
+                    });
                     let mut facts = facts;
                     io.resolve(&mut facts);
                     runtime.update_facts(facts);
@@ -1859,7 +1867,7 @@ impl Controller {
                     if show_missing {
                         runtime.show_missing_media();
                     }
-                    match scope {
+                    let tickets = match scope {
                         crate::gesture_publish::Scope::All if full => runtime.publish(),
                         crate::gesture_publish::Scope::All => {
                             runtime.publish_live(|id| follows_view(id, selected)).0
@@ -1871,12 +1879,23 @@ impl Controller {
                                 })
                                 .0
                         }
-                    }
+                    };
+                    (tickets, mod_changed)
                 })
                 .await;
+            if mod_changed {
+                let _ = this.update(cx, |v, cx| v.reconcile_interface(cx));
+            }
             let mut tickets = tickets;
             if full {
-                tickets.sort_by_key(|(id, _)| if id == "inspector" { 0 } else { 1 });
+                // Drain timeline first so shortcuts and disclosures unblock
+                // the timeline outline before Inspector finishes evaluating.
+                tickets.sort_by_key(|(id, _)| match id.as_str() {
+                    "timeline" => 0,
+                    "inspector" => 1,
+                    "viewer" => 2,
+                    _ => 3,
+                });
             } else {
                 // On transport/view updates, drain timeline and viewer first so
                 // Play/Pause button icons update immediately without waiting
@@ -3343,7 +3362,7 @@ impl Controller {
         // the full width of a box sized by it, came out with none and the
         // panel's + and menu did not show. Drawn in place instead.
         if tabbed {
-            return Some(div().flex().h_full().child(header).into_any_element());
+            return Some(div().flex().flex_none().h_full().child(header).into_any_element());
         }
         // Alone in its row: cached, drawn again only when its panel changes
         // (it observes the panel), not with every frame the window draws.

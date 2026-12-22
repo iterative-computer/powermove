@@ -944,6 +944,11 @@ fn material(v: &Value, path: &str) -> Check {
     Ok(())
 }
 
+/// Validate one object's source as [`validate_scene`] does.
+pub fn validate_source(source: &Value) -> Check {
+    self::source(source, "source").map(|_| ())
+}
+
 /// Validate a scene object at the same boundary as `parseScene`.
 pub fn validate_scene(scene: &Map) -> Check {
     keys(
