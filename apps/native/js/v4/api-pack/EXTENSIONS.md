@@ -81,7 +81,7 @@ zoom and selection stay theirs: act on them only on an explicit ask, with
 
 ## Built-in effects
 
-The read-only [builtin-effects.json](builtin-effects.json) lists the 43 built-in
+The read-only [builtin-effects.json](builtin-effects.json) lists the built-in
 effects, with their ids, parameters, passes, and GLSL. See
 [v3/EXTENSIONS.md](v3/EXTENSIONS.md#built-in-effect-reference) for examples and
 the shader authoring contract. The Effects browser panel's fork id is `fxbrowser`.

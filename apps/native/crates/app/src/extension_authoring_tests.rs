@@ -741,7 +741,15 @@ fn pm555_builtin_effect_reference_is_in_the_working_api_pack() {
     let reference: Value = serde_json::from_str(&source).unwrap();
     assert!(fs::metadata(&path).unwrap().permissions().readonly());
     let effects = reference["effects"].as_array().unwrap();
-    assert_eq!(effects.len(), 45);
+    // Every effect the renderer has, as it has it: Fill, Noise and Grain among them.
+    let shipped = &pm_fx_defs::catalog::main_effects().effects;
+    assert_eq!(effects.len(), shipped.len());
+    for id in ["fill", "noise", "grain", "colorWheels"] {
+        let effect = effects.iter().find(|effect| effect["id"] == id).unwrap_or_else(|| panic!("no {id}"));
+        let own = shipped.iter().find(|effect| effect.id == id).unwrap();
+        assert_eq!(effect["label"], own.label.as_str(), "{id}");
+        assert_eq!(effect["frag"], own.frag.as_str(), "{id}");
+    }
     assert!(
         effects
             .iter()

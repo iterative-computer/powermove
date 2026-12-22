@@ -61,7 +61,7 @@ out of reach, tell the user instead of building a stand-in renderer.
 ## Built-in effect reference
 
 Open [builtin-effects.json](../builtin-effects.json) in the API pack to read the
-43 built-in definitions. Each entry includes its id, parameters, pass count
+built-in definitions. Each entry includes its id, parameters, pass count
 (default 1), shader body (`frag`), and any historical revisions.
 
 - For multiple passes, see `blur` and `glow`.
