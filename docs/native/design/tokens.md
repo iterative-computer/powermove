@@ -364,7 +364,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `settings.heading_weight` | Settings group heading and chosen picker label weight | 600 | 600 | 600 | 600 |
 | `settings.help_delay` | Seconds the pointer rests before an ⓘ popover opens | 0.3 | 0.3 | 0.3 | 0.3 |
 | `settings.help_width` | The ⓘ popover's text width | 260 | 260 | 260 | 260 |
-| `settings.hover_opacity` | A hovered sidebar row's wash relative to the selection | 0.5 | 0.5 | 0.5 | 0.5 |
 | `settings.page_bottom` | Air under the last Settings card | 20 | 20 | 20 | 20 |
 | `settings.page_inset` | Settings page side inset | 20 | 20 | 20 | 20 |
 | `settings.page_top` | Air above the first Settings card | 4 | 4 | 4 | 4 |
@@ -384,7 +383,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `settings.picker.window_edge` | Picker art: mini window edge opacity | 0.12 | 0.16 | 0.12 | 0.16 |
 | `settings.picker.window_shadow` | Picker art: mini window shadow opacity | 0.3 | 0.45 | 0.3 | 0.45 |
 | `settings.picker.zoom` | Picker art: mini window zoom light | `#28C840` | `#28C840` | `#28C840` | `#28C840` |
-| `settings.picker_column` | A picker option's column: every picker is one left-aligned grid | 120 | 120 | 120 | 120 |
 | `settings.picker_height` | A visual picker tile's height | 64 | 64 | 64 | 64 |
 | `settings.picker_radius` | A picker tile's corner | 9 | 9 | 9 | 9 |
 | `settings.picker_ring` | A picker selection ring's width | 2 | 2 | 2 | 2 |

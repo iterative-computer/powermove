@@ -117,9 +117,6 @@ pub struct Settings {
     pub picker_ring: f32,
     pub picker_radius: f32,
     pub picker_window_radius: f32,
-    /// A picker option's column (its tile and its label under it): every
-    /// picker is one left-aligned grid of these, `space.lg` apart.
-    pub picker_column: f32,
     /// Settings › Account's credits: the meter's thickness, the daily
     /// chart's height, a day's bar width (at most) and its caps' corner,
     /// today's marker, the least room between bars (also a quiet day's tick
@@ -134,10 +131,8 @@ pub struct Settings {
     /// Settings › Agents' app marks and the space after them.
     pub app_icon: f32,
     pub app_icon_gap: f32,
-    /// The dark sidebar's veil over the system material (Raycast's depth),
-    /// and a hovered row's wash relative to the selection.
+    /// The dark sidebar's veil over the system material (Raycast's depth).
     pub dark_veil: f32,
-    pub hover_opacity: f32,
     /// Weights (CSS numbers): the page header, a sidebar group's name, the
     /// account's name and initial.
     pub header_weight: f32,
@@ -188,7 +183,6 @@ impl Settings {
             picker_ring: 2.,
             picker_radius: 9.,
             picker_window_radius: 4.,
-            picker_column: 120.,
             credits_meter: 6.,
             credits_chart: 52.,
             credits_bar: 6.,
@@ -199,7 +193,6 @@ impl Settings {
             app_icon: 20.,
             app_icon_gap: 10.,
             dark_veil: 0.37,
-            hover_opacity: 0.5,
             header_weight: 700.,
             heading_weight: 600.,
             group_weight: 600.,
