@@ -824,8 +824,10 @@ impl StudioService {
         if instant_cycles && !combined_all && outputs.len() != 1 {
             // A video frame can also hand over its background separately,
             // e.g. when text or an adjustment layer sits between it and the
-            // models. Cities keep the several times faster temporal path.
+            // models. Cities keep the several times faster temporal path, and
+            // an adaptive frame has no void mask to split it by.
             instant_cycles = source.is_video_sequence()
+                && !strict_sampling
                 && failures.is_empty()
                 && !heavy
                 && owns_only_background(&outputs, extracted.layers.len())
