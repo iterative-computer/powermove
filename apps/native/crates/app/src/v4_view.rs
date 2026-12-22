@@ -715,38 +715,41 @@ fn content_height(scroll: &ScrollHandle) -> f32 {
     f32::from(bottom - top)
 }
 
-/// Fades over a scroller's viewport where content runs past its top or
-/// bottom edge, into `ground` (the colour under it), a row tall: a region
+/// Fades over a scroller's viewport where content runs past an edge it
+/// scrolls to, into `ground` (the colour under it), a row deep: a region
 /// that draws no scroller still shows there is more. Drawn over the content
 /// in the viewport's own place, whatever the scroll.
-fn scroll_edges(scroll: ScrollHandle, ground: u32, t: &pm_design::Tokens) -> AnyElement {
+fn scroll_edges(
+    scroll: ScrollHandle,
+    axis: gpui::Axis,
+    ground: u32,
+    t: &pm_design::Tokens,
+) -> AnyElement {
+    use gpui::{Along, Axis};
     let depth = px(t.metrics.form_row);
     canvas(
         |_, _, _| {},
         move |_, _, window, _| {
             let view = scroll.bounds();
-            let (offset, max) = (-scroll.offset().y, scroll.max_offset().y);
-            if max <= px(0.) || view.size.height <= depth * 2. {
+            let (offset, max) = (-scroll.offset().along(axis), scroll.max_offset().along(axis));
+            if max <= px(0.) || view.size.along(axis) <= depth * 2. {
                 return;
             }
-            let fade = |top: bool| {
-                let (from, to) = if top { (1., 0.) } else { (0., 1.) };
+            let band = view.size.apply_along(axis, |_| depth);
+            let fade = |first: bool| {
+                let (from, to) = if first { (1., 0.) } else { (0., 1.) };
                 gpui::linear_gradient(
-                    180.,
+                    if axis == Axis::Vertical { 180. } else { 90. },
                     gpui::linear_color_stop(pm_shell::kit::ink(ground, from), 0.),
                     gpui::linear_color_stop(pm_shell::kit::ink(ground, to), 1.),
                 )
             };
             if offset > px(1.) {
-                let band = Bounds::new(view.origin, size(view.size.width, depth));
-                window.paint_quad(gpui::fill(band, fade(true)));
+                window.paint_quad(gpui::fill(Bounds::new(view.origin, band), fade(true)));
             }
             if offset < max - px(1.) {
-                let band = Bounds::new(
-                    point(view.origin.x, view.bottom() - depth),
-                    size(view.size.width, depth),
-                );
-                window.paint_quad(gpui::fill(band, fade(false)));
+                let end = view.origin.apply_along(axis, |at| at + view.size.along(axis) - depth);
+                window.paint_quad(gpui::fill(Bounds::new(end, band), fade(false)));
             }
         },
     )
@@ -5853,7 +5856,8 @@ impl SurfaceView {
                 }));
             }
             if node.scroll_x {
-                element = element.overflow_x_scroll();
+                // The wheel still scrolls what it stands in.
+                element = element.overflow_x_scroll().restrict_scroll_to_axis();
             }
         }
         if self.prepared.panel.agent_surface && node.semantic.as_deref() == Some("agent-composer") {
@@ -6131,7 +6135,8 @@ impl SurfaceView {
                             let href = up_link.or_else(|| small_slop.then_some(down_link).flatten());
                             if let Some(href) = href {
                                 v.publish_quote(id, cx);
-                                open_prose_link(&href, cx);
+                                let view = cx.weak_entity();
+                                cx.defer(move |cx| open_prose_link(&view, &href, cx));
                             }
                         }
                         cx.notify();
@@ -6153,11 +6158,14 @@ impl SurfaceView {
                 .on_mouse_up_out(
                     MouseButton::Left,
                     cx.listener(move |v, _, _, cx| {
+                        // The press may be another message's, released on it.
                         let mut selected = v.quote_selection.borrow_mut();
-                        selected.dragging = false;
-                        selected.down_position = None;
-                        selected.down_link = None;
-                        cx.notify();
+                        if selected.owner == Some(id) {
+                            selected.dragging = false;
+                            selected.down_position = None;
+                            selected.down_link = None;
+                            cx.notify();
+                        }
                     }),
                 );
         }
@@ -6369,10 +6377,19 @@ impl SurfaceView {
         }
         let mut element = (*element).children(children).children(self.probe(node.id));
         // Over the content, last: where it runs past the scroller's edges.
-        if let Some(ground) = node.scroll_edge.filter(|_| node.scroll_y)
+        if let Some(ground) = node.scroll_edge
             && let Some(scroll) = self.scrolls.get(&id)
         {
-            element = element.child(scroll_edges(scroll.clone(), ground, &self.table.tokens));
+            for (axis, on) in [(Axis::Vertical, node.scroll_y), (Axis::Horizontal, node.scroll_x)] {
+                if on {
+                    element = element.child(scroll_edges(
+                        scroll.clone(),
+                        axis,
+                        ground,
+                        &self.table.tokens,
+                    ));
+                }
+            }
         }
         if self.fitted_sheet(node, window) {
             // The sheet is its window's height: its actions stay on the bottom
@@ -7763,12 +7780,13 @@ impl SurfaceView {
                 element = element.child(self.quote_text(node.id, text));
             } else {
                 let links = rich.links.clone();
+                let view = cx.weak_entity();
                 element = element.child(
                     InteractiveText::new(("prose-link", node.id), text).on_click(
                         links.iter().map(|(range, _)| range.clone()).collect(),
                         move |index, _, cx| {
                             if let Some((_, href)) = links.get(index) {
-                                open_prose_link(href, cx);
+                                open_prose_link(&view, href, cx);
                             }
                         },
                     ),
@@ -8317,7 +8335,7 @@ pub(crate) fn status_announcements(
 /// Opens a validated prose link: web/mailto links go to the browser/mail app,
 /// while local paths and `file://` URLs are resolved off the main thread and
 /// opened safely as documents/folders (or revealed in Finder for executables).
-fn open_prose_link(href: &str, cx: &App) {
+fn open_prose_link(view: &WeakEntity<SurfaceView>, href: &str, cx: &mut App) {
     match crate::v4_compile::classify_prose_link(href) {
         Some(crate::v4_compile::ProseLink::Web(url)) => {
             crate::platform::open_url(&url);
@@ -8331,11 +8349,17 @@ fn open_prose_link(href: &str, cx: &App) {
                 })
                 .detach();
         }
+        Some(crate::v4_compile::ProseLink::Moment(time)) => {
+            let _ = view.update(cx, |_, cx| cx.emit(GoTo(time)));
+        }
         None => {}
     }
 }
+/// A time in the panel's prose was pressed: the playhead goes there.
+pub(crate) struct GoTo(pub String);
+impl gpui::EventEmitter<GoTo> for SurfaceView {}
 /// A paragraph of styled runs: bold and italic as the system font draws
-/// them, code on a quiet fill, links in the accent's text ink.
+/// them, code on a quiet fill, links and times in the accent's text ink.
 fn rich_text(
     rich: &crate::v4_compile::Rich,
     t: &pm_design::Tokens,
@@ -8357,6 +8381,9 @@ fn rich_text(
             if bits & Rich::CODE != 0 {
                 style.background_color = Some(ink(t.colors.fill));
                 style.color = Some(ink(t.colors.text));
+            }
+            if bits & Rich::TIME != 0 {
+                style.color = Some(ink(t.colors.accent_text));
             }
             if bits & Rich::LINK != 0 {
                 let link_ink = ink(t.colors.accent_text);
