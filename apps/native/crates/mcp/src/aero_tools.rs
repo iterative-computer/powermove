@@ -1222,7 +1222,7 @@ impl Tools {
         // Interface work is checked in the real window, not by the model's
         // say-so: a change after the last whole-window capture fails.
         let ui = self.session.ui_verification();
-        if ui.revision > self.ui_turn_base && ui.unverified() {
+        if ui.revision > self.ui_turn_base && self.session.owes_ui_capture() {
             failures.push(failure(
                 Failing::UiUnverified,
                 format!(

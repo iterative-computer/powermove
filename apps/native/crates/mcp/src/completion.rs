@@ -307,7 +307,7 @@ impl Automation {
         match operation {
             "verify" => {
                 let ui_changed = receipt.ui_revision > 0;
-                let ui_unverified = receipt.ui_revision > receipt.ui_verified;
+                let mut ui_unverified = receipt.ui_revision > receipt.ui_verified;
                 let ui_ops = receipt.ui_ops.clone();
                 let changed = receipt.changed || !receipt.extensions.is_empty() || ui_changed;
                 let mut errors = receipt
@@ -423,6 +423,8 @@ impl Automation {
                                     errors.push(json!("Final window capture returned no image; the interface changes could not be verified."));
                                 }
                             }
+                            // No window is this run's to capture.
+                            Err(e) if e.is_no_window() => ui_unverified = false,
                             Err(e) => errors.push(json!(format!("Final window capture: {e}"))),
                         },
                         None => errors.push(json!("Live window capture is unavailable; the interface changes could not be verified.")),

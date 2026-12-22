@@ -3816,6 +3816,37 @@ async fn wave3c_live_bridge_services_fallback_and_isolated_channel(
     worker.join().unwrap();
 }
 
+/// A run without a project never captures a window with one open: with no
+/// other window it is told so, and that refusal is one the end check knows.
+#[gpui::test]
+async fn a_run_without_a_project_captures_no_projects_window(cx: &mut gpui::TestAppContext) {
+    use pm_mcp::automation::SurfaceHook;
+    use crate::panel_bridge::own_window;
+    let shown = |id: &str| Some(id.to_owned());
+    assert_eq!(own_window([(shown("a"), 1), (None, 2), (None, 3)], None), Some(2));
+    assert_eq!(own_window([(shown("a"), 1), (shown("b"), 2)], None), None);
+    assert_eq!(own_window([(None, 1), (shown("b"), 2)], Some("b")), Some(2));
+    assert_eq!(own_window([(None, 1), (shown("b"), 2)], Some("a")), None);
+
+    cx.executor().allow_parking();
+    let (bridge, calls) = crate::panel_bridge::channel_isolated();
+    cx.update(|cx| crate::panel_bridge::serve_isolated(calls, Default::default(), cx));
+    let worker = std::thread::spawn(move || {
+        for panel in ["window", "home", "toolbar", "inspector"] {
+            let refused = bridge
+                .call("capture_panel", None, &json!({"panelId": panel}))
+                .unwrap_err();
+            assert!(refused.is_no_window(), "{panel}: {refused:?}");
+            assert!(refused.message.contains("isn't attached to a project"), "{refused}");
+        }
+    });
+    while !worker.is_finished() {
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    worker.join().unwrap();
+}
+
 #[test]
 fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
     use pm_mcp::services::McpServices;

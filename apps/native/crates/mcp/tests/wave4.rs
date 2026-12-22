@@ -86,7 +86,11 @@ fn external_session_gates_replay_captured_cases_with_app_editor_admission() {
             }
             // Keep frozen external admission evidence; only the refusal wording
             // changes so outside clients are not told they chose a plan mode.
+            let no_windows = pm_mcp::Error::unavailable(catalog::backing("capture_panel")).message;
             let expected = match test["error"].as_str().unwrap() {
+                // A run without a project may capture its window since; this
+                // host has none.
+                _ if tool == "capture_panel" && state == "app" => no_windows.as_str(),
                 _ if tool == "project_memory" && !matches!(state, "none" | "closed") =>
                     "Unknown Powermove tool: project_memory",
                 "This planning run can only inspect the project."

@@ -394,17 +394,46 @@ fn target_opt(windows: &Shared, project: Option<&str>, cx: &mut AsyncApp) -> Opt
     }
     let list = windows.borrow().list.clone();
     cx.update(|cx| {
-        list.iter()
-            .filter_map(|(c, w)| Some((c.upgrade()?, *w)))
-            .find(|(c, _)| {
-                c.read(cx)
-                    .session
-                    .as_ref()
-                    .map(|session| session.project.as_str())
-                    == project
-            })
-            .map(|(controller, window)| Target { controller, window })
+        own_window(
+            list.iter().filter_map(|(c, w)| {
+                let controller = c.upgrade()?;
+                let open = open_project(&controller, cx).map(str::to_owned);
+                Some((open, Target { controller, window: *w }))
+            }),
+            project,
+        )
     })
+}
+/// The first window that shows `project`; for none, that has none open.
+pub(crate) fn own_window<T>(
+    windows: impl IntoIterator<Item = (Option<String>, T)>,
+    project: Option<&str>,
+) -> Option<T> {
+    windows
+        .into_iter()
+        .find_map(|(open, window)| (open.as_deref() == project).then_some(window))
+}
+fn open_project<'a>(c: &Entity<Controller>, cx: &'a App) -> Option<&'a str> {
+    let session = c.read(cx).session.as_ref()?;
+    Some(session.project.as_str())
+}
+/// A capture shows only the window of the call's project (or, for a run
+/// without one, a window with none open): a window can open another project
+/// while the call waits for it to settle.
+fn capturable(call: &Call, c: &Entity<Controller>, cx: &App) -> Result<()> {
+    if open_project(c, cx) == call.project.as_deref() {
+        Ok(())
+    } else {
+        Err(no_window(call.project.as_deref()))
+    }
+}
+fn no_window(project: Option<&str>) -> Error {
+    match project {
+        Some(_) => Error::invalid("Open this project in a Powermove window before using its panels."),
+        None => Error::no_window(
+            "No Powermove window is open without a project. This run isn't attached to a project, so it can't use or capture a project's window.",
+        ),
+    }
 }
 
 fn first_live_target(windows: &Shared, cx: &mut AsyncApp) -> Option<Target> {
@@ -427,12 +456,7 @@ fn active_live_target(windows: &Shared, cx: &mut AsyncApp) -> Option<Target> {
 }
 
 fn target(windows: &Shared, project: Option<&str>, cx: &mut AsyncApp) -> Result<Target> {
-    target_opt(windows, project, cx).ok_or_else(|| {
-        Error::invalid(match project {
-            Some(_) => "Open this project in a Powermove window before using its panels.",
-            None => "Open the Powermove window (the project library) before using app panels.",
-        })
-    })
+    target_opt(windows, project, cx).ok_or_else(|| no_window(project))
 }
 
 /// Draws frames until `ready` holds, or `limit` passes (false). It checks
@@ -925,7 +949,8 @@ async fn handle(
         }
         "capture_panel" if matches!(panel.as_str(), "window" | "toolbar") => {
             settle(call, &target, cx).await?;
-            let shot = target.with(cx, |_, _, window, _| {
+            let shot = target.with(cx, |c, _, window, cx| {
+                capturable(call, c, cx)?;
                 let ns = pm_shell::appkit::ns_window(window)
                     .ok_or_else(|| Error::unavailable("This window has no native window to capture."))?;
                 let frame = ns.frame().size;
@@ -1028,6 +1053,7 @@ async fn handle(
                 let settled = settle(call, &target, cx).await;
                 let captured = match settled {
                     Ok(()) => target.with(cx, |c, editor, window, cx| {
+                        capturable(call, c, cx)?;
                         grab_window(c, editor, window, cx)
                     }),
                     Err(e) => Err(e),
@@ -1077,6 +1103,7 @@ async fn handle(
             .await?;
             settle(call, &target, cx).await?;
             settle_web_panel(call, &target, &panel, cx).await?;
+            target.with(cx, |c, _, _, cx| capturable(call, c, cx))?;
             if let Some(png) = web_panel(&target, &panel, cx, |page, body| {
                 page.capture_panel_png(&panel, body)
             })? {
@@ -1113,6 +1140,7 @@ async fn handle(
                 ]));
             }
             let grab = target.with(cx, |c, editor, window, cx| {
+                capturable(call, c, cx)?;
                 grab(c, editor, &panel, window, cx)
             })?;
             cx.background_executor()

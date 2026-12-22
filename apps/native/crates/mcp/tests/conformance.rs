@@ -1446,7 +1446,7 @@ fn served_catalog_output_is_pinned_for_every_client_kind() {
             "dc4d465f519ffa9f4b754ad43e52d1af8d8b5d30d3b8990ffb9c8137756f7fd3",
             "725b1d7263468db9eb8e18a983c2f6ab5f08f99d2e6273a43a325c8b73b509b2",
             "75b916907ec46f31f31c36863bd602d0ed70346e50eb2ab3c45040af4df655d4",
-            "297f3273d64c8a8663168921e110761a27bb1e39d7178fb4f618584a999359ce",
+            "602128b7f5129d836bfef3c23aba14b8b25351a9ca632b2eb9241c9c04eade4a",
         ]
     );
 }
