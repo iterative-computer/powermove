@@ -9,6 +9,8 @@ use std::{future::Future, marker::PhantomData, rc::Rc, sync::Arc, time::Duration
 #[cfg(not(target_family = "wasm"))]
 use std::{mem, pin::Pin};
 
+#[cfg(any(test, feature = "headless-support"))]
+pub use scheduler::watch_background;
 pub use scheduler::{
     DedicatedExecutor, FallibleTask, LocalExecutor as SchedulerLocalExecutor, Priority, Task,
 };

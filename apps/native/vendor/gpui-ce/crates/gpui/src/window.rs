@@ -2967,6 +2967,18 @@ impl Window {
         count
     }
 
+    /// Delivers one display frame as a real window's does: its frame callbacks
+    /// run, then it draws if anything invalidated it. Returns whether it drew.
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn simulate_display_frame(&mut self, cx: &mut App) -> bool {
+        self.simulate_next_frame(cx);
+        let dirty = self.invalidator.is_dirty();
+        if dirty {
+            self.draw(cx).clear(cx);
+        }
+        dirty
+    }
+
     /// Spawn the future returned by the given closure on the application thread pool.
     /// The closure is provided a handle to the current window and an `AsyncWindowContext` for
     /// use within your future.

@@ -687,7 +687,14 @@ impl App {
     /// not only when their platform asks for a frame.
     #[cfg(any(test, feature = "headless-support", feature = "bench-support"))]
     fn draws_as_effects_settle(&self) -> bool {
-        self.settle_draws || !matches!(self.mode, GpuiMode::Production)
+        !self.frame_draws && (self.settle_draws || !matches!(self.mode, GpuiMode::Production))
+    }
+
+    /// Has a test or headless app draw as a real one does: only when its
+    /// harness asks for a frame ([`Window::simulate_display_frame`]).
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn set_draws_on_frames(&mut self, on: bool) {
+        self.frame_draws = on;
     }
 }
 
@@ -810,6 +817,9 @@ pub struct App {
     /// Dirty windows draw as effects settle (a benchmark harness asks for it;
     /// tests and headless apps do it by their mode).
     pub(crate) settle_draws: bool,
+    /// Powermove P-BENCH-FRAMES: nothing draws as effects settle.
+    #[cfg(any(test, feature = "headless-support", feature = "bench-support"))]
+    pub(crate) frame_draws: bool,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
@@ -864,6 +874,8 @@ impl App {
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 mode: GpuiMode::Production,
                 settle_draws: false,
+                #[cfg(any(test, feature = "headless-support", feature = "bench-support"))]
+                frame_draws: false,
                 actions: Rc::new(ActionRegistry::default()),
                 flushing_effects: false,
                 pending_updates: 0,

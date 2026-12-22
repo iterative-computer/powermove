@@ -29,6 +29,18 @@ use std::{
     time::Duration,
 };
 
+thread_local! {
+    /// Powermove P-BENCH-FRAMES: called around each background task this
+    /// thread runs, so a benchmark can leave out what an app does on workers.
+    static BACKGROUND_WATCH: std::cell::Cell<Option<fn(bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Has `watch` called with `true` before each background task a
+/// [`TestScheduler`] runs on this thread, and with `false` after it.
+pub fn watch_background(watch: Option<fn(bool)>) {
+    BACKGROUND_WATCH.set(watch);
+}
+
 const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
 
 pub struct TestScheduler {
@@ -408,7 +420,14 @@ impl TestScheduler {
             let is_foreground = runnable.session_id.is_some();
             let was_main_thread = self.state.lock().is_main_thread;
             self.state.lock().is_main_thread = is_foreground;
+            let watch = BACKGROUND_WATCH.get().filter(|_| !is_foreground);
+            if let Some(watch) = watch {
+                watch(true);
+            }
             runnable.run();
+            if let Some(watch) = watch {
+                watch(false);
+            }
             self.state.lock().is_main_thread = was_main_thread;
             return true;
         }
