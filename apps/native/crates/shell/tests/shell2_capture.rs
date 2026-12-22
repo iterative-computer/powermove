@@ -50,6 +50,14 @@ fn drag_to_dock_preview_and_result_render() {
             })
             .unwrap();
         cx.run_until_parked();
+        // The preview springs into place: read it once it has come to rest.
+        for _ in 0..60 {
+            pm_shell::drag::advance_frame_time(1. / 60.);
+            cx.advance_clock(std::time::Duration::from_secs_f64(1. / 60.));
+            cx.update_window(window.into(), |_, w, cx| w.simulate_next_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
         let dragging = cx.capture_screenshot(window.into()).unwrap();
         dragging
             .save(dir.join("headless-2-drag-preview.png"))
@@ -89,7 +97,7 @@ fn drag_to_dock_preview_and_result_render() {
         let bottom = layout.docks.iter().find(|d| d.id == "bottom").unwrap();
         assert_eq!(bottom.groups.len(), 2);
         assert_eq!(bottom.groups[1].tabs, ["fxbrowser"]);
-        // Properties and Agent remain in the right dock.
+        // Properties, Easing (Effects' tab neighbour) and Agent remain in the right dock.
         assert_eq!(
             layout
                 .docks
@@ -98,7 +106,7 @@ fn drag_to_dock_preview_and_result_render() {
                 .unwrap()
                 .groups
                 .len(),
-            2
+            3
         );
         // Saved layout round trip through the shell command path (no AppKit host).
         window
