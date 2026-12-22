@@ -389,6 +389,49 @@ fn a_canvas_hovered_hears_where_the_pointer_is(cx: &mut TestAppContext) {
     assert!(moved.1["u"].as_f64().is_some_and(|u| (u - 0.775).abs() < 0.01), "{log:?}");
 }
 
+/// A reply's table wider than the panel scrolls sideways and is as tall as
+/// its rows, a wrapped cell's last line included.
+#[gpui::test]
+fn a_table_that_scrolls_sideways_is_as_tall_as_its_rows(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let column = json!({"display":"flex","flexDirection":"column","minWidth":0,"flexShrink":1});
+    let with = |base: &Value, more: Value| {
+        let mut style = base.clone();
+        style.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        style
+    };
+    let mut ops = node_ops(1, 0, "div", json!({"id":"reply","style":with(&column, json!({"width":290}))}), &[]);
+    ops.extend(node_ops(2, 1, "div", json!({"id":"table","style":with(&column, json!({"overflowX":"scroll"}))}), &[]));
+    ops.extend(node_ops(3, 2, "div", json!({"id":"row","style":{"display":"flex","alignItems":"start","minWidth":340,"gap":14}}), &[]));
+    // Boxes stand in for words: the headless window has no text to wrap.
+    let mut id = 4;
+    for (i, (grow, least, words)) in
+        [(16, 75, vec![75, 32]), (6, 45, vec![30]), (6, 45, vec![30]), (8, 60, vec![55]), (8, 60, vec![40])]
+            .into_iter()
+            .enumerate()
+    {
+        let cell = json!({"id":format!("cell{i}"),"style":{"flexShrink":1,"flexGrow":grow,"minWidth":least,"paddingTop":6,"paddingBottom":6,"overflow":"hidden"}});
+        ops.extend(node_ops(id, 3, "div", cell, &[]));
+        ops.extend(node_ops(id + 1, id, "div", json!({"style":{"display":"flex","flexWrap":"wrap","flexShrink":1,"overflow":"hidden"}}), &[]));
+        let line = id + 1;
+        id += 2;
+        for w in words {
+            ops.extend(node_ops(id, line, "div", json!({"style":{"width":w,"height":19,"flexShrink":0}}), &[]));
+            id += 1;
+        }
+    }
+    let (_view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    let (table, row, cell) =
+        (bounds(&mut vcx, "table"), bounds(&mut vcx, "row"), bounds(&mut vcx, "cell0"));
+    assert!(f32::from(cell.size.height) > 40., "the first cell wraps: {cell:?}");
+    assert!(
+        table.size.height == row.size.height && row.bottom() == cell.bottom(),
+        "table {table:?}, row {row:?}, cell {cell:?}"
+    );
+}
+
 #[gpui::test]
 fn double_click_right_click_hover_wheel_and_pinch_reach_their_listeners(cx: &mut TestAppContext) {
     let rig = rig("viewer", 1);

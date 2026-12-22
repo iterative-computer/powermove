@@ -1890,6 +1890,11 @@ impl Controller {
         if picker == Some(ComposerPicker::Model) {
             host.set_model_picker_profile(&self.profile);
         }
+        let placeholder = request.input["placeholder"].as_str().unwrap_or("Search");
+        if self.builtins.agent_typed.is_some() {
+            host.open_typed_menu(owner, choices, anchor, dismiss, placeholder);
+            return;
+        }
         host.open_menu(
             owner,
             choices,
@@ -1897,7 +1902,7 @@ impl Controller {
             other_triggers,
             None,
             dismiss,
-            request.input["placeholder"].as_str().unwrap_or("Search"),
+            placeholder,
             picker.zip(search),
         );
     }
