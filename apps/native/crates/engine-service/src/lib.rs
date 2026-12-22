@@ -379,7 +379,7 @@ impl std::fmt::Debug for Picture {
     }
 }
 /// Maximum width stored in a retained settled [`Picture`]. Every consumer
-/// (`poster`, `region_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
+/// (`poster`, `comment_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
 /// storing compact 8-bit sRGB instead of the raw full-res `Rgba16Float`
 /// `IOSurface` drops retained memory from 16–66 MB to 2–3.7 MB.
 const PICTURE_MAX_STORED_WIDTH: usize = 1280;

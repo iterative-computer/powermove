@@ -126,6 +126,7 @@ export interface Row {
   animation?: "static" | "animated" | "key-at-playhead";
   linked?: boolean;
   removable?: boolean;
+  smartControl?: "add" | "remove";
   separateDimensions?: boolean;
   expression?: { binding: Binding; source: string; error: string | null };
   error?: { kind: "number" } | { kind: "range"; min: number; max: number };
@@ -262,6 +263,7 @@ export type Alignment =
   | "vcenter"
   | "bottom";
 export type RowAction =
+  | "toggle-smart-control"
   | "add-key"
   | "remove-animation"
   | "edit-expression"
@@ -368,4 +370,20 @@ export function rowBindings(row: Row): Binding[] {
       : []),
     ...(row.expression ? [row.expression.binding] : []),
   ];
+}
+/** One comment thread as the list shows it with the Comment tool. */
+export interface CommentRow {
+  id: string;
+  /** Its pin's label in the viewer. */
+  number: number;
+  resolved: boolean;
+  time: number;
+  text: string;
+  /** The layer it is pinned to, or "". */
+  layer: string;
+  /** The composition it is in when that is not the open one, or "". */
+  composition: string;
+  replies: number;
+  /** An agent wrote its newest message. */
+  answered: boolean;
 }

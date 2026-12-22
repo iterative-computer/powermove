@@ -109,6 +109,26 @@ fn enforces_mesh_budget_and_camera_planes() {
     assert!(schema::camera(json!({"p":{"near":10,"far":1}})).is_err());
 }
 #[test]
+fn large_expanded_scene_exceeding_legacy_8mb_json_is_allowed() {
+    // 6 valid inline meshes (30,000 vertices each = 180,000 < 500,000 budget)
+    // with positions + normals + uvs serialize well past the legacy 8 MB cap.
+    let n = 30_000usize;
+    let positions: Vec<f64> = (0..n * 3).map(|i| (i % 7) as f64 * 0.1234567).collect();
+    let normals: Vec<f64> = (0..n).flat_map(|_| [0.0, 1.0, 0.0]).collect();
+    let uvs: Vec<f64> = (0..n * 2).map(|i| (i % 5) as f64 * 0.25).collect();
+    let mesh = json!({"positions": positions, "normals": normals, "uvs": uvs});
+    let objects: Vec<_> = (0..6)
+        .map(|i| json!({"id": format!("mesh{i}"), "source": {"mesh": mesh}}))
+        .collect();
+    let input = json!({"objects": objects});
+    let serialized_len = serde_json::to_vec(&input).unwrap().len();
+    assert!(
+        serialized_len > 8_000_000,
+        "expected valid scene to exceed 8 MB, got {serialized_len}"
+    );
+    assert!(schema::parse_scene(input).is_ok());
+}
+#[test]
 fn source_defaults_light_names_and_visibility() {
     for (kind, name) in [
         ("area", "Softbox"),

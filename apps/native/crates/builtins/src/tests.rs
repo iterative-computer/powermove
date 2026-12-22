@@ -9599,7 +9599,6 @@ const REFUSED_PLATFORM: &[&str] = &[
     "agent.delete",
     "agent.media",
     "agent.open",
-    "agent.pickRegion",
     "agent.pin",
     "agent.previewAttachment",
     "agent.settings",

@@ -64,7 +64,8 @@ CoreText and pointer association need no authorization.
 | Removable and network volumes | TCC prompt | same |
 | Agent shell or file work | TCC prompt arrives on behalf of Powermove | agent gets `File Access Was Denied` (S064); access mode doesn't change |
 | Colour eyedropper | `NSColorSampler` | needs no permission; Esc cancels and nothing changes |
-| Region capture (S066) | own window only | none |
+| Viewer comment recording: the picture | own window only | none |
+| Viewer comment recording: the voice | microphone prompt, on the first Record | denied: `Allow the microphone for Powermove in System Settings › Privacy & Security to record.`; the comment stays open |
 | Local model server | Local Network prompt | denied: S071 Failed, plus detail `Allow Local Network for Powermove in System Settings.` |
 | Notifications | above | above |
 | Keychain | system alert | N002 and S011 *Needs re-entry* |
@@ -80,9 +81,10 @@ CoreText and pointer association need no authorization.
 | `NSRemovableVolumesUsageDescription` | `Powermove opens projects and media on external drives.` |
 | `NSNetworkVolumesUsageDescription` | `Powermove opens projects and media on network drives.` |
 | `NSLocalNetworkUsageDescription` | `Powermove connects to the local model server you set up.` |
+| `NSMicrophoneUsageDescription` | `Powermove records your voice when you press Record on a comment.` |
 
-os-base.md still lists placeholder `NSCameraUsageDescription` and
-`NSMicrophoneUsageDescription` strings. Nothing shipped uses them, so they're removed.
+os-base.md still lists a placeholder `NSCameraUsageDescription` string. Nothing shipped
+uses the camera, so it's removed.
 
 **Shared recovery pattern.** One line at the failure, in the surface that failed, then
 one action. Nothing pops up on its own and nothing retries in a loop. `Open System

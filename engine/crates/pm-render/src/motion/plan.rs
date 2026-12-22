@@ -88,8 +88,18 @@ pub(crate) fn blur_layer<'d>(
     b.video_center = Some(outer_center.unwrap_or(time));
     let mut draws = Vec::with_capacity(n as usize);
     let mut result = Ok(());
+    let studio_3d = crate::plan::uses_studio_3d(b, layer);
     for s in 0..n {
-        let t = time + sample_offset(s, n, blur.shutter_frames, fps);
+        let mut t = time + sample_offset(s, n, blur.shutter_frames, fps);
+        if studio_3d
+            && (pm_eval::evaluator::outside_layer_span(layer, t)
+                || !scope.active(layer, t).unwrap_or(false))
+        {
+            // Studio resolves scene membership at the requested tick; keep
+            // shutter samples at the layer's in/out boundary inside its span
+            // (matching 2D keyframe clamping) so Studio still produces the layer.
+            t = time;
+        }
         // A 3D object layer draws its scene at the sample time.
         let pushed = match push_sample_3d(scope, b, layer, t, width, height) {
             Ok(p) => p,
