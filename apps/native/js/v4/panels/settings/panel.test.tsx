@@ -88,6 +88,29 @@ test("Providers: a sign-in waiting on the browser takes its code, reopens its pa
   ).toEqual(['Button "Enter Code…"', 'Button "Open Sign-In Page"', 'Button "Cancel"']);
 });
 
+test("Project: old notes can be shown or deleted, and say where they may remain", async () => {
+  const project = { id: "P", name: "Launch Film" };
+  const notes: Row = {
+    id: "project.notes",
+    section: "project",
+    group: "Project Notes",
+    label: "Old Notes",
+    detail: "Save backups and earlier undo history may still contain them after you delete them.",
+    control: "action",
+    action: "notes.delete",
+    actionLabel: "Delete Notes…",
+    secondaryAction: "notes.show",
+    secondaryActionLabel: "Show…",
+  };
+  const lines = async (rows: Row[]) =>
+    (await show("project", { project, rows })).lines.filter((line) => /Notes|Show…|backups/.test(line));
+  expect(await lines([])).toEqual([]);
+  const shown = await lines([notes]);
+  expect(shown).toContain('Button "Show…"');
+  expect(shown).toContain('Button "Delete Notes…"');
+  expect(shown.join("\n")).toContain("backups");
+});
+
 test("General: each choice with its value, in groups", async () => {
   const general = await show("general");
   // The sections and the search field are AppKit's, beside the page.

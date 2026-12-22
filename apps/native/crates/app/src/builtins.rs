@@ -4647,6 +4647,10 @@ impl Controller {
                     self.media_settings(&request.input, cx);
                     Ok(Value::Null)
                 }
+                "project.notes" => {
+                    self.project_notes(&request.input, cx);
+                    Ok(Value::Null)
+                }
                 "storage.settings" => {
                     self.storage_settings(&request.input, cx);
                     Ok(Value::Null)
