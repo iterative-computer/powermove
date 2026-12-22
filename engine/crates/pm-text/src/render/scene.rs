@@ -669,6 +669,34 @@ impl CoverageLines {
     }
 }
 
+/// Geometry on its way into the cache.
+pub struct Made {
+    lines: Arc<BezPath>,
+    /// Elements `lines` has room for.
+    capacity: usize,
+}
+
+impl Made {
+    fn new(elements: Vec<PathEl>) -> Self {
+        Self {
+            capacity: elements.capacity(),
+            lines: Arc::new(BezPath::from_vec(elements)),
+        }
+    }
+}
+
+/// One piece of [`CoveragePathCache::prepare`]'s work: geometry to make, or
+/// found made, and the linear maps `then` is asked about.
+struct Job<'a> {
+    key: CoverageKey,
+    placed: &'a PlacedPath,
+    kept: Option<Arc<BezPath>>,
+    linears: Vec<Affine>,
+}
+
+/// What a [`Job`] returns: the geometry it made, and `then`'s answers.
+pub type JobDone<T> = (Option<Made>, Vec<(CoverageLines, T)>);
+
 /// Bounded LRU of line-only coverage geometry, resolved once in the placed
 /// path's own space per scale bucket. Glyph and atlas translations, and the
 /// linear transform, are applied by the rasterizer.
@@ -677,7 +705,7 @@ pub struct CoveragePathCache {
     len: usize,
     /// Local geometry [`CoveragePathCache::prepare`] made for the misses it
     /// was given, until [`CoveragePathCache::get`] takes it into the cache.
-    prepared: HashMap<CoverageKey, Vec<(PlacedPath, Vec<PathEl>)>>,
+    prepared: HashMap<CoverageKey, Vec<(PlacedPath, Made)>>,
     resolver: NonzeroResolver,
     bytes: usize,
     limit: usize,
@@ -793,12 +821,27 @@ impl CoveragePathCache {
         Some(entry.lines.clone())
     }
 
-    fn contains(&self, key: &CoverageKey, placed: &PlacedPath) -> bool {
-        self.entries.get(key).is_some_and(|bucket| {
-            bucket.iter().any(|entry| {
+    /// The lines for `key`, cached or prepared, without marking them used.
+    fn made(&self, key: &CoverageKey, placed: &PlacedPath) -> Option<Arc<BezPath>> {
+        let cached = self.entries.get(key).and_then(|bucket| {
+            let entry = bucket.iter().find(|entry| {
                 Arc::ptr_eq(&entry.source, &placed.path) && entry.style == placed.style
-            })
+            })?;
+            Some(entry.lines.clone())
+        });
+        cached.or_else(|| {
+            let bucket = self.prepared.get(key)?;
+            let (_, made) = bucket.iter().find(|(p, _)| same_source(p, placed))?;
+            Some(made.lines.clone())
         })
+    }
+
+    /// The linear map [`CoverageLines`] applies to `key`'s lines.
+    fn linear(key: &CoverageKey, placed: &PlacedPath) -> Affine {
+        match key.geometry {
+            Geometry::Local(_) => linear(placed.transform),
+            Geometry::Device(_) => Affine::IDENTITY,
+        }
     }
 
     /// Reuse line-only geometry for the same retained source, scale bucket,
@@ -807,33 +850,28 @@ impl CoveragePathCache {
     /// eviction.
     pub fn get(&mut self, placed: &PlacedPath) -> CoverageLines {
         let key = Self::key(placed);
-        let linear = match key.geometry {
-            Geometry::Local(_) => linear(placed.transform),
-            Geometry::Device(_) => Affine::IDENTITY,
-        };
+        let linear = Self::linear(&key, placed);
         let lines = match self.hit(&key, placed) {
             Some(lines) => lines,
             None => {
-                let elements = self.take_prepared(&key, placed).unwrap_or_else(|| {
+                let made = self.take_prepared(&key, placed).unwrap_or_else(|| {
                     let (elements, input_elements) = source_geometry(placed, &mut self.resolver);
                     self.resolver.trim_after(
                         input_elements,
                         elements.len(),
                         self.limit.min(NONZERO_RESOLVER_RETAIN_BYTES),
                     );
-                    elements
+                    Made::new(elements)
                 });
-                self.insert(key, placed, elements)
+                self.insert(key, placed, made)
             }
         };
         CoverageLines { lines, linear }
     }
 
-    fn take_prepared(&mut self, key: &CoverageKey, placed: &PlacedPath) -> Option<Vec<PathEl>> {
+    fn take_prepared(&mut self, key: &CoverageKey, placed: &PlacedPath) -> Option<Made> {
         let bucket = self.prepared.get_mut(key)?;
-        let at = bucket
-            .iter()
-            .position(|(p, _)| Arc::ptr_eq(&p.path, &placed.path) && p.style == placed.style)?;
+        let at = bucket.iter().position(|(p, _)| same_source(p, placed))?;
         Some(bucket.swap_remove(at).1)
     }
 
@@ -841,51 +879,98 @@ impl CoveragePathCache {
     /// meeting glyphs, sizes, or transforms new to the cache), each exactly
     /// as [`Self::get`] makes it alone. `get` takes it into the cache when it
     /// asks for it, in its own order, so a frame whose geometry outgrows the
-    /// cache evicts what it would have without this. A few misses are left
-    /// to `get`; what an earlier call made and `get` never asked for is
-    /// dropped.
+    /// cache evicts what it would have without this.
     ///
-    /// `map(n, make)` returns `make(0), …, make(n - 1)` in order, on threads
-    /// of the caller's choosing.
-    pub fn prepare<'a>(
+    /// `then` runs in the same place, once for each different geometry and
+    /// linear map of `paths`; what it returned is returned with the lines
+    /// `get` will answer with. Lines made before that `done` answers true for
+    /// are left out. A few jobs are left to `get`, and nothing returned.
+    ///
+    /// `map(n, job)` returns `job(0), …, job(n - 1)` in order, on threads of
+    /// the caller's choosing.
+    pub fn prepare<'a, T: Send>(
         &mut self,
         paths: impl IntoIterator<Item = &'a PlacedPath>,
-        map: impl FnOnce(usize, &(dyn Fn(usize) -> Vec<PathEl> + Sync)) -> Vec<Vec<PathEl>>,
-    ) {
-        self.prepared.clear();
-        let mut missing: Vec<(CoverageKey, &PlacedPath)> = Vec::new();
+        done: impl Fn(&CoverageLines) -> bool,
+        then: impl Fn(&CoverageLines) -> T + Sync,
+        map: impl FnOnce(usize, &(dyn Fn(usize) -> JobDone<T> + Sync)) -> Vec<JobDone<T>>,
+    ) -> Vec<(CoverageLines, T)> {
+        let mut jobs: Vec<Job<'_>> = Vec::new();
+        let mut at: HashMap<CoverageKey, Vec<usize>> = HashMap::new();
         for placed in paths {
             let key = Self::key(placed);
-            let known = self.contains(&key, placed)
-                || missing.iter().any(|(k, p)| {
-                    *k == key && Arc::ptr_eq(&p.path, &placed.path) && p.style == placed.style
+            let same = at.entry(key).or_default();
+            let found = same.iter().find(|&&i| same_source(jobs[i].placed, placed));
+            let job = found.copied().unwrap_or_else(|| {
+                same.push(jobs.len());
+                jobs.push(Job {
+                    key,
+                    placed,
+                    kept: self.made(&key, placed),
+                    linears: Vec::new(),
                 });
-            if !known {
-                missing.push((key, placed));
+                jobs.len() - 1
+            });
+            let (job, linear) = (&mut jobs[job], Self::linear(&key, placed));
+            if job.linears.contains(&linear) {
+                continue;
+            }
+            let ready = job
+                .kept
+                .clone()
+                .map(|lines| CoverageLines { lines, linear });
+            if !ready.is_some_and(|lines| done(&lines)) {
+                job.linears.push(linear);
             }
         }
-        if missing.len() < PREPARE_IN_PARALLEL {
-            return;
+        jobs.retain(|job| !job.linears.is_empty());
+        if jobs.len() < PREPARE_IN_PARALLEL {
+            return Vec::new();
         }
-        let make = |i: usize| source_geometry(missing[i].1, &mut NonzeroResolver::default()).0;
-        let made = map(missing.len(), &make);
-        for ((key, placed), elements) in missing.into_iter().zip(made) {
-            self.prepared
-                .entry(key)
-                .or_default()
-                .push((placed.clone(), elements));
+        let results = map(jobs.len(), &|i| {
+            let job = &jobs[i];
+            let made = job
+                .kept
+                .is_none()
+                .then(|| Made::new(source_geometry(job.placed, &mut NonzeroResolver::default()).0));
+            let lines = job.kept.as_ref().or(made.as_ref().map(|m| &m.lines));
+            let lines = lines.expect("kept or made");
+            let answers = job.linears.iter().map(|&linear| {
+                let lines = CoverageLines {
+                    lines: lines.clone(),
+                    linear,
+                };
+                let answer = then(&lines);
+                (lines, answer)
+            });
+            let answers = answers.collect();
+            (made, answers)
+        });
+        let mut out = Vec::with_capacity(jobs.len());
+        for (job, (made, answers)) in jobs.into_iter().zip(results) {
+            if let Some(made) = made {
+                let bucket = self.prepared.entry(job.key).or_default();
+                bucket.push((job.placed.clone(), made));
+            }
+            out.extend(answers);
+        }
+        out
+    }
+
+    /// A frame is over: what [`Self::prepare`] made and [`Self::get`] never
+    /// asked for (a layer drawn from a kept picture) goes into the cache, so
+    /// the next frame does not make it again.
+    pub fn keep_prepared(&mut self) {
+        for (key, bucket) in std::mem::take(&mut self.prepared) {
+            for (placed, made) in bucket {
+                self.insert(key, &placed, made);
+            }
         }
     }
 
-    fn insert(
-        &mut self,
-        key: CoverageKey,
-        placed: &PlacedPath,
-        elements: Vec<PathEl>,
-    ) -> Arc<BezPath> {
-        let line_capacity = elements.capacity();
-        let lines = Arc::new(BezPath::from_vec(elements));
-        let bytes = (placed.path.elements().len() + line_capacity)
+    fn insert(&mut self, key: CoverageKey, placed: &PlacedPath, made: Made) -> Arc<BezPath> {
+        let lines = made.lines;
+        let bytes = (placed.path.elements().len() + made.capacity)
             .saturating_mul(size_of::<kurbo::PathEl>())
             .saturating_add(size_of::<CoverageEntry>() + size_of::<CoverageKey>());
         if bytes <= self.limit {
@@ -907,7 +992,11 @@ impl CoveragePathCache {
     }
 }
 
-/// Misses [`CoveragePathCache::prepare`] makes on several threads.
+fn same_source(a: &PlacedPath, b: &PlacedPath) -> bool {
+    Arc::ptr_eq(&a.path, &b.path) && a.style == b.style
+}
+
+/// Jobs [`CoveragePathCache::prepare`] does on several threads.
 const PREPARE_IN_PARALLEL: usize = 4;
 
 /// The geometry [`CoveragePathCache::key`] names: `placed`'s resolved
@@ -2074,7 +2163,7 @@ mod tests {
     }
 
     /// `make(0), …, make(n - 1)` on a thread each.
-    fn threads(n: usize, make: &(dyn Fn(usize) -> Vec<PathEl> + Sync)) -> Vec<Vec<PathEl>> {
+    fn threads<R: Send>(n: usize, make: &(dyn Fn(usize) -> R + Sync)) -> Vec<R> {
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..n).map(|i| scope.spawn(move || make(i))).collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -2124,7 +2213,8 @@ mod tests {
         let mut alone = CoveragePathCache::new(usize::MAX);
         let want: Vec<BezPath> = paths.iter().map(|p| alone.get(p).device()).collect();
         let mut prepared = CoveragePathCache::new(usize::MAX);
-        prepared.prepare(paths.iter().rev(), threads);
+        let count = |lines: &CoverageLines| lines.device().elements().len();
+        let answers = prepared.prepare(paths.iter().rev(), |_| false, count, threads);
         // One local geometry per source, style and local tolerance.
         let mut distinct: Vec<(CoverageKey, &PlacedPath)> = Vec::new();
         for placed in &paths {
@@ -2143,8 +2233,20 @@ mod tests {
             prepared.prepared.values().map(Vec::len).sum::<usize>(),
             distinct.len()
         );
+        // Asked again, the geometry is there; `then` was asked about each
+        // geometry and linear map once, and answers name the lines `get`
+        // answers with.
+        assert!(
+            prepared
+                .prepare(paths.iter(), |_| true, count, threads)
+                .is_empty()
+        );
+        assert_eq!(answers.len(), paths.len() - 1);
         for (placed, want) in paths.iter().zip(&want) {
-            assert_eq!(prepared.get(placed).device().elements(), want.elements());
+            let lines = prepared.get(placed);
+            assert_eq!(lines.device().elements(), want.elements());
+            let answer = answers.iter().find(|(l, _)| l.key() == lines.key());
+            assert_eq!(answer.expect("answered").1, want.elements().len());
         }
         assert!(prepared.prepared.values().all(Vec::is_empty));
         // The cache holds what it holds without preparing, in the same order.
@@ -2164,7 +2266,7 @@ mod tests {
         for placed in &paths {
             small_alone.get(placed);
         }
-        small.prepare(paths.iter(), threads);
+        small.prepare(paths.iter(), |_| false, |_| (), threads);
         for (placed, want) in paths.iter().zip(&want) {
             assert_eq!(small.get(placed).device().elements(), want.elements());
         }
@@ -2172,6 +2274,12 @@ mod tests {
             (small.len, small.bytes),
             (small_alone.len, small_alone.bytes)
         );
+        // What a frame prepared and did not draw is kept for the next one.
+        let mut kept = CoveragePathCache::new(usize::MAX);
+        kept.prepare(paths.iter(), |_| false, |_| (), threads);
+        kept.keep_prepared();
+        assert_eq!((kept.len, kept.bytes), (alone.len, alone.bytes));
+        assert!(kept.prepared.is_empty());
     }
 
     /// Animated scale and rotation map one resolved local geometry; each

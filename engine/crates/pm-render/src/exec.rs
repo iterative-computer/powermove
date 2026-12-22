@@ -235,6 +235,8 @@ pub(crate) struct Exec<'a> {
     /// Fallback runner requests whose pixels have not arrived.
     pub fallback_pending: Vec<std::sync::Arc<crate::shader_layers::FallbackRequest>>,
     pub text: &'a mut crate::text::gpu::TextGpu,
+    /// The frame's text in drawing order ([`text_plans`]).
+    pub texts: Vec<&'a crate::text::TextPlan>,
     pub precision: Precision,
     pub working: WorkingEncoding,
     /// Where screen, overlay, and soft light run with linear blending on.
@@ -277,6 +279,10 @@ pub(crate) struct Exec<'a> {
     pub groups: Option<&'a mut crate::frame_prefix::GroupCache>,
 }
 
+/// Painted items (mostly glyphs) whose geometry waits for its layers' draws
+/// at a time: a motion-blurred title has a scene for every sample.
+const TEXT_BATCH_ITEMS: usize = 512;
+
 /// Minimum padded effect area and retained vector bytes for a prefix trim.
 pub(crate) const VECTOR_TRIM_LIMITS: (u64, u64) = (12 << 20, 192 << 20);
 
@@ -313,6 +319,38 @@ fn nested_comps<'p>(draws: &'p [Draw], visit: &mut impl FnMut(&'p CompPlan) -> b
     for d in draws {
         content(&d.content, visit);
     }
+}
+
+/// Every text raster `plan` draws from, in drawing order: nested
+/// compositions, layers in their own targets and mattes included.
+pub(crate) fn text_plans(plan: &CompPlan) -> Vec<&crate::text::TextPlan> {
+    fn walk<'p>(draws: &'p [Draw], out: &mut Vec<&'p crate::text::TextPlan>) {
+        for draw in draws {
+            let mut content = &draw.content;
+            while let Content::Placed(placed) = content {
+                content = &placed.content;
+            }
+            match content {
+                Content::Texture { source, .. } => match source {
+                    Source::Text(text) => out.push(text),
+                    Source::Comp(child) | Source::Accumulate(child) => walk(&child.draws, out),
+                    _ => {}
+                },
+                Content::Composite(node) => {
+                    if let crate::composite::Node::Layer(layer) = &**node {
+                        walk(&layer.content, out);
+                        if let Some(matte) = &layer.matte {
+                            walk(&matte.source.draws, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&plan.draws, &mut out);
+    out
 }
 
 /// The nested compositions (not group passes) of `plan` whose plans equal an
@@ -1128,6 +1166,7 @@ impl Exec<'_> {
                     }
                     Source::Text(text) => {
                         r.transient_source = self.pool.playback_retention();
+                        self.prepare_text(text);
                         match self.text.render(
                             self.device,
                             self.queue,
@@ -1435,6 +1474,31 @@ impl Exec<'_> {
                 }
             }
         }
+    }
+
+    /// Makes the glyphs `text` misses together with those of the text drawn
+    /// after it this frame (what is drawn before it was, or its picture was
+    /// kept), a bounded number at a time.
+    fn prepare_text(&mut self, text: &crate::text::TextPlan) {
+        let made = |t: &crate::text::TextPlan| {
+            self.text.is_prepared(t) || self.text.keeps(t, self.precision, self.working)
+        };
+        if made(text) {
+            return;
+        }
+        let Some(at) = self.texts.iter().position(|t| t.key == text.key) else {
+            return;
+        };
+        let mut items = 0;
+        let mut batch = Vec::new();
+        for &next in self.texts[at..].iter().filter(|t| !made(t)) {
+            items += next.scene.items.len();
+            if items > TEXT_BATCH_ITEMS && !batch.is_empty() {
+                break;
+            }
+            batch.push(next);
+        }
+        self.text.prepare(&batch);
     }
 
     /// Whether a motion-blur sample renders no target of its own. Solids,
