@@ -596,8 +596,10 @@ impl Renderer {
             crate::OutputKind::Preview
         };
 
-        // Sample footage at the capture's pixel density. In particular,
-        // converting a 6K source into a 512 px map needs no 6K RGBA target.
+        // Sample video at the capture's pixel density. Keep stills at native
+        // resolution inside the capture renderer's still cache so animated-scale
+        // layers (e.g. 3D shards or magnifying UI icons) hit the cache on every
+        // frame instead of re-decoding at increasing preview edges.
         let preview_video = self.media.preview_video;
         let draw_density = self.media.draw_density;
         let playback = self.media.playback;
@@ -702,7 +704,7 @@ impl Renderer {
             &target.texture,
             buffer,
         )?;
-        let pixels = straight_rgba8_f32(&read, color.working, false);
+        let pixels = straight_rgba8_f32(&read, color.working, !request.final_output);
         self.give_rgba(read);
         let frame = Arc::new(MaterialPixels {
             key: key.clone(),

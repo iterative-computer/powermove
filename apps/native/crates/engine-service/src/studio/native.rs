@@ -214,6 +214,7 @@ pub struct DocumentSource {
     vertex_attributes:
         Mutex<HashMap<(usize, usize, bool), Arc<pm_studio3d_engine::extract::VertexAttributes>>>,
     scatter_placements: Mutex<Vec<(String, Arc<Vec<pm_studio3d_engine::scatter::Instance>>)>>,
+    timeline_cap_hints: Mutex<HashMap<String, u32>>,
     failures: Mutex<Option<(SceneRequest, Vec<pm_render::LayerFailure>)>>,
     backdrop_owner: Mutex<Option<(SceneRequest, Option<String>)>>,
 }
@@ -291,6 +292,7 @@ impl DocumentSource {
             material_images: Mutex::default(),
             vertex_attributes: Mutex::default(),
             scatter_placements: Mutex::default(),
+            timeline_cap_hints: Mutex::default(),
             failures: Mutex::default(),
             backdrop_owner: Mutex::default(),
         }
@@ -1002,6 +1004,70 @@ impl pm_studio3d_engine::compositor::Source for DocumentSource {
     }
 }
 impl SceneSource for DocumentSource {
+    fn timeline_cap_hints(&self, request: &SceneRequest) -> u32 {
+        if let Ok(cached) = self.timeline_cap_hints.lock()
+            && let Some(&hints) = cached.get(&request.composition)
+        {
+            return hints;
+        }
+        let mut hints = 0u32;
+        if let Ok(comp) = pm_eval::Comp::resolve(&self.snapshot.document, &request.composition) {
+            let mut has_imported = false;
+            let mut has_legacy_maps = self
+                .material_references(request)
+                .is_ok_and(|refs| !refs.is_empty());
+            let mut has_clearcoat = false;
+            for layer in comp.layers() {
+                if pm_eval::parenting::Role3d::of(layer) != Some(pm_eval::parenting::Role3d::Object)
+                {
+                    continue;
+                }
+                let Some(obj) = layer
+                    .get("d")
+                    .and_then(|d| d.get("data"))
+                    .and_then(|d| d.get("object"))
+                else {
+                    continue;
+                };
+                if pm_eval::node::string(obj.get("source").and_then(|s| s.get("assetId")))
+                    .is_some_and(|s| !s.to_string_lossy().is_empty())
+                {
+                    has_imported = true;
+                }
+                if let Some(mat) = obj.get("material") {
+                    if mat.get("maps").is_some() {
+                        has_legacy_maps = true;
+                    }
+                    if pm_eval::node::number(mat.get("clearcoat")).is_some_and(|v| v > 0.0) {
+                        has_clearcoat = true;
+                    }
+                }
+            }
+            if has_imported {
+                hints |= pm_studio3d_engine::gpu::TIMELINE_CAP_IMPORTED_EXT_MAPS
+                    | pm_studio3d_engine::gpu::TIMELINE_CAP_IMPORTED_NORMALS
+                    | pm_studio3d_engine::gpu::TIMELINE_CAP_CLEARCOAT;
+                if self
+                    .final_quality(request)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|q| q.caustics)
+                {
+                    hints |= pm_studio3d_engine::gpu::TIMELINE_CAP_CAUSTICS;
+                }
+            }
+            if has_clearcoat {
+                hints |= pm_studio3d_engine::gpu::TIMELINE_CAP_CLEARCOAT;
+            }
+            if has_legacy_maps {
+                hints |= pm_studio3d_engine::gpu::TIMELINE_CAP_LEGACY_MAPS;
+            }
+        }
+        if let Ok(mut cached) = self.timeline_cap_hints.lock() {
+            cached.insert(request.composition.clone(), hints);
+        }
+        hints
+    }
     fn layer_motion_hints(&self, request: &SceneRequest, layers: &[String]) -> Vec<Option<[f64; 16]>> {
         // Lookahead can reuse tracks and the current pose. A speculative
         // pose must not evict the scene still needed by the compositor.

@@ -1831,7 +1831,7 @@ impl DocumentStore {
         }
     }
 
-    fn note_outside_write(&mut self) {
+    pub(crate) fn note_outside_write(&mut self) {
         let was = self.is_dirty();
         self.outside_writes += 1;
         if !was {

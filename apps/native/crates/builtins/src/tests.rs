@@ -2642,6 +2642,64 @@ fn legacy_project_notes_are_neither_published_nor_editable_in_settings() {
     actor.shutdown();
 }
 
+/// Settings › Project › Old Notes: only for a project that holds notes, never
+/// with what they say, and its presses reach the app for that document.
+#[test]
+fn old_notes_have_a_row_only_while_the_project_holds_some() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(dir.path().join("journals")),
+        ..Default::default()
+    });
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(r#"{"id":"P","name":"Notes","w":320,"h":180,"fps":30,"dur":2,"layers":[],"assets":{},"comps":{},"memory":[],"nativeMemoryArchive":[{"id":"old","kind":"fact","text":"Synthetic secret"}]}"#).unwrap();
+    kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings-notes".into(),
+        generation: 1,
+        project: "P".into(),
+    };
+    let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
+    let find = |publication: &Value| {
+        publication["rows"].as_array().unwrap().iter().find(|r| r["id"] == "project.notes").cloned()
+    };
+    let before = backend.settings_snapshot().unwrap();
+    let row = find(&before).expect("an archived note counts");
+    assert_eq!((&row["section"], &row["actionLabel"]), (&json!("project"), &json!("Delete Notes…")));
+    assert!(!before.to_string().contains("Synthetic secret"));
+    assert!(super::settings::destructive_for_test("notes.delete"));
+
+    let document = kernel.published("P").unwrap().snapshot.doc_id;
+    backend.native.platform.clear();
+    for action in ["notes.show", "notes.delete"] {
+        backend
+            .native_command("panel.settings", &json!({
+                "revision":before["revision"],
+                "action":{"type":"row","id":"project.notes","action":action}
+            }))
+            .unwrap();
+        assert_eq!(
+            backend.native.platform.pop(),
+            Some(("project.notes".to_owned(), json!({"action":action,"project":"P","document":document})))
+        );
+    }
+    // The press asks; it deletes nothing itself.
+    assert!(find(&backend.settings_snapshot().unwrap()).is_some());
+
+    let call = |call: pm_kernel::MemoryCall| {
+        kernel
+            .call("P", Request::new(pm_kernel::Caller::native(), call).with_document(document))
+            .wait()
+            .unwrap()
+            .unwrap()
+    };
+    call(pm_kernel::MemoryCall::Clear);
+    assert!(find(&backend.settings_snapshot().unwrap()).is_none());
+    call(pm_kernel::MemoryCall::RestoreCleared);
+    assert!(find(&backend.settings_snapshot().unwrap()).is_some());
+    actor.shutdown();
+}
+
 #[test]
 fn a_third_party_surface_extension_mounts_its_own_realm_and_publishes_through_the_native_path() {
     let actor = actor();
@@ -9536,6 +9594,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "partPick",
     "media.settings",
     "storage.settings",
+    "project.notes",
     "timeline.effect",
     "viewer.action",
     "project.effect",

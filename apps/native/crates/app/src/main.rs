@@ -150,6 +150,7 @@ mod playhead;
 mod pro_edit_tests;
 mod pro_media;
 mod project_library;
+mod project_notes;
 mod provider_keys;
 mod providers;
 mod publish;

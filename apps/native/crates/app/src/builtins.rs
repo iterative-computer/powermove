@@ -3184,7 +3184,10 @@ impl Controller {
             &t,
             cx,
         );
-        view.update(cx, |v, _| v.scrolls_in(&handle));
+        view.update(cx, |v, _| {
+            v.scrolls_in(&handle);
+            v.placed_at(bounds.y);
+        });
         let on_wheel = {
             let thumb = thumb.clone();
             move |_: &ScrollWheelEvent, _: &mut Window, cx: &mut App| {
@@ -3247,7 +3250,7 @@ impl Controller {
                         .min_h(px(0.))
                         .w_full()
                         .overflow_hidden()
-                        .child(panel_body.cached(StyleRefinement::default().size_full())),
+                        .child(PanelBody::shown(&panel_body)),
                 )
                 .children(bottom_slots)
                 .child(keep)
@@ -4645,6 +4648,10 @@ impl Controller {
                 }
                 "media.settings" => {
                     self.media_settings(&request.input, cx);
+                    Ok(Value::Null)
+                }
+                "project.notes" => {
+                    self.project_notes(&request.input, cx);
                     Ok(Value::Null)
                 }
                 "storage.settings" => {
@@ -8422,6 +8429,24 @@ impl PanelBody {
             }
         });
         shown
+    }
+    /// The body in its slot. The dock's column moves it: it replays its last
+    /// drawing at the new place, as far as its rows were built.
+    pub(crate) fn shown(body: &Entity<PanelBody>) -> impl IntoElement {
+        let built = body.downgrade();
+        body.clone()
+            .cached(StyleRefinement::default().size_full())
+            .moves(move |cx| {
+                let Some(body) = built.upgrade() else {
+                    return px(0.);
+                };
+                let body = body.read(cx);
+                std::iter::once(&body.view)
+                    .chain(&body.leading_slots)
+                    .chain(&body.trailing_slots)
+                    .map(|v| v.read(cx).built_past())
+                    .fold(Pixels::MAX, Pixels::min)
+            })
     }
 }
 impl Render for PanelBody {

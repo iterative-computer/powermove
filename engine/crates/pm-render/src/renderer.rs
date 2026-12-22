@@ -1501,6 +1501,20 @@ impl Renderer {
         self.pyramids
             .retain_own(|texture| media.holds_image(texture));
     }
+    /// Defer still-image cache eviction across a batch of sibling renders
+    /// (such as capturing multiple live material sources for one Studio frame)
+    /// so an earlier capture never evicts a later sibling's stills.
+    pub fn begin_material_capture_batch(&mut self) {
+        self.media.begin_image_batch();
+    }
+    /// Finish a batch started by [`Self::begin_material_capture_batch`] and
+    /// evict only stills unused by the batch.
+    pub fn end_material_capture_batch(&mut self) {
+        self.media.end_image_batch();
+        let media = &self.media;
+        self.pyramids
+            .retain_own(|texture| media.holds_image(texture));
+    }
     /// Critical memory pressure: after each frame is submitted, its stills
     /// too go down to the image budget.
     pub fn set_memory_pressure(&mut self, critical: bool) {

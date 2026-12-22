@@ -32,6 +32,12 @@ pub trait SceneSource: Send + Sync {
     fn layer_motion_hints(&self, _request: &SceneRequest, _layers: &[String]) -> Vec<Option<[f64; 16]>> {
         Vec::new()
     }
+    /// Optional composition-wide `TIMELINE_CAP_*` bitmask of runtime-guarded
+    /// shader capabilities that may appear anywhere on the timeline, preventing
+    /// synchronous mid-playback shader recompilation as layers enter and exit.
+    fn timeline_cap_hints(&self, _request: &SceneRequest) -> u32 {
+        0
+    }
     /// Failed contributions omitted from this immutable scene, by timeline ID.
     fn layer_failures(&self, _request: &SceneRequest) -> Result<Vec<pm_render::LayerFailure>, String> { Ok(vec![]) }
     /// Optional saved/export policy. Legacy sources retain their authored sample

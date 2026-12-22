@@ -818,7 +818,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             resolved_projection: Projection::default(),
         };
         if let Some((cap_mask, mode_opt)) = precompile_guides {
-            fx.ensure_guide_pipeline(device, cap_mask, mode_opt);
+            fx.ensure_guide_pipeline_key(device, cap_mask, mode_opt);
         }
         Ok(fx)
     }
@@ -848,36 +848,57 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             _ => {}
         }
     }
-    pub(super) fn ensure_guide_pipeline(&mut self, device: &wgpu::Device, cap_mask: u32, mode_opt: u32) -> &wgpu::ComputePipeline {
+    fn find_guide_pipeline(&self, cap_mask: u32, mode_opt: u32) -> Option<(u32, u32)> {
         let key = (cap_mask, mode_opt);
-        if !self.guides_specialized.contains_key(&key) {
-            if self.guides_specialized.len() >= 16 {
-                self.guides_specialized.clear();
-            }
-            let constants = [
-                ("cap_mask", f64::from(cap_mask)),
-                ("trace_mode", f64::from(mode_opt)),
-            ];
-            let make = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("MetalFX guides specialized"),
-                layout: Some(&self.guide_pl),
-                module: &self.guide_module,
-                entry_point: Some(entry),
-                compilation_options: if cap_mask == u32::MAX && mode_opt == 255 {
-                    Default::default()
-                } else {
-                    wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        // fx_resolve sets what it reads.
-                        zero_initialize_workgroup_memory: false,
-                    }
-                },
-                cache: None,
-            });
-            let resolve = cap_mask != u32::MAX && cap_mask & super::SPEC_MAPPED_EMISSION != 0;
-            self.guides_specialized.insert(key, (make("fx_guides"), resolve.then(|| make("fx_resolve"))));
+        if self.guides_specialized.contains_key(&key) {
+            return Some(key);
         }
-        &self.guides_specialized[&key].0
+        if cap_mask == u32::MAX {
+            return None;
+        }
+        self.guides_specialized
+            .keys()
+            .filter(|&&(cached, mode)| {
+                mode == mode_opt
+                    && cached != u32::MAX
+                    && (cached & cap_mask) == cap_mask
+                    && (cached & super::SPEC_EXACT_BITS) == (cap_mask & super::SPEC_EXACT_BITS)
+                    && ((cached & 0x1ffe_u32) == 0) == ((cap_mask & 0x1ffe_u32) == 0)
+            })
+            .copied()
+            .min_by_key(|&(cached, _)| cached.count_ones())
+    }
+    pub(super) fn ensure_guide_pipeline_key(&mut self, device: &wgpu::Device, cap_mask: u32, mode_opt: u32) -> (u32, u32) {
+        if let Some(existing) = self.find_guide_pipeline(cap_mask, mode_opt) {
+            return existing;
+        }
+        let key = (cap_mask, mode_opt);
+        if self.guides_specialized.len() >= 16 {
+            self.guides_specialized.clear();
+        }
+        let constants = [
+            ("cap_mask", f64::from(cap_mask)),
+            ("trace_mode", f64::from(mode_opt)),
+        ];
+        let make = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("MetalFX guides specialized"),
+            layout: Some(&self.guide_pl),
+            module: &self.guide_module,
+            entry_point: Some(entry),
+            compilation_options: if cap_mask == u32::MAX && mode_opt == 255 {
+                Default::default()
+            } else {
+                wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    // fx_resolve sets what it reads.
+                    zero_initialize_workgroup_memory: false,
+                }
+            },
+            cache: None,
+        });
+        let resolve = cap_mask != u32::MAX && cap_mask & super::SPEC_MAPPED_EMISSION != 0;
+        self.guides_specialized.insert(key, (make("fx_guides"), resolve.then(|| make("fx_resolve"))));
+        key
     }
     fn ensure_guide_group(&mut self, device: &wgpu::Device) {
         if self.guide_group.is_some() {
@@ -1028,18 +1049,20 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             ],
         })
     }
-    /// Keep the guide/pack pipelines and output textures when only Live's
-    /// tracing resolution changes. Recompiling the whole renderer stalls drags.
-    /// Release the previous scaler and input textures before allocating the
-    /// replacement so GPU and Neural Engine memory never peak at 2x.
-    fn resize_inputs(&mut self,device:&wgpu::Device,iw:u32,ih:u32)->Result<(),String> {
-        self.valid=false;
-        self.guide_group=None;
-        self.distance_group=None;
+    /// Keep the guide/pack pipelines when only the tracing or output resolution
+    /// changes. Recompiling `guide_module` and specialized guide pipelines stalls
+    /// drags and adaptive playback steps. Release the previous scaler and IO
+    /// textures before allocating the replacement so GPU and Neural Engine memory
+    /// never peak at 2x.
+    fn resize_io(&mut self, device: &wgpu::Device, iw: u32, ih: u32, ow: u32, oh: u32) -> Result<(), String> {
+        let output_changed = self.output_size != (ow, oh);
+        self.valid = false;
+        self.guide_group = None;
+        self.distance_group = None;
         self.stabilize_groups = [None, None];
         self.stable_valid = false;
         self.invalidate_pack_groups();
-        let previous=std::mem::replace(&mut self.context,std::ptr::null_mut());
+        let previous = std::mem::replace(&mut self.context, std::ptr::null_mut());
         if !previous.is_null() {
             unsafe {
                 studio_metalfx_detach_textures(previous);
@@ -1047,10 +1070,38 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             }
         }
         self.inputs.clear();
-        self.context = create_context(device, &self.queue, (iw, ih), self.output_size, self.synchronous_init)?;
-        // ensure_io_textures creates the inputs and the groups that read them.
+        if output_changed {
+            self.output = None;
+            self.stable = [None, None];
+            self.frame_images = std::array::from_fn(|_| None);
+            self.needs_output_clear = true;
+            if self.packed.size() > 64 {
+                self.packed = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("MetalFX frame"),
+                    size: 64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+            }
+            if self.readback.size() > 64 {
+                self.readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("MetalFX readback"),
+                    size: 64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+            }
+        }
+        self.context = create_context(device, &self.queue, (iw, ih), (ow, oh), self.synchronous_init)?;
+        // ensure_io_textures creates the inputs/output and the groups that read them.
         self.input_size = (iw, ih);
+        self.output_size = (ow, oh);
         Ok(())
+    }
+    #[cfg(test)]
+    fn resize_inputs(&mut self, device: &wgpu::Device, iw: u32, ih: u32) -> Result<(), String> {
+        let (ow, oh) = self.output_size;
+        self.resize_io(device, iw, ih, ow, oh)
     }
 }
 impl Renderer {
@@ -1575,7 +1626,8 @@ impl Renderer {
             let passes = if reset_history { warmup_passes.max(1) } else { 1 };
             let sync = std::env::var_os("STUDIO_SYNC_METALFX").is_some();
             let stop = || cancelled.is_some_and(|c| c());
-            self.begin_caustic_watch(reset_history);
+            let caustic_cut = reset_history && !std::mem::take(&mut self.keep_caustic_watch);
+            self.begin_caustic_watch(caustic_cut);
             let result = (0..passes).try_for_each(|pass| {
                 if stop() {
                     return Err(crate::SUPERSEDED.into());
@@ -1733,12 +1785,17 @@ impl Renderer {
                     && u64::from(w) * u64::from(h) <= 2560 * 1440
             };
             let parked = self.parked_fx.take().filter(|f| texture_only && matches(f));
+            let growing = self.metalfx.as_ref().is_some_and(|f| {
+                u64::from(f.output_size.0) * u64::from(f.output_size.1)
+                    < u64::from(ow) * u64::from(oh)
+                    || (f.input_size.0 * f.input_size.1 <= 520_000
+                        && f.input_size.0 * f.input_size.1 < input.0 * input.1)
+            });
             if texture_only && self.metalfx.as_ref().is_some_and(|f| {
                 f.ray_queries == rt && fits(f.input_size, f.output_size)
                     && (parked.is_some()
                         || !fits(input, (ow, oh))
-                        || (f.input_size.0 * f.input_size.1 <= 520_000
-                            && f.input_size.0 * f.input_size.1 < input.0 * input.1))
+                        || growing)
             }) {
                 let mut fx = self.metalfx.take().unwrap();
                 // Retain only the compiled scaler and pipelines while parked;
@@ -1751,17 +1808,22 @@ impl Renderer {
             if parked.is_some() {
                 self.metalfx = parked;
                 self.history_valid = false;
-            } else if self.metalfx.as_ref().is_some_and(|f| {
-                f.output_size != (ow, oh) || f.ray_queries != rt
-            }) {
+            } else if self.metalfx.as_ref().is_some_and(|f| f.ray_queries != rt) {
                 self.metalfx = None;
             }
         }
         if self.metalfx.is_none() {
             self.metalfx = Some(MetalFX::new(self, ow, oh)?);
         }
-        if self.metalfx.as_ref().unwrap().input_size!=(self.width,self.height) {
-            if let Err(err) = self.metalfx.as_mut().unwrap().resize_inputs(&self.device,self.width,self.height) {
+        if self.metalfx.as_ref().is_some_and(|f| {
+            f.input_size != (self.width, self.height) || f.output_size != (ow, oh)
+        }) {
+            if let Err(err) = self
+                .metalfx
+                .as_mut()
+                .unwrap()
+                .resize_io(&self.device, self.width, self.height, ow, oh)
+            {
                 self.metalfx = None;
                 return Err(err);
             }
@@ -1828,11 +1890,12 @@ impl Renderer {
             } else {
                 1.
             };
-            {
+            let guide_key = {
                 let fx_mut = self.metalfx.as_mut().unwrap();
-                fx_mut.ensure_guide_pipeline(&self.device, spec_mask, mode_opt);
+                let key = fx_mut.ensure_guide_pipeline_key(&self.device, spec_mask, mode_opt);
                 fx_mut.ensure_guide_group(&self.device);
-            }
+                key
+            };
             let needs_output_clear = std::mem::take(&mut self.metalfx.as_mut().unwrap().needs_output_clear);
             let fx = self.metalfx.as_ref().unwrap();
             if prev_count > 0 {
@@ -1903,7 +1966,7 @@ impl Renderer {
                 });
             }
             {
-                let (guides, resolve) = &fx.guides_specialized[&(spec_mask, mode_opt)];
+                let (guides, resolve) = &fx.guides_specialized[&guide_key];
                 let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx guides"));
                 pass.set_pipeline(guides);
                 pass.set_bind_group(0, self.trace_group.as_ref().unwrap(), &[]);

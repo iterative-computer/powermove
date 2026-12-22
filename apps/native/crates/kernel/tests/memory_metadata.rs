@@ -569,3 +569,135 @@ fn metadata_storage_failure_remains_visible_on_retry_and_lost_ack_query() {
         .unwrap();
     assert_eq!(notes.to_value().as_array().unwrap().len(), 1);
 }
+
+/// Saves the project to `path` and reads the file back: its document and its
+/// undo history, as text.
+fn saved(f: &mut Fixture, path: &std::path::Path) -> (String, String) {
+    let store = f.kernel.project_mut("P").unwrap().store_mut();
+    let target = pm_kernel::SaveTarget::SaveAs { path: path.into(), replace: true };
+    let receipt = store.prepare_save(target, Default::default()).unwrap().run().unwrap();
+    store.finish_save(receipt).unwrap();
+    assert!(!store.is_dirty() && !store.has_pending_metadata());
+    let file = pm_kernel::DocumentStore::open(
+        pm_kernel::open_project(path, Default::default()).unwrap(),
+    );
+    let text = pm_model::json::to_canonical_string;
+    (
+        text(&file.snapshot().document.to_value().unwrap()),
+        text(&file.history().snapshot().to_saved()),
+    )
+}
+fn dirty(f: &Fixture) -> bool {
+    f.kernel.project("P").unwrap().store().is_dirty()
+}
+/// Two notes, one of them removed since (so archived).
+fn old_notes(f: &mut Fixture) {
+    f.note("removed");
+    let request = f.memory_request(Operation::Remove { id: "removed".into() }, "unused");
+    f.kernel.handle("P", request).unwrap();
+    f.note("kept");
+}
+#[test]
+fn deleting_the_notes_takes_their_text_out_of_the_saved_file() {
+    let mut f = Fixture::new();
+    let path = f._dir.path("notes.pmv");
+    f.call(Call::Transact {
+        label: None,
+        body: Fixture::rename("Edited"),
+        expected_revision: None,
+    });
+    old_notes(&mut f);
+    let (document, _) = saved(&mut f, &path);
+    assert!(document.contains("Synthetic kept") && document.contains("Synthetic removed"));
+
+    let steps = f.kernel.project("P").unwrap().store().history().len();
+    let ack = f.call(MemoryCall::Clear);
+    assert!(matches!(ack.reply, Reply::Memory { .. }), "{ack:?}");
+    assert!(dirty(&f), "a delete is something to save");
+    assert_eq!(f.kernel.project("P").unwrap().store().history().len(), steps);
+    let (document, history) = saved(&mut f, &path);
+    assert!(!document.contains("Synthetic removed") && !document.contains("Synthetic kept"));
+    assert!(!history.contains("Synthetic removed") && !history.contains("Synthetic kept"));
+    assert!(document.contains("Edited"));
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("Synthetic kept"));
+
+    // Undo and Redo move the edit and leave the notes deleted.
+    f.call(HistoryCall::Undo);
+    assert_eq!(f.name(), "Layer");
+    assert!(f.value().get("memory").is_none() && f.value().get("nativeMemoryArchive").is_none());
+    f.call(HistoryCall::Redo);
+    assert!(f.value().get("memory").is_none());
+}
+#[test]
+fn deleted_notes_come_back_once_and_only_in_the_document_they_left() {
+    let mut f = Fixture::new();
+    let path = f._dir.path("notes.pmv");
+    assert!(matches!(f.call(MemoryCall::Clear).reply, Reply::Throw(_)), "nothing to delete");
+    assert!(matches!(f.call(MemoryCall::RestoreCleared).reply, Reply::Throw(_)));
+    old_notes(&mut f);
+    let before = f.value();
+    f.call(MemoryCall::Clear);
+    // Saved in between: the text left the file, not the offer.
+    assert!(!saved(&mut f, &path).0.contains("Synthetic kept"));
+    assert!(matches!(f.call(MemoryCall::RestoreCleared).reply, Reply::Memory { .. }));
+    assert_eq!(f.value(), before);
+    assert!(dirty(&f));
+    assert!(saved(&mut f, &path).0.contains("Synthetic kept"));
+    assert!(matches!(f.call(MemoryCall::RestoreCleared).reply, Reply::Throw(_)));
+
+    f.call(MemoryCall::Clear);
+    assert!(f.kernel.close("P"));
+    f.kernel.open("P", OpenSource::Untitled(parse(SOURCE).unwrap())).unwrap();
+    assert!(matches!(f.call(MemoryCall::RestoreCleared).reply, Reply::Throw(_)));
+    assert!(f.value().get("memory").is_none());
+}
+#[test]
+fn only_the_person_deletes_or_restores_notes() {
+    let mut f = Fixture::new();
+    old_notes(&mut f);
+    let notes = f.value();
+    for cleared in [false, true] {
+        if cleared {
+            f.call(MemoryCall::Clear);
+        }
+        let before = f.value();
+        for origin in [Origin::Agent, Origin::Mcp, Origin::Extension] {
+            for call in [MemoryCall::Clear, MemoryCall::RestoreCleared] {
+                let request = Request::new(Caller::realm(7, 1, origin), call)
+                    .with_document(f.doc());
+                let ack = f.kernel.handle("P", request).unwrap().reply.unwrap();
+                assert!(matches!(ack.reply, Reply::Throw(_)), "{origin:?}");
+            }
+        }
+        assert_eq!(f.value(), before);
+    }
+    assert_ne!(f.value(), notes);
+    // An ordinary write still can't touch them.
+    let ack = f.call(Call::DirectWrite {
+        ops: vec![Op::Leaf(Patch::set(vec!["memory".into()], Value::Array(vec![])))],
+    });
+    assert!(matches!(ack.reply, Reply::Throw(_)), "{ack:?}");
+}
+/// What Settings says about undo history: a step that replaced the whole
+/// project holds what the project held, notes included. Deleting leaves it.
+#[test]
+fn undo_history_from_before_the_delete_can_still_hold_the_text() {
+    let mut f = Fixture::new();
+    let path = f._dir.path("notes.pmv");
+    old_notes(&mut f);
+    let mut root = f.value();
+    root.as_object_mut().unwrap().insert("name", Value::from("Replaced"));
+    f.call(Call::Transact {
+        label: Some("Replace".into()),
+        body: WriteBody::Ops(vec![Op::Leaf(Patch::set(vec![], root))]),
+        expected_revision: None,
+    });
+    f.call(MemoryCall::Clear);
+    let (document, history) = saved(&mut f, &path);
+    assert!(!document.contains("Synthetic kept"));
+    assert!(history.contains("Synthetic kept"));
+    f.call(HistoryCall::Undo);
+    assert_eq!(f.value().get("name").and_then(Value::as_str), Some("Synthetic"));
+    assert!(f.value().get("memory").is_none(), "Undo can't bring them back");
+}
