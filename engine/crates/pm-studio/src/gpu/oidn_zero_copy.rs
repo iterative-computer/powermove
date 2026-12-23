@@ -2190,7 +2190,7 @@ impl Renderer {
         }
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         if let Some(fx) = &mut self.metalfx {
-            fx.park(&self.device);
+            fx.sit_out(&self.device);
         }
         // Release live ReSTIR reservoir buffers (up to ~530 MB at 1080p) when
         // exporting without temporal GI reuse so they never stack on OIDN.
@@ -2243,7 +2243,7 @@ impl Renderer {
             let product = cfg.fast_adaptive && cfg.budget_ms == 0 && budget_ms == 0
                 && cfg.relative_error > 0. && max_spp >= 64 && self.product_still(quality);
             let res = self.trace_adaptive_variable(
-                AdaptiveConfig { budget_ms, ..cfg }, bounces, 64, product, &stop,
+                AdaptiveConfig { budget_ms, ..cfg }, bounces, 64, product, cancelled,
             );
             let res = res.and_then(|stats| {
                 if product {
@@ -2860,7 +2860,7 @@ fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
         .trace_adaptive_variable(AdaptiveConfig {
             min_samples: 4, max_samples: 16, relative_error: 0., absolute_error: 0.,
             budget_ms: 0, fast_adaptive: false,
-        }, 4, 64, false, &|| false)
+        }, 4, 64, false, None)
         .expect("zero-threshold trace");
     assert_eq!(max_spp, 16);
     assert!((mean_spp - 16.0).abs() < 1e-3, "expected mean_spp=16.0, got {mean_spp}");

@@ -9,7 +9,8 @@ pub(super) const RT_ENTRY_SOURCE: &str = concat!(
     "                @builtin(local_invocation_index) lid: u32) {\n",
     "  // Match the regular tracer. All lanes must reach the light cache barrier.\n",
     "  load_wg_lights(lid);\n",
-    "  let slot = gid.x + gid.y * groups.x * 64u;\n",
+    "  // Word 7 is where this part of the list starts, 0 for all of it.\n",
+    "  let slot = compact_indirect[7] + gid.x + gid.y * groups.x * 64u;\n",
     "  if (slot >= compact_indirect[3]) { return; }\n",
     "  let idx = compact_pixels[slot];\n",
     "  trace_pixel(vec2u(idx % P.dims.x, idx / P.dims.x), true);\n",
@@ -37,12 +38,49 @@ fn main_compact(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgrou
                 @builtin(local_invocation_index) lid: u32) {
   // Match the regular tracer. All lanes must reach the light cache barrier.
   load_wg_lights(lid);
-  let slot = gid.x + gid.y * groups.x * 64u;
+  // Word 7 is where this part of the list starts, 0 for all of it.
+  let slot = compact_indirect[7] + gid.x + gid.y * groups.x * 64u;
   if (slot >= compact_indirect[3]) { return; }
   let idx = compact_pixels[slot];
   trace_pixel(vec2u(idx % P.dims.x, idx / P.dims.x), true);
 }
 "#;
+
+/// A run of the active pixel list. A frame that gives way to input traces the
+/// list in parts, so that it can stop between two of them.
+#[derive(Clone, Copy)]
+pub(super) struct Part {
+    pub start: u32,
+    pub count: u32,
+}
+
+/// How many pixels a part holds: as many as the GPU traces in [`Self::PART_MS`].
+pub(super) struct Parts {
+    pixel_samples: f64,
+}
+
+impl Parts {
+    /// Long enough that waiting between parts costs little, and short enough
+    /// that a frame made to wait for one is not noticed.
+    const PART_MS: f64 = 24.0;
+
+    pub(super) fn new() -> Self {
+        Self { pixel_samples: 1_048_576.0 }
+    }
+
+    /// The part from `start` of a list of `total` pixels. A multiple of 64
+    /// keeps the workgroups those of the undivided list.
+    pub(super) fn next(&self, start: u32, total: u32, samples: u32) -> Part {
+        let count = (self.pixel_samples / f64::from(samples.max(1)) / 64.0).clamp(64.0, 65_535.0) as u32 * 64;
+        Part { start, count: count.min(total - start) }
+    }
+
+    pub(super) fn note(&mut self, part: Part, samples: u32, ms: f64) {
+        let done = f64::from(part.count) * f64::from(samples);
+        let fits = done * Self::PART_MS / ms.max(0.1);
+        self.pixel_samples = fits.clamp(self.pixel_samples * 0.25, self.pixel_samples * 2.0);
+    }
+}
 
 pub(super) struct Compaction {
     compact_layout: wgpu::BindGroupLayout,
@@ -113,7 +151,8 @@ impl Compaction {
             size: 48,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_SRC,
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let count_readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -402,6 +441,7 @@ impl Renderer {
         specialize_mask: Option<u32>,
         cap_mask2: u32,
         opaque_native: bool,
+        part: Option<Part>,
     ) {
         let (w, h) = (self.width, self.height);
         let use_rt = self.uses_hardware_rt();
@@ -414,6 +454,12 @@ impl Renderer {
             self.compaction.as_mut().unwrap().ensure_size(&self.device, w, h);
         }
         let compact = self.compaction.as_mut().unwrap();
+        self.queue.write_buffer(&compact.indirect, 28, &part.map_or(0, |p| p.start).to_ne_bytes());
+        let indirect = compact.indirect.clone();
+        let dispatch = |pass: &mut wgpu::ComputePass<'_>| match part {
+            Some(part) => pass.dispatch_workgroups(part.count.div_ceil(64), 1, 1),
+            None => pass.dispatch_workgroups_indirect(&indirect, 0),
+        };
         if use_rt {
             let rt = self.rt.as_ref().unwrap();
             let pipe = compact.ensure_rt_trace(
@@ -430,14 +476,14 @@ impl Renderer {
             pass.set_bind_group(0, trace_group, &[]);
             pass.set_bind_group(1, rt.group.as_ref(), &[]);
             pass.set_bind_group(2, &compact.read_group, &[]);
-            pass.dispatch_workgroups_indirect(&compact.indirect, 0);
+            dispatch(&mut pass);
         } else {
             let pipe = compact.ensure_sw_trace(&self.device, &self.trace_layout);
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, trace_group, &[]);
             pass.set_bind_group(1, &compact.read_group, &[]);
-            pass.dispatch_workgroups_indirect(&compact.indirect, 0);
+            dispatch(&mut pass);
         }
     }
 }
@@ -508,6 +554,55 @@ mod tests {
         let args: Vec<_> = r.read_f32(indirect, 16).into_iter().map(f32::to_bits).collect();
         assert_eq!(args, [32801, 2, 1, extent * extent]);
         assert!(r.sample_counts().iter().all(|&n| n == 5.));
+    }
+
+    #[test]
+    fn a_list_is_covered_by_its_parts() {
+        let mut parts = super::Parts::new();
+        for (total, ms) in [(1u32, 0.01), (64, 500.), (2049 * 2049, 24.), (3840 * 2160, 90.), (3840 * 2160, 1.)] {
+            let mut start = 0;
+            while start < total {
+                let part = parts.next(start, total, 4);
+                assert!(part.start == start && part.count > 0 && part.count.div_ceil(64) <= 65_535);
+                parts.note(part, 4, ms);
+                start += part.count;
+                assert!(start == total || start % 64 == 0);
+            }
+            assert_eq!(start, total);
+        }
+    }
+
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[test]
+    fn a_frame_that_can_stop_early_is_the_same_picture() {
+        let scene = crate::scene::preset("hero", "starlight", 0.).unwrap();
+        let prepared = scene.prepare();
+        let Ok(mut r) = super::Renderer::new(320, 200) else { return };
+        if !r.hardware_rt {
+            return;
+        }
+        r.set_scene(&scene, &prepared);
+        let config = super::super::AdaptiveConfig {
+            min_samples: 8, max_samples: 48, relative_error: 0.05, absolute_error: 0.01,
+            budget_ms: 0, fast_adaptive: true,
+        };
+        let whole = r.trace_adaptive_variable(config, 6, 64, false, None).unwrap();
+        let expected = (r.linear_beauty(), r.sample_counts());
+        let asked = std::cell::Cell::new(0);
+        let never = || { asked.set(asked.get() + 1); false };
+        let parts = r.trace_adaptive_variable(config, 6, 64, false, Some(&never)).unwrap();
+        assert_eq!((whole.1, whole.2, whole.3), (parts.1, parts.2, parts.3));
+        assert!(expected == (r.linear_beauty(), r.sample_counts()), "the parts drew another picture");
+
+        // Stopped between any two parts, it says so and leaves nothing behind.
+        for stop in 0..asked.get() {
+            asked.set(0);
+            let at = || { asked.set(asked.get() + 1); asked.get() > stop };
+            let stopped = r.trace_adaptive_variable(config, 6, 64, false, Some(&at));
+            assert_eq!(stopped.unwrap_err(), crate::SUPERSEDED);
+        }
+        r.trace_adaptive_variable(config, 6, 64, false, None).unwrap();
+        assert!(expected == (r.linear_beauty(), r.sample_counts()), "a stopped frame left a trace");
     }
 
     #[test]

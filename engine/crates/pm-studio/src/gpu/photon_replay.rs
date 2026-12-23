@@ -1112,7 +1112,7 @@ fn test_guard() {
                     r.trace_adaptive_variable(crate::gpu::AdaptiveConfig {
                         min_samples: 4, max_samples: 4, relative_error: 0., absolute_error: 0.,
                         budget_ms: 0, fast_adaptive: false,
-                    }, 8, 64, false, &|| false).unwrap();
+                    }, 8, 64, false, None).unwrap();
                 }
             }
             r.read_f32(&r.grid, CELL_BYTES)

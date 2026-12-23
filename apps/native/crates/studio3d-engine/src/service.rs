@@ -40,6 +40,17 @@ fn next_video_frame(prev: &SceneRequest, next: &SceneRequest) -> bool {
             .contains(&next.ticks.saturating_sub(prev.ticks))
 }
 
+/// The samples of Auto's picture at rest, its scaler cleaning what they leave.
+/// More of them come no closer to Full's picture.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+const SETTLED_SAMPLING: pm_studio::gpu::AdaptiveConfig = pm_studio::gpu::AdaptiveConfig {
+    min_samples: 32,
+    max_samples: 64,
+    relative_error: 0.02,
+    absolute_error: 0.004,
+    budget_ms: 0,
+    fast_adaptive: false,
+};
 fn final_trace_size(
     request: &SceneRequest,
     native: bool,
@@ -316,6 +327,7 @@ struct PreparedScene {
     live_guided: bool,
     instant_export: bool,
     instant_cycles: bool,
+    settled: bool,
     orthographic: bool,
     reset: bool,
     width: u32,
@@ -598,7 +610,7 @@ impl StudioService {
         let denoise = match tier {
             Tier::Final { denoise, .. } => quality.map_or(denoise, |q| {
                 if q.denoise {
-                    if q.fast_denoise {Denoise::Guided}else{Denoise::Oidn}
+                    if q.fast_denoise || denoise == Denoise::Guided {Denoise::Guided}else{Denoise::Oidn}
                 } else {
                     Denoise::None
                 }
@@ -619,6 +631,14 @@ impl StudioService {
         ) {
             return Err("Studio sample count must be positive".into());
         }
+        // Auto's picture at rest. Full waits for Open Image Denoise where an
+        // export does, up to seconds at 4K that nothing can interrupt. Auto must
+        // give way to input at once, so there it traces more samples instead, a
+        // short piece at a time, and leaves little to clean. Scenes an export
+        // upscales take no such denoiser: they are the export's picture in both.
+        let settled = matches!(tier, Tier::Final { denoise: Denoise::Guided, .. })
+            && quality.is_some_and(|q| q.denoise && !q.fast_denoise)
+            && source.is_cancellable_preview();
         let prepare_start = std::time::Instant::now();
         let input = source.scene(&request)?;
         #[cfg(feature = "yardstick")]
@@ -692,7 +712,7 @@ impl StudioService {
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         let mut instant_cycles = matches!(tier, Tier::Final { .. })
             && !interactive_preview
-            && denoise == Denoise::Oidn
+            && (denoise == Denoise::Oidn || settled)
             && quality.is_some_and(|q| q.denoise && !q.fast_denoise && q.half_resolution_guides && !q.unhurried())
             && input.view.orthographic_span.is_none()
             && request.width >= 128
@@ -876,6 +896,14 @@ impl StudioService {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         {
             instant_export &= path != Path::Adaptive;
+        }
+        #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+        let settled = settled && path != Path::Temporal;
+        #[cfg(not(all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
+        let settled = false;
+        #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+        if settled {
+            (instant_cycles, instant_export) = (false, false);
         }
         let c = input.scene.camera;
         let (f_cam, right_cam, up_cam) = input
@@ -1231,6 +1259,7 @@ impl StudioService {
             prefer_native_video,
             live_quality,
             denoise,
+            settled,
             live_guided,
             instant_export,
             instant_cycles,
@@ -1337,6 +1366,7 @@ impl StudioService {
             prefer_native_video,
             live_quality,
             denoise,
+            settled,
             live_guided,
             instant_export,
             instant_cycles,
@@ -2031,7 +2061,7 @@ impl StudioService {
         // The saved time limit remains a preview hint, never an export deadline.
         timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
-        let mut metalfx = r.live && r.metalfx_enabled && !live_guided;
+        let mut metalfx = (r.live || settled) && r.metalfx_enabled && !live_guided;
         #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
         let metalfx = false;
         use crate::status::{RefineProgress, RefineStage};
@@ -2055,19 +2085,30 @@ impl StudioService {
         if refining { r.trace_with_progress(samples, bounces, reset, 0, &progress); }
         else if cancel_non_live {
             let stop = || source.preview_cancelled(&request);
+            #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+            if settled {
+                r.trace_settled(SETTLED_SAMPLING, bounces, &stop)?;
+            } else {
+                r.trace_interruptible(samples, bounces, reset, 0, &stop);
+            }
+            #[cfg(not(all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
             r.trace_interruptible(samples, bounces, reset, 0, &stop);
             if stop() { cancelled.set(true); }
         }
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
         else if !trace_with_oidn { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
         if cancelled.get() || (cancel_non_live && source.preview_cancelled(&request)) {
+            #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+            r.finish_settled();
             return Err(pm_studio::SUPERSEDED.into());
         }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Denoising,
         }) { return Err(pm_studio::SUPERSEDED.into()); }
         r.set_output_mask(None, false);
-        let passes = if r.live || denoise == Denoise::Guided {
+        let passes = if settled {
+            2
+        } else if r.live || denoise == Denoise::Guided {
             4
         } else {
             0
@@ -2204,6 +2245,10 @@ impl StudioService {
                 texture,
             });
         }
+        }
+        #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+        if settled {
+            r.finish_settled();
         }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Complete,

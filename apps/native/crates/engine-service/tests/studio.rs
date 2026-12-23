@@ -4588,3 +4588,89 @@ fn free_view_has_its_own_lens_while_active_and_named_cameras_keep_their_fov() {
         assert!((lens(ViewCamera::Custom { view }) - 45.).abs() < 1e-4);
     }
 }
+
+/// Auto draws a paused 3D scene quickly, and then once more as Full does: where
+/// Full denoises, close to it. However the viewer came to rest.
+#[test]
+fn a_paused_3d_frame_in_auto_ends_as_full_draws_it() {
+    use pm_engine_service::{EngineService, Output, Quality, Viewer, ViewerConfig};
+    use pm_protocol::{clock::TransportCommand, common::{PlaybackRate, Ticks}};
+    use std::time::{Duration, Instant};
+    const SIZE: (u32, u32) = (640, 360);
+    // What a viewer shows once it reports a finished picture, and what it
+    // showed for the same input before.
+    let rest = |viewer: &Viewer, after: u64| {
+        let start = Instant::now();
+        let mut quick = false;
+        loop {
+            let status = viewer.status();
+            if let (Some(frame), Some(stamp)) = (&status.frame, viewer.stamp())
+                && status.presented > after && frame.stamp == stamp && frame.gpu_ok
+            {
+                quick |= !frame.settled;
+                if frame.settled && let Some(p) = &status.settled_picture && p.stamp == stamp {
+                    return (status.presented, quick, p.srgb8(SIZE.0).unwrap().2);
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{status:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let service = EngineService::start(pm_gpu::Gpu::new("Auto at rest").unwrap()).unwrap();
+    for layered in [false, true] {
+        let mut project = pm_scene3d::from_model(&document(false, 100.).to_value().unwrap()).unwrap();
+        let comp = &mut project["comps"]["test"];
+        (comp["w"], comp["h"]) = (json!(SIZE.0), json!(SIZE.1));
+        comp["studioQuality"] = pm_scene3d::quality::preset("production").unwrap();
+        let object = |id: &str, x: f64, z: f64, color: &str, roughness: f64| pm_scene3d::service::new_layer(comp, id, id, pm_scene3d::schema::Role::Object, json!({"object":{"source":{"primitive":"box","parameters":{"width":1.1,"height":1.1,"depth":1.1}},"material":{"p":{"color":color,"roughness":roughness,"metalness":0}}}}), json!({"position.x":x,"position.y":0,"position.z":z,"opacity":if layered { 90 } else { 100 }}), true, None, 0.).unwrap();
+        let mut added = vec![object("near", 1.6, 1.6, "#E05060", 0.4), object("far", -2.2, -3., "#4070D0", 0.15)];
+        added.push(pm_scene3d::service::new_layer(comp, "world", "World", pm_scene3d::schema::Role::Object, json!({"object":{"source":{"primitive":"plane"},"world":{"mode":"sky","p":{"intensity":1,"sunIntensity":1,"elevation":35,"azimuth":40,"haze":3,"visible":true}}}}), json!({}), true, None, 0.).unwrap());
+        comp["layers"].as_array_mut().unwrap().extend(added);
+        let document = project_document(&project);
+        let snapshot = |revision| pm_kernel::document::Snapshot { doc_id: 7, revision, document: document.clone() };
+        let open = |quality| {
+            let viewer = service.viewer(ViewerConfig {
+                snapshot: snapshot(1),
+                composition: "test".into(),
+                media: Default::default(),
+                output: Output { width: SIZE.0, height: SIZE.1, display: 1, headroom: 1., crop: None },
+                layer: None,
+                rate: pm_time::Rate::FPS_30,
+                end: None,
+                audio: false,
+            }).unwrap();
+            viewer.quality(quality).unwrap();
+            viewer
+        };
+        let full = open(Quality::Full);
+        let (_, _, expected) = rest(&full, 0);
+        full.retire();
+        let auto = open(Quality::Auto);
+        let mut at = 0;
+        for way in ["open", "edit", "seek", "play"] {
+            match way {
+                "edit" => auto.snapshot(snapshot(2)).unwrap(),
+                "seek" => auto.scrub(Ticks::new(pm_protocol::common::TICKS_PER_SECOND / 2).unwrap()).unwrap(),
+                "play" => {
+                    auto.command(TransportCommand::Play { rate: PlaybackRate::NORMAL }).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    auto.command(TransportCommand::Pause).unwrap();
+                }
+                _ => {}
+            }
+            let (presented, quick, picture) = rest(&auto, at);
+            let off = |i: usize| f64::from(picture[i].abs_diff(expected[i]));
+            let rms = ((0..picture.len()).map(|i| off(i).powi(2)).sum::<f64>() / (picture.len() as f64 * 0.75)).sqrt();
+            let worst = (0..picture.len()).map(off).fold(0., f64::max);
+            eprintln!("{way}, layered {layered}: rms {rms:.3}, worst {worst}");
+            // Layers apart are upscaled in both, only from other earlier frames.
+            let (most, edge) = if layered { (0.3, 4.) } else { (1.25, 55.) };
+            assert!(rms < most && worst <= edge, "{way}, layered {layered}: rms {rms:.3}, worst {worst}");
+            assert!(quick, "{way}, layered {layered}: the quick picture passed for the finished one");
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(auto.status().presented, presented, "{way}, layered {layered}: a finished picture was drawn again");
+            at = presented;
+        }
+        auto.retire();
+    }
+}
