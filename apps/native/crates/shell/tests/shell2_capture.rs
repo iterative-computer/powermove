@@ -38,6 +38,8 @@ fn drag_to_dock_preview_and_result_render() {
         let before = cx.capture_screenshot(window.into()).unwrap();
         before.save(dir.join("headless-1-default.png")).unwrap();
 
+        // The drag runs on this clock, not on how long the machine takes.
+        pm_shell::drag::set_frame_time(Some(std::time::Instant::now()));
         // Drag Effects to the window's bottom edge, over the timeline.
         let (x, y) = (700., m.window_height - m.status - m.dock_gap - 2.);
         window
@@ -61,11 +63,16 @@ fn drag_to_dock_preview_and_result_render() {
             .unwrap();
         // Where it would land shows on the drag's own window (docking_feel.rs
         // checks the place); the timeline under it stands still.
-        let timeline = before.as_raw().len() * 6 / 10;
-        assert!(
-            before.as_raw()[timeline..] == dragging.as_raw()[timeline..],
-            "a drag moved the panel under it"
-        );
+        // Only the label in the hand, with its shadow, is drawn around the
+        // pointer: a headless window has no second one to carry the panel.
+        let scale = before.width() as f32 / m.window_width;
+        let moved = before.enumerate_pixels().find(|(px, py, was)| {
+            let (dx, dy) = (*px as f32 / scale - x, *py as f32 / scale - y);
+            *py >= before.height() * 6 / 10
+                && !(dx.abs() < 150. && dy.abs() < 100.)
+                && *was != dragging.get_pixel(*px, *py)
+        });
+        assert!(moved.is_none(), "a drag moved the panel under it: {moved:?}");
 
         let applied = window
             .update(&mut cx, |v, _, cx| {
