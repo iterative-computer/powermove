@@ -813,6 +813,43 @@ impl Mesh {
             if fc <= 65535 { v_faces16[idx] as usize } else { v_faces32[idx] as usize }
         };
 
+        // A flat side counts with its whole area at every corner, however it is
+        // divided. Its shading then stays flat next to a rounded edge.
+        {
+            let same = |a: [i16; 3], b: [i16; 3]| (0..3).all(|k| (a[k] as i32 - b[k] as i32).abs() <= 1);
+            fn root(up: &mut [u32], mut i: u32) -> u32 {
+                while up[i as usize] != i {
+                    up[i as usize] = up[up[i as usize] as usize];
+                    i = up[i as usize];
+                }
+                i
+            }
+            let mut up: Vec<u32> = (0..fc as u32).collect();
+            let mut any = false;
+            for v in 0..vp {
+                let (a, b) = (v_off[v] as usize, v_off[v + 1] as usize);
+                for i in a + 1..b {
+                    let f = v_face_at(i);
+                    if let Some(g) = (a..i).map(&v_face_at).find(|&g| same(f_normals[f], f_normals[g])) {
+                        let (x, y) = (root(&mut up, f as u32), root(&mut up, g as u32));
+                        up[x.max(y) as usize] = x.min(y);
+                        any = true;
+                    }
+                }
+            }
+            if any {
+                for i in 0..fc {
+                    let r = root(&mut up, i as u32) as usize;
+                    if r != i {
+                        f_areas[r] += f_areas[i];
+                    }
+                }
+                for i in 0..fc {
+                    f_areas[i] = f_areas[root(&mut up, i as u32) as usize];
+                }
+            }
+        }
+
         #[inline(always)]
         fn unpack(n: [i16; 3]) -> [f32; 3] {
             const S: f32 = 1.0 / 32767.0;
