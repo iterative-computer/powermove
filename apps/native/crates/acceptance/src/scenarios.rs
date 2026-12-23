@@ -261,12 +261,26 @@ pub fn locked() -> Check {
     let mut f = Fixture::new()?;
     f.edit(json!([{"type":"add_layer","id":"L-lock","layerType":"solid"},{"type":"set_layer","target":"L-lock","patch":{"locked":true}}]))?;
     let before = f.document()?;
-    tool_error(
-        &mut f.session,
-        "apply_commands",
-        json!({"commands":[{"type":"set_layer","target":"L-lock","patch":{"locked":false}},{"type":"set_property","target":"L-lock","path":"opacity","value":30}]}),
-    )?;
-    assert_eq!(f.document()?, before);
+    let unlock = json!({"type":"set_layer","target":"L-lock","patch":{"locked":false}});
+    let edit = json!({"type":"set_property","target":"L-lock","path":"opacity","value":30});
+    // An edit is refused unless a plain unlock comes first, and nothing of the
+    // call is kept.
+    for commands in [
+        json!([edit]),
+        json!([edit, unlock]),
+        json!([{"type":"set_layer","target":"L-lock","patch":{"locked":false,"name":"Renamed"}}]),
+    ] {
+        let error = tool_error(&mut f.session, "apply_commands", json!({"commands":commands}))?;
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("Locked"), "{commands}: {message}");
+        assert_eq!(f.document()?, before, "{commands}");
+    }
+    // An agent may unlock a layer itself (#323), and then edit it.
+    f.edit(json!([unlock, edit]))?;
+    let after = f.document()?;
+    let edited = layer(&after, "L-lock");
+    assert_eq!(edited["lock"], false);
+    assert_eq!(edited["p"]["opacity"]["v"], 30.0);
     Ok(())
 }
 pub fn disconnect() -> Check {

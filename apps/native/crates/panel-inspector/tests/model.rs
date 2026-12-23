@@ -866,23 +866,36 @@ fn effect_clipboard_renews_animated_parameter_and_enabled_key_ids() {
             .unwrap()
     );
 }
+/// An agent may change a value the person set by hand (#323), and one Undo puts
+/// theirs back. An extension still may not.
 #[test]
-fn generated_origin_cannot_override_human_transform_intent() {
+fn an_agent_can_change_a_hand_set_transform_and_an_extension_cannot() {
     let mut f = Fixture::new();
     f.set(prop("a", "position.x"), 70.0);
-    let r = f
-        .model
-        .set(
-            Caller::realm(5, 1, pm_kernel::Origin::Mcp),
-            prop("a", "position.x"),
-            90.0.into(),
-            2.0,
-        )
-        .unwrap();
-    let ack = f.handle.call_blocking("P", r).unwrap();
-    assert!(matches!(ack.reply, Reply::Throw(_)));
-    f.sync();
-    assert_eq!(f.value("a", "position.x"), 70.0.into());
+    for (origin, lands) in [
+        (pm_kernel::Origin::Extension, false),
+        (pm_kernel::Origin::Mcp, true),
+        (pm_kernel::Origin::Agent, true),
+    ] {
+        let r = f
+            .model
+            .set(
+                Caller::realm(5, 1, origin),
+                prop("a", "position.x"),
+                90.0.into(),
+                2.0,
+            )
+            .unwrap();
+        let ack = f.handle.call_blocking("P", r).unwrap();
+        assert_eq!(!matches!(ack.reply, Reply::Throw(_)), lands, "{origin:?}");
+        f.sync();
+        let now = if lands { 90.0 } else { 70.0 };
+        assert_eq!(f.value("a", "position.x"), now.into(), "{origin:?}");
+        if lands {
+            f.undo();
+            assert_eq!(f.value("a", "position.x"), 70.0.into(), "{origin:?} undone");
+        }
+    }
 }
 #[test]
 fn corner_toggle_seeds_all_corners_and_undo_restores() {
