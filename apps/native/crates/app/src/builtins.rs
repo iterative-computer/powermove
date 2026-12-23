@@ -3115,7 +3115,10 @@ impl Controller {
                     .gizmos
                     .as_ref()
                     .is_some_and(|g| g.read(cx).studio_free());
-                self.view.fill.set(free);
+                if self.view.fill.replace(free) != free {
+                    // The other view's picture still shows: not in this shape.
+                    self.host.borrow_mut().hold_viewer_picture();
+                }
                 let scale = if free {
                     crate::panels::cover_scale(body_w, body_h, self.dimensions)
                 } else {
