@@ -121,6 +121,31 @@ impl Default for Mesh {
 }
 
 impl Mesh {
+    /// `known_genus` of a mesh whose holes have not been counted yet.
+    pub const GENUS_UNKNOWN: u16 = u16::MAX;
+
+    /// Drop corners that no face uses, keeping the order of the rest.
+    pub fn compact(&mut self) {
+        let mut slot = vec![u32::MAX; self.p.len()];
+        for &v in &self.face_idx {
+            slot[v as usize] = 0;
+        }
+        let mut n = 0usize;
+        for i in 0..slot.len() {
+            if slot[i] == 0 {
+                slot[i] = n as u32;
+                self.p[n] = self.p[i];
+                n += 1;
+            }
+        }
+        if n < self.p.len() {
+            self.p.truncate(n);
+            for v in &mut self.face_idx {
+                *v = slot[*v as usize];
+            }
+        }
+    }
+
     pub fn with_capacity(verts: usize, faces: usize, indices: usize) -> Self {
         let mut face_off = Vec::with_capacity(faces + 1);
         face_off.push(0);
@@ -328,36 +353,208 @@ impl Mesh {
         Ok(())
     }
 
-    /// Ultra-fast O(E log E) flat sorted half-edge manifold & topology verification.
+    /// For every half edge (named by the corner it starts at) the half edge that
+    /// runs the other way on the neighbouring face. Linear in the mesh's size.
+    ///
+    /// Where bodies only touch along an edge, more than two faces meet there.
+    /// With `touching` set, faces around the same body are paired and one half
+    /// edge of each pair is listed there; otherwise such edges are an error.
+    fn twins(&self, mut touching: Option<&mut Vec<u32>>) -> Result<Vec<u32>> {
+        let n = self.face_idx.len();
+        if n % 2 != 0 {
+            return Err("open edge in solid");
+        }
+        // Half edges, bucketed by their lower corner.
+        let mut start = vec![0u32; self.p.len() + 2];
+        self.each_edge(|_, a, b| start[a.min(b) as usize + 2] += 1);
+        for i in 2..start.len() {
+            start[i] += start[i - 1];
+        }
+        let mut half = vec![0u64; n];
+        let mut bad = false;
+        self.each_edge(|c, a, b| {
+            bad |= a == b;
+            let at = &mut start[a.min(b) as usize + 1];
+            half[*at as usize] = (a.max(b) as u64) << 32 | (c as u64) << 1 | (a > b) as u64;
+            *at += 1;
+        });
+        if bad {
+            return Err("degenerate zero-length edge");
+        }
+        let mut twin = vec![u32::MAX; n];
+        for v in 0..self.p.len() {
+            let s = &mut half[start[v] as usize..start[v + 1] as usize];
+            if s.len() > 24 {
+                s.sort_unstable();
+            } else {
+                for i in 1..s.len() {
+                    let x = s[i];
+                    let mut j = i;
+                    while j > 0 && s[j - 1] > x {
+                        s[j] = s[j - 1];
+                        j -= 1;
+                    }
+                    s[j] = x;
+                }
+            }
+            let mut i = 0;
+            while i < s.len() {
+                let far = s[i] >> 32;
+                let mut j = i + 1;
+                while j < s.len() && s[j] >> 32 == far {
+                    j += 1;
+                }
+                let group = &s[i..j];
+                i = j;
+                if group.len() == 2 {
+                    if (group[0] ^ group[1]) & 1 == 0 {
+                        return Err("non-manifold edge or inconsistent winding");
+                    }
+                    let (a, b) = ((group[0] as u32) >> 1, (group[1] as u32) >> 1);
+                    twin[a as usize] = b;
+                    twin[b as usize] = a;
+                    continue;
+                }
+                if group.len() < 2 {
+                    return Err("open edge in solid");
+                }
+                let Some(list) = &mut touching else {
+                    return Err("non-manifold edge shared by >2 faces");
+                };
+                self.pair_around(v as u32, far as u32, group, &mut twin)?;
+                list.extend(group.iter().filter(|&h| h & 1 == 0).map(|&h| (h as u32) >> 1));
+            }
+        }
+        Ok(twin)
+    }
+
+    #[inline(always)]
+    fn each_edge(&self, mut f: impl FnMut(u32, u32, u32)) {
+        for i in 0..self.face_count() {
+            let (s, e) = (self.face_off[i] as usize, self.face_off[i + 1] as usize);
+            for c in s..e {
+                f(c as u32, self.face_idx[c], self.face_idx[if c + 1 == e { s } else { c + 1 }]);
+            }
+        }
+    }
+
+    /// Pair the faces around edge `lo`-`hi` so that each pair bounds one body.
+    fn pair_around(&self, lo: u32, hi: u32, group: &[u64], twin: &mut [u32]) -> Result<()> {
+        let d = (self.p[hi as usize] - self.p[lo as usize]).normalize();
+        let u = d.any_ortho();
+        let v = d.cross(u);
+        let mut around: Vec<(f64, u32, bool)> = Vec::with_capacity(group.len());
+        for &h in group {
+            let (c, back) = ((h as u32) >> 1, h & 1 == 1);
+            let f = self.face_off.partition_point(|&o| o <= c) - 1;
+            let n = face_normal_pts(&self.p, self.face(f));
+            let into = n.cross(if back { -d } else { d });
+            around.push((crate::math::fatan2(into.dot(v), into.dot(u)), c, back));
+        }
+        around.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let k = around.len();
+        for i in 0..k {
+            let (x, y) = (around[i], around[(i + 1) % k]);
+            let gap = y.0 - x.0 + if i + 1 == k { 2.0 * crate::math::PI } else { 0.0 };
+            if gap < 1e-6 || x.2 == y.2 {
+                return Err("faces overlap");
+            }
+            // A body starts at a face running backwards along the edge.
+            if x.2 {
+                twin[x.1 as usize] = y.1;
+                twin[y.1 as usize] = x.1;
+            }
+        }
+        Ok(())
+    }
+
+    /// One half edge per pair of faces, for every edge where bodies touch.
+    /// Fails when the surface is open or two faces cover each other.
+    pub fn touching_edges(&self) -> Result<Vec<u32>> {
+        let mut list = Vec::new();
+        self.twins(Some(&mut list))?;
+        Ok(list)
+    }
+
+    /// Give bodies that touch at an edge or a corner their own copies of it, so
+    /// that every edge has two faces and every corner one ring of faces.
+    pub fn separate(&mut self) -> Result<()> {
+        let mut touching = Vec::new();
+        let twin = self.twins(Some(&mut touching))?;
+        let n = self.face_idx.len();
+        let mut before = vec![0u32; n];
+        for i in 0..self.face_count() {
+            let (s, e) = (self.face_off[i], self.face_off[i + 1]);
+            for c in s..e {
+                before[c as usize] = if c == s { e - 1 } else { c - 1 };
+            }
+        }
+        let mut taken = vec![false; self.p.len()];
+        let mut seen = vec![false; n];
+        for c in 0..n {
+            if seen[c] {
+                continue;
+            }
+            let v = self.face_idx[c];
+            let id = if taken[v as usize] {
+                self.p.push(self.p[v as usize]);
+                self.p.len() as u32 - 1
+            } else {
+                taken[v as usize] = true;
+                v
+            };
+            let mut k = c;
+            while !seen[k] {
+                seen[k] = true;
+                self.face_idx[k] = id;
+                k = twin[before[k] as usize] as usize;
+            }
+        }
+        // A body can also touch itself along an edge without its corners coming
+        // apart. An extra point halfway tells the two edges from each other.
+        let mut extra: Vec<(u32, u32)> = Vec::new();
+        let mut known: Vec<(u32, u32)> = Vec::new();
+        for c in touching {
+            let (a, b) = (self.face_idx[c as usize], self.face_idx[twin[c as usize] as usize]);
+            let key = (a.min(b), a.max(b));
+            if known.contains(&key) {
+                self.p.push((self.p[a as usize] + self.p[b as usize]) * 0.5);
+                let v = self.p.len() as u32 - 1;
+                extra.extend([(c, v), (twin[c as usize], v)]);
+            }
+            known.push(key);
+        }
+        if !extra.is_empty() {
+            extra.sort_unstable();
+            let old = core::mem::take(&mut self.face_idx);
+            let (mut e, mut f) = (0, 1);
+            for (c, v) in old.into_iter().enumerate() {
+                if c == self.face_off[f] as usize {
+                    self.face_off[f] = self.face_idx.len() as u32;
+                    f += 1;
+                }
+                self.face_idx.push(v);
+                if e < extra.len() && extra[e].0 == c as u32 {
+                    self.face_idx.push(extra[e].1);
+                    e += 1;
+                }
+            }
+            self.face_off[f] = self.face_idx.len() as u32;
+        }
+        Ok(())
+    }
+
+    /// Check that the surface is closed, in time linear in its size.
     /// Returns `(unique_edge_count, genus, components)`.
     pub fn verify_manifold(&self) -> Result<(usize, usize, usize)> {
         let fc = self.face_count();
         if fc == 0 || self.p.is_empty() {
             return Err("empty mesh");
         }
-        let mut half_edges: Vec<u64> = Vec::with_capacity(self.face_idx.len());
-        for i in 0..fc {
-            let f = self.face(i);
-            let n = f.len();
-            for j in 0..n {
-                let a = f[j];
-                let b = f[(j + 1) % n];
-                if a == b {
-                    return Err("degenerate zero-length edge");
-                }
-                let (lo, hi, dir) = if a < b { (a, b, 0u64) } else { (b, a, 1u64) };
-                half_edges.push(((lo as u64) << 33) | ((hi as u64) << 1) | dir);
-            }
-        }
-        if half_edges.len() % 2 != 0 {
-            return Err("open edge in solid");
-        }
-        crate::math::sort_by(&mut half_edges, |a, b| a < b);
-        let n_edges = half_edges.len() / 2;
+        self.twins(None)?;
+        let n_edges = self.face_idx.len() / 2;
         // Union-find for connected components on used vertices
-        let mut parent: Vec<u32> = (0..self.p.len() as u32).collect();
-        let mut used = vec![false; self.p.len()];
-
+        let mut parent: Vec<u32> = vec![u32::MAX; self.p.len()];
         #[inline(always)]
         fn find(p: &mut [u32], mut x: u32) -> u32 {
             while p[x as usize] != x {
@@ -367,40 +564,23 @@ impl Mesh {
             }
             x
         }
-
-        for pair in half_edges.chunks_exact(2) {
-            let e0 = pair[0];
-            let e1 = pair[1];
-            if (e0 >> 1) != (e1 >> 1) {
-                return Err("open edge in solid");
-            }
-            if (e0 & 1) == (e1 & 1) {
-                return Err("non-manifold edge or inconsistent winding");
-            }
-            let u = (e0 >> 33) as u32;
-            let v = ((e0 >> 1) & 0xFFFF_FFFF) as u32;
-            used[u as usize] = true;
-            used[v as usize] = true;
-            let ru = find(&mut parent, u);
-            let rv = find(&mut parent, v);
-            if ru != rv {
-                parent[ru as usize] = rv;
-            }
-        }
-        // Check no triple/quadruple edge (next chunk with same undirected edge)
-        for i in 1..n_edges {
-            if (half_edges[i * 2] >> 1) == (half_edges[i * 2 - 1] >> 1) {
-                return Err("non-manifold edge shared by >2 faces");
-            }
-        }
-
         let mut used_verts = 0usize;
         let mut components = 0usize;
-        for i in 0..self.p.len() {
-            if used[i] {
-                used_verts += 1;
-                if parent[i] == i as u32 {
+        for i in 0..fc {
+            let f = self.face(i);
+            let mut root = u32::MAX;
+            for &v in f {
+                if parent[v as usize] == u32::MAX {
+                    parent[v as usize] = v;
+                    used_verts += 1;
                     components += 1;
+                }
+                let r = find(&mut parent, v);
+                if root == u32::MAX {
+                    root = r;
+                } else if r != root {
+                    parent[r as usize] = root;
+                    components -= 1;
                 }
             }
         }

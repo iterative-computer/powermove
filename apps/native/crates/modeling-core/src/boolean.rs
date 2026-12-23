@@ -295,9 +295,15 @@ fn stitch(polys: Vec<Loop>, stitch_box: Option<Aabb>) -> Result<Mesh> {
     Ok(mesh)
 }
 
-/// Fast AABB-localized 3D CSG boolean.
-/// Triangles outside the overlap AABB bypass the BSP completely!
+/// Combine two solids with the local arrangement engine.
 pub fn combine(a: &Mesh, b: &Mesh, mode: BoolMode) -> Result<Mesh> {
+    crate::csg::combine(a.clone(), b, mode)
+}
+
+/// Combine two solids by partitioning space with the planes of both. Slow and
+/// it splits faces everywhere, but it is a second opinion when faces meet in a
+/// way the arrangement cannot settle.
+pub(crate) fn combine_bsp(a: &Mesh, b: &Mesh, mode: BoolMode) -> Result<Mesh> {
     let bb_a = a.bounds();
     let bb_b = b.bounds();
     let overlap_exists = bb_a.overlaps(bb_b, EPS * 4.0);
