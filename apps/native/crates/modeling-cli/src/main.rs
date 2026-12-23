@@ -19,8 +19,15 @@ unsafe extern "C" {
     fn open(path: *const u8, oflag: i32, ...) -> i32;
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn writev(fd: i32, parts: *const IoVec, count: i32) -> isize;
     fn close(fd: i32) -> i32;
     fn exit(code: i32) -> !;
+}
+
+#[repr(C)]
+struct IoVec {
+    base: *const u8,
+    len: usize,
 }
 
 const O_RDONLY: i32 = 0;
@@ -49,11 +56,24 @@ struct FreeNode {
     prev: *mut Hdr,
 }
 
+/// Free blocks are kept in lists by size: four lists per power of two.
+const BINS: usize = 28 * 4;
+
 struct ArenaState {
     base: *mut u8,
     top: usize,
     last_size: usize,
-    free_head: *mut Hdr,
+    bins: [*mut Hdr; BINS],
+    /// One bit per list that has a block in it.
+    filled: [u64; 2],
+}
+
+/// The list a block of `size` bytes belongs to. Sizes in a list are at least
+/// `2^k (1 + j / 4)` and less than the next step.
+#[inline(always)]
+fn bin_of(size: usize) -> usize {
+    let k = (usize::BITS - 1 - size.leading_zeros()) as usize;
+    ((k - 5) * 4 + ((size >> (k - 2)) & 3)).min(BINS - 1)
 }
 
 impl ArenaState {
@@ -62,7 +82,8 @@ impl ArenaState {
             base: ptr::null_mut(),
             top: 0,
             last_size: 0,
-            free_head: ptr::null_mut(),
+            bins: [ptr::null_mut(); BINS],
+            filled: [0; 2],
         }
     }
 
@@ -80,74 +101,108 @@ impl ArenaState {
     }
 
     #[inline(always)]
-    unsafe fn link(&mut self, h: *mut Hdr) {
-        let f = unsafe { (h as *mut u8).add(16) as *mut FreeNode };
-        let head = self.free_head;
-        unsafe {
-            (*f).next = head;
-            (*f).prev = ptr::null_mut();
-            if !head.is_null() {
-                (*((head as *mut u8).add(16) as *mut FreeNode)).prev = h;
-            }
-        }
-        self.free_head = h;
+    unsafe fn node(h: *mut Hdr) -> *mut FreeNode {
+        unsafe { (h as *mut u8).add(16) as *mut FreeNode }
     }
 
     #[inline(always)]
-    unsafe fn unlink(&mut self, h: *mut Hdr) {
-        let f = unsafe { (h as *mut u8).add(16) as *mut FreeNode };
+    unsafe fn link(&mut self, h: *mut Hdr) {
+        let bin = bin_of(unsafe { (*h).size_flags & !1 });
+        let head = self.bins[bin];
         unsafe {
-            let nxt = (*f).next;
-            let prv = (*f).prev;
-            if !prv.is_null() {
-                (*((prv as *mut u8).add(16) as *mut FreeNode)).next = nxt;
+            (*Self::node(h)).next = head;
+            (*Self::node(h)).prev = ptr::null_mut();
+            if !head.is_null() {
+                (*Self::node(head)).prev = h;
+            }
+        }
+        self.bins[bin] = h;
+        self.filled[bin / 64] |= 1 << (bin % 64);
+    }
+
+    /// Takes a block out of its list. Its size must not have changed since `link`.
+    #[inline(always)]
+    unsafe fn unlink(&mut self, h: *mut Hdr) {
+        unsafe {
+            let (next, prev) = ((*Self::node(h)).next, (*Self::node(h)).prev);
+            if !next.is_null() {
+                (*Self::node(next)).prev = prev;
+            }
+            if !prev.is_null() {
+                (*Self::node(prev)).next = next;
             } else {
-                self.free_head = nxt;
+                let bin = bin_of((*h).size_flags & !1);
+                self.bins[bin] = next;
+                if next.is_null() {
+                    self.filled[bin / 64] &= !(1 << (bin % 64));
+                }
             }
-            if !nxt.is_null() {
-                (*((nxt as *mut u8).add(16) as *mut FreeNode)).prev = prv;
+        }
+    }
+
+    /// A free block of at least `total` bytes, from the closest size there is.
+    #[inline(always)]
+    unsafe fn fit(&self, total: usize) -> *mut Hdr {
+        let bin = bin_of(total);
+        // Blocks in the same list may still be too small, so look at a few.
+        let mut h = self.bins[bin];
+        for _ in 0..8 {
+            if h.is_null() {
+                break;
             }
+            if unsafe { (*h).size_flags & !1 } >= total {
+                return h;
+            }
+            h = unsafe { (*Self::node(h)).next };
+        }
+        let mut w = (bin + 1) / 64;
+        if w >= self.filled.len() {
+            return ptr::null_mut();
+        }
+        let mut bits = self.filled[w] & (!0u64 << ((bin + 1) % 64));
+        loop {
+            if bits != 0 {
+                return self.bins[w * 64 + bits.trailing_zeros() as usize];
+            }
+            w += 1;
+            if w >= self.filled.len() {
+                return ptr::null_mut();
+            }
+            bits = self.filled[w];
+        }
+    }
+
+    /// Gives back what a used block of `size` bytes has beyond `total`.
+    #[inline(always)]
+    unsafe fn trim(&mut self, h: *mut Hdr, size: usize, total: usize) {
+        if size < total + 32 {
+            unsafe { (*h).size_flags = size | 1 };
+            return;
+        }
+        let rest = size - total;
+        unsafe {
+            (*h).size_flags = total | 1;
+            let r = (h as *mut u8).add(total) as *mut Hdr;
+            (*r).size_flags = rest;
+            (*r).prev_size = total;
+            // A free block never ends at the top, so there is one after it.
+            (*((r as *mut u8).add(rest) as *mut Hdr)).prev_size = rest;
+            self.link(r);
         }
     }
 
     unsafe fn alloc_bytes(&mut self, size: usize) -> *mut u8 {
-        if !unsafe { self.ensure_init() } {
+        if !unsafe { self.ensure_init() } || size > HEAP_CAP {
             return ptr::null_mut();
         }
         let total = ((size.max(16) + 15) & !15) + 16;
-        // Lowest-address first-fit keeps physical page footprint at theoretical minimum!
-        let mut best: *mut Hdr = ptr::null_mut();
-        let mut cur = self.free_head;
-        while !cur.is_null() {
-            let sz = unsafe { (*cur).size_flags & !1 };
-            if sz >= total && (best.is_null() || (cur as usize) < (best as usize)) {
-                best = cur;
+        let h = unsafe { self.fit(total) };
+        if !h.is_null() {
+            unsafe {
+                self.unlink(h);
+                self.trim(h, (*h).size_flags & !1, total);
+                return (h as *mut u8).add(16);
             }
-            cur = unsafe { (*((cur as *mut u8).add(16) as *mut FreeNode)).next };
-        }
-        if !best.is_null() {
-            unsafe { self.unlink(best) };
-            let sz = unsafe { (*best).size_flags & !1 };
-            if sz >= total + 32 {
-                let rem_sz = sz - total;
-                unsafe {
-                    (*best).size_flags = total | 1;
-                    let rem = (best as *mut u8).add(total) as *mut Hdr;
-                    (*rem).size_flags = rem_sz;
-                    (*rem).prev_size = total;
-                    let end_off = (rem as usize - self.base as usize) + rem_sz;
-                    if end_off < self.top {
-                        let after = (rem as *mut u8).add(rem_sz) as *mut Hdr;
-                        (*after).prev_size = rem_sz;
-                    } else {
-                        self.last_size = rem_sz;
-                    }
-                    self.link(rem);
-                }
-            } else {
-                unsafe { (*best).size_flags = sz | 1 };
-            }
-            return unsafe { (best as *mut u8).add(16) };
         }
         if self.top + total > HEAP_CAP {
             return ptr::null_mut();
@@ -166,54 +221,68 @@ impl ArenaState {
         if p.is_null() {
             return;
         }
-        let mut h = unsafe { p.sub(16) as *mut Hdr };
-        let mut sz = unsafe { (*h).size_flags & !1 };
-        unsafe { (*h).size_flags = sz };
-        let h_off = h as usize - self.base as usize;
-        // Coalesce forward
-        if h_off + sz < self.top {
-            let nxt = unsafe { (h as *mut u8).add(sz) as *mut Hdr };
-            if unsafe { ((*nxt).size_flags & 1) == 0 } {
-                unsafe { self.unlink(nxt) };
-                sz += unsafe { (*nxt).size_flags & !1 };
-                unsafe { (*h).size_flags = sz };
+        unsafe {
+            let mut h = p.sub(16) as *mut Hdr;
+            let mut size = (*h).size_flags & !1;
+            // Join with the free neighbours on both sides.
+            if h as usize - self.base as usize + size < self.top {
+                let next = (h as *mut u8).add(size) as *mut Hdr;
+                if (*next).size_flags & 1 == 0 {
+                    self.unlink(next);
+                    size += (*next).size_flags;
+                }
             }
-        }
-        // Coalesce backward
-        let prev_sz = unsafe { (*h).prev_size };
-        if prev_sz != 0 {
-            let prv = unsafe { (h as *mut u8).sub(prev_sz) as *mut Hdr };
-            if unsafe { ((*prv).size_flags & 1) == 0 } {
-                unsafe { self.unlink(prv) };
-                sz += unsafe { (*prv).size_flags & !1 };
-                h = prv;
-                unsafe { (*h).size_flags = sz };
+            let before = (*h).prev_size;
+            if before != 0 {
+                let prev = (h as *mut u8).sub(before) as *mut Hdr;
+                if (*prev).size_flags & 1 == 0 {
+                    self.unlink(prev);
+                    size += before;
+                    h = prev;
+                }
             }
-        }
-        let new_off = h as usize - self.base as usize;
-        if new_off + sz == self.top {
-            self.top = new_off;
-            self.last_size = unsafe { (*h).prev_size };
-        } else {
-            let after = unsafe { (h as *mut u8).add(sz) as *mut Hdr };
-            unsafe { (*after).prev_size = sz };
-            unsafe { self.link(h) };
+            (*h).size_flags = size;
+            let at = h as usize - self.base as usize;
+            if at + size == self.top {
+                self.top = at;
+                self.last_size = (*h).prev_size;
+            } else {
+                (*((h as *mut u8).add(size) as *mut Hdr)).prev_size = size;
+                self.link(h);
+            }
         }
     }
 
     unsafe fn realloc_ptr(&mut self, p: *mut u8, old_size: usize, new_size: usize) -> *mut u8 {
+        if new_size > HEAP_CAP {
+            return ptr::null_mut();
+        }
         let h = unsafe { p.sub(16) as *mut Hdr };
-        let sz = unsafe { (*h).size_flags & !1 };
+        let size = unsafe { (*h).size_flags & !1 };
         let total = ((new_size.max(16) + 15) & !15) + 16;
-        if total <= sz {
+        if total <= size {
             return p;
         }
-        let h_off = h as usize - self.base as usize;
-        if h_off + sz == self.top && h_off + total <= HEAP_CAP {
-            self.top = h_off + total;
-            unsafe { (*h).size_flags = total | 1 };
-            self.last_size = total;
-            return p;
+        let at = h as usize - self.base as usize;
+        if at + size == self.top {
+            if at + total <= HEAP_CAP {
+                self.top = at + total;
+                unsafe { (*h).size_flags = total | 1 };
+                self.last_size = total;
+                return p;
+            }
+        } else {
+            unsafe {
+                // Grow into the block after this one if it is free and big enough.
+                let next = (h as *mut u8).add(size) as *mut Hdr;
+                let joined = size + (*next).size_flags;
+                if (*next).size_flags & 1 == 0 && joined >= total {
+                    self.unlink(next);
+                    (*((h as *mut u8).add(joined) as *mut Hdr)).prev_size = joined;
+                    self.trim(h, joined, total);
+                    return p;
+                }
+            }
         }
         let np = unsafe { self.alloc_bytes(new_size) };
         if !np.is_null() {
@@ -262,6 +331,17 @@ fn write_fd(fd: i32, mut data: &[u8]) -> bool {
         data = &data[n as usize..];
     }
     true
+}
+
+/// Writes several pieces with one call where the system takes them all at once.
+fn write_all(fd: i32, parts: &[&[u8]; 5]) -> bool {
+    let list = parts.map(|p| IoVec { base: p.as_ptr(), len: p.len() });
+    let mut done = unsafe { writev(fd, list.as_ptr(), list.len() as i32) }.max(0) as usize;
+    parts.iter().all(|p| {
+        let skip = done.min(p.len());
+        done -= skip;
+        write_fd(fd, &p[skip..])
+    })
 }
 
 fn cstr_slice<'a>(ptr: *const u8) -> &'a [u8] {
@@ -325,11 +405,8 @@ fn write_glb_chunks(path: &[u8], chunks: &pm_modeling_core::glb::GlbChunks) -> b
     let mut bh = [0u8; 8];
     bh[0..4].copy_from_slice(&(chunks.bin.len() as u32).to_le_bytes());
     bh[4..8].copy_from_slice(&0x004E_4942u32.to_le_bytes());
-    let ok = write_fd(fd, &hdr)
-        && write_fd(fd, &jh)
-        && write_fd(fd, &chunks.json)
-        && write_fd(fd, &bh)
-        && write_fd(fd, &chunks.bin);
+    let parts: [&[u8]; 5] = [&hdr, &jh, &chunks.json, &bh, &chunks.bin];
+    let ok = write_all(fd, &parts);
     unsafe { close(fd) };
     ok
 }
@@ -432,7 +509,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         Ok(v) => v,
         Err(e) => {
             write_fd(2, b"error: ");
-            write_fd(2, e.as_bytes());
+            write_fd(2, e.describe(src).as_bytes());
             write_fd(2, b"\n");
             return 1;
         }

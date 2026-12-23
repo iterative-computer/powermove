@@ -124,6 +124,16 @@ impl Mesh {
     /// `known_genus` of a mesh whose holes have not been counted yet.
     pub const GENUS_UNKNOWN: u16 = u16::MAX;
 
+    /// Add the faces of a mesh that keeps clear of this one.
+    pub fn append(&mut self, o: &Mesh) {
+        let (v, c) = (self.p.len() as u32, self.face_idx.len() as u32);
+        self.p.extend_from_slice(&o.p);
+        self.face_idx.extend(o.face_idx.iter().map(|&i| i + v));
+        self.face_off.extend(o.face_off[1..].iter().map(|&i| i + c));
+        self.analytic_clean &= o.analytic_clean;
+        self.known_genus = Self::GENUS_UNKNOWN;
+    }
+
     /// Drop corners that no face uses, keeping the order of the rest.
     pub fn compact(&mut self) {
         let mut slot = vec![u32::MAX; self.p.len()];

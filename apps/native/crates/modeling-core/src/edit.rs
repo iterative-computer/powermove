@@ -66,7 +66,20 @@ pub fn relief(m: &Mesh, name: &str, width: f64, height: f64) -> Result<Mesh> {
     Ok(b.mesh)
 }
 
+/// Hollow a solid, leaving walls `t` thick.
 pub fn shell(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
+    if t <= 0.0 {
+        return Err("shell thickness must be above 0");
+    }
+    // Moving corners inwards keeps the faces matched one to one. Where walls
+    // are thicker than a rounding, some faces vanish instead.
+    shell_by_corners(m, t, open_top).or_else(|e| match crate::boolean::hollow(m, t, open_top)? {
+        Some(inside) => crate::boolean::combine(m, &inside, crate::boolean::BoolMode::Cut),
+        None => Err(e),
+    })
+}
+
+fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
     let fc = m.face_count();
     let vp = m.p.len();
     let mut sums = vec![V3::ZERO; vp];
@@ -78,9 +91,6 @@ pub fn shell(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
         if n.y > up {
             up = n.y;
         }
-        for &i in f {
-            sums[i as usize] += n;
-        }
         normals.push(n);
     }
     let removed: Vec<bool> = normals
@@ -90,8 +100,14 @@ pub fn shell(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
     if open_top && !removed.iter().any(|&r| r) {
         return Err("no top face to open");
     }
+    // The rim stays level: an open face does not push its corners inwards.
+    for fi in (0..fc).filter(|&fi| !removed[fi]) {
+        for &i in m.face(fi) {
+            sums[i as usize] += normals[fi];
+        }
+    }
     let mut scale = vec![1.0f64; vp];
-    for fi in 0..fc {
+    for fi in (0..fc).filter(|&fi| !removed[fi]) {
         let n = normals[fi];
         for &i in m.face(fi) {
             let vi = i as usize;

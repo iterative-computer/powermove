@@ -49,7 +49,8 @@ impl Surface {
     /// O(T log T) triangle-vs-triangle intersection scan while STILL verifying exact
     /// O(E) manifoldness, Euler genus, and positive signed volume!
     pub fn new(mesh: Mesh, full_self_check: bool) -> Result<Self> {
-        let (genus, components) = if !full_self_check && mesh.analytic_clean {
+        let known = mesh.known_genus != Mesh::GENUS_UNKNOWN;
+        let (genus, components) = if !full_self_check && mesh.analytic_clean && known {
             mesh.verify_watertight_fast()?;
             (mesh.known_genus as usize, 1)
         } else {
