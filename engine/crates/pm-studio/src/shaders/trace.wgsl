@@ -2543,6 +2543,9 @@ fn lobe_probs(m: Material, nv: f32, coat_nv:f32) -> Lobes {
     w.spec -= moved;
     w.diff += moved;
   }
+  // With a path or two a pixel, one in a hundred spent on an almost black base
+  // is a pixel in a hundred without its reflection.
+  if (mode() == 2u && w.diff < 0.03 * w.spec) { w.diff = 0.; }
   let fit = fabric_fit(m);
   // Sample even on a black base, where the diffuse probability is zero.
   if (fit.z > 0.) {
@@ -5600,8 +5603,11 @@ fn path_core(px: vec2f)->Sample {
     // native and GI candidate paths, or the first in neural frames.
     let rr_start = select(select(3u, 2u, mode() == 3u || (mode() == 0u && (P.opts.y & 131072u) != 0u) || gi_fast_rr()), 1u, mode() == 2u);
     // Neural frames mostly decide at the end of this loop, knowing what the
-    // next bounce will bring.
-    if (b >= rr_start && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
+    // next bounce will bring. What still shows sharply is not left to luck:
+    // the faint reflection of a bright sky in a panel behind glass would be
+    // darkness with a few white dots.
+    let in_view = mode() == 2u && view_blur < 0.1 && b <= 3u;
+    if (b >= rr_start && !in_view && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
       let q = clamp(max(tp.x, max(tp.y, tp.z)) * select(1., .5, mode() == 2u), select(0.10, 0.05, mode() == 2u), 0.95);
       if (select(rnd(), tile_rnd(b * 4u + 2u), mode() == 2u) > q) { break; }
       tp /= q;
@@ -5727,7 +5733,7 @@ fn path_core(px: vec2f)->Sample {
           }else if(!entering){volume_absorption=vec3f(0.);}
         }
       }
-      if (mode() == 3u && plain_sight && m.spec.x < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
+      if (mode() >= 2u && plain_sight && m.spec.x < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
       let photon_glass = m.spec.w * (1.0 - m.base.w) > 0.5;
       if (chain == 1 || chain == 2) { chain = select(0, 2, photon_glass); } else if (chain == 3) { chain = 0; }
       if (chain == 2) { lamp_share = vec3f(0.); }
@@ -5902,7 +5908,8 @@ fn path_core(px: vec2f)->Sample {
     if (pdf <= 1e-8) { break; }
     if (mirror_aiming() && mirrors_met == 0u) { gloss.pdf = pdf; }
     tp *= f / pdf;
-    if (mode() == 2u && b >= 1u) {
+    if (mode() == 2u && b >= 1u && view_blur < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
+    if (mode() == 2u && b >= 1u && (view_blur >= 0.1 || b > 3u)) {
       let reach = max(tp.x, max(tp.y, tp.z));
       let q = clamp(reach, .20, .95);
       if (q < 1.) {
