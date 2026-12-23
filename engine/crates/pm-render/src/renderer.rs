@@ -1900,6 +1900,9 @@ impl Renderer {
     /// Targets in use, such as the kept bottom of the last frame
     /// (`crate::frame_prefix`), stay valid.
     pub fn release_idle_targets(&mut self) -> u64 {
+        if let Some(studio) = &mut self.scene3d.provider {
+            studio.release_at_rest();
+        }
         self.text.forget_glyphs();
         self.media.retire_cold_sessions();
         let before = self.pool.bytes() + self.pyramids.bytes();

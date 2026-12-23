@@ -481,6 +481,13 @@ impl Renderer {
         true
     }
 
+    pub(super) fn release_glow_notes(&mut self) {
+        let Some(rt) = &mut self.rt else { return };
+        self.glow.memory = blank(&self.device, 0);
+        self.glow.forget = true;
+        rt.group = rt.tlas.as_ref().map(|tlas| super::rt_group(&self.device, &rt.layout, tlas, &self.glow));
+    }
+
     /// The pass that draws glowing meshes for the picture just traced.
     pub(super) fn ensure_glow_add(&mut self, mask: Option<u32>) -> Option<wgpu::ComputePipeline> {
         let mask = mask.filter(|mask| mask & super::SPEC_GLOW != 0)?;

@@ -2461,6 +2461,8 @@ pub struct Renderer {
     /// delivery. At preview sizes it costs a third of a frame.
     pub resolve_emissive_maps: bool,
     pub last_surface:Option<u64>,
+    /// See [`Renderer::release_at_rest`].
+    film_released: bool,
     pub resampled_lighting:bool,
     /// Spatiotemporal indirect-bounce reservoir reuse (ReSTIR GI) for eligible
     /// native interactive/motion paths. Refine/Final (`mode_opt == 0`) never use it.
@@ -2804,6 +2806,7 @@ impl Renderer {
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc_failed: false,
             #[cfg(all(feature="oidn",target_os="macos"))] last_zc_oidn_timings: None,
             last_surface:None,
+            film_released: false,
             metalfx_enabled:metalfx_ok&&cfg!(all(feature="metalfx",target_os="macos"))&&std::env::var_os("STUDIO_NO_METALFX").is_none(),
             synchronous_metalfx_init: false,
             query:None,
@@ -2824,8 +2827,27 @@ impl Renderer {
     /// acceleration structures. Live's adaptive budget uses this between frames.
     pub fn resize(&mut self, width:u32, height:u32)->Result<bool,String> {
         crate::validation::target_bytes(width,height,u64::from(self.device.limits().max_storage_buffer_binding_size))?;
-        if (width,height)==(self.width,self.height) {return Ok(false);}
-        let pixels=u64::from(width)*u64::from(height);
+        if (width,height)==(self.width,self.height) && !self.film_released {return Ok(false);}
+        self.film_released=false;
+        self.replace_film(u64::from(width)*u64::from(height));
+        self.width=width;self.height=height;
+        self.set_pixel_filter(self.pixel_filter)?;
+        Ok(true)
+    }
+
+    /// Lets go of what only tracing needs: the film, the scaler's pictures
+    /// and the notes on lamps. The scene, the pipelines and the scaler stay,
+    /// so the next trace starts at once, but from its first sample.
+    pub fn release_at_rest(&mut self) {
+        if self.film_released { return; }
+        self.film_released=true;
+        self.replace_film(4);
+        self.release_glow_notes();
+        #[cfg(all(feature="metalfx",target_os="macos"))]
+        self.rest_scalers();
+    }
+
+    fn replace_film(&mut self, pixels:u64) {
         // Drop the bindings before replacing their buffers, so they cannot
         // keep a complete old target alive alongside the replacement.
         self.trace_group=None;
@@ -2859,13 +2881,11 @@ impl Renderer {
         self.readback=buffer("readback",64,wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST);
         *self.f32_readback.borrow_mut()=None;
         self.history=[buffer("history a",64,rw),buffer("history b",64,rw)];
-        self.width=width;self.height=height;self.samples=0;self.history_valid=false;self.history_index=0;
+        self.samples=0;self.history_valid=false;self.history_index=0;
         if let Some(r) = self.resampling.as_mut() {
             r.shrink(&self.device);
         }
         self.invalidate_resampling();
-        self.set_pixel_filter(self.pixel_filter)?;
-        Ok(true)
     }
 
     pub(super) fn ensure_full_ebuf(&mut self) {

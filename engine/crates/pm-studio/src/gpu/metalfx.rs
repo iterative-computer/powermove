@@ -967,8 +967,13 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         }));
     }
     pub(super) fn park(&mut self, device: &wgpu::Device) {
-        self.valid = false;
         self.ahead = None;
+        self.rest(device);
+    }
+    /// Lets go of every picture. The scaler and the pipelines stay, and the
+    /// one for the next size.
+    pub(super) fn rest(&mut self, device: &wgpu::Device) {
+        self.valid = false;
         self.guide_group = None;
         self.distance_group = None;
         self.stable = [None, None];
@@ -1186,6 +1191,23 @@ impl Renderer {
         }
         fx.ahead.as_ref().is_none_or(|ahead| ahead.job.is_finished())
     }
+    /// Of two scalers the one for motion stays, for the next play. The larger
+    /// one for stills goes, unless it is small enough to keep.
+    pub(super) fn rest_scalers(&mut self) {
+        let pixels = |f: &MetalFX| u64::from(f.input_size.0) * u64::from(f.input_size.1);
+        if let (Some(used), Some(spare)) = (&self.metalfx, &self.parked_fx) {
+            let still = if pixels(used) > pixels(spare) { used } else { spare };
+            if !parks(still.input_size, still.output_size) {
+                if pixels(used) > pixels(spare) {
+                    std::mem::swap(&mut self.metalfx, &mut self.parked_fx);
+                }
+                self.parked_fx = None;
+            }
+        }
+        if let Some(fx) = &mut self.metalfx {
+            fx.rest(&self.device);
+        }
+    }
     /// Drop the scaler parked for the paused picture. Its textures went when it
     /// was parked, but a scaler's own memory is 190 to 340 MB at 1080p. While
     /// playback still shows that picture, the smaller one for motion is the
@@ -1262,6 +1284,50 @@ mod resize_tests {
             for axis in 0..2 {
                 assert_eq!(six[axis], (2. * a[axis] + b[axis]) / 3.);
                 assert_eq!(eight[axis], (a[axis] + b[axis]) / 2.);
+            }
+        }
+    }
+
+    #[test]
+    fn a_scene_at_rest_keeps_the_scaler_and_none_of_its_pictures() {
+        let Ok(mut r) = Renderer::new(640, 360) else { return };
+        if !r.metalfx_enabled { return; }
+        let scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        r.render_instant_metalfx(1280, 720, 1, 2, 1, true).unwrap();
+        let scaler = r.metalfx.as_ref().unwrap().context;
+        r.release_at_rest();
+        let film = [&r.accum, &r.bgsum, &r.gbuf, &r.ebuf, &r.aov, &r.packed, &r.glow.memory];
+        assert!(film.iter().all(|b| b.size() <= 64), "{:?}", film.map(|b| b.size()));
+        let fx = r.metalfx.as_ref().unwrap();
+        assert!(fx.context == scaler && fx.inputs.is_empty() && fx.output.is_none());
+        assert!(fx.frame_images.iter().chain(&fx.stable).all(Option::is_none));
+        assert!(r.resize(640, 360).unwrap(), "the next frame makes its film again");
+        r.render_instant_metalfx(1280, 720, 1, 2, 1, true).unwrap();
+        assert_eq!(r.metalfx.as_ref().unwrap().context, scaler);
+    }
+
+    #[test]
+    fn two_scalers_at_rest_leave_the_one_for_motion() {
+        let Ok(mut r) = Renderer::new(640, 360) else { return };
+        if !r.metalfx_enabled { return; }
+        let scaler = |r: &Renderer, input, output| {
+            let mut fx = MetalFX::new(r, 1280, 720).unwrap();
+            (fx.input_size, fx.output_size) = (input, output);
+            fx
+        };
+        let motion = ((716, 403), (1440, 810));
+        for (still, both) in [(((2560, 1440), (3840, 2160)), false), (((1280, 720), (1920, 1080)), true)] {
+            for playing in [false, true] {
+                r.film_released = false;
+                (r.metalfx, r.parked_fx) = (Some(scaler(&r, still.0, still.1)), Some(scaler(&r, motion.0, motion.1)));
+                if playing {
+                    std::mem::swap(&mut r.metalfx, &mut r.parked_fx);
+                }
+                r.release_at_rest();
+                assert_eq!(r.parked_fx.is_some(), both);
+                let used = r.metalfx.as_ref().unwrap();
+                assert!(both || (used.input_size, used.output_size) == motion);
             }
         }
     }

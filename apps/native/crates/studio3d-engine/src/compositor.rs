@@ -395,6 +395,12 @@ impl Backend for Pass {
     fn expect_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
         self.service.as_mut().is_none_or(|s| s.expect_motion(width, height, moving))
     }
+    fn release_at_rest(&mut self) {
+        self.scenes.drain(..self.scenes.len().saturating_sub(1));
+        if let Some(service) = &mut self.service {
+            service.release_at_rest();
+        }
+    }
     fn layer_failures(&self) -> &[pm_render::LayerFailure] {
         &self.failures
     }
