@@ -2476,6 +2476,8 @@ struct Runtime {
     was_playing: bool,
     auto: policy::AutoQuality,
     studio_auto: policy::StudioAuto,
+    /// The scale of the moving 3D frame before this one.
+    studio_scale: Option<f64>,
     /// A transient refusal: draw again no earlier than this.
     not_before: f64,
     /// Frames in a row the layer gave no drawable (`nextDrawable` returned
@@ -3845,10 +3847,24 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 if let Some(epoch) = f.studio_epoch {
                     if t.gpu_ok && !t.cache_hit && t.disk != 2 {
-                        r.studio_auto.completed(epoch, t.worker_start, t.completed);
+                        r.studio_auto.completed(epoch, t.render_submitted.max(t.worker_start), t.completed);
                     }
                 } else if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
                     r.studio_auto.note_busy_until(t.completed);
+                    // The picture at rest is done. What it took says where 3D
+                    // can start moving, and the scaler for that size is made
+                    // now: at 4K it would hold up the first frame of a play.
+                    if f.spec.settled
+                        && let Some(ms) = t.render_gpu_ms
+                        && !r.transport.running()
+                        && state.views.get(&f.id).is_some_and(|v| {
+                            v.quality == Quality::Auto && v.stamp == f.stamp
+                        })
+                    {
+                        r.studio_auto.rested(f.stamp.doc_id, ms, f.spec.scale);
+                        let spec = FrameSpec { scale: r.studio_auto.scale(), ..f.spec };
+                        engine.expect_studio_motion(&spec, false);
+                    }
                     let cost = (t.completed - t.worker_start) * 1000.;
                     #[cfg(test)]
                     let cost = if shared
@@ -4408,6 +4424,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     was_playing: false,
                     auto: Default::default(),
                     studio_auto: Default::default(),
+                    studio_scale: None,
                     not_before: 0.,
                     drawable_misses: 0,
                     refusals: 0,
@@ -4598,9 +4615,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // at most one content frame, which three drawables absorb at
             // one picture per content frame but not at the refresh rate.
             let speed = sample.rate.num.unsigned_abs() as f64 / sample.rate.den.max(1) as f64;
-            let frame = v.config.rate.exact_frame_ticks().unwrap_or(1) as f64
-                / pm_protocol::common::TICKS_PER_SECOND as f64
-                / speed.max(1e-6);
+            let project_frame = v.config.rate.exact_frame_ticks().unwrap_or(1) as f64
+                / pm_protocol::common::TICKS_PER_SECOND as f64;
+            let frame = project_frame / speed.max(1e-6);
             r.content_frame = frame;
             r.ahead = if !legacy && frame >= 1.99 * interval {
                 (frame / interval + 1e-3).floor().clamp(2., MAX_LEAD_REFRESHES)
@@ -4838,12 +4855,31 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let motion = adaptive && (camera_motion || moment != Moment::Paused || transport_running);
             let opening = adaptive && !motion && !transport_running && v.status.frame.is_none()
                 && FrameSpec::exact(time, v.config.output).settles(&scene);
-            let grid = (motion || opening).then(|| {
+            if adaptive {
+                r.studio_auto.content = scene.doc.edition();
+                r.studio_auto.transport = transport_running;
+            }
+            let mut grid = (motion || opening).then(|| {
                 let output = v.config.output;
-                r.studio_auto.motion(v.stamp.doc_id, &scene.comp, (output.width, output.height))
+                r.studio_auto.motion(
+                    v.stamp.doc_id, &scene.comp, (output.width, output.height), project_frame * 1000.,
+                )
             });
             if studio_scene && !motion {
                 r.studio_auto.rest();
+            }
+            let before = r.studio_scale.take();
+            if motion && let Some((scale, epoch)) = &mut grid {
+                // A moving picture keeps its size until the scaler for the next
+                // one is made. Those frames say nothing about the next size.
+                if let Some(before) = before.filter(|before| before != scale) {
+                    let output = v.config.output;
+                    let next = FrameSpec { scale: *scale, ..FrameSpec::exact(time, output) };
+                    if !engine.expect_studio_motion(&next, true) {
+                        (*scale, *epoch) = (before, epoch.wrapping_sub(1));
+                    }
+                }
+                r.studio_scale = Some(*scale);
             }
             let studio_epoch = grid.filter(|_| motion).map(|(_, epoch)| epoch);
             let quality = if capture {
