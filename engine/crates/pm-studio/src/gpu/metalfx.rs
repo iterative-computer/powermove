@@ -100,6 +100,30 @@ const INPUT_FORMATS: [wgpu::TextureFormat; 12] = [
     wgpu::TextureFormat::Rgba16Float, // 11: firefly-clamped color (native export only)
 ];
 
+/// See shaders/metalfx-lens.wgsl.
+struct LensPass {
+    /// `lens_tiles`, `lens_spread`, `lens_parts`, `lens_gather`, in this order.
+    pipelines: [wgpu::ComputePipeline; 4],
+    layouts: [wgpu::BindGroupLayout; 2],
+    params: wgpu::Buffer,
+    /// What the guide pass wrote, and the groups that read it.
+    frame: Option<LensFrame>,
+}
+struct LensFrame {
+    /// The guide pass writes here instead of the scaler's inputs.
+    guides: wgpu::BindGroup,
+    traced: wgpu::BindGroup,
+    outputs: wgpu::BindGroup,
+    traced_from: [wgpu::Buffer; 2],
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LensParams {
+    dims: [u32; 4],
+    camera: [f32; 4],
+    exposure: [f32; 4],
+}
+
 /// A scaler no renderer has yet.
 struct Loose(*mut c_void);
 // SAFETY: as for `MetalFX`: it may move between threads, and one uses it.
@@ -145,6 +169,7 @@ pub(super) struct MetalFX {
     guide_pl: wgpu::PipelineLayout,
     guides_specialized: std::collections::HashMap<(u32, u32), (wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>,
     guide_group: Option<wgpu::BindGroup>,
+    lens: Option<LensPass>,
     distance_pipeline: wgpu::ComputePipeline,
     distance_group: Option<wgpu::BindGroup>,
     stabilize_pipeline: wgpu::ComputePipeline,
@@ -821,6 +846,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             guides_specialized: std::collections::HashMap::new(),
             ahead: None,
             guide_group: None,
+            lens: None,
             distance_pipeline,
             distance_group: None,
             stabilize_pipeline,
@@ -863,6 +889,11 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             fx.ensure_guide_pipeline_key(device, cap_mask, mode_opt);
         }
         Ok(fx)
+    }
+    fn release_lens(&mut self) {
+        if let Some(lens) = &mut self.lens {
+            lens.frame = None;
+        }
     }
     fn invalidate_pack_groups(&mut self) {
         self.pack_groups = std::array::from_fn(|_| None);
@@ -943,11 +974,59 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         key
     }
     fn ensure_guide_group(&mut self, device: &wgpu::Device) {
-        if self.guide_group.is_some() {
-            return;
+        if self.guide_group.is_none() {
+            self.guide_group = Some(self.make_guide_group(device, &self.inputs));
         }
-        let views: Vec<_> = self
-            .inputs
+    }
+    fn ensure_lens(&mut self, device: &wgpu::Device, traced_from: [&wgpu::Buffer; 2]) {
+        let lens = self.lens.take().unwrap_or_else(|| LensPass::new(device));
+        let frame = lens.frame.filter(|f| [0, 1].iter().all(|&i| f.traced_from[i] == *traced_from[i]));
+        let frame = frame.unwrap_or_else(|| {
+            let (w, h) = self.input_size;
+            let raw: Vec<_> = INPUT_FORMATS[..8].iter()
+                .map(|&format| surface(device, "MetalFX lens", format, (w, h), wgpu::TextureUsages::empty()))
+                .collect();
+            let tiles = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MetalFX lens tiles"),
+                size: 2 * 16 * u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8)),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let seen = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MetalFX lens light"),
+                size: 8 * u64::from(w) * u64::from(h),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let parts = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MetalFX lens parts"),
+                size: 2 * 48 * u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2)),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let views = |textures: &[wgpu::Texture]| -> Vec<_> {
+                textures.iter().take(8).map(|t| t.create_view(&Default::default())).collect()
+            };
+            let (read, write) = (views(&raw), views(&self.inputs));
+            let bind = |views: &[wgpu::TextureView], buffers: &[&wgpu::Buffer], layout| {
+                let mut entries: Vec<_> = (0u32..).zip(views)
+                    .map(|(binding, v)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) })
+                    .collect();
+                entries.extend((8u32..).zip(buffers)
+                    .map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }));
+                device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("MetalFX lens"), layout, entries: &entries })
+            };
+            LensFrame {
+                guides: self.make_guide_group(device, &raw),
+                traced: bind(&read, &[&lens.params, traced_from[0], traced_from[1], &tiles, &seen, &parts], &lens.layouts[0]),
+                outputs: bind(&write, &[], &lens.layouts[1]),
+                traced_from: traced_from.map(Clone::clone),
+            }
+        });
+        self.lens = Some(LensPass { frame: Some(frame), ..lens });
+    }
+    fn make_guide_group(&self, device: &wgpu::Device, textures: &[wgpu::Texture]) -> wgpu::BindGroup {
+        let views: Vec<_> = textures
             .iter()
             .take(8)
             .map(|t| t.create_view(&Default::default()))
@@ -968,11 +1047,11 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             binding: 9,
             resource: self.motion_deltas.as_entire_binding(),
         });
-        self.guide_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MetalFX guides"),
             layout: &self.guide_layout,
             entries: &entries,
-        }));
+        })
     }
     fn park(&mut self, device: &wgpu::Device) {
         self.ahead = None;
@@ -998,6 +1077,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
     fn release_pictures(&mut self, device: &wgpu::Device) {
         self.valid = false;
         self.guide_group = None;
+        self.release_lens();
         self.distance_group = None;
         self.stable = [None, None];
         self.stabilize_groups = [None, None];
@@ -1048,6 +1128,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                 .map(|&format| surface(device, "MetalFX", format, self.input_size, wgpu::TextureUsages::empty()))
                 .collect();
             self.guide_group = None;
+            self.release_lens();
             self.invalidate_pack_groups();
             self.distance_group = None;
         }
@@ -1121,6 +1202,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         let output_changed = self.output_size != (ow, oh);
         self.valid = false;
         self.guide_group = None;
+        self.release_lens();
         self.distance_group = None;
         self.stabilize_groups = [None, None];
         self.stable_valid = false;
@@ -1188,6 +1270,53 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
     fn resize_inputs(&mut self, device: &wgpu::Device, iw: u32, ih: u32) -> Result<(), String> {
         let (ow, oh) = self.output_size;
         self.resize_io(device, iw, ih, ow, oh)
+    }
+}
+impl LensPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let texture = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None,
+        };
+        let mut traced: Vec<_> = (0..8).map(|i| texture(i, wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        })).collect();
+        traced.extend([uniform(8), storage(9, true), storage(10, true), storage(11, false), storage(12, false), storage(13, false)]);
+        let outputs: Vec<_> = (0u32..).zip(&INPUT_FORMATS[..8]).map(|(i, &format)| texture(i, wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        })).collect();
+        let layouts = [traced, outputs].map(|entries| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("MetalFX lens"), entries: &entries })
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MetalFX lens"),
+            bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("MetalFX lens"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/metalfx-lens.wgsl").into()),
+        });
+        let pipelines = ["lens_tiles", "lens_spread", "lens_parts", "lens_gather"].map(|entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("MetalFX lens"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("MetalFX lens"),
+            size: std::mem::size_of::<LensParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { pipelines, layouts, params, frame: None }
     }
 }
 impl Renderer {
@@ -2091,6 +2220,7 @@ impl Renderer {
                 });
                 fx_mut.motion_deltas_cap = cap;
                 fx_mut.guide_group = None;
+                fx_mut.release_lens();
             }
             let mask = self.specialized_cap_mask(false).unwrap_or(u32::MAX);
             let spec_mask = self.guide_cap_mask(mask, mode_opt);
@@ -2103,10 +2233,14 @@ impl Renderer {
             } else {
                 1.
             };
+            let through_lens = neural && self.base.cam_pos[3] > 0.;
             let guide_key = {
                 let fx_mut = self.metalfx.as_mut().unwrap();
                 let key = fx_mut.ensure_guide_pipeline_key(&self.device, spec_mask, mode_opt);
                 fx_mut.ensure_guide_group(&self.device);
+                if through_lens {
+                    fx_mut.ensure_lens(&self.device, [&self.ebuf, &self.accum]);
+                }
                 key
             };
             let needs_output_clear = std::mem::take(&mut self.metalfx.as_mut().unwrap().needs_output_clear);
@@ -2188,13 +2322,36 @@ impl Renderer {
                 } else {
                     pass.set_bind_group(1, &fx.empty_group, &[]);
                 }
-                pass.set_bind_group(2, fx.guide_group.as_ref().unwrap(), &[]);
+                let lens = fx.lens.as_ref().and_then(|l| l.frame.as_ref()).filter(|_| through_lens);
+                pass.set_bind_group(2, lens.map_or(fx.guide_group.as_ref(), |l| Some(&l.guides)), &[]);
                 if let Some(resolve) = resolve {
                     pass.set_pipeline(resolve);
                     pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
                     pass.set_pipeline(guides);
                 }
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            }
+            if let Some(lens) = fx.lens.as_ref().filter(|_| through_lens) {
+                let frame = lens.frame.as_ref().unwrap();
+                let focus = self.base.cam_fwd[3].max(1e-5);
+                self.queue.write_buffer(&lens.params, 0, bytemuck::bytes_of(&LensParams {
+                    dims: [self.width, self.height, self.base.opts[3] & 1, u32::from(self.backdrop[3] < 0.5)],
+                    camera: [
+                        self.base.cam_pos[3] * self.base.iris[3].max(1.) * self.height as f32
+                            / (2. * self.base.cam_up[3]).max(1e-6)
+                            / if self.base.opts[3] & 1 != 0 { 1. } else { focus },
+                        focus, near, far,
+                    ],
+                    exposure: [self.exposure, 0., 0., 0.],
+                }));
+                for (step, pipeline) in lens.pipelines.iter().enumerate() {
+                    let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx lens"));
+                    let unit = [64, 64, 16, 8][step];
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &frame.traced, &[]);
+                    pass.set_bind_group(1, &frame.outputs, &[]);
+                    pass.dispatch_workgroups(self.width.div_ceil(unit), self.height.div_ceil(unit), 1);
+                }
             }
             {
                 let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx aux"));

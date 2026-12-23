@@ -159,6 +159,8 @@ const OIDN_ADAPTIVE_PREPARE_WGSL: &str = r#"
 struct AdaptivePrepare {
   dims: vec4u,
   backdrop: vec4f,
+  // y: blur at infinity in pixels, z: focus distance, negative without
+  // perspective.
   exposure: vec4f,
 }
 @group(0) @binding(0) var<uniform> Q: AdaptivePrepare;
@@ -204,6 +206,7 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
   let a = accum[idx];
   let b = bgsum[idx];
   let e = ebuf[idx];
+  let first = gbuf[idx];
   let n = max(a.w, 1.0);
   let inv_n = 1.0 / n;
   let nbg = b.w;
@@ -239,8 +242,90 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
       nrm = vec3f(0.0, 1.0, 0.0);
     }
     bgsum[idx] = vec4f(clamp(alb, vec3f(0.0), vec3f(1.0)), 0.0);
-    gbuf[idx] = vec4f(safe_normalize(nrm), 0.0);
+    // How blurred the nearest surface is, as blur_radius_pixels() has it.
+    var blur = 0.0;
+    if (first.z > 0.5 && first.w > 0.0) {
+      blur = Q.exposure.y * abs(1.0 - first.w / abs(Q.exposure.z)) / select(first.w, 1.0, Q.exposure.z < 0.0);
+    }
+    gbuf[idx] = vec4f(safe_normalize(nrm), blur);
   }
+}
+
+// A shot over other layers keeps how much of each pixel it covers beside the
+// filter, and out of focus that is a count of the few lens samples that met
+// something: grain in what should be a smooth edge. Nothing there is finer
+// than the blur, so average it, over less than the blur so that the edge
+// stays as wide as its colour. Sharp edges are left alone.
+// First note how blurred the surfaces near an empty pixel are, by tile.
+@compute @workgroup_size(8, 8)
+fn cover_tiles(@builtin(global_invocation_id) g: vec3u) {
+  let tiles = (Q.dims.xy + 7u) / 8u;
+  if (any(g.xy >= tiles)) { return; }
+  var most = 0.;
+  for (var i = 0u; i < 64u; i++) {
+    let p = g.xy * 8u + vec2u(i % 8u, i / 8u);
+    if (all(p < Q.dims.xy)) { most = max(most, gbuf[p.y * Q.dims.x + p.x].w); }
+  }
+  accum[g.y * tiles.x + g.x] = vec4f(most);
+}
+
+// Give it to the empty pixels, as a negative number. Reads the tiles as aov.
+@compute @workgroup_size(8, 8)
+fn cover_empty(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  if (ebuf[i].w > 0.) { return; }
+  let tiles = vec2i((Q.dims.xy + 7u) / 8u);
+  var most = 0.;
+  for (var t = 0; t < 9; t++) {
+    let q = clamp(vec2i(g.xy / 8u) + vec2i(t % 3 - 1, t / 3 - 1), vec2i(0), tiles - 1);
+    most = max(most, aov[u32(q.y * tiles.x + q.x)].x);
+  }
+  gbuf[i].w = -most;
+}
+
+fn cover_at(i: u32, across: bool) -> f32 {
+  if (across) { return ebuf[i].w; }
+  return accum[i].w;
+}
+
+fn cover_sum(p: vec2i, across: bool) -> f32 {
+  let i = u32(p.y) * Q.dims.x + u32(p.x);
+  let own = cover_at(i, across);
+  let blur = abs(gbuf[i].w);
+  let soft = smoothstep(1., 2., blur);
+  if (soft <= 0.) { return own; }
+  let sigma = clamp(0.3 * blur, 0.5, 6.);
+  let axis = select(vec2i(0, 1), vec2i(1, 0), across);
+  var sum = own;
+  var total = 1.;
+  for (var d = 1; d <= i32(ceil(2. * sigma)); d++) {
+    let near = exp(-f32(d * d) / (2. * sigma * sigma));
+    for (var side = -1; side <= 1; side += 2) {
+      let q = p + axis * d * side;
+      if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { continue; }
+      let k = u32(q.y) * Q.dims.x + u32(q.x);
+      // What is in focus has an edge of its own.
+      let a = near * smoothstep(0.6, 1.5, abs(gbuf[k].w));
+      sum += cover_at(k, across) * a;
+      total += a;
+    }
+  }
+  return mix(own, sum / total, soft);
+}
+
+// Reads ebuf, writes the spare channel of accum.
+@compute @workgroup_size(8, 8)
+fn cover_h(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  accum[g.y * Q.dims.x + g.x].w = cover_sum(vec2i(g.xy), true);
+}
+
+// Reads that, writes ebuf.
+@compute @workgroup_size(8, 8)
+fn cover_v(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  ebuf[g.y * Q.dims.x + g.x].w = cover_sum(vec2i(g.xy), false);
 }
 
 // The filter copies its guides, so what a handful of lens samples leaves in
@@ -636,6 +721,8 @@ pub(super) struct ZeroCopyOidn {
     prepare: wgpu::ComputePipeline,
     smooth_dof_aux_h: wgpu::ComputePipeline,
     smooth_dof_aux_v: wgpu::ComputePipeline,
+    /// `cover_tiles`, `cover_empty`, `cover_h`, `cover_v`, in this order.
+    cover: [wgpu::ComputePipeline; 4],
     prepare_layout: wgpu::BindGroupLayout,
     /// refine.wgsl: `gather`, `choose`, `finish`, `mark`, and the tiles counted.
     refine: [wgpu::ComputePipeline; 4],
@@ -830,6 +917,16 @@ impl ZeroCopyOidn {
             compilation_options: Default::default(),
             cache: None,
         });
+        let cover = ["cover_tiles", "cover_empty", "cover_h", "cover_v"].map(|entry| {
+            r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("oidn-cover"),
+                layout: Some(&prepare_pl),
+                module: &prepare_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
         let refine_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("refine"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/refine.wgsl").into()),
@@ -977,6 +1074,7 @@ impl ZeroCopyOidn {
             prepare,
             smooth_dof_aux_h,
             smooth_dof_aux_v,
+            cover,
             prepare_layout,
             refine,
             refine_layout,
@@ -2114,6 +2212,37 @@ impl Renderer {
     }
 
     /// `before`: prepare the filter's input. Otherwise finish its output.
+    /// Average the grain out of a blurred shot's coverage: see `cover_tiles`.
+    fn smooth_coverage(&self, w: u32, h: u32) {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let scratch = zc.output.as_ref().unwrap();
+        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [0.0; 4] };
+        self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
+        let [tiles, pixels] = [[scratch, &self.aov], [&self.accum, scratch]].map(|[written, read]| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("oidn cover"),
+                layout: &zc.prepare_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: written.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: read.as_entire_binding() },
+                ],
+            })
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (step, pipeline) in zc.cover.iter().enumerate() {
+            let (group, unit) = if step == 0 { (&tiles, 64) } else { (&pixels, 8) };
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(unit), h.div_ceil(unit), 1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
     fn encode_export_temporal(&mut self, w: u32, h: u32, before: bool) {
         let camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
         let ortho = self.base.opts[3] & 1;
@@ -2417,7 +2546,12 @@ impl Renderer {
             let prep = AdaptivePrepare {
                 dims: [w, h, u32::from(!use_guides), 0],
                 backdrop: self.backdrop,
-                exposure: [self.exposure, 0.0, 0.0, 0.0],
+                exposure: [
+                    self.exposure,
+                    self.base.cam_pos[3] * self.base.iris[3].max(1.0) * h as f32 / (2.0 * self.base.cam_up[3]).max(1e-6),
+                    self.base.cam_fwd[3].max(1e-5) * if self.base.opts[3] & 1 != 0 { -1.0 } else { 1.0 },
+                    0.0,
+                ],
             };
             let zc = self.oidn_zc.as_ref().unwrap();
             self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
@@ -2450,6 +2584,9 @@ impl Renderer {
             // unchanged for flat surfaces, textures and ordinary edges.
             self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 });
             self.queue.submit([enc.finish()]);
+        }
+        if !use_guides && self.base.cam_pos[3] > 0.0 && self.backdrop[3] < 0.5 {
+            self.smooth_coverage(w, h);
         }
         let use_neural_aux = !use_guides && q_int >= 6;
         if !use_adaptive && !use_guides && !use_neural_aux && self.base.cam_pos[3] > 0.0 {
