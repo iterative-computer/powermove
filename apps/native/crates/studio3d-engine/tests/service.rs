@@ -2663,6 +2663,60 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
     assert_eq!(err, pm_studio::SUPERSEDED);
 }
 
+/// Auto's picture at rest asks for the guided cleanup. Up to 1440p it is Full's
+/// picture; larger ones must not hold input up in Open Image Denoise.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_viewer_at_rest_in_auto_gets_the_picture_of_full_within_a_time_limit() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    use pm_studio::strategy::Path;
+    struct Resting(Source, FinalQuality);
+    impl SceneSource for Resting {
+        fn is_cancellable_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            input.scene.camera.f_stop = 2.;
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(self.1))
+        }
+    }
+    let preset = FinalQuality {
+        sampling: Default::default(),
+        min_samples: 4,
+        max_samples: 16,
+        noise_threshold: 0.1,
+        max_bounces: 4,
+        caustics: false,
+        denoise: true,
+        fast_denoise: false,
+        half_resolution_guides: true,
+        custom: false,
+    };
+    let mut service = StudioService::for_image_comparison();
+    let mut revision = 0;
+    let mut draw = |quality: FinalQuality, denoise, width, height| {
+        revision += 1;
+        let source = Resting(Source::new(), quality);
+        let req = SceneRequest { revision, width, height, ..request() };
+        let tier = Tier::Final { samples: quality.max_samples, salt: 1, denoise };
+        let frame = service.render_bottom_up_combined(&source, req, tier, &["left", "right"]).unwrap();
+        (frame.timings.export_path, frame.samples, pixels(&service, &frame))
+    };
+    let full = draw(preset, Denoise::Oidn, 160, 90);
+    if full.0 != Some(Path::Native) { return; } // no hardware ray tracing
+    assert!(draw(preset, Denoise::Guided, 160, 90) == full);
+    let large = draw(preset, Denoise::Guided, 2720, 1530);
+    assert_ne!(large.0, Some(Path::Native));
+
+    // An authored sample count is no reason to keep the viewer drawing.
+    let custom = FinalQuality { min_samples: 1024, max_samples: 4096, noise_threshold: 0., custom: true, ..preset };
+    let began = std::time::Instant::now();
+    let (_, samples, _) = draw(custom, Denoise::Guided, 160, 90);
+    assert!((32..=1024).contains(&samples), "{samples} samples in {:?}", began.elapsed());
+}
+
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 #[test]
 fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_service() {

@@ -2700,9 +2700,18 @@ impl Renderer {
         //    always surfaced rather than silently packing stale output buffers.
         let zc = self.oidn_zc.as_ref().unwrap();
         if use_neural_aux && !zc.albedo_filter.is_null() && !zc.normal_filter.is_null() {
-            unsafe {
-                oidnExecuteFilterAsync(zc.albedo_filter);
-                oidnExecuteFilterAsync(zc.normal_filter);
+            // Half of the denoiser's time: a picture that can be dropped is
+            // asked about again before the rest.
+            for filter in [zc.albedo_filter, zc.normal_filter] {
+                unsafe {
+                    oidnExecuteFilterAsync(filter);
+                    if cancelled.is_some() {
+                        oidnSyncDevice(zc.device);
+                    }
+                }
+                if cancelled.is_some_and(|c| c()) {
+                    return Err(crate::SUPERSEDED.into());
+                }
             }
         }
         unsafe {
