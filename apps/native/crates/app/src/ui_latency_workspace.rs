@@ -1202,6 +1202,10 @@ impl Frame {
     }
 }
 
+/// Frames without a draw that end a gesture: longer than a scroll takes to
+/// settle (150 ms).
+const QUIET: usize = 24;
+
 /// `inputs` a display frame apart (`None`: a frame without one), then frames
 /// until nothing draws any more. As in the app, a window draws only when the
 /// display asks for a frame, and work for the background executor is left out.
@@ -1230,7 +1234,9 @@ fn framed(
     let mut frames: Vec<Frame> = vec![];
     let mut next = Instant::now();
     let mut quiet = 0;
-    while quiet < 12 || !inputs.is_empty() {
+    while quiet < QUIET || !inputs.is_empty() {
+        // Timers (a scroll's settle) keep the display's time.
+        ws.vcx.executor().advance_clock(VSYNC);
         let mut frame = Frame::default();
         let mut add = |(ms, minstr): (f64, f64), draw: bool| {
             *(if draw { &mut frame.draw_ms } else { &mut frame.tasks_ms }) += ms;
@@ -1277,7 +1283,7 @@ fn framed(
     }
     gpui::watch_background(None);
     ws.vcx.update(|_, cx| cx.set_draws_on_frames(false));
-    frames.truncate(frames.len() - 12);
+    frames.truncate(frames.len() - QUIET);
     frames
 }
 
@@ -1346,6 +1352,26 @@ fn press(at: Point<Pixels>) -> Vec<Option<Box<dyn FnOnce(&mut Workspace)>>> {
     let mut steps = vec![mouse(at, true)];
     steps.extend((0..4).map(|_| None));
     steps.push(mouse(at, false));
+    steps
+}
+
+/// A wheel step a frame, there and back with a rest between: `count` steps of
+/// `by` points each way.
+fn scroll_steps(
+    at: Point<Pixels>,
+    count: usize,
+    by: f32,
+) -> Vec<Option<Box<dyn FnOnce(&mut Workspace)>>> {
+    let mut steps: Vec<Option<Box<dyn FnOnce(&mut Workspace)>>> = vec![];
+    for v in [-by, by] {
+        for _ in 0..count {
+            steps.push(Some(Box::new(move |ws: &mut Workspace| {
+                let d = point(px(0.), px(v));
+                ws.vcx.simulate_event(wheel(at, d, TouchPhase::Moved, false));
+            })));
+        }
+        steps.extend((0..QUIET).map(|_| None));
+    }
     steps
 }
 
@@ -1538,6 +1564,30 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
                 }),
             };
             push(case, ws, playback);
+        }
+        for (id, what, panel) in [
+            ("F4", "Properties", "inspector"),
+            ("F5", "Effect Controls", "layer-effects"),
+            ("F6", "Effects browser", "fxbrowser"),
+            ("F7", "Project panel", "assets"),
+        ] {
+            for (suffix, kind, count, by) in [("", "Scroll", 90, 4.), ("m", "Flick", 24, 60.)] {
+                let id = format!("{id}{suffix}");
+                if !wanted(&id) {
+                    continue;
+                }
+                ws.show_tab(panel);
+                let name = format!("{kind} {what} there and back, worst display frame");
+                let Some(at) = scroll_target(ws, panel, false) else {
+                    let case = Case::new(&id, "workspace", &name);
+                    push(case.skip(format!("no point of {panel} scrolls")), ws, playback);
+                    continue;
+                };
+                pause(ws, playback);
+                ws.published.clear();
+                let case = framed_case(ws, &id, &name, |_, _| scroll_steps(at, count, by));
+                push(case, ws, playback);
+            }
         }
     }
 }
