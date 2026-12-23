@@ -308,23 +308,34 @@ struct HeldFrame {
     key: Vec<u8>,
     layers: Vec<LayerTexture>,
     samples: u32,
+    /// Playing frames of this picture so far, or [`STILL_FRAMES`] when it was
+    /// finished on its own.
+    gathered: u32,
     export_path: Option<Path>,
     preview_camera: Option<ShotCamera>,
 }
 
+/// A playing frame has one path a pixel, and the first ones after a cut or a
+/// pause are blotchy, with stepped edges. When nothing moves, the picture is
+/// held after this many: a hold that began earlier would keep showing that.
+const STILL_FRAMES: u32 = 16;
+
 impl HeldFrame {
+    /// Playing frames already in the history of the picture asked for.
+    fn gathered(&self, tier: Tier, view: &HeldView, key: &[u8]) -> u32 {
+        let same = tier == self.tier && self.view == *view && self.key == key;
+        if same { self.gathered } else { 0 }
+    }
     fn try_reuse(&mut self, ticks: i64, tier: Tier, view: &HeldView, key: &[u8]) -> bool {
         if self.view != *view || self.key != key {
             return false;
         }
+        let finished = self.gathered >= STILL_FRAMES;
         let reuse = match tier {
-            Tier::QualityPlayback => {
-                self.tier == Tier::QualityPlayback || matches!(self.tier, Tier::Final { .. })
-            }
+            Tier::QualityPlayback => finished,
             Tier::QualityLive => {
                 self.last_served_ticks != ticks
-                    && (self.tier == Tier::QualityPlayback
-                        || matches!(self.tier, Tier::Final { .. }))
+                    && (finished || matches!(self.tier, Tier::Final { .. }))
             }
             _ => false,
         };
@@ -342,6 +353,7 @@ enum PrepareOutcome {
 
 struct PreparedScene {
     view: HeldView,
+    gathered: u32,
     preview_shading_cut: bool,
     preview_camera: ShotCamera,
     quality: Option<crate::extract::FinalQuality>,
@@ -890,7 +902,7 @@ impl StudioService {
             }));
         }
         // Release the previous frame before allocating the next output.
-        self.held_frame = None;
+        let gathered = self.held_frame.take().map_or(0, |held| held.gathered(tier, &view, &key));
         let mut reset = self
             .previous
             .as_ref()
@@ -1285,6 +1297,7 @@ impl StudioService {
         };
         Ok(PrepareOutcome::Ready(Box::new(PreparedScene {
             view,
+            gathered,
             preview_shading_cut: preview_shading_cut || coverage_changed || edited_at_playhead,
             preview_camera: camera,
             quality,
@@ -1392,6 +1405,7 @@ impl StudioService {
         let prior_trace_size = self.last_trace_size.take();
         let PreparedScene {
             view,
+            gathered,
             preview_shading_cut,
             preview_camera,
             quality,
@@ -1470,6 +1484,7 @@ impl StudioService {
                         key: key.clone(),
                         layers: layers.clone(),
                         samples: *samples,
+                        gathered: if interactive_preview { 0 } else { STILL_FRAMES },
                         export_path,
                         preview_camera: None,
                     });
@@ -1690,6 +1705,7 @@ impl StudioService {
                             key,
                             layers: layers.clone(),
                             samples: samples_done,
+                            gathered: STILL_FRAMES,
                             export_path: Some(Path::Native),
                             preview_camera: None,
                         });
@@ -2015,6 +2031,13 @@ impl StudioService {
                         key,
                         layers: layers.clone(),
                         samples: samples_done,
+                        // A viewer's quick picture is as rough as the first
+                        // playing frame, and playing goes on from there.
+                        gathered: match tier {
+                            Tier::QualityPlayback => gathered + 1,
+                            _ if interactive_preview => 0,
+                            _ => STILL_FRAMES,
+                        },
                         export_path: Some(Path::Temporal),
                         preview_camera: interactive.then_some(preview_camera),
                     });
@@ -2288,6 +2311,7 @@ impl StudioService {
                 key: key.clone(),
                 layers: layers.clone(),
                 samples: r.samples,
+                gathered: STILL_FRAMES,
                 export_path: timings.export_path,
                 preview_camera: None,
             });
@@ -2768,6 +2792,7 @@ mod tests {
             key: vec![1, 2, 3, 4],
             layers: vec![],
             samples: 2,
+            gathered: STILL_FRAMES,
             export_path: Some(Path::Temporal),
             preview_camera: None,
         };
@@ -2796,9 +2821,18 @@ mod tests {
         assert!(!held.try_reuse(next, Tier::QualityLive, &view, key));
         assert!(held.try_reuse(2 * next, Tier::QualityLive, &view, key));
         assert!(!held.try_reuse(2 * next, Tier::QualityLive, &view, key));
+        // A picture still gathering its frames is not held yet.
+        held.gathered = STILL_FRAMES - 1;
+        assert!(!held.try_reuse(next, playing, &view, key));
+        assert!(!held.try_reuse(3 * next, Tier::QualityLive, &view, key));
+        assert_eq!(held.gathered(playing, &view, key), STILL_FRAMES - 1);
+        assert_eq!(held.gathered(playing, &view, &[1, 2, 3, 5]), 0);
         // A converged Final hold can serve an identical QualityPlayback static interval.
-        let mut final_held = HeldFrame { tier: final_tier, ..held };
+        let mut final_held = HeldFrame { tier: final_tier, gathered: STILL_FRAMES, ..held };
         assert!(final_held.try_reuse(next, playing, &view, key));
+        // Playing never holds a viewer's quick picture.
+        final_held.gathered = 0;
+        assert!(!final_held.try_reuse(next, playing, &view, key));
     }
 
     #[test]
