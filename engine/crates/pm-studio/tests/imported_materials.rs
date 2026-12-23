@@ -385,6 +385,48 @@ fn textured_shadow_coverage_combines_uv_vertex_alpha_and_cutoff_in_order() {
 }
 
 #[test]
+fn a_view_through_many_empty_leaf_cards_reaches_what_is_behind_them() {
+    let mut s = scene();
+    s.materials = vec![Material::dielectric(Vec3::splat(0.5), 1.); 2];
+    s.extra_lights
+        .push(GpuLight::sun(v3(0., 0., 1.), 0.01, Vec3::splat(3000.)));
+    s.objects.push(Object {
+        mesh: plane(-1.),
+        material: 0,
+    });
+    let mut r = Renderer::new(16, 16).expect("GPU");
+    for hardware in [false, true] {
+        r.hardware_rt = hardware;
+        let mut s = s.clone();
+        let mut measure = |s: &Scene| {
+            let mut p = s.prepare();
+            p.materials[1].extra[2] = 0.;
+            r.set_scene(s, &p);
+            r.caustics = false;
+            r.trace(16, 4, true, 64);
+            let still = center(&r)[0];
+            r.trace_instant_neural(4, 3, 64, true);
+            [still, r.radiance()[(8 * 16 + 8) * 4]]
+        };
+        let open = measure(&s);
+        // More cards in a row than there are bounces, as in a treetop.
+        for card in 0..30 {
+            s.objects.push(Object {
+                mesh: plane(-0.9 + card as f32 * 0.05),
+                material: 1,
+            });
+        }
+        let behind = measure(&s);
+        for (open, behind) in open.iter().zip(behind) {
+            assert!(
+                *open > 0.01 && (behind / open - 1.).abs() < 0.05,
+                "{behind} against {open}, hardware={hardware}"
+            );
+        }
+    }
+}
+
+#[test]
 fn imported_volume_obeys_beer_lambert_in_geometry_units() {
     check_imported_volume(false);
 }

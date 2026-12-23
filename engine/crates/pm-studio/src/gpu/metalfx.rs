@@ -1719,6 +1719,93 @@ mod resize_tests {
     }
 
     #[test]
+    fn a_lamp_in_front_of_a_glowing_mesh_blocks_it_in_the_viewer_as_in_a_still() {
+        use crate::math::{Vec3, v3};
+        let Ok(mut r) = Renderer::new(64, 36) else { return };
+        if !r.metalfx_enabled || !r.hardware_rt { return; }
+        let sheet = |y: f32, half: f32, up: f32| crate::mesh::Mesh {
+            positions: vec![v3(-half, y, -half), v3(-half, y, half), v3(half, y, half), v3(half, y, -half)],
+            normals: vec![v3(0., up, 0.); 4],
+            uvs: vec![[0., 0.], [0., 1.], [1., 1.], [1., 0.]],
+            indices: if up > 0. { vec![[0, 1, 2], [0, 2, 3]] } else { vec![[0, 2, 1], [0, 3, 2]] },
+            ..Default::default()
+        };
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.shadow_catcher = false;
+        scene.extra_lights.clear();
+        scene.environment = (Vec3::ZERO, Vec3::ZERO);
+        scene.materials = vec![
+            crate::scene::Material { specular: 0., ..crate::scene::Material::dielectric(Vec3::splat(0.5), 1.) },
+            crate::scene::Material { emission: v3(0., 0., 20.), ..crate::scene::Material::dielectric(Vec3::ZERO, 1.) },
+        ];
+        scene.objects = vec![
+            crate::scene::Object { mesh: sheet(0., 90., 1.), material: 0 },
+            crate::scene::Object { mesh: sheet(40., 10., -1.), material: 1 },
+        ];
+        // A red panel between the floor and the blue glow, facing down.
+        scene.lights = vec![crate::scene::Softbox {
+            center: v3(0., 30., 0.),
+            u: v3(20., 0., 0.),
+            v: v3(0., 0., 20.),
+            radiance: v3(1., 0., 0.),
+        }];
+        scene.camera = crate::scene::Camera::lens(v3(0., 10., 10.), v3(0., 0., 0.), 48., 0.);
+        r.set_scene(&scene, &scene.prepare());
+        let mean = |light: Vec<f32>, n: f32| {
+            let sum = light.chunks_exact(4).fold([0.; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
+            sum.map(|v: f32| v / (64. * 36. * n))
+        };
+        r.trace(64, 1, true, 64);
+        let still = mean(r.linear_beauty(), 1.);
+        r.trace_instant_neural(16, 1, 64, true);
+        let viewer = mean(r.read_f32(&r.accum, 64 * 36 * 16), 16.);
+        assert!(still[0] > 0.05 && still[2] < still[0] * 0.05, "still {still:?}");
+        assert!(viewer[0] > 0.05 && viewer[2] < viewer[0] * 0.05, "viewer {viewer:?}");
+    }
+
+    #[test]
+    fn a_slightly_blurred_edge_covers_what_lies_below() {
+        use crate::math::{Vec3, v3};
+        let (w, h) = (640, 360);
+        let Ok(mut r) = Renderer::new(w, h) else { return };
+        if !r.metalfx_enabled || !r.hardware_rt { return; }
+        let sheet = |x: [f32; 2], y: f32, z: f32| crate::mesh::Mesh {
+            positions: vec![v3(x[0], -y, z), v3(x[1], -y, z), v3(x[1], y, z), v3(x[0], y, z)],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        };
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.extra_lights.clear();
+        scene.environment = (Vec3::splat(1.), Vec3::splat(1.));
+        scene.materials = vec![crate::scene::Material {
+            specular: 0.,
+            ..crate::scene::Material::dielectric(Vec3::splat(0.2), 1.)
+        }];
+        // The wall fills the frame, far out of focus. The slanted sheet runs
+        // from the focus to a little in front of it.
+        let mut slanted = sheet([-40., 0.], 60., 0.);
+        for p in &mut slanted.positions { p.z = (p.y + 60.) * 0.07; }
+        scene.objects = vec![
+            crate::scene::Object { mesh: sheet([-900., 900.], 900., -300.), material: 0 },
+            crate::scene::Object { mesh: slanted, material: 0 },
+        ];
+        scene.camera = crate::scene::Camera::lens(v3(0., 0., 100.), Vec3::ZERO, 35., 0.);
+        scene.camera.f_stop = 2.;
+        r.set_scene(&scene, &scene.prepare());
+        r.set_void(None);
+        r.instant_neural = true;
+        r.trace_instant_neural(4, 1, 64, false);
+        let (pixels, _) = r.finish_metalfx(w * 2, h * 2, false, None).unwrap();
+        // Over other layers, each pixel says how much of them it covers.
+        let least = pixels.chunks_exact(4).map(|p| p[3]).min().unwrap();
+        assert!(least >= 254, "the layers below show through: {least}");
+    }
+
+    #[test]
     fn merged_motion_trace_reuses_only_a_current_photon_grid() {
         let mut r = Renderer::new(96, 54).unwrap();
         let scene = crate::scene::preset("caustics", "blue", 0.).unwrap();

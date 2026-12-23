@@ -3116,6 +3116,73 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
 
 #[cfg(test)]
 #[test]
+fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
+    let (w, h) = (160u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let grain = |x: u32, y: u32| f32::from((x * 7 + y * 13) % 5 < 2);
+    let mut emission = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = emission.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // In focus on the left, out of it on the right.
+            emission[at(x, y) + 3] = if x < 80 { f32::from(x < 16) } else { grain(x, y) };
+            guide[at(x, y) + 3] = if x < 80 { 0. } else { 16. };
+        }
+    }
+    r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&emission));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_coverage(w, h);
+    let out = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+    for y in 14..h - 14 {
+        for x in 0..40 {
+            assert_eq!(out[at(x, y) + 3], emission[at(x, y) + 3], "sharp coverage changed at ({x},{y})");
+        }
+        for x in 104..w - 14 {
+            let cover = out[at(x, y) + 3];
+            assert!((cover - 0.4).abs() < 0.06, "grain left at ({x},{y}): {cover}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn video_without_a_floor_keeps_its_backdrop() {
+    use crate::{oidn::Quality, scene};
+    let (w, h) = (128u32, 72u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    let mut scene = scene::preset("hero", "blue", 0.).unwrap();
+    scene.shadow_catcher = false;
+    for f_stop in [0., 2.8] {
+        scene.camera.f_stop = f_stop;
+        r.set_scene(&scene, &scene.prepare());
+        r.set_void(Some([0.9, 0.8, 0.7]));
+        r.caustics_enabled = false;
+        r.instant_cycles = true;
+        let (pixels, _) = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
+        assert_eq!(r.last_trace_mode, 3);
+        for x in [1, w - 2] {
+            let corner = &pixels[((w + x) * 4) as usize..][..4];
+            for (got, want) in corner.iter().zip([230u8, 204, 179, 255]) {
+                assert!(got.abs_diff(want) <= 2, "f/{f_stop}: {corner:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
     use crate::{oidn::{Backend, Quality}, scene};
     let (w, h) = (128, 72);
