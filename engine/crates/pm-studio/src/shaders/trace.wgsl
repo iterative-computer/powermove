@@ -259,6 +259,8 @@ var<private> exposure_moment: u32 = 0u;
 var<private> exposure_moments: u32 = 1u;
 fn sequence_index() -> u32 { return cur_sample_idx * exposure_moments + exposure_moment; }
 var<private> sample_material: u32;
+// The instance and material this path sees directly, plus one; 0: nothing.
+var<private> seen_surface: vec2u;
 var<private> sample_albedo:vec3f=vec3f(0.);
 var<private> sample_normal:vec3f=vec3f(0.);
 var<private> glass_guide_pending:bool=false;
@@ -4919,6 +4921,7 @@ fn path_core(px: vec2f)->Sample {
   }
   var gi_open = false;
   sample_albedo=vec3f(0.);
+  seen_surface=vec2u(0u);
   sample_normal=vec3f(0.);
   glass_guide_pending=false;
   primary_unshadowed=0.;
@@ -5334,6 +5337,7 @@ fn path_core(px: vec2f)->Sample {
     }
     if (primary) {
       glow_see(h);
+      seen_surface = vec2u(u32(h.inst), u32(tris[u32(h.tri)].uv2m.z)) + 1u;
       if (spec_on(67108864u) && m.extra.z < 0.999) { glow_see_through(m.extra.z < 0.5); }
       s.object=hit_object(h)+1u;s.normal=n;
       let product_instant = (u32(P.ambient.w) & (1u << 23u)) != 0u;
@@ -6087,6 +6091,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var footprint = vec4f(0.);
   var footprint_light = 0.;
   var first_material = 0u;
+  var first_seen = vec2u(0u);
+  var outline = false;
   var first_sample = 0u;
   if (mode() == 0u && P.counts.z == 0u) { first_sample = u32(accum[idx].w); }
   // Go on where the steps before stopped: the same points on the lens again
@@ -6246,6 +6252,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       if (refine > 0u) { total_samples = select(refine, max(16u, refine), opaque_native); }
       albedo_sum += sample_albedo;
       normal_sum += sample_normal;
+      if (i == 0u) { first_seen = seen_surface; }
+      outline = outline || any(seen_surface != first_seen);
     }
     specular_pixel=max(specular_pixel,specular_observation);
     if (watches_caustics()) { caustic_sum += dot(caustic_light, vec3f(0.2126, 0.7152, 0.0722)); }
@@ -6392,7 +6400,13 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         blur_radius_pixels(nd.w) * max(1., P.iris.w), blur_n > 0.0 && object != 0u && nd.w > 0.);
     // The albedo guide's spare channel carries the nearest first-hit
     // distance for export history (oidn-temporal.wgsl). OIDN reads RGB only.
-    let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), select(-1.0, nd.w, object != 0u));
+    // Its lowest bit marks a pixel shared by two surfaces of which one glows,
+    // in any moment so far, for steady_glow() in oidn-pack.wgsl. Edges in
+    // perfect focus need no help: rays spread evenly over a pixel, not a lens.
+    var marked = bitcast<u32>(select(-1.0, nd.w, object != 0u)) & ~1u;
+    if (outline && mean_blur_px > 0.1 && any(em > vec3f(0.))) { marked |= 1u; }
+    if (prev_steps > 0.) { marked |= bitcast<u32>(bgsum[idx].w) & 1u; }
+    let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bitcast<f32>(marked));
     let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
     if (shutter.doubt) {
       // How far this pixel may still be from its answer, as the eye sees it.

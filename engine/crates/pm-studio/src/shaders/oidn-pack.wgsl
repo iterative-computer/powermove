@@ -7,6 +7,9 @@ struct Pack {
   // w: 0 for nothing behind the scene, 1 where the film already holds the
   // backdrop, 2 where it is still to be put behind what the scene covers.
   backdrop: vec4f,
+  // Rays through each pixel where light seen directly has been evened out
+  // (`steady_glow`), else 0.
+  glow_rays: f32,
 }
 @group(0) @binding(0) var<uniform> Q: Pack;
 @group(0) @binding(1) var<storage, read> denoised: array<vec4f>;
@@ -15,7 +18,8 @@ struct Pack {
 @group(0) @binding(4) var frame_image: texture_storage_2d<rgba8unorm, write>;
 
 // After OIDN has consumed the albedo guide, its plane holds the two pairs
-// of horizontal (received, unoccluded) irradiance sums for one dispatch.
+// of horizontal (received, unoccluded) irradiance sums for one dispatch, or
+// the light seen directly beside the first-hit distance.
 @group(0) @binding(5) var<storage, read_write> horizontal: array<vec4f>;
 
 fn neutral(c0: vec3f) -> vec3f {
@@ -42,11 +46,90 @@ fn filtered(xy: vec2i, idx: u32) -> vec3f {
   return max(denoised[select(idx, k, same)].xyz, vec3f(0.));
 }
 
+fn direct(k: u32) -> vec3f {
+  if (Q.glow_rays > 0.) { return horizontal[k].xyz; }
+  return emission_cov[k].xyz;
+}
+
+// Light seen directly skips the denoiser to stay crisp, so the edge of
+// something that glows is as even as the few rays that drew it: a dotted line.
+// Average each pixel with those around it whose own surroundings look the
+// same but for that noise, which are the ones further along the edge. The
+// tracer marks where two surfaces share a pixel: a picture on a lit screen is
+// one surface, and all of its detail is meant to be there.
+const GLOW_REACH = 3;
+const GLOW_SPAN = 2 * GLOW_REACH + 3;
+var<private> glow_around: array<f32, 81>;
+
+// The mean and the noise of the 3x3 pixels around one of the window's.
+fn glow_noise(at: i32, low: f32, range: f32) -> f32 {
+  var sum = 0.;
+  for (var j = 0; j < 9; j++) { sum += glow_around[at + (j / 3 - 1) * GLOW_SPAN + j % 3 - 1]; }
+  let share = clamp((sum / 9. - low) / range, 0., 1.);
+  return share * (1. - share) / Q.glow_rays * range * range;
+}
+
+@compute @workgroup_size(8, 8)
+fn steady_glow(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let idx = g.y * Q.dims.x + g.x;
+  let own = emission_cov[idx].xyz;
+  let far = vec2i(Q.dims.xy) - 1;
+  var outline = false;
+  for (var j = 0; j < 9; j++) {
+    let p = clamp(vec2i(g.xy) + vec2i(j % 3, j / 3) - 1, vec2i(0), far);
+    outline = outline || (bitcast<u32>(horizontal[u32(p.y) * Q.dims.x + u32(p.x)].w) & 1u) != 0u;
+  }
+  if (!outline) {
+    horizontal[idx] = vec4f(own, horizontal[idx].w);
+    return;
+  }
+  var low = 1e30;
+  var high = 0.;
+  for (var j = 0; j < 25; j++) {
+    let p = clamp(vec2i(g.xy) + vec2i(j % 5, j / 5) - 2, vec2i(0), far);
+    let l = dot(emission_cov[u32(p.y) * Q.dims.x + u32(p.x)].xyz, vec3f(.2126, .7152, .0722));
+    low = min(low, l);
+    high = max(high, l);
+  }
+  let range = high - low;
+  let amount = smoothstep(.02, .1, range / (high + .18));
+  if (!(amount > 0.)) {
+    horizontal[idx] = vec4f(own, horizontal[idx].w);
+    return;
+  }
+  for (var j = 0; j < GLOW_SPAN * GLOW_SPAN; j++) {
+    let p = clamp(vec2i(g.xy) + vec2i(j % GLOW_SPAN, j / GLOW_SPAN) - GLOW_REACH - 1, vec2i(0), far);
+    glow_around[j] = dot(emission_cov[u32(p.y) * Q.dims.x + u32(p.x)].xyz, vec3f(.2126, .7152, .0722));
+  }
+  let middle = GLOW_SPAN * GLOW_SPAN / 2;
+  let noise = glow_noise(middle, low, range);
+  var sum = vec3f(0.);
+  var total = 0.;
+  for (var y = -GLOW_REACH; y <= GLOW_REACH; y++) {
+    for (var x = -GLOW_REACH; x <= GLOW_REACH; x++) {
+      let there = middle + y * GLOW_SPAN + x;
+      var apart = 0.;
+      for (var j = 0; j < 9; j++) {
+        let step = (j / 3 - 1) * GLOW_SPAN + j % 3 - 1;
+        let d = glow_around[there + step] - glow_around[middle + step];
+        apart += d * d / 9.;
+      }
+      let both = noise + glow_noise(there, low, range);
+      let weight = exp(-max(apart - both, 0.) / (.5 * both + 1e-9));
+      let p = clamp(vec2i(g.xy) + vec2i(x, y), vec2i(0), far);
+      sum += weight * emission_cov[u32(p.y) * Q.dims.x + u32(p.x)].xyz;
+      total += weight;
+    }
+  }
+  horizontal[idx] = vec4f(mix(own, sum / total, amount), horizontal[idx].w);
+}
+
 // Complete the film footprint in linear light. The native subpixel rays
 // already integrate the centre pixel. Only exchange energy between opaque
 // neighbours, keeping coverage and premultiplied silhouettes intact.
 fn film_color(xy: vec2i, idx: u32) -> vec3f {
-  let center = filtered(xy, idx) + emission_cov[idx].xyz;
+  let center = filtered(xy, idx) + direct(idx);
   // Limit residual lens noise to the out-of-focus part of a surface.
   // A symmetric exchange preserves linear energy and cannot carry light
   // across a focused boundary, even on a tiny printed legend.
@@ -61,7 +144,7 @@ fn film_color(xy: vec2i, idx: u32) -> vec3f {
     let k = u32(p.y) * Q.dims.x + u32(p.x);
     let neighbour = emission_cov[k];
     if (neighbour.w == 1.0) {
-      let value = filtered(p, k) + neighbour.xyz;
+      let value = filtered(p, k) + direct(k);
       var amount = weight;
       if (Q.film_mode == 2u) {
         amount = min(weight, 0.075 * emission_cov[plane + k].z);
