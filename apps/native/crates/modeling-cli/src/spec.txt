@@ -1,13 +1,13 @@
 .pmm: one solid per line, y up, shapes centred on the origin. First line `u cm` sets units (m), `seg 48` roundness (32)
 SHAPES B(w,h,d) C(r,h) K(rbottom,rtop,h) S(r) T(R,r) R(router,rinner,h) CAP(r,h) RB(w,h,d,round)
- L(outline r,y) lathe, P(outline,h,holes) plate, LO([y,outline; y,outline]) loft, SW(outline,path) sweep, W(path,r) tube, r may be [r0,r1..]
+ L(outline r,y) lathe, solid to the axis unless the outline ends where it starts, P(outline,h,holes) plate, LO([y,outline; y,outline]) loft, SW(outline,path) sweep, W(path,r) tube, r may be [r0,r1..]
  G(teeth,module,h,bore) gear, TH(r,pitch,len) thread. One more number sets segments: C(r,h,64)
  Cx(1,9) lies along x; also z. Length 0 in a cut goes right through: -C(2,0)
 OUTLINES [x,y,x,y..] circ(r) rect(w,h) RR(w,h,r) slot(len,r) SE(w,h) F(outline,r) rounds corners, SP(points) curve, PO([r,deg..])
 HOLES hole(x,y,r)+slot(x,y,len,r)+HG(nx,ny,dx,dy,r)+HR(n,ring,r); y here is -z
 PATHS [x,y,z,..] or SP([..])
 COMBINE A+B-C&D, left to right
-PLACE @x,y,z (@5 is y, @3,,2 skips y) ~ stands on y=0, ~5 on y=5, rx(deg) ry rz scale(s) rep(n,dx,dy,dz) grid(nx,nz,dx,dz) rad(n,r) round y, rad(n,r,x) round x, mir(xz) keeps the original too, on(part)
+PLACE @x,y,z (@5 is y, @3,,2 skips y) ~ stands on y=0, ~5 on y=5, rx(deg) ry rz scale(s) rep(n,dx,dy,dz) grid(nx,nz,dx,dz) centred, rad(n,r) round y, rad(n,r,x) round x, mir(xz) keeps the original too, on(part)
 EDIT bev(edges,r,seg) edges: all top bot rim vertical; shell(t,1) hollow, open top; sub(n) smooth; inset(top,in,depth)
 Both act on the shape before them. For a whole combination: (A-B)@5
 LOOK :steel, or M red paint #c33 r.4 m0 tr.9 then :red. Presets steel aluminum chrome brass gold copper wood plastic rubber ceramic glass paint fabric leather concrete marble clay

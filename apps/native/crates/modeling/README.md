@@ -1,4 +1,22 @@
-# Rendering a model in Studio
+# Modelling from a script
+
+`pm-forge` turns a short `.pmm` script into a checked, watertight model. `pm-forge spec` prints the whole language on one page.
+
+```sh
+cargo build --release --locked -p pm-modeling-cli
+pm-forge build bracket.pmm -o bracket.glb --parts   # size, volume and holes of every part
+pm-forge build bracket.pmm -o bracket.stl           # or .obj
+pm-forge build *.pmm -o out/                        # several models in one run
+pm-forge build bracket.pmm --preview bracket.png    # four quick views
+```
+
+- A build only succeeds when every part is closed and does not cross itself. Errors give the line, the column and the text they are about.
+- Likely mistakes, such as a cut that misses the body, are warnings on stderr. The model is still written.
+- `bev` and `shell` work on cut and joined bodies as well as on single shapes. A bevel has to be narrower than the edges next to it, and a wall thinner than the smallest feature.
+- GLB files use `EXT_meshopt_compression`. Add `--raw-glb` for readers without it.
+- `--json` prints the report in a fixed form for programs.
+
+## Rendering a model in Studio
 
 Build from the native workspace with `cargo build --release --locked -p pm-modeling --features oidn`. Use the Studio OIDN runtime for denoised PNGs.
 
@@ -16,4 +34,4 @@ target/release/pm-studio-render product.pmm -o orbit.png --preview --warm --orbi
 - Default studio lighting puts the bright rim to the side of the camera. Try `--lighting catalog` for highly reflective products. `--lighting hero` restores the original wide rear strip.
 - The modeling presets for steel, ceramic, porcelain and crema affect both Studio and GLB output. Specify material parameters in the model for exact repeatability. Circular holes default to 32 sides for small patterns. Dense patterns reduce that count to control mesh size. Set the segment count explicitly to preserve existing topology, for example `HG(13,7,10,10,2,12)`.
 
-The standalone `pm-forge --preview` option produces a mesh inspection image. Use `pm-studio-render` to judge lighting, materials and contact shadows.
+The `pm-forge --preview` option produces a mesh inspection image. Use `pm-studio-render` to judge lighting, materials and contact shadows.

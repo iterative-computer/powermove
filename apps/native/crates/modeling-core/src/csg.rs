@@ -286,36 +286,51 @@ fn meet(a: &[f32; 6], b: &[f32; 6]) -> bool {
 
 impl Tree {
     fn new(boxes: &[[f32; 6]]) -> Self {
-        let mut t = Self { order: (0..boxes.len() as u32).collect(), nodes: vec![([0.0; 6], 0, 0)] };
-        let mut stack = vec![(0usize, 0usize, boxes.len())];
-        while let Some((node, a, b)) = stack.pop() {
-            let mut bb = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-            for &i in &t.order[a..b] {
-                let x = &boxes[i as usize];
-                for k in 0..3 {
-                    bb[k] = bb[k].min(x[k]);
-                    bb[k + 3] = bb[k + 3].max(x[k + 3]);
-                }
+        // Neighbours in space become neighbours in the list: the bits of the
+        // three coordinates, one after the other, are the key to sort by.
+        let all = union_box(boxes);
+        let scale = |k: usize| if all[k + 3] > all[k] { 511.5 / (all[k + 3] - all[k]) } else { 0.0 };
+        let scale = [scale(0), scale(1), scale(2)];
+        let spread = |v: f32| {
+            let mut v = v as u32 & 0x3ff;
+            v = (v | v << 16) & 0x030000ff;
+            v = (v | v << 8) & 0x0300f00f;
+            v = (v | v << 4) & 0x030c30c3;
+            (v | v << 2) & 0x09249249
+        };
+        let mut keys: Vec<u64> = boxes
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let c = |k: usize| spread((x[k] - all[k] + (x[k + 3] - all[k])) * scale[k]);
+                ((c(0) | c(1) << 1 | c(2) << 2) as u64) << 32 | i as u64
+            })
+            .collect();
+        keys.sort_unstable();
+        let order: Vec<u32> = keys.iter().map(|&k| k as u32).collect();
+        // Halve the list down to small groups, then grow the boxes back up.
+        let mut nodes = Vec::with_capacity(boxes.len());
+        nodes.push(([0.0; 6], 0, boxes.len() as u32));
+        let mut n = 0;
+        while n < nodes.len() {
+            let (_, a, count) = nodes[n];
+            if count > 4 {
+                nodes[n].1 = nodes.len() as u32;
+                nodes[n].2 = 0;
+                nodes.push(([0.0; 6], a, count / 2));
+                nodes.push(([0.0; 6], a + count / 2, count - count / 2));
             }
-            if b - a <= 4 {
-                t.nodes[node] = (bb, a as u32, (b - a) as u32);
-                continue;
-            }
-            let ext = [bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]];
-            let k = if ext[0] >= ext[1] && ext[0] >= ext[2] { 0 } else if ext[1] >= ext[2] { 1 } else { 2 };
-            let mid = (a + b) / 2;
-            t.order[a..b].select_nth_unstable_by(mid - a, |&x, &y| {
-                let (x, y) = (&boxes[x as usize], &boxes[y as usize]);
-                (x[k] + x[k + 3]).total_cmp(&(y[k] + y[k + 3]))
-            });
-            let child = t.nodes.len();
-            t.nodes[node] = (bb, child as u32, 0);
-            t.nodes.push(([0.0; 6], 0, 0));
-            t.nodes.push(([0.0; 6], 0, 0));
-            stack.push((child, a, mid));
-            stack.push((child + 1, mid, b));
+            n += 1;
         }
-        t
+        for n in (0..nodes.len()).rev() {
+            let (_, first, count) = nodes[n];
+            nodes[n].0 = if count == 0 {
+                union_box(&[nodes[first as usize].0, nodes[first as usize + 1].0])
+            } else {
+                join(order[first as usize..(first + count) as usize].iter().map(|&i| &boxes[i as usize]))
+            };
+        }
+        Self { order, nodes }
     }
     #[inline]
     fn query(&self, boxes: &[[f32; 6]], q: &[f32; 6], mut hit: impl FnMut(u32)) {
@@ -994,11 +1009,15 @@ fn face_box(p: &[V3], ring: &[u32]) -> [f32; 6] {
     box32(&bb, 0.0)
 }
 fn union_box(b: &[[f32; 6]]) -> [f32; 6] {
+    join(b.iter())
+}
+#[inline(always)]
+fn join<'a>(b: impl Iterator<Item = &'a [f32; 6]>) -> [f32; 6] {
     let mut o = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
     for x in b {
         for k in 0..3 {
-            o[k] = o[k].min(x[k]);
-            o[k + 3] = o[k + 3].max(x[k + 3]);
+            o[k] = if x[k] < o[k] { x[k] } else { o[k] };
+            o[k + 3] = if x[k + 3] > o[k + 3] { x[k + 3] } else { o[k + 3] };
         }
     }
     o
