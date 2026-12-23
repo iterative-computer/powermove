@@ -2997,8 +2997,13 @@ fn an_export_carries_nothing_across_a_cut() {
     // Devices without the native denoiser render the moments apart.
     if blurred(&mut through, around(CUT - FRAME_30)).is_none() { return }
     // The frame on the cut opens its shutter before it.
-    let within = [CUT + part, CUT + part, CUT + part, CUT + 3 * part];
+    let within = [CUT, CUT, CUT + part, CUT + 3 * part];
     assert!(blurred(&mut through, around(CUT)) == blurred(&mut from_cut, within), "the blur crosses the cut");
+    // A cut between two frames of the export belongs to the later one.
+    let [mut through, mut alone] = [(); 2].map(|()| StudioService::for_image_comparison());
+    let own = CUT - part / 2;
+    let within = [own - 3 * part, own - part, own, own];
+    assert!(blurred(&mut through, around(own)) == blurred(&mut alone, within), "the frame shows the shot to come");
 }
 
 /// A scaler made ahead for motion, or for a size that never comes, draws the

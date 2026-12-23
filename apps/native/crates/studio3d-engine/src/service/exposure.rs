@@ -34,13 +34,16 @@ impl StudioService {
             return Ok(None);
         }
         // The moments lie evenly about the frame's own time. Those past a cut
-        // show the frame's shot where it is nearest to that time.
+        // show the frame as it is then. Half a tick lost there is on the far
+        // side of a cut at that very time, so it rounds up.
         let middle = &requests[requests.len() / 2];
+        let around = middle.ticks + requests[(requests.len() - 1) / 2].ticks;
+        let own = SceneRequest { ticks: (around + 1).div_euclid(2), ..middle.clone() };
         let mut requests: Vec<_> = requests.iter().collect();
-        if [requests[0], requests[requests.len() - 1]].iter().any(|end| !source.same_shot(end, middle)) {
+        if [requests[0], requests[requests.len() - 1]].iter().any(|end| !source.same_shot(end, &own)) {
             for request in &mut requests {
-                if !source.same_shot(request, middle) {
-                    *request = middle;
+                if !source.same_shot(request, &own) {
+                    *request = &own;
                 }
             }
         }
