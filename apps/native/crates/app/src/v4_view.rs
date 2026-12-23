@@ -510,6 +510,9 @@ struct Follow {
 /// How far from the end still counts as at the end (the original panel's
 /// jump threshold).
 const FOLLOW_SLACK: f32 = 48.;
+/// How far past its edges a list whose rows are all built records them while
+/// it is scrolled, in its own heights: all of an ordinary Properties page.
+const WHOLE_REACH: f32 = 8.;
 /// A publication compiled off the main thread, waiting to install.
 struct Compiled {
     ticket: u64,
@@ -2894,6 +2897,15 @@ impl SurfaceView {
     pub fn test_scroll_offset(&self, id: Id) -> Option<Point<Pixels>> {
         self.scrolls.get(&id).map(|scroll| scroll.offset())
     }
+    /// How far each vertical scroller goes.
+    #[cfg(test)]
+    pub(crate) fn test_scroll_ranges(&self) -> BTreeMap<Id, f32> {
+        self.scrolls
+            .iter()
+            .filter(|(id, _)| self.prepared.node(**id).is_some_and(|n| n.scroll_y))
+            .map(|(id, scroll)| (*id, f32::from(scroll.max_offset().y)))
+            .collect()
+    }
     #[cfg(test)]
     pub(crate) fn test_scroll_state(&self, id: Id) -> Option<(Point<Pixels>, Bounds<Pixels>, Point<Pixels>)> {
         self.scrolls.get(&id).map(|s| (s.offset(), s.bounds(), s.max_offset()))
@@ -5063,7 +5075,7 @@ impl SurfaceView {
             if !self.hover_shown(*child) {
                 continue;
             }
-            if let Some(stand_in) = self.cull.stand_in(*child) {
+            if let Some(stand_in) = self.stand_in(*child) {
                 children.push(stand_in);
                 continue;
             }
@@ -5240,15 +5252,9 @@ impl SurfaceView {
             if shown { 1. } else { 0. },
             spring,
         );
-        let points = |l: Option<Length>| match l {
-            Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(p)))) => {
-                f32::from(p)
-            }
-            _ => 0.,
-        };
         let (width, margin) = pm_shell::pill::reveal(
-            points(node.style.size.width),
-            points(node.style.margin.left),
+            cull::points(node.style.size.width),
+            cull::points(node.style.margin.left),
             amount,
         );
         element
@@ -5291,9 +5297,7 @@ impl SurfaceView {
             .as_ref()
             .map(|s| s.to_string())
     }
-    /// How far the panel's own scrollers have moved, all summed (tests: a
-    /// scroll case proves it moved something).
-    #[cfg(test)]
+    /// How far the panel's own scrollers have moved, all summed.
     pub(crate) fn scroll_offsets(&self) -> f32 {
         self.scrolls
             .values()
@@ -5753,7 +5757,16 @@ impl SurfaceView {
                 && !self.prepared.native_subtrees.contains(&id)
                 && !(fits && self.culls_in(id))
             {
-                element = element.scroll_layer();
+                // Every row is built already (no row left out, none a virtual
+                // list places by its offset): all of them are recorded as the
+                // scroll begins, so no step past them draws the panel again.
+                let whole = !self.culls()
+                    && !self.prepared.nodes.values().any(|n| n.virtual_window.is_some());
+                element = if whole {
+                    element.scroll_layer_reach(WHOLE_REACH)
+                } else {
+                    element.scroll_layer()
+                };
             }
             if follows || starts {
                 // A new token or anchor changes where the scroll area starts.

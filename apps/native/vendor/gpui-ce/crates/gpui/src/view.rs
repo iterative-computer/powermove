@@ -352,7 +352,7 @@ pub struct ViewElement<V: View> {
     cached_style: Option<StyleRefinement>,
     /// Powermove P-MOVED-VIEW: how far past its clip the view has drawn what
     /// its parent may move into it.
-    moves: Option<Rc<dyn Fn(&App) -> Pixels>>,
+    moves: Option<Rc<dyn Fn(&App) -> Option<Pixels>>>,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
 }
@@ -390,8 +390,9 @@ impl<V: View> ViewElement<V> {
     /// panel in a scrolling column) replays its last drawing at the new place
     /// instead of drawing again there. It draws nothing outside its bounds,
     /// and `reach` answers, after it rendered, how far above and below its
-    /// clip its content is all there.
-    pub fn moves(mut self, reach: impl Fn(&App) -> Pixels + 'static) -> Self {
+    /// clip its content is all there: `None` where a scroller inside records
+    /// its rows itself on this drawing, which two recordings cannot share.
+    pub fn moves(mut self, reach: impl Fn(&App) -> Option<Pixels> + 'static) -> Self {
         self.moves = Some(Rc::new(reach));
         self
     }
@@ -646,8 +647,9 @@ impl<V: View> Element for ViewElement<V> {
                             });
                             element.layout_as_root(bounds.size.into(), window, cx);
                             let layer = self.moves.as_ref().filter(|_| records).and_then(|reach| {
+                                let reach = reach(cx)?;
                                 *place.borrow_mut() = bounds.origin;
-                                window.begin_view_layer(&place, reach(cx), moved)
+                                window.begin_view_layer(&place, reach, moved)
                             });
                             element.prepaint_at(bounds.origin, window, cx);
                             if let Some(key) = layer {

@@ -444,6 +444,18 @@ impl StudioService {
         Some(pm_render::scene3d::provider::FocusGrid { width, height, points })
     }
 
+    /// See [`pm_render::scene3d::provider::Backend::expect_motion`].
+    pub fn expect_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if let (Some(renderer), Some(scene)) = (&mut self.renderer, &self.geometry_identity) {
+            let dense = scene.extracted.triangle_count >= DENSE_TRIANGLES;
+            let traced = interactive_size(width, height, dense, true);
+            return renderer.expect_scaler(traced, (width, height), moving);
+        }
+        let _ = (width, height, moving);
+        true
+    }
+
     /// Top-left normalized composition coordinates, pinhole camera, world-space
     /// point/normal. Synchronizes the immutable scene without tracing a frame.
     pub fn pick_surface(&mut self, source: &dyn SceneSource, request: SceneRequest, tier: Tier, x:f32, y:f32) -> Result<Option<SurfaceHit>, String> {
@@ -1722,7 +1734,22 @@ impl StudioService {
             };
             let salt = salt.wrapping_add(salt_offset());
             let reset_history = !consecutive;
-            let (instant_spp, warmup_passes) = if consecutive || live {
+            // Auto changed the size of a playing scene. Its history is for the
+            // other size, and one path a pixel without any shows as a flash of
+            // grain: this frame gathers its own.
+            let resized = tier == Tier::QualityPlayback
+                && self.previous_tier == Some(tier)
+                && !preview_shading_cut
+                && self.previous.as_ref().is_some_and(|(prev, _)| {
+                    (prev.width, prev.height) != (request.width, request.height)
+                        && prev.composition == request.composition
+                        && prev.revision == request.revision
+                        && prev.ticks.abs_diff(request.ticks)
+                            <= (pm_protocol::common::TICKS_PER_SECOND / 8) as u64
+                });
+            let (instant_spp, warmup_passes) = if resized {
+                (features.temporal_samples(q.fast_denoise), 4u32)
+            } else if consecutive || live {
                 (features.temporal_samples(q.fast_denoise), 1u32)
             } else if preview_final {
                 // Paused viewport previews stay crisp while keeping each GPU

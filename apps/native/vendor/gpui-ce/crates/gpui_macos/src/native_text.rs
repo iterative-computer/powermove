@@ -129,9 +129,8 @@ struct State {
     key: RefCell<Option<Retained<NSEvent>>>,
     original: RefCell<String>,
     last_font: RefCell<Option<(String, u64)>>,
-    /// A composer's own undo (PM-749): its typing undo names ranges of the
-    /// text typed, so a text the host sets (the field emptied after a send)
-    /// clears it. ⌘Z then never reaches text the field no longer holds.
+    /// Each owned NSTextView has its own typing history. Window history can
+    /// outlive a transient editor and retain actions targeting a dead view.
     undo: Option<Retained<NSUndoManager>>,
     events: RefCell<Vec<TextEvent>>,
     wake: RefCell<Option<Rc<dyn Fn()>>>,
@@ -186,8 +185,7 @@ impl State {
     }
 }
 impl State {
-    /// A text set from outside: a composer's typing undo goes with the text
-    /// it named (PM-749).
+    /// Typing actions refer to ranges in the old text (PM-749).
     fn forget_typing(&self) {
         if let Some(undo) = &self.undo {
             undo.removeAllActions();
@@ -376,14 +374,6 @@ define_class!(
             });
             if !claimed { unsafe { let _: () = msg_send![super(self), paste: sender]; } }
         }
-        /// Its own undo, never the window's (`State::undo`).
-        #[unsafe(method(undoManager))]
-        fn undo_manager(&self) -> *mut NSUndoManager {
-            match self.ivars().borrow().upgrade().and_then(|s| s.undo.clone()) {
-                Some(undo) => Retained::autorelease_return(undo),
-                None => unsafe { msg_send![super(self), undoManager] },
-            }
-        }
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
             if self.wanted() {
@@ -499,7 +489,15 @@ define_class!(
     unsafe impl NSControlTextEditingDelegate for TextDelegate {}
     unsafe impl NSTextDelegate for TextDelegate {}
     unsafe impl NSTextFieldDelegate for TextDelegate {}
-    unsafe impl NSTextViewDelegate for TextDelegate {}
+    unsafe impl NSTextViewDelegate for TextDelegate {
+        // NSWindow consults the text view delegate for menu Undo/Redo.
+        // Overriding undoManager on the view alone leaves those actions
+        // pointing at the window's history while typing uses the view's.
+        #[unsafe(method_id(undoManagerForTextView:))]
+        fn undo_manager_for_text_view(&self, _: &NSTextView) -> Option<Retained<NSUndoManager>> {
+            self.ivars().undo.clone()
+        }
+    }
     impl TextDelegate {
         #[unsafe(method(textView:candidatesForSelectedRange:))]
         fn candidates_for_range(&self, _: &NSTextView, _: NSRange) -> *mut NSArray {
@@ -1021,6 +1019,7 @@ impl NativeTextSlot {
             wrapper.addSubview(editor.view());
             None
         };
+        let undo = matches!(editor, Editor::Multiline(_)).then(|| NSUndoManager::new(mtm));
         let state = Rc::new(State {
             kind,
             editor,
@@ -1036,7 +1035,7 @@ impl NativeTextSlot {
             key: RefCell::new(None),
             original: RefCell::new(initial.into()),
             last_font: RefCell::new(None),
-            undo: (kind == TextKind::Composer).then(|| NSUndoManager::new(mtm)),
+            undo,
             events: RefCell::new(Vec::new()),
             wake: RefCell::new(None),
             paste: RefCell::new(None),
@@ -1447,6 +1446,7 @@ impl Drop for NativeTextSlot {
                 w.makeFirstResponder(Some(&self.state.gpui));
             }
         }
+        self.state.forget_typing();
         crate::hierarchy::remove(&self.state.wrapper);
         if let Some((host, _)) = &self.state.caret {
             crate::hierarchy::remove(host);

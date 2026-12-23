@@ -836,10 +836,19 @@ impl RealmEvents for Arc<Events> {
         let _ = self.inbox.send(Input::Enabled(id.to_owned(), enabled));
     }
     fn contributions(&self, mut value: Value) {
-        drop(self.kernel.state_transaction(StateTransaction {
+        let registered = self.kernel.state_transaction(StateTransaction {
             expected_revision: None,
             ops: registrations(&value, self.writer, &self.project),
-        }));
+        });
+        // Whoever waits for "settled" may look an effect up in the kernel
+        // next, so the kernel has this list, and every earlier one, by then.
+        // It never waits for an extension; once it has stopped it answers
+        // `None` at once.
+        if value["settled"] != false
+            && let Some(Err(error)) = registered.wait()
+        {
+            eprintln!("extension registrations refused: {error}");
+        }
         merge_store(&mut value, &self.shared.store.lock().unwrap());
         self.shared
             .update(|p| p.contributions = Some(Arc::new(value)));
@@ -4508,6 +4517,96 @@ mod tests {
             publication.contributions.unwrap()["effects"][0]["label"],
             "After"
         );
+    }
+    /// "Settled" comes after the kernel has the effects, however much other
+    /// work it has queued.
+    #[test]
+    fn a_settled_reload_is_in_the_kernel_while_it_is_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let source = |label: &str| {
+            format!(
+                "export default function(api){{api.effects.register({{id:'busy.fx',label:'{label}',group:'Test',params:[],frag:'o=src(v_uv);'}})}}"
+            )
+        };
+        extension(
+            &root.path().join("extensions"),
+            "busy",
+            &[("index.ts", &source("Tint 0"))],
+        );
+        let fixture = Fixture::start(root);
+        let doc = fixture.kernel.published("window").unwrap().snapshot.doc_id;
+        let settle = || settle_document(doc, Duration::from_secs(20), &|| false).unwrap();
+        settle();
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            // Always a few hundred calls ahead of the extension's own. The
+            // deadline ends it when the checks below fail first.
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut queued = VecDeque::new();
+                while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    queued.push_back(fixture.kernel.state_transaction(StateTransaction {
+                        expected_revision: None,
+                        ops: vec![],
+                    }));
+                    if queued.len() > 400 {
+                        queued.pop_front().unwrap().wait();
+                    }
+                }
+            });
+            let labels: Vec<_> = (1..=4)
+                .map(|round| {
+                    let label = format!("Tint {round}");
+                    let file = fixture._root.path().join("extensions/busy/index.ts");
+                    fs::write(file, source(&label)).unwrap();
+                    fixture.host.inbox.send(Input::Rescan).unwrap();
+                    assert!(settle().unwrap().settled);
+                    let state = fixture.kernel.state();
+                    let known = state.provider("effects", "busy.fx").and_then(|entry| {
+                        Some(entry.definition.get("label")?.as_str()?.to_owned())
+                    });
+                    (label, known)
+                })
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            for (label, known) in labels {
+                assert_eq!(known, Some(label));
+            }
+        });
+    }
+    /// A refused list is reported and the load still settles; so does one
+    /// whose kernel has stopped.
+    #[test]
+    fn a_refused_list_or_a_stopped_kernel_does_not_hold_the_load() {
+        let root = tempfile::tempdir().unwrap();
+        // The host adds a panel of this id for the section: two entries with
+        // one token, which the kernel refuses as a whole.
+        let source = |label: &str| {
+            format!(
+                "export default function(api){{api.effects.register({{id:'refused.fx',label:'{label}',group:'Test',params:[],frag:'o=src(v_uv);'}});api.inspector.registerSection({{id:'refused.section',title:'S',build(){{}}}});api.panels.register({{id:'extension-properties',title:'P',build(){{}}}})}}"
+            )
+        };
+        extension(
+            &root.path().join("extensions"),
+            "refused",
+            &[("index.ts", &source("Before"))],
+        );
+        let mut fixture = Fixture::start(root);
+        let doc = fixture.kernel.published("window").unwrap().snapshot.doc_id;
+        let settle = || settle_document(doc, Duration::from_secs(20), &|| false);
+        let publication = settle().unwrap().unwrap();
+        assert!(publication.settled);
+        let contributions = publication.contributions.unwrap();
+        assert_eq!(contributions["effects"][0]["label"], "Before");
+        assert_eq!(contributions["panels"].as_array().unwrap().len(), 2);
+        let state = fixture.kernel.state();
+        assert!(state.provider("effects", "refused.fx").is_none());
+
+        fixture.actor.take().unwrap().shutdown();
+        let file = fixture._root.path().join("extensions/refused/index.ts");
+        fs::write(file, source("After")).unwrap();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
+        assert!(settle().unwrap().unwrap().settled);
     }
     #[test]
     fn contributed_effects_reach_kernel_registries_and_engine_definitions() {

@@ -101,7 +101,7 @@ impl Render for Column {
                                         d.child(
                                             panel
                                                 .cached(StyleRefinement::default().size_full())
-                                                .moves(move |_| px(reach)),
+                                                .moves(move |_| Some(px(reach))),
                                         )
                                     } else {
                                         d.child(panel)

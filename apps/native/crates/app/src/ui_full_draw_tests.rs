@@ -169,3 +169,165 @@ fn a_step_shows_what_a_full_draw_shows(cx: &mut TestAppContext) {
         wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
     );
 }
+
+/// Rows stand where a full draw at the same offset puts them once a flick
+/// comes to rest, and the panel scrolls as far as before it: rows left out
+/// of a draw took less room than they do, so Effects moved up 8 points.
+#[gpui::test]
+fn a_flick_leaves_the_rows_where_a_full_draw_puts_them(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut ws = workspace(cx).expect("the workspace opens");
+    let ws = &mut ws;
+    let mut wrong = vec![];
+    for panel in ["fxbrowser", "inspector", "layer-effects", "assets", "color"] {
+        ws.show_tab(panel);
+        let Some(at) = scroll_target(ws, panel, false) else {
+            // Everything the Colour page has fits its panel.
+            assert_eq!(panel, "color", "{panel} scrolls");
+            continue;
+        };
+        let step = |ws: &mut Workspace, y: f32| {
+            let d = point(px(0.), px(y));
+            ws.vcx.simulate_event(wheel(at, d, TouchPhase::Moved, false));
+            ws.vcx.run_until_parked();
+        };
+        let view = ws.dock.views.borrow()[panel].clone();
+        let range = |ws: &Workspace| view.read_with(&ws.vcx, |v, _| v.test_scroll_ranges());
+        let mut whole = None;
+        for steps in [1, 2, 4, 8, 16] {
+            // From the top, at rest.
+            step(ws, 10_000.);
+            ws.vcx.executor().advance_clock(Duration::from_millis(900));
+            compare(ws, &format!("{panel} at the top"), &mut wrong);
+            let whole = whole.get_or_insert_with(|| range(ws)).clone();
+            for _ in 0..steps {
+                step(ws, -120.);
+            }
+            compare(ws, &format!("{panel} flicked {steps} steps"), &mut wrong);
+            let now = range(ws);
+            if now != whole {
+                wrong.push(format!("{panel} flicked {steps} steps: scrolls {now:?}, not {whole:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} flicks moved something:\n{}",
+        wrong.len(),
+        wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// A flick shows complete rows however far it goes past what the panel had
+/// recorded, and one of Properties, whose rows are all recorded as it begins,
+/// draws the panel once.
+#[gpui::test]
+fn a_flick_shows_what_a_full_draw_shows(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut ws = workspace(cx).expect("the workspace opens");
+    let ws = &mut ws;
+    let mut wrong = vec![];
+    for panel in ["inspector", "layer-effects", "fxbrowser", "assets"] {
+        ws.show_tab(panel);
+        let at = scroll_target(ws, panel, false).expect("the panel scrolls");
+        let step = |ws: &mut Workspace, y: f32| {
+            let d = point(px(0.), px(y));
+            ws.vcx.simulate_event(wheel(at, d, TouchPhase::Moved, false));
+            ws.vcx.run_until_parked();
+        };
+        let view = ws.dock.views.borrow()[panel].clone();
+        for steps in [1, 2, 4, 8, 16] {
+            // From the top, at rest.
+            step(ws, 10_000.);
+            ws.vcx.executor().advance_clock(Duration::from_millis(900));
+            compare(ws, &format!("{panel} at the top"), &mut wrong);
+            let renders = view.read_with(&ws.vcx, |v, _| v.renders);
+            for _ in 0..steps {
+                step(ws, -120.);
+            }
+            if panel == "inspector" {
+                let drew = view.read_with(&ws.vcx, |v, _| v.renders) - renders;
+                assert!(drew <= 1, "{steps} steps drew Properties {drew} times");
+            }
+            compare(ws, &format!("{panel} flicked {steps} steps"), &mut wrong);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} steps kept an old picture:\n{}",
+        wrong.len(),
+        wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// A page recorded whole by a flick shows what a full draw shows while a
+/// panel is dragged over it, or is the page itself, before the scroll has
+/// settled: as it is picked up, scrolled under the drag, and sent back or
+/// dropped where the page takes another height.
+#[gpui::test]
+fn a_flicked_page_stays_whole_while_a_panel_is_dragged(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut ws = workspace(cx).expect("the workspace opens");
+    let ws = &mut ws;
+    let mut wrong = vec![];
+    let flick = |ws: &mut Workspace, at: Point<Pixels>, y: f32| {
+        for _ in 0..4 {
+            let d = point(px(0.), px(y));
+            ws.vcx.simulate_event(wheel(at, d, TouchPhase::Moved, false));
+            ws.vcx.run_until_parked();
+        }
+    };
+    let to = |ws: &mut Workspace, at: Point<Pixels>| {
+        ws.vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        ws.vcx.run_until_parked();
+    };
+    for (dragged, drop) in [("assets", false), ("inspector", false), ("assets", true), ("inspector", true)] {
+        let what = format!("{dragged} {}", if drop { "dropped" } else { "sent back" });
+        ws.show_tab(dragged);
+        ws.show_tab("inspector");
+        let at = scroll_target(ws, "inspector", false).expect("Properties scrolls");
+        flick(ws, at, 10_000.);
+        ws.vcx.executor().advance_clock(Duration::from_millis(900));
+        compare(ws, &format!("{what}: at the top"), &mut wrong);
+        let top = scroll_position(ws, "inspector", false);
+        flick(ws, at, -60.);
+        assert_ne!(scroll_position(ws, "inspector", false), top, "{what}: scrolled");
+        let tab = ws.editor.read_with(&ws.vcx, |e, _| e.tab_rect(dragged)).expect("a tab to drag");
+        let hold = point(px(tab.x + tab.w / 2.), px(tab.y + tab.h / 2.));
+        press(ws, hold, true);
+        to(ws, hold + point(px(0.), px(30.)));
+        assert!(ws.editor.read_with(&ws.vcx, |e, _| e.dragging_panel()), "{what}: a drag");
+        compare(ws, &format!("{what}: picked up"), &mut wrong);
+        // Low in Properties, or in the Project panel for Properties itself:
+        // what is let go there docks below.
+        let over = ws.rect(if dragged == "inspector" { "assets" } else { "inspector" }).expect("a panel");
+        let over = point(px(over.x + over.w / 2.), px(over.y + over.h * 0.85));
+        to(ws, over);
+        compare(ws, &format!("{what}: over a panel"), &mut wrong);
+        flick(ws, at, -60.);
+        compare(ws, &format!("{what}: scrolled under the drag"), &mut wrong);
+        flick(ws, at, 30.);
+        let before = ws.rect("inspector").map(|r| (r.x, r.y, r.h));
+        if drop {
+            to(ws, over);
+            press(ws, over, false);
+        } else {
+            key(ws, "escape");
+            press(ws, over, false);
+        }
+        ws.vcx.run_until_parked();
+        assert!(!ws.editor.read_with(&ws.vcx, |e, _| e.dragging_panel()), "{what}: the drag is over");
+        compare(ws, &format!("{what}: let go"), &mut wrong);
+        let after = ws.rect("inspector").map(|r| (r.x, r.y, r.h));
+        assert_eq!(after != before, drop, "{what}: Properties stands {after:?}, stood {before:?}");
+        let at = scroll_target(ws, "inspector", false).expect("Properties scrolls");
+        flick(ws, at, -60.);
+        compare(ws, &format!("{what}: scrolled after"), &mut wrong);
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} steps kept an old picture:\n{}",
+        wrong.len(),
+        wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
+}

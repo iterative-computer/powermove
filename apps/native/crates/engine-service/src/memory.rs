@@ -68,6 +68,6 @@ pub fn phys_footprint() -> Option<u64> {
 }
 
 pub use pm_memory::{
-    Pressure, Registration, budget, bytes, pressure, pressure_relief, set_allocator_relief,
+    Pressure, Registration, budget, bytes, playback_allowance, pressure, pressure_relief, set_allocator_relief,
     simulate_pressure, usage,
 };

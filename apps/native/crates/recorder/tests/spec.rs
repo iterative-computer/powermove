@@ -223,6 +223,18 @@ fn float_paint_accumulates_without_8bit_rounding_between_draws() {
     }
     assert_eq!(pixel(&mut c, 0, 0)[3], 24);
 }
+/// A canvas shown or copied between draws keeps its float pixels: reading it
+/// never changes what is drawn on it next.
+#[test]
+fn a_snapshot_between_draws_does_not_round_the_canvas() {
+    let mut c = canvas(1, 1);
+    c.set_global_alpha(0.001);
+    for _ in 0..100 {
+        c.fill_rect(0., 0., 1., 1.).unwrap();
+        c.snapshot().unwrap();
+    }
+    assert_eq!(pixel(&mut c, 0, 0)[3], 24);
+}
 #[test]
 fn every_porter_duff_operator_has_expected_alpha_and_color() {
     // Opaque red destination, opaque blue source. All factors known exactly.

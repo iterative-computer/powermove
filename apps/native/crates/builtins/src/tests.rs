@@ -6790,6 +6790,24 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     assert_eq!(parts(&p)["parts"]["items"][0]["visible"], true);
     assert_eq!(parts(&p)["parts"]["activeEdited"], false);
 
+    // Even a part's first transform key can precede the model's in point.
+    run(Request::new(
+        native,
+        pm_kernel::Call::Transact {
+            label: None,
+            expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![
+                pm_kernel::LayerCommand::Set {
+                    layer_id: "model".into(),
+                    patch: pm_kernel::commands::layers::LayerPatch {
+                        from: Some(0.5),
+                        ..Default::default()
+                    },
+                }
+                .into(),
+            ]),
+        },
+    ));
     let key = json!({"type":"key","row":"3d.part.0.position"});
     send(&mut presenter, key.clone(), 0.);
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
@@ -7384,6 +7402,35 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     let library = &stored[pm_services::surfaces::easing::STORAGE_KEY];
     assert_eq!(library["groups"][0]["presets"][0]["name"], "Test preset");
     assert_eq!(library["groups"][0]["presets"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn an_edit_the_project_refuses_is_told_and_still_fails() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "refusal".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "timeline", false).unwrap();
+    backend
+        .start_timeline(json!({"type":"proEdit","operation":"move","ids":["missing"],
+            "delta":1,"linked":false}))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let told = loop {
+        assert!(backend.poll_timeline().is_none(), "answered before it was told");
+        if let Some((operation, input)) = backend.native.platform.pop() {
+            assert_eq!(operation, "timeline.effect");
+            break input;
+        }
+        assert!(Instant::now() < deadline, "the kernel must answer");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(told["kind"], "status");
+    assert!(!told["message"].as_str().unwrap().is_empty());
+    // The status line has it; the control hears that nothing was done.
+    backend.native.timeline_effect_pending = 0;
+    assert!(backend.poll_timeline().unwrap().is_err());
 }
 #[test]
 fn composition_tab_closing_preserves_the_last_tab() {

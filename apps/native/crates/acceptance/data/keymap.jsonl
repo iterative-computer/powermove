@@ -306,3 +306,4 @@
 {"id":"native.agentUndoTurn","chord":"cmd+alt+z","command":"agent.undoTurn","args":[],"priority":50,"in_fields":true,"repeat":false,"loose":false}
 {"id":"native.agentSteer","chord":"cmd+shift+'","command":"agent.steer","args":[],"priority":50,"in_fields":true,"repeat":false,"loose":false}
 {"id":"native.timelineSplitTool","chord":"c","command":"timeline.tool:split","args":[],"priority":100,"in_fields":false,"repeat":false,"loose":false}
+{"id":"native.commentTool","chord":"shift+c","command":"toolComment","args":[],"priority":100,"in_fields":false,"repeat":false,"loose":false}

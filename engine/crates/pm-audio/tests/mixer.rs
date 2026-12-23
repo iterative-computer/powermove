@@ -332,6 +332,42 @@ fn precompositions_nest() {
     assert!((out[0][sec(0.6)] - 0.8 * 0.5).abs() < 1e-6);
 }
 
+/// A trim longer than the precomposition's own start puts the clip inside it
+/// before the project's start. The sound follows the picture there: at
+/// project time t it plays source t - 0.2 + 0.5, from the moment the
+/// precomposition appears.
+#[test]
+fn a_precomposition_trimmed_past_its_start_plays_in_place() {
+    let dir = temp_dir("trimmed-past-start");
+    let file = dir.join("clicks.wav");
+    let sec = |s: f64| (s * SR as f64).round() as usize;
+    // Before the precomposition appears, in it twice, and after it is gone.
+    let at = [0.4, 0.6, 1.5, 2.8].map(sec);
+    write_wav(&file, SR, &[clicks(SR as usize * 3, &at, 0.8)]);
+    let inner = comp(30.0, 3.0, &[audio("I", "click", 0.0, 3.0, "", "")], "");
+    for trim in [
+        "0.5",
+        r#"{"v":0.5,"kf":[],"expr":null}"#,
+        r#"{"v":0.1,"kf":[{"t":0,"v":0.1},{"t":2,"v":0.9}],"expr":null}"#,
+    ] {
+        let layers = [layer(
+            "P",
+            "precomp",
+            0.2,
+            2.0,
+            &format!(r#"{{"comp":"X","trim":{trim}}}"#),
+            "",
+        )];
+        let doc = project(30.0, 3.0, &layers, &[("X".into(), inner.clone())], "");
+        let rig = Rig::new(&[("click", &file)]);
+        let mut m = rig.mixer(doc, "C", MixFormat::stereo(SR));
+        // An animated trim is read once, here 1 s into the layer: 0.5 s.
+        m.set_today_playhead(Some(1.2));
+        let out = rig.render(&mut m, 0, SR as i64 * 3, 4096);
+        assert_eq!(peaks(&out[0], 0.3), vec![sec(0.3), sec(1.2)], "trim {trim}");
+    }
+}
+
 /// The shape of today's app projects: every content field a channel object
 /// (`PM.P(v)`), as the export-encoding `automation` fixture builds them. A
 /// precomposition's static `trim` channel once reached the linear source-time

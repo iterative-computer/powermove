@@ -57,16 +57,16 @@ fn drop_targets_cover_header_group_viewer_splits_and_edges() {
             ..inspector
         }
     );
-    // Body upper/lower half → split before/after with a half-height preview.
+    // Body top/bottom 30% → split before/after with a half-height preview.
     let viewer = rect_of(&l, "viewer");
     let mid = viewer.x + viewer.w / 2.;
     let upper = l
-        .drop_target(&g, BOUNDS, mid, viewer.y + viewer.h * 0.3, &t)
+        .drop_target(&g, BOUNDS, mid, viewer.y + viewer.h * 0.25, &t)
         .unwrap();
     assert_eq!(upper.target, DropTarget::Split { dock: 1, group: 0 });
     assert!(upper.rect.h < viewer.h / 2. && upper.rect.y == viewer.y);
     let lower = l
-        .drop_target(&g, BOUNDS, mid, viewer.y + viewer.h * 0.7, &t)
+        .drop_target(&g, BOUNDS, mid, viewer.y + viewer.h * 0.75, &t)
         .unwrap();
     assert_eq!(lower.target, DropTarget::Split { dock: 1, group: 1 });
     assert_eq!(lower.rect.y + lower.rect.h, viewer.y + viewer.h);

@@ -443,6 +443,9 @@ impl Backend for Pass {
     fn focus_grid(&mut self, request: &SceneRequest) -> Option<pm_render::scene3d::provider::FocusGrid> {
         self.service.as_mut()?.focus_grid(request)
     }
+    fn expect_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
+        self.service.as_mut().is_none_or(|s| s.expect_motion(width, height, moving))
+    }
     fn layer_failures(&self) -> &[pm_render::LayerFailure] {
         &self.failures
     }

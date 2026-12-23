@@ -64,6 +64,7 @@ const ROLES: &[(&str, &str)] = &[
     ("settings.credits_today", "Today's marker under the daily credits chart"),
     ("settings.credits_bar_gap", "Least space between the daily credits chart's bars"),
     ("settings.credits_air", "Air above the credits meter and the daily chart"),
+    ("settings.poster_symbol", "Placeholder glyph in a project's picture"),
     ("settings.app_icon", "Settings › Agents app mark side"),
     ("settings.app_icon_gap", "Space after a Settings › Agents app mark"),
     ("settings.dark_veil", "Dark Settings sidebar veil over the system material"),

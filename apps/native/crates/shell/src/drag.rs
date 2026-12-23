@@ -1,7 +1,7 @@
 //! Panel dragging: the motion constants and the pointer rules that don't
 //! need a window (threshold, steady target choice, edge auto-scroll, tab
 //! slides for layout commands). Drag changes take effect in their input frame.
-use crate::layout::{DropPreview, DropTarget};
+use crate::layout::{DropPreview, DropTarget, Near};
 use pm_design::{
     Tokens,
     motion::{Animated, Clock, POINT_PRECISION, Spring},
@@ -20,8 +20,9 @@ const MOVE: f64 = 0.22;
 /// 100 pt move fully to rest (a twentieth of a point, half a point a
 /// second) inside [`MOVE`]. Most of the way is covered in about 120 ms.
 const MOVE_SETTLING: f64 = MOVE * 0.6;
-/// A new target is taken once the pointer is this clear of the current one.
-pub const HYSTERESIS: f32 = 5.;
+/// A new target is taken once the pointer is this clear of the current one:
+/// more than a hand that means to hold still moves.
+pub const HYSTERESIS: f32 = 12.;
 /// A drag held this near a scrolling column's top or bottom scrolls it ...
 pub const SCROLL_EDGE: f32 = 28.;
 /// ... at up to this many points a second, at the very edge.
@@ -80,8 +81,8 @@ pub fn steady(
     target_at: impl Fn((f32, f32)) -> Option<DropPreview>,
 ) -> Option<DropPreview> {
     let here = target_at(at);
-    let kind = |p: &Option<DropPreview>| p.map(|p| p.target);
-    let showing: Option<DropTarget> = kind(&current);
+    let kind = |p: &Option<DropPreview>| p.map(|p| (p.target, p.near));
+    let showing: Option<(DropTarget, Near)> = kind(&current);
     if kind(&here) == showing {
         // The same target: keep the preview as first shown.
         return current.or(here);
@@ -219,17 +220,17 @@ mod tests {
         let held = steady(first, (102., 0.), zones);
         assert_eq!(target(held), target(first));
         // Back and forth on the boundary never changes it.
-        for x in [99., 101., 98., 103., 100.] {
+        for x in [99., 101., 90., 111., 100.] {
             assert_eq!(target(steady(first, (x, 0.), zones)), target(first), "{x}");
         }
         // Clear of it: the neighbour takes over, and holds the same way.
-        let second = steady(first, (106., 0.), zones);
+        let second = steady(first, (113., 0.), zones);
         assert_eq!(target(second), target(Some(preview(1))));
         assert_eq!(target(steady(second, (97., 0.), zones)), target(second));
-        assert_eq!(target(steady(second, (94., 0.), zones)), target(first));
+        assert_eq!(target(steady(second, (87., 0.), zones)), target(first));
         // Leaving every target is held the same way, then lets go.
         assert_eq!(target(steady(first, (-3., 0.), zones)), target(first));
-        assert_eq!(steady(first, (-6., 0.), zones), None);
+        assert_eq!(steady(first, (-13., 0.), zones), None);
     }
     #[test]
     fn the_chip_stays_inside_the_window() {

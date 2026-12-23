@@ -866,6 +866,10 @@ impl Renderer {
             .as_ref()
             .map_or_else(Default::default, |p| p.counters())
     }
+    /// See [`crate::scene3d::provider::Backend::expect_motion`].
+    pub fn expect_studio_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
+        self.scene3d.provider.as_mut().is_none_or(|p| p.expect_motion(width, height, moving))
+    }
     pub fn studio_focus_grid(
         &mut self, request: &crate::scene3d::provider::SceneRequest,
     ) -> Option<crate::scene3d::provider::FocusGrid> {
@@ -1566,15 +1570,16 @@ impl Renderer {
             // instead of allocating and immediately evicting textures each frame.
             let pyramids = self.pyramids.playback_demand().min(remaining / 3);
             self.pyramids.set_budget(pyramids);
-            let pool = pool.min(remaining - pyramids).min(96 << 20);
+            let pool = pool.min(remaining - pyramids);
             if self.pool.playback_budget().unwrap_or(0) != pool {
                 self.pool.set_playback_budget(pool);
             }
         }
     }
 
-    /// Visible play shares a 128 MiB ceiling across both kinds of retention.
-    /// Charge the whole playback pool, even if the ordinary pool was empty.
+    /// What visible play keeps between frames: working targets, and the
+    /// output of shader layers. `pool` is all of the pool's, not only what
+    /// playing adds to it.
     pub fn set_playback_retention(&mut self, pool: u64, shader: u64) {
         self.playback_targets = None;
         if (pool > 0) != self.pool.playback_retention() {
@@ -1587,7 +1592,7 @@ impl Renderer {
         self.shaders.output.set_budget(shader);
         // Reserve all 32 MiB for shader generations, including retired ones
         // after a grant change. Pool generations have their own fence ledger.
-        self.pool.set_playback_budget(pool.min(96 << 20));
+        self.pool.set_playback_budget(pool);
     }
 
     pub fn shader_output_cache_bytes(&self) -> u64 {

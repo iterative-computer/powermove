@@ -1868,6 +1868,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// A [`Self::scroll_layer`] that records up to `reach` of its own sizes
+    /// past each edge instead of one: for content that is all built however
+    /// far it is scrolled, so a longer scroll replays without drawing again.
+    fn scroll_layer_reach(mut self, reach: f32) -> Self {
+        self.interactivity().scroll_layer = true;
+        self.interactivity().scroll_layer_reach = Some(reach);
+        self
+    }
+
     /// A [`Self::scroll_layer`] whose offset its owner moves (a panel that
     /// scrolls itself and draws parts of it elsewhere): it handles no wheel
     /// of its own, the owner sets the offset on the tracked handle and steps
@@ -2657,6 +2666,7 @@ impl Element for Div {
 
         let layer_cell = self.interactivity.scroll_layer_cell();
         let driven = self.interactivity.scroll_layer_driven;
+        let layer_reach = self.interactivity.scroll_layer_reach;
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -2700,7 +2710,7 @@ impl Element for Div {
                             None
                         };
 
-                        let layer = scroll_layer_reach(layer_cell, style, bounds);
+                        let layer = scroll_layer_reach(layer_cell, layer_reach, style, bounds);
                         window.with_element_offset(scroll_offset, |window| {
                             let layer = layer.and_then(|(offset, reach)| {
                                 window.begin_scroll_layer(&offset, reach, driven)
@@ -2763,6 +2773,7 @@ impl Element for Div {
 
         window.with_image_cache(image_cache, |window| {
             let layer_cell = self.interactivity.scroll_layer_cell();
+            let layer_reach = self.interactivity.scroll_layer_reach;
             let region_cell = self.interactivity.scroll_offset.clone();
             self.interactivity.paint(
                 global_id,
@@ -2789,7 +2800,7 @@ impl Element for Div {
                         let offset = *cell.borrow();
                         window.begin_slot_region(cell, bounds, own, offset);
                     }
-                    let layer = scroll_layer_reach(layer_cell, style, bounds)
+                    let layer = scroll_layer_reach(layer_cell, layer_reach, style, bounds)
                         .map(|(offset, _)| crate::scroll_layer::key(&offset))
                         .and_then(|key| Some((key, window.begin_scroll_layer_paint(key)?)));
 
@@ -2827,13 +2838,15 @@ impl Interactivity {
 /// the div scrolls.
 fn scroll_layer_reach(
     cell: Option<Rc<RefCell<Point<Pixels>>>>,
+    reach: Option<f32>,
     style: &Style,
     bounds: Bounds<Pixels>,
 ) -> Option<(Rc<RefCell<Point<Pixels>>>, Point<Pixels>)> {
     {
         let offset = cell?;
+        let sizes = reach.unwrap_or(crate::scroll_layer::REACH);
         let reach = |scrolls: bool, size: Pixels| {
-            if scrolls { size * crate::scroll_layer::REACH } else { px(0.) }
+            if scrolls { size * sizes } else { px(0.) }
         };
         let x = style.overflow.x == Overflow::Scroll;
         let y = style.overflow.y == Overflow::Scroll;
@@ -2908,6 +2921,8 @@ pub struct Interactivity {
     /// offset, so a step that only moves it replays the recorded content
     /// shifted (`crate::scroll_layer`).
     pub(crate) scroll_layer: bool,
+    /// How far past its edges that layer records, when not as usual.
+    pub(crate) scroll_layer_reach: Option<f32>,
     /// Its owner moves the offset (`scroll_layer_driven`).
     pub(crate) scroll_layer_driven: bool,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
