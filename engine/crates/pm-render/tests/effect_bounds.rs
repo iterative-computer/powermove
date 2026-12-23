@@ -522,7 +522,7 @@ fn reviewed_extension_scissor_is_bit_identical() {
                     "pitch {pitch} detail {detail} resolve {resolve} heat {heat} \
                      {kind:?} ×{scale} {region:?} {precision:?}"
                 );
-                hits += compare_with(&mut r, &v, 0., &variant, &what, &[definition.clone()]);
+                hits += compare_with(&mut r, &v, (W, H), &variant, &what, &[definition.clone()]);
             }
         }
     }
@@ -532,11 +532,99 @@ fn reviewed_extension_scissor_is_bit_identical() {
     );
 }
 
+/// The reviewed packed glow (pinned in `effects::bounds`) scissored to its
+/// reach renders exactly the bits of whole passes: layers inside the frame,
+/// at either edge and across both, at even and odd sizes, below, at and above
+/// one output pixel per composition pixel.
+///
+/// Its source is a user's extension and is not committed: point
+/// `PM_DEEP_GLOW_DEFINITIONS` at a `DefinitionSetSnapshot` JSON holding it.
+/// Without it the test passes without rendering.
+#[test]
+fn reviewed_packed_glow_scissor_is_bit_identical() {
+    let Ok(path) = std::env::var("PM_DEEP_GLOW_DEFINITIONS") else {
+        eprintln!("PM_DEEP_GLOW_DEFINITIONS is not set: skipped");
+        return;
+    };
+    let snapshot: pm_protocol::definitions::DefinitionSetSnapshot =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let definition = snapshot
+        .definitions
+        .into_iter()
+        .find(|d| d.id.as_str() == "deep-glow.effect")
+        .expect("deep-glow.effect in the definitions");
+    let _gpu = gpu();
+    let mut r = Renderer::headless().unwrap();
+    // Radius, exposure, gamma, falloff, aspect, angle, dispersion, quality.
+    let settings = [
+        [24., 2., 3., 0.1225, 1., 0., 0., 0.],
+        [60., 4., 2.2, 0., 1., 0., 0., 0.],
+        [9., 0., 1., 1., 0.4, 0., 0., 1.],
+        [30., 1., 2.2, 0.5, 2.5, 35., 0., 0.],
+        [40., 3., 2.2, 0.5, 1., 0., 0.4, 0.],
+        [20., 3., 2.2, 0.3, 0.7, -70., 0.2, 1.],
+    ];
+    // Where a bright layer lies: inside, at an edge, over an edge, across.
+    let places = |w: f64, h: f64| {
+        [
+            [w / 2. - 8., h / 2. - 5., 16., 10.],
+            [0., h / 3., 6., 20.],
+            [w - 6., h / 3., 6., 20.],
+            [-10., -4., 24., 12.],
+            [0., h / 2., w, 3.],
+        ]
+    };
+    let mut hits = 0;
+    for ((w, h), scales) in [
+        ((W, H), &[0.75, 1., 1.5, 2.][..]),
+        ((333, 121), &[1., 2.]),
+        ((1920, 64), &[1., 2.]),
+    ] {
+        for (n, [x, y, lw, lh]) in places(f64::from(w), f64::from(h)).into_iter().enumerate() {
+            for (m, s) in settings.iter().enumerate() {
+                // The large frames take the settings of the project's kind.
+                if w > W * 2 && m > 1 {
+                    continue;
+                }
+                let mut bright = solid("a", "#F0C040", lw as u32, lh as u32, x, y);
+                bright["fx"] = json!([{"id":"dg","type":"deep-glow.effect","on":true,"p":{
+                    "radius":ch(json!(s[0])),"exposure":ch(json!(s[1])),
+                    "threshold":ch(json!(0.)),"smoothness":ch(json!(0.)),
+                    "falloff":ch(json!(s[3])),"gamma":ch(json!(s[2])),
+                    "tint":ch(json!("#FFFFFF")),"tintMix":ch(json!(0.)),
+                    "saturation":ch(json!(1.)),"aspect":ch(json!(s[4])),
+                    "angle":ch(json!(s[5])),"dispersion":ch(json!(s[6])),
+                    "sourceOpacity":ch(json!(1.)),"glowOnly":ch(json!(false)),
+                    "screen":ch(json!(false)),"highQuality":ch(json!(s[7] != 0.))}}]);
+                let v = project(w, h, 2., no_fill(), vec![bright]);
+                for &scale in scales {
+                    for precision in [Precision::Float16, Precision::Float32] {
+                        let variant = Variant {
+                            precision,
+                            linear: false,
+                            kind: OutputKind::Preview,
+                            region: None,
+                            scale,
+                        };
+                        let what = format!("{w}x{h} place {n} settings {m} ×{scale} {precision:?}");
+                        let set = std::slice::from_ref(&definition);
+                        hits += compare_with(&mut r, &v, (w, h), &variant, &what, set);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        hits > 0,
+        "no pass was scissored: is it the reviewed source?"
+    );
+}
+
 /// [`compare`] with contributed definitions.
 fn compare_with(
     r: &mut Renderer,
     v: &Value,
-    t: f64,
+    (width, height): (u32, u32),
     variant: &Variant,
     what: &str,
     contributed: &[pm_protocol::definitions::DefinitionSnapshot],
@@ -554,14 +642,15 @@ fn compare_with(
         doc.set_saving_app_version(Some("1.3.0".into()));
         let refused = r.set_document_effects(&doc, contributed).unwrap();
         assert!(refused.is_empty(), "{what}: {refused:?}");
-        let mut req = RenderRequest::at_scale(Size::new(W, H), variant.scale, variant.precision);
+        let mut req =
+            RenderRequest::at_scale(Size::new(width, height), variant.scale, variant.precision);
         req.viewer = variant.kind == OutputKind::Preview;
         req.output_kind = variant.kind;
         req.region = variant.region;
         req.background = false;
         let before = pm_perf::snapshot();
         let frame = r
-            .render(&doc, "Ptest-root", ticks(t), &req, &MapResolver::default())
+            .render(&doc, "Ptest-root", ticks(0.), &req, &MapResolver::default())
             .unwrap();
         assert!(frame.failures.is_empty(), "{what}: {:?}", frame.failures);
         let bits: Vec<u32> = r
