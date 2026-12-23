@@ -391,6 +391,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `settings.picker_ring_gap` | Gap between a picker tile and its selection ring | 3 | 3 | 3 | 3 |
 | `settings.picker_width` | A visual picker tile's width | 96 | 96 | 96 | 96 |
 | `settings.picker_window_radius` | A picker's mini window corner | 4 | 4 | 4 | 4 |
+| `settings.poster_symbol` | Placeholder glyph in a project's picture | 18 | 18 | 18 | 18 |
 | `settings.progress_width` | A Settings progress bar width | 96 | 96 | 96 | 96 |
 | `settings.row` | A Settings row's least height | 38 | 38 | 38 | 38 |
 | `settings.row_inset` | A Settings row's side inset | 12 | 12 | 12 | 12 |
