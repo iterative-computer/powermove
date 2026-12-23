@@ -170,6 +170,54 @@ fn a_step_shows_what_a_full_draw_shows(cx: &mut TestAppContext) {
     );
 }
 
+/// Rows stand where a full draw at the same offset puts them once a flick
+/// comes to rest, and the panel scrolls as far as before it: rows left out
+/// of a draw took less room than they do, so Effects moved up 8 points.
+#[gpui::test]
+fn a_flick_leaves_the_rows_where_a_full_draw_puts_them(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut ws = workspace(cx).expect("the workspace opens");
+    let ws = &mut ws;
+    let mut wrong = vec![];
+    for panel in ["fxbrowser", "inspector", "layer-effects", "assets", "color"] {
+        ws.show_tab(panel);
+        let Some(at) = scroll_target(ws, panel, false) else {
+            // Everything the Colour page has fits its panel.
+            assert_eq!(panel, "color", "{panel} scrolls");
+            continue;
+        };
+        let step = |ws: &mut Workspace, y: f32| {
+            let d = point(px(0.), px(y));
+            ws.vcx.simulate_event(wheel(at, d, TouchPhase::Moved, false));
+            ws.vcx.run_until_parked();
+        };
+        let view = ws.dock.views.borrow()[panel].clone();
+        let range = |ws: &Workspace| view.read_with(&ws.vcx, |v, _| v.test_scroll_ranges());
+        let mut whole = None;
+        for steps in [1, 2, 4, 8, 16] {
+            // From the top, at rest.
+            step(ws, 10_000.);
+            ws.vcx.executor().advance_clock(Duration::from_millis(900));
+            compare(ws, &format!("{panel} at the top"), &mut wrong);
+            let whole = whole.get_or_insert_with(|| range(ws)).clone();
+            for _ in 0..steps {
+                step(ws, -120.);
+            }
+            compare(ws, &format!("{panel} flicked {steps} steps"), &mut wrong);
+            let now = range(ws);
+            if now != whole {
+                wrong.push(format!("{panel} flicked {steps} steps: scrolls {now:?}, not {whole:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} flicks moved something:\n{}",
+        wrong.len(),
+        wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
 /// A flick shows complete rows however far it goes past what the panel had
 /// recorded, and one of Properties, whose rows are all recorded as it begins,
 /// draws the panel once.
@@ -179,9 +227,7 @@ fn a_flick_shows_what_a_full_draw_shows(cx: &mut TestAppContext) {
     let mut ws = workspace(cx).expect("the workspace opens");
     let ws = &mut ws;
     let mut wrong = vec![];
-    // Not Effects: once rows it left out are measured or built again, a full
-    // draw places the rest 8 points off where they were, however it scrolls.
-    for panel in ["inspector", "layer-effects", "assets"] {
+    for panel in ["inspector", "layer-effects", "fxbrowser", "assets"] {
         ws.show_tab(panel);
         let at = scroll_target(ws, panel, false).expect("the panel scrolls");
         let step = |ws: &mut Workspace, y: f32| {
