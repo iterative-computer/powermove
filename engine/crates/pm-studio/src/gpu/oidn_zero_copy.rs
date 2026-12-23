@@ -342,7 +342,8 @@ fn dof_aux_radius(blur: f32) -> i32 { return clamp(i32(blur * 1.5), 1, 12); }
 // Blur in front of the focus also covers sharp pixels that happened to meet
 // none of it. Leave those out, and the guide ends in a ragged step where its
 // colour fades. So let that blur run out over as many pixels as it is wide.
-// It is kept as a negative number.
+// It is kept as a negative number. Where it fades, its few hits lie pixels
+// apart: hold it level over the gaps, or a dot of the guide marks each hit.
 const DOF_FAR: i32 = 12;
 fn dof_in_front(i: u32) -> f32 {
   let blur = blur_of(gbuf[i].w);
@@ -359,11 +360,12 @@ fn dof_near(lid: vec3u, vertical: bool, d: i32) -> f32 {
   return row[line * 32u + u32(i32(along) + DOF_FAR + d)];
 }
 fn dof_spread(own: f32, lid: vec3u, vertical: bool) -> f32 {
-  if (own <= -1.25 || atomicLoad(&row_front) == 0u) { return own; }
+  if (atomicLoad(&row_front) == 0u) { return own; }
   var front = -abs(own);
   for (var d = -DOF_FAR; d <= DOF_FAR; d++) {
-    let there = dof_near(lid, vertical, d);
-    if (there < -1.25) { front = min(front, there + f32(abs(d))); }
+    // More than 8 smooths no wider, and has run out DOF_FAR away.
+    let there = max(dof_near(lid, vertical, d), -8.);
+    if (there < -1.25) { front = min(front, there + max(f32(abs(d)) - min(-.75 * there, 4.), 0.)); }
   }
   return select(own, front, front < -abs(own));
 }
@@ -2303,6 +2305,43 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
     }
 
+    /// Average the lens grain out of a blurred shot's guides: see `smooth_dof_aux_h`.
+    fn smooth_guides(&self, w: u32, h: u32, focus: f32) {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let output_buf = zc.output.as_ref().unwrap();
+        let smooth_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("oidn smooth dof aux"),
+            layout: &zc.prepare_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: output_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
+            ],
+        });
+        // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25)
+        // using distinct H (reads src, writes scratch) and V (reads scratch, writes src)
+        // entry points so no buffer is both read and written in the same dispatch.
+        for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
+            let prep = AdaptivePrepare {
+                dims: [w, h, is_normal, 0],
+                backdrop: [0.0; 4],
+                exposure: [0.0, 0.0, focus, 0.0],
+            };
+            self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(if is_vert { &zc.smooth_dof_aux_v } else { &zc.smooth_dof_aux_h });
+                pass.set_bind_group(0, &smooth_group, &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            self.queue.submit([enc.finish()]);
+        }
+    }
+
     /// `before`: prepare the filter's input. Otherwise finish its output.
     fn encode_export_temporal(&mut self, w: u32, h: u32, before: bool) {
         let camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
@@ -2651,39 +2690,7 @@ impl Renderer {
         }
         let use_neural_aux = !use_guides && q_int >= 6;
         if !use_adaptive && !use_guides && !use_neural_aux && self.base.cam_pos[3] > 0.0 {
-            let zc = self.oidn_zc.as_ref().unwrap();
-            let output_buf = zc.output.as_ref().unwrap();
-            let smooth_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("oidn smooth dof aux"),
-                layout: &zc.prepare_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: output_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
-                ],
-            });
-            // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25)
-            // using distinct H (reads src, writes scratch) and V (reads scratch, writes src)
-            // entry points so no buffer is both read and written in the same dispatch.
-            for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
-                let prep = AdaptivePrepare {
-                    dims: [w, h, is_normal, 0],
-                    backdrop: [0.0; 4],
-                    exposure: [0.0, 0.0, self.base.cam_fwd[3], 0.0],
-                };
-                self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(if is_vert { &zc.smooth_dof_aux_v } else { &zc.smooth_dof_aux_h });
-                    pass.set_bind_group(0, &smooth_group, &[]);
-                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-                }
-                self.queue.submit([enc.finish()]);
-            }
+            self.smooth_guides(w, h, self.base.cam_fwd[3]);
         }
         if ic_timings { self.wait(); }
         if cancelled.is_some_and(|c| c()) {
@@ -3072,36 +3079,7 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
     }
     r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&alb));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&nrm));
-    let zc = r.oidn_zc.as_ref().unwrap();
-    let output_buf = zc.output.as_ref().unwrap();
-    let smooth_group = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("test smooth dof aux"),
-        layout: &zc.prepare_layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: output_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: r.bgsum.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: r.gbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: r.ebuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: r.aov.as_entire_binding() },
-        ],
-    });
-    for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
-        let prep = AdaptivePrepare {
-            dims: [w, h, is_normal, 0],
-            backdrop: [0.0; 4],
-            exposure: [0.0; 4],
-        };
-        r.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
-        let mut enc = r.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(if is_vert { &zc.smooth_dof_aux_v } else { &zc.smooth_dof_aux_h });
-            pass.set_bind_group(0, &smooth_group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-        }
-        r.queue.submit([enc.finish()]);
-    }
+    r.smooth_guides(w, h, 0.);
     let out_alb = r.read_f32(&r.bgsum, (pixels * 16) as u64);
     let out_nrm = r.read_f32(&r.gbuf, (pixels * 16) as u64);
     // In-focus left half must remain bit-exact untouched.
@@ -3121,6 +3099,54 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
             assert!((out_nrm[idx]).abs() < 0.08 && out_nrm[idx + 2] > 0.99, "defocused normal not smoothed at ({x},{y}): {:?}", &out_nrm[idx..idx + 3]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_blurred_edge_met_by_few_lens_samples_leaves_no_dots_in_the_guide() {
+    let (w, h) = (96u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let mut albedo = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = albedo.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // A white shape in front of the focus fades over a dark wall
+            // behind it: fewer and fewer pixels meet it towards the top.
+            let cover = ((y as f32 - 24.) / 14.).clamp(0., 1.);
+            let hits = (0..16u32).filter(|k| {
+                let u = ((x * 73 + y * 151 + k * 97).wrapping_mul(2654435761) >> 16) as f32 / 65536.;
+                u < cover * cover
+            });
+            let part = hits.count() as f32 / 16.;
+            let (blur, depth) = if part > 0. { (6., 0.33) } else { (2.5, 0.36) };
+            let light = 0.1 + 0.9 * part;
+            albedo[at(x, y)..at(x, y) + 4].copy_from_slice(&[light, light, light, depth]);
+            guide[at(x, y)..at(x, y) + 4].copy_from_slice(&[0., 0., 1., blur]);
+        }
+    }
+    r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&albedo));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_guides(w, h, 0.35);
+    let out = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+    let mut worst = 0f32;
+    for y in 14..h - 14 {
+        for x in 14..w - 14 {
+            let dot = out[at(x, y)] - 0.5 * (out[at(x - 1, y)] + out[at(x + 1, y)]);
+            worst = worst.max(dot.abs());
+        }
+    }
+    assert!(worst < 0.012, "a dot of {worst} on the edge");
+    // The shape still ends where it did.
+    assert!(out[at(48, 14)] < 0.12 && out[at(48, 48)] > 0.95);
 }
 
 #[cfg(test)]
