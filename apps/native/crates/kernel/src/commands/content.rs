@@ -193,8 +193,8 @@ fn set_content(
             .get("d")
             .and_then(|d| d.get("size"))
             .map(pm_model::Node::to_value);
-        let local = track::local_time(&layer, values::finite(time, "time")?);
-        properties::resize_text_anchor(&mut layer, previous.as_ref(), size, local, fps);
+        let time = values::finite(time, "time")?;
+        properties::resize_text_anchor(&mut layer, previous.as_ref(), size, time, fps);
     }
     if patch.contains_key("speed") {
         let old_duration = values::num(&layer, "dur").unwrap_or(0.);

@@ -300,12 +300,17 @@ pub(crate) fn safe_fps(fps: f64) -> f64 {
     }
 }
 
-/// `setKeyOn(p, tLocal, value, ease, fps, prepare)`: updates the key within
-/// half a frame of the snapped time or inserts a new one. Returns the key's
-/// id and whether it was created.
-pub(crate) fn set_key_on(
+/// Snap on the composition grid before converting to layer time. A playhead
+/// before the layer's in point has a valid negative local time.
+pub(crate) fn playhead_key_time(layer: &Value, time: f64, fps: f64) -> f64 {
+    local_time(layer, snap(time.max(0.0), safe_fps(fps)))
+}
+
+/// Update a key within half a frame or insert one at the supplied, already
+/// snapped layer-local time. Returns the key's id and whether it was created.
+pub(crate) fn set_snapped_key(
     prop: &mut Value,
-    t_local: f64,
+    t: f64,
     value: Value,
     ease: &str,
     fps: f64,
@@ -313,7 +318,6 @@ pub(crate) fn set_key_on(
     new_id: impl FnOnce() -> String,
 ) -> (String, bool) {
     let fps = safe_fps(fps);
-    let t = snap(if t_local.is_finite() { t_local } else { 0.0 }, fps).max(0.0);
     let keys = keys_mut(prop);
     let found = keys.iter().position(|k| (key_t(k) - t).abs() < 0.5 / fps);
     let (id, created) = match found {

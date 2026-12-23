@@ -4514,8 +4514,6 @@ impl Properties {
                 if !model.editable(&layer) || !active {
                     return Err("Choose an editable model part".into());
                 }
-                let record = super::data::wire(&model.layer(&layer).map_err(|e| e.to_string())?);
-                let saved = &record["d"]["data"]["object"]["parts"][key]["p"];
                 let states: Vec<_> = fields
                     .iter()
                     .map(|field| {
@@ -4568,12 +4566,6 @@ impl Properties {
                             value: None,
                         }
                     } else {
-                        // The first edit installs all channels. Its first key is at or after layer start.
-                        let time = if saved.get(field).is_none() {
-                            time.max(record["from"].as_f64().unwrap_or(0.))
-                        } else {
-                            time
-                        };
                         pm_kernel::KeyframeCommand::Add {
                             layer_id,
                             channel,

@@ -6790,6 +6790,24 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     assert_eq!(parts(&p)["parts"]["items"][0]["visible"], true);
     assert_eq!(parts(&p)["parts"]["activeEdited"], false);
 
+    // Even a part's first transform key can precede the model's in point.
+    run(Request::new(
+        native,
+        pm_kernel::Call::Transact {
+            label: None,
+            expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![
+                pm_kernel::LayerCommand::Set {
+                    layer_id: "model".into(),
+                    patch: pm_kernel::commands::layers::LayerPatch {
+                        from: Some(0.5),
+                        ..Default::default()
+                    },
+                }
+                .into(),
+            ]),
+        },
+    ));
     let key = json!({"type":"key","row":"3d.part.0.position"});
     send(&mut presenter, key.clone(), 0.);
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
