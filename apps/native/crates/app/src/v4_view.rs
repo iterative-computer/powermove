@@ -5291,9 +5291,7 @@ impl SurfaceView {
             .as_ref()
             .map(|s| s.to_string())
     }
-    /// How far the panel's own scrollers have moved, all summed (tests: a
-    /// scroll case proves it moved something).
-    #[cfg(test)]
+    /// How far the panel's own scrollers have moved, all summed.
     pub(crate) fn scroll_offsets(&self) -> f32 {
         self.scrolls
             .values()
