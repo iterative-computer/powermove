@@ -1226,10 +1226,7 @@ impl Document {
         // A failed batch may have applied an earlier operation.
         self.digest.take();
         self.edition = next_edition();
-        let mut changed = false;
-        for (index, op) in ops.iter().enumerate() {
-            changed |= ops::apply_op(&mut self.root, op, index, revision)?;
-        }
+        let changed = ops::apply_batch(&mut self.root, ops, revision)?;
         Ok(ApplyOutcome { revision, changed })
     }
 

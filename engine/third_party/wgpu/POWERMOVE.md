@@ -24,6 +24,13 @@ thread-local cell, plus (only while a bench has turned on
 `pm_perf::count_globally`, never in the app) a relaxed atomic add to a
 process-wide total. Behavior is otherwise upstream's.
 
+Two of the counts are more than measurements: the renderer reads the passes
+begun on its thread (`begin_render_pass`, `begin_compute_pass`) to submit a
+frame's encoder before it holds more passes than the Metal backend lets wait
+unsubmitted (`pm-render`'s `slices.rs`, `relieve`). A move to a new wgpu must
+keep those two lines, or a composition of a few hundred blended layers loses
+the device again (`crates/pm-render/tests/pass_limit.rs` fails).
+
 Cost when nothing is traced (the app counts always; only a traced viewer
 reads the counts). Measured 2026-11-13 on the heaviest range of a real
 project (four stacked glows, 1168x656, about 2,800 counted wgpu calls and

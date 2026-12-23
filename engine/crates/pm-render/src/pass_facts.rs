@@ -3,14 +3,20 @@
 //! reuse. Scalar equality also handles copy-on-write layer lists.
 
 use crate::js;
-use pm_eval::{JsValue, node};
+use pm_eval::comp::IdKey;
+use pm_eval::{JsResult, JsValue, Scope, node};
 use pm_model::{JsString, Node};
-use std::{collections::HashMap, sync::Arc};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 pub(crate) struct PassFacts {
     pub(crate) owners: pm_eval::groups::LayerOwners,
     pub(crate) matte_sources: MatteSources,
     pub(crate) solo: bool,
+    /// The layers with `solo` on, by position.
+    solo_layers: Vec<usize>,
+    /// The ids of the groups around them, read on the first question.
+    solo_groups: OnceLock<HashSet<IdKey>>,
     pub(crate) has_3d: bool,
     pub(crate) has_paired_transitions: bool,
     pub(crate) density_candidates: Vec<usize>,
@@ -208,11 +214,16 @@ impl PassFacts {
             }
         }
         let root_index = RootTimeIndex::build(all, &owners, group_spans.as_ref());
+        let solo_layers: Vec<usize> = (0..all.len())
+            .filter(|&i| js::flag(all[i], "solo"))
+            .collect();
         Self {
             owners,
             group_spans,
             matte_sources: MatteSources::of(all),
-            solo: all.iter().any(|l| js::flag(l, "solo")),
+            solo: !solo_layers.is_empty(),
+            solo_layers,
+            solo_groups: OnceLock::new(),
             has_3d,
             has_paired_transitions,
             density_candidates,
@@ -248,6 +259,34 @@ impl PassFacts {
             }
         }
         false
+    }
+
+    /// `groupContainsSolo(group, layers)` for the group with this id: whether
+    /// a solo layer of `all`, the layers these facts were read from, has it
+    /// among its group ancestors. The ancestors of the solo layers are walked
+    /// once and kept, so a pass of many groups does not search the whole
+    /// stack for each of them. An ancestor is found through the layer index,
+    /// so its id is a non-empty string, a nonzero number or `true`, and
+    /// `IdKey` equality is `===` for those.
+    pub(crate) fn group_holds_solo<'d>(
+        &self,
+        scope: &mut Scope<'_, 'd>,
+        all: &[&'d Node],
+        id: &node::Got<'_>,
+    ) -> JsResult<bool> {
+        let groups = match self.solo_groups.get() {
+            Some(groups) => groups,
+            None => {
+                let mut groups = HashSet::new();
+                for &i in &self.solo_layers {
+                    for group in scope.group_ancestors(all[i])? {
+                        groups.extend(IdKey::of(&node::get(group, b"id")));
+                    }
+                }
+                self.solo_groups.get_or_init(|| groups)
+            }
+        };
+        Ok(IdKey::of(id).is_some_and(|key| groups.contains(&key)))
     }
 
     pub(crate) fn active_root_layers<'d>(&self, all: &[&'d Node], time: f64) -> Vec<&'d Node> {

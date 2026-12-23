@@ -54,6 +54,12 @@ fn cstr(s: &str) -> CString {
     CString::new(s).expect("no NUL in FFmpeg option strings")
 }
 
+/// `path` as FFmpeg opens it: as that file, whatever protocol its name
+/// spells.
+fn file_url(path: &Path) -> CString {
+    cstr(&format!("file:{}", path.to_string_lossy()))
+}
+
 /// An FFmpeg option dictionary, freed on drop.
 struct Dict(*mut ff::AVDictionary);
 
@@ -253,7 +259,7 @@ impl WebmSink {
         // FFmpeg's log level (fatal only unless `PM_FFMPEG_LOG` says otherwise).
         pm_media::ff::init();
         let spec = &self.spec;
-        let path = cstr(&self.temp_path().to_string_lossy());
+        let path = file_url(&self.temp_path());
         let webm = cstr("webm");
         unsafe {
             check(
@@ -903,7 +909,7 @@ pub fn verify_webm(
     pm_media::ff::init();
     let mut problems: Vec<String> = vec![];
     let alpha = spec.alpha != AlphaOutput::None;
-    let p = cstr(&path.to_string_lossy());
+    let p = file_url(path);
     let open_started = profiling.then(Instant::now);
     let input = unsafe {
         let mut fmt: *mut ff::AVFormatContext = ptr::null_mut();
@@ -1349,7 +1355,7 @@ mod sampled_decode_tests {
         path: &Path,
         run: impl FnOnce(*mut ff::AVFormatContext, *mut ff::AVStream) -> T,
     ) -> T {
-        let p = cstr(&path.to_string_lossy());
+        let p = file_url(path);
         let input = unsafe {
             let mut fmt = ptr::null_mut();
             check(
@@ -1404,6 +1410,49 @@ mod sampled_decode_tests {
         max_sequential_gap: u64,
     ) -> Vec<(u64, EncoderInput)> {
         decoded_samples_named(path, spec, max_sequential_gap, None)
+    }
+
+    /// A written file is read back as a file whatever its name spells. The
+    /// listener hangs up at once, so a name taken for an address fails here
+    /// instead of waiting for an answer.
+    #[test]
+    fn a_path_is_verified_as_a_file_whatever_it_spells() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let connected = std::sync::Arc::new(AtomicU64::new(0));
+        let count = connected.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let spec = ExportSpec {
+            width: 64,
+            height: 48,
+            rate: Rate::FPS_30,
+            frames: 1,
+            codec: Codec::Vp9 {
+                bitrate_bps: 100_000,
+            },
+            container: Container::Webm,
+            tags: ColorTags::Rec709QuickTime,
+            alpha: AlphaOutput::None,
+            working: WorkingEncoding::Standard,
+            dither: Dither::Default,
+            audio: None,
+            timecode: None,
+            destination: PathBuf::from("unused.webm"),
+            overwrite: Overwrite::Fail,
+            mode: None,
+        };
+        for name in [
+            format!("http://{address}/x.webm"),
+            format!("tcp://{address}"),
+        ] {
+            assert!(verify_webm(Path::new(&name), &spec, &[], &[], 0).is_err());
+        }
+        assert_eq!(connected.load(Ordering::SeqCst), 0);
     }
 
     #[test]

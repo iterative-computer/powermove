@@ -1,7 +1,9 @@
 //! Track mattes (`legacy/core/matte.ts`).
 
 use pm_model::Node;
+use pm_perf::Counter;
 
+use crate::comp::{IdKey, LayerIndex};
 use crate::js_sem::{self, JsValue};
 use crate::node;
 
@@ -9,7 +11,13 @@ use crate::node;
 /// matte sources (each the first layer with that id) that never revisits a
 /// layer and never reaches a missing layer or an audio, null, adjustment, or
 /// group layer. A falsy `id` (no matte) is valid.
-pub fn valid_matte_source(layers: &[Node], layer: &Node, id: &JsValue) -> bool {
+///
+/// `index` is the index of `layers`: each source is found by its id there,
+/// not by a search of the stack. Its first layer per id is the layer
+/// `layers.find(l => l.id === id)` finds for every id a chain can hold (a
+/// truthy one: `NaN` and the zeros, where a map key and `===` differ, end
+/// the chain).
+pub fn valid_matte_source(layers: &[Node], index: &LayerIndex, layer: &Node, id: &JsValue) -> bool {
     let mut seen: Vec<JsValue> = vec![node::get(layer, b"id").to_js()];
     let mut cursor = id.clone();
     while cursor.truthy() {
@@ -17,12 +25,13 @@ pub fn valid_matte_source(layers: &[Node], layer: &Node, id: &JsValue) -> bool {
             return false;
         }
         seen.push(cursor.clone());
-        let Some(source) = layers
-            .iter()
-            .find(|l| js_sem::strict_eq(&node::get(l, b"id").to_js(), &cursor))
+        let Some(source) = IdKey::of_js(&cursor)
+            .and_then(|key| index.first.get(&key))
+            .map(|&at| &layers[at])
         else {
             return false;
         };
+        pm_perf::add(Counter::MatteSourceLayers, 1);
         let ty = node::member(Some(source), "type");
         if ["audio", "null", "adjustment", "group"]
             .iter()
@@ -61,22 +70,22 @@ mod tests {
             r#"[{"id":"a","type":"solid","matteSource":"b"},{"id":"b","type":"shape","matteSource":"c"},
                 {"id":"c","type":"text"},{"id":"d","type":"null"},{"id":"e","type":"solid","matteSource":"a"}]"#,
         );
-        assert!(valid_matte_source(&l, &l[0], &JsValue::from("b")));
-        assert!(valid_matte_source(&l, &l[0], &JsValue::Null));
+        let index = LayerIndex::build(&l);
+        let valid_matte_source =
+            |layer: &Node, id: &JsValue| valid_matte_source(&l, &index, layer, id);
+        assert!(valid_matte_source(&l[0], &JsValue::from("b")));
+        assert!(valid_matte_source(&l[0], &JsValue::Null));
         assert!(
-            !valid_matte_source(&l, &l[0], &JsValue::from("d")),
+            !valid_matte_source(&l[0], &JsValue::from("d")),
             "null layers are not sources"
         );
+        assert!(!valid_matte_source(&l[0], &JsValue::from("x")), "missing");
         assert!(
-            !valid_matte_source(&l, &l[0], &JsValue::from("x")),
-            "missing"
-        );
-        assert!(
-            !valid_matte_source(&l, &l[0], &JsValue::from("e")),
+            !valid_matte_source(&l[0], &JsValue::from("e")),
             "e -> a is a cycle"
         );
         assert!(
-            !valid_matte_source(&l, &l[2], &JsValue::from("a")),
+            !valid_matte_source(&l[2], &JsValue::from("a")),
             "a -> b -> c revisits c"
         );
     }

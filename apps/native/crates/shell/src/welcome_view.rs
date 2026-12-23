@@ -321,8 +321,11 @@ impl WelcomeView {
                     self.act(&id, cx);
                 }
             }
-            // Back a step within the sign-in (the code to the email).
-            "escape" if self.frame.sign_in.is_some() => self.act("escape", cx),
+            // Back a step within the sign-in (the code to the email), and out
+            // of a sheet, which takes it as the answer that changes nothing.
+            "escape" if self.frame.sign_in.is_some() || self.frame.sheet_title => {
+                self.act("escape", cx)
+            }
             // Tab walks the tiles and back to the step; Space presses the
             // one that has the keys.
             "tab" if self.frame.tiles => {

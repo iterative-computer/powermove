@@ -310,6 +310,8 @@ pub struct DocumentStore {
     unchecked_key_selection: bool,
     queries: QueryContext,
     layer_index: model::LayerIndex,
+    /// The media selection the current revision is known to keep.
+    retargeted: crate::media_versions::Retargeted,
     gesture: Option<Gesture>,
     state_token: u64,
     saved_token: u64,
@@ -492,6 +494,7 @@ impl DocumentStore {
             unchecked_key_selection: false,
             queries,
             layer_index,
+            retargeted: Default::default(),
             gesture: None,
             state_token: token,
             saved_token: token,
@@ -1792,7 +1795,7 @@ impl DocumentStore {
             !self.selection.keys().is_empty() && !preserves_key_ids(self.current.root(), &ops);
         self.current = document;
         if let Some(root) = self.current.root() {
-            crate::media_versions::retarget(root, &mut self.file.media);
+            self.retargeted.retarget(root, &mut self.file.media);
         }
         let change = Arc::new(Change {
             doc_id: self.doc_id,

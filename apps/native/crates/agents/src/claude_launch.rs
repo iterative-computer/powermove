@@ -1,7 +1,7 @@
 //! Native Claude Code launch contract from owner-pinned main c7f46a056.
 //! The host supplies its existing isolated home, native MCP descriptor, model
 //! discovery and instruction text. No Node launcher or auth migration is used.
-use crate::{Access, ApprovalMode, approvals::Authority, claude, transport};
+use crate::{Access, ApprovalMode, approvals::Authority, claude, launch::RunFiles, transport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,8 +35,15 @@ const DISALLOWED: &str =
     "Bash,Monitor,PowerShell,Read,Glob,Grep,Write,Edit,NotebookEdit,WebSearch,WebFetch";
 const ASKING: &str = "APPROVALS\nThe sandbox confines writes to this workspace. When a command genuinely needs to run outside it, such as installing a font or writing to the user's home folder, retry that one command with dangerouslyDisableSandbox: true and a clear description. Powermove asks the user to approve it; if they decline, do not retry it.";
 const AUTO: &str = "APPROVALS\nThe sandbox confines writes to this workspace. When a command genuinely needs to run outside it, such as installing a font or writing to the user's home folder, retry that one command with dangerouslyDisableSandbox: true and a clear description. An automatic reviewer approves routine requests and may ask the user; if a request is declined, do not retry it.";
+fn unwritten(error: std::io::Error) -> String {
+    format!("The run's private files couldn't be written: {error}")
+}
 impl Options {
-    pub fn argv(&self, authority: &Authority) -> Result<Vec<String>, String> {
+    /// Claude Code's arguments. Another account on this Mac can read a
+    /// process's arguments, so the MCP configuration (it can hold the keys and
+    /// tokens of the person's own servers) and the system prompt are written
+    /// to `files` and named by path.
+    pub fn argv(&self, authority: &Authority, files: &RunFiles) -> Result<Vec<String>, String> {
         if self.instructions.is_empty() || !self.schema.is_object() {
             return Err("Claude requires run instructions and a result schema".into());
         }
@@ -65,6 +72,7 @@ impl Options {
         }
         let asking = authority.access == Access::Project && self.ask_outside_sandbox;
         let auto = authority.access == Access::Project && authority.approval == ApprovalMode::Auto;
+        let write = |name, text: String| files.write(name, &text).map_err(unwritten);
         let mut args = vec![
             "--print".into(),
             "--input-format".into(),
@@ -76,7 +84,10 @@ impl Options {
             "--include-partial-messages".into(),
             "--verbose".into(),
             "--mcp-config".into(),
-            json!({"mcpServers":external}).to_string(),
+            write(
+                "mcp-config.json",
+                json!({"mcpServers":external}).to_string(),
+            )?,
             "--json-schema".into(),
             self.schema.to_string(),
         ];
@@ -154,13 +165,26 @@ impl Options {
         if let Some(path) = self.extensions_dir.as_ref().filter(|s| !s.is_empty()) {
             args.extend(["--add-dir".into(), path.clone()]);
         }
+        args.extend([
+            "--system-prompt-file".into(),
+            write("system-prompt.txt", self.system_prompt(authority))?,
+        ]);
+        Ok(args)
+    }
+    /// The run's system prompt: every agent's instructions, then what this
+    /// run's access adds.
+    pub fn system_prompt(&self, authority: &Authority) -> String {
         let mut system = self.instructions.clone();
         if authority.access == Access::Project {
             system.push_str("\n\nSHELL NETWORK\n");
             system.push_str(&self.shell_network_instructions);
-            if asking {
+            if self.ask_outside_sandbox {
                 system.push_str("\n\n");
-                system.push_str(if auto { AUTO } else { ASKING });
+                system.push_str(if authority.approval == ApprovalMode::Auto {
+                    AUTO
+                } else {
+                    ASKING
+                });
             }
         }
         system.push_str("\n\nReturn the final answer only through the requested JSON schema.");
@@ -172,8 +196,7 @@ impl Options {
             system.push_str("\n\n");
             system.push_str(extra);
         }
-        args.extend(["--system-prompt".into(), system]);
-        Ok(args)
+        system
     }
     /// Builds the real process worker. The executable and isolated environment
     /// come from runtime discovery; startup/IO/reaping never block the caller.
@@ -192,7 +215,8 @@ impl Options {
         authority: Authority,
         fallback: Option<(Self, crate::launch::SignInFence)>,
     ) -> Result<transport::Handle, String> {
-        process.args = self.argv(&authority)?;
+        let files = RunFiles::new(&process.cwd).map_err(unwritten)?;
+        process.args = self.argv(&authority, &files)?;
         let client = |options: &Self| {
             let client = claude::Client::new(run.clone(), authority.clone(), 0);
             if authority.access != Access::Editor {
@@ -203,25 +227,32 @@ impl Options {
                 client
             }
         };
-        let before_spawn = fallback
-            .map(|(fresh, fence)| -> Result<transport::BeforeSpawn, String> {
-                let args = fresh.argv(&authority)?;
-                let fresh_client = client(&fresh);
-                let message = claude::user_message(&fresh.prompt, &fresh.image_paths);
-                Ok(Box::new(move |spec, machine, initial| {
-                    if fence.changed() {
-                        spec.args = args;
-                        *machine = transport::Machine::Claude(fresh_client);
-                        initial.outgoing = vec![message];
-                    }
-                }))
-            })
-            .transpose()?;
+        let (before_spawn, fresh_files) = fallback
+            .map(
+                |(fresh, fence)| -> Result<(transport::BeforeSpawn, RunFiles), String> {
+                    let fresh_files = RunFiles::new(&process.cwd).map_err(unwritten)?;
+                    let args = fresh.argv(&authority, &fresh_files)?;
+                    let fresh_client = client(&fresh);
+                    let message = claude::user_message(&fresh.prompt, &fresh.image_paths);
+                    let before_spawn: transport::BeforeSpawn =
+                        Box::new(move |spec, machine, initial| {
+                            if fence.changed() {
+                                spec.args = args;
+                                *machine = transport::Machine::Claude(fresh_client);
+                                initial.outgoing = vec![message];
+                            }
+                        });
+                    Ok((before_spawn, fresh_files))
+                },
+            )
+            .transpose()?
+            .unzip();
         Ok(transport::spawn_prepared(
             process,
             transport::Machine::Claude(client(self)),
             vec![claude::user_message(&self.prompt, &self.image_paths)],
             before_spawn,
-        ))
+        )
+        .hold((files, fresh_files)))
     }
 }

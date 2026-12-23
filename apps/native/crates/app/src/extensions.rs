@@ -62,6 +62,12 @@ const V4_HEADER: &str = "extension.v4header:";
 const V4_MENUBAR: &str = "extension.v4menubar:";
 /// Layer 2: interactive viewer tools `extension.v4tool:<panel>:<id>`.
 pub(crate) const V4_TOOL: &str = pm_builtins::V4_TOOL;
+/// Where an extension's keys sort; of the bindings for a chord the lowest
+/// answers first. A confined Store extension's come after every key of the
+/// app's own, the person's own extensions' after its everyday ones only.
+fn key_floor(store: bool) -> i32 {
+    if store { 1000 } else { 300 }
+}
 fn chrome_string(item: &Value, field: &str) -> Option<String> {
     item[field].as_str().map(str::to_owned)
 }
@@ -2063,7 +2069,8 @@ impl Controller {
                     chord: binding["chord"].as_str()?.to_owned(),
                     command: format!("{COMMAND}{command}"),
                     args: binding["args"].as_array().cloned().unwrap_or_default(),
-                    priority: binding["priority"].as_i64().unwrap_or(0) as i32 + 300,
+                    priority: key_floor(binding["store"].is_string())
+                        + binding["priority"].as_i64().unwrap_or(0) as i32,
                     in_fields: binding["inFields"] == true,
                     repeat: binding["repeat"] == true,
                     loose: binding["looseModifiers"] == true,
@@ -2787,6 +2794,7 @@ impl Controller {
         let bindings: Vec<Binding> = list
             .iter()
             .filter_map(|c| {
+                let store = runtime.is_confined(c["panel"].as_str().unwrap_or_default());
                 Some(Binding {
                     id: format!("{V4_OWNER}{}", target(c)),
                     // As the keymap writes chords: "P" and "Shift+R" are "p"
@@ -2794,7 +2802,7 @@ impl Controller {
                     chord: pm_shell::keymap::normalize(c["key"].as_str()?)?,
                     command: target(c),
                     args: vec![],
-                    priority: 300,
+                    priority: key_floor(store),
                     in_fields: false,
                     repeat: false,
                     loose: false,
@@ -3127,7 +3135,7 @@ impl Controller {
                         chord: chord.to_owned(),
                         command: cmd,
                         args: vec![],
-                        priority: 300,
+                        priority: key_floor(runtime.is_confined(panel)),
                         in_fields: false,
                         repeat: false,
                         loose: false,
@@ -4134,6 +4142,44 @@ fn surface_has_background_contributions(surface: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Every key the app has answers before a Store extension bound to the
+    /// same one, and a Store extension's key still works where the app has none.
+    #[test]
+    fn a_store_extension_never_answers_a_key_of_the_apps_own_first() {
+        use pm_shell::keyboard::{Binding, Effect, Key, Resolver, shipped};
+        let first = |chord: &str, store: bool| {
+            let mut resolver = Resolver::new();
+            resolver.bindings.push(Binding {
+                id: "extension:tally.mark".into(),
+                chord: chord.into(),
+                command: "extension.command:tally.mark".into(),
+                args: vec![],
+                priority: super::key_floor(store),
+                in_fields: false,
+                repeat: false,
+                loose: false,
+            });
+            let effects = resolver.submit(Key {
+                token: 1,
+                chord: chord.into(),
+                field: false,
+                repeat: false,
+                up: false,
+                compat: false,
+            });
+            match effects.as_slice() {
+                [Effect::Dispatch { command, .. }] => command.clone(),
+                other => panic!("{chord}: {other:?}"),
+            }
+        };
+        assert_eq!(first("cmd+shift+.", true), "agent.pause");
+        assert_eq!(first("ctrl+alt+shift+j", true), "extension.command:tally.mark");
+        for binding in shipped() {
+            assert!(binding.priority < super::key_floor(true), "{binding:?}");
+        }
+        // The person's own extensions keep the place they have.
+        assert_eq!(super::key_floor(false), 300);
+    }
     /// What a window pins comes from one publication of the host: the
     /// definitions published while an extension was still loading stay a
     /// load in progress however far the host has moved on since, so a frame

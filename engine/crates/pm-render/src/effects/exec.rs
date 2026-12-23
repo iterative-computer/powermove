@@ -1252,6 +1252,7 @@ impl<'c> Gpu<'c> {
                 label: Some("pm frame (after a fallback readback)"),
             }),
         );
+        self.effects.recorded.reset();
         self.effects.uniforms.flush(queue);
         queue.submit([done.finish()]);
         let mut pixels = Vec::with_capacity(textures.len());
