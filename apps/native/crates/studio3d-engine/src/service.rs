@@ -607,10 +607,18 @@ impl StudioService {
             None
         };
         let effective_quality = quality.or(live_quality);
+        // Auto's picture at rest. Full waits for Open Image Denoise where an
+        // export does, up to seconds at 4K that nothing can interrupt. Auto must
+        // give way to input at once, so there it traces more samples instead, a
+        // short piece at a time, and leaves little to clean. Scenes an export
+        // upscales take no such denoiser: they are the export's picture in both.
+        let settled = matches!(tier, Tier::Final { denoise: Denoise::Guided, .. })
+            && quality.is_some_and(|q| q.denoise && !q.fast_denoise)
+            && source.is_cancellable_preview();
         let denoise = match tier {
             Tier::Final { denoise, .. } => quality.map_or(denoise, |q| {
                 if q.denoise {
-                    if q.fast_denoise || denoise == Denoise::Guided {Denoise::Guided}else{Denoise::Oidn}
+                    if q.fast_denoise || settled {Denoise::Guided}else{Denoise::Oidn}
                 } else {
                     Denoise::None
                 }
@@ -631,14 +639,6 @@ impl StudioService {
         ) {
             return Err("Studio sample count must be positive".into());
         }
-        // Auto's picture at rest. Full waits for Open Image Denoise where an
-        // export does, up to seconds at 4K that nothing can interrupt. Auto must
-        // give way to input at once, so there it traces more samples instead, a
-        // short piece at a time, and leaves little to clean. Scenes an export
-        // upscales take no such denoiser: they are the export's picture in both.
-        let settled = matches!(tier, Tier::Final { denoise: Denoise::Guided, .. })
-            && quality.is_some_and(|q| q.denoise && !q.fast_denoise)
-            && source.is_cancellable_preview();
         let prepare_start = std::time::Instant::now();
         let input = source.scene(&request)?;
         #[cfg(feature = "yardstick")]

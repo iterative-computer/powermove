@@ -1459,6 +1459,11 @@ fn playback_holds_a_finished_still_of_a_glass_scene() {
     let mut service = StudioService::default();
     let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Guided };
     let paused = service.render(&source, request(), still).unwrap();
+    // Only a viewer at rest may trade the scene's own denoiser for a lighter one.
+    let export = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
+    let mut other = StudioService::default();
+    let exported = other.render(&source, request(), export).unwrap();
+    assert!(pixels(&other, &exported) == pixels(&service, &paused), "a caller's default weakened an export");
     let next = SceneRequest { ticks: FRAME_30, ..request() };
     let playing = service.render(&source, next, Tier::QualityPlayback).unwrap();
     assert!(playing.timings.reused_history, "an unchanged scene must keep the finished still");
