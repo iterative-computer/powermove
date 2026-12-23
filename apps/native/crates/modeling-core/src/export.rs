@@ -1,9 +1,11 @@
-//! Plain triangle files for printing and for other tools: binary STL and OBJ.
+//! Plain triangle files for printing and for other tools: binary STL, OBJ and 3MF.
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use crate::dsl::BuiltScene;
 use crate::glb::{push_f64, push_usize};
-use crate::math::V3;
+use crate::math::{V3, fround, scramble};
+use crate::preview::{crc32, deflate};
 
 /// Every part's corners and triangles, in the script's own space.
 fn corners(scene: &BuiltScene, part: usize) -> impl Iterator<Item = V3> + '_ {
@@ -83,4 +85,124 @@ pub fn obj(scene: &BuiltScene) -> Vec<u8> {
         base += baked.positions.len();
     }
     s.into_bytes()
+}
+
+/// 3MF in millimetres with z up. Parts keep their names and colours, and share
+/// one corner wherever their faces meet, as slicers expect.
+pub fn three_mf(scene: &BuiltScene) -> Vec<u8> {
+    let mut s = String::with_capacity(96 * scene.total_triangles + 1024);
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><basematerials id=\"1\">");
+    for m in &scene.materials {
+        s.push_str("<base name=\"");
+        push_xml(&mut s, &m.name);
+        s.push_str("\" displaycolor=\"#");
+        for b in m.preview_rgb.iter().flat_map(|c| [c >> 4, c & 15]) {
+            s.push(b"0123456789ABCDEF"[b as usize] as char);
+        }
+        s.push_str("\"/>");
+    }
+    s.push_str("</basematerials>");
+    // Corners count as one when they round to the same 0.1 micrometre.
+    let k = scene.unit_scale * 1e7;
+    for (i, part) in scene.parts.iter().enumerate() {
+        s.push_str("<object id=\"");
+        push_usize(&mut s, i + 2);
+        s.push_str("\" name=\"");
+        push_xml(&mut s, &part.id);
+        s.push_str("\" pid=\"1\" pindex=\"");
+        push_usize(&mut s, part.material_idx);
+        s.push_str("\"><mesh><vertices>");
+        let baked = &scene.meshes[part.mesh_idx].baked;
+        let mask = (baked.positions.len() * 2).next_power_of_two() - 1;
+        let mut table = vec![u32::MAX; mask + 1];
+        let mut kept: Vec<[i64; 3]> = Vec::new();
+        let mut index = Vec::with_capacity(baked.positions.len());
+        for v in corners(scene, i) {
+            let v = [v.x, -v.z, v.y].map(|c| fround(c * k) as i64);
+            let mut at = v.iter().fold(0, |h, &c| scramble(h ^ c as u64)) as usize & mask;
+            while table[at] != u32::MAX && kept[table[at] as usize] != v {
+                at = (at + 1) & mask;
+            }
+            if table[at] == u32::MAX {
+                table[at] = kept.len() as u32;
+                kept.push(v);
+                for (name, c) in ["<vertex x=\"", "\" y=\"", "\" z=\""].into_iter().zip(v) {
+                    s.push_str(name);
+                    push_f64(&mut s, c as f64 * 1e-4);
+                }
+                s.push_str("\"/>");
+            }
+            index.push(table[at] as usize);
+        }
+        s.push_str("</vertices><triangles>");
+        for t in baked.indices.chunks_exact(3) {
+            let t = [t[0], t[1], t[2]].map(|v| index[v as usize]);
+            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+                continue;
+            }
+            for (name, v) in ["<triangle v1=\"", "\" v2=\"", "\" v3=\""].into_iter().zip(t) {
+                s.push_str(name);
+                push_usize(&mut s, v);
+            }
+            s.push_str("\"/>");
+        }
+        s.push_str("</triangles></mesh></object>");
+    }
+    s.push_str("</resources><build>");
+    for i in 0..scene.parts.len() {
+        s.push_str("<item objectid=\"");
+        push_usize(&mut s, i + 2);
+        s.push_str("\"/>");
+    }
+    s.push_str("</build></model>");
+    zip(&[
+        ("[Content_Types].xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>"),
+        ("_rels/.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>"),
+        ("3D/3dmodel.model", &s),
+    ])
+}
+
+fn push_xml(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            c if c < ' ' => {}
+            c => out.push(c),
+        }
+    }
+}
+
+fn zip(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut list = Vec::new();
+    for (name, text) in files {
+        let data = deflate(text.as_bytes());
+        let mut head = Vec::new();
+        // Version 2.0, no flags, deflate, dated 1 January 1980.
+        for v in [20u16, 0, 8, 0, 33] {
+            head.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [crc32(text.as_bytes()), data.len() as u32, text.len() as u32, name.len() as u32] {
+            head.extend_from_slice(&v.to_le_bytes());
+        }
+        list.extend_from_slice(b"PK\x01\x02\x14\0");
+        list.extend_from_slice(&head);
+        list.extend_from_slice(&[0; 10]);
+        list.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        list.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&head);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&data);
+    }
+    let (at, size, n) = (out.len() as u32, list.len() as u32, files.len() as u8);
+    out.extend_from_slice(&list);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+    out.extend_from_slice(&[n, 0, n, 0]);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&at.to_le_bytes());
+    out.extend_from_slice(&[0; 2]);
+    out
 }

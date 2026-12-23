@@ -262,8 +262,8 @@ impl Bits {
         self.put(code.reverse_bits() >> (32 - n), n);
     }
 
-    /// Repeat the last byte `len` times, 3 to 258.
-    fn repeat(&mut self, len: usize) {
+    /// Repeat the `len` bytes, 3 to 258, that began `back` bytes ago.
+    fn repeat(&mut self, len: usize, back: usize) {
         let l = (len - 3) as u32;
         if len == 258 {
             self.symbol(285);
@@ -274,8 +274,48 @@ impl Bits {
             self.symbol(261 + k * 4 + ((l >> k) & 3));
             self.put(l & ((1 << k) - 1), k);
         }
-        self.put(0, 5); // distance 1
+        let d = (back - 1) as u32;
+        let k = d.max(2).ilog2() - 1;
+        let code = if d < 4 { d } else { k * 2 + (d >> k) };
+        self.put(code.reverse_bits() >> 27, 5);
+        if d >= 4 {
+            self.put(d & ((1 << k) - 1), k);
+        }
     }
+}
+
+/// Compress text for a zip archive: each run of bytes seen in the last 32 KB
+/// becomes a pointer to where it was.
+pub fn deflate(raw: &[u8]) -> Vec<u8> {
+    let mut b = Bits { out: Vec::with_capacity(raw.len() / 3 + 64), hold: 0, count: 0 };
+    b.put(0b011, 3); // last block, fixed codes
+    let mut seen = vec![[usize::MAX; 4]; 1 << 14];
+    let mut i = 0;
+    while i < raw.len() {
+        let (mut len, mut back) = (0, 0);
+        if let Some(q) = raw.get(i..i + 4) {
+            let key = u32::from_le_bytes([q[0], q[1], q[2], q[3]]).wrapping_mul(0x9E37_79B1) >> 18;
+            let row = &mut seen[key as usize];
+            for &at in row.iter().filter(|&&at| at < i && i - at <= 32768) {
+                let n = raw[i..].iter().zip(&raw[at..]).take(258).take_while(|(a, b)| a == b).count();
+                if n > len {
+                    (len, back) = (n, i - at);
+                }
+            }
+            row.copy_within(..3, 1);
+            row[0] = i;
+        }
+        if len >= 4 {
+            b.repeat(len, back);
+            i += len;
+        } else {
+            b.symbol(raw[i] as u32);
+            i += 1;
+        }
+    }
+    b.symbol(256);
+    b.put(0, 7);
+    b.out
 }
 
 fn deflate_runs(raw: &[u8]) -> Vec<u8> {
@@ -292,7 +332,7 @@ fn deflate_runs(raw: &[u8]) -> Vec<u8> {
         while run >= 3 {
             // Never leave a rest too short to be a run of its own.
             let len = if run > 258 && run < 261 { run - 3 } else { run.min(258) };
-            b.repeat(len);
+            b.repeat(len, 1);
             run -= len;
         }
         for _ in 0..run {
@@ -312,7 +352,7 @@ const CRC_NIB: [u32; 16] = [
     0x9B64_C2B0, 0x86D3_D2D4, 0xA00A_E278, 0xBDBDF21C,
 ];
 
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc ^= b as u32;

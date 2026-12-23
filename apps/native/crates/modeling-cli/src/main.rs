@@ -447,7 +447,7 @@ fn parse_usize(b: &[u8]) -> usize {
 }
 
 const USAGE: &[u8] = b"\
-usage: pm-forge build file.pmm... [-o out.glb|out.stl|out.obj|folder/] [--preview out.png]
+usage: pm-forge build file.pmm... [-o out.glb|out.stl|out.3mf|out.obj|folder/] [--preview out.png]
   build    build and check each file ('-' reads standard input) and print one line for it
   eval     the same, printing JSON
   spec     print the language guide
@@ -527,18 +527,22 @@ fn run(path: &[u8], o: &Options, said: &mut Said) -> bool {
         return said.complain(o, path, b"input is not valid UTF-8");
     };
     let out = o.out.map(|out| target(out, path));
-    let stl = out.as_ref().is_some_and(|p| p.ends_with(b".stl"));
-    let obj = out.as_ref().is_some_and(|p| p.ends_with(b".obj"));
-    let glb = (out.is_some() && !stl && !obj).then_some(o.compress);
-    let (scene, chunks) = match dsl::build(src, o.strict, glb, stl || obj || o.png.is_some()) {
+    let write: Option<fn(&dsl::BuiltScene) -> Vec<u8>> = match out.as_deref() {
+        Some(p) if p.ends_with(b".stl") => Some(export::stl),
+        Some(p) if p.ends_with(b".3mf") => Some(export::three_mf),
+        Some(p) if p.ends_with(b".obj") => Some(export::obj),
+        _ => None,
+    };
+    let glb = (out.is_some() && write.is_none()).then_some(o.compress);
+    let (scene, chunks) = match dsl::build(src, o.strict, glb, write.is_some() || o.png.is_some()) {
         Ok(v) => v,
         Err(e) => return said.complain(o, path, e.describe(src).as_bytes()),
     };
     if let Some(out) = &out {
-        let ok = match &chunks {
-            Some(c) => write_glb_chunks(out, c),
-            None if stl => write_file(out, &export::stl(&scene)),
-            None => write_file(out, &export::obj(&scene)),
+        let ok = match (&chunks, write) {
+            (Some(c), _) => write_glb_chunks(out, c),
+            (_, Some(write)) => write_file(out, &write(&scene)),
+            _ => false,
         };
         if !ok {
             return said.complain(o, path, b"failed to write the model");
@@ -554,15 +558,32 @@ fn run(path: &[u8], o: &Options, said: &mut Said) -> bool {
     for w in &scene.warnings {
         said.note(o, path, b"warning: ", w.describe(src).as_bytes());
     }
-    let mut s = if o.json { scene.to_report_json() } else { scene.summary() };
-    if !o.json {
-        s.push_str(", ");
-        glb::push_f64(&mut s, ((now() - start) * 100.0) as u64 as f64 / 100.0);
-        s.push_str(" ms");
-    }
-    s.push('\n');
+    let mut s = match (o.json, o.parts) {
+        (true, _) => scene.to_report_json(),
+        // The only part's own line already says how big the model is.
+        (_, true) if scene.parts.len() == 1 => Default::default(),
+        _ => scene.summary(),
+    };
     if o.parts {
+        if !s.is_empty() {
+            s.push('\n');
+        }
         s.push_str(&scene.part_lines());
+        if !o.json && scene.parts.len() == 1 {
+            s.pop();
+            s.push_str(", ");
+            glb::push_usize(&mut s, scene.total_triangles);
+            s.push_str(" triangles,");
+            s.push_str(scene.unit());
+            s.push('\n');
+        }
+    } else {
+        if !o.json {
+            s.push_str(", ");
+            glb::push_f64(&mut s, ((now() - start) * 100.0) as u64 as f64 / 100.0);
+            s.push_str(" ms");
+        }
+        s.push('\n');
     }
     if o.many {
         said.out.extend_from_slice(path);

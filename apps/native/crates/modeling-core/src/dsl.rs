@@ -29,6 +29,17 @@ const MAX_PARTS: usize = 8_192;
 /// More holes than this cannot fit one part's triangle budget.
 const MAX_HOLES: usize = 16_384;
 
+/// How many metres a named unit is.
+fn unit(name: &str) -> Option<f64> {
+    Some(match name {
+        "mm" => 0.001,
+        "cm" => 0.01,
+        "m" => 1.0,
+        "in" => 0.0254,
+        _ => return None,
+    })
+}
+
 /// Tiny flat map (zero BTreeMap monomorphization bloat, faster for <256 items!).
 #[derive(Clone)]
 struct SmallMap<K, V>(Vec<(K, V)>);
@@ -199,7 +210,7 @@ impl BuiltScene {
         s
     }
 
-    fn unit(&self) -> &'static str {
+    pub fn unit(&self) -> &'static str {
         match self.unit_scale {
             0.001 => " mm",
             0.01 => " cm",
@@ -707,6 +718,13 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
+    fn is_unit_line(&self, name: &str) -> bool {
+        let end = |t| matches!(t, Tok::Newline | Tok::Semi | Tok::Eof);
+        let next = self.peek_at(1);
+        (end(next) || (matches!(next, Tok::Num(_)) && end(self.peek_at(2))))
+            && self.defs.get(&name).is_none() && self.vars.get(&name).is_none()
+    }
+
     fn exec_stmt(&mut self, parent_tf: Transform, parent_mat: Option<usize>, prefix: &str) -> Result<()> {
         // 1. Keywords: units, mat/M, def, for, col/stack
         if let Tok::Ident(kw) = self.peek() {
@@ -714,13 +732,17 @@ impl<'a> Eval<'a> {
                 "units" | "u" => {
                     self.bump();
                     let u = self.expect_ident()?;
-                    self.unit_scale = match u {
-                        "mm" => 0.001,
-                        "cm" => 0.01,
-                        "m" => 1.0,
-                        "in" => 0.0254,
-                        _ => return Err("unknown units (use mm, cm, m, in)"),
-                    };
+                    self.unit_scale = unit(u).ok_or("unknown units (use mm, cm, m, in)")?;
+                    return Ok(());
+                }
+                // `cm` or `cm 48` on a line of its own: units and roundness.
+                "mm" | "cm" | "m" | "in" if self.is_unit_line(kw) => {
+                    self.bump();
+                    self.unit_scale = unit(kw).unwrap_or(1.0);
+                    if let Tok::Num(n) = self.peek() {
+                        self.bump();
+                        self.seg = Some((fround(n) as usize).clamp(3, 512));
+                    }
                     return Ok(());
                 }
                 "seg" if self.peek_at(1) != Tok::Eq => {

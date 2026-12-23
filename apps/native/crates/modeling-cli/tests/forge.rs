@@ -96,3 +96,42 @@ fn many_files_come_out_in_order_and_whole() {
     assert_eq!((0..20).filter(|i| dir.join(format!("p{i:02}.glb")).exists()).count(), 19);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_3mf_unpacks_to_closed_parts_in_millimetres() {
+    let path = std::env::temp_dir().join(format!("pm-forge-{}.3mf", std::process::id()));
+    let (ok, out, err) = forge(&["build", "-", "-o", path.to_str().unwrap(), "--parts"], "cm\nM red paint #f00\nbox: B(2,1,3)-C(.25,0)\nball: S(1)@5:red");
+    assert!(ok, "{err}");
+    assert!(out.starts_with("2 parts, "), "{out}");
+    // `unzip` checks every checksum as it goes.
+    let text = Command::new("unzip").arg("-p").arg(&path).arg("3D/3dmodel.model").output();
+    std::fs::remove_file(&path).unwrap();
+    let Ok(text) = text else { return };
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("unit=\"millimeter\"") && text.contains("displaycolor=\"#FF0000\"") && text.contains("name=\"ball\""));
+    let numbers = |s: &str| s.split('"').skip(1).step_by(2).map(|n| n.parse().unwrap()).collect::<Vec<f64>>();
+    for (object, volume) in text.split("<object ").skip(1).zip([6000.0 - 196.0, 4150.0]) {
+        let corners: Vec<_> = object.split("<vertex ").skip(1).map(|v| numbers(v.split("/>").next().unwrap())).collect();
+        let faces: Vec<_> = object.split("<triangle ").skip(1).map(|v| numbers(v.split("/>").next().unwrap())).collect();
+        let mut edges = std::collections::HashMap::new();
+        let mut six = 0.0;
+        for f in &faces {
+            let [a, b, c] = [0, 1, 2].map(|i| &corners[f[i] as usize]);
+            six += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                *edges.entry((f[i] as usize, f[j] as usize)).or_insert(0) += 1;
+            }
+        }
+        assert!(edges.iter().all(|(&(a, b), n)| edges.get(&(b, a)) == Some(n)));
+        assert!((six / 6.0 / volume - 1.0).abs() < 0.02, "{} {volume}", six / 6.0);
+    }
+}
+
+#[test]
+fn one_part_is_reported_on_one_line() {
+    let (_, out, _) = forge(&["build", "-", "--parts"], "cm\nB(2,1,3)");
+    assert_eq!(out, "p1 x -1..1 y -0.5..0.5 z -1.5..1.5 vol 6, 12 triangles, cm\n");
+    let (_, out, _) = forge(&["build", "-"], "cm\nB(2,1,3)");
+    assert!(out.starts_with("1 part, 12 triangles, 2 x 1 x 3 cm, ") && out.ends_with(" ms\n"), "{out}");
+}

@@ -5,15 +5,19 @@
 ```sh
 cargo build --release --locked -p pm-modeling-cli
 pm-forge build bracket.pmm -o bracket.glb --parts   # size, volume and holes of every part
-pm-forge build bracket.pmm -o bracket.stl           # or .obj
-pm-forge build *.pmm -o out/                        # several models in one run
+pm-forge build bracket.pmm -o bracket.stl           # or .3mf, .obj
+pm-forge build *.pmm -o out/                        # several models at once
 pm-forge build bracket.pmm --preview bracket.png    # four quick views
 ```
 
 - A build only succeeds when every part is closed and does not cross itself. Errors give the line, the column and the text they are about.
 - Likely mistakes, such as a cut that misses the body, are warnings on stderr. The model is still written.
-- `bev` and `shell` work on cut and joined bodies as well as on single shapes. A bevel has to be narrower than the edges next to it, and a wall thinner than the smallest feature.
+- `bev` and `shell` work on cut and joined bodies as well as on single shapes. A bevel that is too wide for the body is refused. A feature thinner than two walls stays solid.
 - GLB files use `EXT_meshopt_compression`. Add `--raw-glb` for readers without it.
+- 3MF files are in millimetres with z up. Parts keep their names and colours.
+- `cm 48` on the first line sets the units and how many sides round shapes get. `u cm` and `seg 48` do the same separately.
+- `S(r,segments,rings)` sets both counts of a sphere.
+- Many files in one run are built side by side on several cores. Reports still come in the order given.
 - `--json` prints the report in a fixed form for programs.
 
 ## Rendering a model in Studio

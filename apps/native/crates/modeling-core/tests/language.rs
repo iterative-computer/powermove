@@ -299,3 +299,24 @@ fn walls_thicker_than_a_part_fill_it() {
     }
     fails("(B(1)-B(.4)@.5,.5,.5)shell(.6)", "no room");
 }
+
+#[test]
+fn one_line_sets_units_and_roundness() {
+    let short = scene("cm 48\nC(3,2)\nS(1)@9");
+    assert_eq!(short.unit_scale, 0.01);
+    assert_eq!(short.total_triangles, scene("u cm\nseg 48\nC(3,2)\nS(1)@9").total_triangles);
+    assert_eq!(scene("mm\nC(3,2)").total_triangles, scene("C(3,2)").total_triangles);
+    // The same letters still work as names.
+    assert_eq!(scene("m=2;B(m)").unit_scale, 1.0);
+    assert_eq!(scene("D in=B(1)\nin").parts.len(), 1);
+}
+
+#[test]
+fn printers_get_closed_named_coloured_parts() {
+    let s = scene("cm\nlid: B(2)-C(.5,0)\npin: C(.5,3)@4");
+    let file = pm_modeling_core::export::three_mf(&s);
+    assert!(file.starts_with(b"PK\x03\x04"));
+    let at = file.len() - 22;
+    let word = |i: usize| u32::from_le_bytes(file[i..i + 4].try_into().unwrap()) as usize;
+    assert_eq!((&file[at..at + 4], word(at + 12) + word(at + 16)), (&b"PK\x05\x06"[..], at));
+}

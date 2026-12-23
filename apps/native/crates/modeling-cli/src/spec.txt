@@ -1,4 +1,4 @@
-.pmm: one solid per line, y up, shapes centred on the origin. First line `u cm` sets units (m), `seg 48` roundness (32)
+.pmm: one solid per line, y up, shapes centred on the origin. First line `cm 48` sets units (m) and roundness (32)
 SHAPES B(w,h,d) C(r,h) K(rbottom,rtop,h) S(r) T(R,r) R(router,rinner,h) CAP(r,h) RB(w,h,d,round)
  L(outline r,y) lathe, solid to the axis unless the outline ends where it starts, P(outline,h,holes) plate, LO([y,outline; y,outline]) loft, SW(outline,path) sweep, W(path,r) tube, r may be [r0,r1..]
  G(teeth,module,h,bore) gear, TH(r,pitch,len) thread. One more number sets segments: C(r,h,64)
@@ -14,7 +14,7 @@ LOOK :steel, or M red paint #c33 r.4 m0 tr.9 then :red. Presets steel aluminum c
 NAMES a=3; body=B(4,1,2); D leg(h)=C(.2,h)~ then leg(3)@1,,1; `top: B(..)` names a part
 LISTS [cos(a),sin(a) for a in 0..360 by 15]; for i in 0..3 { S(1)@i*3,, }
 EXAMPLE
-u cm
+cm
 base: P(RR(12,8,1),1,HR(6,3.5,.3)+hole(0,0,1))~:steel
 cup: (C(3,5)~bev(rim,.3)-C(2.5,9)~.5)@1:ceramic
-RUN pm-forge build a.pmm -o a.glb --parts. It succeeds only if watertight. --preview a.png draws it
+RUN pm-forge build a.pmm -o a.glb --parts (or .stl .3mf). Fails if not watertight. --preview a.png draws it
