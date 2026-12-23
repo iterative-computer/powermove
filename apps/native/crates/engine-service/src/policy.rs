@@ -183,6 +183,14 @@ pub(crate) struct StudioAuto {
     at_rest: Option<f64>,
     /// Frames of this scene were too slow at a higher step.
     lowered: bool,
+    /// The scene's state now, and the last one whose cost was seen.
+    pub content: u64,
+    seen: Option<u64>,
+    /// Whether it plays now, and did at the last moving frame.
+    pub transport: bool,
+    playing: bool,
+    /// The step before a run that began with an edit not yet seen.
+    before_edit: Option<usize>,
     /// The step left for this one and its cost, until they are compared.
     left: Option<(usize, f64)>,
     /// The cost that going down hardly changed (ms): it is not tried again
@@ -239,9 +247,25 @@ impl StudioAuto {
             self.size = size;
             (self.fixed, self.left, self.no_help, self.climbed) = (0., None, None, false);
             (self.at_rest, self.lowered) = (None, false);
-            self.change(self.within(Self::UNSEEN * self.frame_ms * 60. / 1000.));
+            (self.seen, self.before_edit) = (None, None);
+            self.change(self.unseen());
+        }
+        // A play right after an edit, before a frame of it was timed, starts
+        // as for a scene not seen yet: rather up from there than losing
+        // pictures on the way down.
+        if self.transport && !std::mem::replace(&mut self.playing, true)
+            && self.seen != Some(self.content)
+            && self.unseen() > self.step
+        {
+            self.before_edit = Some(self.step);
+            self.left = None;
+            self.change(self.unseen());
         }
         (Self::SCALES[self.step], self.epoch)
+    }
+
+    fn unseen(&self) -> usize {
+        self.within(Self::UNSEEN * self.frame_ms * 60. / 1000.)
     }
 
     /// The scale moving frames have now.
@@ -269,8 +293,14 @@ impl StudioAuto {
         if self.doc != doc || !ms.is_finite() || !(scale > 0.) {
             return;
         }
+        self.seen = Some(self.content);
+        let before_edit = self.before_edit.take();
         let full = ms * Self::OF_REST * (Self::FIXED + (1. - Self::FIXED) / (scale * scale));
         if self.at_rest.is_some_and(|known| full < 1.25 * known) {
+            if let Some(step) = before_edit.filter(|step| *step < self.step) {
+                self.left = None;
+                self.change(step);
+            }
             return;
         }
         self.at_rest = Some(full);
@@ -347,6 +377,7 @@ impl StudioAuto {
         if self.measured < 5 {
             return;
         }
+        self.seen = Some(self.content);
         let limit = if self.measured <= QUICK_PLAYS as usize { Self::LATE_AT_FIRST } else { Self::LATE };
         if self.late >= limit && self.step + 1 < Self::SCALES.len() {
             // Skip the steps that are likely to miss too, or only just fit,
@@ -363,7 +394,7 @@ impl StudioAuto {
                 return;
             }
             self.left = Some((self.step, sustained));
-            self.lowered = true;
+            (self.lowered, self.before_edit) = (true, None);
             self.change(target);
         } else if self.step > 0 {
             // In the middle of a run only for full size or a clear gain: one
@@ -396,7 +427,7 @@ impl StudioAuto {
             ordered.sort_unstable_by(f64::total_cmp);
             self.climb(ordered[2]);
         }
-        self.climbed = false;
+        (self.climbed, self.playing) = (false, false);
         self.change(self.step);
     }
 
@@ -867,6 +898,63 @@ mod tests {
         auto.motion(1, "main", (7680, 4320), FRAME_30);
         auto.rested(1, 1., 1.);
         assert_eq!(auto.motion(1, "main", (7680, 4320), FRAME_30).0, 0.5, "the scaler's memory");
+    }
+
+    /// Play pressed before a picture of the scene, or of its last edit, was
+    /// timed: the run starts low and goes up once, when its frames are quick.
+    #[test]
+    fn studio_auto_starts_low_after_an_edit_it_has_not_seen() {
+        const UHD: (u32, u32) = (3840, 2160);
+        let motion = |a: &mut StudioAuto| a.motion(1, "main", UHD, 1000. / 60.).0;
+        let run = |a: &mut StudioAuto, full_ms: f64| {
+            let mut scales = vec![];
+            for _ in 0..120 {
+                a.transport = true;
+                let scale = motion(a);
+                if scales.last() != Some(&scale) { scales.push(scale); }
+                a.record(full_ms * scale * scale);
+            }
+            scales
+        };
+        // At once after opening it.
+        for (full_ms, scales) in [(9., vec![0.375, 1.]), (40., vec![0.375])] {
+            let mut auto = StudioAuto::default();
+            motion(&mut auto);
+            assert_eq!(run(&mut auto, full_ms), scales);
+        }
+        let seen = || {
+            let mut auto = StudioAuto::default();
+            motion(&mut auto);
+            auto.rested(1, 37., 1.);
+            auto.rest();
+            auto
+        };
+        assert_eq!(run(&mut seen(), 9.), [1.]);
+        for (full_ms, scales) in [(9., vec![0.375, 1.]), (40., vec![0.375])] {
+            let mut auto = seen();
+            auto.content = 2;
+            assert_eq!(run(&mut auto, full_ms), scales, "just edited");
+        }
+        // Too short a run to go up again: the next picture at rest does it,
+        // unless the edit made the scene slower.
+        for (rest_ms, scale) in [(38., 1.), (106., 0.5)] {
+            let mut auto = seen();
+            auto.content = 2;
+            auto.transport = true;
+            assert_eq!(motion(&mut auto), 0.375);
+            auto.rest();
+            auto.rested(1, rest_ms, 1.);
+            assert_eq!(motion(&mut auto), scale);
+        }
+        // Dragging the edit showed what it costs.
+        let mut auto = seen();
+        for content in 2..12 {
+            auto.content = content;
+            motion(&mut auto);
+            auto.record(9.);
+        }
+        auto.transport = true;
+        assert_eq!(motion(&mut auto), 1.);
     }
 
     /// The same 20 ms a frame is quick for 24 and 30 frames a second and too
