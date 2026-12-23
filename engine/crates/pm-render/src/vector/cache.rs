@@ -93,6 +93,7 @@ impl ScenePage {
     fn ensure(
         &mut self,
         device: &wgpu::Device,
+        kept: &mut Kept,
         width: u32,
         height: u32,
         bytes: u64,
@@ -116,7 +117,7 @@ impl ScenePage {
         if bytes > self.value_capacity {
             released += self.values.as_ref().map_or(0, |_| self.value_capacity);
             self.value_capacity = crate::coverage::bounded_capacity(bytes, 16, value_limit)?;
-            self.values = Some(crate::coverage::buffer(device, self.value_capacity));
+            self.values = Some(kept.values(device, self.value_capacity));
         }
         if width > self.width || height > self.height {
             released += u64::from(self.width) * u64::from(self.height) * 4;
@@ -130,8 +131,8 @@ impl ScenePage {
             } else {
                 (width, height)
             };
-            let texture =
-                device.create_texture(&crate::coverage::page_descriptor(self.width, self.height));
+            let desc = crate::coverage::page_descriptor(self.width, self.height);
+            let texture = kept.blocks.texture(device, &desc);
             self.view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
             self.texture = Some(texture);
         }
@@ -140,6 +141,47 @@ impl ScenePage {
 
     fn bytes(&self) -> u64 {
         self.value_capacity + u64::from(self.width) * u64::from(self.height) * 4
+    }
+}
+
+/// GPU memory for the scenes of later frames.
+#[derive(Default)]
+struct Kept {
+    /// Pages and rasters lie in these.
+    blocks: pm_gpu::Blocks,
+    /// Coverage value buffers no page uses, with their bytes, oldest first.
+    /// Each batch clears the values it uses.
+    values: Vec<(wgpu::Buffer, u64)>,
+}
+
+impl Kept {
+    fn values(&mut self, device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
+        match self.values.iter().position(|(_, kept)| *kept == bytes) {
+            Some(index) => self.values.remove(index).0,
+            None => crate::coverage::buffer(device, bytes),
+        }
+    }
+
+    fn keep(&mut self, pages: &mut [ScenePage]) {
+        for page in pages {
+            if let Some(buffer) = page.values.take() {
+                self.values.push((buffer, page.value_capacity));
+            }
+        }
+        self.fit();
+    }
+
+    /// Down to a sixth of the budget for blocks: none unless playing.
+    fn fit(&mut self) {
+        let room = self.blocks.budget() / 6;
+        let mut bytes: u64 = self.values.iter().map(|(_, bytes)| bytes).sum();
+        self.values.retain(|(_, kept)| {
+            let fits = bytes <= room;
+            if !fits {
+                bytes -= kept;
+            }
+            fits
+        });
     }
 }
 
@@ -744,6 +786,7 @@ pub struct VectorCache {
     /// The paint target batched scenes share before each is copied into
     /// its own texture (scratch: held by the frame's encoder).
     batch_atlas: Option<BatchAtlas>,
+    kept: Kept,
 }
 
 /// The shared paint target of a batch of coverage scenes.
@@ -855,7 +898,14 @@ impl VectorCache {
             svg_raster_misses: 0,
             batching: true,
             batch_atlas: None,
+            kept: Kept::default(),
         }
+    }
+
+    /// Places large rasters and coverage pages in `blocks`.
+    pub fn with_blocks(mut self, blocks: &pm_gpu::Blocks) -> Self {
+        self.kept.blocks = blocks.clone();
+        self
     }
 
     /// Whether [`Self::prepare_scenes_in`] batches missing scenes (on by
@@ -938,6 +988,7 @@ impl VectorCache {
         }
         self.frame_slots.reset(SLOT_KEEP_BYTES);
         self.fit_scene_scratch(self.max_bytes);
+        self.kept.fit();
         self.svg_fallbacks.clear();
         self.evict(
             self.max_bytes.saturating_sub(self.scene_scratch_bytes()),
@@ -950,6 +1001,7 @@ impl VectorCache {
     /// stay (lease pressure, between frames: every entry may go).
     pub fn trim(&mut self, budget: u64) {
         self.fit_scene_scratch(budget);
+        self.kept.fit();
         self.evict(
             budget.saturating_sub(self.scene_scratch_bytes()),
             self.max_entries,
@@ -1026,6 +1078,8 @@ impl VectorCache {
         self.scene_batch = Batch::default();
         self.outline_scratch = OutlineScratch::default();
         self.scene_outlines.clear();
+        self.kept.keep(&mut self.scene_pages);
+        self.kept.keep(&mut self.own_pages);
         self.scene_pages.clear();
         self.scene_pages.shrink_to_fit();
         self.paint_data = Vec::new();
@@ -1050,6 +1104,7 @@ impl VectorCache {
         }
         self.paint_data = Vec::new();
         self.own_slots = UploadSlots::default();
+        self.kept.keep(&mut self.own_pages);
         self.own_pages = Vec::new();
     }
 
@@ -1596,7 +1651,7 @@ impl VectorCache {
         if self.scene_pages.is_empty() {
             self.scene_pages.push(ScenePage::default());
         }
-        match self.scene_pages[0].ensure(device, page.0, page.1, self.scene_batch.bytes()) {
+        match self.scene_pages[0].ensure(device, &mut self.kept, page.0, page.1, self.scene_batch.bytes()) {
             Ok(replaced) => self.frame_replaced += replaced,
             Err(_) => {
                 pm_perf::add(
@@ -1769,7 +1824,7 @@ impl VectorCache {
                 height: rect.height.max(1),
                 depth_or_array_layers: 1,
             };
-            let out = device.create_texture(&wgpu::TextureDescriptor {
+            let out = self.kept.blocks.texture(device, &wgpu::TextureDescriptor {
                 label: Some("pm vector level 2"),
                 size,
                 mip_level_count: 1,
@@ -1923,7 +1978,7 @@ impl VectorCache {
                 self.scene_batch.reset_transformed(&page_items(i));
             }
             let page = &mut pages[i];
-            let replaced = page.ensure(device, w, h, self.scene_batch.bytes())?;
+            let replaced = page.ensure(device, &mut self.kept, w, h, self.scene_batch.bytes())?;
             if in_frame {
                 self.frame_replaced += replaced;
             }
@@ -1941,7 +1996,7 @@ impl VectorCache {
             )?;
         }
         let format = pm_gpu::working_format(precision);
-        let out = device.create_texture(&wgpu::TextureDescriptor {
+        let out = self.kept.blocks.texture(device, &wgpu::TextureDescriptor {
             label: Some("pm vector level 2"),
             size: wgpu::Extent3d {
                 width: rect.width.max(1),
@@ -2276,6 +2331,7 @@ mod scene_pool_tests {
         assert!(
             page.ensure(
                 &gpu.device,
+                &mut Kept::default(),
                 1,
                 1,
                 limits.max_storage_buffer_binding_size + 1
@@ -2283,7 +2339,7 @@ mod scene_pool_tests {
             .is_err()
         );
         assert!(
-            page.ensure(&gpu.device, limits.max_texture_dimension_2d + 1, 1, 16)
+            page.ensure(&gpu.device, &mut Kept::default(), limits.max_texture_dimension_2d + 1, 1, 16)
                 .is_err()
         );
         assert_eq!(page.bytes(), 0);

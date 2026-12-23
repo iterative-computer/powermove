@@ -23,6 +23,7 @@
 #[cfg(feature = "decode-in")]
 pub mod decode_in;
 
+pub mod blocks;
 pub mod device;
 #[cfg(feature = "glsl")]
 pub mod glsl;
@@ -31,6 +32,7 @@ pub mod msl;
 pub mod readback;
 pub mod target;
 
+pub use blocks::Blocks;
 pub use device::{DeviceError, Gpu};
 pub use target::{Target, TargetPool, working_format};
 

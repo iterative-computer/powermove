@@ -45,22 +45,7 @@ impl Target {
         format: wgpu::TextureFormat,
         usage: wgpu::TextureUsages,
     ) -> Target {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Target { texture, view }
+        Target::wrap(device.create_texture(&descriptor(label, width, height, format, usage)))
     }
 
     /// A target with its full mip chain in the same texture; `view` reads
@@ -124,6 +109,29 @@ impl Target {
     }
 }
 
+fn descriptor(
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::TextureDescriptor<'_> {
+    wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Key {
     width: u32,
@@ -169,6 +177,7 @@ pub struct TargetPool {
     /// Bytes held by targets in the pool and taken from it.
     live_bytes: u64,
     created: u64,
+    blocks: crate::Blocks,
 }
 
 impl Default for TargetPool {
@@ -186,6 +195,7 @@ impl Default for TargetPool {
             eviction_bytes: 0,
             live_bytes: 0,
             created: 0,
+            blocks: Default::default(),
         }
     }
 }
@@ -197,9 +207,19 @@ impl TargetPool {
     }
     /// The total pool ceiling for visible playback, including the base
     /// pool. This grant can exceed the ordinary free budget.
+    ///
+    /// Half as much again stays in [`Self::blocks`] from one frame to the
+    /// next: what a frame of large moving shapes uses. The frames in flight
+    /// hold as much each, so the peak is the same with or without it.
     pub fn set_playback_budget(&mut self, bytes: u64) {
         self.playback_budget = bytes;
+        self.blocks.set_budget(bytes / 2 * 3);
         self.evict_over(self.retention_budget());
+    }
+
+    /// The memory its large targets lie in, for the frame's other textures.
+    pub fn blocks(&self) -> &crate::Blocks {
+        &self.blocks
     }
 
     pub fn playback_retention(&self) -> bool {
@@ -232,6 +252,7 @@ impl TargetPool {
     /// Retire sizes animation has stopped using. Exact dimensions preserve
     /// textureDimensions/UV semantics in every existing shader and export.
     pub fn begin_frame(&mut self) {
+        self.blocks.begin_frame();
         // A frame that never reached [`Self::end_frame`] (an early return)
         // still starts within the free budget.
         self.retired.retain(|(_, done)| !complete(done));
@@ -302,7 +323,10 @@ impl TargetPool {
             return target;
         }
         pm_perf::bump(pm_perf::Counter::TargetPoolMisses);
-        let target = Target::new(device, "pm working target", width, height, format, usage);
+        let target = Target::wrap(self.blocks.texture(
+            device,
+            &descriptor("pm working target", width, height, format, usage),
+        ));
         self.live_bytes += target.bytes();
         self.created += 1;
         target
