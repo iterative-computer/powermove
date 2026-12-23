@@ -6019,6 +6019,12 @@ impl Renderer {
         let caps2 = self.effective_scene_caps2(0);
         // Compile a single RT pipeline (`main_compact`) for BOTH base and
         // compacted adaptive passes, cutting cold Metal shader compile time in half.
+        while interrupt.is_some() && !self.compact_pipeline_comes(specialize_mask, caps2, opaque_native) {
+            if cancelled() {
+                return Err(crate::SUPERSEDED.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         self.ensure_compact_pipeline(specialize_mask, caps2, opaque_native);
         let glow_add = self.ensure_glow_add(specialize_mask.filter(|_| use_rt));
 
