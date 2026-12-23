@@ -182,7 +182,7 @@ pub(crate) struct StudioAuto {
     /// The cost that going down hardly changed (ms): it is not tried again
     /// for frames like those.
     no_help: Option<f64>,
-    /// How long frames have been late at a stretch (ms).
+    /// How far frames are behind at this step, in frames. Quick ones catch up.
     late: f64,
     /// Frames in a row that would have fit a higher step.
     cheap: u32,
@@ -193,9 +193,16 @@ impl StudioAuto {
     const SCALES: [f64; 7] = [1., 5. / 6., 0.75, 2. / 3., 0.5, 0.375, 0.25];
     /// Larger views start lower: the scaler for them takes gigabytes.
     const STARTS_FULL: f64 = 3840. * 2160.;
-    /// Frames are late for this long (ms) before the size changes: something
-    /// else on the GPU for a moment is not worth a visible change.
-    const LATE: f64 = 250.;
+    /// Frames keep this share of their time free: one in ten takes longer.
+    const HELD: f64 = 0.85;
+    /// This many frames behind, the size changes: pictures are being lost. A
+    /// stall counts for half a frame, however long: something else on the GPU
+    /// for a moment is not worth a visible change.
+    const LATE: f64 = 4.;
+    /// A step that does not hold shows it at once.
+    const LATE_AT_FIRST: f64 = 2.;
+    /// The share of a frame that usually costs the same at any size.
+    const FIXED: f64 = 0.15;
 
     fn change(&mut self, step: usize) {
         self.step = step;
@@ -274,6 +281,8 @@ impl StudioAuto {
         }
         self.recent_ms.rotate_left(1);
         self.recent_ms[3] = ms;
+        let over = ms / self.frame_ms - Self::HELD;
+        self.late = (self.late + over.min(0.5)).clamp(0., Self::LATE);
         // The third slowest time preserves the three-of-four debounce and
         // ignores up to two startup stalls when predicting a new grid.
         let mut ordered = self.recent_ms;
@@ -285,17 +294,17 @@ impl StudioAuto {
         if self.measured < 5 {
             return;
         }
-        self.late = if sustained > self.frame_ms { self.late + ms } else { 0. };
-        if self.late >= Self::LATE && self.step + 1 < Self::SCALES.len() {
+        let limit = if self.measured <= QUICK_PLAYS as usize { Self::LATE_AT_FIRST } else { Self::LATE };
+        if self.late >= limit && self.step + 1 < Self::SCALES.len() {
             // Skip the steps that are likely to miss too, or only just fit,
             // instead of going down again a moment later. This goes by the
-            // pixels: by the fixed share, a frame that hardly gets cheaper
+            // usual share, not the one seen: a frame that hardly gets cheaper
             // with its size would end up tiny for nothing.
             let last = Self::SCALES.len() - 1;
-            let pixels = |step: usize| Self::SCALES[step].powi(2);
+            let cost = |step: usize| Self::FIXED + (1. - Self::FIXED) * Self::SCALES[step].powi(2);
             let target = (self.step + 1..last)
                 .find(|step| {
-                    sustained * pixels(*step) / pixels(self.step) < PLAY_FITS * self.frame_ms
+                    sustained * cost(*step) / cost(self.step) < PLAY_FITS * self.frame_ms
                 })
                 .unwrap_or(last);
             if self.no_help.is_some_and(|ms| sustained < 1.25 * ms) {
@@ -304,7 +313,10 @@ impl StudioAuto {
             self.left = Some((self.step, sustained));
             self.change(target);
         } else if self.step > 0 {
-            let fits = self.predict(ms, self.step - 1) < PLAY_FITS * self.frame_ms;
+            // In the middle of a run only for full size or a clear gain: one
+            // step hardly shows, its change might. It waits for a pause.
+            let worth = self.step.saturating_sub(2);
+            let fits = self.predict(ms, worth) < PLAY_FITS * self.frame_ms;
             self.cheap = if fits { self.cheap + 1 } else { 0 };
             if self.cheap >= QUICK_PLAYS && !self.climbed {
                 self.climbed = true;
@@ -708,12 +720,12 @@ mod tests {
         let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30);
         let (initial, epoch) = motion(&mut auto);
         assert_eq!(initial, 1.);
-        for ms in [600., 50., 32., 32., 32., 32., 34., 28., 34.] {
+        for ms in [600., 50., 27., 27., 27., 27., 34., 27., 34.] {
             auto.record(ms);
             assert_eq!(motion(&mut auto).0, initial);
         }
         // A quarter of a second of late frames, not less.
-        for _ in 0..8 {
+        for _ in 0..7 {
             assert_eq!(motion(&mut auto).0, initial);
             auto.record(35.);
         }
@@ -778,12 +790,28 @@ mod tests {
         for ms in [600., 92., 26., 95., 90., 90., 90.] {
             auto.record(ms);
         }
-        // At 90 ms at full, two thirds would still cost about 40. Half fits.
-        // Go directly there with just one history reset.
-        assert_eq!(motion(&mut auto), (0.5, epoch + 1));
+        // At 90 ms at full, half would still cost about 33 with what does not
+        // shrink. Go directly below it with just one history reset.
+        assert_eq!(motion(&mut auto), (0.375, epoch + 1));
         auto.record(900.);
-        for _ in 0..30 { auto.record(32.); }
-        assert_eq!(motion(&mut auto), (0.5, epoch + 1));
+        for _ in 0..30 { auto.record(27.); }
+        assert_eq!(motion(&mut auto), (0.375, epoch + 1));
+    }
+
+    /// Frames that fit but for a few lose pictures too, if those take more
+    /// than the others leave free. A quarter of a second of other work on the
+    /// GPU, in a run that holds, changes nothing.
+    #[test]
+    fn studio_auto_counts_the_slow_frames_among_quick_ones() {
+        let play = |frames: &dyn Fn(usize) -> f64| {
+            let mut auto = StudioAuto::default();
+            auto.motion(1, "main", HD, 1000. / 60.);
+            for frame in 0..240 { auto.record(frames(frame)); }
+            auto.motion(1, "main", HD, 1000. / 60.).0
+        };
+        assert!(play(&|frame| if frame % 5 == 0 { 24. } else { 14. }) < 1.);
+        assert_eq!(play(&|frame| if frame % 10 == 0 { 24. } else { 12. }), 1.);
+        assert_eq!(play(&|frame| if (120..127).contains(&frame) { 35. } else { 11. }), 1.);
     }
 
     /// Work beside it on the GPU slows frames of every size. One step shows
@@ -795,7 +823,7 @@ mod tests {
         motion(&mut auto);
         for _ in 0..5 {
             for _ in 0..100 {
-                auto.record(36.);
+                auto.record(35.);
             }
             assert_eq!(motion(&mut auto), 5. / 6.);
             auto.rest();
@@ -805,6 +833,27 @@ mod tests {
             auto.record(80.);
         }
         assert!(motion(&mut auto) < 5. / 6.);
+    }
+
+    /// A long run goes back up on its own, but not by one step: that change
+    /// waits for a pause.
+    #[test]
+    fn studio_auto_goes_up_in_a_run_only_for_a_clear_gain() {
+        for (ms, playing, next) in [(20., 2. / 3., 0.75), (13., 5. / 6., 5. / 6.), (8., 1., 1.)] {
+            let mut auto = StudioAuto::default();
+            let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30).0;
+            motion(&mut auto);
+            auto.change(3);
+            for _ in 0..4 + QUICK_PLAYS {
+                auto.record(ms);
+            }
+            assert_eq!(motion(&mut auto), playing, "{ms} ms");
+            for _ in 0..8 {
+                auto.record(if playing == 2. / 3. { ms } else { 26. });
+            }
+            auto.rest();
+            assert_eq!(motion(&mut auto), next, "{ms} ms, after a pause");
+        }
     }
 
     /// Most of a frame's cost can be the same at any size: once two sizes are
