@@ -6099,7 +6099,7 @@ impl Renderer {
                         }
                         match self.moment {
                             Some((moment, moments)) => {
-                                -((4 + moment + 16 * moments + 1024 * u32::from(doubt) + 2048 * (self.native_steps - 1)) as f32)
+                                -((4 + moment + 32 * moments + 2048 * u32::from(doubt) + 4096 * (self.native_steps - 1)) as f32)
                             }
                             None if doubt => -1.,
                             None => s,

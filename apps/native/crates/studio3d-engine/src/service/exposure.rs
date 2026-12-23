@@ -6,8 +6,8 @@
 //! by itself and averaging the pictures costs a whole frame every time.
 use super::*;
 
-/// `exposure()` in trace.wgsl counts moments in four bits.
-const MOST_MOMENTS: usize = 15;
+/// `exposure()` in trace.wgsl counts moments in five bits.
+const MOST_MOMENTS: usize = 31;
 
 impl StudioService {
     /// One picture of `layers`, which must be every layer of the scene, exposed
