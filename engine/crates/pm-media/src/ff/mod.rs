@@ -127,13 +127,16 @@ impl Input {
     }
 
     /// Opens without probing stream info (packet reads only).
+    ///
+    /// FFmpeg is given `file:<path>`, which it opens as that file whatever
+    /// the path spells: no path selects a network or other protocol.
     pub fn open_raw(path: &Path) -> Result<Input> {
         init();
-        let c = CString::new(
-            path.to_str()
-                .ok_or_else(|| MediaError::invalid("path is not UTF-8"))?,
-        )
-        .map_err(|_| MediaError::invalid("path contains NUL"))?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| MediaError::invalid("path is not UTF-8"))?;
+        let c = CString::new(format!("file:{path}"))
+            .map_err(|_| MediaError::invalid("path contains NUL"))?;
         let mut fmt: *mut ff::AVFormatContext = ptr::null_mut();
         unsafe {
             check(
@@ -992,5 +995,38 @@ mod tests {
         }
         // Untagged, VUI-tagged, partly tagged, full range and cropped clips.
         assert!(compared >= 7, "{compared}");
+    }
+
+    #[test]
+    fn a_path_is_opened_as_a_file_whatever_it_spells() {
+        // A path that reads as a URL is a missing file: nothing connects.
+        // The listener hangs up at once, so a path taken for an address
+        // fails here instead of waiting for an answer.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connected = std::sync::Arc::new(AtomicU64::new(0));
+        let count = connected.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        for url in [
+            format!("http://127.0.0.1:{port}/x.mp4"),
+            format!("tcp://127.0.0.1:{port}"),
+        ] {
+            assert!(Input::open_raw(Path::new(&url)).is_err(), "{url}");
+        }
+        assert_eq!(connected.load(Ordering::SeqCst), 0);
+
+        // A colon in a file name is part of the name.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/h264-aac.mp4");
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("http://a:b.mp4");
+        std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+        std::fs::copy(fixture, &named).unwrap();
+        assert_eq!(Input::open(&named).unwrap().streams(), 2);
     }
 }

@@ -90,43 +90,118 @@ pub fn unsupported(path: &Path) -> Option<String> {
         )
     })
 }
-fn read(path: &Path, total: &mut usize) -> Result<Vec<u8>> {
-    let size = std::fs::metadata(path)
-        .map_err(|_| {
-            Error(format!(
-                "Missing model file: {}. Keep the model, .bin, materials and textures together.",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ))
-        })?
-        .len();
+// open(2) flags, spelled out because this crate does not link libc.
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW: i32 = 0o100000;
+
+fn missing(path: &Path) -> Error {
+    Error(format!(
+        "Missing model file: {}. Keep the model, .bin, materials and textures together.",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+/// Reads one model file through a single descriptor. Opening never waits on a
+/// pipe or device, only a regular file is accepted, and the 512 MB bound holds
+/// for the bytes read even if the file grows meanwhile.
+fn read(path: &Path, flags: i32, total: &mut usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => missing(path),
+            _ => Error(format!("Cannot read model file: {e}")),
+        })?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| Error(format!("Cannot read model file: {e}")))?;
+    if !metadata.is_file() {
+        return Err(Error(format!(
+            "Not a regular file: {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )));
+    }
+    let size = metadata.len();
     if size > MAX_BYTES as u64 || total.saturating_add(size as usize) > MAX_BYTES {
         return Err(Error("Model and companion files exceed 512 MB".into()));
     }
-    *total += size as usize;
-    std::fs::read(path).map_err(|e| Error(format!("Cannot read model file: {e}")))
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(size)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error(format!("Cannot read model file: {e}")))?;
+    *total += bytes.len();
+    Ok(bytes)
 }
-fn companion(root: &Path, uri: &str) -> Result<std::path::PathBuf> {
-    Ok(root.join(relative_reference(uri)?))
+
+/// Reads a file the model names. The file must sit inside the model's own
+/// folder once every link on the way is resolved, and is opened by that
+/// resolved path without following a link.
+fn read_companion(root: &Path, uri: &str, total: &mut usize) -> Result<Vec<u8>> {
+    let path = root.join(relative_reference(uri)?);
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let root =
+        std::fs::canonicalize(root).map_err(|e| Error(format!("Cannot read model folder: {e}")))?;
+    let resolved = std::fs::canonicalize(&path).map_err(|_| missing(&path))?;
+    if !resolved.starts_with(&root) {
+        return Err(Error(format!(
+            "{} is a link that leads outside the model's folder, so it isn't read. Put a copy of the file in its place.",
+            named(uri)
+        )));
+    }
+    read(&resolved, O_NOFOLLOW, total)
+}
+
+/// A file the model names, as a message shows it.
+fn named(uri: &str) -> String {
+    const SHOWN: usize = 120;
+    let mut name: String = uri
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SHOWN)
+        .collect();
+    if uri.chars().count() > SHOWN {
+        name.push('…');
+    }
+    format!("“{name}”")
 }
 
 pub(super) fn relative_reference(uri: &str) -> Result<String> {
     // Local references only; never fetch URLs or open absolute paths from a model.
+    let invalid = || {
+        Error(format!(
+            "{} is not a file name the model can use.",
+            named(uri)
+        ))
+    };
     let mut decoded = Vec::new();
     let mut bytes = uri.bytes();
     while let Some(b) = bytes.next() {
         decoded.push(if b == b'%' {
             let h = bytes.next().and_then(|c| (c as char).to_digit(16));
             let l = bytes.next().and_then(|c| (c as char).to_digit(16));
-            let (h, l) = h
-                .zip(l)
-                .ok_or_else(|| Error("Invalid model file reference".into()))?;
+            let (h, l) = h.zip(l).ok_or_else(&invalid)?;
             (h * 16 + l) as u8
         } else {
             b
         });
     }
     let name = String::from_utf8(decoded)
-        .map_err(|_| Error("Invalid model file reference".into()))?
+        .map_err(|_| invalid())?
         .replace('\\', "/");
     let p = Path::new(&name);
     if name.contains([':', '\0'])
@@ -134,9 +209,10 @@ pub(super) fn relative_reference(uri: &str) -> Result<String> {
         || p.components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(Error(
-            "Model companions must be relative files beside the model".into(),
-        ));
+        return Err(Error(format!(
+            "{} is outside the model's folder, so it isn't read. Export the model with its files beside it or in folders inside its own.",
+            named(uri)
+        )));
     }
     let relative: std::path::PathBuf = p.components().collect();
     if relative.as_os_str().is_empty() {
@@ -160,22 +236,21 @@ pub fn prepare(path: &Path) -> Result<Prepared> {
         .to_ascii_lowercase();
     let root = path.parent().unwrap_or(Path::new("."));
     let mut total = 0;
-    let bytes = read(path, &mut total)?;
+    // The model's own path is the caller's choice, so a link there is followed.
+    let bytes = read(path, 0, &mut total)?;
     let mut files = vec![ImportFile {
         name,
         mime: mime(&ext).into(),
         bytes,
     }];
     if ext == "obj" {
-        let companions = obj_companions(&files[0].bytes, |uri| {
-            read(&companion(root, uri)?, &mut total)
-        })?;
+        let companions =
+            obj_companions(&files[0].bytes, |uri| read_companion(root, uri, &mut total))?;
         files.extend(companions);
     }
     let mut companions = Vec::new();
     let (name, bytes) = super::prepare_model(&files[0], &files, None, &mut |uri| {
-        let file = companion(root, uri)?;
-        let bytes = read(&file, &mut total)?;
+        let bytes = read_companion(root, uri, &mut total)?;
         companions.push(ImportFile {
             name: uri.into(),
             mime: String::new(),
@@ -293,4 +368,158 @@ pub(super) fn obj_companions(
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "pm-model-files-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(path.join("model")).unwrap();
+            std::fs::create_dir_all(path.join("elsewhere")).unwrap();
+            Self(path)
+        }
+        /// Writes `model/triangle.gltf` whose buffer is the file named `uri`,
+        /// and returns the model path with the buffer's bytes.
+        fn gltf(&self, uri: &str) -> (PathBuf, Vec<u8>) {
+            let glb =
+                super::super::triangle_glb(&[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], &[0, 1, 2]);
+            let size = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+            let mut doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + size]).unwrap();
+            doc["buffers"][0]["uri"] = uri.into();
+            let model = self.0.join("model/triangle.gltf");
+            std::fs::write(&model, serde_json::to_vec(&doc).unwrap()).unwrap();
+            (model, glb[28 + size..].to_vec())
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pipe(path: &Path) {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn companions_load_from_subfolders_and_through_links_that_stay_inside() {
+        let folder = Folder::new();
+        let (model, buffer) = folder.gltf("data/mesh.bin");
+        std::fs::create_dir(folder.0.join("model/data")).unwrap();
+        std::fs::write(folder.0.join("model/data/mesh.bin"), &buffer).unwrap();
+        let prepared = prepare(&model).unwrap();
+        assert!(pm_geom3d::gltf::load(&prepared.bytes).is_ok());
+        assert_eq!(prepared.original[1].bytes, buffer);
+
+        let (model, _) = folder.gltf("mesh.bin");
+        symlink("data/mesh.bin", folder.0.join("model/mesh.bin")).unwrap();
+        assert_eq!(prepare(&model).unwrap().original[1].bytes, buffer);
+    }
+
+    #[test]
+    fn companions_that_resolve_outside_the_model_folder_are_refused() {
+        let folder = Folder::new();
+        let (model, buffer) = folder.gltf("mesh.bin");
+        std::fs::write(folder.0.join("elsewhere/mesh.bin"), &buffer).unwrap();
+        symlink(
+            folder.0.join("elsewhere/mesh.bin"),
+            folder.0.join("model/mesh.bin"),
+        )
+        .unwrap();
+        assert_eq!(
+            prepare(&model).unwrap_err().0,
+            "“mesh.bin” is a link that leads outside the model's folder, so it isn't read. Put a copy of the file in its place."
+        );
+
+        let (model, _) = folder.gltf("data/mesh.bin");
+        symlink(folder.0.join("elsewhere"), folder.0.join("model/data")).unwrap();
+        assert_eq!(
+            prepare(&model).unwrap_err().0,
+            "“data/mesh.bin” is a link that leads outside the model's folder, so it isn't read. Put a copy of the file in its place."
+        );
+
+        let obj = folder.0.join("model/triangle.obj");
+        std::fs::write(
+            &obj,
+            "mtllib look.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        )
+        .unwrap();
+        std::fs::write(folder.0.join("elsewhere/look.mtl"), "newmtl look\n").unwrap();
+        symlink(
+            folder.0.join("elsewhere/look.mtl"),
+            folder.0.join("model/look.mtl"),
+        )
+        .unwrap();
+        assert_eq!(
+            prepare(&obj).unwrap_err().0,
+            "“look.mtl” is a link that leads outside the model's folder, so it isn't read. Put a copy of the file in its place."
+        );
+    }
+
+    #[test]
+    fn a_companion_named_outside_the_model_folder_is_named_with_the_reason() {
+        let folder = Folder::new();
+        let long = format!("../{}", "x".repeat(400));
+        let shown = format!("../{}…", "x".repeat(117));
+        for (uri, name) in [
+            ("../textures/mesh.bin", "../textures/mesh.bin"),
+            ("..%2Ftextures%2Fmesh.bin", "..%2Ftextures%2Fmesh.bin"),
+            ("/tmp/mesh.bin", "/tmp/mesh.bin"),
+            ("C:\\work\\mesh.bin", "C:\\work\\mesh.bin"),
+            (&long, &shown),
+        ] {
+            let (model, _) = folder.gltf(uri);
+            assert_eq!(
+                prepare(&model).unwrap_err().0,
+                format!(
+                    "“{name}” is outside the model's folder, so it isn't read. Export the model with its files beside it or in folders inside its own."
+                )
+            );
+        }
+        let (model, _) = folder.gltf("mesh%zz.bin");
+        assert_eq!(
+            prepare(&model).unwrap_err().0,
+            "“mesh%zz.bin” is not a file name the model can use."
+        );
+    }
+
+    #[test]
+    fn a_pipe_in_place_of_a_model_file_is_refused_without_waiting() {
+        let folder = Folder::new();
+        let (model, _) = folder.gltf("mesh.bin");
+        pipe(&folder.0.join("model/mesh.bin"));
+        assert!(
+            prepare(&model)
+                .unwrap_err()
+                .0
+                .contains("Not a regular file")
+        );
+
+        let model = folder.0.join("model/pipe.glb");
+        pipe(&model);
+        assert!(
+            prepare(&model)
+                .unwrap_err()
+                .0
+                .contains("Not a regular file")
+        );
+    }
 }

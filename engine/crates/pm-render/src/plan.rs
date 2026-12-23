@@ -293,6 +293,7 @@ pub struct Build<'r> {
     pub unsupported: Vec<Unsupported>,
     pub(crate) retime: RetimeCache,
     pub(crate) precomp_depth: u32,
+    nested_comps: NestedComps,
     /// The 3D state of the compositing passes being built (innermost last).
     pass3d: Vec<crate::scene3d::Pass3d>,
     options3d: crate::scene3d::Options3d,
@@ -365,6 +366,47 @@ pub struct Build<'r> {
 use crate::pass_facts::PassFacts;
 
 impl Build<'_> {
+    /// Whether the frame nests as many compositions as it may: the precomp
+    /// `layer` is then left out, and so is every later one.
+    fn nests_too_many(&mut self, comp: &Comp<'_>, layer: &Node) -> bool {
+        let n = &mut self.nested_comps;
+        if n.past.is_none() {
+            n.past = if n.held >= n.held_max {
+                Some(n.held_max)
+            } else {
+                (n.planned >= n.planned_max).then_some(n.planned_max)
+            };
+        }
+        let Some(limit) = n.past else {
+            return false;
+        };
+        let id = js::layer_id(layer);
+        if n.reported.insert((comp.id().clone(), id.clone())) {
+            self.failures.push(LayerFailure {
+                composition: comp.id().to_string_lossy(),
+                layer: id,
+                message: format!("the frame nests more than {limit} compositions"),
+            });
+        }
+        true
+    }
+
+    /// A nested composition is planned.
+    fn nest(&mut self) {
+        self.nested_comps.held += 1;
+        self.nested_comps.planned += 1;
+    }
+
+    /// The nested compositions the plan holds so far.
+    pub(crate) fn nested_held(&self) -> u32 {
+        self.nested_comps.held
+    }
+
+    /// The compositions planned since `held` was read were dropped again.
+    pub(crate) fn drop_nested_to(&mut self, held: u32) {
+        self.nested_comps.held = held;
+    }
+
     pub(crate) fn level_view(
         &self,
         scope: &Scope<'_, '_>,
@@ -527,6 +569,59 @@ impl MaterialPlan {
 /// Today's `PC_MAX_DEPTH`.
 pub const PRECOMP_MAX_DEPTH: u32 = 6;
 
+/// The nested compositions one frame's plan holds at most. The depth limit
+/// alone does not bound them: a composition holding N layers of itself holds
+/// N to the sixth, which a few dozen layers turn into a frame that never
+/// finishes. This is what bounds the plan's memory.
+pub const NESTED_COMPS_MAX: u32 = 1 << 18;
+/// The nested compositions one viewer frame plans at most, those included
+/// that motion blur plans once a shutter sample and drops again because the
+/// samples are the same ([`crate::motion::plan::blur_layer`]). Blurred
+/// precomps inside each other multiply them by the sample count at every
+/// level. This is what bounds the time a plan takes.
+pub const PLANNED_COMPS_MAX: u32 = 1 << 22;
+/// [`PLANNED_COMPS_MAX`] in final output, which samples the shutter more
+/// often and may take its time: the export's 16 samples fit at every level
+/// the depth limit allows.
+pub const PLANNED_COMPS_MAX_FINAL: u32 = 1 << 25;
+
+/// The nested compositions of the frame being planned. Past a limit, every
+/// further precomp layer is left out and reported as failed, once.
+struct NestedComps {
+    /// Those the plan holds, and the most it may.
+    held: u32,
+    held_max: u32,
+    /// All that were planned, and the most that may be.
+    planned: u32,
+    planned_max: u32,
+    /// The limit the frame went past.
+    past: Option<u32>,
+    /// The layers reported.
+    reported: std::collections::HashSet<(JsString, String)>,
+}
+impl NestedComps {
+    fn new(final_output: bool) -> Self {
+        let limits = (
+            NESTED_COMPS_MAX,
+            if final_output {
+                PLANNED_COMPS_MAX_FINAL
+            } else {
+                PLANNED_COMPS_MAX
+            },
+        );
+        #[cfg(test)]
+        let limits = tests::nested_compositions::LIMITS.get().unwrap_or(limits);
+        Self {
+            held: 0,
+            held_max: limits.0,
+            planned: 0,
+            planned_max: limits.1,
+            past: None,
+            reported: Default::default(),
+        }
+    }
+}
+
 /// Builds the plan of `composition` at `time` (seconds) with the renderer's draw reuse.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_reusing<'r>(
@@ -581,6 +676,7 @@ pub(crate) fn build_reusing<'r>(
         unsupported: Vec::new(),
         retime: RetimeCache::new(),
         precomp_depth: 0,
+        nested_comps: NestedComps::new(options.final_output),
         pass3d: Vec::new(),
         options3d,
         material: options.material,
@@ -1156,27 +1252,22 @@ fn statically_disabled(layer: &Node) -> bool {
     )
 }
 
-/// `groupContainsSolo(group, layers, ancestors)`.
+/// `groupContainsSolo(group, layers, ancestors)`, with `all` the layers of
+/// the composition.
 fn group_contains_solo<'d>(
     scope: &mut Scope<'_, 'd>,
+    b: &mut Build<'_>,
     group: &'d Node,
     all: &[&'d Node],
 ) -> JsResult<bool> {
     if js::layer_type(group) != "group" {
         return Ok(false);
     }
-    let gid = node::get(group, b"id").to_js();
-    for &l in all {
-        if !js::flag(l, "solo") {
-            continue;
-        }
-        for a in scope.group_ancestors(l)? {
-            if pm_eval::js_sem::strict_eq(&node::get(a, b"id").to_js(), &gid) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    // A matte pass draws its one source with that source's own `solo`, so
+    // it never asks.
+    debug_assert_eq!(all.len(), scope.layers().len());
+    let facts = b.pass_facts(scope.comp, all);
+    facts.group_holds_solo(scope, all, &node::get(group, b"id"))
 }
 
 /// Whether `group` is an ancestor of the layer with id `target_id`.
@@ -1287,7 +1378,7 @@ fn draw_layer<'d>(
     if solo && !js::flag(layer, "solo") {
         let ancestors = scope.group_ancestors(layer)?;
         if !ancestors.iter().any(|g| js::flag(g, "solo"))
-            && !group_contains_solo(scope, layer, all)?
+            && !group_contains_solo(scope, b, layer, all)?
         {
             return Ok(None);
         }
@@ -2459,7 +2550,7 @@ fn layer_matte<'d>(
     height: u32,
     scale: (f64, f64),
 ) -> JsResult<Option<composite::Matte>> {
-    let source = composite::build::matte_source(scope.layers(), layer);
+    let source = composite::build::matte_source(scope, layer);
     let (luma, inverted) = composite::build::matte_mode(scope, layer, time)?;
     let Some(source) = source else {
         return Ok(None);
@@ -2711,6 +2802,7 @@ fn native_content_quad<'d>(
                             ticks: crate::compat::ticks_of(time).get(),
                             width,
                             height,
+                            still: None,
                         },
                         settings: settings.for_shutter(b.studio_sample),
                         final_output: b.options3d.studio_final,
@@ -3035,6 +3127,9 @@ fn native_content_quad<'d>(
             if b.precomp_depth >= PRECOMP_MAX_DEPTH {
                 return Ok(None);
             }
+            if b.nests_too_many(scope.comp, layer) {
+                return Ok(None);
+            }
             let root = scope.comp.root();
             let Some((sub_id, _)) = capability::precomp_target(root, layer) else {
                 return Ok(None);
@@ -3247,6 +3342,7 @@ fn native_content_quad<'d>(
                     full_th / js::max(1.0, or_dim(ch_sub, hh)),
                 );
                 b.precomp_depth += 1;
+                b.nest();
                 let outer_origin = std::mem::replace(&mut b.origin, (ox, oy));
                 let outer_windowed = std::mem::replace(&mut b.windowed, true);
                 let project = scope.project;
@@ -3322,6 +3418,7 @@ fn native_content_quad<'d>(
             );
             let inner_scale = derived_scale(&sub, tw, th);
             b.precomp_depth += 1;
+            b.nest();
             // A precomp renders its own target from its own origin (today's
             // preview viewport applies only to the open composition's
             // canvas).
@@ -3407,6 +3504,7 @@ fn native_content_quad<'d>(
                                     ticks: crate::compat::ticks_of(time).get(),
                                     width,
                                     height,
+                                    still: None,
                                 },
                                 settings: settings.for_shutter(b.studio_sample),
                                 final_output: b.options3d.studio_final,
@@ -5180,7 +5278,7 @@ mod tests {
         use pm_protocol::definitions::DefinitionKind;
         use serde_json::{Value, json};
 
-        fn ch(v: Value) -> Value {
+        pub(super) fn ch(v: Value) -> Value {
             json!({"v": v, "kf": [], "expr": null})
         }
 
@@ -5211,7 +5309,14 @@ mod tests {
             Value::Object(p)
         }
 
-        fn layer(id: &str, ty: &str, d: Value, from: f64, group: Option<&str>, fx: Value) -> Value {
+        pub(super) fn layer(
+            id: &str,
+            ty: &str,
+            d: Value,
+            from: f64,
+            group: Option<&str>,
+            fx: Value,
+        ) -> Value {
             json!({
                 "id": id, "type": ty, "name": id, "from": from, "dur": 1, "on": true,
                 "lock": false, "shy": false, "threeD": false, "solo": false, "blend": "normal",
@@ -5428,6 +5533,395 @@ mod tests {
                 draws(&unreviewed, &document(json!([dots()]), 0., none), o),
                 1
             );
+        }
+    }
+
+    /// A composition that holds layers of itself.
+    pub(super) mod nested_compositions {
+        use super::empty_groups::layer;
+        use super::*;
+        use serde_json::{Value, json};
+        use std::collections::HashSet;
+
+        thread_local! {
+            /// Limits (held, planned) in place of the frame's own.
+            pub(in crate::plan) static LIMITS: std::cell::Cell<Option<(u32, u32)>> =
+                const { std::cell::Cell::new(None) };
+        }
+
+        /// A document whose open composition holds one precomp layer of
+        /// `inner`, a composition of 64 x 36 holding `layers`.
+        fn document(blurred: bool, layers: Vec<Value>, comps: Value) -> pm_model::Document {
+            let mut comps = comps;
+            comps["n"] = comp(layers);
+            let root = pm_model::json::parse(
+                &json!({
+                    "id": "p", "compId": "c", "w": 320, "h": 180, "fps": 30, "dur": 10,
+                    "layers": [precomp("top", "n", blurred)], "comps": comps
+                })
+                .to_string(),
+            )
+            .unwrap();
+            pm_model::Document::new(Some(pm_model::canonical::canonical_project(root)), 1)
+        }
+
+        fn comp(layers: Vec<Value>) -> Value {
+            json!({"id": "n", "name": "n", "w": 64, "h": 36, "fps": 30, "dur": 10,
+                "layers": layers})
+        }
+
+        fn precomp(id: &str, comp: &str, blurred: bool) -> Value {
+            let d = json!({"comp": comp, "w": 64, "h": 36});
+            let mut l = layer(id, "precomp", d, 0., None, json!([]));
+            l["dur"] = json!(10);
+            l["mblur"] = json!(blurred);
+            l
+        }
+
+        /// `per_level` precomp layers of composition `n` inside `n` itself.
+        fn inside_itself(per_level: usize, blurred: bool) -> pm_model::Document {
+            let layers = (0..per_level)
+                .map(|i| precomp(&format!("n{i}"), "n", blurred))
+                .collect();
+            document(blurred, layers, json!({}))
+        }
+
+        /// The compositing passes a build of the open composition planned
+        /// with `samples` shutter samples, and what it reported.
+        fn build(doc: &pm_model::Document, samples: u32) -> (u64, Vec<LayerFailure>) {
+            let comp = Comp::resolve(doc, "c").unwrap();
+            let mut ev = Evaluator::new();
+            let assets = crate::MapResolver::default();
+            let before = pm_perf::read(pm_perf::Counter::CompPasses);
+            let (_, b) = build_reusing(
+                &mut ev,
+                &comp,
+                &comp,
+                0.5,
+                320,
+                180,
+                (1., 1.),
+                &assets,
+                None,
+                crate::scene3d::Options3d::default(),
+                None,
+                BuildOptions {
+                    blur: (samples > 1).then_some(crate::motion::Blur {
+                        samples,
+                        shutter_frames: 0.5,
+                    }),
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            (
+                pm_perf::read(pm_perf::Counter::CompPasses) - before,
+                b.failures,
+            )
+        }
+
+        /// Runs `f` with these limits in place of the frame's.
+        fn limited<T>(held: u32, planned: u32, f: impl FnOnce() -> T) -> T {
+            LIMITS.set(Some((held, planned)));
+            let result = f();
+            LIMITS.set(None);
+            result
+        }
+
+        /// Two layers of itself: 1 + 2 + 4 + 8 + 16 + 32 nested passes down
+        /// to the depth limit, all of them planned.
+        #[test]
+        fn a_composition_inside_itself_is_planned_to_the_depth_limit() {
+            if !pm_perf::ENABLED {
+                return;
+            }
+            let (passes, failures) = build(&inside_itself(2, false), 1);
+            assert!(failures.is_empty(), "{failures:?}");
+            assert_eq!(passes, 1 + 63);
+        }
+
+        /// Eight layers of itself are 37,449 nested passes: a frame allowed
+        /// fewer stops there and names each layer it left out once.
+        #[test]
+        fn a_frame_holds_a_bounded_number_of_nested_compositions() {
+            if !pm_perf::ENABLED {
+                return;
+            }
+            let doc = inside_itself(8, false);
+            let (passes, failures) = limited(4096, u32::MAX, || build(&doc, 1));
+            assert_eq!(passes, 1 + 4096);
+            let left_out: HashSet<_> = failures.iter().map(|f| &f.layer).collect();
+            assert_eq!(left_out.len(), failures.len(), "{failures:?}");
+            assert!(!failures.is_empty());
+            for failure in &failures {
+                assert_eq!(failure.composition, "n");
+                assert!(
+                    failure.message.contains("nests more than 4096"),
+                    "{failure:?}"
+                );
+            }
+        }
+
+        /// Shutter samples that come out the same are dropped again and do
+        /// not count as held: at most a level's samples at a time do.
+        #[test]
+        fn equal_shutter_samples_are_not_held() {
+            if !pm_perf::ENABLED {
+                return;
+            }
+            let doc = document(
+                true,
+                vec![precomp("a", "a", true)],
+                json!({"a": comp(vec![])}),
+            );
+            // 16 of the outer level, one of each one's inner level, and the
+            // 15 more of the inner level being compared.
+            let (passes, failures) = limited(48, u32::MAX, || build(&doc, 16));
+            assert!(failures.is_empty(), "{failures:?}");
+            assert_eq!(passes, 1 + 16 + 256);
+        }
+
+        /// What motion blur plans and drops again is bounded too.
+        #[test]
+        fn a_frame_plans_a_bounded_number_of_nested_compositions() {
+            if !pm_perf::ENABLED {
+                return;
+            }
+            let doc = inside_itself(1, true);
+            let (passes, failures) = limited(u32::MAX, 5000, || build(&doc, 16));
+            assert_eq!(passes, 1 + 5000);
+            let left_out: Vec<_> = failures.iter().map(|f| f.layer.as_str()).collect();
+            assert_eq!(left_out, ["n0", "top"], "each once");
+            assert!(failures[0].message.contains("nests more than 5000"));
+        }
+    }
+
+    /// Lookups that read an index of the layers answer as the search of the
+    /// whole stack they replace.
+    mod layer_lookups {
+        use super::empty_groups::layer;
+        use super::*;
+        use serde_json::{Value, json};
+
+        /// A stored document whose open composition holds `layers` as they are.
+        fn document(layers: Value) -> pm_model::Document {
+            let root = json!({"id": "p", "compId": "c", "w": 320, "h": 180, "fps": 30,
+                "dur": 10, "comps": {}, "layers": layers});
+            pm_model::Document::new(
+                Some(pm_model::json::parse(&root.to_string()).unwrap()),
+                1,
+            )
+        }
+
+        fn place(layers: &[Node], found: Option<&Node>) -> Option<usize> {
+            found.map(|f| layers.iter().position(|l| std::ptr::eq(l, f)).unwrap())
+        }
+
+        /// Repeated ids, ids that are not strings, layers without one, a
+        /// missing source and a hole in the list.
+        #[test]
+        fn a_matte_source_is_the_first_layer_with_its_id() {
+            let doc = document(json!([
+                {"id": "a", "matteSource": "b"},
+                {"id": "b", "matteSource": "b"},
+                {"id": "b", "matteSource": "a"},
+                {"id": "c", "matteSource": "missing"},
+                {"id": 7, "matteSource": 7},
+                {"id": 7, "matteSource": "7"},
+                {"id": "7", "matteSource": null},
+                {"id": null, "matteSource": true},
+                {"id": true, "matteSource": false},
+                {"matteSource": ""},
+                {"id": "", "matteSource": 0},
+                {"id": 0},
+                null,
+                {"id": "d", "matteSource": {"id": "a"}},
+                {"id": {"id": "a"}, "matteSource": ["b"]},
+            ]));
+            let comp = Comp::resolve(&doc, "c").unwrap();
+            let mut ev = Evaluator::new();
+            let mut scope = Scope::new(&mut ev, &comp, &comp);
+            let layers = scope.layers();
+            let found: Vec<_> = layers
+                .iter()
+                .map(|l| place(layers, composite::build::matte_source(&mut scope, l)))
+                .collect();
+            // `proj.layers.find(l => l.id === L.matteSource)`.
+            let searched: Vec<_> = layers
+                .iter()
+                .map(|layer| {
+                    let id = node::get(layer, b"matteSource").to_js();
+                    layers.iter().position(|l| {
+                        pm_eval::js_sem::strict_eq(&node::get(l, b"id").to_js(), &id)
+                    })
+                })
+                .collect();
+            assert_eq!(found, searched);
+            assert_eq!(
+                found[..9],
+                [Some(1), Some(1), Some(0), None, Some(4), Some(6), Some(7), Some(8), None]
+            );
+        }
+
+        /// `groupContainsSolo(group, layers)` as the compositor reads it.
+        fn searched<'d>(
+            scope: &mut Scope<'_, 'd>,
+            all: &[&'d Node],
+            id: &JsValue,
+        ) -> JsResult<bool> {
+            for &l in all {
+                if !js::flag(l, "solo") {
+                    continue;
+                }
+                for a in scope.group_ancestors(l)? {
+                    if pm_eval::js_sem::strict_eq(&node::get(a, b"id").to_js(), id) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        /// For each layer's id: the answer of the facts and of the search.
+        fn solo_answers(layers: Value) -> Vec<(Result<bool, String>, Result<bool, String>)> {
+            let doc = document(layers);
+            let comp = Comp::resolve(&doc, "c").unwrap();
+            let mut ev = Evaluator::new();
+            let mut scope = Scope::new(&mut ev, &comp, &comp);
+            let all: Vec<&Node> = scope.layers().iter().collect();
+            let facts = PassFacts::of(&all);
+            all.iter()
+                .map(|l| {
+                    let id = node::get(l, b"id");
+                    (
+                        facts
+                            .group_holds_solo(&mut scope, &all, &id)
+                            .map_err(|e| e.to_string()),
+                        searched(&mut scope, &all, &id.to_js()).map_err(|e| e.to_string()),
+                    )
+                })
+                .collect()
+        }
+
+        /// Nested groups, a repeated id, a number for an id, a cycle and a
+        /// `group` that names a layer of another type.
+        #[test]
+        fn a_group_holds_solo_when_a_solo_layer_is_inside_it() {
+            let answers = solo_answers(json!([
+                {"id": "g1", "type": "group"},
+                {"id": "s1", "type": "solid", "group": "g1", "solo": true},
+                {"id": "g2", "type": "group"},
+                {"id": "s2", "type": "solid", "group": "g2"},
+                {"id": "outer", "type": "group"},
+                {"id": "inner", "type": "group", "group": "outer"},
+                {"id": "s3", "type": "solid", "group": "inner", "solo": true},
+                {"id": "g2", "type": "group", "solo": true},
+                {"id": 5, "type": "group"},
+                {"id": "s4", "type": "solid", "group": 5, "solo": true},
+                {"id": "loop-a", "type": "group", "group": "loop-b"},
+                {"id": "loop-b", "type": "group", "group": "loop-a", "solo": true},
+                {"id": "s5", "type": "solid", "group": "s2", "solo": true},
+                {"type": "solid", "solo": true},
+                {"id": "r", "type": "solid"},
+            ]));
+            let held = [
+                true, false, false, false, true, true, false, false, true, false, true, false,
+                false, false, false,
+            ];
+            for (i, (found, searched)) in answers.iter().enumerate() {
+                assert_eq!(found, searched, "layer {i}");
+                assert_eq!(found, &Ok(held[i]), "layer {i}");
+            }
+        }
+
+        /// A hole in the list throws for a solo layer in a group, as reading
+        /// the group ancestors does, and for no other.
+        #[test]
+        fn a_hole_in_the_layers_throws_for_a_grouped_solo_layer() {
+            let grouped = solo_answers(json!([
+                null,
+                {"id": "g", "type": "group"},
+                {"id": "s", "type": "solid", "solo": true},
+                {"id": "t", "type": "solid", "group": "g", "solo": true},
+            ]));
+            for (i, (found, searched)) in grouped.iter().enumerate() {
+                assert_eq!(found, searched, "layer {i}");
+                assert!(found.is_err(), "layer {i}");
+            }
+            let loose = solo_answers(json!([
+                null,
+                {"id": "g", "type": "group"},
+                {"id": "s", "type": "solid", "solo": true},
+            ]));
+            for (i, (found, searched)) in loose.iter().enumerate() {
+                assert_eq!(found, searched, "layer {i}");
+                assert_eq!(found, &Ok(false), "layer {i}");
+            }
+        }
+
+        /// With a solo layer on, a boundary group is drawn when it holds one
+        /// at any depth, and its own pass draws the group on the way to it.
+        #[test]
+        fn solo_draws_the_groups_around_a_solo_layer() {
+            let solid = |id: &str, group: Option<&str>, solo: bool| {
+                let d = json!({"w": 40, "h": 30, "color": "#fff"});
+                let mut l = layer(id, "solid", d, 0., group, json!([]));
+                l["solo"] = json!(solo);
+                l
+            };
+            let group = |id: &str, parent: Option<&str>| {
+                let mut l = layer(id, "group", json!({}), 0., parent, json!([]));
+                l["blend"] = json!("screen");
+                l["dur"] = json!(10);
+                l
+            };
+            let layers = json!([
+                group("holds", None),
+                solid("held", Some("holds"), true),
+                group("empty", None),
+                solid("unheld", Some("empty"), false),
+                group("outer", None),
+                group("inner", Some("outer")),
+                solid("deep", Some("inner"), true),
+                solid("alone", None, false),
+            ]);
+            let root = pm_model::json::parse(
+                &json!({"id": "p", "compId": "c", "w": 320, "h": 180, "fps": 30, "dur": 10,
+                    "comps": {}, "layers": layers})
+                .to_string(),
+            )
+            .unwrap();
+            let doc =
+                pm_model::Document::new(Some(pm_model::canonical::canonical_project(root)), 1);
+            let comp = Comp::resolve(&doc, "c").unwrap();
+            let mut ev = Evaluator::new();
+            let assets = crate::MapResolver::default();
+            let before = pm_perf::read(pm_perf::Counter::CompPasses);
+            let (plan, b) = build_reusing(
+                &mut ev,
+                &comp,
+                &comp,
+                0.5,
+                320,
+                180,
+                (1., 1.),
+                &assets,
+                None,
+                crate::scene3d::Options3d::default(),
+                None,
+                BuildOptions::default(),
+                None,
+                None,
+            );
+            assert!(b.failures.is_empty(), "{:?}", b.failures);
+            let mut drawn: Vec<&str> = plan.draws.iter().map(|d| d.layer.as_str()).collect();
+            drawn.dedup();
+            assert_eq!(drawn, ["outer", "holds"]);
+            // The frame, `holds`, `outer` and `inner`: not `empty`.
+            if pm_perf::ENABLED {
+                assert_eq!(pm_perf::read(pm_perf::Counter::CompPasses) - before, 4);
+            }
         }
     }
 

@@ -261,6 +261,8 @@ pub struct Mixer {
     fx: FxState,
     /// Scratch: pre-effect copies of strips that key a sidechain, by strip.
     side_bufs: Vec<Vec<Vec<f32>>>,
+    /// Scratch: whether a strip keys a sidechain, by strip.
+    side_keyed: Vec<bool>,
     /// Scratch: a nested clip's voice before its own chain.
     fx_voice: Vec<Vec<f32>>,
     // Scratch.
@@ -274,6 +276,16 @@ pub struct Mixer {
     voice_dropped_frames: u64,
     voice_out: Vec<Vec<f32>>,
     strips: Vec<Vec<Vec<f32>>>,
+    /// Which of `strips` the render in progress has written. A strip no
+    /// voice or effect reaches would add −0 to the mix, which changes
+    /// nothing, so it is not cleared, summed or copied to its meter: it
+    /// keeps what an earlier render left and nothing reads it.
+    live: Vec<bool>,
+    /// Channels and frames of a strip of the render in progress.
+    strip_shape: (usize, usize),
+    /// Tests: every render readies every strip.
+    #[cfg(test)]
+    ready_all: bool,
     kernel: Vec<f32>,
     points: Vec<Point>,
     /// Retune glides in progress, oldest first; each fades into the next
@@ -285,6 +297,7 @@ pub struct Mixer {
     /// Strip buffers of the outgoing mixes (the current mix's stay in
     /// `strips` for its meters).
     glide_strips: Vec<Vec<Vec<f32>>>,
+    glide_live: Vec<bool>,
     /// Read bounds of time-mapped voices, per (voice, control-point group).
     reads: HashMap<(usize, i64), Spans>,
     /// Paused playhead/work-area vocoders. Separate histories keep each
@@ -885,6 +898,7 @@ impl Mixer {
             limiter: crate::limiter::Limiter::default(),
             fx: FxState::default(),
             side_bufs: vec![],
+            side_keyed: vec![],
             fx_voice: vec![],
             gains: vec![],
             locals: vec![],
@@ -895,6 +909,10 @@ impl Mixer {
             voice_dropped_frames: 0,
             voice_out: vec![],
             strips: vec![],
+            live: vec![],
+            strip_shape: (0, 0),
+            #[cfg(test)]
+            ready_all: false,
             kernel: vec![],
             points: vec![],
             outgoing: vec![],
@@ -902,6 +920,7 @@ impl Mixer {
             glide_acc: vec![],
             glide_tmp: vec![],
             glide_strips: vec![],
+            glide_live: vec![],
             reads: HashMap::new(),
             prepared: HashMap::new(),
             standard_content: false,
@@ -1620,6 +1639,16 @@ impl Mixer {
         // A level/fade edit does not change the signal entering a vocoder.
         // Dynamic plans can depend on other properties: invalidate those.
         let old = &self.graph.voices;
+        // The first voice of the current mix per id and time map, among
+        // those whose history can carry over.
+        let mut carried: HashMap<(&str, u64), usize> = HashMap::new();
+        if !self.prepared.is_empty() {
+            for (i, p) in old.iter().enumerate() {
+                if !p.animated && p.constant_rate.is_some() {
+                    carried.entry((p.id.as_str(), p.map_key)).or_insert(i);
+                }
+            }
+        }
         for prepared in self.prepared.values_mut() {
             let mut runs = Vec::with_capacity(graph.voices.len());
             let mut ready = Vec::with_capacity(graph.voices.len());
@@ -1628,14 +1657,9 @@ impl Mixer {
             let mut started = Vec::with_capacity(graph.voices.len());
             let mut critical = Vec::with_capacity(graph.voices.len());
             for plan in &graph.voices {
-                let previous = old.iter().position(|p| {
-                    !p.animated
-                        && !plan.animated
-                        && p.constant_rate.is_some()
-                        && plan.constant_rate.is_some()
-                        && p.id == plan.id
-                        && p.map_key == plan.map_key
-                });
+                let previous = (!plan.animated && plan.constant_rate.is_some())
+                    .then(|| carried.get(&(plan.id.as_str(), plan.map_key)).copied())
+                    .flatten();
                 runs.push(previous.and_then(|i| prepared.runs[i].take()));
                 ready.push(previous.is_some_and(|i| prepared.ready[i]));
                 heads.push(previous.and_then(|i| prepared.heads[i].clone()));
@@ -1685,6 +1709,14 @@ impl Mixer {
                     .or_insert_with(|| run.clone());
             }
         }
+        // The first strip of each id, as a search from the front finds it.
+        let strip_of: HashMap<&str, usize> = graph
+            .strips
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, s)| (s.as_str(), i))
+            .collect();
         let voices = graph
             .voices
             .iter()
@@ -1693,7 +1725,7 @@ impl Mixer {
                 Voice {
                     reader: reader_for(v, p),
                     matrix: pick_or(v, layout::matrix(&v.source.info.speakers, &self.format.speakers)),
-                    strip: graph.strips.iter().position(|s| *s == v.strip).unwrap_or(0),
+                    strip: strip_of.get(v.strip.as_str()).copied().unwrap_or(0),
                     stretch: stretched.then(|| {
                         runs.get(&(v.id.clone(), v.map_key))
                             .cloned()
@@ -1767,8 +1799,10 @@ impl Mixer {
             // The outgoing mixes render into spare strips: the current
             // mix's strips feed its meters below.
             std::mem::swap(&mut self.strips, &mut self.glide_strips);
+            std::mem::swap(&mut self.live, &mut self.glide_live);
             self.render_glides(start, frames, out, options, &mut report);
             std::mem::swap(&mut self.strips, &mut self.glide_strips);
+            std::mem::swap(&mut self.live, &mut self.glide_live);
         }
         // The master bus's effects, then the limiter; a starved render is
         // retried, so only a complete one moves their state on.
@@ -1784,8 +1818,12 @@ impl Mixer {
         // A starved render is retried (playback) or not heard as rendered:
         // the meters take only complete renders, once each.
         if options.meters && report.waiting_voices.is_empty() {
-            for (tap, strip) in self.taps.iter_mut().zip(&self.strips) {
-                tap.push(strip, frames);
+            for ((tap, strip), live) in self.taps.iter_mut().zip(&self.strips).zip(&self.live) {
+                if *live {
+                    tap.push(strip, frames);
+                } else {
+                    tap.push_silence(frames);
+                }
             }
             self.master_tap.push(out, frames);
             self.master_loudness.push(start, out, frames);
@@ -1974,6 +2012,8 @@ impl Mixer {
         options: &RenderOptions,
     ) -> Result<Option<bool>> {
         let si = self.voices[vi].strip;
+        // The voice renders into the scratch in its strip's place.
+        wake(&mut self.strips, &mut self.live, si, self.strip_shape);
         let mut scratch = std::mem::take(&mut self.fx_voice);
         scratch.resize_with(self.strips[si].len(), Vec::new);
         for c in scratch.iter_mut() {
@@ -2006,23 +2046,30 @@ impl Mixer {
         let graph = self.graph.clone();
         let master = graph.master_fx.as_ref().map_or(0, |c| c.latency) as i64;
         // Sidechain keys read a strip before its own effects.
+        let shape = self.strip_shape;
+        let mut keyed = std::mem::take(&mut self.side_keyed);
+        keyed.clear();
+        keyed.resize(self.strips.len(), false);
+        for k in self.fx.strips.iter().flatten().flat_map(|c| c.sidechain_strips()) {
+            if let Some(keyed) = keyed.get_mut(k) {
+                *keyed = true;
+            }
+        }
         let mut side = std::mem::take(&mut self.side_bufs);
         side.resize_with(self.strips.len(), Vec::new);
         for (j, buf) in side.iter_mut().enumerate() {
-            let keyed = self
-                .fx
-                .strips
-                .iter()
-                .flatten()
-                .any(|c| c.sidechain_strips().any(|k| k == j));
-            buf.resize_with(self.strips[j].len(), Vec::new);
-            for (b, s) in buf.iter_mut().zip(&self.strips[j]) {
+            buf.resize_with(shape.0, Vec::new);
+            for b in buf.iter_mut() {
                 b.clear();
-                if keyed {
+            }
+            if keyed[j] {
+                wake(&mut self.strips, &mut self.live, j, shape);
+                for (b, s) in buf.iter_mut().zip(&self.strips[j]) {
                     b.extend_from_slice(s);
                 }
             }
         }
+        self.side_keyed = keyed;
         let open = comps.first();
         for (si, chain) in self.fx.strips.iter_mut().enumerate() {
             let Some(chain) = chain else {
@@ -2044,6 +2091,8 @@ impl Mixer {
                     .and_then(|a| a.get(sp.index));
                 effect_param(ev, open, Some(layer), entry, sp, key, t)
             };
+            // A chain can sound with nothing going in (a tail, a generator).
+            wake(&mut self.strips, &mut self.live, si, shape);
             chain.process(&mut self.strips[si], at, frames, &side, &mut eval, commit);
         }
         self.side_bufs = side;
@@ -2171,7 +2220,7 @@ impl Mixer {
             .filter(|&(a, b, _, _)| a < end && b > start)
             .collect();
         if spans.is_empty() {
-            return self.render_band(start, frames, out, options, monitor_solo, 0);
+            return self.render_band(start, frames, out, options, monitor_solo, 0, false);
         }
         let mut cuts = vec![start, end];
         for &(a, b, _, _) in &spans {
@@ -2215,6 +2264,8 @@ impl Mixer {
                 options,
                 monitor_solo,
                 bus,
+                // Every strip is copied into the whole render's below.
+                true,
             )?;
             let at = (a - start) as usize;
             for (o, c) in out.iter_mut().zip(&band_out) {
@@ -2257,7 +2308,9 @@ impl Mixer {
     }
 
     /// Mixes `[start, start + frames)` on a bus of `bus` channels (0: the
-    /// mix format's), folded to the mix format.
+    /// mix format's), folded to the mix format. `whole` readies every strip,
+    /// for a caller that reads them all; otherwise only [`Self::live`] ones
+    /// hold this render.
     #[allow(clippy::too_many_arguments)]
     fn render_band(
         &mut self,
@@ -2267,6 +2320,7 @@ impl Mixer {
         options: &RenderOptions,
         monitor_solo: Option<&HashSet<String>>,
         bus: usize,
+        whole: bool,
     ) -> Result<RenderReport> {
         let format_channels = self.format.channels();
         assert_eq!(
@@ -2320,7 +2374,16 @@ impl Mixer {
             wide_out.truncate(bus);
         }
         let out_ref: &mut [Vec<f32>] = if bus > 2 { &mut wide_out } else { out };
-        let result = self.render_into(start, frames, out_ref, options, monitor_solo, channels);
+        // A wide bus folds every strip below.
+        let result = self.render_into(
+            start,
+            frames,
+            out_ref,
+            options,
+            monitor_solo,
+            channels,
+            whole || bus > 2,
+        );
         self.bus = 0;
         if bus > 2 {
             for c in out.iter_mut() {
@@ -2351,6 +2414,7 @@ impl Mixer {
         options: &RenderOptions,
         monitor_solo: Option<&HashSet<String>>,
         channels: usize,
+        whole: bool,
     ) -> Result<RenderReport> {
         // Sums start at −0, the exact additive identity: today's summing
         // bus copies the first playing clip's samples into a silent bus
@@ -2363,11 +2427,14 @@ impl Mixer {
         let mut report = RenderReport::default();
         let strips = self.graph.strips.len();
         self.strips.resize_with(strips, Vec::new);
-        for s in &mut self.strips {
-            s.resize_with(channels, Vec::new);
-            for c in s.iter_mut() {
-                c.clear();
-                c.resize(frames, -0.0);
+        self.live.clear();
+        self.live.resize(strips, false);
+        self.strip_shape = (channels, frames);
+        #[cfg(test)]
+        let whole = whole || self.ready_all;
+        if whole {
+            for si in 0..strips {
+                wake(&mut self.strips, &mut self.live, si, self.strip_shape);
             }
         }
         if frames == 0 {
@@ -2427,7 +2494,7 @@ impl Mixer {
         let commit = report.waiting_voices.is_empty();
         self.run_strip_fx(start, frames, &comps, commit);
         for (si, strip) in self.strips.iter().enumerate() {
-            if solo.is_some_and(|s| !s.contains(&graph.strips[si])) {
+            if !self.live[si] || solo.is_some_and(|s| !s.contains(&graph.strips[si])) {
                 continue;
             }
             for (o, c) in out.iter_mut().zip(strip) {
@@ -2791,6 +2858,7 @@ impl Mixer {
             }
         }
         // Fold into the strip with the per-sample gain.
+        wake(&mut self.strips, &mut self.live, voice.strip, self.strip_shape);
         fold(
             &mut self.strips[voice.strip],
             if self.bus > 2 {
@@ -2955,6 +3023,7 @@ impl Mixer {
             x += 1.0;
         }
         let voice = &self.voices[vi];
+        wake(&mut self.strips, &mut self.live, voice.strip, self.strip_shape);
         fold(
             &mut self.strips[voice.strip],
             if self.bus > 2 {
@@ -3062,6 +3131,7 @@ impl Mixer {
             complete
         };
         let voice = &self.voices[vi];
+        wake(&mut self.strips, &mut self.live, voice.strip, self.strip_shape);
         fold(
             &mut self.strips[voice.strip],
             if self.bus > 2 {
@@ -3398,6 +3468,25 @@ fn pick_or(plan: &VoicePlan, matrix: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
     picked(plan, outputs).unwrap_or(matrix)
 }
 
+/// Readies strip `si` for the render in progress to write, once: cleared to
+/// −0 in the render's shape.
+fn wake(
+    strips: &mut [Vec<Vec<f32>>],
+    live: &mut [bool],
+    si: usize,
+    (channels, frames): (usize, usize),
+) {
+    if std::mem::replace(&mut live[si], true) {
+        return;
+    }
+    let strip = &mut strips[si];
+    strip.resize_with(channels, Vec::new);
+    for c in strip.iter_mut() {
+        c.clear();
+        c.resize(frames, -0.0);
+    }
+}
+
 /// Adds a voice's channels into its strip through its fold matrix, with the
 /// per-sample gain.
 fn fold(
@@ -3680,6 +3769,316 @@ mod prepared_tests {
             self.cache.shutdown();
         }
     }
+
+    /// Each voice plays into the strip of its top-level layer, however many
+    /// strips the mix has.
+    #[test]
+    fn voices_of_a_long_timeline_play_into_their_own_strips() {
+        const CLIPS: usize = 3000;
+        let f = Fixture::with_preload(false);
+        let layers: Vec<String> = (0..CLIPS)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"v{i}","type":"audio","from":0,"dur":1,"on":true,"d":{{"asset":"s","gain":1,"trim":0,"fadeIn":0,"fadeOut":0,"speed":1}}}}"#
+                )
+            })
+            .collect();
+        let doc = Arc::new(Document::new(
+            Some(
+                parse(&format!(
+                    r#"{{"id":"P","compId":"C","fps":30,"dur":10,"layers":[{}],"comps":{{}}}}"#,
+                    layers.join(",")
+                ))
+                .unwrap(),
+            ),
+            1,
+        ));
+        let graph = Arc::new(
+            MixGraph::build(&doc, "C", &mut Evaluator::new(), &f.cache, &|_: &str| {
+                Some(f.dir.path().join("tone.wav"))
+            })
+            .unwrap(),
+        );
+        let mixer = Mixer::new(
+            MixFormat::stereo(48_000),
+            doc,
+            graph,
+            Evaluator::new(),
+            f.cache.clone(),
+        );
+        assert_eq!(mixer.voices.len(), CLIPS);
+        assert!(mixer.voices.iter().enumerate().all(|(i, v)| v.strip == i));
+    }
+
+    /// A strip nothing writes in a block is left as it was and out of the
+    /// sum: it is one a render of every strip leaves at −0, and the mix is
+    /// the same to the bit.
+    #[test]
+    fn a_strip_left_alone_is_one_a_whole_render_leaves_silent() {
+        const CLIPS: usize = 6;
+        let f = Fixture::new();
+        let layers: Vec<String> = (0..CLIPS)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"v{i}","type":"audio","from":{i},"dur":1,"on":true,"d":{{"asset":"s","gain":0.5,"trim":0,"fadeIn":0,"fadeOut":0,"speed":1}}}}"#
+                )
+            })
+            .collect();
+        let mixer = || {
+            let doc = Arc::new(Document::new(
+                Some(
+                    parse(&format!(
+                        r#"{{"id":"P","compId":"C","fps":30,"dur":6,"layers":[{}],"comps":{{}}}}"#,
+                        layers.join(",")
+                    ))
+                    .unwrap(),
+                ),
+                1,
+            ));
+            let graph = Arc::new(
+                MixGraph::build(&doc, "C", &mut Evaluator::new(), &f.cache, &|_: &str| {
+                    Some(f.dir.path().join("tone.wav"))
+                })
+                .unwrap(),
+            );
+            Mixer::new(
+                MixFormat::stereo(48_000),
+                doc,
+                graph,
+                Evaluator::new(),
+                f.cache.clone(),
+            )
+        };
+        let bits = |planar: &[Vec<f32>]| -> Vec<Vec<u32>> {
+            planar
+                .iter()
+                .map(|c| c.iter().map(|v| v.to_bits()).collect())
+                .collect()
+        };
+        let options = RenderOptions {
+            wait: true,
+            ..Default::default()
+        };
+        let (mut lazy, mut whole) = (mixer(), mixer());
+        let (mut a, mut b) = (vec![vec![]; 2], vec![vec![]; 2]);
+        let mut heard = false;
+        // Inside a clip, across the cut between two, and past the last.
+        for block in [0i64, 93, 94, 200, 281, 600] {
+            let start = block * 512;
+            lazy.render_band(start, 512, &mut a, &options, None, 0, false)
+                .unwrap();
+            whole
+                .render_band(start, 512, &mut b, &options, None, 0, true)
+                .unwrap();
+            assert_eq!(bits(&a), bits(&b), "the mix of block {block}");
+            heard |= a.iter().flatten().any(|v| *v != 0.0);
+            assert!(whole.live.iter().all(|live| *live));
+            assert!(
+                lazy.live.iter().filter(|live| **live).count() <= 2,
+                "block {block} wrote {:?}",
+                lazy.live
+            );
+            for si in 0..CLIPS {
+                if lazy.live[si] {
+                    assert_eq!(bits(&lazy.strips[si]), bits(&whole.strips[si]));
+                } else {
+                    assert!(
+                        whole.strips[si]
+                            .iter()
+                            .flatten()
+                            .all(|v| v.to_bits() == (-0.0f32).to_bits()),
+                        "strip {si} of block {block}"
+                    );
+                }
+            }
+        }
+        assert!(heard);
+    }
+
+    /// The same over everything that writes, reads or outlives a strip at
+    /// once: effects with tails and look-ahead, a compressor keyed by
+    /// another clip, animated parameters, a nested clip with effects of its
+    /// own, retune glides (two at a time), solo in the mixer and in the
+    /// document, seeks, and blocks of uneven sizes. The mix, every strip and
+    /// the meters are the same to the bit.
+    #[test]
+    fn a_mix_of_effects_glides_and_solo_is_the_same_with_strips_left_alone() {
+        let f = Fixture::new();
+        let ch = |v: &str| format!(r#"{{"v":{v},"kf":[],"expr":null}}"#);
+        let ramp = |a: f64, b: f64| {
+            let key = |i: usize, t: f64, v: f64| {
+                format!(
+                    r#"{{"t":{t},"v":{v},"i":"k{i}","inInterp":"linear","outInterp":"linear","inEase":{{"speed":0,"influence":16.666666666666668}},"outEase":{{"speed":0,"influence":16.666666666666668}}}}"#
+                )
+            };
+            format!(
+                r#"{{"v":{a},"kf":[{},{}],"expr":null}}"#,
+                key(0, 0., a),
+                key(1, 3., b)
+            )
+        };
+        let fx = |id: &str, ty: &str, p: &[(&str, String)], extra: &str| {
+            let p: Vec<_> = p.iter().map(|(k, v)| format!(r#""{k}":{v}"#)).collect();
+            format!(
+                r#"{{"id":"{id}","type":"{ty}","on":true,"p":{{{}}}{extra}}}"#,
+                p.join(",")
+            )
+        };
+        let clip = |id: &str, from: f64, dur: f64, gain: f64, fade: f64, extra: &str| {
+            format!(
+                r#"{{"id":"{id}","type":"audio","from":{from},"dur":{dur},"on":true,"d":{{"asset":"s","gain":{gain},"trim":0,"fadeIn":{fade},"fadeOut":{fade},"speed":1}}{extra}}}"#
+            )
+        };
+        let key = r#","inputs":{"sidechain":{"layerId":"voice"}}"#;
+        let duck = [
+            ("threshold", ramp(-40., -20.)),
+            ("ratio", ch("10")),
+            ("attack", ch("5")),
+            ("release", ch("80")),
+        ];
+        let music_fx = format!(
+            r#","audioFx":[{}]"#,
+            fx("duck", "audio.compressor", &duck, key)
+        );
+        let tail_fx = format!(
+            r#","audioFx":[{},{}]"#,
+            fx("room", "audio.reverb", &[("mix", ch("40"))], ""),
+            fx("cap", "audio.limiter", &[("ceiling", ch("-6"))], "")
+        );
+        let nested_fx = format!(
+            r#","audioFx":[{}]"#,
+            fx("inner", "audio.limiter", &[("ceiling", ch("-9"))], "")
+        );
+        let doc = |music: f64, soloed: bool, master_fx: &str| {
+            let solo = if soloed { r#","solo":true"# } else { "" };
+            let layers = [
+                clip("music", 0., 3., music, 0., &music_fx),
+                clip("voice", 0.5, 0.4, 1., 0.05, solo),
+                clip("tail", 1., 0.2, 0.8, 0., &format!("{tail_fx}{solo}")),
+                clip("early", 0., 0.3, 0.5, 0.1, ""),
+                clip("late", 2.5, 0.5, 0.5, 0., ""),
+                clip("never", 5., 0.5, 0.5, 0., ""),
+                format!(
+                    r#"{{"id":"nest","type":"precomp","from":1.4,"dur":0.8,"on":true,"d":{{"comp":"X"}}{solo}}}"#
+                ),
+            ];
+            let inner = clip("inside", 0., 0.6, 1., 0., &nested_fx);
+            Arc::new(Document::new(
+                Some(
+                    parse(&format!(
+                        r#"{{"id":"P","compId":"C","fps":30,"dur":6,"layers":[{}],"comps":{{"X":{{"id":"X","fps":30,"dur":2,"layers":[{inner}]}}}}{master_fx}}}"#,
+                        layers.join(",")
+                    ))
+                    .unwrap(),
+                ),
+                1,
+            ))
+        };
+        let graph = |doc: &Arc<Document>| {
+            Arc::new(
+                MixGraph::build(doc, "C", &mut Evaluator::new(), &f.cache, &|_: &str| {
+                    Some(f.dir.path().join("tone.wav"))
+                })
+                .unwrap(),
+            )
+        };
+        let master_fx = format!(
+            r#","audioFx":[{}]"#,
+            fx("out", "audio.limiter", &[("ceiling", ch("-3"))], "")
+        );
+        let docs: Vec<_> = [
+            doc(0.9, false, ""),
+            doc(0.3, false, ""),
+            doc(0.6, true, &master_fx),
+        ]
+        .into_iter()
+        .map(|d| (graph(&d), d))
+        .collect();
+        assert!(docs[0].0.strip_fx.iter().flatten().count() == 2);
+        assert!(docs[0].0.voices.iter().any(|v| v.fx.is_some()));
+        let mixer = |ready_all: bool| {
+            let mut m = Mixer::new(
+                MixFormat::stereo(48_000),
+                docs[0].1.clone(),
+                docs[0].0.clone(),
+                Evaluator::new(),
+                f.cache.clone(),
+            );
+            m.ready_all = ready_all;
+            m
+        };
+        let bits = |planar: &[Vec<f32>]| -> Vec<Vec<u32>> {
+            planar
+                .iter()
+                .map(|c| c.iter().map(|v| v.to_bits()).collect())
+                .collect()
+        };
+        let (mut lazy, mut whole) = (mixer(false), mixer(true));
+        let only = |ids: &[&str]| Some(ids.iter().map(|s| s.to_string()).collect::<HashSet<_>>());
+        let (mut a, mut b) = (vec![vec![]; 2], vec![vec![]; 2]);
+        let (mut left_alone, mut heard, mut in_glides) = (0, 0, 0);
+        let mut solo = None;
+        let mut position = 0i64;
+        for step in 0..700usize {
+            // Edits, solos and seeks at uneven places, some inside the glide
+            // of the one before.
+            match step {
+                40 | 300 => solo = only(&["voice", "tail"]),
+                90 | 360 => solo = None,
+                400 => solo = only(&["never"]),
+                420 => solo = only(&["nest"]),
+                470 => solo = None,
+                250 => position = 20_000,
+                500 => position = 47_900,
+                _ => {}
+            }
+            let edit = match step {
+                20 | 21 | 130 | 131 | 330 | 520 => Some(step % 2 + 1),
+                60 | 180 | 331 | 560 => Some(0),
+                _ => None,
+            };
+            let frames = [256, 512, 333, 64][step % 4];
+            for (m, out) in [(&mut lazy, &mut a), (&mut whole, &mut b)] {
+                if matches!(step, 250 | 500) {
+                    m.end_glides();
+                    m.abandon_retries();
+                }
+                if let Some(to) = edit {
+                    let (graph, doc) = docs[to].clone();
+                    m.glide_to(doc, graph, solo.clone());
+                    in_glides += usize::from(m.outgoing.len() > 1);
+                }
+                let options = RenderOptions {
+                    wait: true,
+                    meters: true,
+                    monitor_solo: solo.clone(),
+                    ..Default::default()
+                };
+                let report = m.render(position, frames, out, &options).unwrap();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                assert!(report.waiting_voices.is_empty());
+            }
+            assert_eq!(bits(&a), bits(&b), "the mix of step {step} at {position}");
+            assert_eq!(
+                format!("{:?}", lazy.meters(position)),
+                format!("{:?}", whole.meters(position)),
+                "the meters of step {step}"
+            );
+            assert!(whole.live.iter().all(|live| *live));
+            for si in 0..lazy.live.len() {
+                if lazy.live[si] {
+                    assert_eq!(bits(&lazy.strips[si]), bits(&whole.strips[si]));
+                }
+            }
+            left_alone += lazy.live.iter().filter(|live| !**live).count();
+            heard += usize::from(a.iter().flatten().any(|v| *v != 0.0));
+            position += frames as i64;
+        }
+        assert!(left_alone > 1000, "{left_alone} strips left alone");
+        assert!(heard > 500, "{heard} steps heard");
+        assert_eq!(in_glides, 2 * 3, "edits inside the glide before");
+    }
+
     fn prepare(m: &mut Mixer, start: i64) {
         m.mark_unstretched_ready(start);
         let mut workers = crate::preparation::Preparation::new();

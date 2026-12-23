@@ -1658,6 +1658,7 @@ impl Automation {
                 "original media unavailable for complete portable project export",
             ));
         }
+        bundle.trust_all(&self.profile);
         let mut result = json!({"path":path,"projectId":id});
         if !bundle.entries.is_empty() {
             result["requiredExtensions"] = json!(bundle.entries);
@@ -1708,7 +1709,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let mut writer = crate::Automation::new(source, exports.clone()).unwrap();
+        let mut writer = crate::Automation::new(source.clone(), exports.clone()).unwrap();
         let reply = writer
             .library_action(pm_kernel::session::ShellCall::PrepareOpen {
                 id: "demo".into(),
@@ -1741,12 +1742,23 @@ mod tests {
         );
         assert!(bundle.files("store-demo").is_none());
         assert!(bundle.files("toy").unwrap().contains_key("index.ts"));
+        assert!(bundle.trusted("toy", &source), "one's own project asks");
 
         let mut reader = crate::Automation::new(recipient.clone(), exports).unwrap();
         let opened = reader.open_file("received", path).unwrap();
         assert_eq!(opened["extensionConsentRequired"], true);
         assert_eq!(opened["missingExtensions"].as_array().unwrap().len(), 2);
         assert!(!recipient.join("extensions").exists());
+        // No tool answers for the person: not opening it, not exporting it.
+        let again = reader.export_project("received").unwrap();
+        let again = pm_kernel::project_io::open_project(
+            &PathBuf::from(again["path"].as_str().unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        let again = Bundle::read(&again.file.envelope.extra).unwrap();
+        assert!(again.files("toy").is_none());
+        assert!(!bundle.trusted("toy", &recipient));
         let document = reader.read_document("received").unwrap();
         assert_eq!(document["layers"][0]["fx"][0]["type"], "toy.tint");
     }

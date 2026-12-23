@@ -351,9 +351,10 @@ fn spawn_process(
                 }
             }
         });
-        // Exec reads piped stdin to EOF before resolving its argv prompt.
+        // Exec reads its prompt from piped stdin, to EOF.
         // This is startup input completion, not the turn-exit deadline in apply.
-        if matches!(&machine, Machine::CodexExec { .. }) {
+        if let Machine::CodexExec { client, .. } = &mut machine {
+            let _ = wtx.try_send(Some(client.take_input()));
             let _ = wtx.try_send(None);
         }
         let start = Instant::now();

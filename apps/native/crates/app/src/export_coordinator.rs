@@ -571,9 +571,15 @@ impl Controller {
                     .get("includeExtensions")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
+                let profile = profile.clone();
                 Arc::new(
                     cx.background_executor()
-                        .spawn(async move { inventory.collect(&snapshot, include) })
+                        .spawn(async move {
+                            let bundle = inventory.collect(&snapshot, include);
+                            // This Mac's own export never asks here.
+                            bundle.trust_all(&profile);
+                            bundle
+                        })
                         .await,
                 )
             } else {

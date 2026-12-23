@@ -8,6 +8,7 @@
 //! and [`crate::math`]), not the other way round, so an evaluator without an
 //! engine reports every expression as invalid syntax.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use pm_model::{JsString, Node, NodeKind};
@@ -16,9 +17,10 @@ use crate::address;
 use crate::comp::Comp;
 use crate::easing::SpringTables;
 use crate::js_sem::JsValue;
-use crate::keyframes;
+use crate::keyframes::PreparedTrack;
 use crate::motion_path::PathTiming;
 use crate::node::{self, Got};
+use crate::track_cache::TrackCache;
 
 /// Compiles expression source text.
 pub trait ExpressionEngine: Send + Sync {
@@ -110,6 +112,29 @@ pub struct ExprError {
     pub message: Option<String>,
 }
 
+/// An evaluator's prepared tracks and spring tables, held by an expression
+/// while it runs. [`ExprContext::sample`] and [`ExprContext::motion_path`]
+/// read keys through them as every other read of a channel does: a track
+/// that many layers sample is prepared once, not once per call.
+#[derive(Default)]
+pub struct KeyedTracks(RefCell<(TrackCache, SpringTables)>);
+
+impl KeyedTracks {
+    pub(crate) fn new(tracks: TrackCache, springs: SpringTables) -> KeyedTracks {
+        KeyedTracks(RefCell::new((tracks, springs)))
+    }
+
+    pub(crate) fn into_inner(self) -> (TrackCache, SpringTables) {
+        self.0.into_inner()
+    }
+}
+
+impl std::fmt::Debug for KeyedTracks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyedTracks")
+    }
+}
+
 /// What an expression sees (`ExpressionContext` in `expression.ts`), plus
 /// the integer `frame` of plan section 5, rule 9.
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +159,8 @@ pub struct ExprContext<'a> {
     /// The layer's index in the composition when [`CompiledExpression::needs_idx`],
     /// otherwise 0.
     pub idx: f64,
+    /// The evaluator's prepared tracks, for the helpers that read keys.
+    pub tracks: &'a KeyedTracks,
 }
 
 impl<'a> ExprContext<'a> {
@@ -172,8 +199,9 @@ impl<'a> ExprContext<'a> {
             None => false,
         };
         if keyed {
-            let mut springs = SpringTables::new();
-            return keyframes::evaluate(kf.node(), local_time, false, &mut springs)
+            let (tracks, springs) = &mut *self.tracks.0.borrow_mut();
+            return tracks
+                .value(kf.node(), local_time, false, springs)
                 .map(Got::Value)
                 .map_err(|e| e.message);
         }
@@ -239,14 +267,15 @@ impl<'a> ExprContext<'a> {
                 }
             }
         }
-        // Each track is prepared once: the timing table samples it often.
-        let mut springs = SpringTables::new();
-        let tracks: Vec<(Option<&Node>, Option<keyframes::PreparedTrack>, JsValue)> = axes
+        // Each track is prepared once per key array: the timing table
+        // samples it often, and so may every layer on the path.
+        let (kept, springs) = &mut *self.tracks.0.borrow_mut();
+        let tracks: Vec<(Option<&Node>, Option<PreparedTrack>, JsValue)> = axes
             .iter()
             .map(|(_, prop)| {
                 let kf = node::get(prop, b"kf").node();
                 let keyed = kf.is_some_and(|k| node::get(k, b"length").truthy());
-                let track = keyed.then(|| keyframes::PreparedTrack::prepare(kf));
+                let track = keyed.then(|| kept.prepared(kf));
                 (kf, track, node::get(prop, b"v").to_js())
             })
             .collect();
@@ -255,7 +284,7 @@ impl<'a> ExprContext<'a> {
             for (kf, track, v) in &tracks {
                 let value = match track {
                     Some(track) => track
-                        .value(*kf, time, false, &mut springs)
+                        .value(*kf, time, false, springs)
                         .map_err(|e| e.message)?,
                     None => v.clone(),
                 };

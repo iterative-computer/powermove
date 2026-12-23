@@ -427,6 +427,7 @@ impl Calibration {
                 ticks: time.get(),
                 width: size.width,
                 height: size.height,
+                still: None,
             },
             render_scale,
         )?;
@@ -470,6 +471,7 @@ impl Calibration {
                 ticks: time.get(),
                 width: small.width,
                 height: small.height,
+                still: None,
             },
             target: size,
             render_target,

@@ -14,7 +14,10 @@
 //! leaves out the queue wait and, being in the frame's command buffer, the
 //! time the CPU spent encoding the frame. Other processes' work that the GPU interleaves inside
 //! the span still counts; the span is an upper bound of the work's own
-//! cost.
+//! cost. A frame the renderer submits in pieces (more passes than one
+//! submission holds, `pm_render`'s `slices.rs`) has the first sample in its
+//! first piece and the second in its last: its span also counts any time
+//! the GPU waited for the later pieces to be encoded.
 //!
 //! Devices without `TIMESTAMP_QUERY` get no timer, and callers fall back to
 //! wall time.

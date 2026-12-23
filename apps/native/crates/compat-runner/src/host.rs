@@ -2271,6 +2271,10 @@ impl Owner {
                         .ok()
                     })
                     .map(|mut item| {
+                        // The app sorts a Store extension's keys behind its own.
+                        if kind == "keybindings" {
+                            item["store"] = json!(extension.id);
+                        }
                         // Panels name the helper whose page draws them, and which run of it.
                         if kind == "panels" {
                             item["store"] = json!(extension.id);
@@ -2643,16 +2647,21 @@ impl Owner {
                         }
                     }
                     // Who made it, as a person reads it: the Store publisher
-                    // it came from, You for your own, the agent for its own.
+                    // it came from (what its files say doesn't count), You for
+                    // your own, the agent for its own. Nobody is named for one
+                    // that came in a project.
                     let author = match (record["trust"].as_str(), record["manifest"]["author"].as_str()) {
                         (_, Some("agent")) => json!("agent"),
-                        (Some("local"), _) => json!("You"),
+                        (Some("local"), _) => match self.folders.get(id) {
+                            Some(folder) if discovery::project_origin(folder).is_some() => Value::Null,
+                            _ => json!("You"),
+                        },
                         _ => self
                             .folders
                             .get(id)
                             .and_then(|folder| folder.parent()?.parent().map(crate::provenance::read))
                             .and_then(|record| crate::provenance::author(&record, id))
-                            .map_or(record["manifest"]["author"].clone(), Value::String),
+                            .map_or(Value::Null, Value::String),
                     };
                     let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":author,
                     "health":record["health"],"trust":record["trust"],"contributes":contributes});
@@ -5223,6 +5232,47 @@ mod tests {
             Err("The Store wouldn’t install it: its manifest or files aren’t valid.".into())
         );
     }
+    /// An extension's own files never name Powermove as its author: a Store
+    /// install is by its publisher, or by nobody this Mac knows.
+    #[test]
+    fn who_made_an_extension_is_its_publisher_never_what_its_files_say() {
+        let root = tempfile::tempdir().unwrap();
+        let extensions = root.path().join("extensions");
+        let says = |id: &str| {
+            json!({"id":id,"name":id,"version":"1.0.0","apiVersion":3,"author":"powermove"}).to_string()
+        };
+        let store = (".powermove-store.json", r#"{"repoId":"r","releaseId":"synthetic"}"#);
+        let carried = (".powermove-project-origin.json", r#"{"project":"Synthetic"}"#);
+        let run = ("index.ts", "export default function(){}");
+        for (id, extra) in [
+            ("by-mara", vec![store]),
+            ("by-store", vec![store]),
+            ("by-nobody", vec![store]),
+            ("carried", vec![carried]),
+            ("own-fork", vec![]),
+        ] {
+            let manifest = says(id);
+            let files: Vec<_> = extra.into_iter().chain([run, ("manifest.json", &manifest)]).collect();
+            extension(&extensions, id, &files);
+        }
+        crate::provenance::change(root.path(), |record| {
+            record["by-mara"]["publisherHandle"] = json!("mara");
+            record["by-store"]["publisherHandle"] = json!("powermove");
+        })
+        .unwrap();
+        let fixture = Fixture::start(root);
+        let ids = ["by-mara", "by-store", "by-nobody", "carried", "own-fork"];
+        let author = |id: &str| {
+            let state = fixture.kernel.state();
+            let record = state.extensions.get(id)?.source.get("hostRecord")?;
+            Some(record.get("author").and_then(pm_model::Value::as_str).map(str::to_owned))
+        };
+        fixture.until("records", |_| ids.iter().all(|id| author(id).is_some()));
+        assert_eq!(
+            ids.map(|id| author(id).unwrap()),
+            [Some("@mara"), Some("@powermove"), None, None, Some("You")].map(|a| a.map(str::to_owned))
+        );
+    }
     #[test]
     fn a_store_install_runs_confined_and_contributes_like_a_local_one() {
         let root = tempfile::tempdir().unwrap();
@@ -5275,10 +5325,10 @@ mod tests {
             .as_array()
             .and_then(|all| all.iter().find(|b| b["chord"] == "alt+shift+m"))
             .cloned();
-        assert_eq!(
-            binding.map(|b| b["command"].clone()),
-            Some(json!("synthetic-store.mark"))
-        );
+        let binding = binding.unwrap();
+        assert_eq!(binding["command"], "synthetic-store.mark");
+        // It says whose it is, so the app keeps its own keys ahead of it.
+        assert_eq!(binding["store"], "synthetic-store");
         // A listener in the helper hears a project change and writes through its
         // own storage, proving the delivery end to end.
         fixture

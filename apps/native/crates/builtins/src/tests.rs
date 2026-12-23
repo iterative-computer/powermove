@@ -8106,7 +8106,7 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
             enabled,
             version: "1.0.0".into(),
             source: pm_model::json::parse(&json!({"hostRecord":{
-                "name":id, "author":"Synthetic Labs", "health":{"state":health},
+                "name":id, "author":if enabled { "Synthetic Labs" } else { "powermove" }, "health":{"state":health},
                 "unavailable":unavailable
             }}).to_string()).unwrap(),
         })
@@ -8125,6 +8125,8 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
         .find(|extension| extension["id"] == id).unwrap();
     assert_eq!(extension("broken")["attention"], "error");
     assert_eq!(extension("broken")["author"], "Synthetic Labs");
+    // Saved by an earlier version, from what the extension's files say.
+    assert!(extension("off")["author"].is_null());
     assert_eq!(extension("away")["attention"], "missing");
     assert!(extension("off")["attention"].is_null());
 

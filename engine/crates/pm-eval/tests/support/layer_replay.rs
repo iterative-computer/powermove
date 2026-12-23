@@ -374,7 +374,7 @@ pub fn replay_with(vectors: &Value, memoize: bool, check: &mut Check<'_>) {
                         }
                         "matte" => {
                             let target = pm_eval::node::js_value(target_node.as_ref().unwrap());
-                            V::B(pm_eval::matte::valid_matte_source(layers, l, &target))
+                            V::B(scope.valid_matte_source(l, &target))
                         }
                         "sizeBounds" => result(scope.size_bounds(l, t), |b| {
                             b.map_or(V::Z, |b| rect_obj(&b))

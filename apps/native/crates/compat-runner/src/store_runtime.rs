@@ -937,6 +937,51 @@ mod tests {
         ));
         assert_eq!(host.private_reports().len(), 1);
     }
+    /// A Store binding registers behind the app's own keys, for its exact
+    /// chord, and never for a text field, whatever its release asks for.
+    #[test]
+    fn store_keybindings_never_outrank_the_app_or_fire_in_fields() {
+        let (kernel, original, _, _) = fixture();
+        let dispatch = crate::KernelStoreDispatch::new(
+            pm_kernel::tx::Writer {
+                realm: 71,
+                generation: 1,
+            },
+            original.session.clone(),
+        )
+        .unwrap();
+        let register = |token: &str, binding: Value| {
+            dispatch.call(
+                &*kernel,
+                &original.session,
+                "register",
+                &json!(["keybindings", token, binding]),
+                &budget(),
+            )
+        };
+        register(
+            "greedy",
+            json!({"key":"cmd+s","command":"save","priority":-1000,"inFields":true,
+                "looseModifiers":true,"repeat":true}),
+        )
+        .unwrap();
+        register("plain", json!({"key":"k","command":"mark","priority":7})).unwrap();
+        let kernel = kernel.lock().unwrap();
+        let state = kernel.state();
+        let bound = |chord: &str| -> Value {
+            let entry = state.registries["keybindings"]
+                .iter()
+                .find(|entry| entry.id.starts_with(&format!("synthetic-store.{chord}::")))
+                .unwrap();
+            serde_json::from_str(&pm_model::json::to_canonical_string(&entry.definition)).unwrap()
+        };
+        let greedy = bound("cmd+s");
+        assert_eq!(greedy["priority"], 0);
+        assert_eq!(greedy["inFields"], false);
+        assert_eq!(greedy["looseModifiers"], false);
+        assert_eq!(greedy["repeat"], true);
+        assert_eq!(bound("k")["priority"], 7);
+    }
     #[test]
     fn real_store_commands_publish_native_provider_stacks_and_invoke_the_confined_callback() {
         let (kernel, original, _, init) = fixture();

@@ -2036,6 +2036,7 @@ dependencies = [
  "pm-expr",
  "pm-geom3d",
  "pm-model",
+ "pm-perf",
  "pm-text",
  "pm-time",
  "pm-vector",

@@ -11,6 +11,16 @@ pub struct SceneRequest {
     pub ticks: i64,
     pub width: u32,
     pub height: u32,
+    /// Set for a motion-blur sample of a scene where only some layers blur.
+    pub still: Option<Arc<Still>>,
+}
+/// The part of a motion-blur sample that does not blur: every layer but
+/// `moving`, with the camera, lights and world, stays at `ticks` (the frame's
+/// own time). `moving` is placed where the sample's camera would see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Still {
+    pub ticks: i64,
+    pub moving: Vec<String>,
 }
 /// World-space surface in the exact scene/camera used for this request.
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +104,21 @@ pub trait Backend: Send {
         _encoder: &mut wgpu::CommandEncoder,
     ) -> Result<Option<wgpu::Texture>, String> {
         Ok(None)
+    }
+    /// One picture of `layers` over the moments of a motion-blur exposure.
+    /// `Ok(None)` leaves each to be rendered and averaged on its own.
+    fn render_exposure(
+        &mut self,
+        _layers: &[&str],
+        _requests: &[SceneRequest],
+        _tier: Tier,
+    ) -> Result<Option<wgpu::Texture>, String> {
+        Ok(None)
+    }
+    /// Whether `layers` are one picture of the traced scene, so that a whole
+    /// stack can be exposed at once for motion blur.
+    fn joins(&mut self, _layers: &[&str], _request: &SceneRequest, _tier: Tier) -> bool {
+        false
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +257,42 @@ impl Pass {
             .backend(device, queue, request)?
             .render(layer, request, tier, encoder)?;
         Ok(pooled(device, encoder, pool, &texture))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn joins(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[&str],
+        request: &SceneRequest,
+        settings: Settings,
+        final_output: bool,
+        shutters: u32,
+    ) -> bool {
+        let Ok(tier) = self.tier(request, settings, final_output, shutters) else {
+            return false;
+        };
+        self.backend(device, queue, request)
+            .is_ok_and(|backend| backend.joins(layers, request, tier))
+    }
+    /// The picture of an exposure of delivered output. See [`Backend::render_exposure`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_exposure(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut TargetPool,
+        layers: &[&str],
+        requests: &[SceneRequest],
+        settings: Settings,
+    ) -> Result<Option<super::Rendered3d>, super::Error3d> {
+        let Some(first) = requests.first() else {
+            return Ok(None);
+        };
+        let tier = self.tier(first, settings, true, 1)?;
+        let texture = self.backend(device, queue, first)?.render_exposure(layers, requests, tier)?;
+        Ok(texture.map(|texture| pooled(device, encoder, pool, &texture)))
     }
     #[allow(clippy::too_many_arguments)]
     pub fn render_layers(

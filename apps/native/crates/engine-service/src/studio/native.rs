@@ -246,7 +246,110 @@ fn shared_mesh_cache() -> &'static Mutex<HashMap<String, std::sync::Weak<Mesh>>>
 #[derive(Default)]
 struct SceneCache {
     evaluator: Option<pm_eval::Evaluator>,
-    frame: Option<(SceneRequest, Option<String>, Arc<pm_scene3d::service::ResolvedScene>)>,
+    /// Newest last. A motion-blur sample is composed from two resolved times,
+    /// and a frame alternates between its samples.
+    frames: Vec<(SceneRequest, Option<String>, Arc<pm_scene3d::service::ResolvedScene>)>,
+}
+/// Resolved scenes kept at once: the frame's own time and two samples of it,
+/// each composed and as it is.
+const RESOLVED_FRAMES: usize = 5;
+
+/// When `layer` is posed: a layer that does not blur in this motion-blur
+/// sample stays at the frame's own time.
+pub(super) fn pose_time(request: &SceneRequest, layer: &str) -> f64 {
+    let ticks = match &request.still {
+        Some(still) if !still.moving.iter().any(|id| id == layer) => still.ticks,
+        _ => request.ticks,
+    };
+    ticks as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
+}
+
+/// The shot camera's place in the world, with its picture plane one unit away
+/// scaled to the frame's height.
+fn shot_plane(r: &pm_scene3d::service::ResolvedScene) -> [f64; 16] {
+    let wide = |v: Vec3| [v.x, v.y, v.z].map(f64::from);
+    let cp = &r.scene["camera"]["p"];
+    let eye = r.camera_position.unwrap_or_else(|| wide(xyz(cp)));
+    let target = r
+        .camera_id
+        .as_ref()
+        .and_then(|id| r.targets.get(id))
+        .copied()
+        .unwrap_or_else(|| wide(point(cp, "target")));
+    let span = (f64::from(n(cp, "fov", 45.)).to_radians() / 2.).tan() / f64::from(n(cp, "zoom", 1.));
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        (l > 1e-9).then(|| a.map(|v| v / l))
+    };
+    let forward = unit(sub(target, eye)).unwrap_or([0., 0., -1.]);
+    let right = unit(cross(forward, r.camera_up.unwrap_or([0., 1., 0.])))
+        .or_else(|| unit(cross(forward, [0., 0., 1.])))
+        .unwrap_or([1., 0., 0.]);
+    let up = cross(right, forward);
+    let (x, y) = (right.map(|v| v * span), up.map(|v| v * span));
+    [
+        x[0], x[1], x[2], 0., y[0], y[1], y[2], 0., forward[0], forward[1], forward[2], 0., eye[0],
+        eye[1], eye[2], 1.,
+    ]
+}
+
+/// Moves what the camera sees at `sample` to where the camera of `frame` sees
+/// the same picture. `None` when the shot camera holds between the two.
+fn camera_shift(
+    sample: &pm_scene3d::service::ResolvedScene,
+    frame: &pm_scene3d::service::ResolvedScene,
+) -> Option<[f64; 16]> {
+    use pm_scene3d::render::gltf::math::{invert, multiply};
+    let (from, to) = (shot_plane(sample), shot_plane(frame));
+    (from != to).then(|| multiply(&to, &invert(&from)))
+}
+
+/// `frame` with the objects of `moving` as they are in `sample`.
+fn with_moving(
+    frame: &pm_scene3d::service::ResolvedScene,
+    sample: &pm_scene3d::service::ResolvedScene,
+    moving: &[String],
+) -> pm_scene3d::service::ResolvedScene {
+    let mut scene = frame.clone();
+    let moves = |id: &Value| id.as_str().is_some_and(|id| moving.iter().any(|m| m == id));
+    if let (Some(objects), Some(sampled)) =
+        (scene.scene["objects"].as_array_mut(), sample.scene["objects"].as_array())
+    {
+        for object in objects.iter_mut().filter(|o| moves(&o["id"])) {
+            if let Some(new) = sampled.iter().find(|o| o["id"] == object["id"]) {
+                object.clone_from(new);
+            }
+        }
+    }
+    for id in moving {
+        macro_rules! take {
+            ($($map:ident)*) => {$(
+                if let Some(value) = sample.$map.get(id) {
+                    scene.$map.insert(id.clone(), value.clone());
+                }
+            )*};
+        }
+        take!(model_worlds parent_worlds opacities occludes);
+    }
+    scene
+}
+
+impl SceneCache {
+    fn keep(
+        &mut self,
+        request: &SceneRequest,
+        camera: Option<&str>,
+        scene: &Arc<pm_scene3d::service::ResolvedScene>,
+    ) {
+        if self.frames.len() >= RESOLVED_FRAMES {
+            self.frames.remove(0);
+        }
+        self.frames.push((request.clone(), camera.map(str::to_owned), scene.clone()));
+    }
 }
 
 impl DocumentSource {
@@ -468,6 +571,7 @@ impl DocumentSource {
             ticks: 0,
             width: 1,
             height: 1,
+            still: None,
         };
         let scene = self.resolve(&request)?;
         let current = pm_scene3d::quality::get(&scene.scene).map_err(|e| e.to_string())?;
@@ -499,13 +603,27 @@ impl DocumentSource {
         };
         // Projection is independent of output size. A tier query and its
         // reduced-size render can share the resolved scene for the same tick.
-        if let Some((key, view, scene)) = &cached.frame
-            && key.composition == request.composition
-            && key.revision == request.revision
-            && key.ticks == request.ticks
-            && view.as_deref() == camera
-        {
+        if let Some((_, _, scene)) = cached.frames.iter().find(|(key, view, _)| {
+            key.composition == request.composition
+                && key.revision == request.revision
+                && key.ticks == request.ticks
+                && key.still == request.still
+                && view.as_deref() == camera
+        }) {
             return Ok(scene.clone());
+        }
+        if let Some(still) = &request.still {
+            drop(cached);
+            let [frame, sample] = self.still_and_sample(request, still)?;
+            let scene = Arc::new(with_moving(&frame, &sample, &still.moving));
+            if retain {
+                let mut cached = self
+                    .resolved
+                    .lock()
+                    .map_err(|_| "Studio scene cache poisoned")?;
+                cached.keep(request, camera, &scene);
+            }
+            return Ok(scene);
         }
         let scene = Arc::new(
             pm_kernel::commands::scene3d::resolve_scene_with_evaluator(
@@ -518,9 +636,18 @@ impl DocumentSource {
             .map_err(|e| e.to_string())?,
         );
         if retain {
-            cached.frame = Some((request.clone(), camera.map(str::to_owned), scene.clone()));
+            cached.keep(request, camera, &scene);
         }
         Ok(scene)
+    }
+    /// The scene at the frame's own time and at this motion-blur sample.
+    fn still_and_sample(
+        &self,
+        request: &SceneRequest,
+        still: &pm_render::scene3d::provider::Still,
+    ) -> Result<[Arc<pm_scene3d::service::ResolvedScene>; 2], String> {
+        let at = |ticks| self.resolve(&SceneRequest { ticks, still: None, ..request.clone() });
+        Ok([at(still.ticks)?, at(request.ticks)?])
     }
     fn resource(&self, id: &str) -> Result<Arc<pm_scene3d::render::Resource>, String> {
         {
@@ -880,6 +1007,15 @@ impl pm_studio3d_engine::compositor::Source for DocumentSource {
     }
     fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32, String> {
         Ok(self.export_render_scale.unwrap_or(1.))
+    }
+    fn within_shot(&self, request: &SceneRequest) -> Result<SceneRequest, String> {
+        if let Some(still) = &request.still {
+            let [frame, sample] = self.still_and_sample(request, still)?;
+            if frame.camera_id != sample.camera_id {
+                return Ok(SceneRequest { ticks: still.ticks, still: None, ..request.clone() });
+            }
+        }
+        Ok(request.clone())
     }
     fn needs_materials(&self, request: &SceneRequest) -> Result<bool, String> {
         Ok(!self.material_references(request)?.is_empty())
@@ -1430,7 +1566,7 @@ impl SceneSource for DocumentSource {
                     }
                     let parts = resource
                         .parts_with_overrides(
-                            request.ticks as f64 / pm_protocol::common::TICKS_PER_SECOND as f64,
+                            pose_time(request, id),
                             &object["parts"],
                         )
                         .map_err(|e| e.to_string())?;
@@ -1814,6 +1950,26 @@ impl SceneSource for DocumentSource {
             packed.append(&mut scene.extra_lights);
             scene.extra_lights = packed;
         }
+        // The sample's camera stays at the frame's time with the layers that
+        // do not blur, so the others move by what the camera would have.
+        if let Some(still) = &request.still
+            && view.is_none()
+        {
+            let [frame, sample] = self.still_and_sample(request, still)?;
+            if let Some(shift) = camera_shift(&sample, &frame) {
+                for instance in &mut instances {
+                    if still.moving.contains(&instance.layer) {
+                        let moved = pm_scene3d::render::gltf::math::multiply(
+                            &shift,
+                            &instance.world.0.map(f64::from),
+                        );
+                        let mut world = moved.map(|v| v as f32);
+                        (world[3], world[7], world[11], world[15]) = (0., 0., 0., 1.);
+                        instance.world = Transform(world);
+                    }
+                }
+            }
+        }
         let basis = if view.is_some() {
             let (forward, right, up) = scene.camera.basis();
             let (s, c) = (view.unwrap().roll as f32).to_radians().sin_cos();
@@ -2005,6 +2161,7 @@ mod immutable_mesh_cache_tests {
             }))).snapshot().document;
             let request = SceneRequest {
                 composition: "test".into(), revision: doc.revision(), ticks: 0, width: 64, height: 64,
+                still: None,
             };
             DocumentSource::new(doc, Default::default()).scene(&request).unwrap().scene.gpu_lights()
         };
@@ -2046,6 +2203,7 @@ mod immutable_mesh_cache_tests {
             }))).snapshot().document;
             let mut request = SceneRequest {
                 composition: "test".into(), revision: doc.revision(), ticks: 0, width: 640, height: 360,
+                still: None,
             };
             let source = DocumentSource::new(doc, Default::default());
             for (second, expected) in [(0, [4., 1.]), (1, [9., 0.]), (2, [0., 2.]), (0, [4., 1.])] {
@@ -2055,6 +2213,90 @@ mod immutable_mesh_cache_tests {
                 assert_eq!(scene.scene.extra_lights[0].u[1..3], expected, "{kind} at {second}s");
             }
         }
+    }
+
+    /// Motion blur on one layer under a moving camera: the rest of the picture
+    /// is the frame's, and the blurred layer is where its sample would show it.
+    #[test]
+    fn a_blurred_layer_moves_alone_and_with_the_camera() {
+        use pm_render::scene3d::provider::Still;
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use serde_json::json;
+        let mut comp = json!({"id":"test","w":640,"h":360,"fps":30,"dur":3,"layers":[]});
+        let slide = |to: i32| json!({"v":0,"kf":[{"t":0,"v":0},{"t":2,"v":to}]});
+        let mut layer = |id: &str, role, data, path: Option<(&str, i32)>| {
+            let mut layer = new_layer(&comp, id, id, role, data, json!({}), true, None, 0.).unwrap();
+            if let Some((path, to)) = path {
+                layer["p"][path] = slide(to);
+            }
+            comp["layers"].as_array_mut().unwrap().push(layer);
+        };
+        let cube = || json!({"object":{"source":{"primitive":"box"}}});
+        layer("camera", Role::Camera, json!({}), Some(("position.y", 90)));
+        layer("ball", Role::Object, cube(), Some(("position.x", 200)));
+        layer("floor", Role::Object, cube(), Some(("position.x", 60)));
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&json!({
+            "id":"project", "compId":"test", "comps":{"test":comp}
+        }))).snapshot().document;
+        let second = pm_protocol::common::TICKS_PER_SECOND;
+        let at = |ticks, still| SceneRequest {
+            composition: "test".into(), revision: doc.revision(), ticks, width: 640, height: 360, still,
+        };
+        let source = DocumentSource::new(doc.clone(), Default::default());
+        let still = Arc::new(Still { ticks: second, moving: vec!["ball".into()] });
+        let [frame, sample, mixed] = [
+            at(second, None),
+            at(second * 5 / 4, None),
+            at(second * 5 / 4, Some(still)),
+        ]
+        .map(|request| source.scene(&request).unwrap());
+        let world = |scene: &SceneInput, id: &str| {
+            scene.instances.iter().find(|i| i.layer == id).unwrap().world.0
+        };
+        // Where the middle of a layer lands in the picture.
+        let seen = |scene: &SceneInput, id: &str| {
+            let w = world(scene, id);
+            let c = &scene.scene.camera;
+            let (forward, right, up) = c.basis();
+            let v = v3(w[12], w[13], w[14]) - c.position;
+            [v.dot(right) / v.dot(forward), v.dot(up) / v.dot(forward)]
+        };
+        assert_ne!(sample.scene.camera.position, frame.scene.camera.position);
+        assert_eq!(mixed.scene.camera.position, frame.scene.camera.position);
+        assert_eq!(world(&mixed, "floor"), world(&frame, "floor"));
+        assert_ne!(world(&sample, "floor"), world(&frame, "floor"));
+        let (is, expected) = (seen(&mixed, "ball"), seen(&sample, "ball"));
+        assert!((0..2).all(|i| (is[i] - expected[i]).abs() < 1e-4), "{is:?} {expected:?}");
+        assert_ne!(seen(&frame, "ball"), expected);
+    }
+
+    /// A shutter that opens before a cut to another camera shows only the shot
+    /// its frame belongs to.
+    #[test]
+    fn motion_blur_does_not_reach_across_a_camera_cut() {
+        use pm_render::scene3d::provider::Still;
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use pm_studio3d_engine::compositor::Source;
+        use serde_json::json;
+        let mut comp = json!({"id":"test","w":640,"h":360,"fps":30,"dur":3,"layers":[]});
+        for (id, from) in [("first", 0), ("second", 1)] {
+            let mut layer = new_layer(&comp, id, id, Role::Camera, json!({}), json!({}), true, None, 0.).unwrap();
+            (layer["from"], layer["dur"]) = (json!(from), json!(1));
+            comp["layers"].as_array_mut().unwrap().push(layer);
+        }
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&json!({
+            "id":"project", "compId":"test", "comps":{"test":comp}
+        }))).snapshot().document;
+        let second = pm_protocol::common::TICKS_PER_SECOND;
+        let sample = |ticks| SceneRequest {
+            composition: "test".into(), revision: doc.revision(), ticks, width: 640, height: 360,
+            still: Some(Arc::new(Still { ticks: second, moving: vec!["ball".into()] })),
+        };
+        let source = DocumentSource::new(doc.clone(), Default::default());
+        let (before, after) = (sample(second - 1000), sample(second + 1000));
+        assert_eq!(source.within_shot(&after).unwrap(), after);
+        let at = source.within_shot(&before).unwrap();
+        assert_eq!((at.ticks, at.still), (second, None));
     }
 
     #[test]
@@ -2074,6 +2316,7 @@ mod immutable_mesh_cache_tests {
         }))).snapshot().document;
         let mut request = SceneRequest {
             composition: "test".into(), revision: doc.revision(), ticks: 0, width: 640, height: 360,
+            still: None,
         };
         let source = DocumentSource::new(doc, Default::default());
         let first = source.resolve(&request).unwrap();
@@ -2114,6 +2357,7 @@ mod immutable_mesh_cache_tests {
         use pm_studio3d_engine::compositor::Source;
         let request = SceneRequest {
             composition: "test".into(), revision: 0, ticks: 0, width: 1920, height: 1080,
+            still: None,
         };
         let source = || DocumentSource::new(Arc::new(pm_model::Document::new(None, 0)), Default::default());
         let preview = source();
@@ -2148,6 +2392,7 @@ mod immutable_mesh_cache_tests {
         }))).snapshot().document;
         let request = SceneRequest {
             composition: "test".into(), revision: doc.revision(), ticks: 0, width: 640, height: 360,
+            still: None,
         };
         let document = DocumentSource::new(doc, Default::default());
         let input = document.scene(&request).unwrap();
@@ -2187,6 +2432,7 @@ mod immutable_mesh_cache_tests {
             .snapshot().document;
         let request = SceneRequest {
             composition: "test".into(), revision: doc.revision(), ticks: 0, width: 64, height: 64,
+            still: None,
         };
 
         let mut pending = pm_export::render::MediaPaths::default();

@@ -141,14 +141,38 @@ fn project_extensions_keep_the_bundle_version_private_and_render_the_original_pi
         .unwrap();
     let received = &kernel.published("received").unwrap().snapshot;
     let empty_profile = dir.path().join("fresh");
+    let open = |extra: &pm_model::Map, profile: &Path, choice| {
+        Open::prepare(extra, profile).install(choice, profile, "Synthetic Film")
+    };
+    let asks = |extra: &pm_model::Map, profile: &Path| {
+        Open::prepare(extra, profile).frame().is_some()
+    };
+
+    // Declined: it does not run, its files stay in the project, and the next
+    // open asks again.
     let prepared = Open::prepare(&extra, &empty_profile);
-    assert_eq!(prepared.frame().unwrap().default_action(), Some("project"));
-    let (scope, errors) = prepared.install(Choice::Project, &empty_profile, "Synthetic Film");
+    assert_eq!(prepared.frame().unwrap().default_action(), Some("without"));
+    let (scope, _) = prepared.install(Choice::Without, &empty_profile, "Synthetic Film");
+    assert!(scope.root.is_none() && scope.excluded.contains("toy"));
+    assert!(!empty_profile.exists() && asks(&extra, &empty_profile));
+    let declined = host(&actor, "received", &empty_profile, scope);
+    assert!(render(received, &declined, false) != original_pixels);
+    drop(declined);
+
+    let (scope, errors) = open(&extra, &empty_profile, Choice::Project);
     assert!(errors.is_empty());
     let accepted = host(&actor, "received", &empty_profile, scope);
     assert!(render(received, &accepted, true) == original_pixels);
     assert!(!empty_profile.join("extensions").exists());
     drop(accepted);
+
+    // Trusted: the next open doesn't ask and draws the same.
+    assert!(!asks(&extra, &empty_profile));
+    let (scope, errors) = open(&extra, &empty_profile, Choice::Without);
+    assert!(errors.is_empty());
+    let again = host(&actor, "received", &empty_profile, scope);
+    assert!(render(received, &again, true) == original_pixels);
+    drop(again);
 
     // A different installed version stays intact and renders with its own
     // pixels even after this project installs its private version.
@@ -164,9 +188,13 @@ fn project_extensions_keep_the_bundle_version_private_and_render_the_original_pi
         library_pixels != original_pixels,
         "the versions produced identical pixels"
     );
-    let (scope, errors) =
-        Open::prepare(&extra, &recipient).install(Choice::Project, &recipient, "Synthetic Film");
-    assert!(errors.is_empty());
+    let untrusted = open(&extra, &recipient, Choice::Without).0;
+    // The Library's own version of it stays, for every other project too.
+    let (scope, errors) = open(&extra, &recipient, Choice::Library);
+    assert_eq!(
+        errors,
+        ["Your Library has a different Toy Tint. It stays, and this project uses its own."]
+    );
     let local = host(&actor, "received", &recipient, scope);
     assert!(render(received, &local, true) == original_pixels);
     assert!(render(library_snapshot, &library, true) == library_pixels);
@@ -179,10 +207,8 @@ fn project_extensions_keep_the_bundle_version_private_and_render_the_original_pi
     );
     drop(local);
 
-    let (scope, _) =
-        Open::prepare(&extra, &recipient).install(Choice::Without, &recipient, "Synthetic Film");
-    assert!(scope.excluded.contains("toy"));
-    let bypass = host(&actor, "received", &recipient, scope);
+    assert!(untrusted.excluded.contains("toy"));
+    let bypass = host(&actor, "received", &recipient, untrusted);
     assert!(render(received, &bypass, false) != original_pixels);
     assert!(
         references(received.root().unwrap())
@@ -190,14 +216,37 @@ fn project_extensions_keep_the_bundle_version_private_and_render_the_original_pi
             .any(|usage| usage.definition == "toy.tint")
     );
 
-    let (_, errors) =
-        Open::prepare(&extra, &recipient).install(Choice::Library, &recipient, "Synthetic Film");
-    assert!(errors.is_empty());
-    assert!(Open::prepare(&extra, &recipient).frame().is_none());
+    let fresh_library = dir.path().join("fresh-library");
+    let (scope, errors) = open(&extra, &fresh_library, Choice::Library);
+    assert!(errors.is_empty() && scope.root.is_none() && scope.excluded.is_empty());
+    assert!(!asks(&extra, &fresh_library));
     assert_eq!(
-        fs::read_to_string(recipient.join("extensions/toy").join(ORIGIN)).unwrap(),
+        fs::read_to_string(fresh_library.join("extensions/toy").join(ORIGIN)).unwrap(),
         r#"{"project":"Synthetic Film"}"#
     );
+
+    // The same id and version with other code asks again, on a Mac that
+    // trusted the first one.
+    write_extension(&source, "1.0.0", 0.41);
+    let changed = Bundle::collect(
+        references(snapshot.root().unwrap()),
+        &installed(&library_roots(&source)),
+        &BTreeMap::new(),
+        builtin_definitions(),
+        &BTreeSet::new(),
+        true,
+    );
+    let extra = pm_model::json::parse(&changed.queued().to_string()).unwrap();
+    let extra = extra.as_object().unwrap();
+    assert!(asks(extra, &empty_profile));
+    let (scope, _) = open(extra, &empty_profile, Choice::Without);
+    assert!(scope.root.is_none() && scope.excluded.contains("toy"));
+
+    // The Mac that packed it never asks, whatever its Library has by now.
+    write_extension(&source, "3.0.0", 0.75);
+    assert!(asks(extra, &source));
+    changed.trust_all(&source);
+    assert!(!asks(extra, &source));
 }
 
 fn sample_entry(id: &str, name: &str, version: &str, bytes: usize) -> Entry {
@@ -267,6 +316,7 @@ fn project_extensions_each_choice_dismisses_the_sheet(cx: &mut gpui::TestAppCont
     let mut app = cx.update(|cx| cx.to_async());
     let frame = Open {
         bundle: Bundle::default(),
+        trusted: vec![],
         required: vec![sample_entry("toy", "Toy", "1.0", 0)],
         excluded: BTreeSet::new(),
         warnings: vec![],
@@ -288,6 +338,42 @@ fn project_extensions_each_choice_dismisses_the_sheet(cx: &mut gpui::TestAppCont
         assert_eq!(reply.try_recv().unwrap(), choice);
         assert_eq!(cx.windows(), vec![parent], "{button} left the sheet open");
     }
+    // Neither Return nor Escape ever trusts.
+    for key in ["enter", "escape"] {
+        let reply = sheet(frame.clone(), tokens.clone(), parent, &mut app).unwrap();
+        let dialog = cx.windows().into_iter().find(|&id| id != parent).unwrap();
+        gpui::VisualTestContext::from_window(dialog, cx).simulate_keystrokes(key);
+        assert_eq!(reply.try_recv().unwrap(), Choice::Without, "{key}");
+        assert_eq!(cx.windows(), vec![parent], "{key} left the sheet open");
+    }
+}
+
+#[test]
+fn the_sheet_says_what_an_extension_in_a_project_can_do() {
+    let open = |source: &str| {
+        let mut entry = sample_entry("toy", "Toy", "1.0", 0);
+        entry.source = source.into();
+        entry.author = "user".into();
+        Open {
+            bundle: Bundle::default(),
+            trusted: vec![],
+            required: vec![entry],
+            excluded: BTreeSet::new(),
+            warnings: vec![],
+        }
+        .frame()
+        .unwrap()
+    };
+    let local = open("local");
+    assert!(local.line.contains("can read your files and run programs on this Mac"));
+    assert_eq!(local.rows[0].detail.as_deref(), Some("Unknown author · Local extension"));
+    // A Store extension runs with the Store's limits in a project too.
+    assert!(!open("store").line.contains("run programs"));
+    for frame in [local, open("store")] {
+        assert_eq!(frame.default_action(), Some("without"));
+        let labels: Vec<_> = frame.buttons.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Install to Library", "Trust and Open", "Open Without"]);
+    }
 }
 
 fn finish(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>) {
@@ -307,6 +393,7 @@ fn capture_project_extensions_sheets() {
     ];
     let open = Open {
         bundle: Bundle::default(),
+        trusted: vec![],
         required: entries.clone(),
         excluded: BTreeSet::new(),
         warnings: vec![],

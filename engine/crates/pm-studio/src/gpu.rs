@@ -10,6 +10,7 @@ mod convergence;
 mod compact;
 mod emitters;
 mod glow;
+mod glow_aim;
 mod photon_replay;
 mod solids;
 mod mirrors;
@@ -116,15 +117,26 @@ struct LightMotion {
 const RT_WGSL: &str = r#"
 @group(1) @binding(0) var tlas: acceleration_structure;
 
-// Instance masks, as in gpu/solids.rs.
-const SOLID = 1u;
+// The instance masks in gpu/solids.rs that each kind of ray meets.
+const SCENE = 3u;
 const CLEAR = 2u;
+const SOLID_SHADOW = 4u;
+const SHADOW = 12u;
+const BLOCKS = 0xffffffu;
 
 fn intersect_from(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool) -> Hit {
-  return intersect_masked(ro, rd, minimum, tmax, any, 0xffu);
+  return intersect_masked(ro, rd, minimum, tmax, any, SCENE);
 }
-fn solid_between(ro: vec3f, rd: vec3f, tmax: f32) -> bool {
-  return intersect_masked(ro, rd, ray_epsilon(), tmax, true, SOLID).tri >= 0;
+fn between(ro: vec3f, rd: vec3f, tmax: f32) -> u32 {
+  var rq: ray_query;
+  rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, SHADOW, ray_epsilon(), tmax, ro, rd));
+  rayQueryProceed(&rq);
+  let x = rayQueryGetCommittedIntersection(&rq);
+  if (x.kind != RAY_QUERY_INTERSECTION_TRIANGLE) { return NOTHING; }
+  if (x.instance_custom_data == BLOCKS) { return SOMETHING_SOLID; }
+  // Clear, but perhaps with something solid behind it.
+  if (intersect_masked(ro, rd, ray_epsilon(), tmax, true, SOLID_SHADOW).tri >= 0) { return SOMETHING_SOLID; }
+  return ONLY_CLEAR;
 }
 fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32) -> Hit {
   return intersect_masked(ro, rd, ray_epsilon(), tmax, false, CLEAR);
@@ -280,6 +292,8 @@ struct Rt {
     group: Option<wgpu::BindGroup>,
     tlas: Option<wgpu::Tlas>,
     blas: Vec<wgpu::Blas>,
+    /// What each of `Solids::splits` was built into: its solid and clear parts.
+    parts: Vec<(solids::Split, [wgpu::Blas; 2])>,
     // The instance retains its transform, mask and custom index, but wgpu
     // keeps the referenced BLAS private. Retain just that missing index.
     instance_geometry: Vec<u32>,
@@ -298,6 +312,9 @@ struct TraceKernel {
     di: bool,
     gi: bool,
     glow_add: Option<wgpu::ComputePipeline>,
+    /// The mask and caps of the kernel for tiles that need not aim at glowing
+    /// meshes. See glow_aim.rs.
+    lean: Option<(u32, u32)>,
 }
 
 impl TraceKernel {
@@ -1077,6 +1094,104 @@ mod native_shadow_tests {
             r.write_buffer_chunked(&dst, bytemuck::cast_slice(&edited));
             assert_eq!(bits(&r), edited);
         }
+    }
+
+    /// Out of focus, a screen is as noisy as anything else the lens spreads.
+    #[test]
+    fn a_still_filters_the_light_of_a_blurred_screen() {
+        use crate::{math::{Vec3, v3}, scene::{Camera, Material, Object}};
+        let Ok(mut r) = Renderer::new(16, 16) else { return };
+        let mut mesh = crate::mesh::Mesh::default();
+        mesh.positions = [(-9., -9.), (9., -9.), (9., 9.), (-9., 9.)].map(|(x, y)| v3(x, y, 0.)).into();
+        mesh.normals = vec![v3(0., 0., 1.); 4];
+        mesh.uvs = vec![[0.5; 2]; 4];
+        mesh.indices = vec![[0, 1, 2], [0, 2, 3]];
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.meters_per_unit = 1.;
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.world = Default::default();
+        scene.environment = (Vec3::ZERO, Vec3::ZERO);
+        scene.materials = vec![Material::dielectric(Vec3::ZERO, 1.)];
+        scene.materials[0].emission = Vec3::splat(0.5);
+        scene.objects = vec![Object { mesh, material: 0 }];
+        // What the denoiser gets to see of it, and what it does not.
+        let mut light = |focus: f32| {
+            scene.camera = Camera::lens(v3(0., 0., 3.), Vec3::ZERO, 50., 0.1);
+            scene.camera.focus = Some(v3(0., 0., 3. - focus));
+            r.set_scene(&scene, &scene.prepare());
+            r.trace(16, 1, true, 64);
+            let bytes = 16 * 16 * 16;
+            [&r.accum, &r.ebuf].map(|b| r.read_f32(b, bytes)[4 * 136] / 16.)
+        };
+        let [seen, kept] = light(3.);
+        assert!(seen < 1e-3 && (kept - 0.5).abs() < 0.05, "in focus: {seen} and {kept}");
+        let [seen, kept] = light(1.);
+        assert!(kept < 1e-3 && (seen - 0.5).abs() < 0.05, "out of focus: {seen} and {kept}");
+    }
+
+    /// Shadow rays meet the solid and the clear triangles of one mesh apart.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_mesh_shades_only_behind_its_solid_part() {
+        use crate::{math::{Vec3, v3}, scene::{Camera, GpuLight, Material, Object}, scatter::Instance};
+        let Ok(mut r) = Renderer::new(32, 32) else { return };
+        // A sheet of squares, large enough to be split.
+        let sheet = |z: f32, squares: u32, material| {
+            let mut mesh = crate::mesh::Mesh::default();
+            for y in 0..=squares {
+                for x in 0..=squares {
+                    let at = |i: u32| 18. * i as f32 / squares as f32 - 9.;
+                    mesh.positions.push(v3(at(x), at(y), z));
+                    mesh.normals.push(v3(0., 0., 1.));
+                    mesh.uvs.push([0.5; 2]);
+                }
+            }
+            for y in 0..squares {
+                for x in 0..squares {
+                    let i = y * (squares + 1) + x;
+                    mesh.indices.push([i, i + 1, i + squares + 2]);
+                    mesh.indices.push([i, i + squares + 2, i + squares + 1]);
+                }
+            }
+            Object { mesh, material }
+        };
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.camera = Camera::lens(v3(0., 0., 3.), Vec3::ZERO, 50., 0.);
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.world = Default::default();
+        scene.environment = (Vec3::ZERO, Vec3::ZERO);
+        scene.extra_lights = vec![GpuLight::sun(v3(0., 0., 1.), 0.01, Vec3::splat(3000.))];
+        scene.materials = vec![Material::dielectric(Vec3::splat(0.7), 1.); 3];
+        // The second hangs behind the camera, between the wall and the sun.
+        scene.objects = vec![sheet(0., 1, 0), sheet(5., 24, 1)];
+        scene.instances = (0..2).map(|object| Instance { object, ..Default::default() }).collect();
+        let mut prepared = scene.prepare();
+        prepared.materials[2].maps[0] = 0.;
+        // Its right half is printed.
+        for i in 0..prepared.tris.len() {
+            let x: f32 = prepared.positions[3 * i..3 * i + 3].iter().map(|p| p[0]).sum();
+            if prepared.tris[i].uv2m[2] == 1. && x > 0. { prepared.tris[i].uv2m[2] = 2.; }
+        }
+        r.set_maps_layers(&[&[255u8; 4]], 1, 1);
+        let i = prepared.instancing.as_ref().unwrap();
+        r.set_instanced_scene(&scene, &prepared, &i.geometries, &i.placements, i.top_nodes, true);
+        if !r.uses_hardware_rt() { return; }
+        r.caustics = false;
+        let mut wall = |alpha: u8| {
+            r.update_map(&[255, 255, 255, alpha], 1, 1, 0);
+            r.trace(4, 1, true, 64);
+            let light = r.linear_beauty();
+            let parts = r.rt.as_ref().unwrap().parts.len();
+            ([6, 25].map(|x| light[(16 * 32 + x) * 4]), parts)
+        };
+        let ([left, right], parts) = wall(255);
+        assert!(left < 1e-3 && right < 1e-3 && parts == 0, "solid: {left} {right}, {parts} split");
+        let ([left, right], parts) = wall(0);
+        assert!(left < 1e-3 && right > 0.05 && parts == 1, "half clear: {left} {right}, {parts} split");
+        let ([left, right], parts) = wall(255);
+        assert!(left < 1e-3 && right < 1e-3 && parts == 0, "solid again: {left} {right}, {parts} split");
     }
 
     #[test]
@@ -2154,8 +2269,9 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
         assert_eq!(r.ebuf.size(), pixels * 16);
         r.ensure_full_ebuf();
         assert!(r.ebuf_full);
-        // Two planes, the film table, then 4 × 4 tiles and their count.
-        assert_eq!(r.ebuf.size(), pixels * 32 + 4096 + 17 * 16);
+        // Two planes, the film table, then 4 × 4 tiles and their count, and
+        // 2 × 2 blocks that aim at glowing meshes.
+        assert_eq!(r.ebuf.size(), pixels * 32 + 4096 + (17 + 4) * 16);
         r.resize(64, 32).unwrap();
         assert!(!r.ebuf_full);
         assert_eq!(r.ebuf.size(), 64 * 32 * 16);
@@ -2358,6 +2474,12 @@ pub struct Renderer {
     pub detail_samples: u32,
     /// The next native trace leaves each pixel's uncertainty in the film.
     note_doubt: bool,
+    /// The moment being traced and how many the frame's exposure has. See
+    /// `exposure()` in trace.wgsl.
+    moment: Option<(u32, u32)>,
+    /// Photons in the map its last traced moment left.
+    #[cfg(all(feature="oidn",target_os="macos"))]
+    exposure_photons: f32,
     /// Bounces, clamp and caustic map of the native trace that did, for
     /// refine_native() to continue.
     refine_noted: Option<(u32, u32, bool)>,
@@ -2424,6 +2546,7 @@ pub struct Renderer {
     /// caused by an adaptive resolution step or dropped-frame gap (not a cut).
     pub keep_caustic_watch: bool,
     caustic_watch: caustic_watch::Watch,
+    glow_aim: glow_aim::Aim,
     /// Build a fixed photon estimate before camera sampling, so error stopping
     /// cannot freeze pixels at different stages of a filling map.
     pub precompute_caustics: bool,
@@ -2639,7 +2762,7 @@ impl Renderer {
                 #[cfg(all(feature = "oidn", target_os = "macos"))]
                 guides_native: None,
                 aovs_src: None, aovs: std::collections::HashMap::new(), resampled_src: None, resampled: Default::default(),
-                photons: Default::default(), group: None, tlas: None, blas: Vec::new(), instance_geometry: Vec::new(),
+                photons: Default::default(), group: None, tlas: None, blas: Vec::new(), parts: Vec::new(), instance_geometry: Vec::new(),
             }
         });
         // Software-BVH pipelines compile lazily on hardware-RT devices so cold
@@ -2736,6 +2859,9 @@ impl Renderer {
             refine: std::env::var_os("STUDIO_NO_REFINE").is_none(),
             detail_samples: 128,
             note_doubt: false,
+            moment: None,
+            #[cfg(all(feature="oidn",target_os="macos"))]
+            exposure_photons: 0.,
             refine_noted: None,
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             f32_readback: std::cell::RefCell::new(None),
@@ -2789,6 +2915,7 @@ impl Renderer {
             watch_caustics: None,
             keep_caustic_watch: false,
             caustic_watch: Default::default(),
+            glow_aim: Default::default(),
             precompute_caustics: false,
             guide_samples: 64,
             adaptive_enabled: false,
@@ -2876,9 +3003,11 @@ impl Renderer {
     }
 
     fn full_film_bytes(&self) -> u64 {
-        // The tiles of a second look follow the film table. See refine.wgsl.
+        // The tiles of a second look follow the film table, then the blocks that
+        // aim at glowing meshes. See refine.wgsl and glow-aim.wgsl.
         let tile_list = u64::from(self.width.div_ceil(8) * self.height.div_ceil(8) + 1) * 16;
-        u64::from(self.width) * u64::from(self.height) * 32 + 4096 + tile_list
+        let blocks = u64::from(self.width.div_ceil(16) * self.height.div_ceil(16)) * 16;
+        u64::from(self.width) * u64::from(self.height) * 32 + 4096 + tile_list + blocks
     }
 
     fn ensure_film_storage(&mut self, extra: u64) {
@@ -3344,6 +3473,7 @@ impl Renderer {
             rt.group = None;
             rt.tlas = None;
             rt.blas.clear();
+            rt.parts.clear();
         }
         self.scene_buffers.clear();
         let pos_extra = if self.rt.is_some() { wgpu::BufferUsages::BLAS_INPUT } else { wgpu::BufferUsages::empty() };
@@ -3451,6 +3581,7 @@ impl Renderer {
                 rt.group = None;
                 rt.tlas = None;
                 rt.blas.clear();
+                rt.parts.clear();
             }
             self.scene_buffers.clear();
             self.history_valid = false;
@@ -3657,7 +3788,7 @@ impl Renderer {
             });
 
             self.solids.update(&prepared.materials, geometries, placements, &self.opaque_layers);
-            let masks = self.solids.masks();
+            let solids = &self.solids;
             let device = &self.device;
             let queue = &self.queue;
             let rt_ref = self.rt.as_ref();
@@ -3720,9 +3851,10 @@ impl Renderer {
                     && !placements.is_empty()
                 {
                     let blases = Self::build_compacted_blases(device, queue, &pos_buf, geometries);
-                    let (tlas, group) =
-                        Self::build_tlas_and_group(device, queue, &rt.layout, &blases, placements, masks, &self.glow);
-                    Some((blases, tlas, group))
+                    let parts = Self::build_parts(device, queue, &pos_buf, solids.splits());
+                    let (tlas, group) = Self::build_tlas_and_group(
+                        device, queue, &rt.layout, &blases, &parts, placements, solids, &self.glow);
+                    Some((blases, parts, tlas, group))
                 } else {
                     None
                 };
@@ -3747,8 +3879,9 @@ impl Renderer {
 
             self.scene_buffers = vec![tris_buf, nodes_buf, mats_buf, sdata_buf, pos_buf];
             if let Some(rt) = self.rt.as_mut() {
-                if let Some((blases, tlas, group)) = built_rt {
+                if let Some((blases, parts, tlas, group)) = built_rt {
                     rt.blas = blases;
+                    rt.parts = parts;
                     rt.instance_geometry = placements.iter().map(|p| p.geometry as u32).collect();
                     rt.tlas = Some(tlas);
                     rt.group = Some(group);
@@ -4153,18 +4286,93 @@ impl Renderer {
         compacted_blases
     }
 
+    fn build_parts(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pos_buf: &wgpu::Buffer,
+        splits: &[solids::Split],
+    ) -> Vec<(solids::Split, [wgpu::Blas; 2])> {
+        let build = |triangles: &[std::ops::Range<u32>]| {
+            let corners: Vec<u32> = triangles.iter().flat_map(|r| 3 * r.start..3 * r.end).collect();
+            let index = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("shadow part corners"),
+                size: 4 * corners.len() as u64,
+                usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&index, 0, bytemuck::cast_slice(&corners));
+            let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+                vertex_format: wgpu::VertexFormat::Float32x3,
+                vertex_count: corners.last().map_or(0, |last| last + 1),
+                index_format: Some(wgpu::IndexFormat::Uint32),
+                index_count: Some(corners.len() as u32),
+                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+            };
+            let blas = device.create_blas(
+                &wgpu::CreateBlasDescriptor {
+                    label: Some("shadow part"),
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                },
+                wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.build_acceleration_structures(
+                [&wgpu::BlasBuildEntry {
+                    blas: &blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                        size: &size,
+                        vertex_buffer: pos_buf,
+                        first_vertex: 0,
+                        vertex_stride: 16,
+                        index_buffer: Some(&index),
+                        first_index: Some(0),
+                        transform_buffer: None,
+                        transform_buffer_offset: None,
+                    }]),
+                }],
+                std::iter::empty::<&wgpu::Tlas>(),
+            );
+            queue.submit([enc.finish()]);
+            blas
+        };
+        let parts: Vec<_> = splits.iter().map(|s| (s.clone(), [build(&s.solid), build(&s.clear)])).collect();
+        if !parts.is_empty() {
+            // As in build_compacted_blases: Metal reads their bounds next.
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        parts
+    }
+
     fn build_tlas_and_group(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
         blases: &[wgpu::Blas],
+        parts: &[(solids::Split, [wgpu::Blas; 2])],
         placements: &[RtPlacement],
-        masks: &[u8],
+        solids: &solids::Solids,
         glow: &glow::Glow,
     ) -> (wgpu::Tlas, wgpu::BindGroup) {
+        // What only shadow rays meet comes last, so that every other ray finds
+        // an object at its place in the instance data.
+        let shadows: Vec<_> = placements
+            .iter()
+            .zip(solids.masks())
+            .zip(solids.split_of())
+            .flat_map(|((p, &mask), split)| match split {
+                Some(s) => vec![
+                    wgpu::TlasInstance::new(&parts[*s].1[0], p.transform, solids::BLOCKS, solids::SOLID_SHADOW),
+                    wgpu::TlasInstance::new(&parts[*s].1[1], p.transform, 0, solids::CLEAR_SHADOW),
+                ],
+                None if mask == solids::SOLID => vec![wgpu::TlasInstance::new(
+                    &blases[p.geometry], p.transform, solids::BLOCKS, solids::SOLID_SHADOW)],
+                None => Vec::new(),
+            })
+            .collect();
         let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("studio instances"),
-            max_instances: placements.len() as u32,
+            max_instances: (placements.len() + shadows.len()) as u32,
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
@@ -4173,8 +4381,11 @@ impl Renderer {
                 &blases[p.geometry],
                 p.transform,
                 p.triangle_offset,
-                masks[i],
+                solids.masks()[i],
             ));
+        }
+        for (i, shadow) in shadows.into_iter().enumerate() {
+            tlas[placements.len() + i] = Some(shadow);
         }
         let mut enc = device.create_command_encoder(&Default::default());
         enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(), [&tlas]);
@@ -4186,15 +4397,15 @@ impl Renderer {
     fn build_instanced_rt(&mut self, geometries: &[RtGeometry], placements: &[RtPlacement], rebuild: bool) {
         let Some(rt) = self.rt.as_mut() else { return };
         if geometries.is_empty() || placements.is_empty() { rt.group = None; return; }
-        let masks = &self.solids.masks()[..];
+        let solids = &self.solids;
+        let kept = rt.parts.iter().map(|p| &p.0).eq(solids.splits());
         // Light, world and material edits still update shading data and
         // invalidate history. Only skip the acceleration build for an exact
         // ordered match on the same resident set of bottom-level structures.
-        if !rebuild && rt.group.is_some() && rt.blas.len() == geometries.len()
+        if !rebuild && kept && rt.group.is_some() && rt.blas.len() == geometries.len()
             && rt.instance_geometry.len() == placements.len()
             && let Some(tlas) = &rt.tlas
-            && tlas.get().len() == placements.len()
-            && tlas.get().iter().zip(&rt.instance_geometry).zip(placements).zip(masks).all(
+            && tlas.get().iter().zip(&rt.instance_geometry).zip(placements).zip(solids.masks()).all(
                 |(((slot, &geometry), p), &mask)| slot.as_ref().is_some_and(|i| {
                     geometry as usize == p.geometry && i.custom_data == p.triangle_offset
                         && i.mask == mask && i.transform.map(f32::to_bits) == p.transform.map(f32::to_bits)
@@ -4209,24 +4420,47 @@ impl Renderer {
             rt.blas.clear();
             rt.blas = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], geometries);
         }
+        if rebuild || !kept {
+            rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], solids.splits());
+        }
         rt.instance_geometry.clear();
         rt.instance_geometry.extend(placements.iter().map(|p| p.geometry as u32));
-        let (tlas, group) = Self::build_tlas_and_group(&self.device, &self.queue, &rt.layout, &rt.blas, placements, masks, &self.glow);
+        let (tlas, group) = Self::build_tlas_and_group(
+            &self.device, &self.queue, &rt.layout, &rt.blas, &rt.parts, placements, solids, &self.glow);
         rt.group = Some(group);
         rt.tlas = Some(tlas);
     }
 
+    /// The mask of a mesh's second instance, which only shadow rays may meet.
+    fn shadow_mask(mask: u8) -> u8 {
+        if mask == solids::SOLID { solids::SOLID_SHADOW } else { 0 }
+    }
+
     /// A texture edit can open a hole in an instance that was solid before.
     fn refresh_shadow_masks(&mut self) {
-        let Some(tlas) = self.rt.as_mut().and_then(|rt| rt.tlas.as_mut()) else { return };
-        let Some(masks) = self.solids.refresh(&self.opaque_layers) else { return };
-        if masks.len() != tlas.get().len() { return; }
-        for (i, &mask) in masks.iter().enumerate() {
-            if let Some(instance) = tlas[i].as_mut() { instance.mask = mask; }
+        let Some(rt) = self.rt.as_mut() else { return };
+        let Some(tlas) = rt.tlas.as_mut() else { return };
+        if !self.solids.refresh(&self.opaque_layers) { return; }
+        let masks = self.solids.masks();
+        if rt.instance_geometry.is_empty() {
+            // The whole scene as one mesh (see build_rt).
+            if let Some(instance) = tlas[0].as_mut() { instance.mask = masks[0]; }
+            if let Some(shadow) = tlas[1].as_mut() { shadow.mask = Self::shadow_mask(masks[0]); }
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(), [&*tlas]);
+            self.queue.submit([enc.finish()]);
+            return;
         }
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(), [&*tlas]);
-        self.queue.submit([enc.finish()]);
+        if rt.instance_geometry.len() != masks.len() { return; }
+        let placements: Vec<_> = rt.instance_geometry.iter().zip(tlas.get()).filter_map(|(&geometry, slot)| {
+            let i = slot.as_ref()?;
+            Some(RtPlacement { geometry: geometry as usize, transform: i.transform, triangle_offset: i.custom_data })
+        }).collect();
+        rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], self.solids.splits());
+        let (tlas, group) = Self::build_tlas_and_group(
+            &self.device, &self.queue, &rt.layout, &rt.blas, &rt.parts, &placements, &self.solids, &self.glow);
+        rt.group = Some(group);
+        rt.tlas = Some(tlas);
     }
 
     /// Update the already serialized camera basis, keeping the editor's camera roll.
@@ -4291,6 +4525,7 @@ impl Renderer {
         rt.group = None;
         rt.tlas = None;
         rt.blas.clear();
+        rt.parts.clear();
         if vertices < 3 {
             return;
         }
@@ -4329,8 +4564,11 @@ impl Renderer {
         } else {
             blas
         };
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor { label: Some("studio tlas"), max_instances: 1, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
-        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, self.solids.masks().first().copied().unwrap_or(solids::CLEAR)));
+        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor { label: Some("studio tlas"), max_instances: 2, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
+        let mask = self.solids.masks().first().copied().unwrap_or(solids::CLEAR);
+        let transform = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        tlas[0] = Some(wgpu::TlasInstance::new(&blas, transform, 0, mask));
+        tlas[1] = Some(wgpu::TlasInstance::new(&blas, transform, solids::BLOCKS, Self::shadow_mask(mask)));
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(), std::iter::once(&tlas));
         self.queue.submit([enc.finish()]);
@@ -4788,6 +5026,10 @@ impl Renderer {
         if !cfg!(all(feature = "oidn", target_os = "macos")) {
             return false;
         }
+        // That pass sees one moment. The others need the guides traced with them.
+        if self.moment.is_some() {
+            return false;
+        }
         // Droplet normals are evaluated in both passes. Other procedural
         // materials and transparency still need the inline primary guides.
         if !self.uses_hardware_rt() || self.light_count > 8 {
@@ -5126,8 +5368,10 @@ impl Renderer {
             // procedural leaves, HDR environments and rigs with >8 emitters.
             // Compile once for that entire class so edits to lights, lens or
             // materials never have to wait for another Native pipeline.
+            // No pass adds the light of glowing meshes here, so SPEC_GLOW would
+            // lose what bounces find of those that glow.rs listed before.
             let mask = !(SPEC_TRANSMISSION | SPEC_ALPHA_CUTOUT | SPEC_IMPORTED_EXT_MAPS
-                | SPEC_IMPORTED_NORMALS | SPEC_THIN_LEAF | SPEC_LIGHT_TREE | SPEC_ENV_TEX);
+                | SPEC_IMPORTED_NORMALS | SPEC_THIN_LEAF | SPEC_LIGHT_TREE | SPEC_ENV_TEX | SPEC_GLOW);
             rt.opaque_native[slot] = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("studio native opaque shadows"),
                 layout: Some(&rt.pl),
@@ -5550,6 +5794,7 @@ impl Renderer {
             di,
             gi,
             glow_add: None,
+            lean: None,
         };
         if kernel.uses_reservoirs() {
             self.ensure_rt_resampled(kernel.reservoir_key());
@@ -5561,6 +5806,10 @@ impl Renderer {
             } else if let Some(mask) = mask {
                 let resolved = self.ensure_rt_trace_specialized(mask, kernel.caps2, mode_opt);
                 kernel.mask = Some(resolved);
+                if mode_opt == 3 && self.glow_aim.splits() {
+                    let caps2 = kernel.caps2 & !(SPEC2_GLOW_INLINE | SPEC2_GLOW_CROWD | SPEC2_GLOW_HAZE);
+                    kernel.lean = Some((self.ensure_rt_trace_specialized(mask, caps2, mode_opt), caps2));
+                }
             } else {
                 self.ensure_rt_trace();
             }
@@ -5586,6 +5835,9 @@ impl Renderer {
         }
         if mapped {
             p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, self.caustic_watch.probe_flag()];
+        }
+        if kernel.mode_opt == 3 {
+            p.caustic[3] += self.glow_aim.flags(kernel.lean.is_some()) as f32;
         }
         p
     }
@@ -5619,10 +5871,16 @@ impl Renderer {
         }
         pass.set_bind_group(0, group, &[]);
         dispatch_tiles(&mut pass, w, h, tiles);
+        if let Some((mask, caps2)) = kernel.lean {
+            pass.set_pipeline(&self.rt.as_ref().unwrap().trace_specialized[&(mask, caps2, kernel.mode_opt)]);
+            dispatch_tiles(&mut pass, w, h, tiles);
+        }
     }
 
     /// Photons to launch for the whole map under the current budget.
     fn budgeted_photons(&mut self, complete: u32) -> u32 {
+        // The moments of an exposure average their maps.
+        let complete = complete / self.moment.map_or(1, |(_, moments)| moments);
         self.coarse_photons = self.precompute_caustics && self.photon_budget != PhotonBudget::Complete;
         if self.coarse_photons { complete / self.photon_budget.divisor() } else { complete }
     }
@@ -5837,11 +6095,17 @@ impl Renderer {
                         self.native_steps += 1;
                         // See refine.wgsl. Longer traces were asked for as they are,
                         // and haze costs far more to look at again than it gains.
-                        if note_doubt && reset && spp <= 4 && use_rt && clear_air {
+                        let doubt = note_doubt && spp <= 4 && use_rt && clear_air
+                            && (reset || self.moment.is_some());
+                        if doubt {
                             self.refine_noted = Some((bounces, clamp, mapped));
-                            -1.
-                        } else {
-                            s
+                        }
+                        match self.moment {
+                            Some((moment, moments)) => {
+                                -((4 + moment + 16 * moments + 1024 * u32::from(doubt) + 2048 * (self.native_steps - 1)) as f32)
+                            }
+                            None if doubt => -1.,
+                            None => s,
                         }
                     }
                     _ => 0.,

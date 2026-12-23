@@ -62,7 +62,7 @@ use pm_model::{Document, JsString, Node};
 use crate::address::{self, DefinitionLabels, NoDefinitions, PropEntry};
 use crate::comp::{Comp, LayerIndex, group_ancestors};
 use crate::easing::SpringTables;
-use crate::expr::{CompiledExpression, ExprContext, ExpressionEngine, messages};
+use crate::expr::{CompiledExpression, ExprContext, ExpressionEngine, KeyedTracks, messages};
 use crate::js_sem::{JsResult, JsValue};
 use crate::keyframes::{PreparedTrack, interpolates_color};
 use crate::node::{self, Got};
@@ -233,6 +233,10 @@ struct IndexEntry {
     // changes the layers' subtree revision, but neither input. Addresses
     // detect reordered nodes even when reconciliation preserves revisions.
     ids: Vec<(bool, usize)>,
+    /// What `groupSpan` found in `layers`. It reads the layers' groups,
+    /// types and times too, so it names the array it read
+    /// ([`Evaluator::group_spans`]).
+    groups: Option<crate::groups::GroupSpans>,
 }
 
 fn index_input(layer: &Node) -> (bool, usize) {
@@ -507,26 +511,24 @@ impl Evaluator {
         t: f64,
         interpolate_color: bool,
     ) -> JsResult<JsValue> {
-        // A long track is prepared once per array, as today's
-        // `temporalEvaluate` caches it per array and version.
-        if let Some(track) = self.tracks.get(kf) {
-            return track.value(kf, t, interpolate_color, &mut self.springs);
-        }
-        crate::keyframes::evaluate(kf, t, interpolate_color, &mut self.springs)
+        self.tracks
+            .value(kf, t, interpolate_color, &mut self.springs)
     }
 
     /// Keeps what `ev` finds for the layers of `doc` from now until
     /// [`Evaluator::close_channel_memo`], and gives it back while `doc`'s
     /// edition is the same (`crate::channel_memo`): a renderer opens it
     /// around a frame's plan. Every answer is the one `ev` computes without
-    /// it.
+    /// it. The tracks read meanwhile stay prepared (`crate::track_cache`).
     pub fn open_channel_memo(&mut self, doc: &Document) {
         self.channel_memo.open(doc);
+        self.tracks.begin_plan();
     }
 
     /// Stops consulting the memo (its entries stay for the same edition).
     pub fn close_channel_memo(&mut self) {
         self.channel_memo.close();
+        self.tracks.end_plan();
     }
 
     /// Forgets the memo's entries.
@@ -685,7 +687,7 @@ impl Evaluator {
         Some(node::get(p, b"v").to_js())
     }
 
-    fn classify_prop(&self, layer: &Node, prop: &Node) -> crate::channel_memo::Found {
+    fn classify_prop(&mut self, layer: &Node, prop: &Node) -> crate::channel_memo::Found {
         use crate::channel_memo::Found;
         if !node::truthy(Some(prop))
             || !matches!(
@@ -705,7 +707,7 @@ impl Evaluator {
             };
             let from = from.to_js().to_number();
             let kf = node::member(Some(prop), "kf");
-            return match PreparedTrack::prepare(kf) {
+            return match self.tracks.prepared(kf) {
                 PreparedTrack::Temporal(track) => Found::Track { from, track },
                 _ => Found::Ordinary,
             };
@@ -873,7 +875,7 @@ impl Evaluator {
             };
             let from = from.to_js().to_number();
             let kf = prop.node().and_then(|p| node::member(Some(p), "kf"));
-            return match PreparedTrack::prepare(kf) {
+            return match self.tracks.prepared(kf) {
                 PreparedTrack::Temporal(track) => Found::Track { from, track },
                 _ => Found::Ordinary,
             };
@@ -1041,6 +1043,12 @@ impl Evaluator {
         } else {
             0.0
         };
+        // The expression's helpers read keys through the evaluator's tracks
+        // and spring tables, which it holds while it runs.
+        let tracks = KeyedTracks::new(
+            std::mem::take(&mut self.tracks),
+            std::mem::take(&mut self.springs),
+        );
         let context = ExprContext {
             t: tl,
             time,
@@ -1055,8 +1063,11 @@ impl Evaluator {
             comp: cx,
             channel: key,
             idx,
+            tracks: &tracks,
         };
-        match compiled.evaluate(&context) {
+        let result = compiled.evaluate(&context);
+        (self.tracks, self.springs) = tracks.into_inner();
+        match result {
             Ok(r) if r.is_finite_number() || matches!(r, JsValue::String(_) | JsValue::Bool(_)) => {
                 self.clear_error(cx, layer, key);
                 Ok(r)
@@ -1116,9 +1127,30 @@ impl Evaluator {
                 layers: address_of(cx.layers_node()),
                 index: index.clone(),
                 ids: cx.layers().iter().map(index_input).collect(),
+                groups: None,
             },
         );
         index
+    }
+
+    /// The composition's group spans, kept beside its layer index while
+    /// its `layers` are the array they were read from.
+    pub(crate) fn group_spans(&mut self, cx: &Comp<'_>) -> &mut crate::groups::GroupSpans {
+        use crate::groups::GroupSpans;
+        self.layer_index(cx);
+        let entry = self
+            .indexes
+            .get_mut(cx.id())
+            .expect("the index was just validated or built");
+        let layers = cx.layers_node();
+        if !entry
+            .groups
+            .as_ref()
+            .is_some_and(|kept| kept.read_from(layers))
+        {
+            entry.groups = Some(GroupSpans::of(layers));
+        }
+        entry.groups.as_mut().expect("kept or read above")
     }
 
     /// `PM.groupAncestors(L)` in the composition.

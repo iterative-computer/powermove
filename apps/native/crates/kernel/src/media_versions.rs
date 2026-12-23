@@ -4,8 +4,9 @@ use crate::{
     media_archive::Original,
     project_io::{MediaEntry, MediaSource, MediaTable},
 };
-use pm_model::{Map, Node, Value};
+use pm_model::{Map, Node, NodeKind, Value};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 pub const FIELD: &str = "nativeMediaVersions";
 #[derive(Clone, Debug)]
@@ -354,6 +355,43 @@ pub(crate) fn plan(
     Ok(Plan { manifest, entries })
 }
 
+/// A document's last [`retarget`] that changed nothing: the manifest and the
+/// assets it read and the media table it left. A revision that still holds
+/// the same three (every step of a drag publishes one) has nothing to
+/// re-select.
+#[derive(Default)]
+pub(crate) struct Retargeted(Option<(Option<Node>, Option<Node>, MediaTable)>);
+
+impl Retargeted {
+    /// [`retarget`], unless its answer for this manifest, these assets and
+    /// these media entries is known to be no change.
+    pub(crate) fn retarget(&mut self, root: &Node, media: &mut MediaTable) {
+        let (manifest, assets) = (root.get(FIELD), root.get("assets"));
+        if let Some((m, a, table)) = &self.0
+            && shared(m.as_ref(), manifest)
+            && shared(a.as_ref(), assets)
+            && table.shares_entries_with(media)
+        {
+            return;
+        }
+        let before = media.clone();
+        retarget(root, media);
+        self.0 = media
+            .shares_entries_with(&before)
+            .then(|| (manifest.cloned(), assets.cloned(), before));
+    }
+}
+
+/// Whether two members are both absent or one shared object or array.
+fn shared(a: Option<&Node>, b: Option<&Node>) -> bool {
+    match (a.map(Node::kind), b.map(Node::kind)) {
+        (None, None) => true,
+        (Some(NodeKind::Object(a)), Some(NodeKind::Object(b))) => Arc::ptr_eq(a, b),
+        (Some(NodeKind::Array(a)), Some(NodeKind::Array(b))) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 /// Re-select immutable bytes after Undo/Redo/restore. Unknown or unsubstantiated
 /// legacy states become unavailable; they never silently borrow newer bytes.
 pub(crate) fn retarget(root: &Node, media: &mut MediaTable) {
@@ -614,5 +652,55 @@ fn matches_prior(prior: &Original, current: &MediaEntry) -> bool {
             sha256.as_deref() == Some(prior.hash())
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn root(assets: &str) -> Node {
+        let hash = format!("{:x}", Sha256::digest(b"tone"));
+        let text = format!(
+            r#"{{"assets":{assets},"nativeMediaVersions":{{"version":1,"originals":{{"v1":{{"sha256":"{hash}","length":4,"mime":"audio/wav"}}}},"owners":{{"a":["v1"]}}}}}}"#
+        );
+        Node::from_value(pm_model::json::parse(&text).unwrap(), 1)
+    }
+
+    /// The memo is kept only by a call that changed nothing, and a changed
+    /// media table or document is walked again.
+    #[test]
+    fn a_retarget_is_skipped_only_while_its_inputs_are_the_same() {
+        let selected = root(r#"{"a":{"originalVersion":"v1"}}"#);
+        let mut media = MediaTable::default();
+        media.insert(MediaEntry {
+            id: "v1".into(),
+            media_type: "audio/wav".into(),
+            revision: "r".into(),
+            source: MediaSource::Memory(Arc::from(&b"tone"[..])),
+        });
+        let mut memo = Retargeted::default();
+        // The asset gets its original's bytes: a change, so nothing is kept.
+        memo.retarget(&selected, &mut media);
+        assert!(media.get("a").is_some());
+        assert!(memo.0.is_none());
+        // The same call again changes nothing, and that is kept.
+        memo.retarget(&selected, &mut media);
+        assert!(memo.0.is_some());
+        let before = media.clone();
+        memo.retarget(&selected, &mut media);
+        assert!(media.shares_entries_with(&before));
+        // Another media table is walked: the asset's bytes come back.
+        media.remove("a");
+        memo.retarget(&selected, &mut media);
+        assert!(media.get("a").is_some());
+        memo.retarget(&selected, &mut media);
+        assert!(memo.0.is_some());
+        // Another document is walked: the asset no longer selects a version.
+        let unselected = root(r#"{"a":{}}"#);
+        memo.retarget(&unselected, &mut media);
+        assert!(media.get("a").is_none());
+        assert!(media.get("v1").is_some());
     }
 }

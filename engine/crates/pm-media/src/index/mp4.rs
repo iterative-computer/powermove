@@ -19,12 +19,35 @@ pub struct TopBox {
     pub size: u64,
 }
 
-/// Walks the top-level box headers of a file.
+/// The most samples a video track may hold: 38 hours at 240 frames a second.
+const MAX_SAMPLES: usize = 1 << 25;
+
+/// Samples of one fixed size are listed by a count alone. A count up to this
+/// (nine hours at 30 frames a second) is always taken, so a file cut short
+/// still indexes; a larger one must fit in the file.
+const UNCHECKED_SAMPLES: u64 = 1 << 20;
+
+/// The most sample visits an edit list may cost: each media or dwell edit
+/// looks at every sample.
+const MAX_EDIT_WORK: u64 = 1 << 32;
+
+/// Whether `count` samples of `size` bytes each are few enough to take
+/// unchecked, or fit in a file of `file_len` bytes.
+fn holds(count: u64, size: u32, file_len: u64) -> bool {
+    count <= UNCHECKED_SAMPLES
+        || count
+            .checked_mul(size.max(1) as u64)
+            .is_some_and(|bytes| bytes <= file_len)
+}
+
+/// Walks the top-level box headers of a file. Offsets only ever increase,
+/// and the walk ends with the first box that reaches or passes the end of
+/// the file.
 pub fn top_level(f: &File) -> Result<Vec<TopBox>> {
     let len = f.metadata()?.len();
     let mut out = Vec::new();
     let mut off = 0u64;
-    while off + 8 <= len {
+    while len - off >= 8 {
         let mut h = [0u8; 16];
         f.read_exact_at(&mut h[..8], off)?;
         let size32 = u32::from_be_bytes(h[0..4].try_into().unwrap()) as u64;
@@ -48,6 +71,9 @@ pub fn top_level(f: &File) -> Result<Vec<TopBox>> {
             header,
             size: size.min(len - off),
         });
+        if size >= len - off {
+            break;
+        }
         off += size;
     }
     Ok(out)
@@ -349,7 +375,8 @@ pub fn build(path: &Path, select: TrackSelect) -> Result<FrameIndex> {
         config.sony_log_gamut = movie.sony_log_gamut(&f);
     }
     let mut stats = IndexStats::default();
-    let mut samples = table_samples(track.stbl, &mut stats)?;
+    let file_len = f.metadata()?.len();
+    let mut samples = table_samples(track.stbl, file_len, &mut stats)?;
     let fragmented = child(&movie.moov, b"mvex")?.is_some();
     if fragmented {
         let trex = movie.trex(track.id)?.unwrap_or_default();
@@ -359,6 +386,7 @@ pub fn build(path: &Path, select: TrackSelect) -> Result<FrameIndex> {
             .unwrap_or(0);
         fragment_samples(
             &f,
+            file_len,
             &movie.top,
             track.id,
             trex,
@@ -396,20 +424,90 @@ pub fn build(path: &Path, select: TrackSelect) -> Result<FrameIndex> {
 }
 
 /// Samples from `stbl` (empty tables in fragmented files yield none).
-fn table_samples(stbl: &[u8], stats: &mut IndexStats) -> Result<Vec<Sample>> {
-    let mut durations: Vec<u32> = Vec::new();
+fn table_samples(stbl: &[u8], file_len: u64, stats: &mut IndexStats) -> Result<Vec<Sample>> {
+    let stts = need(stbl, b"stts")?;
+    // The size table says how many samples there are. Before anything of
+    // that length is allocated the count is checked against what holds the
+    // samples: the table's own bytes when it lists a size for each, the file
+    // when they share one fixed size.
+    let counted = |count: usize, bits: usize, fixed: u32, c: &Cur| -> Result<()> {
+        if count > MAX_SAMPLES || (fixed != 0 && !holds(count as u64, fixed, file_len)) {
+            return Err(MediaError::invalid(format!(
+                "a sample count of {count} is more than the file can hold"
+            )));
+        }
+        if (count * bits).div_ceil(8) > c.remaining() {
+            return Err(MediaError::invalid("sample size table is truncated"));
+        }
+        Ok(())
+    };
+    let sizes: Vec<u32> = if let Some(b) = child(stbl, b"stsz")? {
+        let mut c = Cur::new(b);
+        c.skip(4)?;
+        let (fixed, count) = (c.u32()?, c.u32()? as usize);
+        counted(count, if fixed != 0 { 0 } else { 32 }, fixed, &c)?;
+        if fixed != 0 {
+            vec![fixed; count]
+        } else {
+            (0..count).map(|_| c.u32()).collect::<Result<_>>()?
+        }
+    } else if let Some(b) = child(stbl, b"stz2")? {
+        let mut c = Cur::new(b);
+        c.skip(4 + 3)?;
+        let field = c.u8()?;
+        let count = c.u32()? as usize;
+        if !matches!(field, 4 | 8 | 16) {
+            return Err(MediaError::invalid("bad stz2 field size"));
+        }
+        counted(count, field as usize, 0, &c)?;
+        let mut v = Vec::with_capacity(count);
+        match field {
+            4 => {
+                while v.len() < count {
+                    let b = c.u8()?;
+                    v.push((b >> 4) as u32);
+                    if v.len() < count {
+                        v.push((b & 15) as u32);
+                    }
+                }
+            }
+            8 => (0..count).try_for_each(|_| -> Result<()> {
+                v.push(c.u8()? as u32);
+                Ok(())
+            })?,
+            16 => (0..count).try_for_each(|_| -> Result<()> {
+                v.push(c.u16()? as u32);
+                Ok(())
+            })?,
+            _ => return Err(MediaError::invalid("bad stz2 field size")),
+        }
+        v
+    } else {
+        return Err(MediaError::invalid("no stsz or stz2"));
+    };
+    // The timing table counts the same samples, so it expands to no more
+    // than the size table holds.
+    let n = sizes.len();
+    let mut durations: Vec<u32> = Vec::with_capacity(n);
     {
-        let mut c = Cur::new(need(stbl, b"stts")?);
+        let mut c = Cur::new(stts);
         c.skip(4)?;
         for _ in 0..c.u32()? {
             let (count, delta) = (c.u32()?, c.u32()?);
-            if durations.len() + count as usize > 1 << 28 {
-                return Err(MediaError::invalid("stts sample count is implausible"));
+            if count as usize > n - durations.len() {
+                return Err(MediaError::invalid(format!(
+                    "stts counts more than the {n} samples of the size table"
+                )));
             }
             durations.extend(std::iter::repeat_n(delta, count as usize));
         }
     }
-    let n = durations.len();
+    if durations.len() != n {
+        return Err(MediaError::invalid(format!(
+            "stsz count {n} != stts count {}",
+            durations.len()
+        )));
+    }
     // ctts: offsets are signed in practice for both versions (as FFmpeg reads them).
     let ctts = child(stbl, b"ctts")?;
     stats.has_ctts = ctts.is_some();
@@ -443,63 +541,6 @@ fn table_samples(stbl: &[u8], stats: &mut IndexStats) -> Result<Vec<Sample>> {
             key[s - 1] = true;
         }
     }
-    // Each size table must count the samples the timing table does, and
-    // hold them, before anything of its declared length is allocated.
-    let counted = |count: usize, bits: usize, c: &Cur| -> Result<()> {
-        if count != n {
-            return Err(MediaError::invalid(format!(
-                "stsz count {count} != stts count {n}"
-            )));
-        }
-        if (count * bits).div_ceil(8) > c.remaining() {
-            return Err(MediaError::invalid("sample size table is truncated"));
-        }
-        Ok(())
-    };
-    let sizes: Vec<u32> = if let Some(b) = child(stbl, b"stsz")? {
-        let mut c = Cur::new(b);
-        c.skip(4)?;
-        let (fixed, count) = (c.u32()?, c.u32()? as usize);
-        counted(count, if fixed != 0 { 0 } else { 32 }, &c)?;
-        if fixed != 0 {
-            vec![fixed; count]
-        } else {
-            (0..count).map(|_| c.u32()).collect::<Result<_>>()?
-        }
-    } else if let Some(b) = child(stbl, b"stz2")? {
-        let mut c = Cur::new(b);
-        c.skip(4 + 3)?;
-        let field = c.u8()?;
-        let count = c.u32()? as usize;
-        if !matches!(field, 4 | 8 | 16) {
-            return Err(MediaError::invalid("bad stz2 field size"));
-        }
-        counted(count, field as usize, &c)?;
-        let mut v = Vec::with_capacity(count);
-        match field {
-            4 => {
-                while v.len() < count {
-                    let b = c.u8()?;
-                    v.push((b >> 4) as u32);
-                    if v.len() < count {
-                        v.push((b & 15) as u32);
-                    }
-                }
-            }
-            8 => (0..count).try_for_each(|_| -> Result<()> {
-                v.push(c.u8()? as u32);
-                Ok(())
-            })?,
-            16 => (0..count).try_for_each(|_| -> Result<()> {
-                v.push(c.u16()? as u32);
-                Ok(())
-            })?,
-            _ => return Err(MediaError::invalid("bad stz2 field size")),
-        }
-        v
-    } else {
-        return Err(MediaError::invalid("no stsz or stz2"));
-    };
     let chunk_off: Vec<u64> = if let Some(b) = child(stbl, b"stco")? {
         let mut c = Cur::new(b);
         c.skip(4)?;
@@ -588,6 +629,7 @@ const NON_SYNC: u32 = 0x1_0000;
 /// Appends the track's samples from every `moof` (headers only).
 fn fragment_samples(
     f: &File,
+    file_len: u64,
     top: &[TopBox],
     track: u32,
     trex: Trex,
@@ -662,6 +704,26 @@ fn fragment_samples(
                 } else {
                     None
                 };
+                // A run lists four bytes for each field of each sample, so
+                // its bytes bound its count. A run that lists none gives
+                // every sample the defaults: another track's is skipped in
+                // one step, and this track's must fit in the file.
+                let fields = tflags & (TRUN_DURATION | TRUN_SIZE | TRUN_FLAGS | TRUN_CTO);
+                let listed = 4 * fields.count_ones() as usize;
+                if listed == 0 && id != track {
+                    data = data.wrapping_add(count as u64 * def_size as u64);
+                    continue;
+                }
+                let total = out.len() as u64 + count as u64;
+                if (listed != 0 && count as usize > c.left() / listed)
+                    || (id == track
+                        && (total > MAX_SAMPLES as u64
+                            || (listed == 0 && !holds(total, def_size, file_len))))
+                {
+                    return Err(MediaError::invalid(format!(
+                        "a track run counts {count} samples, more than it or the file can hold"
+                    )));
+                }
                 for i in 0..count {
                     let duration = if tflags & TRUN_DURATION != 0 {
                         c.u32()?
@@ -773,6 +835,14 @@ pub fn apply_edits(
     if movie_ts == 0 {
         return Err(MediaError::invalid("movie timescale 0 with an edit list"));
     }
+    let scans = edits.iter().filter(|e| e.media_time != -1).count() as u64;
+    if scans.saturating_mul(samples.len() as u64) > MAX_EDIT_WORK {
+        return Err(MediaError::unsupported(format!(
+            "an edit list of {} edits over {} samples is not indexed from the tables",
+            edits.len(),
+            samples.len()
+        )));
+    }
     let mut frames = Vec::new();
     let mut pres = 0i64; // presentation position, media units
     let mut desc = Vec::new();
@@ -806,6 +876,11 @@ pub fn apply_edits(
                         // A frame straddling the edit's start shows from the
                         // edit's start, not during what precedes it.
                         let pts = (pres + (s.cts - start)).max(pres);
+                        if frames.len() == MAX_SAMPLES {
+                            return Err(MediaError::unsupported(
+                                "an edit list presenting this many frames is not indexed from the tables",
+                            ));
+                        }
                         frames.push(Frame { sample: i, pts });
                         let stop =
                             (s.duration > 0).then(|| pres + (s.cts + s.duration).min(end) - start);
@@ -887,6 +962,197 @@ mod tests {
             rate,
             rate_fraction: 0,
         }
+    }
+
+    fn boxed(ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend(ty);
+        b.extend(body);
+        b
+    }
+
+    fn be(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    fn file(bytes: &[u8]) -> File {
+        use std::io::Write;
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(bytes).unwrap();
+        f
+    }
+
+    #[test]
+    fn a_box_size_that_wraps_the_offset_ends_the_walk() {
+        let mut bytes = boxed(b"ftyp", &[0; 8]);
+        // A 64-bit size that carries the next offset back to zero.
+        bytes.extend(be(&[1]));
+        bytes.extend(b"free");
+        bytes.extend((u64::MAX - 15).to_be_bytes());
+        bytes.extend([0; 32]);
+        let top = top_level(&file(&bytes)).unwrap();
+        assert_eq!(
+            top.iter()
+                .map(|b| (&b.ty, b.offset, b.size))
+                .collect::<Vec<_>>(),
+            vec![(b"ftyp", 0, 16), (b"free", 16, 48)]
+        );
+        // Boxes that fill the file exactly are all listed.
+        let whole = [
+            boxed(b"ftyp", &[0; 8]),
+            boxed(b"free", &[]),
+            boxed(b"mdat", &[0; 4]),
+        ]
+        .concat();
+        assert_eq!(top_level(&file(&whole)).unwrap().len(), 3);
+    }
+
+    /// A sample table of `count` samples: one timing run, sizes as given,
+    /// and one chunk holding them all.
+    fn stbl(timed: u32, stsz: &[u32], count: u32) -> Vec<u8> {
+        [
+            boxed(b"stts", &be(&[0, 1, timed, 10])),
+            boxed(b"stsz", &be(stsz)),
+            boxed(b"stco", &be(&[0, 1, 64])),
+            boxed(b"stsc", &be(&[0, 1, 1, count, 1])),
+        ]
+        .concat()
+    }
+
+    fn table(stbl: &[u8], file_len: u64) -> Result<Vec<Sample>> {
+        table_samples(stbl, file_len, &mut IndexStats::default())
+    }
+
+    #[test]
+    fn a_sample_table_counts_no_more_than_the_file_can_hold() {
+        // Fixed-size samples: a count past the unchecked allowance must fit.
+        let many = (UNCHECKED_SAMPLES + 1) as u32;
+        let e = table(&stbl(many, &[0, 100, many], many), 100 * many as u64 - 1).unwrap_err();
+        assert!(e.to_string().contains("more than the file can hold"), "{e}");
+        let e = table(&stbl(u32::MAX, &[0, 1, u32::MAX], u32::MAX), u64::MAX).unwrap_err();
+        assert!(e.to_string().contains("more than the file can hold"), "{e}");
+        // The timing table expands to the size table's count and no further.
+        let e = table(&stbl(1 << 28, &[0, 0, 3, 5, 6, 7], 3), 1 << 20).unwrap_err();
+        assert!(e.to_string().contains("stts counts more"), "{e}");
+        let e = table(&stbl(2, &[0, 0, 3, 5, 6, 7], 3), 1 << 20).unwrap_err();
+        assert!(
+            e.to_string().contains("stsz count 3 != stts count 2"),
+            "{e}"
+        );
+        assert!(holds(UNCHECKED_SAMPLES, u32::MAX, 0));
+        assert!(holds(UNCHECKED_SAMPLES + 1, 1, UNCHECKED_SAMPLES + 1));
+        assert!(!holds(UNCHECKED_SAMPLES + 1, 1, UNCHECKED_SAMPLES));
+        assert!(!holds(u64::MAX, u32::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn sound_sample_tables_still_index() {
+        let s = table(&stbl(3, &[0, 0, 3, 5, 6, 7], 3), 1 << 20).unwrap();
+        let at = |s: &Sample| match s.loc {
+            Loc::File { offset, size, .. } => (offset, size, s.cts),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            s.iter().map(at).collect::<Vec<_>>(),
+            vec![(64, 5, 0), (69, 6, 10), (75, 7, 20)]
+        );
+        // A file cut short of its fixed-size samples keeps its index.
+        let s = table(&stbl(250, &[0, 4000, 250], 250), 1000).unwrap();
+        assert_eq!(s.len(), 250);
+        assert_eq!(at(&s[249]), (64 + 249 * 4000, 4000, 2490));
+    }
+
+    /// The samples of track 1 from one `moof` holding `trafs`, in a file
+    /// padded to `file_len`.
+    fn fragment(trafs: &[Vec<u8>], file_len: usize) -> (Result<()>, Vec<Sample>) {
+        let mut bytes = boxed(b"moof", &trafs.concat());
+        bytes.resize(file_len.max(bytes.len()), 0);
+        let f = file(&bytes);
+        let top = top_level(&f).unwrap();
+        let mut out = Vec::new();
+        let r = fragment_samples(
+            &f,
+            bytes.len() as u64,
+            &top[..1],
+            1,
+            Trex::default(),
+            0,
+            &mut out,
+            &mut IndexStats::default(),
+        );
+        (r, out)
+    }
+
+    /// A track fragment with default duration 10 and default size `size`.
+    fn traf(track: u32, size: u32, trun: &[u32]) -> Vec<u8> {
+        let tfhd = be(&[TFHD_DURATION | TFHD_SIZE, track, 10, size]);
+        boxed(
+            b"traf",
+            &[boxed(b"tfhd", &tfhd), boxed(b"trun", &be(trun))].concat(),
+        )
+    }
+
+    #[test]
+    fn a_track_run_counts_no_more_than_it_or_the_file_holds() {
+        // No field per sample: the count is bounded by the file.
+        let (r, out) = fragment(&[traf(1, 100, &[0, u32::MAX])], 4096);
+        assert!(r.unwrap_err().to_string().contains("track run"));
+        assert!(out.is_empty());
+        let many = (UNCHECKED_SAMPLES + 1) as u32;
+        let (r, out) = fragment(&[traf(1, 0, &[0, many])], 4096);
+        assert!(r.is_err() && out.is_empty());
+        // A size per sample: the count is bounded by the run's bytes, and
+        // nothing is taken from a run that is short of them.
+        let (r, out) = fragment(&[traf(1, 0, &[TRUN_SIZE, 1000, 7, 8])], 4096);
+        assert!(r.unwrap_err().to_string().contains("track run"));
+        assert!(out.is_empty());
+        // Another track's run of any count costs one step.
+        let (r, out) = fragment(
+            &[traf(2, 0, &[0, u32::MAX]), traf(2, 9, &[0, u32::MAX])],
+            4096,
+        );
+        assert!(r.is_ok() && out.is_empty());
+    }
+
+    #[test]
+    fn sound_track_runs_still_index() {
+        let at = |s: &Sample| match s.loc {
+            Loc::File { offset, size, .. } => (offset, size, s.cts),
+            _ => unreachable!(),
+        };
+        // Track 2's five default-sized samples come first in the data, then
+        // track 1's listed sizes, then its default-sized run.
+        let (r, out) = fragment(
+            &[
+                traf(2, 10, &[0, 5]),
+                traf(1, 0, &[TRUN_SIZE, 3, 7, 8, 9]),
+                traf(1, 20, &[0, 2]),
+            ],
+            4096,
+        );
+        r.unwrap();
+        assert_eq!(
+            out.iter().map(at).collect::<Vec<_>>(),
+            vec![
+                (50, 7, 0),
+                (57, 8, 10),
+                (65, 9, 20),
+                (74, 20, 30),
+                (94, 20, 40)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_edit_list_costing_more_than_its_budget_is_left_to_the_scan() {
+        let s = samples(&(0..=65536).map(|i| i * 10).collect::<Vec<_>>());
+        let edits = vec![edit(10, 0, 1); 65536];
+        assert!(apply_edits(&s, &edits, 1, 1).unwrap_err().is_unsupported());
+        // Empty edits look at no sample and stay free.
+        let mut edits = vec![edit(10, -1, 1); 65536];
+        edits.push(edit(20, 0, 1));
+        let (f, _, _) = apply_edits(&s, &edits, 1, 1).unwrap();
+        assert_eq!(f.len(), 2);
     }
 
     #[test]
