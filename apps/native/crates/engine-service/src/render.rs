@@ -2863,15 +2863,8 @@ impl Engine {
             found
         } else {
             let uploading = std::time::Instant::now();
-            // Keep the long output queue only for a loop that can fit in it.
-            // Linear playback gives those bytes back to working targets and
-            // video decode as the playhead moves through the composition.
-            let surface = self.cache_surface_for(
-                size,
-                spec.moment == Moment::Playing
-                    && !spec.exact
-                    && (!self.keep_playback_loop || self.renderer.reads_video()),
-            )?;
+            let playing = spec.moment == Moment::Playing && !spec.exact;
+            let surface = self.cache_surface_for(size, playing)?;
             if let Some((_, pixels)) = disk {
                 self.upload(&surface, size, &pixels);
                 if let Some(error) = self.failed.lock().unwrap().take() {
@@ -3295,7 +3288,11 @@ impl Engine {
         self.cache_surface_for(size, false)
     }
     fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
-        let mut capacity = self.output_capacity(size, playing, 0);
+        // Keep the long output queue only for a loop that can fit in it.
+        // Linear playback gives those bytes back to working targets and
+        // video decode as the playhead moves through the composition.
+        let linear = playing && (!self.keep_playback_loop || self.renderer.reads_video());
+        let mut capacity = self.output_capacity(size, linear, 0);
         if playing {
             // The room for frames ahead is for those waiting, this one and
             // the one on screen, not for frames already shown.
@@ -5025,6 +5022,7 @@ mod playback_pool_tests {
             .collect();
         assert_eq!(engine.pool.len(), 6);
         drop(held);
+        engine.keep_playback_loop = false;
         let mut flights = VecDeque::new();
         for _ in 0..32 {
             if flights.len() == 3 {
@@ -5081,6 +5079,55 @@ mod playback_pool_tests {
                 "nothing waits, nothing more is held"
             );
         }
+    }
+
+    /// A short loop keeps every 4K frame it draws ahead until its turn.
+    #[test]
+    fn a_short_loop_keeps_the_frames_it_draws_ahead() {
+        let mut engine =
+            Engine::without_definitions(Gpu::new("loop-ahead").unwrap(), None).unwrap();
+        let project = pm_model::json::parse(r##"{"id":"P","compId":"C","w":3840,"h":2160,"fps":30,"dur":2,"layers":[],"comps":{},"assets":{}}"##).unwrap();
+        let scene = Scene {
+            doc: Arc::new(pm_model::Document::new(
+                Some(pm_model::canonical::canonical_project(project)),
+                1,
+            )),
+            comp: "C".into(),
+            media: Arc::default(),
+            content: 1,
+        };
+        let size = Size::new(3840, 2160);
+        let output = Output { width: 3840, height: 2160, display: 0, headroom: 1., crop: None };
+        let key = engine.cache_key(&scene, &FrameSpec::exact(Ticks::ZERO, output), size);
+        engine.playing_frame = Some(1. / 30.);
+        engine.budgeted_spare = 768 << 20;
+        assert!(engine.keep_playback_loop);
+        // Another test may simulate pressure meanwhile: none wait then.
+        let kept = loop {
+            engine.cache.clear();
+            let normal = || crate::memory::pressure() == crate::memory::Pressure::Normal;
+            let before = normal();
+            let depth = engine.output_capacity(size, true, engine.ahead_room()) - 1;
+            // The one on screen, then those ahead of their turn.
+            for n in 0..=depth {
+                let surface = engine.cache_surface_for(size, true).unwrap();
+                engine.cache.push_back(CachedFrame {
+                    key: key.clone(),
+                    composition: "C".into(),
+                    surface,
+                    failures: Arc::default(),
+                    whole: true,
+                    ahead: n > 0,
+                    drawn: None,
+                });
+            }
+            let waiting = engine.cache.iter().filter(|c| c.ahead).count();
+            if before && normal() && depth >= 3 {
+                break (waiting, depth);
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(kept.0, kept.1, "a frame was dropped before its turn");
     }
 
     #[test]
