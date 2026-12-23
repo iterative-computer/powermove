@@ -2090,7 +2090,7 @@ impl Renderer {
         self.frame = self.frame.wrapping_add(1);
         let mut p = self.trace_params(&kernel, 1, bounces, clamp, false, mapped);
         p.ambient[3] = self.moment.map_or(-2., |(moment, moments)| {
-            -((4 + moment + 16 * moments + 512) as f32)
+            -((4 + moment + 32 * moments + 1024) as f32)
         });
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let group = self.trace_group().clone();
@@ -3295,23 +3295,25 @@ fn an_exposure_averages_its_moments() {
         [16, 112].map(|x| f32::from(pixels[row + x * 4 + 3]) / 255.)
     };
     // Left of the middle, then right of it: each covers its half of the time.
+    // 20 moments are what an export with alpha takes at most.
     let shots = [card(-90.), card(0.)];
-    for scale in [1, 8] {
+    for (scale, moments) in [(1, 2), (8, 2), (1, 16), (1, 20)] {
+        let shots: Vec<_> = (0..moments).map(|moment| &shots[usize::from(2 * moment >= moments)]).collect();
         for (moment, shot) in shots.iter().enumerate() {
             r.set_scene(shot, &shot.prepare());
             r.set_void(None);
-            r.trace_exposure(moment as u32, 2, scale, 2).unwrap();
+            r.trace_exposure(moment as u32, moments, scale, 2).unwrap();
         }
         if r.wants_second_look() {
             for (moment, shot) in shots.iter().enumerate() {
                 r.set_scene(shot, &shot.prepare());
                 r.set_void(None);
-                r.refine_exposure(moment as u32, 2);
+                r.refine_exposure(moment as u32, moments);
             }
         }
         let texture = r.finish_exposure(crate::oidn::Quality::Balanced, false).unwrap();
         let [left, right] = read(&r, &texture);
-        assert!((left - 0.5).abs() < 0.03, "{scale}: left {left}");
-        assert!((right - 0.5).abs() < 0.03, "{scale}: right {right}");
+        assert!((left - 0.5).abs() < 0.03, "{scale} of {moments}: left {left}");
+        assert!((right - 0.5).abs() < 0.03, "{scale} of {moments}: right {right}");
     }
 }
