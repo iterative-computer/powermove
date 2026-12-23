@@ -140,8 +140,8 @@ pub(super) struct ExportTemporal {
     apply: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
+    /// The history of the last frame, and scratch for the next.
     history: [Option<wgpu::Buffer>; 2],
-    index: usize,
     size: (u32, u32),
     previous_camera: Option<[[f32; 4]; 4]>,
     previous_worlds: Vec<[f32; 12]>,
@@ -243,6 +243,10 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
   }
 }
 
+// The filter copies its guides, so what a handful of lens samples leaves in
+// them shows as mottling and dotted edges. Nothing here is finer than the blur.
+fn dof_aux_radius(blur: f32) -> i32 { return clamp(i32(blur * 1.5), 1, 12); }
+
 // Horizontal separable DoF-aware aux smooth: reads ONLY bgsum/gbuf, writes ONLY accum (scratch).
 @compute @workgroup_size(8, 8)
 fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
@@ -261,7 +265,7 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
     }
     return;
   }
-  let radius = clamp(i32(b0 * 0.6), 1, 6);
+  let radius = dof_aux_radius(b0);
   let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
   var sum = vec3f(0.0);
   var wsum = 0.0;
@@ -304,7 +308,7 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
     }
     return;
   }
-  let radius = clamp(i32(b0 * 0.6), 1, 6);
+  let radius = dof_aux_radius(b0);
   let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
   var sum = vec3f(0.0);
   var wsum = 0.0;
@@ -832,7 +836,13 @@ impl ZeroCopyOidn {
         });
         let refine_layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("refine layout"),
-            entries: &[uniform(0), storage(1, false), storage(2, false), storage(3, false), storage(4, false)],
+            entries: &[
+                uniform(0),
+                storage(1, false),
+                storage(2, false),
+                storage(3, false),
+                storage(4, false),
+            ],
         });
         let refine_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("refine layout"),
@@ -940,7 +950,6 @@ impl ZeroCopyOidn {
                 mapped_at_creation: false,
             }),
             history: [None, None],
-            index: 0,
             size: (0, 0),
             previous_camera: None,
             previous_worlds: Vec::new(),
@@ -1408,6 +1417,16 @@ impl Default for AdaptiveConfig {
     }
 }
 
+/// Which part of a native frame to render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Whole,
+    /// Only the rays, for one moment of an exposure.
+    Trace,
+    /// Everything after the rays.
+    Filter,
+}
+
 impl Renderer {
     /// Returns true if native zero-copy Metal GPU OIDN is available on this Mac.
     pub fn has_zero_copy_oidn(&mut self) -> bool {
@@ -1466,7 +1485,7 @@ impl Renderer {
             }
             return Ok((pixels, start.elapsed().as_secs_f64() * 1000.));
         }
-        let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, None, None)?;
+        let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, None, None, Stage::Whole)?;
         Ok((bytes, ms))
     }
 
@@ -1836,7 +1855,7 @@ impl Renderer {
         quality: crate::oidn::Quality,
         flip_y: bool,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, None, None)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, None, None, Stage::Whole)?;
         Ok((tex.unwrap(), ms))
     }
 
@@ -1850,7 +1869,7 @@ impl Renderer {
         flip_y: bool,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, None, cancelled)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, None, cancelled, Stage::Whole)?;
         Ok((tex.unwrap(), ms))
     }
 
@@ -1866,7 +1885,7 @@ impl Renderer {
         adaptive: AdaptiveConfig,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, Some(adaptive), cancelled)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, Some(adaptive), cancelled, Stage::Whole)?;
         Ok((tex.unwrap(), ms))
     }
 
@@ -1980,13 +1999,61 @@ impl Renderer {
     /// Give the pixels the denoiser cannot settle by itself more samples. See
     /// refine.wgsl. Costs next to nothing where a frame is already clean.
     fn refine_native(&mut self) {
-        let Some((bounces, clamp, mapped)) = self.refine_noted.take() else { return };
+        let Some(noted) = self.refine_noted.take() else { return };
+        self.choose_refined();
+        self.trace_refined(noted);
+    }
+
+    /// Whether the frame's exposure so far asks for a second look, given with
+    /// [`Self::refine_exposure`] for each of its moments in turn.
+    pub fn wants_second_look(&self) -> bool {
+        self.refine_noted.is_some()
+    }
+
+    /// Trace one moment of a frame with motion blur: its scene is current, and
+    /// `moment` of `moments` counts from 0. Every moment gets an equal share of
+    /// one frame's rays, so a blurred frame costs what a sharp one does.
+    /// [`Self::finish_exposure`] denoises them together.
+    pub fn trace_exposure(&mut self, moment: u32, moments: u32, sample_scale: u32, bounces: u32) -> Result<(), String> {
+        self.moment = Some((moment, moments));
+        let result = self.render_instant_cycles_impl(
+            sample_scale, bounces, crate::oidn::Quality::Balanced, true, false, None, None, Stage::Trace,
+        );
+        self.moment = None;
+        result.map(drop)
+    }
+
+    /// Give this moment its share of the second look.
+    pub fn refine_exposure(&mut self, moment: u32, moments: u32) {
+        let Some(noted) = self.refine_noted else { return };
+        if moment == 0 {
+            self.choose_refined();
+        }
+        // Going back to an earlier moment does not ask for its photons again.
+        // The last map stands in: it is a fraction of a frame away.
+        self.photons_emitted = self.exposure_photons;
+        self.moment = Some((moment, moments));
+        self.trace_refined(noted);
+        self.moment = None;
+    }
+
+    /// Denoise the traced moments as one frame. The last moment's scene must
+    /// be current.
+    pub fn finish_exposure(&mut self, quality: crate::oidn::Quality, flip_y: bool) -> Result<wgpu::Texture, String> {
+        self.refine_noted = None;
+        self.moment = Some((0, 1));
+        let result = self.render_instant_cycles_impl(1, 1, quality, true, flip_y, None, None, Stage::Filter);
+        self.moment = None;
+        Ok(result?.1.unwrap())
+    }
+
+    fn choose_refined(&mut self) {
         let (w, h) = (self.width, self.height);
         let zc = self.oidn_zc.as_ref().unwrap();
         let params = AdaptivePrepare {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
-            dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 16).min(32)],
+            dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(48)],
             backdrop: [0.; 4],
             exposure: [0.004, 0.006, 0., 0.],
         };
@@ -2014,13 +2081,17 @@ impl Renderer {
             pass.dispatch_workgroups(w.div_ceil(size), h.div_ceil(size), 1);
         }
         self.queue.submit([enc.finish()]);
+    }
 
+    fn trace_refined(&mut self, (bounces, clamp, mapped): (u32, u32, bool)) {
         let cycles = std::mem::replace(&mut self.instant_cycles, true);
         let live = std::mem::replace(&mut self.live, false);
         let kernel = self.prepare_trace(3, self.uses_photons(false), bounces, false);
         self.frame = self.frame.wrapping_add(1);
         let mut p = self.trace_params(&kernel, 1, bounces, clamp, false, mapped);
-        p.ambient[3] = -2.;
+        p.ambient[3] = self.moment.map_or(-2., |(moment, moments)| {
+            -((4 + moment + 32 * moments + 1024) as f32)
+        });
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let group = self.trace_group().clone();
         // Draw on the reservoirs of the first look, and leave them as the history
@@ -2106,7 +2177,9 @@ impl Renderer {
         self.queue.write_buffer(&t.params, 0, bytemuck::bytes_of(&params));
         let output = zc.output.as_ref().unwrap();
         let (subject, other) = if before { (&self.accum, output) } else { (output, &self.accum) };
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        // `blend` reads the history around a pixel, so it cannot also write it in
+        // place: it moves the reprojected history back into the first buffer.
+        let [group, swapped] = [[0, 1], [1, 0]].map(|[from, to]| device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oidn temporal group"),
             layout: &t.layout,
             entries: &[
@@ -2115,11 +2188,11 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: other.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.bgsum.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: self.gbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: t.history[t.index].as_ref().unwrap().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: t.history[1 - t.index].as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: t.history[from].as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: t.history[to].as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: t.tiles.as_ref().unwrap().as_entire_binding() },
             ],
-        });
+        }));
         let mut enc = device.create_command_encoder(&Default::default());
         let pixels = (w.div_ceil(8), h.div_ceil(8));
         let wide = (w.div_ceil(128), h.div_ceil(128));
@@ -2138,7 +2211,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 1, resource: self.bgsum.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: self.gbuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: deltas.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: t.history[1 - t.index].as_ref().unwrap().as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: t.history[1].as_ref().unwrap().as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: tlas.as_binding() },
                 ],
             });
@@ -2150,26 +2223,25 @@ impl Renderer {
         let [sum, gain, restore] = &t.energy;
         let [change, trust] = &t.change;
         let [find, soften] = &t.spike;
-        let input = [(sum, wide), (find, pixels), (soften, pixels)];
+        let input = [(sum, wide, &group), (find, pixels, &group), (soften, pixels, &group)];
         let finish = [
-            (sum, wide),
-            (gain, wide),
-            (restore, pixels),
-            (&t.reproject, pixels),
-            (change, tiles),
-            (trust, tiles),
-            (&t.blend, pixels),
-            (&t.apply, pixels),
+            (sum, wide, &group),
+            (gain, wide, &group),
+            (restore, pixels, &group),
+            (&t.reproject, pixels, &group),
+            (change, tiles, &group),
+            (trust, tiles, &group),
+            (&t.blend, pixels, &swapped),
+            (&t.apply, pixels, &swapped),
         ];
-        for (pipeline, groups) in if before { &input[..] } else { &finish[..] } {
+        for (pipeline, groups, buffers) in if before { &input[..] } else { &finish[..] } {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, *buffers, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
         self.queue.submit([enc.finish()]);
         if before { return; }
-        t.index = 1 - t.index;
         t.previous_camera = Some(camera);
         t.previous_worlds.clone_from(&self.current_instance_worlds);
     }
@@ -2183,6 +2255,7 @@ impl Renderer {
         flip_y: bool,
         adaptive_cfg: Option<AdaptiveConfig>,
         cancelled: Option<&dyn Fn() -> bool>,
+        stage: Stage,
     ) -> Result<(Vec<u8>, Option<wgpu::Texture>, f64), String> {
         let start = Instant::now();
         if cancelled.is_some_and(|c| c()) {
@@ -2228,7 +2301,10 @@ impl Renderer {
         let t_trace = Instant::now();
         let stop = || cancelled.is_some_and(|c| c());
         let mut adaptive_stats: Option<(u32, f64, u32)> = None;
-        let trace_gpu_ms = if let Some(cfg) = adaptive_cfg {
+        let first_moment = self.moment.is_none_or(|(moment, _)| moment == 0);
+        let trace_gpu_ms = if stage == Stage::Filter {
+            0.
+        } else if let Some(cfg) = adaptive_cfg {
             self.live = false;
             self.instant_neural = false;
             self.instant_cycles = false;
@@ -2280,7 +2356,12 @@ impl Renderer {
             self.instant_neural = false;
             self.instant_cycles = true;
             self.note_doubt = self.refine;
-            self.trace_impl(sample_scale.max(1), bounces, true, 64, 0, 0, &stop, ic_timings || cancelled.is_some(), None);
+            let follows = self.oidn_zc.as_ref().is_some_and(|zc| zc.temporal.previous_camera.is_some());
+            if first_moment {
+                self.begin_caustic_watch(!follows);
+                self.begin_glow_aim(!follows);
+            }
+            self.trace_impl(sample_scale.max(1), bounces, first_moment, 64, 0, 0, &stop, ic_timings || cancelled.is_some(), None);
             let ms = t_trace.elapsed().as_secs_f64() * 1000.0;
             self.live = prev_live;
             self.instant_neural = prev_instant;
@@ -2290,7 +2371,6 @@ impl Renderer {
         if cancelled.is_some_and(|c| c()) {
             return Err(crate::SUPERSEDED.into());
         }
-
         // 2. Bind shared accum/bgsum/gbuf MTLBuffers directly (zero copies/blits).
         let oidn_start = Instant::now();
         // Spend the saved shadow traversal time on the higher-quality
@@ -2314,7 +2394,18 @@ impl Renderer {
         self.oidn_zc.as_mut().unwrap().ensure_bound(
             w, h, q_int, use_guides, &self.device, &self.queue, &self.oidn_mtl,
         )?;
+        if stage == Stage::Trace {
+            self.exposure_photons = self.photons_emitted;
+            if ic_timings {
+                eprintln!("  [IC_TIMINGS] exposure={:?} trace={trace_gpu_ms:.1}ms", self.moment);
+            }
+            return Ok((Vec::new(), None, start.elapsed().as_secs_f64() * 1000.));
+        }
         self.refine_native();
+        if !use_adaptive {
+            self.finish_caustic_watch();
+            self.finish_glow_aim();
+        }
 
         let t_guides = Instant::now();
         if use_adaptive {
@@ -3133,4 +3224,96 @@ fn product_filter_exercises_packed_aux_and_half_res_shade_on_large_odd_frames() 
     // 3. Resize invalidation releases large transient layered buffers.
     r.resize(640, 480).unwrap();
     assert!(r.oidn_zc.as_ref().unwrap().layered.is_none());
+}
+
+/// The moments of an exposure count the same however many steps each takes, and
+/// together they are the frame a sharp render of each would average to.
+#[cfg(test)]
+#[test]
+fn an_exposure_averages_its_moments() {
+    use crate::{
+        math::{Vec3, v3},
+        mesh::Mesh,
+        scene::{self, Camera, Material, Object},
+    };
+    let (w, h) = (128u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.hardware_rt = true;
+    // A glowing card over a black void, half a frame wide.
+    let card = |x: f32| {
+        let mut s = scene::preset("hero", "blue", 0.).unwrap();
+        s.camera = Camera::lens(v3(0., 0., 100.), Vec3::ZERO, 48., 1e6);
+        s.shadow_catcher = false;
+        s.lights.clear();
+        s.environment = (Vec3::ZERO, Vec3::ZERO);
+        s.materials = vec![Material {
+            emission: Vec3::splat(0.5),
+            specular: 0.,
+            ..Material::dielectric(Vec3::ZERO, 1.)
+        }];
+        s.objects = vec![Object {
+            material: 0,
+            mesh: Mesh {
+                positions: vec![v3(x, -90., 0.), v3(x + 90., -90., 0.), v3(x + 90., 90., 0.), v3(x, 90., 0.)],
+                normals: vec![v3(0., 0., 1.); 4],
+                uvs: vec![[0., 0.]; 4],
+                indices: vec![[0, 1, 2], [0, 2, 3]],
+                ..Default::default()
+            },
+        }];
+        s
+    };
+    let read = |r: &Renderer, texture: &wgpu::Texture| {
+        let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(w * h * 4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+            },
+            texture.size(),
+        );
+        r.queue.submit([enc.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        r.wait();
+        let pixels = slice.get_mapped_range().unwrap();
+        let row = h as usize / 2 * w as usize * 4;
+        [16, 112].map(|x| f32::from(pixels[row + x * 4 + 3]) / 255.)
+    };
+    // Left of the middle, then right of it: each covers its half of the time.
+    // 20 moments are what an export with alpha takes at most.
+    let shots = [card(-90.), card(0.)];
+    for (scale, moments) in [(1, 2), (8, 2), (1, 16), (1, 20)] {
+        let shots: Vec<_> = (0..moments).map(|moment| &shots[usize::from(2 * moment >= moments)]).collect();
+        for (moment, shot) in shots.iter().enumerate() {
+            r.set_scene(shot, &shot.prepare());
+            r.set_void(None);
+            r.trace_exposure(moment as u32, moments, scale, 2).unwrap();
+        }
+        if r.wants_second_look() {
+            for (moment, shot) in shots.iter().enumerate() {
+                r.set_scene(shot, &shot.prepare());
+                r.set_void(None);
+                r.refine_exposure(moment as u32, moments);
+            }
+        }
+        let texture = r.finish_exposure(crate::oidn::Quality::Balanced, false).unwrap();
+        let [left, right] = read(&r, &texture);
+        assert!((left - 0.5).abs() < 0.03, "{scale} of {moments}: left {left}");
+        assert!((right - 0.5).abs() < 0.03, "{scale} of {moments}: right {right}");
+    }
 }

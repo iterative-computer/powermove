@@ -44,7 +44,7 @@ fn motion(@builtin(global_invocation_id) g: vec3u) {
   }
   // Only the object at the stored distance is the one this pixel shows.
   var rq: ray_query;
-  rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xffu, distance * 0.95, distance * 1.05, origin, direction));
+  rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 3u, distance * 0.95, distance * 1.05, origin, direction));
   rayQueryProceed(&rq);
   let hit = rayQueryGetCommittedIntersection(&rq);
   if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE || hit.instance_index >= arrayLength(&moves)) { return; }

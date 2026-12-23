@@ -213,6 +213,17 @@ var<private> indirect_light_sampling: bool = false;
 var<private> rig_lighting: bool = false;
 // What the photon map added to this path, for caustic-watch.wgsl.
 var<private> caustic_light: vec3f = vec3f(0.);
+// The noise this path would gain if nothing aimed at glowing meshes, as a
+// second moment: of its last draw, and of all its draws. See glow_aim.rs.
+var<private> glow_odds: f32 = 0.;
+var<private> glow_luck: f32 = 0.;
+fn note_glow_odds(tp: vec3f) {
+  let reach = dot(tp, vec3f(0.2126, 0.7152, 0.0722));
+  glow_luck += glow_odds * reach * reach;
+}
+// The paths whose photon map may be left out while it shows nothing. See
+// caustic_watch.rs.
+fn watches_caustics() -> bool { return mode() == 2u || mode() == 3u; }
 // Nothing but glass and mirrors lies between this vertex and the camera.
 var<private> plain_sight: bool = true;
 // How blurred the view already is when a path arrives, as a roughness.
@@ -242,6 +253,11 @@ var<private> sample_mip_lod: f32 = 0.0;
 var<private> cur_sample_idx:u32=0u;
 // Count actual observations, including a previous short dispatch.
 var<private> path_sample: u32;
+// Where this path stands in the pixel's sequence of points. The moments of an
+// exposure are frames of their own to P.dims.z, and share one sequence.
+var<private> exposure_moment: u32 = 0u;
+var<private> exposure_moments: u32 = 1u;
+fn sequence_index() -> u32 { return cur_sample_idx * exposure_moments + exposure_moment; }
 var<private> sample_material: u32;
 var<private> sample_albedo:vec3f=vec3f(0.);
 var<private> sample_normal:vec3f=vec3f(0.);
@@ -301,7 +317,7 @@ fn metalfx_jitter(frame: u32) -> vec2f {
 // Integer wrap retains the low bits on long sequences.
 fn qmc_index() -> u32 {
   let stride = select(max(6u, P.dims.w), 128u, mode() == 3u);
-  return (P.dims.z - 1u) * stride + cur_sample_idx;
+  return (P.dims.z - exposure_moment - 1u) * stride + sequence_index();
 }
 fn qmc_point(pixel: u32, stream: u32, k: u32) -> vec2f {
   let shift = vec2u(
@@ -857,10 +873,18 @@ fn shadow_filter(ro: vec3f, rd: vec3f, h: Hit) -> Filter {
   return f;
 }
 
-// With hardware queries, solid instances carry their own ray mask (RT_WGSL in
-// gpu.rs). The portable tree has no masks and walks everything.
+// What between() found in the way of a shadow ray.
+const NOTHING = 0u;
+const ONLY_CLEAR = 1u;
+const SOMETHING_SOLID = 2u;
+// With hardware queries, shadow rays have marked instances of their own (RT_WGSL
+// in gpu.rs). The portable tree has none and walks everything.
 // BEGIN SHADOW HOOKS
-fn solid_between(ro: vec3f, rd: vec3f, tmax: f32) -> bool { return false; }
+fn between(ro: vec3f, rd: vec3f, tmax: f32) -> u32 {
+  let h = intersect(ro, rd, tmax, true);
+  if (h.tri < 0) { return NOTHING; }
+  return select(ONLY_CLEAR, SOMETHING_SOLID, opaque_shadow(h));
+}
 fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32) -> Hit { return intersect(ro, rd, tmax, false); }
 // END SHADOW HOOKS
 // Only hard coverage can use a single binary visibility ray. Strong
@@ -877,11 +901,9 @@ fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
   }
   var o = ro;
   var left = dist - 2.0 * ray_epsilon();
-  // Most rays meet nothing, or something solid. Any-hit can also return a
-  // clear surface in front of a solid one, so rule those out before walking.
-  let first = intersect(ro, rd, left, true);
-  if (first.tri < 0) { return vec3f(1.); }
-  if (opaque_shadow(first) || solid_between(ro, rd, left)) { return vec3f(0.); }
+  // Most rays meet nothing, or something solid. Rule those out before walking.
+  let found = between(ro, rd, left);
+  if (found != ONLY_CLEAR) { return vec3f(select(0., 1., found == NOTHING)); }
   var t = vec3f(1.0);
   // Straight shadow rays visit the same absorbing glass as camera rays.
   // Keep light that entered through a coverage hole outside the medium.
@@ -1466,9 +1488,8 @@ fn ambient_visibility(ro:vec3f,rd:vec3f,dist:f32) -> f32 {
   if (solid_coverage()) {
     return select(0.0, 1.0, intersect(ro, rd, dist, true).tri < 0);
   }
-  let first = intersect(ro, rd, dist, true);
-  if (first.tri < 0) { return 1.; }
-  if (opaque_coverage(first) || solid_between(ro, rd, dist)) { return 0.; }
+  let found = between(ro, rd, dist);
+  if (found != ONLY_CLEAR) { return select(0., 1., found == NOTHING); }
   var origin = ro;
   var left = dist;
   var visible = 1.;
@@ -3480,7 +3501,7 @@ fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   // Mix the frame seed so selection never locks to screen coordinates in motion.
   var pick = select(
     rnd(),
-    fract(f32(pcg(cur_pixel_idx ^ pcg(P.dims.z * 0x9e3779b9u + 0x85ebca6bu)) >> 8u) * (1. / 16777216.) + f32(cur_sample_idx) * 0.61803399),
+    fract(f32(pcg(cur_pixel_idx ^ pcg((P.dims.z - exposure_moment) * 0x9e3779b9u + 0x85ebca6bu)) >> 8u) * (1. / 16777216.) + f32(sequence_index()) * 0.61803399),
     mode() == 3u,
   );
   var score = 0.;
@@ -4874,7 +4895,8 @@ fn path_core(px: vec2f)->Sample {
   hard_pixel_spp=1u;
   indirect_light_sampling=false;
   rig_lighting=false;
-  if (mode() == 2u) { caustic_light=vec3f(0.); }
+  if (watches_caustics()) { caustic_light=vec3f(0.); }
+  glow_luck = 0.;
   plain_sight=true;
   view_blur = 0.;
   if (mirror_aiming()) {
@@ -5088,6 +5110,7 @@ fn path_core(px: vec2f)->Sample {
             shading.light_group = 0xffffffffu;
             primary_lighting = true;
             s.radiance += scattered * glow_inline_from(fog_glow_r, floor_material(), Lobes(0., 0., 1., 0., 0.));
+            note_glow_odds(scattered);
             primary_lighting = false;
           }
           // Follow the haze further in proportion to how much of it there is.
@@ -5217,7 +5240,7 @@ fn path_core(px: vec2f)->Sample {
       if (photons_on) {
         let focus = limit_indirect(tp * P.env_horizon.w / PI * floor_caustic(p),true);
         s.radiance += focus;
-        if (mode() == 2u) { caustic_light += focus; }
+        if (watches_caustics()) { caustic_light += focus; }
       }
       tp *= P.env_horizon.w;
       ro = origin;
@@ -5369,7 +5392,7 @@ fn path_core(px: vec2f)->Sample {
         // The guide pass adds defocused emission to HDR itself. Only
         // split it here when no guide pass will run for this frame.
         var filtered = 0.0;
-        if (mode() == 3u && !native_guides() && P.cam_pos.w > 0.0) {
+        if ((mode() == 3u || mode() == 0u) && !native_guides() && P.cam_pos.w > 0.0) {
           let depth = max(dot(sf.p - P.cam_pos.xyz, P.cam_fwd.xyz), 1e-5);
           let radius = blur_radius_pixels(depth);
           filtered = smoothstep(0.7, 1.8, radius);
@@ -5538,6 +5561,7 @@ fn path_core(px: vec2f)->Sample {
           prev_glow_r = glow_receiver(p, n, v, m);
         }
         lamps += glow_inline_from(prev_glow_r, m, w);
+        note_glow_odds(tp);
         prev_glow_sampled = true;
       }
       photon_lighting = false;
@@ -5570,7 +5594,7 @@ fn path_core(px: vec2f)->Sample {
     if ((plain_sight || mode() != 2u) && photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && !thin_leaf(m) && sampling_lobes.x>0.) {
       let focus = limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
       s.radiance += focus;
-      if (mode() == 2u) { caustic_light += focus; }
+      if (watches_caustics()) { caustic_light += focus; }
     }
     // Russian roulette after the third bounce, the second in fast opaque
     // native and GI candidate paths, or the first in neural frames.
@@ -5781,6 +5805,7 @@ fn path_core(px: vec2f)->Sample {
         primary_lighting = was_primary;
         prev_glow_r = glow_receiver(exit_p, exit_n, exit_n, exit_m);
         leaving += glow_inline_from(prev_glow_r, exit_m, exit_w);
+        note_glow_odds(tp);
         primary_lighting = false;
       }
       s.radiance += limit_indirect(tp * leaving, indirect);
@@ -5926,13 +5951,47 @@ const PIXEL_GRID = array<vec2f, 16>(
   vec2f(7.50, 5.50),vec2f(8.50, 10.50),vec2f(5.50, 8.50),vec2f(10.50, 7.50),
 );
 
+// A frame with motion blur is traced once per moment of its exposure, each
+// with a share of the frame's rays. P.ambient.w then holds minus 4, less the
+// moment, 16 times their number, 512 in a second look, 1024 when the doubt of
+// refine.wgsl is wanted, and 2048 times the steps already in the film.
+// Otherwise it is -1 (note the doubt), -2 (second look) or those steps.
+struct Exposure { moment: u32, moments: u32, second: bool, doubt: bool, steps: u32 }
+fn exposure() -> Exposure {
+  if (mode() != 3u) { return Exposure(0u, 1u, false, false, 0u); }
+  if (P.ambient.w > -3.5) {
+    let steps = select(u32(max(P.ambient.w, 0.)), 0u, P.counts.z == 1u);
+    return Exposure(0u, 1u, P.ambient.w < -1.5, P.ambient.w < -.5 && P.ambient.w > -1.5, steps);
+  }
+  let v = u32(-P.ambient.w) - 4u;
+  return Exposure(v & 31u, (v >> 5u) & 31u, (v & 1024u) != 0u, (v & 2048u) != 0u, v >> 12u);
+}
+
+// Set for a video's frames. 1: caustic_watch.rs, 2 and 4: glow_aim.rs.
+fn watch_flags() -> u32 { return u32(max(P.caustic.w, 0.)); }
+// Two kernels share the frame, and only one of them aims at glowing meshes.
+// Which one traces this pixel was decided by glow-aim.wgsl.
+fn aim_row(gid: vec2u) -> vec4f {
+  let tiles = (P.dims.xy + 7u) / 8u;
+  let row = 2u * P.dims.x * P.dims.y + 257u + tiles.x * tiles.y;
+  return ebuf[row + (gid.y / 16u) * ((P.dims.x + 15u) / 16u) + gid.x / 16u];
+}
+
 fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   let w = P.dims.x;
   let h = P.dims.y;
   if (gid.x >= w || gid.y >= h) { return; }
   let idx = gid.y * w + gid.x;
   // How many samples refine.wgsl asked for, in a second look.
-  let refine = select(0u, u32(accum[idx].w * 0.25), mode() == 3u && P.ambient.w < -1.5);
+  let shutter = exposure();
+  let refine = select(0u, u32(accum[idx].w * 0.25), shutter.second);
+  // Samples to take for each one: more, where aiming would have calmed them.
+  var each = 1.;
+  if (mode() == 3u && (watch_flags() & 4u) != 0u) {
+    let aim = aim_row(gid);
+    if ((aim.y > .5) != glow_inline_on()) { return; }
+    if (!glow_inline_on()) { each += aim.w; }
+  }
   if(!skip_convergence_check && mode()==0u && P.counts.z==0u && world_on()){
     let settings=world_row(5u);let a=accum[idx];
     // A filling photon grid is a correlated estimator: a quiet early pixel
@@ -5986,6 +6045,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   cur_pixel_idx = idx;
   var total_samples = select(P.dims.w, 1u, mode() == 3u);
   var caustic_sum = 0.;
+  var luck_sum = 0.;
   var shadow_vis_sum = 0.;
   var albedo_sum = vec3f(0.0);
   var normal_sum = vec3f(0.0);
@@ -6001,12 +6061,19 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var first_material = 0u;
   var first_sample = 0u;
   if (mode() == 0u && P.counts.z == 0u) { first_sample = u32(accum[idx].w); }
+  // Go on where the steps before stopped: the same points on the lens again
+  // would show nothing new.
+  if (mode() == 3u) { first_sample = 128u * select(shutter.steps, 1u, shutter.second); }
+  exposure_moment = shutter.moment;
+  exposure_moments = shutter.moments;
   hit_aniso = false;
   glow_start();
   var i = 0u;
-  while (i < total_samples) {
-    path_sample = first_sample + i;
+  // The budget is the whole frame's; this moment draws its share of it.
+  while (i * shutter.moments < total_samples) {
     cur_sample_idx = i;
+    let place = sequence_index();
+    path_sample = first_sample + place;
     var jitter = rnd2();
     // Four-sample batches cover all pixel quadrants. Thin artwork and live
     // texture edges must not disappear because every ray landed on one side.
@@ -6039,9 +6106,10 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       } else {
         // Rotate subsequent groups across the pixel, keeping the pattern
         // stable between frames. Light transport still uses randomized QMC.
+        // The moments of an exposure cover the pattern between them.
         let period = select(8u, 16u, opaque_native);
-        let group = f32(i / period);
-        jitter = fract(PIXEL_GRID[i % period] * 0.0625 + group * vec2f(0.381966, 0.754878));
+        let group = f32(place / period);
+        jitter = fract(PIXEL_GRID[place % period] * 0.0625 + group * vec2f(0.381966, 0.754878));
       }
     }
     // Exactly one of each RGB wavelength per three paths. Each stratum gets
@@ -6084,7 +6152,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           // feature in the other two quadrants. Depth-of-field without the
           // separate guide pass needs more samples to keep shaded bokeh and
           // inline albedo/normal guides clean.
-          total_samples = max(select(4u, 6u, dof_inline), hard_pixel_spp);
+          total_samples = u32(ceil(each * f32(max(select(4u, 6u, dof_inline), hard_pixel_spp))));
           // Initial rays can all miss a narrow luminous primitive. The
           // projected bounds only change the budget, never visibility.
           if (opaque_native && (P.opts.y & 16384u) != 0u && accum[idx].x > 0.5) {
@@ -6113,7 +6181,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         // A trim ring or a lens can occupy less than a pixel, share its
         // object's ID and have nearly the same albedo as its surroundings.
         // Keep evidence of the boundary even if no path caught a highlight.
-        if (P.ambient.w < -.5 && !heavy_bokeh && first_object != 0u && smp.object != 0u) {
+        if ((shutter.doubt || shutter.second) && !heavy_bokeh && first_object != 0u && smp.object != 0u) {
           mixed = mixed || sample_material != first_material || dot(nd.xyz, smp.normal) < .97;
         }
         let geom_edge = !heavy_bokeh && (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92));
@@ -6137,7 +6205,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
               select(select(10u, 8u, heavy_bokeh), 12u, dispersive),
               dof_inline,
             );
-            total_samples = max(total_samples, edge_target);
+            total_samples = max(total_samples, u32(ceil(each * f32(edge_target))));
             // Refine thin, luminous artwork crossing another surface. Ordinary
             // silhouettes, floor pixels and dispersive paths keep their budgets.
             if (opaque_native && !dispersive && first_object != 0u && smp.object != 0u &&
@@ -6152,7 +6220,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       normal_sum += sample_normal;
     }
     specular_pixel=max(specular_pixel,specular_observation);
-    if (mode() == 2u) { caustic_sum += dot(caustic_light, vec3f(0.2126, 0.7152, 0.0722)); }
+    if (watches_caustics()) { caustic_sum += dot(caustic_light, vec3f(0.2126, 0.7152, 0.0722)); }
+    luck_sum += glow_luck;
     if (mode() == 2u) {
       let u_exp = primary_unshadowed * P.env_zenith.w;
       let sharp_w = clamp(u_exp / (u_exp + 0.08), 0.0, 1.0);
@@ -6191,9 +6260,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       if(i==0u && P.counts.z!=0u){first_object=smp.object;}
       mixed=mixed || smp.object!=first_object;
     }
-    if (mode() == 3u && opaque_native && i < 16u) {
+    if (mode() == 3u && opaque_native && place < 16u) {
       let light = dot(smp.emit, vec3f(.2126, .7152, .0722));
-      footprint += PIXEL_OFFSETS[i] * light;
+      footprint += PIXEL_OFFSETS[place & 15u] * light;
       footprint_light += light;
     }
     em += smp.emit;
@@ -6218,7 +6287,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // within-batch variance for adaptive sampling. Sum(x^2) = M2 + n*mean^2.
     let prior = rad + em + bg + receiver_sum;
     let delta = pooled - receiver_sum;
-    let inv_n = 1. / f32(total_samples);
+    let inv_n = 1. / f32(i);
     let luma = vec3f(.2126, .7152, .0722);
     let dl = dot(delta, luma);
     rgb2 += (2. * prior + delta) * delta * inv_n;
@@ -6235,7 +6304,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     let flags=(floor<<1u)|(old_flags&1u)|select(0u,1u,mixed);
     ebuf[w*h+idx]=vec4f(previous.xyz+rgb2,f32(flags));
   }
-  let n = f32(total_samples);
+  let n = f32(i);
   if (mode() == 3u) {
     let inv_n = 1.0 / max(n, 1.0);
     let coverage = clamp((n - nbg) * inv_n, 0.0, 1.0);
@@ -6252,14 +6321,30 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       let light = footprint_light;
       var transfer = vec4f(0.);
       if (light > 1e-8 && (total_samples <= 16u || refine > 0u)) { transfer = footprint / light; }
-      ebuf[w*h+idx] = transfer;
+      if (light > 1e-8 || shutter.steps == 0u) { ebuf[w*h+idx] = transfer; }
     }
-    var prev_steps = select(P.ambient.w, 0.0, P.counts.z == 1u);
+    var prev_steps = f32(shutter.steps);
     var blend = 1.0 / (prev_steps + 1.0);
     if (refine > 0u) {
-      accum[idx].w -= 4. * f32(refine);
       prev_steps = 1.;
-      blend = n / (n + 6.);
+      blend = n / (n * f32(shutter.moment + 1u) + 6.);
+    }
+    // What refine.wgsl put beside the coverage stays until its last use.
+    var beside = 0.;
+    if (prev_steps > 0.) {
+      beside = 2. * floor(accum[idx].w * .5);
+      accum[idx].w -= beside;
+      if (refine > 0u && shutter.moment + 1u == shutter.moments) { beside = 0.; }
+    }
+    // See caustic_watch.rs and glow_aim.rs, which only ask when nothing else
+    // uses this plane.
+    if (P.caustic.w > 0. && refine == 0u) {
+      let seen = dot(rad + em, vec3f(0.2126, 0.7152, 0.0722));
+      let gain = P.env_zenith.w * inv_n;
+      let mean = dot(rad + em + bg, vec3f(0.2126, 0.7152, 0.0722)) * inv_n;
+      let noise = max(l2 * inv_n - mean * mean, 0.) / max(n - 1., 1.) * P.env_zenith.w * P.env_zenith.w;
+      let measured = vec4f(caustic_sum * gain, seen * gain, luck_sum * gain * gain, noise);
+      ebuf[w*h+idx] = select(mix(ebuf[w*h+idx], measured, blend), measured, prev_steps <= 0.0);
     }
     let cur_ebuf = vec4f(em * inv_n * P.env_zenith.w, select(coverage, 1., P.backdrop.w >= 0.5));
     var cur_accum: vec4f;
@@ -6281,9 +6366,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // distance for export history (oidn-temporal.wgsl). OIDN reads RGB only.
     let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), select(-1.0, nd.w, object != 0u));
     let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
-    if (P.counts.z == 1u && P.ambient.w < -.5) {
+    if (shutter.doubt) {
       // How far this pixel may still be from its answer, as the eye sees it.
-      let mean = dot(rad + em, vec3f(0.2126, 0.7152, 0.0722)) * inv_n;
+      let mean = dot(rad + em + bg, vec3f(0.2126, 0.7152, 0.0722)) * inv_n;
       let spread = sqrt(max(l2 * inv_n - mean * mean, 0.) / max(n - 1., 1.)) * P.env_zenith.w;
       let seen = mean * P.env_zenith.w;
       let doubt = 0.45 * spread / (pow(seen + 0.02, 0.55) * (1. + seen));
@@ -6291,16 +6376,21 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       // remaining bits hold the uncertainty until refine.wgsl consumes it.
       // Visible emitters use a separate 16-point footprint for glow.
       // Their edges alone must not change the lighting sample pattern.
-      let detail = mixed && all(em == vec3f(0.));
-      cur_accum.w += select(0., 2., detail) + 4. * floor(min(doubt, 1.) * 255.);
+      let detail = (mixed && all(em == vec3f(0.))) || fract(beside * .25) >= .5;
+      // Independent moments: the error of their mean.
+      let before = prev_steps * floor(beside * .25) / 255.;
+      let joint = sqrt(before * before + doubt * doubt) / (prev_steps + 1.);
+      beside = select(0., 2., detail) + 4. * floor(min(joint, 1.) * 255.);
     }
     if (prev_steps > 0.0) {
       ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);
       accum[idx] = mix(accum[idx], cur_accum, blend);
+      accum[idx].w += beside;
       bgsum[idx] = vec4f(mix(bgsum[idx].xyz, cur_alb.xyz, blend), cur_alb.w);
       gbuf[idx] = vec4f(safe_normalize(mix(gbuf[idx].xyz, cur_nrm.xyz, blend)), mix(gbuf[idx].w, mean_blur_px, blend));
     } else {
       ebuf[idx] = cur_ebuf;
+      cur_accum.w += beside;
       accum[idx] = cur_accum;
       bgsum[idx] = cur_alb;
       gbuf[idx] = cur_nrm;
@@ -6363,7 +6453,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
 
 // A second look visits only the tiles that refine.wgsl listed.
 fn second_look(gid: vec2u) -> vec2u {
-  if (mode() != 3u || P.ambient.w > -1.5) { return gid; }
+  if (!exposure().second) { return gid; }
   let list = 2u * P.dims.x * P.dims.y + 256u;
   let slot = (gid.y / 8u) * 256u + gid.x / 8u;
   if (slot >= u32(ebuf[list].x)) { return vec2u(0xffffffffu); }
