@@ -2516,6 +2516,14 @@ impl ReadyFrames {
             .then(|| self.frames.iter().find(|f| f.0 == time).map(|f| f.1))
             .flatten()
     }
+    /// The picture of a turn: the one on time if it was drawn ahead, else
+    /// `picture(true)`, the one of when this frame finishes. Also while the
+    /// last one still shows: waiting until it is no longer on time would start
+    /// each frame a refresh late.
+    fn at_turn<P>(&self, stamp: Stamp, picture: impl Fn(bool) -> (P, Ticks)) -> (P, Ticks) {
+        let on_time = picture(false);
+        if self.scale(stamp, on_time.1).is_some() { on_time } else { picture(true) }
+    }
     /// The next of `coming` (the times playback will show, in order) to draw
     /// ahead, keeping at most `depth` ready.
     fn next(&mut self, stamp: Stamp, coming: &[Ticks], depth: usize) -> Option<Ticks> {
@@ -2960,6 +2968,54 @@ mod ready_frames_tests {
         // An edit: nothing is ready.
         assert_eq!(ready.next(stamp(2), &coming, 3), Some(t(3)));
         assert_eq!(ready.next(stamp(2), &coming, 0), None);
+    }
+
+    /// Nothing drawn ahead (3D, little memory): as long as each frame is done
+    /// within its time every picture is drawn, and shows within a refresh of
+    /// its sound, however little of that time is left.
+    #[test]
+    fn frames_drawn_at_their_turn_keep_the_pace_and_the_sound() {
+        let stamp = Stamp { generation: 1, doc_id: 1, revision: 1, sequence: 1 };
+        let ready = ReadyFrames::default();
+        for (hz, fps) in [(60, 24), (60, 30), (60, 60), (120, 24), (120, 30), (120, 60)] {
+            for share in [0.3, 0.6, 0.8, 0.92] {
+                let (interval, frame) = (1. / f64::from(hz), 1. / f64::from(fps));
+                let lead = if frame >= 1.99 * interval { 2. } else { 1. };
+                let (lag, mut late) = (present::PresentLag::default(), present::Lateness::default());
+                let (mut asked, mut busy, mut last) = (0_f64, 0_f64, None);
+                let mut flights = VecDeque::<(f64, f64)>::new();
+                let mut shown = Vec::new();
+                for turn in 1..hz * 4 {
+                    let now = f64::from(turn) * interval;
+                    while flights.front().is_some_and(|f| f.0 <= now) {
+                        late.record(flights.pop_front().unwrap().1);
+                    }
+                    let (plan, time) = ready.at_turn(stamp, |drawn| {
+                        let ready = if drawn { late.ready(now) } else { now };
+                        let due = now + lead * interval;
+                        let plan = present::plan(due, interval, &lag, ready.max(asked));
+                        let at = (plan.shown + interval / 2.) * f64::from(fps) + 1e-6;
+                        (plan, Ticks::new(at as i64).unwrap())
+                    });
+                    if last == Some(time) {
+                        continue;
+                    }
+                    (asked, last) = (plan.requested, Some(time));
+                    busy = busy.max(now) + share * frame;
+                    flights.push_back((busy, busy - now));
+                    // On glass at the refresh after it is asked for and done.
+                    let glass = ((asked.max(busy) / interval - 1e-6).ceil() + 1.) * interval;
+                    shown.push((time.get(), glass));
+                }
+                let case = format!("{fps} fps at {hz} Hz, {share} of a frame");
+                let steady = &shown[shown.len() / 3..];
+                assert!(steady.windows(2).all(|w| w[1].0 == w[0].0 + 1), "{case}: lost a picture");
+                for (picture, glass) in steady {
+                    let off = glass - *picture as f64 * frame;
+                    assert!(off.abs() < 1.01 * interval, "{case}: {:.1} ms off", off * 1e3);
+                }
+            }
+        }
     }
 }
 struct Flight {
@@ -4668,13 +4724,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let mut turns = Vec::new();
             let (plan, time) = if turn {
                 let plan = due.map(|due| {
-                    let on_time = playing_picture(r, &sample, due, now.max(r.asked), legacy);
-                    if r.last == Some((v.stamp, on_time.1))
-                        || r.ready.scale(v.stamp, on_time.1).is_some()
-                    {
-                        return on_time;
-                    }
-                    playing_picture(r, &sample, due, r.late.ready(now).max(r.asked), legacy)
+                    r.ready.at_turn(v.stamp, |drawn| {
+                        let ready = if drawn { r.late.ready(now) } else { now };
+                        playing_picture(r, &sample, due, ready.max(r.asked), legacy)
+                    })
                 });
                 let (plan, time) = plan.map_or_else(
                     // Paused under the skimmer: its time, not the playhead's.
