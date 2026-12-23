@@ -309,7 +309,10 @@ impl Stage {
         // The mock platform has no display link; deliver its pending frame.
         self.vcx.update(|window, cx| window.simulate_next_frame(cx));
         let surface = self.surface.clone();
-        settle(cx, |cx| surface.read_with(cx, |s, _| s.idle()));
+        // A click is planned on a worker before the panel's script has it:
+        // only the view knows it is still on its way.
+        let view = self.view.clone();
+        settle(cx, |cx| view.read_with(cx, |v, _| v.idle()) && surface.read_with(cx, |s, _| s.idle()));
         self.vcx.run_until_parked();
         // This is the fixture's observation request, after all raw input was
         // delivered. A fast burst can fill the bounded realm queue; let its

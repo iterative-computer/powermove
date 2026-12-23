@@ -7386,6 +7386,35 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     assert_eq!(library["groups"][0]["presets"].as_array().unwrap().len(), 1);
 }
 #[test]
+fn an_edit_the_project_refuses_is_told_and_still_fails() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "refusal".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "timeline", false).unwrap();
+    backend
+        .start_timeline(json!({"type":"proEdit","operation":"move","ids":["missing"],
+            "delta":1,"linked":false}))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let told = loop {
+        assert!(backend.poll_timeline().is_none(), "answered before it was told");
+        if let Some((operation, input)) = backend.native.platform.pop() {
+            assert_eq!(operation, "timeline.effect");
+            break input;
+        }
+        assert!(Instant::now() < deadline, "the kernel must answer");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(told["kind"], "status");
+    assert!(!told["message"].as_str().unwrap().is_empty());
+    // The status line has it; the control hears that nothing was done.
+    backend.native.timeline_effect_pending = 0;
+    assert!(backend.poll_timeline().unwrap().is_err());
+}
+#[test]
 fn composition_tab_closing_preserves_the_last_tab() {
     let actor = actor();
     let identity = pm_surface::host_api::Identity {

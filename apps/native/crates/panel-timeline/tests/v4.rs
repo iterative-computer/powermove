@@ -45,7 +45,6 @@ fn dispatch(c: &mut TimelineClient, value: Value) -> Result<Vec<HostEffect>, v4:
     let context = v4::Context {
         time: 0.,
         expected_document: c.model.index.doc_id,
-        expected_revision: c.model.index.revision,
         millis: 100,
         in_field: false,
         keys_admitted: true,
@@ -223,7 +222,6 @@ fn shortcuts_require_shell_admission_and_preserve_exact_repeat_policy() {
     let context = v4::Context {
         time: 0.,
         expected_document: c.model.index.doc_id,
-        expected_revision: c.model.index.revision,
         millis: 0,
         in_field: false,
         keys_admitted: false,
@@ -300,7 +298,6 @@ fn stale_surface_and_malformed_requests_fail_before_any_edit() {
     let context = v4::Context {
         time: 0.,
         expected_document: c.model.index.doc_id + 1,
-        expected_revision: revision,
         millis: 0,
         in_field: false,
         keys_admitted: true,
@@ -323,6 +320,36 @@ fn stale_surface_and_malformed_requests_fail_before_any_edit() {
     }
     assert_eq!(c.model.index.revision, revision);
     assert!(c.model.index.layer("a:[]").unwrap().visible);
+}
+/// An agent, or a drag being saved, may write between a click and the moment
+/// its command runs: the click still takes effect while what it is on exists.
+#[test]
+fn a_write_between_a_click_and_its_command_does_not_drop_the_click() {
+    let (actor, mut c) = client();
+    let kernel = actor.handle();
+    let facts = PropertyFacts::default();
+    let mut other = TimelineClient::new(kernel.clone(), "P", Caller::native()).unwrap();
+    let context = v4::Context {
+        time: 0.,
+        expected_document: c.model.index.doc_id,
+        millis: 0,
+        in_field: false,
+        keys_admitted: true,
+        property_facts: &facts,
+    };
+    let selected = || kernel.published("P").unwrap().selection.layers().to_vec();
+
+    dispatch(&mut other, json!({"type":"switch","id":id("a:[]"),"name":"visibility"})).unwrap();
+    assert_ne!(other.model.index.revision, c.model.index.revision);
+    let click = json!({"type":"selectRow","id":id("b"),"modifiers":{}});
+    block_on(v4::dispatch(&mut c, &click, &context)).unwrap();
+    assert_eq!(selected(), ["b".to_string()]);
+
+    // Another document in its place is not what was clicked.
+    let elsewhere = v4::Context { expected_document: context.expected_document + 1, ..context };
+    let click = json!({"type":"selectRow","id":id("a:[]"),"modifiers":{}});
+    assert!(block_on(v4::dispatch(&mut c, &click, &elsewhere)).is_err());
+    assert_eq!(selected(), ["b".to_string()]);
 }
 #[test]
 fn window_keeps_exact_negative_subframes_and_decimal_stamps() {
@@ -382,7 +409,6 @@ fn property_navigation_uses_model_composition_times_and_does_not_wrap() {
     let context = v4::Context {
         time: 0.5,
         expected_document: c.model.index.doc_id,
-        expected_revision: c.model.index.revision,
         millis: 0,
         in_field: false,
         keys_admitted: true,

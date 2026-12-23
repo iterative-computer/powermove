@@ -20,12 +20,17 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+/// Why a timeline command failed, and what the person is told of it.
+struct TimelineError {
+    message: String,
+    refusal: Option<String>,
+}
 type TimelineJob = Pin<
     Box<
         dyn Future<
                 Output = (
                     TimelineClient,
-                    Result<Vec<pm_panel_timeline::HostEffect>, String>,
+                    Result<Vec<pm_panel_timeline::HostEffect>, TimelineError>,
                 ),
             > + Send,
     >,
@@ -1623,13 +1628,16 @@ impl Backend {
             if intent["type"] == "easingLibrary" {
                 let result = crate::timeline_easing::dispatch(&client.kernel, &intent)
                     .await
-                    .map(|()| Vec::new());
+                    .map(|()| Vec::new())
+                    .map_err(|message| TimelineError {
+                        message,
+                        refusal: None,
+                    });
                 return (client, result);
             }
             let context = pm_panel_timeline::v4::Context {
                 time,
                 expected_document: p.snapshot.doc_id,
-                expected_revision: p.revision(),
                 millis: intent["millis"].as_u64().unwrap_or_else(|| {
                     static CLOCK: std::sync::OnceLock<std::time::Instant> =
                         std::sync::OnceLock::new();
@@ -1644,12 +1652,16 @@ impl Backend {
             };
             let result = pm_panel_timeline::v4::dispatch(&mut client, &intent, &context)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| TimelineError {
+                    message: e.to_string(),
+                    refusal: e.refusal(),
+                });
             (client, result)
         }));
         Ok(())
     }
     pub(crate) fn poll_timeline(&mut self) -> Option<Result<Value, String>> {
+        use pm_panel_timeline::HostEffect;
         if self.native.timeline_effect_pending != 0 {
             return None;
         }
@@ -1663,13 +1675,17 @@ impl Backend {
         };
         self.native.timeline = Some(client);
         self.native.timeline_job = None;
-        let effects = match result {
-            Ok(effects) => effects,
-            Err(error) => return Some(Err(error)),
+        // An edit the project refused still fails for the control that asked,
+        // once the status line has said why.
+        let (effects, outcome) = match result {
+            Ok(effects) => (effects, Ok(())),
+            Err(TimelineError { message, refusal }) => (
+                refusal.map(HostEffect::Status).into_iter().collect(),
+                Err(message),
+            ),
         };
         let mut actions = Vec::new();
         for effect in effects {
-            use pm_panel_timeline::HostEffect;
             let action = match effect {
                 HostEffect::Seek(time) => json!({"kind":"seek","time":time}),
                 HostEffect::Status(message) => json!({"kind":"status","message":message}),
@@ -1688,10 +1704,10 @@ impl Backend {
             actions.push(("timeline.effect".into(), action));
         }
         if actions.is_empty() {
-            return Some(Ok(Value::Null));
+            return Some(outcome.map(|()| Value::Null));
         }
         self.native.timeline_effect_pending = actions.len();
-        self.native.timeline_effect_result = Some(Ok(()));
+        self.native.timeline_effect_result = Some(outcome);
         self.native.platform.extend(actions);
         // The HostAck stays pending until every native platform request replies.
         None

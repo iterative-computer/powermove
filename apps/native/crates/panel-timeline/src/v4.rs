@@ -20,6 +20,18 @@ impl std::fmt::Display for Error {
         write!(f, "{self:?}")
     }
 }
+impl Error {
+    /// What to tell the person when the project itself refused the edit; the
+    /// rest are a control's own mistakes, for the log.
+    pub fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Client(e @ (ClientError::Kernel(_) | ClientError::Rejected(_))) => {
+                Some(e.to_string())
+            }
+            _ => None,
+        }
+    }
+}
 impl std::error::Error for Error {}
 impl From<ModelError> for Error {
     fn from(value: ModelError) -> Self {
@@ -37,8 +49,10 @@ impl From<ClientError> for Error {
 /// key events. Coordinates never become authored times in this adapter.
 pub struct Context<'a> {
     pub time: f64,
+    /// The document the command is for. Its revision may move on before the
+    /// command runs (an agent edits, a drag is saved): what it is on is looked
+    /// up then, and an edit carries the revision it was made from to the kernel.
     pub expected_document: u64,
-    pub expected_revision: u64,
     pub millis: u64,
     pub in_field: bool,
     pub keys_admitted: bool,
@@ -180,9 +194,7 @@ pub async fn dispatch(
         return Err(Error::InvalidIntent("time"));
     }
     client.sync()?;
-    if client.model.index.doc_id != context.expected_document
-        || client.model.index.revision != context.expected_revision
-    {
+    if client.model.index.doc_id != context.expected_document {
         return Err(Error::InvalidIntent("stale native surface"));
     }
     if let Some(effects) = crate::v4_actions::dispatch(client, intent, context).await? {
