@@ -288,7 +288,7 @@ fn lens_gather(@builtin(global_invocation_id) g: vec3u) {
       share.y += near_by;
       if (s.blur <= FRONT) {
         share.x += near_by;
-        let w = bell(d2, clamp(-SHARE * s.blur, .5, widest()));
+        let w = bell(d2, clamp(-SHARE * s.blur, .5, widest())) + 1e-4 * near_by;
         add_light(&front, s.light, w);
         add_guides(&front, q, s.blur, w);
       } else {
@@ -316,7 +316,7 @@ fn lens_gather(@builtin(global_invocation_id) g: vec3u) {
       share += near_by * vec2f(a.w, a.w + b.w);
       if (a.w > 0.) {
         let c = full4(parts[at].specular);
-        add_part(&front, parts[at], a, c, a.w * bell(d2, clamp(-SHARE * c.w, .5, widest())));
+        add_part(&front, parts[at], a, c, a.w * (bell(d2, clamp(-SHARE * c.w, .5, widest())) + 1e-4 * near_by));
       }
       if (b.w > 0.) {
         let c = full4(parts[at + 1u].specular);
