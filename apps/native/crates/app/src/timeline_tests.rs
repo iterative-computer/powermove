@@ -367,6 +367,10 @@ impl Stage {
         assert!(errors.is_empty(), "{errors:?}");
         self.surface.update(&mut self.vcx, |_, cx| cx.notify());
         self.vcx.run_until_parked();
+        // What the realm answered (a row's click) queued work of its own,
+        // which the kernel does on its own thread.
+        let surface = self.surface.clone();
+        settle(cx, |cx| surface.read_with(cx, |s, _| s.idle()));
     }
     fn settle_outline(&mut self, cx: &mut TestAppContext) {
         settle(cx, |cx| {
