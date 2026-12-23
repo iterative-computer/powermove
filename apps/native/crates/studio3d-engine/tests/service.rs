@@ -2903,3 +2903,108 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
     #[cfg(feature = "metalfx")]
     check(true, Path::Temporal);
 }
+
+/// A scaler made ahead for motion, or for a size that never comes, draws the
+/// same pictures as one made when its first frame needs it.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_scaler_made_ahead_draws_the_same_frames() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Viewer(Source);
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> { self.0.scene(req) }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Viewer(Source::new());
+    let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
+    let draw = |(width, height): (u32, u32), expected: Option<(u32, u32)>| {
+        let mut service = StudioService::for_image_comparison();
+        let mut drawn = Vec::new();
+        for (frame, tier) in [still, Tier::QualityPlayback, Tier::QualityPlayback, still].into_iter().enumerate() {
+            let at = SceneRequest { ticks: frame as i64 * FRAME_30, width, height, ..request() };
+            let picture = service.render(&source, at, tier).unwrap();
+            if !picture.hardware_rt || picture.timings.export_path.is_none() { return None; }
+            if let Some((width, height)) = expected {
+                let moving = tier == Tier::QualityPlayback;
+                let start = std::time::Instant::now();
+                while !service.expect_motion(width, height, moving) {
+                    assert!(start.elapsed().as_secs() < 20, "never ready");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            drawn.push(pixels(&service, &picture));
+        }
+        Some(drawn)
+    };
+    for size in [(3200, 1800), (1280, 720)] {
+        let Some(plain) = draw(size, None) else { return };
+        for expected in [size, (1600, 900)] {
+            assert!(draw(size, Some(expected)).unwrap() == plain, "{size:?} {expected:?}");
+        }
+    }
+}
+
+/// Auto may change the size of a playing scene. The first frame at the other
+/// size has no history: it looks like one that was drawn at that size all
+/// along, not like a flash of grain.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_new_size_in_play_shows_no_grain() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Viewer(Source);
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            input.scene.materials[0] = Material::glass(Vec3::splat(1.), 0.35);
+            let x = req.ticks as f32 / FRAME_30 as f32 * 0.005;
+            input.scene.camera = Camera::lens(v3(x, 0., 5.), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Viewer(Source::new());
+    let play = |sizes: &dyn Fn(i64) -> (u32, u32)| {
+        let mut service = StudioService::for_image_comparison();
+        let mut drawn = Vec::new();
+        for frame in 0..20 {
+            let (width, height) = sizes(frame);
+            let at = SceneRequest { ticks: frame * FRAME_30, width, height, ..request() };
+            let picture = service.render(&source, at, Tier::QualityPlayback).unwrap();
+            if !picture.hardware_rt || picture.timings.export_path.is_none() { return None; }
+            drawn.push(pixels(&service, &picture));
+        }
+        Some(drawn)
+    };
+    let (small, large) = ((480, 270), (960, 540));
+    for (from, to) in [(small, large), (large, small)] {
+        let Some(steady) = play(&|_| to) else { return };
+        let changed = play(&|frame| if frame < 10 { from } else { to }).unwrap();
+        let off = |frame: usize| {
+            let (a, b) = (&changed[frame], &steady[frame]);
+            let mut sum = 0.;
+            let mut n = 0.;
+            for (a, b) in a.iter().flatten().zip(b.iter().flatten()) {
+                sum += (f64::from(*a) - f64::from(*b)).powi(2);
+                n += 1.;
+            }
+            (sum / n).sqrt()
+        };
+        assert!(off(10) < 1.6 * off(19), "{from:?} to {to:?}: {} against {}", off(10), off(19));
+    }
+}
