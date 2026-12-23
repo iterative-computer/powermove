@@ -2904,6 +2904,47 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
     check(true, Path::Temporal);
 }
 
+/// Above 1440 lines the scaler is made again for each size. One made ahead for
+/// motion, or for a size that never comes, draws the same pictures.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_scaler_made_ahead_draws_the_same_frames() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Viewer(Source);
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> { self.0.scene(req) }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Viewer(Source::new());
+    let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
+    let draw = |expected: Option<(u32, u32)>| {
+        let mut service = StudioService::for_image_comparison();
+        let mut drawn = Vec::new();
+        for (frame, tier) in [still, Tier::QualityPlayback, Tier::QualityPlayback, still].into_iter().enumerate() {
+            let at = SceneRequest { ticks: frame as i64 * FRAME_30, width: 3200, height: 1800, ..request() };
+            let picture = service.render(&source, at, tier).unwrap();
+            if !picture.hardware_rt || picture.timings.export_path.is_none() { return None; }
+            if let Some((width, height)) = expected {
+                service.expect_motion(width, height);
+            }
+            drawn.push(pixels(&service, &picture));
+        }
+        Some(drawn)
+    };
+    let Some(plain) = draw(None) else { return };
+    for size in [(3200, 1800), (1600, 900)] {
+        assert!(draw(Some(size)).unwrap() == plain, "{size:?}");
+    }
+}
+
 /// Auto may change the size of a playing scene. The first frame at the other
 /// size has no history: it looks like one that was drawn at that size all
 /// along, not like a flash of grain.

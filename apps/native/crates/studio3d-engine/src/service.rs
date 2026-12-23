@@ -418,6 +418,17 @@ impl StudioService {
         Some(pm_render::scene3d::provider::FocusGrid { width, height, points })
     }
 
+    /// Moving frames of this size are likely next.
+    pub fn expect_motion(&mut self, width: u32, height: u32) {
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if let (Some(renderer), Some(scene)) = (&mut self.renderer, &self.geometry_identity) {
+            let dense = scene.extracted.triangle_count >= DENSE_TRIANGLES;
+            renderer.expect_scaler(interactive_size(width, height, dense, true), (width, height));
+        }
+        #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
+        let _ = (width, height);
+    }
+
     /// Top-left normalized composition coordinates, pinhole camera, world-space
     /// point/normal. Synchronizes the immutable scene without tracing a frame.
     pub fn pick_surface(&mut self, source: &dyn SceneSource, request: SceneRequest, tier: Tier, x:f32, y:f32) -> Result<Option<SurfaceHit>, String> {

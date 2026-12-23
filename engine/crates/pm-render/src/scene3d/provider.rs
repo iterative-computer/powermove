@@ -61,6 +61,9 @@ pub struct FocusGrid {
 }
 pub trait Backend: Send {
     fn focus_grid(&mut self, _request: &SceneRequest) -> Option<FocusGrid> { None }
+    /// The picture at rest is done and moving frames of this size are likely
+    /// next: get what they need ready, without waiting for it.
+    fn expect_motion(&mut self, _width: u32, _height: u32) {}
     fn layer_failures(&self) -> &[crate::LayerFailure] { &[] }
     fn pick_surface(&mut self, _request: &SceneRequest, _tier: Tier, _x: f32, _y: f32) -> Result<Option<SurfaceHit>, String> {
         Ok(None)
@@ -142,6 +145,11 @@ pub(crate) struct Pass {
 impl Pass {
     pub fn focus_grid(&mut self, request: &SceneRequest) -> Option<FocusGrid> {
         self.backend.as_mut()?.focus_grid(request)
+    }
+    pub fn expect_motion(&mut self, width: u32, height: u32) {
+        if let Some(backend) = &mut self.backend {
+            backend.expect_motion(width, height);
+        }
     }
     pub fn layer_failures(&self) -> &[crate::LayerFailure] {
         self.backend.as_ref().map_or(&[],|backend|backend.layer_failures())

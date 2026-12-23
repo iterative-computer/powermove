@@ -3849,6 +3849,22 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     }
                 } else if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
                     r.studio_auto.note_busy_until(t.completed);
+                    // The picture at rest is done. What it took says where 3D
+                    // can start moving, and the scaler for that size is made
+                    // now: at 4K it would hold up the first frame of a play.
+                    if f.spec.settled
+                        && let Some(ms) = t.render_gpu_ms
+                        && !r.transport.running()
+                        && state.views.get(&f.id).is_some_and(|v| {
+                            v.quality == Quality::Auto && v.stamp == f.stamp
+                        })
+                    {
+                        r.studio_auto.rested(f.stamp.doc_id, ms, f.spec.scale);
+                        engine.expect_studio_motion(&FrameSpec {
+                            scale: r.studio_auto.scale(),
+                            ..f.spec
+                        });
+                    }
                     let cost = (t.completed - t.worker_start) * 1000.;
                     #[cfg(test)]
                     let cost = if shared
