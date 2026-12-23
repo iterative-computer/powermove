@@ -3168,6 +3168,63 @@ fn a_scene_released_at_rest_draws_the_same_frames() {
     }
 }
 
+/// Camera / Viewport switched in play: the first frame of the other view looks
+/// like one of a shot that has played for a while, not like a flash of grain.
+/// A cut inside the composition is not held up for that.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_view_switched_in_play_shows_no_grain() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    /// From frame 10 on, another eye: a view of the viewer's own, or a cut.
+    struct Viewer { scene: Source, moves: bool, own: bool }
+    impl Viewer {
+        fn moved(&self, req: &SceneRequest) -> bool { self.moves && req.ticks >= 10 * FRAME_30 }
+    }
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn through_shot(&self, req: &SceneRequest) -> bool { !(self.own && self.moved(req)) }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.scene.scene(req)?;
+            input.scene.materials[0] = Material::glass(Vec3::splat(1.), 0.35);
+            let side = if self.moves && !self.moved(req) { -3. } else { 0. };
+            let x = side + req.ticks as f32 / FRAME_30 as f32 * 0.005;
+            input.scene.camera = Camera::lens(v3(x, 0., 5.), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let play = |moves, own| {
+        let source = Viewer { scene: Source::new(), moves, own };
+        let mut service = StudioService::for_image_comparison();
+        let mut drawn = Vec::new();
+        for frame in 0..20 {
+            let at = SceneRequest { ticks: frame * FRAME_30, width: 960, height: 540, ..request() };
+            let picture = service.render(&source, at, Tier::QualityPlayback).unwrap();
+            if !picture.hardware_rt || picture.timings.export_path.is_none() { return None; }
+            drawn.push(pixels(&service, &picture));
+        }
+        Some(drawn)
+    };
+    let Some(steady) = play(false, false) else { return };
+    let off = |drawn: &[Vec<Vec<u8>>], frame: usize| {
+        let pairs = drawn[frame].iter().flatten().zip(steady[frame].iter().flatten());
+        let (sum, n) = pairs.fold((0., 0.), |(sum, n), (a, b)| (sum + (f64::from(*a) - f64::from(*b)).powi(2), n + 1.));
+        f64::sqrt(sum / n)
+    };
+    let (view, cut) = (play(true, true).unwrap(), play(true, false).unwrap());
+    let (view, settled, cut) = (off(&view, 10), off(&view, 19), off(&cut, 10));
+    eprintln!("view {view:.3} settled {settled:.3} cut {cut:.3}");
+    assert!(view < 1.6 * settled, "{view} against {settled}");
+    assert!(view < 0.8 * cut, "{view} against {cut} after a cut");
+}
+
 /// Auto may change the size of a playing scene. The first frame at the other
 /// size has no history: it looks like one that was drawn at that size all
 /// along, not like a flash of grain.

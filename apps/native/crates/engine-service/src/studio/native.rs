@@ -1214,6 +1214,9 @@ impl SceneSource for DocumentSource {
     fn refine_progress(&self, request: &SceneRequest, progress: super::RefineProgress) -> bool {
         self.refine_observer.as_ref().is_none_or(|f| f(request,progress))
     }
+    fn through_shot(&self, request: &SceneRequest) -> bool {
+        matches!(self.camera_for(request), super::ViewCamera::Active | super::ViewCamera::Layer { .. })
+    }
     fn is_interactive_preview(&self) -> bool {
         self.viewer_frame.as_ref().and_then(|f| f()).is_some_and(|v| v.fast)
     }

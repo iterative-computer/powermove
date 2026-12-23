@@ -3,6 +3,10 @@
 //! texture work stays ordered on that queue; CPU readback still waits.
 use super::{Renderer, rt_source, storage, uniform};
 use std::{ffi::c_void, time::Instant};
+
+mod other_lens;
+pub(super) use other_lens::OtherLens;
+
 unsafe extern "C" {
     fn studio_metalfx_create(
         device: *mut c_void,
@@ -949,14 +953,25 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         if self.guides_specialized.len() >= 16 {
             self.guides_specialized.clear();
         }
+        self.guides_specialized.insert(key, Self::compile_guides(device, &self.guide_pl, &self.guide_module, cap_mask, mode_opt));
+        key
+    }
+    /// `fx_guides`, and `fx_resolve` where the mask asks for it.
+    fn compile_guides(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        cap_mask: u32,
+        mode_opt: u32,
+    ) -> (wgpu::ComputePipeline, Option<wgpu::ComputePipeline>) {
         let constants = [
             ("cap_mask", f64::from(cap_mask)),
             ("trace_mode", f64::from(mode_opt)),
         ];
         let make = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("MetalFX guides specialized"),
-            layout: Some(&self.guide_pl),
-            module: &self.guide_module,
+            layout: Some(layout),
+            module,
             entry_point: Some(entry),
             compilation_options: if cap_mask == u32::MAX && mode_opt == 255 {
                 Default::default()
@@ -970,8 +985,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             cache: None,
         });
         let resolve = cap_mask != u32::MAX && cap_mask & super::SPEC_MAPPED_EMISSION != 0;
-        self.guides_specialized.insert(key, (make("fx_guides"), resolve.then(|| make("fx_resolve"))));
-        key
+        (make("fx_guides"), resolve.then(|| make("fx_resolve")))
     }
     fn ensure_guide_group(&mut self, device: &wgpu::Device) {
         if self.guide_group.is_none() {
