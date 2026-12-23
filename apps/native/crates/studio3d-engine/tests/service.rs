@@ -1371,12 +1371,10 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
             let mut input = self.0.scene(request)?;
             input.instances[1].layer = input.instances[0].layer.clone();
             let frame = request.ticks / FRAME_30;
-            // Frames 0..=2 are a static hold; frames 3..=4 move smoothly;
-            // frames 5..=6 hold again.
+            // Still, two moving frames, and still again.
             let x = match frame {
-                0..=2 => 0.0,
-                3 => 0.05,
-                4 => 0.10,
+                0..=17 => 0.0,
+                18 => 0.05,
                 _ => 0.10,
             };
             input.scene.camera = Camera::lens(v3(x, 0., 5.), Vec3::ZERO, 35., 0.);
@@ -1399,33 +1397,47 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
     }
     let p0 = pixels(&service, &f0);
 
-    // Static hold reuses exact rendered pixels with zero trace/metalfx dispatch.
-    for frame in [1, 2] {
+    // One path a pixel is a blotchy picture with stepped edges: the first
+    // frames clean it up before one is held.
+    let mut last = p0.clone();
+    for frame in 1..16 {
+        let still = service.render(&source, req(frame), Tier::QualityPlayback).unwrap();
+        assert!(still.timings.reused_history, "still frame {frame}");
+        assert!(still.timings.pipeline.trace_ms > 0., "frame {frame} was held too early");
+        last = pixels(&service, &still);
+    }
+    assert_ne!(last, p0);
+
+    // Then the hold reuses exact pixels with zero trace/metalfx dispatch.
+    for frame in [16, 17] {
         let held = service.render(&source, req(frame), Tier::QualityPlayback).unwrap();
         assert!(held.timings.reused_history, "static hold frame {frame}");
         assert_eq!(held.timings.pipeline.trace_ms, 0.0, "static hold must not trace");
-        assert_eq!(pixels(&service, &held), p0, "static hold must stay bit-exact");
+        assert_eq!(pixels(&service, &held), last, "static hold must stay bit-exact");
     }
 
     // Motion after hold invalidates hold and smoothly resumes temporal history.
-    let f3 = service.render(&source, req(3), Tier::QualityPlayback).unwrap();
-    assert!(f3.timings.reused_history, "smooth motion after hold resumes temporal history");
-    assert!(f3.timings.pipeline.trace_ms > 0.0, "moving frame must trace");
-    let p3 = pixels(&service, &f3);
-    assert_ne!(p3, p0, "moving frame must differ from hold");
+    let moving = service.render(&source, req(18), Tier::QualityPlayback).unwrap();
+    assert!(moving.timings.reused_history, "smooth motion after hold resumes temporal history");
+    assert!(moving.timings.pipeline.trace_ms > 0.0, "moving frame must trace");
+    assert_ne!(pixels(&service, &moving), last, "moving frame must differ from hold");
 
-    let f4 = service.render(&source, req(4), Tier::QualityPlayback).unwrap();
-    let p4 = pixels(&service, &f4);
-    let f5 = service.render(&source, req(5), Tier::QualityPlayback).unwrap();
-    assert!(f5.timings.reused_history, "second hold reuses frame 4");
-    assert_eq!(f5.timings.pipeline.trace_ms, 0.0);
-    assert_eq!(pixels(&service, &f5), p4);
+    // The frame that comes to rest is the first of the next picture.
+    for frame in 19..35 {
+        let still = service.render(&source, req(frame), Tier::QualityPlayback).unwrap();
+        assert!(still.timings.pipeline.trace_ms > 0., "frame {frame} was held too early");
+        last = pixels(&service, &still);
+    }
+    let held = service.render(&source, req(35), Tier::QualityPlayback).unwrap();
+    assert!(held.timings.reused_history, "second hold reuses frame 34");
+    assert_eq!(held.timings.pipeline.trace_ms, 0.0);
+    assert_eq!(pixels(&service, &held), last);
 
     // Material edit during hold invalidates immediately.
     source.0.changed.store(1, Ordering::SeqCst);
-    let edited = service.render(&source, req(6), Tier::QualityPlayback).unwrap();
+    let edited = service.render(&source, req(36), Tier::QualityPlayback).unwrap();
     assert!(edited.timings.pipeline.trace_ms > 0.0, "edit during hold must re-trace");
-    assert_ne!(pixels(&service, &edited), p4, "edit during hold must reflect new material");
+    assert_ne!(pixels(&service, &edited), last, "edit during hold must reflect new material");
 }
 
 /// Glass raises the authored minimum sample count for the trace. That must not
@@ -2589,9 +2601,8 @@ fn long_playback_gives_back_the_paused_pictures_scaler() {
         assert!(draw(1, still).0, "the playing scaler stays ready while paused");
         assert!(draw(2, Tier::QualityPlayback).0, "a short play keeps both scalers");
         for frame in 3..80 { draw(frame, Tier::QualityPlayback); }
-        // A scene that has not moved still shows the paused picture. The
-        // scaler its next movement needs is the spare, and stays.
-        assert_eq!(draw(80, Tier::QualityPlayback).0, !moving);
+        // Whether it moves or not: a still scene plays its own frames too.
+        assert!(!draw(80, Tier::QualityPlayback).0, "a long play keeps one scaler");
         assert!(draw(81, still).0, "pausing again parks the playing scaler");
     }
 }
