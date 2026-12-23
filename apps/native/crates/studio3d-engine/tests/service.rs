@@ -1577,20 +1577,6 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
         height: h as u32,
         ..request()
     };
-    let mut service = StudioService::default();
-    let ref_frame = service
-        .render(
-            &cross,
-            req.clone(),
-            Tier::Final {
-                samples: 16,
-                salt: 1,
-                denoise: Denoise::None,
-            },
-        )
-        .unwrap();
-    let ref_px = pixels(&service, &ref_frame).remove(0);
-
     let luma = |img: &[u8], x: usize, y: usize| -> f64 {
         let i = (y * w + x) * 4;
         0.2126 * img[i] as f64 + 0.7152 * img[i + 1] as f64 + 0.0722 * img[i + 2] as f64
@@ -1620,8 +1606,10 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
         num / den
     };
 
-    let ref_cx = vert_centroid(&ref_px);
-    let ref_cy = horiz_centroid(&ref_px);
+    // Where the strips' middles lie: 0.65 pixels from the view's, whose first
+    // pixel has its centre at a half. A still of a few samples is no measure:
+    // its own strip lay up to 0.3 pixels off.
+    let (true_cx, true_cy) = (w as f64 / 2. + 0.65 - 0.5, h as f64 / 2. - 0.65 - 0.5);
 
     let mut live_service = StudioService::default();
     let mut xs = Vec::new();
@@ -1638,8 +1626,8 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
         let img = pixels(&live_service, &rendered).remove(0);
         let cx = vert_centroid(&img);
         let cy = horiz_centroid(&img);
-        xs.push(cx - ref_cx);
-        ys.push(cy - ref_cy);
+        xs.push(cx - true_cx);
+        ys.push(cy - true_cy);
     }
     let settled_dx = xs[6..].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
     let settled_dy = ys[6..].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
