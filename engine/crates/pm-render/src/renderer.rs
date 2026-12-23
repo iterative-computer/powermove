@@ -558,16 +558,18 @@ impl Renderer {
         let media = MediaCache::new(&device);
         let text_gpu = crate::text::gpu::TextGpu::new(&device);
         let effects = Effects::new(format!("{}; wgpu 30", std::env::consts::OS));
+        let pool = TargetPool::new();
+        let vector = crate::vector::cache::VectorCache::new().with_blocks(pool.blocks());
         Renderer {
             text: crate::text::TextContext::default(),
             text_gpu,
             pipelines,
             prewarmed_formats: Default::default(),
             media,
-            pool: TargetPool::new(),
+            pool,
             scene3d: Scene3dRenderer::default(),
             options3d: crate::scene3d::Options3d::default(),
-            vector: crate::vector::cache::VectorCache::new(),
+            vector,
             vector_batching: true,
             pyramids: crate::sampling::gpu::PyramidCache::new(),
             playback_targets: None,
@@ -1958,7 +1960,7 @@ impl Renderer {
         self.clear_draw_reuse();
         self.trim(0);
         self.media = MediaCache::new(&self.device);
-        self.vector = crate::vector::cache::VectorCache::new();
+        self.vector = crate::vector::cache::VectorCache::new().with_blocks(self.pool.blocks());
         self.vector.set_batching(self.vector_batching);
         self.scene3d = Scene3dRenderer::default();
         self.options3d.studio = None;
@@ -1994,7 +1996,7 @@ impl Renderer {
     /// Bytes of cached vector textures (shape rasters and level 2 scenes):
     /// the render cache category of the lease.
     pub fn vector_cache_bytes(&self) -> u64 {
-        self.vector.bytes()
+        self.vector.bytes() + self.vector.kept_bytes()
     }
 
     fn supports_precision(&self, precision: Precision) -> bool {
@@ -3342,6 +3344,63 @@ mod vector_trim_tests {
         assert!(after.get(Counter::VectorScratchClears) > before.get(Counter::VectorScratchClears));
         assert!(before.get(Counter::VectorBatchedScenes) >= 2);
         assert_eq!(before.get(Counter::VectorCacheMisses), after.get(Counter::VectorCacheMisses));
+    }
+
+    /// The frames of playback draw large rasters, coverage and targets into
+    /// memory the frames before them left as it was.
+    #[test]
+    fn playback_in_reused_memory_keeps_every_bit() {
+        let gpu = pm_gpu::Gpu::new("reused playback memory").unwrap();
+        let (w, h) = (1280, 720);
+        let document = |frame: u32| {
+            let star = |id, x, y, w: u32, h: u32, color| {
+                let star = json!({
+                    "shape": "star", "color": color, "w": w, "h": h, "points": 7, "stroke": 0,
+                });
+                layer(id, "shape", star, x, y, 2.)
+            };
+            let mut soft = star("soft", 650., 350., 1070 + 7 * frame, 650, "#de8832a0");
+            soft["fx"] = json!([{
+                "id": "soften", "type": "blur", "version": 1, "on": true,
+                "p": { "amount": ch(json!(18.)) },
+            }]);
+            let front = star("front", 610., 370., 905 - 11 * frame, 640 - 3 * frame, "#407db5a0");
+            let mut p = project(w, h, 2., solid_fill("#434c54"), vec![front, soft]);
+            p["colorDepth"] = json!(32);
+            load(&p)
+        };
+        let request = RenderRequest::at_scale(Size::new(2 * w, 2 * h), 1., Precision::Float32);
+        let draw = |renderer: &mut Renderer, frame| {
+            let doc = document(frame);
+            renderer.set_main_effects_for_document(&doc).unwrap();
+            let frame = renderer
+                .render(&doc, "Ptest-root", Ticks::ZERO, &request, &crate::MapResolver::default())
+                .unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            pm_gpu::readback::read_raw(renderer.device(), renderer.queue(), &frame.color.texture)
+                .unwrap()
+        };
+        let renderer = || Renderer::new(gpu.device.clone(), gpu.queue.clone());
+        let mut playing = renderer();
+        playing.set_playback_retention(256 << 20, 0);
+        // Each frame's rasters are gone once the next is drawn.
+        playing.set_vector_cache_budget(1 << 20, 4096);
+        for frame in 0..6 {
+            let kept = playing.pool.blocks().idle_bytes();
+            assert!(frame < 2 || kept > 0, "frame {frame} reuses memory");
+            assert!(draw(&mut playing, frame) == draw(&mut renderer(), frame), "frame {frame}");
+        }
+        // Counted with the pool's targets, and freed with them.
+        let idle = |r: &Renderer| r.pool.blocks().idle_bytes();
+        let (kept, total) = (idle(&playing), playing.target_pool_bytes());
+        assert!(kept > 0 && total >= kept);
+        playing.pool.blocks().trim(kept / 2);
+        assert!(idle(&playing) <= kept / 2);
+        assert_eq!(playing.target_pool_bytes(), total - kept + idle(&playing));
+        playing.set_playback_target_budget(24 << 20, 24 << 20, 0);
+        assert!(idle(&playing) <= 36 << 20, "a smaller grant");
+        playing.trim(0);
+        assert_eq!(idle(&playing), 0, "memory pressure, or playback stopped");
     }
 }
 

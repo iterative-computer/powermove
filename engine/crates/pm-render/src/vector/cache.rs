@@ -93,6 +93,7 @@ impl ScenePage {
     fn ensure(
         &mut self,
         device: &wgpu::Device,
+        kept: &mut Kept,
         width: u32,
         height: u32,
         bytes: u64,
@@ -116,7 +117,7 @@ impl ScenePage {
         if bytes > self.value_capacity {
             released += self.values.as_ref().map_or(0, |_| self.value_capacity);
             self.value_capacity = crate::coverage::bounded_capacity(bytes, 16, value_limit)?;
-            self.values = Some(crate::coverage::buffer(device, self.value_capacity));
+            self.values = Some(kept.values(device, self.value_capacity));
         }
         if width > self.width || height > self.height {
             released += u64::from(self.width) * u64::from(self.height) * 4;
@@ -130,8 +131,8 @@ impl ScenePage {
             } else {
                 (width, height)
             };
-            let texture =
-                device.create_texture(&crate::coverage::page_descriptor(self.width, self.height));
+            let desc = crate::coverage::page_descriptor(self.width, self.height);
+            let texture = kept.blocks.texture(device, &desc);
             self.view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
             self.texture = Some(texture);
         }
@@ -140,6 +141,52 @@ impl ScenePage {
 
     fn bytes(&self) -> u64 {
         self.value_capacity + u64::from(self.width) * u64::from(self.height) * 4
+    }
+}
+
+/// GPU memory for the scenes of later frames.
+#[derive(Default)]
+struct Kept {
+    /// Pages and rasters lie in these.
+    blocks: pm_gpu::Blocks,
+    /// Coverage value buffers no page uses, with their bytes, oldest first.
+    /// Each batch clears the values it uses.
+    values: Vec<(wgpu::Buffer, u64)>,
+}
+
+impl Kept {
+    fn values(&mut self, device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
+        match self.values.iter().position(|(_, kept)| *kept == bytes) {
+            Some(index) => self.values.remove(index).0,
+            None => crate::coverage::buffer(device, bytes),
+        }
+    }
+
+    fn keep(&mut self, pages: &mut [ScenePage]) {
+        for page in pages {
+            if let Some(buffer) = page.values.take() {
+                self.values.push((buffer, page.value_capacity));
+            }
+        }
+        self.fit(u64::MAX);
+    }
+
+    fn bytes(&self) -> u64 {
+        self.values.iter().map(|(_, bytes)| bytes).sum()
+    }
+
+    /// Down to `limit`, and a sixth of the budget for blocks: none unless
+    /// playing.
+    fn fit(&mut self, limit: u64) {
+        let room = limit.min(self.blocks.budget() / 6);
+        let mut bytes = self.bytes();
+        self.values.retain(|(_, kept)| {
+            let fits = bytes <= room;
+            if !fits {
+                bytes -= kept;
+            }
+            fits
+        });
     }
 }
 
@@ -744,6 +791,7 @@ pub struct VectorCache {
     /// The paint target batched scenes share before each is copied into
     /// its own texture (scratch: held by the frame's encoder).
     batch_atlas: Option<BatchAtlas>,
+    kept: Kept,
 }
 
 /// The shared paint target of a batch of coverage scenes.
@@ -855,7 +903,14 @@ impl VectorCache {
             svg_raster_misses: 0,
             batching: true,
             batch_atlas: None,
+            kept: Kept::default(),
         }
+    }
+
+    /// Places large rasters and coverage pages in `blocks`.
+    pub fn with_blocks(mut self, blocks: &pm_gpu::Blocks) -> Self {
+        self.kept.blocks = blocks.clone();
+        self
     }
 
     /// Whether [`Self::prepare_scenes_in`] batches missing scenes (on by
@@ -873,6 +928,12 @@ impl VectorCache {
     /// Bytes retained by cached textures and reusable scene resources.
     pub fn bytes(&self) -> u64 {
         self.bytes + self.scene_scratch_bytes()
+    }
+
+    /// Bytes kept for later frames beside the cache's own ([`Self::bytes`]).
+    /// The memory it shares with the target pool is counted there.
+    pub fn kept_bytes(&self) -> u64 {
+        self.kept.bytes()
     }
 
     /// Why the most recent SVG miss used resvg. This is observable at runtime
@@ -938,6 +999,7 @@ impl VectorCache {
         }
         self.frame_slots.reset(SLOT_KEEP_BYTES);
         self.fit_scene_scratch(self.max_bytes);
+        self.kept.fit(u64::MAX);
         self.svg_fallbacks.clear();
         self.evict(
             self.max_bytes.saturating_sub(self.scene_scratch_bytes()),
@@ -955,6 +1017,7 @@ impl VectorCache {
             self.max_entries,
             true,
         );
+        self.kept.fit(budget.saturating_sub(self.bytes()));
     }
 
     /// Release consumed rasters and scratch after a frame prefix has been
@@ -1026,6 +1089,8 @@ impl VectorCache {
         self.scene_batch = Batch::default();
         self.outline_scratch = OutlineScratch::default();
         self.scene_outlines.clear();
+        self.kept.keep(&mut self.scene_pages);
+        self.kept.keep(&mut self.own_pages);
         self.scene_pages.clear();
         self.scene_pages.shrink_to_fit();
         self.paint_data = Vec::new();
@@ -1050,6 +1115,7 @@ impl VectorCache {
         }
         self.paint_data = Vec::new();
         self.own_slots = UploadSlots::default();
+        self.kept.keep(&mut self.own_pages);
         self.own_pages = Vec::new();
     }
 
@@ -1596,7 +1662,7 @@ impl VectorCache {
         if self.scene_pages.is_empty() {
             self.scene_pages.push(ScenePage::default());
         }
-        match self.scene_pages[0].ensure(device, page.0, page.1, self.scene_batch.bytes()) {
+        match self.scene_pages[0].ensure(device, &mut self.kept, page.0, page.1, self.scene_batch.bytes()) {
             Ok(replaced) => self.frame_replaced += replaced,
             Err(_) => {
                 pm_perf::add(
@@ -1769,7 +1835,7 @@ impl VectorCache {
                 height: rect.height.max(1),
                 depth_or_array_layers: 1,
             };
-            let out = device.create_texture(&wgpu::TextureDescriptor {
+            let out = self.kept.blocks.texture(device, &wgpu::TextureDescriptor {
                 label: Some("pm vector level 2"),
                 size,
                 mip_level_count: 1,
@@ -1923,7 +1989,7 @@ impl VectorCache {
                 self.scene_batch.reset_transformed(&page_items(i));
             }
             let page = &mut pages[i];
-            let replaced = page.ensure(device, w, h, self.scene_batch.bytes())?;
+            let replaced = page.ensure(device, &mut self.kept, w, h, self.scene_batch.bytes())?;
             if in_frame {
                 self.frame_replaced += replaced;
             }
@@ -1941,7 +2007,7 @@ impl VectorCache {
             )?;
         }
         let format = pm_gpu::working_format(precision);
-        let out = device.create_texture(&wgpu::TextureDescriptor {
+        let out = self.kept.blocks.texture(device, &wgpu::TextureDescriptor {
             label: Some("pm vector level 2"),
             size: wgpu::Extent3d {
                 width: rect.width.max(1),
@@ -2276,6 +2342,7 @@ mod scene_pool_tests {
         assert!(
             page.ensure(
                 &gpu.device,
+                &mut Kept::default(),
                 1,
                 1,
                 limits.max_storage_buffer_binding_size + 1
@@ -2283,10 +2350,37 @@ mod scene_pool_tests {
             .is_err()
         );
         assert!(
-            page.ensure(&gpu.device, limits.max_texture_dimension_2d + 1, 1, 16)
+            page.ensure(&gpu.device, &mut Kept::default(), limits.max_texture_dimension_2d + 1, 1, 16)
                 .is_err()
         );
         assert_eq!(page.bytes(), 0);
+    }
+
+    #[test]
+    fn kept_coverage_values_are_counted_and_trimmed() {
+        let gpu = pm_gpu::Gpu::new("kept coverage values").expect("GPU");
+        let blocks = pm_gpu::Blocks::default();
+        blocks.set_budget(96 << 20);
+        let mut cache = VectorCache::new().with_blocks(&blocks);
+        let keep = |cache: &mut VectorCache| {
+            let mut page = ScenePage::default();
+            page.ensure(&gpu.device, &mut cache.kept, 16, 16, 8 << 20).unwrap();
+            cache.scene_pages.push(page);
+            assert_eq!(cache.kept_bytes(), 0, "in use");
+            cache.clear_scene_scratch();
+            assert_eq!((cache.kept_bytes(), cache.bytes()), (8 << 20, 0));
+        };
+        keep(&mut cache);
+        // The next page takes the same buffer.
+        keep(&mut cache);
+        cache.trim(8 << 20);
+        assert_eq!(cache.kept_bytes(), 8 << 20);
+        cache.trim(4 << 20);
+        assert_eq!(cache.kept_bytes(), 0);
+        keep(&mut cache);
+        blocks.set_budget(0);
+        cache.begin_frame();
+        assert_eq!(cache.kept_bytes(), 0, "nothing is kept once playback stops");
     }
 
     #[test]
