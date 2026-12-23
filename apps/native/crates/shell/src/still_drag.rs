@@ -6,8 +6,8 @@ use super::{Editor, Gesture, PanelDrag, Shot, TAB_EDGE_FADE, TAB_SPACING, positi
 use crate::{
     drag,
     kit::Recipes as _,
-    layout::{DropTarget, Geometry, Rect, TabTrack, stacks},
-    panel_stage::Tab,
+    layout::{DropPreview, DropTarget, Geometry, Rect, TabTrack, stacks},
+    panel_stage::{Staying, Tab, Tear},
 };
 use gpui::prelude::*;
 use gpui::{App, Div, FontWeight, Window, div, px, rgb};
@@ -21,6 +21,9 @@ use std::collections::HashMap;
 /// A tab in hand stays in its strip until the pointer is this far off the
 /// header: a hand moving along a strip never tears a tab out by accident.
 const HOLD: f32 = 12.;
+/// The top of a header is the top of its panel, where a hand goes to put
+/// something before it; the tabs are taken below this.
+const TOP: f32 = 9.;
 /// How far a press may stand from the end of the tab it carries.
 const GRAB_END: f32 = 12.;
 /// A strip scrolls this many times a second the distance the tab in hand is
@@ -45,6 +48,9 @@ pub(super) struct Slot {
     pub key: Key,
     /// Its place among the strip's other tabs.
     pub at: usize,
+    /// The hand is on the strip and takes the tab along it; else it is over
+    /// the panel, and the strip only shows where the tab would be.
+    pub along: bool,
 }
 /// The tab in hand, and everything it moves aside.
 #[derive(Clone)]
@@ -59,7 +65,8 @@ pub(super) struct Carry {
     /// the pointer, and whether it was in a strip.
     at: Option<(f32, f32)>,
     slack: Animated<2>,
-    held: bool,
+    /// Whether a strip has it, and whether along it or only in its place.
+    held: Option<bool>,
     /// 0 lying in a strip, 1 off it.
     lift: Animated<1>,
     clock: Clock,
@@ -179,7 +186,7 @@ impl Carry {
             width: Animated::new([width], Spring::SNAP, POINT_PRECISION),
             at,
             slack: Animated::new([0.; 2], Spring::SNAP, POINT_PRECISION),
-            held: false,
+            held: None,
             lift: Animated::new(
                 [if at.is_some() { 0. } else { 1. }],
                 Spring::SNAP,
@@ -236,6 +243,37 @@ impl PanelDrag {
             ink: t.colors.text,
         })
     }
+    /// The tabs the torn one leaves in its strip, on their way to closing up.
+    pub(super) fn tear(&self, t: &Tokens) -> Option<Tear> {
+        let (d, g, _) = self.original.find(&self.id)?;
+        let strip = self.strips.get(&(d, g)).filter(|s| self.single() && s.tabs.len() > 1)?;
+        let rect = strip.rect(self.header(&self.geometry, (d, g), t)?, t);
+        let pictured = Lane::new(strip);
+        let mut now = self
+            .carry
+            .as_ref()
+            .and_then(|carry| carry.lanes.get(&(d, g)))
+            .cloned()
+            .unwrap_or_else(|| pictured.clone());
+        let was: Vec<f32> = now.tabs.iter().map(|tab| tab.value[0]).collect();
+        now.settle(strip.tabs.iter().find(|tab| tab.id == self.id)?, None, Spring::SNAP);
+        let end = strip.tabs.iter().zip(&now.tabs).filter(|(tab, _)| tab.id != self.id);
+        let end = end.map(|(_, place)| place.target[0] + place.target[1]).fold(0., f32::max);
+        let offset = now.offset.min((end - rect.w).max(0.));
+        let tabs = strip.tabs.iter().enumerate().filter(|(_, tab)| tab.id != self.id);
+        let tabs = tabs.filter_map(|(i, _)| {
+            let [x, w] = pictured.tabs[i].value;
+            let whole = Rect { x: rect.x + x - strip.offset, w, ..rect };
+            let shown = whole.intersection(rect);
+            let cut = shown.x - whole.x;
+            (shown.w > 0.).then(|| Staying {
+                pictured: shown,
+                from: rect.x + was[i] - now.offset + cut,
+                to: rect.x + now.tabs[i].target[0] - offset + cut,
+            })
+        });
+        Some(Tear { strip: rect, ground: strip.ground, tabs: tabs.collect() })
+    }
     /// The strip the tab in hand is in, and its place there: the one whose
     /// slot is nearest the tab itself, not the pointer, so a tab changes
     /// places with a neighbour once it covers half of it.
@@ -246,7 +284,7 @@ impl PanelDrag {
         }
         let at = (f32::from(self.at.x), f32::from(self.at.y));
         let (d, g, _) = self.original.find(&self.id)?;
-        let held = carry.over.map(|slot| slot.key);
+        let held = carry.over.filter(|slot| slot.along).map(|slot| slot.key);
         let reach = |key: Key| {
             let strip = self.strips.get(&key)?;
             // A lone panel over its own header is home already, and a folded
@@ -257,12 +295,12 @@ impl PanelDrag {
                 return None;
             }
             let header = self.header(zones, key, t)?;
-            let by = if held == Some(key) { HOLD } else { 0. };
-            let near = Rect {
-                x: header.x - by,
-                y: header.y - by,
-                w: header.w + 2. * by,
-                h: header.h + 2. * by,
+            let near = if held == Some(key) {
+                Rect { x: header.x - HOLD, y: header.y - HOLD, w: header.w + 2. * HOLD, h: header.h + 2. * HOLD }
+            } else {
+                // Its tabs, and the room one more would take.
+                let end = strip.left + strip.drawn + carry.face.width() + TAB_SPACING;
+                Rect { y: header.y + TOP, w: end.min(header.w), h: header.h - TOP, ..header }
             };
             near.contains(at.0, at.1).then_some((key, strip, header))
         };
@@ -280,7 +318,21 @@ impl PanelDrag {
         let slots = places(&[others, vec![own]].concat());
         let nearest = |a: &f32, b: &f32| (a - left).abs().total_cmp(&(b - left).abs());
         let at = (0..slots.len()).min_by(|&a, &b| nearest(&slots[a], &slots[b]))?;
-        Some(Slot { key, at })
+        Some(Slot { key, at, along: true })
+    }
+    /// The strip the panel in hand would join from over the panel under it.
+    pub(super) fn joins(&self, zones: &Geometry, aim: Option<DropPreview>, t: &Tokens) -> Option<Slot> {
+        let DropTarget::Tab { dock, group, .. } = aim?.target else { return None };
+        if !self.live || !self.single() || !stacks(&self.id) {
+            return None;
+        }
+        let key = (dock, group);
+        let strip = self.strips.get(&key)?;
+        self.header(zones, key, t)?;
+        let (d, g, home) = self.original.find(&self.id)?;
+        // Over the stack it came from it goes back to its place.
+        let at = if key == (d, g) { home } else { strip.others(&self.id).count() };
+        Some(Slot { key, at, along: false })
     }
     /// `slot` as a drop: its index among the stack's tabs as they were.
     pub(super) fn slot_target(&self, slot: Slot) -> DropTarget {
@@ -296,7 +348,7 @@ impl PanelDrag {
     /// end more tabs lie beyond. Returns whether there are.
     pub(super) fn scroll_strip(&mut self, zones: &Geometry, dt: f32, t: &Tokens) -> bool {
         let x = f32::from(self.at.x);
-        let Some(slot) = self.carry.as_ref().and_then(|c| c.over) else {
+        let Some(slot) = self.carry.as_ref().and_then(|c| c.over).filter(|slot| slot.along) else {
             return false;
         };
         let Some(header) = self.header(zones, slot.key, t) else {
@@ -452,7 +504,9 @@ impl Editor {
             let rect = lane.strip.rect(header, t);
             let end = lane.end(&d.id);
             let shown = (end - lane.offset).max(lane.strip.drawn).min(rect.w);
-            let active = d.resting.docks[key.0].groups[key.1].active();
+            // The tab that joins a stack is the one it shows.
+            let joined = carry.over.is_some_and(|slot| slot.key == *key);
+            let active = (!joined).then(|| d.base.docks[key.0].groups[key.1].active());
             let mut strip = positioned(Rect { w: shown, ..rect })
                 .bg(rgb(lane.strip.ground))
                 .overflow_hidden();
@@ -477,7 +531,7 @@ impl Editor {
                         .w(px(width))
                         .h(px(m.control))
                         .rounded(px(radius))
-                        .when(face.id == active, |d| {
+                        .when(active == Some(face.id.as_str()), |d| {
                             d.bg(tint(tab::ink(t.scheme), tab::FILL))
                         })
                         .child(face.inside(width, 0., t, w)),
@@ -492,7 +546,15 @@ impl Editor {
         let strip = carry.over.and_then(|slot| {
             let strip = d.strips.get(&slot.key)?;
             let rect = strip.rect(d.header(&zones, slot.key, t)?, t);
-            let (x, own) = carry.along(strip, rect, at.0);
+            let (x, own) = if slot.along {
+                carry.along(strip, rect, at.0)
+            } else {
+                let (others, own) = strip.with(&carry.face);
+                let before = length(&others[..slot.at.min(others.len())]);
+                let gap = if slot.at > 0 { TAB_SPACING } else { 0. };
+                let offset = carry.lanes.get(&slot.key).map_or(strip.offset, |lane| lane.offset);
+                (rect.x + (before + gap - offset).clamp(0., (rect.w - own).max(0.)), own)
+            };
             Some(((x, rect.y), own, strip.ground))
         });
         let viewport = w.viewport_size();
@@ -519,13 +581,16 @@ impl Editor {
         // Picked up, taken into a strip or torn from one, the tab travels
         // from where it was; otherwise it is exactly under the pointer.
         let picked_up = !std::mem::replace(&mut carry.started, true);
-        if (picked_up || carry.held != strip.is_some())
-            && let Some(was) = carry.at
+        let held = carry.over.filter(|_| strip.is_some()).map(|slot| slot.along);
+        let shown = carry.held.is_some() || held != Some(false);
+        if (picked_up || carry.held != held)
+            // One a strip only shows the place of is not in the hand.
+            && let Some(was) = carry.at.filter(|_| shown)
         {
             carry.slack.snap([was.0 - to.0, was.1 - to.1]);
             carry.slack.animate_to([0.; 2], spring);
         }
-        carry.held = strip.is_some();
+        carry.held = held;
         let lift = if strip.is_some() { 0. } else { 1. };
         if carry.lift.target != [lift] {
             carry.lift.animate_to([lift], spring);
@@ -574,6 +639,11 @@ impl Editor {
         let own = d.live && torn.is_none() && matches!(d.shot, Shot::Asked);
         let hidden = strip.is_none() && (staged || own);
         d.carry = Some(carry);
+        // Under the stage the workspace stands as a release would leave it:
+        // the strips drawn here are not where these tabs are in it.
+        if d.resting != d.base {
+            return Some(div());
+        }
         Some(overlay.when(!hidden, |overlay| overlay.child(tab)))
     }
 }
