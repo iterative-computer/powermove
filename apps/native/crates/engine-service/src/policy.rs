@@ -310,6 +310,10 @@ pub const PLAY_SCALES: [f64; 3] = [1., 0.75, AUTO_FLOOR];
 /// most one behind, however long it took: a stall (a program compiled, a
 /// large still decoded) is not the pace.
 const BEHIND_PLAYS: f64 = 3.;
+/// A stage that just misses takes seconds to be that far behind and drops a
+/// frame now and then on the way: when this many of the last [`QUICK_PLAYS`]
+/// frames took longer than they show, one frame behind is enough.
+const MISSING_PLAYS: u32 = 16;
 /// The first frames of a run of playback (after a play, a pause or a seek)
 /// open media and fill caches: they say nothing about the pace, and are not
 /// judged; nor are the first ones at a new resolution, which fill its caches.
@@ -351,6 +355,9 @@ struct AutoPlay {
     level: usize,
     /// How far each stage has fallen behind real time (ms).
     behind: [f64; 2],
+    /// Which of the last frames took each stage longer than they show (one
+    /// bit each, newest lowest).
+    missed: [u32; 2],
     /// The CPU's running mean cost at each resolution, once played (ms).
     cpu_at: [Option<f64>; PLAY_SCALES.len()],
     /// What a frame costs the GPU at each resolution, against the lowest.
@@ -371,6 +378,7 @@ impl Default for AutoPlay {
         Self {
             level: 0,
             behind: [0.; 2],
+            missed: [0; 2],
             cpu_at: Default::default(),
             gpu_at: PLAY_SCALES.map(by_pixels),
             gpu_mean: None,
@@ -421,15 +429,20 @@ impl AutoPlay {
         self.measure();
         self.left = self.gpu_mean.take().map(|ms| (self.level, ms));
         self.level = level;
-        self.behind = [0.; 2];
+        (self.behind, self.missed) = ([0.; 2], [0; 2]);
         self.fitting = [0; PLAY_SCALES.len()];
         self.plays = 0;
         self.warming = WARMING_PLAYS;
     }
+    /// A stage does not keep up: far behind, or behind at a steady miss.
+    fn slow(&self, stage: usize, frame_ms: f64) -> bool {
+        let steady = self.missed[stage].count_ones() >= MISSING_PLAYS;
+        self.behind[stage] >= if steady { 1. } else { BEHIND_PLAYS } * frame_ms
+    }
     /// The resolution to go to for a stage that is behind, if one helps.
     fn relief(&self, cost: PlayCost, frame_ms: f64) -> Option<usize> {
         let lower = self.level + 1..PLAY_SCALES.len();
-        if self.behind[1] >= BEHIND_PLAYS * frame_ms {
+        if self.slow(1, frame_ms) {
             return lower
                 .clone()
                 .find(|l| self.cost_at(*l, cost).gpu_ms < PLAY_FITS * frame_ms)
@@ -454,7 +467,7 @@ impl AutoPlay {
             .is_none_or(|last| !(at_s - last).is_finite() || at_s - last > NEW_RUN_S)
         {
             self.warming = WARMING_PLAYS;
-            self.behind = [0.; 2];
+            (self.behind, self.missed) = ([0.; 2], [0; 2]);
             // Another place, perhaps: what it costs there is not known.
             self.gpu_at = PLAY_SCALES.map(by_pixels);
             (self.gpu_mean, self.left) = (None, None);
@@ -470,18 +483,20 @@ impl AutoPlay {
             self.gpu_mean
                 .map_or(cost.gpu_ms, |ms| ms + (cost.gpu_ms - ms) / 4.),
         );
-        for (behind, took) in self.behind.iter_mut().zip([cost.cpu_ms, cost.gpu_ms]) {
+        let mask = (1u32 << QUICK_PLAYS) - 1;
+        for (stage, took) in [cost.cpu_ms, cost.gpu_ms].into_iter().enumerate() {
+            let behind = &mut self.behind[stage];
             *behind = (*behind + (took - frame_ms).min(frame_ms)).max(0.);
+            self.missed[stage] = ((self.missed[stage] << 1) | u32::from(took > frame_ms)) & mask;
         }
-        if self.behind.iter().any(|b| *b >= BEHIND_PLAYS * frame_ms) {
+        if self.slow(0, frame_ms) || self.slow(1, frame_ms) {
             match self.relief(cost, frame_ms) {
                 Some(level) => self.go(level),
                 // Nowhere helps: the frames that miss are dropped.
-                None => self.behind = [0.; 2],
+                None => (self.behind, self.missed) = ([0.; 2], [0; 2]),
             }
             return;
         }
-        let mask = (1u32 << QUICK_PLAYS) - 1;
         for level in 0..self.level {
             let there = self.cost_at(level, cost);
             let fits = there.cpu_ms.max(there.gpu_ms) < PLAY_FITS * frame_ms;
@@ -803,6 +818,24 @@ mod tests {
     #[test]
     fn stages_that_each_fit_the_frame_play_at_full() {
         assert_eq!(Playing::new(false).play(500, 30., 35.), 1.);
+    }
+    /// A GPU that misses by a few percent is played lower within a second or
+    /// so, not after seconds of dropping a frame now and then; one that misses
+    /// half the time and makes it up keeps up.
+    #[test]
+    fn a_gpu_that_just_misses_is_reduced_soon() {
+        let mut p = Playing::new(false);
+        let frames = (1..240).find(|_| p.play(1, 20., 44.) < 1.).unwrap();
+        assert!((16..=30).contains(&frames), "after {frames} frames");
+        assert_eq!(p.play(240, 20., 44.), 0.75, "and stays there");
+        let mut p = Playing::new(false);
+        for _ in 0..200 {
+            p.play(1, 20., 45.);
+            assert_eq!(p.play(1, 20., 38.), 1., "the queue absorbs it");
+        }
+        // A stall, then a pace that fits.
+        p.play(1, 20., 400.);
+        assert_eq!(p.play(240, 20., 40.), 1.);
     }
     /// A run's first frames (media opening, caches filling) and a spike the
     /// queue absorbs do not reduce playback; a GPU that stays behind does, to
