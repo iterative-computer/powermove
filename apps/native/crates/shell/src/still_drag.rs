@@ -1,25 +1,23 @@
-//! What a panel drag draws over the still workspace: the tab in hand, the
-//! strips it is over (their tabs make room for it), and where a panel let go
-//! elsewhere would land.
+//! What a panel drag draws in its own window: the tab in hand and the strips
+//! it is over, whose tabs make room for it. Off every strip the panel itself
+//! is in the hand (`panel_stage`).
 use super::tab_strip::{Strip, TabFace, fade_sides};
-use super::{Editor, Gesture, PanelDrag, TAB_EDGE_FADE, TAB_SPACING, positioned, tint};
+use super::{Editor, Gesture, PanelDrag, Shot, TAB_EDGE_FADE, TAB_SPACING, positioned, tint};
 use crate::{
     drag,
     kit::Recipes as _,
     layout::{DropTarget, Geometry, Rect, TabTrack, stacks},
+    panel_stage::Tab,
 };
 use gpui::prelude::*;
 use gpui::{App, Div, FontWeight, Window, div, px, rgb};
 use pm_design::{
-    Elevation, Scheme, Tokens,
+    Elevation, Tokens,
     motion::{Animated, Clock, POINT_PRECISION, Spring, UNIT_PRECISION},
     tab,
 };
 use std::collections::HashMap;
 
-const INSET: f32 = 2.;
-const STROKE: f32 = 1.5;
-const LINE_WIDTH: f32 = 2.;
 /// A tab in hand stays in its strip until the pointer is this far off the
 /// header: a hand moving along a strip never tears a tab out by accident.
 const HOLD: f32 = 12.;
@@ -64,8 +62,6 @@ pub(super) struct Carry {
     held: bool,
     /// 0 lying in a strip, 1 off it.
     lift: Animated<1>,
-    /// The landing highlight's rect and its opacity.
-    glow: Animated<5>,
     clock: Clock,
     started: bool,
 }
@@ -189,7 +185,6 @@ impl Carry {
                 Spring::SNAP,
                 UNIT_PRECISION,
             ),
-            glow: Animated::new([0.; 5], Spring::SNAP, UNIT_PRECISION),
             clock: Clock::default(),
             started: false,
         }
@@ -225,6 +220,21 @@ impl PanelDrag {
                 header.y >= dock.y - 0.5 && header.y + header.h <= dock.y + dock.h + 0.5
             })
             .then_some(header)
+    }
+    /// The tab torn from others, as the one tab of its header.
+    pub(super) fn torn(&self, t: &Tokens) -> Option<Tab> {
+        let (d, g, _) = self.original.find(&self.id)?;
+        let strip = self.strips.get(&(d, g)).filter(|s| self.single() && s.tabs.len() > 1)?;
+        let face = strip.tabs.iter().find(|tab| tab.id == self.id)?;
+        Some(Tab {
+            strip: strip.rect(self.header(&self.geometry, (d, g), t)?, t),
+            title: face.title.to_string(),
+            width: face.width(),
+            size: face.size,
+            radius: t.radius.nested(t.metrics.panel_radius, (t.metrics.header - t.metrics.control) / 2.),
+            ground: pm_design::color::mix(strip.ground, tab::ink(t.scheme), tab::FILL),
+            ink: t.colors.text,
+        })
     }
     /// The strip the tab in hand is in, and its place there: the one whose
     /// slot is nearest the tab itself, not the pointer, so a tab changes
@@ -339,57 +349,6 @@ impl PanelDrag {
     }
 }
 
-/// Between which tabs a whole stack dragged over a header would land.
-pub(super) fn tab_line(target: DropTarget, zones: &Geometry, t: &Tokens) -> Option<Rect> {
-    let DropTarget::Tab { dock, group, index } = target else {
-        return None;
-    };
-    let p = zones
-        .panels
-        .iter()
-        .find(|p| (p.dock, p.group) == (dock, group))?;
-    let header = zones.header_rect(p, t);
-    let x = zones
-        .tabs
-        .get(&(dock, group))
-        .and_then(|spans| {
-            let before = spans.iter().rfind(|(i, ..)| *i < index);
-            let after = spans.iter().find(|(i, ..)| *i >= index);
-            match (before, after) {
-                (Some((_, _, r)), Some((_, l, _))) => Some((r + l) / 2.),
-                (Some((_, _, r)), None) => Some(r + TAB_SPACING / 2.),
-                (None, Some((_, l, _))) => Some(l - TAB_SPACING / 2.),
-                (None, None) => None,
-            }
-        })
-        .unwrap_or(header.x + INSET);
-    let half = LINE_WIDTH / 2.;
-    let left = header.x + INSET;
-    let right = (header.x + header.w - INSET - LINE_WIDTH).max(left);
-    let height = t.metrics.hit.min(header.h);
-    let line = Rect {
-        x: (x - half).clamp(left, right),
-        y: header.y + (header.h - height) / 2. + INSET,
-        w: LINE_WIDTH,
-        h: (height - 2. * INSET).max(0.),
-    };
-    Some(
-        zones
-            .side_docks
-            .get(&dock)
-            .map_or(line, |dock| line.intersection(*dock)),
-    )
-}
-
-pub(super) fn slot(rect: Rect) -> Rect {
-    Rect {
-        x: rect.x + INSET,
-        y: rect.y + INSET,
-        w: (rect.w - 2. * INSET).max(0.),
-        h: (rect.h - 2. * INSET).max(0.),
-    }
-}
-
 impl PanelDrag {
     /// The tab picked up from its strip, or a lone panel's title as the tab
     /// it becomes, held where it was pressed.
@@ -435,19 +394,13 @@ impl Editor {
             size,
             weight: FontWeight::NORMAL,
         };
-        // A panel dragged in from a window of its own shows beside the
-        // pointer; a stack is held by its name.
-        let grab = if drag.live {
-            (tab::PAD, t.metrics.control / 2.)
-        } else {
-            (-drag::CHIP_OFFSET, -drag::CHIP_OFFSET)
-        };
-        Carry::new(face, grab, None)
+        Carry::new(face, (tab::PAD, t.metrics.control / 2.), None)
     }
 
     pub(super) fn drag_overlay(&mut self, w: &mut Window, cx: &App) -> Option<Div> {
         let fresh = match &self.gesture {
-            Some(Gesture::Panel(d)) if d.moved => {
+            // A panel dragged in from a window of its own is there to see.
+            Some(Gesture::Panel(d)) if d.moved && d.live => {
                 d.carry.is_none().then(|| self.named_pill(d, w, cx))
             }
             _ => return None,
@@ -462,6 +415,7 @@ impl Editor {
         let zones = Self::drag_zones(d);
         let spring = drag::move_spring(t);
         let dt = carry.clock.tick(drag::now());
+        let staged = self.stage.is_some();
         let mut overlay = div().absolute().top_0().left_0().size_full();
 
         // The strips: the one the tab came from closes up behind it, and the
@@ -498,7 +452,7 @@ impl Editor {
             let rect = lane.strip.rect(header, t);
             let end = lane.end(&d.id);
             let shown = (end - lane.offset).max(lane.strip.drawn).min(rect.w);
-            let active = d.original.docks[key.0].groups[key.1].active();
+            let active = d.resting.docks[key.0].groups[key.1].active();
             let mut strip = positioned(Rect { w: shown, ..rect })
                 .bg(rgb(lane.strip.ground))
                 .overflow_hidden();
@@ -531,62 +485,6 @@ impl Editor {
             }
             strip = strip.child(row);
             overlay = overlay.child(strip);
-        }
-
-        // Where a panel let go outside every strip would land.
-        let line = d.line;
-        let landing = d.preview.filter(|_| carry.over.is_none()).map(|preview| {
-            if line {
-                preview.rect
-            } else {
-                slot(preview.rect)
-            }
-        });
-        match landing.filter(|r| r.w > 0. && r.h > 0.) {
-            Some(r) => {
-                let to = [r.x, r.y, r.w, r.h, 1.];
-                if carry.glow.value[4] < 0.05 || line {
-                    // It comes up in place, and travels only from one
-                    // landing to the next.
-                    carry
-                        .glow
-                        .snap([r.x, r.y, r.w, r.h, if line { 1. } else { 0.05 }]);
-                }
-                if carry.glow.target != to {
-                    carry.glow.animate_to(to, spring);
-                }
-            }
-            None if carry.glow.target[4] != 0. => {
-                let [x, y, w, h, _] = carry.glow.value;
-                carry.glow.animate_to([x, y, w, h, 0.], spring);
-            }
-            None => {}
-        }
-        moving |= carry.glow.step(dt);
-        let [x, y, width, height, shown] = carry.glow.value;
-        if shown > 0.004 {
-            overlay = overlay.child(
-                positioned(Rect {
-                    x,
-                    y,
-                    w: width,
-                    h: height,
-                })
-                .id("drop-preview")
-                .opacity(shown.clamp(0., 1.))
-                .when(line, |d| d.rounded(px(LINE_WIDTH / 2.)).bg(rgb(c.accent)))
-                .when(!line, |d| {
-                    let fill = if t.scheme == Scheme::Dark {
-                        tint(pm_design::color::mix(c.floating, c.accent, 0.10), 0.28)
-                    } else {
-                        tint(c.accent, 0.08)
-                    };
-                    d.rounded(px(m.panel_radius))
-                        .border(px(STROKE))
-                        .border_color(rgb(c.accent))
-                        .bg(fill)
-                }),
-            );
         }
 
         // The tab itself: along the strip it is in, else under the pointer.
@@ -672,7 +570,10 @@ impl Editor {
         } else {
             carry.clock.rest();
         }
+        // The stage shows the panel itself, from the moment it is ready.
+        let own = d.live && torn.is_none() && matches!(d.shot, Shot::Asked);
+        let hidden = strip.is_none() && (staged || own);
         d.carry = Some(carry);
-        Some(overlay.child(tab))
+        Some(overlay.when(!hidden, |overlay| overlay.child(tab)))
     }
 }

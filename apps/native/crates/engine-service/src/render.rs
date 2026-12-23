@@ -75,9 +75,26 @@ fn playback_cache_parts(reads_video: bool) -> (u64, u64, u64, u64, u64, u64) {
     }
 }
 
+/// What a playing viewer's working targets and pyramids may keep: their part
+/// of the grant, or two thirds of `spare` ([`crate::memory::playback_allowance`]).
+/// The last third is left for the stills of the next cut, which may take half
+/// of the grant. Finished frames `waiting` for their turn come out of theirs.
+fn playback_target_budget(part: u64, spare: u64, waiting: u64) -> u64 {
+    part.max((spare / 3 * 2).saturating_sub(waiting))
+}
+
+/// What of the output `surfaces` is not charged to the grant: past the frame
+/// cache's own bytes and a frame in flight, those waiting take up to a third
+/// of `spare`.
+fn waiting_bytes(surfaces: u64, frame: u64, spare: u64) -> u64 {
+    surfaces
+        .saturating_sub(FRAME_CACHE_BYTES + frame)
+        .min(spare / 3)
+}
+
 /// The pool can borrow unused pyramid space within the target allowance.
-fn playback_pool_budget(targets: u64) -> u64 {
-    targets.min(96 << 20)
+fn playback_pool_budget(targets: u64, spare: u64) -> u64 {
+    targets.min((96 << 20).max(spare / 3 * 2))
 }
 
 /// One viewer frame's request. The renderer's playback path, never an export.
@@ -781,6 +798,8 @@ pub struct Engine {
     pub(crate) keep_playback_loop: bool,
     budgeted_playback: bool,
     budgeted_video: bool,
+    /// The memory past the grant playback may keep ([`playback_target_budget`]).
+    budgeted_spare: u64,
     /// The settling renderer's part of the grant ([`split_for_settling`]).
     settle_budget: u64,
     /// PM_SCRUB_EXTRA_MIB: the borrowed scrub allowance in force (bytes).
@@ -1305,6 +1324,18 @@ impl Engine {
             && extra == 0
             && std::env::var_os("PM_PLAYBACK_RETENTION").is_none_or(|v| v != "0");
         let reads_video = playback && self.renderer.reads_video();
+        // An export draws in a process of its own and needs the memory more.
+        let spare = if playback && !crate::jobs::exports_running() {
+            crate::memory::playback_allowance()
+        } else {
+            0
+        };
+        let frame = self
+            .pool
+            .iter()
+            .map(|s| u64::from(s.size.width) * u64::from(s.size.height) * 8)
+            .max()
+            .unwrap_or(0);
         // A completed submission can return a surface for a turn before the
         // next needs it. Give that capacity back to the caches only after
         // playback has lived without it for two seconds so surface counts
@@ -1317,15 +1348,7 @@ impl Engine {
             if surfaces >= self.budgeted_surfaces {
                 self.surface_budget_peak_at = Instant::now();
             } else if self.surface_budget_peak_at.elapsed() < Duration::from_millis(2000) {
-                let headroom = self
-                    .pool
-                    .iter()
-                    .map(|s| u64::from(s.size.width) * u64::from(s.size.height) * 8)
-                    .max()
-                    .unwrap_or(0);
-                surfaces = self
-                    .budgeted_surfaces
-                    .min(surfaces.saturating_add(headroom));
+                surfaces = self.budgeted_surfaces.min(surfaces.saturating_add(frame));
             }
         } else {
             self.surface_budget_peak_at = Instant::now();
@@ -1337,12 +1360,14 @@ impl Engine {
             || pressure != self.budgeted_pressure
             || playback != self.budgeted_playback
             || reads_video != self.budgeted_video
+            || spare != self.budgeted_spare
         {
             self.budgeted_extra = extra;
             self.budgeted_grant = share;
             self.budgeted_pressure = pressure;
             self.budgeted_playback = playback;
             self.budgeted_video = reads_video;
+            self.budgeted_spare = spare;
             // A traced viewer logs why its caches are trimmed (diagnostics).
             if crate::trace::enabled() {
                 eprintln!(
@@ -1363,10 +1388,11 @@ impl Engine {
             // In-flight surfaces are pinned. Divide only the remainder,
             // so every independently reusable cache shares the same allowance.
             let knob = pm_media::decode::diag::knob;
+            let waiting = waiting_bytes(surfaces, frame, spare);
             let cache = if knob("PM_ABL_SURFACES") == Some(0) {
                 share
             } else {
-                share.saturating_sub(surfaces)
+                share.saturating_sub(surfaces - waiting)
             };
             // The settling renderer's kept caches have their part of the
             // same grant ([`crate::settle`]); while playing, the live worker
@@ -1428,9 +1454,10 @@ impl Engine {
                     + extra * 20 / 100,
             );
             if playback {
+                let targets = playback_target_budget(targets, spare, waiting);
                 self.renderer.set_playback_target_budget(
                     targets,
-                    playback_pool_budget(targets),
+                    playback_pool_budget(targets, spare),
                     shader_limit,
                 );
             } else {
@@ -1775,6 +1802,7 @@ impl Engine {
             keep_playback_loop: true,
             budgeted_playback: false,
             budgeted_video: false,
+            budgeted_spare: 0,
             settle_budget: split_for_settling(DEFAULT_GRANT).1,
             budgeted_extra: 0,
         })
@@ -3218,15 +3246,26 @@ impl Engine {
     /// output cache beside the one on screen: none when memory is short.
     pub(crate) fn frames_ahead(&self, spec: &FrameSpec) -> usize {
         let most = playing_ahead(self.playing_frame, crate::memory::pressure());
-        most.min(self.output_capacity(spec.render_size(), true) - 1)
+        let size = spec.render_size();
+        most.min(self.output_capacity(size, true, self.ahead_room()) - 1)
+    }
+    /// What frames waiting their turn may take past the cache's own bytes,
+    /// out of what playback gets beside the grant: a 4K frame is 63 MiB, and
+    /// one of them waiting does not cover a scene cut in.
+    fn ahead_room(&self) -> u64 {
+        if playing_ahead(self.playing_frame, crate::memory::pressure()) == 0 {
+            return 0;
+        }
+        self.budgeted_spare / 3
     }
     /// Lets go of the oldest cached frame that is not waiting for its turn.
     fn drop_shown(&mut self) -> bool {
         let shown = self.cache.iter().position(|c| !c.ahead);
         shown.and_then(|at| self.cache.remove(at)).is_some()
     }
-    /// How many output surfaces of `size` the cache holds.
-    fn output_capacity(&self, size: Size, playing: bool) -> usize {
+    /// How many output surfaces of `size` the cache holds, with `room` for
+    /// frames ahead.
+    fn output_capacity(&self, size: Size, playing: bool, room: u64) -> usize {
         let bytes = u64::from(size.width) * u64::from(size.height) * 8;
         // PM_FIX_OUT_HALF: the output frame cache keeps within half the
         // engine's grant, leaving the rest to decode and conversion.
@@ -3248,7 +3287,7 @@ impl Engine {
         } else {
             CACHED_OUTPUT_FRAMES
         };
-        (limit / bytes.max(1)).clamp(1, most) as usize
+        ((limit + room) / bytes.max(1)).clamp(1, most) as usize
     }
     /// A pooled surface of `size` for a frame the cache will hold, making
     /// room in the cache first.
@@ -3256,7 +3295,14 @@ impl Engine {
         self.cache_surface_for(size, false)
     }
     fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
-        let capacity = self.output_capacity(size, playing);
+        let mut capacity = self.output_capacity(size, playing, 0);
+        if playing {
+            // The room for frames ahead is for those waiting, this one and
+            // the one on screen, not for frames already shown.
+            let waiting = self.cache.iter().filter(|c| c.ahead).count();
+            let most = self.output_capacity(size, true, self.ahead_room());
+            capacity = capacity.max(most.min(waiting + 2));
+        }
         while self.cache.len() >= capacity {
             if !self.drop_shown() {
                 self.cache.pop_front();
@@ -4996,6 +5042,45 @@ mod playback_pool_tests {
             engine.memory_usage().surface_bytes
                 <= 3 * u64::from(size.width) * u64::from(size.height) * 8
         );
+    }
+
+    /// Enough 4K frames wait for a scene cut in where memory is spared for
+    /// them; a project that never gets ahead holds no more than before.
+    #[test]
+    fn four_k_frames_wait_in_spared_memory_only() {
+        let mut engine =
+            Engine::without_definitions(Gpu::new("four-k-ahead").unwrap(), None).unwrap();
+        engine.playing_frame = Some(1. / 60.);
+        let size = Size::new(3840, 2160);
+        let mut ahead = |spare| {
+            engine.budgeted_spare = spare;
+            // Another test may simulate pressure meanwhile: none wait then.
+            loop {
+                let room = engine.ahead_room();
+                let frames = engine.output_capacity(size, true, room) - 1;
+                if crate::memory::pressure() == crate::memory::Pressure::Normal && room == spare / 3
+                {
+                    return frames;
+                }
+                std::thread::yield_now();
+            }
+        };
+        // The cache's own bytes follow the grant, which engines share: one
+        // frame waits in them at most.
+        assert!(ahead(0) <= 1);
+        assert!((1..=3).contains(&ahead(384 << 20)));
+        assert!((3..=5).contains(&ahead(768 << 20)));
+        let mut flights = VecDeque::new();
+        for _ in 0..16 {
+            if flights.len() == 3 {
+                flights.pop_front();
+            }
+            flights.push_back(engine.cache_surface_for(size, true).unwrap());
+            assert!(
+                engine.pool.len() <= 3,
+                "nothing waits, nothing more is held"
+            );
+        }
     }
 
     #[test]
@@ -7525,13 +7610,41 @@ mod playback_prepare_tests {
         let cache = (224 << 20) - 2 * 1920 * 1080 * 8;
         let (_, image, _, _, pool, _) = playback_cache_parts(false);
         let allowance = cache * pool / 100;
-        assert!(playback_pool_budget(allowance) >= 60 << 20);
-        assert!(playback_pool_budget(allowance) <= allowance);
+        assert!(playback_pool_budget(allowance, 0) >= 60 << 20);
+        assert!(playback_pool_budget(allowance, 0) <= allowance);
         assert!(cache * image / 100 >= 25_000_000);
 
         let (_, video_image, _, _, video_pool, _) = playback_cache_parts(true);
         assert!(cache * video_image / 100 >= 25_000_000);
-        assert!(playback_pool_budget(cache * video_pool / 100) >= 60_000_000);
+        assert!(playback_pool_budget(cache * video_pool / 100, 0) >= 60_000_000);
+    }
+
+    /// Targets, pyramids and the stills of the next cut stay within what the
+    /// governor spares, and the stills' room is never the pool's.
+    #[test]
+    fn playback_targets_leave_the_next_cuts_stills_their_room() {
+        // The engine's 12 parts of 14 of each budget (`pm_memory`).
+        for (budget, spare) in [(224u64 << 20, 384u64 << 20), (384 << 20, 768 << 20)] {
+            let stills = budget * 12 / 14 / 2;
+            let targets = playback_target_budget(40 << 20, spare, 0);
+            assert_eq!(targets, spare / 3 * 2);
+            assert!(playback_pool_budget(targets, spare) <= targets);
+            assert!(targets + stills <= spare);
+        }
+        assert_eq!(playback_target_budget(40 << 20, 0, 0), 40 << 20);
+        // Frames waiting for their turn take from the targets, byte for byte.
+        let (spare, uhd) = (768 << 20, 3840 * 2160 * 8);
+        let waiting = waiting_bytes(6 * uhd, uhd, spare);
+        assert_eq!(waiting, 5 * uhd - FRAME_CACHE_BYTES);
+        assert_eq!(
+            playback_target_budget(0, spare, waiting) + waiting,
+            512 << 20
+        );
+        assert_eq!(waiting_bytes(12 * uhd, uhd, spare), spare / 3);
+        // None waiting, no memory to spare: the grant pays, as for any frame.
+        assert_eq!(waiting_bytes(3 * uhd, uhd, spare), 0);
+        assert_eq!(waiting_bytes(6 * uhd, uhd, 0), 0);
+        assert_eq!(playback_pool_budget(200 << 20, 0), 96 << 20);
     }
 
     #[test]

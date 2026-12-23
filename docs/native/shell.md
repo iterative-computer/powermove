@@ -150,8 +150,10 @@ swap remain unverified after the session locked. Exact runnable checks and the
 
 ## Shell 2 (2026-11-01, lane `feat/na-shell2`)
 
-**Docking.** Drag any panel tab: the shell shows an accent-tinted drop preview and a
-ghost label. Targets (`Layout::drop_target`): a header joins that tab group at the
+**Docking.** Drag any panel tab: the panel lifts off under the pointer and the others
+glide aside to show the workspace a release would give (`panel_stage`, a Core Animation
+layer over the editor with pictures of its own panels; the live workspace is laid out
+once, on release, and the panel lands in it with the hand's speed). Targets (`Layout::drop_target`): a header joins that tab group at the
 pointer's slot (same group = reorder); a body's upper/lower half inserts a group
 before/after; a 16-point zone at the left/right/bottom edge docks there, creating the
 dock if it does not exist and reopening it if collapsed. Escape restores the layout

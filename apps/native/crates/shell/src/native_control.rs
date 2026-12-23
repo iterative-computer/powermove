@@ -3538,6 +3538,16 @@ pub fn occlude_native_overlay(bounds: Bounds<Pixels>, window: &Window) {
     gpui_macos::native_text::occlude_below(&view, rect);
 }
 
+/// The AppKit controls and text on screen stay where they are in a frame that
+/// replays the views they are in.
+pub fn keep_shown(window: &Window) {
+    let Some(view) = gpui_view(window) else {
+        return;
+    };
+    gpui_macos::native_control::keep_shown(&view);
+    gpui_macos::native_text::keep_shown(&view);
+}
+
 /// First child for GPUI popovers/menus so AppKit subviews staged earlier in
 /// the frame (like Timeline's segmented control) never bleed through them,
 /// while native text fields painted *inside* the overlay remain visible.

@@ -2,7 +2,9 @@
 //! content with the native toolbar and hosted AppKit controls, exactly as
 //! shown. A process may always read its own windows, so no Screen Recording
 //! permission is asked. Safe off the main thread.
-use std::ffi::c_void;
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
+use std::{ffi::c_void, ptr::NonNull};
 
 /// An area of the screen in global top-left points (CoreGraphics' space).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,11 +37,16 @@ unsafe extern "C" {
     fn CFRelease(object: *mut c_void);
 }
 
-/// Window `number`'s pixels inside `area` (the whole window without its
-/// shadow when `None`), at the backing resolution, or at one pixel a point
-/// when `nominal`, un-premultiplied RGBA.
-pub fn capture(number: u32, area: Option<Area>, nominal: bool) -> Option<image::RgbaImage> {
-    type Create = unsafe extern "C" fn(CGRectRaw, u32, u32, u32) -> *const c_void;
+/// A window as the window server showed it, in the window's own colours.
+pub struct Picture(pub CFRetained<CGImage>);
+// SAFETY: a CGImage never changes and is counted atomically.
+unsafe impl Send for Picture {}
+unsafe impl Sync for Picture {}
+
+/// Window `number` inside `area` (the whole window without its shadow when
+/// `None`), at the backing resolution, or at one pixel a point when `nominal`.
+pub fn picture(number: u32, area: Option<Area>, nominal: bool) -> Option<Picture> {
+    type Create = unsafe extern "C" fn(CGRectRaw, u32, u32, u32) -> *mut CGImage;
     // CGWindowListCreateImage: still in CoreGraphics, no longer in the SDK's
     // headers.
     let symbol = unsafe { libc_dlsym(c"CGWindowListCreateImage") };
@@ -59,10 +66,15 @@ pub fn capture(number: u32, area: Option<Area>, nominal: bool) -> Option<image::
     // kCGWindowListOptionIncludingWindow; kCGWindowImageBoundsIgnoreFraming
     // with kCGWindowImageBestResolution or kCGWindowImageNominalResolution.
     let options = 1 << 0 | if nominal { 1 << 4 } else { 1 << 3 };
-    let image = unsafe { create(rect, 1 << 3, number, options) };
-    if image.is_null() {
-        return None;
-    }
+    let image = NonNull::new(unsafe { create(rect, 1 << 3, number, options) })?;
+    // SAFETY: the call returns an image this side owns.
+    Some(Picture(unsafe { CFRetained::from_raw(image) }))
+}
+
+/// [`picture`]'s pixels, un-premultiplied RGBA.
+pub fn capture(number: u32, area: Option<Area>, nominal: bool) -> Option<image::RgbaImage> {
+    let picture = picture(number, area, nominal)?;
+    let image: *const c_void = CFRetained::as_ptr(&picture.0).as_ptr().cast();
     let result = unsafe {
         let (w, h, row) = (
             CGImageGetWidth(image),
@@ -70,12 +82,10 @@ pub fn capture(number: u32, area: Option<Area>, nominal: bool) -> Option<image::
             CGImageGetBytesPerRow(image),
         );
         if w == 0 || h == 0 {
-            CFRelease(image as *mut c_void);
             return None;
         }
         let data = CGDataProviderCopyData(CGImageGetDataProvider(image));
         if data.is_null() {
-            CFRelease(image as *mut c_void);
             return None;
         }
         let len = CFDataGetLength(data).max(0) as usize;
@@ -102,7 +112,6 @@ pub fn capture(number: u32, area: Option<Area>, nominal: bool) -> Option<image::
         CFRelease(data as *mut c_void);
         out
     };
-    unsafe { CFRelease(image as *mut c_void) };
     Some(result)
 }
 

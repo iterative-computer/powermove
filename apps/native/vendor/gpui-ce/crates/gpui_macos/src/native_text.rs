@@ -1198,8 +1198,7 @@ impl NativeTextSlot {
     }
     /// A cached GPUI view reuses its paint, so its slot keeps the last geometry.
     pub fn keep(&self) {
-        self.state.stage(self.state.staged.get());
-        self.stage_build_alpha(self.state.kept_alpha.get());
+        self.state.keep();
     }
     /// Stages nothing: the next present hides the editor; [`Self::keep`]
     /// keeps it hidden.
@@ -1471,6 +1470,11 @@ impl State {
         self.geometry
             .set(geometry.map(|placement| (paint, placement)));
     }
+    fn keep(&self) {
+        self.stage(self.staged.get());
+        let paint = crate::composition::open_paint(Retained::as_ptr(&self.gpui) as usize);
+        self.build_alpha.set(Some((paint, self.kept_alpha.get())));
+    }
 }
 /// Applies staged text-slot geometry. Returns `Moved` when any slot's frame,
 /// clip or visibility changed this frame (P-120 transactional present).
@@ -1736,6 +1740,18 @@ fn place(key: usize, apply: bool) -> bool {
         }
     }
     moved
+}
+
+/// Every text slot of `gpui` on screen stays where it is
+/// (`native_control::keep_shown`).
+pub fn keep_shown(gpui: &NSView) {
+    let key = gpui as *const NSView as usize;
+    let slots = SLOTS.with(|slots| slots.borrow().get(&key).cloned().unwrap_or_default());
+    for state in slots.into_iter().filter_map(|s| s.upgrade()) {
+        if !state.wrapper.isHidden() {
+            state.keep();
+        }
+    }
 }
 
 /// Hide any non-canvas native text slot already staged earlier in the current

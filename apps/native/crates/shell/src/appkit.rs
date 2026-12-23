@@ -53,6 +53,19 @@ pub fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
     gpui_view(window)?.window()
 }
 
+/// The system's alignment feedback, felt on a trackpad: what is dragged has
+/// caught on something.
+pub fn haptic() {
+    use objc2_app_kit::{
+        NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
+        NSHapticFeedbackPerformer,
+    };
+    NSHapticFeedbackManager::defaultPerformer().performFeedbackPattern_performanceTime(
+        NSHapticFeedbackPattern::Alignment,
+        NSHapticFeedbackPerformanceTime::Now,
+    );
+}
+
 /// Sends `view` the pointer entering and leaving it, wherever it is visible.
 /// `options` says when (`ActiveAlways`, …) and adds `MouseMoved` if wanted.
 pub fn track_pointer(view: &NSView, options: NSTrackingAreaOptions) {
