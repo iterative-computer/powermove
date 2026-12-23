@@ -82,6 +82,38 @@ impl Parts {
     }
 }
 
+/// What a tracing pipeline is compiled for: the scene's two feature masks and
+/// whether its rays may pass for opaque ones.
+type RtKey = (Option<u32>, u32, bool);
+
+fn rt_trace_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    (cap_mask, cap_mask2, opaque_native): RtKey,
+) -> wgpu::ComputePipeline {
+    let constants = cap_mask.map(|mask| [
+        ("cap_mask", f64::from(mask)),
+        ("cap_mask2", f64::from(cap_mask2)),
+        ("trace_mode", 0.0),
+        ("opaque_native", f64::from(u8::from(opaque_native))),
+    ]);
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("trace rt compact"),
+        layout: Some(layout),
+        module,
+        entry_point: Some("main_compact"),
+        compilation_options: match &constants {
+            Some(c) => wgpu::PipelineCompilationOptions {
+                constants: c,
+                ..Default::default()
+            },
+            None => Default::default(),
+        },
+        cache: None,
+    })
+}
+
 pub(super) struct Compaction {
     compact_layout: wgpu::BindGroupLayout,
     read_layout: wgpu::BindGroupLayout,
@@ -90,7 +122,9 @@ pub(super) struct Compaction {
     pixels: wgpu::ComputePipeline,
     finalize: wgpu::ComputePipeline,
     rt_pl: Option<wgpu::PipelineLayout>,
-    rt_trace: std::collections::HashMap<(Option<u32>, u32, bool), wgpu::ComputePipeline>,
+    rt_trace: std::collections::HashMap<RtKey, wgpu::ComputePipeline>,
+    /// One on its way on another thread: see [`Renderer::compact_pipeline_comes`].
+    rt_ahead: Option<(RtKey, std::thread::JoinHandle<wgpu::ComputePipeline>)>,
     sw_trace: Option<wgpu::ComputePipeline>,
     active_pixels: wgpu::Buffer,
     pub(super) indirect: wgpu::Buffer,
@@ -184,6 +218,7 @@ impl Compaction {
             finalize: make("compact_finalize"),
             rt_pl: None,
             rt_trace: std::collections::HashMap::new(),
+            rt_ahead: None,
             sw_trace: None,
             active_pixels,
             indirect,
@@ -221,6 +256,21 @@ impl Compaction {
         self.capacity = needed;
     }
 
+    fn rt_trace_layout(
+        &mut self,
+        device: &wgpu::Device,
+        trace_layout: &wgpu::BindGroupLayout,
+        rt_layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::PipelineLayout {
+        self.rt_pl.get_or_insert_with(|| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("trace rt compact"),
+                bind_group_layouts: &[Some(trace_layout), Some(rt_layout), Some(&self.read_layout)],
+                immediate_size: 0,
+            })
+        }).clone()
+    }
+
     fn ensure_rt_trace(
         &mut self,
         device: &wgpu::Device,
@@ -231,38 +281,15 @@ impl Compaction {
         cap_mask2: u32,
         opaque_native: bool,
     ) -> &wgpu::ComputePipeline {
-        let pl = self.rt_pl.get_or_insert_with(|| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("trace rt compact"),
-                bind_group_layouts: &[Some(trace_layout), Some(rt_layout), Some(&self.read_layout)],
-                immediate_size: 0,
-            })
-        });
         let key = (cap_mask, cap_mask2, opaque_native);
         if !self.rt_trace.contains_key(&key) {
+            let pipe = match self.rt_ahead.take_if(|(ahead, _)| *ahead == key) {
+                Some((_, job)) => job.join().expect("compact pipeline"),
+                None => rt_trace_pipeline(device, module, &self.rt_trace_layout(device, trace_layout, rt_layout), key),
+            };
             if self.rt_trace.len() >= 16 {
                 self.rt_trace.clear();
             }
-            let constants = cap_mask.map(|mask| [
-                ("cap_mask", f64::from(mask)),
-                ("cap_mask2", f64::from(cap_mask2)),
-                ("trace_mode", 0.0),
-                ("opaque_native", f64::from(u8::from(opaque_native))),
-            ]);
-            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("trace rt compact"),
-                layout: Some(pl),
-                module,
-                entry_point: Some("main_compact"),
-                compilation_options: match &constants {
-                    Some(c) => wgpu::PipelineCompilationOptions {
-                        constants: c,
-                        ..Default::default()
-                    },
-                    None => Default::default(),
-                },
-                cache: None,
-            });
             self.rt_trace.insert(key, pipe);
         }
         &self.rt_trace[&key]
@@ -329,6 +356,32 @@ impl Renderer {
         } else {
             let _ = compact.ensure_sw_trace(&self.device, &self.trace_layout);
         }
+    }
+
+    /// Has the pipeline of [`Self::ensure_compact_pipeline`] compiled on another
+    /// thread: whether it is there. It can take a second after an update, and a
+    /// frame that gives way to input must not wait that long.
+    pub(super) fn compact_pipeline_comes(&mut self, mask: Option<u32>, cap_mask2: u32, opaque_native: bool) -> bool {
+        if !self.uses_hardware_rt() {
+            return true;
+        }
+        let (w, h) = (self.width, self.height);
+        let compact = self.compaction.get_or_insert_with(|| Compaction::new(&self.device, w, h));
+        let key = (mask, cap_mask2, opaque_native);
+        if compact.rt_trace.contains_key(&key) {
+            return true;
+        }
+        if compact.rt_ahead.as_ref().is_none_or(|(ahead, _)| *ahead != key) {
+            let rt = self.rt.as_ref().unwrap();
+            let layout = compact.rt_trace_layout(&self.device, &self.trace_layout, &rt.layout);
+            let (device, module) = (self.device.clone(), rt.module.clone());
+            let job = std::thread::Builder::new()
+                .name("pm-studio-pipeline".into())
+                .spawn(move || rt_trace_pipeline(&device, &module, &layout, key));
+            let Ok(job) = job else { return true };
+            compact.rt_ahead = Some((key, job));
+        }
+        compact.rt_ahead.as_ref().is_none_or(|(_, job)| job.is_finished())
     }
 
     pub(super) fn encode_compact_prepare(
