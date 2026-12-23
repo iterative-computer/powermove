@@ -479,8 +479,8 @@ fn through_blur(g: vec2u) -> bool {
   return met.z > .5 && out_of_focus(met.w);
 }
 
-// Whether the light seen directly is uneven around a blurred pixel. One lens
-// ray a pixel makes dots of it.
+// Whether the light seen directly is very uneven around a blurred pixel, as in
+// bright letters. One lens ray a pixel makes dots of it.
 fn glow_is_dotted(g: vec2u) -> bool {
   var low = vec3f(1e30);
   var high = vec3f(0.);
@@ -492,7 +492,7 @@ fn glow_is_dotted(g: vec2u) -> bool {
     low = min(low, light);
     high = max(high, light);
   }
-  return any(high - low > max(.1 * high, vec3f(FAINT_STEP / P.env_zenith.w)));
+  return any(high - low > max(.7 * high, vec3f(FAINT_STEP / P.env_zenith.w)));
 }
 const LENS_TAPS: u32 = 4u;
 // What surface() and path_core() make of a hit's own light, without the rest

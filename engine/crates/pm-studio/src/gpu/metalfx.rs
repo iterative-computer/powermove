@@ -2400,6 +2400,7 @@ impl Renderer {
                 });
             }
             {
+                // One pass for all of it: the GPU runs dry at the end of each.
                 let (guides, resolve) = &fx.guides_specialized[&guide_key];
                 let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx guides"));
                 pass.set_pipeline(guides);
@@ -2417,31 +2418,26 @@ impl Renderer {
                     pass.set_pipeline(guides);
                 }
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
-            }
-            if let Some(lens) = fx.lens.as_ref().filter(|_| through_lens) {
-                let frame = lens.frame.as_ref().unwrap();
-                let focus = self.base.cam_fwd[3].max(1e-5);
-                self.queue.write_buffer(&lens.params, 0, bytemuck::bytes_of(&LensParams {
-                    dims: [self.width, self.height, self.base.opts[3] & 1, u32::from(self.backdrop[3] < 0.5)],
-                    camera: [
-                        self.base.cam_pos[3] * self.base.iris[3].max(1.) * self.height as f32
-                            / (2. * self.base.cam_up[3]).max(1e-6)
-                            / if self.base.opts[3] & 1 != 0 { 1. } else { focus },
-                        focus, near, far,
-                    ],
-                    exposure: [self.exposure, 0., 0., 0.],
-                }));
-                for (step, pipeline) in lens.pipelines.iter().enumerate() {
-                    let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx lens"));
-                    let unit = [64, 64, 16, 8][step];
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &frame.traced, &[]);
-                    pass.set_bind_group(1, &frame.outputs, &[]);
-                    pass.dispatch_workgroups(self.width.div_ceil(unit), self.height.div_ceil(unit), 1);
+                if let Some(lens) = fx.lens.as_ref().filter(|_| through_lens) {
+                    let frame = lens.frame.as_ref().unwrap();
+                    let focus = self.base.cam_fwd[3].max(1e-5);
+                    self.queue.write_buffer(&lens.params, 0, bytemuck::bytes_of(&LensParams {
+                        dims: [self.width, self.height, self.base.opts[3] & 1, u32::from(self.backdrop[3] < 0.5)],
+                        camera: [
+                            self.base.cam_pos[3] * self.base.iris[3].max(1.) * self.height as f32
+                                / (2. * self.base.cam_up[3]).max(1e-6)
+                                / if self.base.opts[3] & 1 != 0 { 1. } else { focus },
+                            focus, near, far,
+                        ],
+                        exposure: [self.exposure, 0., 0., 0.],
+                    }));
+                    for (pipeline, unit) in lens.pipelines.iter().zip([64, 64, 16, 8]) {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &frame.traced, &[]);
+                        pass.set_bind_group(1, &frame.outputs, &[]);
+                        pass.dispatch_workgroups(self.width.div_ceil(unit), self.height.div_ceil(unit), 1);
+                    }
                 }
-            }
-            {
-                let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx aux"));
                 pass.set_pipeline(&fx.distance_pipeline);
                 pass.set_bind_group(0, fx.distance_group.as_ref().unwrap(), &[]);
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
