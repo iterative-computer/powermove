@@ -233,9 +233,9 @@ impl StudioAuto {
         self.late = 0.;
     }
 
-    /// The scale for the next moving frame, of a project whose frames last
-    /// `frame_ms`.
-    pub fn motion(&mut self, doc: u64, comp: &str, size: (u32, u32), frame_ms: f64) -> (f64, u64) {
+    /// The scene and the view shown, moving or not, of a project whose frames
+    /// last `frame_ms`. What is known of another one does not count here.
+    pub fn shows(&mut self, doc: u64, comp: &str, size: (u32, u32), frame_ms: f64) {
         self.frame_ms = if frame_ms.is_finite() && frame_ms > 0. { frame_ms } else { 1000. / 30. };
         if self.doc != doc || self.comp != comp || self.size != size {
             self.doc = doc;
@@ -246,6 +246,10 @@ impl StudioAuto {
             (self.seen, self.before_edit) = (None, None);
             self.change(self.unseen());
         }
+    }
+
+    /// The scale for the next moving frame of what it `shows`.
+    pub fn motion(&mut self) -> (f64, u64) {
         // A play right after an edit, before a frame of it was timed, starts
         // as for a scene not seen yet: rather softer than losing pictures on
         // the way down.
@@ -397,7 +401,7 @@ impl StudioAuto {
 
     /// Goes to the highest step that a frame of `ms` here predicts will fit.
     fn climb(&mut self, ms: f64) {
-        if let Some(step) = (0..self.step)
+        if let Some(step) = (self.within(Self::PIXELS)..self.step)
             .find(|step| self.predict(ms, *step) < Self::CLIMBS * self.frame_ms)
         {
             self.left = Some((self.step, ms));
@@ -800,10 +804,17 @@ mod tests {
     const FRAME_30: f64 = 1000. / 30.;
     const HD: (u32, u32) = (1920, 1080);
 
+    impl StudioAuto {
+        fn moves(&mut self, doc: u64, comp: &str, size: (u32, u32), frame_ms: f64) -> (f64, u64) {
+            self.shows(doc, comp, size, frame_ms);
+            self.motion()
+        }
+    }
+
     /// In the scene these tests use, whose picture at rest was quick.
     fn studio_at_full() -> StudioAuto {
         let mut auto = StudioAuto::default();
-        auto.motion(1, "main", HD, FRAME_30);
+        auto.moves(1, "main", HD, FRAME_30);
         auto.rested(1, 1., 1.);
         auto
     }
@@ -819,22 +830,22 @@ mod tests {
         ] {
             let frame_ms = 1000. / rate;
             let mut auto = StudioAuto::default();
-            let (unseen, _) = auto.motion(1, "main", UHD, frame_ms);
+            let (unseen, _) = auto.moves(1, "main", UHD, frame_ms);
             assert!(unseen <= 0.5, "careful before a picture was timed: {rate}");
             auto.rested(2, 1., 1.);
-            assert_eq!(auto.motion(1, "main", UHD, frame_ms).0, unseen, "another project's picture");
+            assert_eq!(auto.moves(1, "main", UHD, frame_ms).0, unseen, "another project's picture");
             auto.rested(1, rest_ms, 1.);
-            assert_eq!(auto.motion(1, "main", UHD, frame_ms).0, scale, "{rest_ms} {rate}");
+            assert_eq!(auto.moves(1, "main", UHD, frame_ms).0, scale, "{rest_ms} {rate}");
             // One of the same scene, a little slower or put together from kept
             // pictures, changes nothing.
             for again in [0.1, 1.1] {
                 auto.rested(1, rest_ms * again, 1.);
-                assert_eq!(auto.motion(1, "main", UHD, frame_ms).0, scale);
+                assert_eq!(auto.moves(1, "main", UHD, frame_ms).0, scale);
             }
         }
         // What moving frames showed counts more, until the scene gets slower.
         let mut auto = StudioAuto::default();
-        let motion = |a: &mut StudioAuto| a.motion(1, "main", UHD, 1000. / 60.).0;
+        let motion = |a: &mut StudioAuto| a.moves(1, "main", UHD, 1000. / 60.).0;
         motion(&mut auto);
         auto.rested(1, 106., 1.);
         for _ in 0..30 {
@@ -860,7 +871,7 @@ mod tests {
     #[test]
     fn studio_auto_ignores_warmup_outliers_and_old_completions() {
         let mut auto = studio_at_full();
-        let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30);
+        let motion = |a: &mut StudioAuto| a.moves(1, "main", HD, FRAME_30);
         let (initial, epoch) = motion(&mut auto);
         assert_eq!(initial, 1.);
         for ms in [600., 50., 27., 27., 27., 27., 34., 27., 34.] {
@@ -877,8 +888,8 @@ mod tests {
             auto.completed(epoch, 1., 1.1);
         }
         assert_eq!(motion(&mut auto).0, 5. / 6., "frames of the step before");
-        assert_eq!(auto.motion(1, "other", HD, FRAME_30).0, initial);
-        assert_eq!(auto.motion(1, "other", (714, 402), FRAME_30).0, 1.);
+        assert_eq!(auto.moves(1, "other", HD, FRAME_30).0, initial);
+        assert_eq!(auto.moves(1, "other", (714, 402), FRAME_30).0, 1.);
     }
 
     /// Up to 4K a view that keeps up never leaves full, whatever its size.
@@ -887,19 +898,37 @@ mod tests {
         for size in [HD, (3840, 2160)] {
             for frame_ms in [1000. / 24., FRAME_30, 1000. / 60.] {
                 let mut auto = StudioAuto::default();
-                auto.motion(1, "main", size, frame_ms);
+                auto.moves(1, "main", size, frame_ms);
                 auto.rested(1, 1., 1.);
-                let (_, epoch) = auto.motion(1, "main", size, frame_ms);
+                let (_, epoch) = auto.moves(1, "main", size, frame_ms);
                 for _ in 0..200 {
                     auto.record(frame_ms * 0.7);
-                    assert_eq!(auto.motion(1, "main", size, frame_ms), (1., epoch));
+                    assert_eq!(auto.moves(1, "main", size, frame_ms), (1., epoch));
                 }
             }
         }
         let mut auto = studio_at_full();
-        auto.motion(1, "main", (7680, 4320), FRAME_30);
+        auto.moves(1, "main", (7680, 4320), FRAME_30);
         auto.rested(1, 1., 1.);
-        assert_eq!(auto.motion(1, "main", (7680, 4320), FRAME_30).0, 0.5, "the scaler's memory");
+        assert_eq!(auto.moves(1, "main", (7680, 4320), FRAME_30).0, 0.5, "the scaler's memory");
+        for _ in 0..30 {
+            auto.record(1.);
+        }
+        auto.rest();
+        assert_eq!(auto.moves(1, "main", (7680, 4320), FRAME_30).0, 0.5, "nor after quick frames");
+    }
+
+    /// A view that got another size while the picture rests: the picture of
+    /// that size counts for the next play.
+    #[test]
+    fn studio_auto_keeps_what_a_view_resized_at_rest_showed() {
+        const UHD: (u32, u32) = (3840, 2160);
+        let mut auto = studio_at_full();
+        auto.shows(1, "main", UHD, FRAME_30);
+        assert!(auto.scale() < 1., "nothing is known of this size yet");
+        auto.rested(1, 1., 1.);
+        auto.shows(1, "main", UHD, FRAME_30);
+        assert_eq!(auto.motion().0, 1.);
     }
 
     /// Play pressed before a picture of the scene, or of its last edit, was
@@ -907,7 +936,7 @@ mod tests {
     #[test]
     fn studio_auto_starts_low_after_an_edit_it_has_not_seen() {
         const UHD: (u32, u32) = (3840, 2160);
-        let motion = |a: &mut StudioAuto| a.motion(1, "main", UHD, 1000. / 60.).0;
+        let motion = |a: &mut StudioAuto| a.moves(1, "main", UHD, 1000. / 60.).0;
         let run = |a: &mut StudioAuto, full_ms: f64| {
             let mut scales = vec![];
             for _ in 0..120 {
@@ -967,7 +996,7 @@ mod tests {
     fn studio_auto_follows_the_projects_own_rate() {
         for (rate, full) in [(24., true), (30., true), (60., false)] {
             let mut auto = studio_at_full();
-            let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, 1000. / rate).0;
+            let motion = |a: &mut StudioAuto| a.moves(1, "main", HD, 1000. / rate).0;
             motion(&mut auto);
             for _ in 0..20 {
                 auto.record(20.);
@@ -978,7 +1007,7 @@ mod tests {
         // fits a frame at 24 but not at 30 with its margin, nor at 60.
         for (rate, back) in [(24., 1.), (30., 5. / 6.), (60., 2. / 3.)] {
             let mut auto = studio_at_full();
-            let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, 1000. / rate).0;
+            let motion = |a: &mut StudioAuto| a.moves(1, "main", HD, 1000. / rate).0;
             motion(&mut auto);
             auto.change(3);
             for _ in 0..8 {
@@ -992,7 +1021,7 @@ mod tests {
     #[test]
     fn studio_auto_skips_unaffordable_grids_without_counting_startup_stalls() {
         let mut auto = studio_at_full();
-        let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30);
+        let motion = |a: &mut StudioAuto| a.moves(1, "main", HD, FRAME_30);
         let (_, epoch) = motion(&mut auto);
         for ms in [600., 92., 26., 95., 90., 90., 90.] {
             auto.record(ms);
@@ -1012,9 +1041,9 @@ mod tests {
     fn studio_auto_counts_the_slow_frames_among_quick_ones() {
         let play = |frames: &dyn Fn(usize) -> f64| {
             let mut auto = studio_at_full();
-            auto.motion(1, "main", HD, 1000. / 60.);
+            auto.moves(1, "main", HD, 1000. / 60.);
             for frame in 0..240 { auto.record(frames(frame)); }
-            auto.motion(1, "main", HD, 1000. / 60.).0
+            auto.moves(1, "main", HD, 1000. / 60.).0
         };
         assert!(play(&|frame| if frame % 5 == 0 { 24. } else { 14. }) < 1.);
         assert_eq!(play(&|frame| if frame % 10 == 0 { 24. } else { 12. }), 1.);
@@ -1026,7 +1055,7 @@ mod tests {
     #[test]
     fn studio_auto_stops_where_smaller_does_not_help() {
         let mut auto = studio_at_full();
-        let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30).0;
+        let motion = |a: &mut StudioAuto| a.moves(1, "main", HD, FRAME_30).0;
         motion(&mut auto);
         for _ in 0..5 {
             for _ in 0..100 {
@@ -1047,7 +1076,7 @@ mod tests {
     fn studio_auto_goes_up_only_when_the_picture_stops() {
         for (ms, next) in [(17., 0.75), (13., 5. / 6.), (8., 1.)] {
             let mut auto = studio_at_full();
-            let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30).0;
+            let motion = |a: &mut StudioAuto| a.moves(1, "main", HD, FRAME_30).0;
             motion(&mut auto);
             auto.change(3);
             for _ in 0..200 {
@@ -1064,7 +1093,7 @@ mod tests {
     #[test]
     fn studio_auto_learns_what_the_size_does_not_change() {
         let mut auto = studio_at_full();
-        let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30).0;
+        let motion = |a: &mut StudioAuto| a.moves(1, "main", HD, FRAME_30).0;
         // 20 ms at any size and 20 more at full.
         let cost = |scale: f64| 20. + 20. * scale * scale;
         let mut scale = motion(&mut auto);
@@ -1094,7 +1123,7 @@ mod tests {
     #[test]
     fn studio_auto_counts_queued_gpu_time_once() {
         let mut auto = studio_at_full();
-        let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30);
+        let motion = |a: &mut StudioAuto| a.moves(1, "main", HD, FRAME_30);
         let (initial, epoch) = motion(&mut auto);
         for i in 0..40 {
             let end = 1. + f64::from(i) * 0.026;
@@ -1119,7 +1148,7 @@ mod tests {
     #[test]
     fn studio_auto_has_a_floor_and_recovers_when_frames_get_cheap() {
         let mut auto = studio_at_full();
-        let motion = |a: &mut StudioAuto| a.motion(1, "main", (1280, 720), FRAME_30);
+        let motion = |a: &mut StudioAuto| a.moves(1, "main", (1280, 720), FRAME_30);
         for _ in 0..50 {
             let (scale, _) = motion(&mut auto);
             auto.record(900. * scale * scale);
@@ -1433,7 +1462,7 @@ mod tests {
     #[test]
     fn studio_auto_ignores_gpu_wait_behind_a_retiring_high_res_preview() {
         let mut auto = StudioAuto::default();
-        let (scale0, epoch) = auto.motion(1, "Scenes", (1526, 927), FRAME_30);
+        let (scale0, epoch) = auto.moves(1, "Scenes", (1526, 927), FRAME_30);
         // Warm up with one fast interactive frame.
         auto.completed(epoch, 1.000, 1.015);
         // Simulate a retiring high-res preview occupying the GPU until t=2.000,
@@ -1443,7 +1472,7 @@ mod tests {
         auto.completed(epoch, 1.620, 2.032);
         auto.completed(epoch, 1.640, 2.048);
         auto.completed(epoch, 1.660, 2.064);
-        let (scale1, _) = auto.motion(1, "Scenes", (1526, 927), FRAME_30);
+        let (scale1, _) = auto.moves(1, "Scenes", (1526, 927), FRAME_30);
         assert_eq!(
             scale1, scale0,
             "interactive scale must not drop because a retiring high-res preview occupied the GPU"
