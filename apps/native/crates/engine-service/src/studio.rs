@@ -436,6 +436,10 @@ impl SceneSource for ViewerSource {
         self.read(|s| Ok(s.is_video_sequence())).unwrap_or(false)
     }
 
+    fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
+        self.read(|s| Ok(s.same_shot(one, other))).unwrap_or(true)
+    }
+
     fn layer_failures(
         &self,
         request: &SceneRequest,
@@ -460,6 +464,10 @@ impl SceneSource for ViewerSource {
 
 #[cfg(feature = "kernel")]
 impl pm_studio3d_engine::compositor::Source for ViewerSource {
+    fn within_shot(&self, request: &SceneRequest) -> Result<SceneRequest, String> {
+        self.read(|s| s.within_shot(request))
+    }
+
     fn final_samples(&self, request: &SceneRequest) -> Result<u32, String> {
         self.read(|s| s.final_samples(request))
     }

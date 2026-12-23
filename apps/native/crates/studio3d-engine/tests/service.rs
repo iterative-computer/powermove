@@ -2944,6 +2944,63 @@ fn a_stop_within_the_shutter_does_not_hold_its_blur() {
     assert!([16, 20].into_iter().all(|count| expose(1, count).is_some()));
 }
 
+/// The first frame after a cut is the one that an export from the cut starts
+/// with, and the last one before it has nothing of the shot to come.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn an_export_carries_nothing_across_a_cut() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    const CUT: i64 = 2 * FRAME_30;
+    struct Cuts(Source);
+    impl SceneSource for Cuts {
+        fn is_video_sequence(&self) -> bool { true }
+        fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
+            (one.ticks < CUT) == (other.ticks < CUT)
+        }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            input.instances[0].world.0[13] = req.ticks as f32 / (8 * FRAME_30) as f32;
+            if req.ticks >= CUT {
+                input.scene.camera.position.x += 0.4;
+            }
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Cuts(Source::new());
+    let at = |ticks| SceneRequest { ticks, width: 320, height: 180, ..request() };
+    let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
+    let layers = ["left", "right"];
+    let sharp = |service: &mut StudioService, ticks| {
+        let picture = service.render_bottom_up_combined(&source, at(ticks), tier, &layers).unwrap();
+        pixels(service, &picture).remove(0)
+    };
+    let blurred = |service: &mut StudioService, ticks: [i64; 4]| {
+        let picture = service.render_exposure(&source, &ticks.map(at), tier, &layers, &mut |_| Ok(())).unwrap()?;
+        Some(pixels(service, &picture).remove(0))
+    };
+    let [mut through, mut from_cut] = [(); 2].map(|()| StudioService::for_image_comparison());
+    sharp(&mut through, CUT - FRAME_30);
+    assert!(sharp(&mut through, CUT) == sharp(&mut from_cut, CUT), "the old shot shows through");
+
+    let [mut through, mut from_cut] = [(); 2].map(|()| StudioService::for_image_comparison());
+    let part = FRAME_30 / 8;
+    let around = |ticks: i64| [-3, -1, 1, 3].map(|i| ticks + i * part);
+    // Devices without the native denoiser render the moments apart.
+    if blurred(&mut through, around(CUT - FRAME_30)).is_none() { return }
+    // The frame on the cut opens its shutter before it.
+    let within = [CUT + part, CUT + part, CUT + part, CUT + 3 * part];
+    assert!(blurred(&mut through, around(CUT)) == blurred(&mut from_cut, within), "the blur crosses the cut");
+}
+
 /// A scaler made ahead for motion, or for a size that never comes, draws the
 /// same pictures as one made when its first frame needs it.
 #[cfg(all(feature = "metalfx", target_os = "macos"))]

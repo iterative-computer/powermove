@@ -23,7 +23,7 @@ impl StudioService {
         ready: &mut dyn FnMut(&SceneRequest) -> Result<(), String>,
     ) -> Result<Option<RenderedScene>, String> {
         let start = std::time::Instant::now();
-        let (Tier::Final { salt, .. }, Some(last)) = (tier, requests.last()) else {
+        let Tier::Final { salt, .. } = tier else {
             return Ok(None);
         };
         if !(2..=MOST_MOMENTS).contains(&requests.len())
@@ -33,6 +33,18 @@ impl StudioService {
         {
             return Ok(None);
         }
+        // The moments lie evenly about the frame's own time. Those past a cut
+        // show the frame's shot where it is nearest to that time.
+        let middle = &requests[requests.len() / 2];
+        let mut requests: Vec<_> = requests.iter().collect();
+        if [requests[0], requests[requests.len() - 1]].iter().any(|end| !source.same_shot(end, middle)) {
+            for request in &mut requests {
+                if !source.same_shot(request, middle) {
+                    *request = middle;
+                }
+            }
+        }
+        let last = requests[requests.len() - 1];
         let moments = requests.len() as u32;
         let before = self.previous.clone();
         let before_export = self.last_instant_export.take();
@@ -43,7 +55,7 @@ impl StudioService {
         // cost nothing when the frame before showed the same.
         let mut moves = false;
         let mut first: Option<Vec<u8>> = None;
-        for request in requests {
+        for &request in &requests {
             let Some(scene) = self.pose(source, request, tier, layers, ready)? else {
                 return Ok(None);
             };
@@ -95,7 +107,8 @@ impl StudioService {
                 } else {
                     if moment == 0 {
                         r.export_temporal = std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
-                        let follows = before.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, last));
+                        let follows = before.as_ref()
+                            .is_some_and(|(prev, _)| next_video_frame(prev, last) && source.same_shot(prev, last));
                         if !(r.export_temporal && follows) {
                             r.reset_export_temporal();
                         }
