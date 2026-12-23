@@ -159,6 +159,12 @@ fn main() -> Result<(), String> {
 
     let t_total = Instant::now();
     let src = std::fs::read_to_string(&input).expect("read .pmm");
+    // One full still: have its denoiser ready by the time the trace is done.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    let mut early = (requested_instant
+        && use_oidn
+        && !["--preview", "--warm", "--orbit-frames"].iter().any(|o| args.iter().any(|a| a == o)))
+    .then(|| std::thread::spawn(move || ready_denoiser(w, h)));
 
     let t_build = Instant::now();
     let built = eval_dsl(&src, false).expect("eval .pmm");
@@ -481,7 +487,7 @@ fn main() -> Result<(), String> {
         None
     };
 
-    let render = |r: &mut Renderer, samples: u32| -> Result<(Vec<u8>, f64, f64), String> {
+    let mut render = |r: &mut Renderer, samples: u32| -> Result<(Vec<u8>, f64, f64), String> {
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if use_instant {
             let quality = if preview || orbit_frames > 1 {
@@ -489,6 +495,19 @@ fn main() -> Result<(), String> {
             } else {
                 pm_studio::oidn::Quality::High
             };
+            if let Some(early) = early.take() {
+                let mut early = Some(early);
+                let done = r.render_product_still(samples, bounces, || {
+                    let ready = early.take().unwrap().join();
+                    Ok(ready.map_err(|_| "denoiser thread stopped")??.0)
+                });
+                match done {
+                    Some(Ok((pixels, ms))) => return Ok((pixels, ms, 0.0)),
+                    Some(Err(e)) => eprintln!("Studio's early denoiser failed, starting again: {e}"),
+                    // Not a frame for it. Let the thread end before it is dropped.
+                    None => drop(early.map(|t| t.join())),
+                }
+            }
             let (pixels, ms) = r.render_instant_cycles(samples, bounces, quality)?;
             return Ok((pixels, ms, 0.0));
         }
@@ -575,6 +594,27 @@ fn main() -> Result<(), String> {
         total_ms
     );
     Ok(())
+}
+
+/// A denoiser on its way from the thread that prepared it.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+struct Ready(pm_studio::oidn::Denoiser);
+
+// SAFETY: OIDN and Metal objects may be used from any one thread at a time, and
+// only the thread that receives the denoiser uses it from then on.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+unsafe impl Send for Ready {}
+
+/// Make a denoiser that has already filtered one frame. The first frame takes
+/// ten times as long as the next, because the network is compiled for it.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn ready_denoiser(w: u32, h: u32) -> Result<Ready, String> {
+    let denoiser = pm_studio::oidn::Denoiser::new()?;
+    // A flat frame would be passed through without running the network.
+    let guide: Vec<f32> = (0..w as usize * h as usize * 4).map(|i| (i % 7) as f32 * 0.1).collect();
+    let mut color = guide.clone();
+    denoiser.run_layers_interruptible(&mut [&mut color], &guide, &guide, 4, w as usize, h as usize, None)?;
+    Ok(Ready(denoiser))
 }
 
 #[cfg(test)]
