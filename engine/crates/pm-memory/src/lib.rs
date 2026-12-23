@@ -123,6 +123,11 @@ impl Registration {
         notify(requests);
         Self { id, grant }
     }
+    /// A fixed grant outside the shared budget, for tests that measure
+    /// against one while others run.
+    pub fn alone(grant: u64) -> Self {
+        Self { id: 0, grant: Arc::new(AtomicU64::new(grant)) }
+    }
     pub fn grant(&self) -> u64 {
         self.grant.load(Ordering::Acquire)
     }
