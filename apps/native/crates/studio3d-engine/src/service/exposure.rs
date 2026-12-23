@@ -137,7 +137,8 @@ impl StudioService {
                 export.step = old.next_step(prev, last, &export, key, &scene.key);
                 export.animated_lighting = export.step.is_some() && old.animated_lighting;
             }
-            export.held = Some((layers.clone(), samples));
+            // `held` stays empty: this is the picture of a movement, and a frame
+            // that rests where it ended must not show it again.
             self.last_instant_export = Some(export);
         }
         self.previous_tier = Some(tier);

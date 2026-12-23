@@ -140,8 +140,8 @@ pub(super) struct ExportTemporal {
     apply: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
+    /// The history of the last frame, and scratch for the next.
     history: [Option<wgpu::Buffer>; 2],
-    index: usize,
     size: (u32, u32),
     previous_camera: Option<[[f32; 4]; 4]>,
     previous_worlds: Vec<[f32; 12]>,
@@ -950,7 +950,6 @@ impl ZeroCopyOidn {
                 mapped_at_creation: false,
             }),
             history: [None, None],
-            index: 0,
             size: (0, 0),
             previous_camera: None,
             previous_worlds: Vec::new(),
@@ -2178,7 +2177,9 @@ impl Renderer {
         self.queue.write_buffer(&t.params, 0, bytemuck::bytes_of(&params));
         let output = zc.output.as_ref().unwrap();
         let (subject, other) = if before { (&self.accum, output) } else { (output, &self.accum) };
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        // `blend` reads the history around a pixel, so it cannot also write it in
+        // place: it moves the reprojected history back into the first buffer.
+        let [group, swapped] = [[0, 1], [1, 0]].map(|[from, to]| device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oidn temporal group"),
             layout: &t.layout,
             entries: &[
@@ -2187,11 +2188,11 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: other.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.bgsum.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: self.gbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: t.history[t.index].as_ref().unwrap().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: t.history[1 - t.index].as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: t.history[from].as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: t.history[to].as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: t.tiles.as_ref().unwrap().as_entire_binding() },
             ],
-        });
+        }));
         let mut enc = device.create_command_encoder(&Default::default());
         let pixels = (w.div_ceil(8), h.div_ceil(8));
         let wide = (w.div_ceil(128), h.div_ceil(128));
@@ -2210,7 +2211,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 1, resource: self.bgsum.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: self.gbuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: deltas.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: t.history[1 - t.index].as_ref().unwrap().as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: t.history[1].as_ref().unwrap().as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: tlas.as_binding() },
                 ],
             });
@@ -2222,26 +2223,25 @@ impl Renderer {
         let [sum, gain, restore] = &t.energy;
         let [change, trust] = &t.change;
         let [find, soften] = &t.spike;
-        let input = [(sum, wide), (find, pixels), (soften, pixels)];
+        let input = [(sum, wide, &group), (find, pixels, &group), (soften, pixels, &group)];
         let finish = [
-            (sum, wide),
-            (gain, wide),
-            (restore, pixels),
-            (&t.reproject, pixels),
-            (change, tiles),
-            (trust, tiles),
-            (&t.blend, pixels),
-            (&t.apply, pixels),
+            (sum, wide, &group),
+            (gain, wide, &group),
+            (restore, pixels, &group),
+            (&t.reproject, pixels, &group),
+            (change, tiles, &group),
+            (trust, tiles, &group),
+            (&t.blend, pixels, &swapped),
+            (&t.apply, pixels, &swapped),
         ];
-        for (pipeline, groups) in if before { &input[..] } else { &finish[..] } {
+        for (pipeline, groups, buffers) in if before { &input[..] } else { &finish[..] } {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, *buffers, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
         self.queue.submit([enc.finish()]);
         if before { return; }
-        t.index = 1 - t.index;
         t.previous_camera = Some(camera);
         t.previous_worlds.clone_from(&self.current_instance_worlds);
     }

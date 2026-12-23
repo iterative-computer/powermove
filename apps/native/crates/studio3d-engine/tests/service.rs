@@ -2894,6 +2894,54 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
     check(true, Path::Temporal);
 }
 
+/// The blur of a frame in which something stops belongs to that frame alone,
+/// though its last moment already shows the pose that then holds.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn a_stop_within_the_shutter_does_not_hold_its_blur() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct Stops(Source);
+    impl SceneSource for Stops {
+        fn is_video_sequence(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            input.instances[0].world.0[13] = 1. - (req.ticks as f32 / FRAME_30 as f32).min(1.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Stops(Source::new());
+    let at = |ticks| SceneRequest { ticks, width: 320, height: 180, ..request() };
+    let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
+    let layers = ["left", "right"];
+    let mut service = StudioService::for_image_comparison();
+    let mut expose = |frame: i64| {
+        let moments: Vec<_> = (1..=5).map(|i| at((frame - 1) * FRAME_30 + i * FRAME_30 / 5)).collect();
+        let picture = service.render_exposure(&source, &moments, tier, &layers, &mut |_| Ok(())).unwrap()?;
+        Some(pixels(&service, &picture).remove(0))
+    };
+    // Devices without the native denoiser render the moments apart.
+    let Some(stopping) = expose(1) else { return };
+    let [held, later] = [2, 3].map(|frame| expose(frame).unwrap());
+    let mut alone = StudioService::for_image_comparison();
+    let sharp = alone.render_bottom_up_combined(&source, at(2 * FRAME_30), tier, &layers).unwrap();
+    let sharp = pixels(&alone, &sharp).remove(0);
+    let error = |a: &[u8]| {
+        a.iter().zip(&sharp).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum::<f64>() / a.len() as f64
+    };
+    assert!(error(&stopping) > 50., "the stop is blurred: {}", error(&stopping));
+    assert!(error(&held) < error(&stopping) / 20., "{} of {}", error(&held), error(&stopping));
+    assert!(held == later, "a hold shows one picture");
+}
+
 /// A scaler made ahead for motion, or for a size that never comes, draws the
 /// same pictures as one made when its first frame needs it.
 #[cfg(all(feature = "metalfx", target_os = "macos"))]

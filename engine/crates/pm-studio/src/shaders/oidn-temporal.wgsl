@@ -369,15 +369,17 @@ fn change_trust(@builtin(global_invocation_id) g: vec3u) {
 // How far out of focus a pixel is: 0 where it can show detail, 1 where it cannot.
 fn softness(i: u32) -> f32 { return smoothstep(1.0, 2.5, normals[i].w); }
 
+// The host swaps the history buffers for `blend` and `apply`: neighbours read
+// the reprojected history in hist_in while hist_out takes the blended one.
 @compute @workgroup_size(8, 8)
 fn blend(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= T.dims.x || g.y >= T.dims.y) { return; }
   let w = T.dims.x;
   let h = T.dims.y;
   let i = g.y * w + g.x;
-  let e = hist_out[i];
+  let e = hist_in[i];
   let bn = unpack2x16float(e.y);
-  if (bitcast<f32>(e.w) <= 0.0) { return; }
+  if (bitcast<f32>(e.w) <= 0.0) { hist_out[i] = e; return; }
   let soft = softness(i);
   if (bn.y <= 0.0 && soft <= 0.0) {
     // Nothing to lean on: this frame starts the history.
@@ -440,7 +442,7 @@ fn blend(@builtin(global_invocation_id) g: vec3u) {
         if (any(q < vec2i(0)) || q.x >= i32(w) || q.y >= i32(h)) { continue; }
         let j = u32(q.y) * w + u32(q.x);
         let a = softness(j) * exp(-f32(dx * dx + dy * dy) / 4.0);
-        let t = hist_out[j];
+        let t = hist_in[j];
         let tn = unpack2x16float(t.y);
         all += a;
         if (bitcast<f32>(t.w) <= 0.0 || tn.y <= 0.0) { continue; }
