@@ -19,7 +19,7 @@ type Release = typeof releases.$inferSelect;
 type ListingRow = Awaited<ReturnType<typeof listingQuery>>[number];
 /** A shelf of the Store's front page shows this many listings. */
 const SHELF = 12;
-/** The detail page lists this many releases, newest first. */
+/** The detail page lists at most this many releases, newest first. */
 const DETAIL_RELEASES = 200;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const bad = () => new ApiError({ error: 'bad_request' });
@@ -480,6 +480,11 @@ export const storeRoutes = new Hono<Env>()
       desc(releases.publishedAt),
       desc(releases.id),
     ).limit(DETAIL_RELEASES);
+    // The release on offer is always among them, also below that many withdrawn or too-new ones.
+    const offered = row.latest?.id;
+    if (offered && !releaseRows.some(({ id }) => id === offered)) {
+      releaseRows.splice(-1, 1, ...await db.select(releaseColumns).from(releases).where(eq(releases.id, offered)));
+    }
     const detail = toDetail(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo), releaseRows);
     if (owner) {
       const [main] = await db.select({ sha: refs.sha }).from(refs).where(and(eq(refs.repoId, row.repo.id), eq(refs.name, 'main')))

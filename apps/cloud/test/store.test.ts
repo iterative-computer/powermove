@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { eq } from 'drizzle-orm';
+import { eq, ne } from 'drizzle-orm';
 import { type ListingDto, Store } from '@powermove/registry/wire';
 import { createApp } from '../src/app';
 import { neonData } from '../src/db/client';
@@ -497,6 +497,12 @@ test('the detail page lists the newest 200 releases', () =>
     for (const headers of [{}, alice.headers]) {
       const detail = Store.Detail.Res.parse(await json(await app.request('/v1/store/x/alice/demo', { headers }, env)));
       expect([detail.releases.length, detail.releases[0]!.version, detail.releases.at(-1)!.version, detail.latest?.version]).toEqual([200, '2.0.203', '2.0.4', '2.0.203']);
+    }
+    // With all of those withdrawn, the first one is on offer again, and in the list.
+    await data.db.update(releases).set({ yankedAt: new Date() }).where(ne(releases.id, first.release.id));
+    for (const headers of [{}, alice.headers]) {
+      const detail = Store.Detail.Res.parse(await json(await app.request('/v1/store/x/alice/demo', { headers }, env)));
+      expect([detail.releases.length, detail.releases[0]!.version, detail.releases.at(-1)!.version, detail.latest?.version]).toEqual([200, '2.0.203', '1.0.0', '1.0.0']);
     }
   }));
 test('Store reads past the per-address pace are refused before they read anything', () =>
