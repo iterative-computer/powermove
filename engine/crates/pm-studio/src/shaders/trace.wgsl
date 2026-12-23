@@ -5022,6 +5022,7 @@ fn path_core(px: vec2f)->Sample {
     }
     let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() != 2u), split_leg);
     var hair_exits = 0u;
+    var clear_passes = 0u;
   for (var b = 0u; b <= leg_max + 2u + clear_bounces; b++) {
     path_depth = b;
     if (b > leg_max + clear_bounces && !primary) { break; }
@@ -5301,6 +5302,12 @@ fn path_core(px: vec2f)->Sample {
       if (!front && is_hair(m) && b > 0u && hair_exits < 8u) {
         b -= 1u;
         hair_exits += 1u;
+      } else if (view_blur < 0.1 && b >= leg_max && clear_passes < 64u) {
+        // The crown of a tree holds dozens of leaf cards in a row. A view
+        // through their empty parts must not run out of bounces and end in
+        // black before it meets something.
+        b -= 1u; // from 0 it wraps, and the loop's own step brings it back
+        clear_passes += 1u;
       }
       minimum = coverage_minimum(sf.p, h.t);
       ro = sf.p;
