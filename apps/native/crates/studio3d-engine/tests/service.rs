@@ -2928,14 +2928,14 @@ fn a_stop_within_the_shutter_does_not_hold_its_blur() {
     let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
     let layers = ["left", "right"];
     let mut service = StudioService::for_image_comparison();
-    let mut expose = |frame: i64| {
-        let moments: Vec<_> = (1..=5).map(|i| at((frame - 1) * FRAME_30 + i * FRAME_30 / 5)).collect();
+    let mut expose = |frame: i64, count: i64| {
+        let moments: Vec<_> = (1..=count).map(|i| at((frame - 1) * FRAME_30 + i * FRAME_30 / count)).collect();
         let picture = service.render_exposure(&source, &moments, tier, &layers, &mut |_| Ok(())).unwrap()?;
         Some(pixels(&service, &picture).remove(0))
     };
     // Devices without the native denoiser render the moments apart.
-    let Some(stopping) = expose(1) else { return };
-    let [held, later] = [2, 3].map(|frame| expose(frame).unwrap());
+    let Some(stopping) = expose(1, 5) else { return };
+    let [held, later] = [2, 3].map(|frame| expose(frame, 5).unwrap());
     let mut alone = StudioService::for_image_comparison();
     let sharp = alone.render_bottom_up_combined(&source, at(2 * FRAME_30), tier, &layers).unwrap();
     let sharp = pixels(&alone, &sharp).remove(0);
@@ -2945,6 +2945,8 @@ fn a_stop_within_the_shutter_does_not_hold_its_blur() {
     assert!(error(&stopping) > 50., "the stop is blurred: {}", error(&stopping));
     assert!(error(&held) < error(&stopping) / 20., "{} of {}", error(&held), error(&stopping));
     assert!(held == later, "a hold shows one picture");
+    // The most moments that an export takes, opaque and with alpha.
+    assert!([16, 20].into_iter().all(|count| expose(1, count).is_some()));
 }
 
 /// A scaler made ahead for motion, or for a size that never comes, draws the
