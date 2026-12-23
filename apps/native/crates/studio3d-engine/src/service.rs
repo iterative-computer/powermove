@@ -1620,7 +1620,8 @@ impl StudioService {
             configure_native(r, &q, q.caustics && !(preview_final && heavy), sequence_export, salt);
             // Consecutive video frames reuse the previous frame's denoised
             // result where the same surface is visible, within its noise.
-            let follows = self.previous.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, &request));
+            let follows = self.previous.as_ref()
+                .is_some_and(|(prev, _)| next_video_frame(prev, &request) && source.same_shot(prev, &request));
             r.export_temporal = sequence_export
                 && !adaptive_still
                 && std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
