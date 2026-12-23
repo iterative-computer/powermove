@@ -14,7 +14,10 @@ use pm_scene3d::navigation::{
     orbit, orbit_by, pan, side_view, sub, zoom_step,
 };
 use pm_scene3d::schema::Role;
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 #[path = "gizmo_focus.rs"]
 mod focus;
@@ -219,7 +222,7 @@ pub struct State {
     pub tool: Tool,
     /// Looking through Free View rather than the shot (UI state `studioLook`).
     pub free_look: bool,
-    /// A look this viewer chose and wrote, until a publication carries it:
+    /// A look this viewer chose, until its write is over ([`Self::settled`]):
     /// an older publication must not snap the view back meanwhile.
     pub look_pending: Option<bool>,
     pub free: Option<View>,
@@ -240,6 +243,7 @@ pub struct State {
     /// Fly navigation in progress (Shift+`).
     fly: Option<FlyRun>,
     ui_write: RefCell<Option<async_channel::Receiver<()>>>,
+    ui_writes: Cell<u64>,
     /// Navigating in camera view: the move previews here and is stored on
     /// the shot camera, as one undo step, when the gesture ends.
     cam_nav: Option<CamNav>,
@@ -338,6 +342,12 @@ fn ring(pivot: Vec3, basis: &[Vec3; 3], axis: usize, r: f64, n: usize) -> Vec<Ve
 impl State {
     pub fn active(&self) -> bool {
         self.scene.is_some()
+    }
+    /// The choices written so far, once every write is over: what is
+    /// published now is then no older than the last of them.
+    pub(super) fn settled(&self) -> Option<u64> {
+        let over = self.ui_write.borrow().as_ref().is_none_or(|write| write.is_closed());
+        over.then(|| self.ui_writes.get())
     }
     pub fn busy(&self) -> bool {
         self.nav.is_some()
@@ -470,60 +480,80 @@ impl GizmoSurface {
         // A quick confirm or cancel must be published after entering Fly.
         let (finished, pending) = async_channel::bounded(1);
         let previous = self.studio.ui_write.replace(Some(pending));
+        self.studio.ui_writes.set(self.studio.ui_writes.get() + 1);
         cx.background_executor()
             .spawn(async move {
                 let _finished = finished;
                 if let Some(previous) = previous {
                     let _ = previous.recv().await;
                 }
-                let Some(p) = kernel.published(&project) else {
-                    return;
-                };
-                let state = kernel.state();
-                let mut ui = state.ui.get(&project).unwrap_or(&p.ui_state).clone();
-                let Some(viewer) = ui.viewer.as_object_mut() else {
-                    return;
-                };
-                let mut changed = false;
-                for (key, value) in fields {
-                    if viewer.get(key).and_then(pm_model::Value::as_str) != Some(value) {
-                        viewer.insert(key, value.into());
-                        changed = true;
-                    }
-                    // Remember 2D/3D separately for each composition.
-                    if key == "studioLook" {
-                        let comp = p.snapshot.render_comp();
-                        let mut by_comp = viewer
-                            .get("studioLookByComp")
-                            .and_then(pm_model::Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        if by_comp.get(comp.as_str()).and_then(pm_model::Value::as_str)
-                            != Some(value)
-                        {
-                            by_comp.insert(comp.as_str(), value.into());
-                            viewer.insert("studioLookByComp", pm_model::Value::Object(by_comp));
+                // Another write of the project's view may land in between.
+                for _ in 0..8 {
+                    let Some(p) = kernel.published(&project) else {
+                        return;
+                    };
+                    let state = kernel.state();
+                    let mut ui = state.ui.get(&project).unwrap_or(&p.ui_state).clone();
+                    let Some(viewer) = ui.viewer.as_object_mut() else {
+                        return;
+                    };
+                    let mut changed = false;
+                    for (key, value) in fields {
+                        if viewer.get(key).and_then(pm_model::Value::as_str) != Some(value) {
+                            viewer.insert(key, value.into());
                             changed = true;
                         }
+                        // Remember 2D/3D separately for each composition.
+                        if key == "studioLook" {
+                            let comp = p.snapshot.render_comp();
+                            let mut by_comp = viewer
+                                .get("studioLookByComp")
+                                .and_then(pm_model::Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            if by_comp.get(comp.as_str()).and_then(pm_model::Value::as_str)
+                                != Some(value)
+                            {
+                                by_comp.insert(comp.as_str(), value.into());
+                                viewer.insert("studioLookByComp", pm_model::Value::Object(by_comp));
+                                changed = true;
+                            }
+                        }
                     }
-                }
-                if changed {
-                    let _ = kernel
+                    if !changed {
+                        return;
+                    }
+                    let written = kernel
                         .state_transaction(pm_kernel::state::StateTransaction {
                             expected_revision: Some(state.revision),
                             ops: vec![pm_kernel::state::StateOp::UiDocument {
-                                project,
+                                project: project.clone(),
                                 document: p.snapshot.doc_id,
                                 next: ui,
                             }],
                         })
                         .await;
+                    if !matches!(
+                        written,
+                        Some(Err(pm_kernel::KernelFailure::Storage(m)))
+                            if m == pm_kernel::state::STATE_CHANGED
+                    ) {
+                        return;
+                    }
                 }
             })
             .detach();
     }
     /// Switch to Free View, starting from the shot.
     fn studio_go_free(&mut self, cx: &mut Context<Self>) {
+        if self.host.playing(cx) && self.studio.free.is_none() && !self.studio.free_look {
+            // The scene at hand is of where playback began. The shot is read
+            // where it is now, and the view opens on that.
+            self.studio.look_pending = Some(true);
+            self.studio_ui("studioLook", "free", cx);
+            self.refresh(cx);
+            return;
+        }
         if !self.studio.free_look {
             self.studio.free_look = true;
             self.studio.look_pending = Some(true);
@@ -552,7 +582,7 @@ impl GizmoSurface {
         // or the scene's editor view (Blender's camera view toggle).
         let value = match (group, value) {
             ("look", "toggle") if !self.studio.active() => return,
-            ("look", "toggle") if self.studio.free_look => "camera",
+            ("look", "toggle") if self.studio.look_pending.unwrap_or(self.studio.free_look) => "camera",
             ("look", "toggle") => "free",
             _ => value,
         };
@@ -580,7 +610,10 @@ impl GizmoSurface {
                 self.draw(cx);
                 return;
             }
-            if key == "studioLook" && *v == "camera" && self.studio.free_look {
+            if key == "studioLook"
+                && *v == "camera"
+                && self.studio.look_pending.unwrap_or(self.studio.free_look)
+            {
                 // View camera: back to the shot at once, not when the write lands.
                 self.studio.camera_commit_return = None;
                 self.studio.free_look = false;
@@ -613,6 +646,23 @@ impl GizmoSurface {
             MARKER + 6.,
         )?;
         Some((m, item.target.and_then(|t| eye.project(t)).map(|p| p.0)))
+    }
+    /// Every choice of view is written (tests).
+    #[cfg(test)]
+    pub(crate) fn studio_settled(&self) -> bool {
+        self.studio.settled().is_some()
+    }
+    /// Keeps choices of view from being written until this is dropped (tests).
+    #[cfg(test)]
+    pub(crate) fn studio_hold_writes(&self) -> async_channel::Sender<()> {
+        let (hold, held) = async_channel::bounded(1);
+        self.studio.ui_write.replace(Some(held));
+        hold
+    }
+    /// The project is being read (tests).
+    #[cfg(test)]
+    pub(crate) fn rereading(&self) -> bool {
+        self.reread.in_flight()
     }
     /// The editor view's pose while looking around (tests).
     #[cfg(test)]

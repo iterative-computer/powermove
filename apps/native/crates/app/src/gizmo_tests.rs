@@ -26,6 +26,9 @@ struct Recorder {
     canvas_focuses: Cell<usize>,
     surface_pick: Cell<Option<SurfacePick>>,
     studio_view: Cell<Option<pm_engine_service::studio::FreeView>>,
+    /// Every look handed to the viewer: `true` for the editor view.
+    studio_looks: RefCell<Vec<bool>>,
+    playing: Cell<bool>,
     lines: RefCell<Vec<OverlayLine>>,
     /// The marks sent with them (handles, knob, anchor rings, keyline).
     marks: RefCell<Vec<crate::gizmo_layer::Mark>>,
@@ -172,7 +175,7 @@ impl Host for Recording {
         self.0.time.get().unwrap_or(0.5)
     }
     fn playing(&self, _: &App) -> bool {
-        false
+        self.0.playing.get()
     }
     fn frame(&self, bounds: Bounds<Pixels>, cx: &App) -> Option<ViewFrame> {
         if let Some(lease) = self.0.lease.borrow().as_ref() {
@@ -273,6 +276,7 @@ impl Host for Recording {
     }
     fn studio_view(&self, view: Option<pm_engine_service::studio::FreeView>, cx: &mut App) {
         self.0.studio_view.set(view);
+        self.0.studio_looks.borrow_mut().push(view.is_some());
         if let Some(owner) = self.0.lease.borrow().as_ref() {
             owner.read(cx);
         }
@@ -3818,6 +3822,170 @@ fn studio_view_commands_run_after_the_controller_update(cx: &mut TestAppContext)
     assert!(s.surface.read_with(&s.vcx, |g, _| g.studio_free()));
     assert!(!capture.get());
     assert_eq!(s.recorder.canvas_focuses.get(), 1);
+}
+
+/// Camera / Viewport from the viewer bar: it only writes the setting.
+fn bar_look(s: &Stage, look: &str) {
+    let p = s.rig.kernel.published(PROJECT).unwrap();
+    let mut next = s.rig.kernel.state().ui.get(PROJECT).unwrap_or(&p.ui_state).clone();
+    next.viewer.as_object_mut().unwrap().insert("studioLook", look.into());
+    s.rig
+        .kernel
+        .state_transaction(pm_kernel::state::StateTransaction {
+            expected_revision: None,
+            ops: vec![pm_kernel::state::StateOp::Ui { project: PROJECT.into(), next }],
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+}
+fn published_look(s: &Stage) -> Option<String> {
+    let p = s.rig.kernel.published(PROJECT).unwrap();
+    p.ui_state.viewer.get("studioLook").and_then(pm_model::Value::as_str).map(str::to_owned)
+}
+
+#[gpui::test]
+fn the_bar_switches_camera_and_viewport_while_playing(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    refresh_3d(&mut s, cx);
+    s.recorder.playing.set(true);
+    refresh_3d(&mut s, cx);
+    s.recorder.studio_looks.borrow_mut().clear();
+    for (look, free) in [("free", true), ("camera", false), ("free", true), ("camera", false)] {
+        bar_look(&s, look);
+        refresh_3d(&mut s, cx);
+        assert_eq!(s.recorder.studio_view.get().is_some(), free, "the picture follows {look}");
+        assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.studio_free()), free);
+        assert!(s.recorder.lines.borrow().is_empty(), "no handles over a playing picture");
+    }
+    assert_eq!(*s.recorder.studio_looks.borrow(), [true, false, true, false]);
+}
+
+#[gpui::test]
+fn the_menu_opens_the_viewport_on_the_playing_frame_without_handles(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    // The camera travels from x 0 to x 3 in the first two seconds.
+    for (time, x) in [(0., 0.), (2., 3.)] {
+        let args = serde_json::json!({"operation":"set_camera","target":"cam","patch":{"p":{"x":x}}});
+        let ack = s
+            .rig
+            .kernel
+            .call(
+                PROJECT,
+                Request::new(
+                    Caller::native(),
+                    Call::Transact {
+                        label: None,
+                        expected_revision: None,
+                        body: pm_kernel::WriteBody::Commands(vec![
+                            pm_kernel::Scene3dCommand::Apply {
+                                comp: None,
+                                args: pm_scene3d::to_model(&args),
+                                selection: vec![],
+                                time,
+                                autokey: true,
+                            }
+                            .into(),
+                        ]),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+    }
+    select_ids(&mut s, cx, &["box"]);
+    s.recorder.time.set(Some(0.));
+    refresh_3d(&mut s, cx);
+    s.recorder.playing.set(true);
+    refresh_3d(&mut s, cx);
+    s.recorder.marks.borrow_mut().clear();
+    s.recorder.time.set(Some(2.));
+    for free in [true, false, true] {
+        s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("look", "toggle", cx));
+        refresh_3d(&mut s, cx);
+        let recorder = s.recorder.clone();
+        settle(cx, move |_| recorder.studio_view.get().is_some() == free);
+        if let Some(view) = s.recorder.studio_view.get() {
+            assert!((view.eye[0] - 3.).abs() < 0.01, "opened where the shot was: {:?}", view.eye);
+        }
+        assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.studio_free()), free);
+        assert!(s.recorder.marks.borrow().is_empty(), "no handles over a playing picture");
+    }
+}
+
+/// Quick clicks: the write of an earlier one lands after a later click.
+#[gpui::test]
+fn quick_switches_never_flip_the_view_back(cx: &mut TestAppContext) {
+    for playing in [false, true] {
+        let mut s = studio_stage(cx);
+        refresh_3d(&mut s, cx);
+        // The editor view is known, so each switch shows at once.
+        s.surface.update(&mut s.vcx, |g, cx| {
+            g.studio_setting("look", "free", cx);
+            g.studio_setting("look", "camera", cx);
+        });
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| g.studio_settled()));
+        refresh_3d(&mut s, cx);
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| !g.rereading()));
+        s.recorder.playing.set(playing);
+        s.recorder.studio_looks.borrow_mut().clear();
+        // Viewport, then Camera, before the first is written. The viewer reads
+        // the project before either lands, and again as the first does.
+        let (first, second) = s.surface.update(&mut s.vcx, |g, cx| {
+            let first = g.studio_hold_writes();
+            g.studio_setting("look", "free", cx);
+            let second = g.studio_hold_writes();
+            g.studio_setting("look", "camera", cx);
+            g.refresh(cx);
+            (first, second)
+        });
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| !g.rereading()));
+        assert_ne!(published_look(&s).as_deref(), Some("free"));
+        drop(first);
+        let kernel = s.rig.kernel.clone();
+        settle(cx, move |_| {
+            let p = kernel.published(PROJECT).unwrap();
+            p.ui_state.viewer.get("studioLook").and_then(pm_model::Value::as_str) == Some("free")
+        });
+        s.surface.update(&mut s.vcx, |g, cx| g.refresh(cx));
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| !g.rereading()));
+        assert_eq!(*s.recorder.studio_looks.borrow(), [true, false], "playing: {playing}");
+        drop(second);
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| g.studio_settled()));
+        refresh_3d(&mut s, cx);
+        s.recorder.studio_looks.borrow_mut().clear();
+        let mut chosen = vec![];
+        for i in 0..9 {
+            let free = i % 2 == 0;
+            chosen.push(free);
+            s.surface.update(&mut s.vcx, |g, cx| {
+                g.studio_setting("look", "toggle", cx);
+                g.refresh(cx);
+            });
+            // Other parts of the app write to the project's view meanwhile.
+            s.rig.kernel.state_transaction(pm_kernel::state::StateTransaction {
+                expected_revision: None,
+                ops: vec![pm_kernel::state::StateOp::Setting {
+                    key: "studioExtensions".into(),
+                    value: Some(pm_model::Value::Array(vec![pm_model::Value::from(i as f64)])),
+                }],
+            });
+            cx.run_until_parked();
+        }
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| g.studio_settled()));
+        refresh_3d(&mut s, cx);
+        assert_eq!(*s.recorder.studio_looks.borrow(), chosen, "playing: {playing}");
+        assert_eq!(published_look(&s).as_deref(), Some("free"));
+        assert!(s.surface.read_with(&s.vcx, |g, _| g.studio_free()));
+    }
 }
 
 #[gpui::test]

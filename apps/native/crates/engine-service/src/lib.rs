@@ -723,6 +723,9 @@ struct View {
     studio_preview: studio::Preview,
     studio_view: studio::ViewCamera,
     camera_rest_at: Option<f64>,
+    /// The camera at `camera_rest_at` is a view just opened on the shot, not
+    /// one on the move.
+    view_opened: bool,
     focus_group: Option<String>,
     point_edit_layer: Option<String>,
     /// Auto draws dragged frames of a slow project reduced (an editor's
@@ -1398,6 +1401,11 @@ impl Viewer {
                 }
                 v.camera_rest_at =
                     interactive.then(|| trace::now() + policy::CAMERA_SETTLE_IDLE_SECONDS);
+                v.view_opened = interactive
+                    && matches!(
+                        v.studio_view,
+                        studio::ViewCamera::Active | studio::ViewCamera::Layer { .. },
+                    );
                 v.studio_view = camera;
                 v.stamp.sequence += 1;
                 if interactive {
@@ -2370,6 +2378,7 @@ impl EngineService {
                 studio_preview: studio::Preview::debug_default().map_err(anyhow::Error::msg)?,
                 studio_view: studio::ViewCamera::Active,
                 camera_rest_at: None,
+                view_opened: false,
                 focus_group: None,
                 point_edit_layer: None,
                 adapt_drags: false,
@@ -4765,6 +4774,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     });
                 }
             }
+            // A view opened while playing goes on as playback draws it. As a
+            // move, its first half second would be drawn another way.
+            if std::mem::take(&mut v.view_opened) && playing {
+                v.camera_rest_at = None;
+            }
             if v.camera_rest_at.is_some_and(|at| now >= at) {
                 v.camera_rest_at = None;
                 // The camera has already been idle for the settle interval.
@@ -6909,6 +6923,38 @@ mod worker_tests {
         }
         v.studio_view(None).unwrap();
         assert!(shown(&v).frame.unwrap().scale >= 1.);
+        v.retire();
+    }
+
+    /// Camera / Viewport while playing: the picture goes on, drawn as playback
+    /// is, and only a view being moved counts as a camera on the move.
+    #[test]
+    fn a_view_opened_while_playing_is_drawn_as_playback() {
+        let service = EngineService::start(pm_gpu::Gpu::new("view-while-playing").unwrap()).unwrap();
+        let v = shapes_viewer(&service, None);
+        v.studio_preview(studio::Preview::Refine).unwrap();
+        v.command(TransportCommand::Play { rate: pm_protocol::common::PlaybackRate::NORMAL }).unwrap();
+        wait_for(&v, "playback", |s| {
+            s.frame.as_ref().is_some_and(|f| f.gpu_ok && f.moment == Moment::Playing)
+        });
+        let mut camera =
+            studio::FreeView { ortho: false, roll: 0., eye: [0., 0., 5.], target: [0.; 3], zoom: 1. };
+        let tier = |v: &Viewer| {
+            service.shared.state.lock().unwrap().views[&v.id].look(false, true, false).studio_preview
+        };
+        for view in [Some(camera), None, Some(camera)] {
+            v.studio_view_at(view, trace::now()).unwrap();
+            let stamp = v.stamp();
+            wait_for(&v, "a playing frame of the new view", |s| {
+                s.frame.as_ref().is_some_and(|f| {
+                    f.gpu_ok && Some(f.stamp) == stamp && f.moment == Moment::Playing
+                })
+            });
+            assert_eq!(tier(&v), studio::Preview::Playback);
+        }
+        camera.eye[0] = 1.;
+        v.studio_view_at(Some(camera), trace::now()).unwrap();
+        assert_eq!(tier(&v), studio::Preview::Live, "a view being moved answers at once");
         v.retire();
     }
 
