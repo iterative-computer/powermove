@@ -320,3 +320,16 @@ fn printers_get_closed_named_coloured_parts() {
     let word = |i: usize| u32::from_le_bytes(file[i..i + 4].try_into().unwrap()) as usize;
     assert_eq!((&file[at..at + 4], word(at + 12) + word(at + 16)), (&b"PK\x05\x06"[..], at));
 }
+
+#[test]
+fn placements_do_not_leak_into_each_other() {
+    let reach = |src: &str| {
+        let s = scene(src);
+        let b = s.world_bounds().extent();
+        (s.parts.len(), [b.x, b.y, b.z].map(|v| (v * 1000.0).round() / 1000.0))
+    };
+    assert_eq!(reach("B(1)grid(1,2,3,3)rep(4,1.5)"), (8, [5.5, 1.0, 4.0]));
+    assert_eq!(reach("B(1)grid(1,1,3,3)"), (1, [1.0; 3]));
+    assert_eq!(reach("B(1)grid(40,1,2,2)"), (40, [79.0, 1.0, 1.0]));
+    assert_eq!(reach("B(1)rep(2,3,3,3)scale(2)"), reach("B(1)scale(2)rep(2,3,3,3)"));
+}

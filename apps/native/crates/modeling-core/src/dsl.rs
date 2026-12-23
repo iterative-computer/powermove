@@ -686,6 +686,8 @@ impl<'a> Eval<'a> {
             }
             if self.peek() == Tok::Comma { self.bump(); }
         }
+        // Nothing of an earlier list may show through.
+        out[n..].fill(0.0);
         self.expect(Tok::RParen)?;
         Ok(n)
     }
@@ -1827,7 +1829,7 @@ impl<'a> Eval<'a> {
                         self.bump();
                         self.expect(Tok::LParen)?;
                         self.parse_nums_rparen(&mut a)?;
-                        m.grid = Some(((fround(a[0]) as usize).clamp(2, 32), (fround(a[1]) as usize).clamp(1, 64), a[2], a[3]));
+                        m.grid = Some(((fround(a[0]) as usize).clamp(1, 512), (fround(a[1]) as usize).clamp(1, 512), a[2], a[3]));
                     }
                     _ => break,
                 },
