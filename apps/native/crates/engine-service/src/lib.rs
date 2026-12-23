@@ -5671,7 +5671,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         }
                         #[cfg(test)]
                         {
-                            s.before_completed = shared.before_completed.lock().unwrap().take();
+                            let mut held = shared.before_completed.lock().unwrap();
+                            s.before_completed = held.take();
                             if shared
                                 .invalidate_next_submission
                                 .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -7794,13 +7795,29 @@ mod worker_tests {
         std::sync::mpsc::Receiver<metal::MTLCommandBufferStatus>,
         std::sync::mpsc::Sender<()>,
     ) {
+        hold_next(service, false)
+    }
+
+    /// The next frame's completion waits, and fails when `invalid`: both of the
+    /// same frame, also when one is drawn just now.
+    fn hold_next(
+        service: &EngineService,
+        invalid: bool,
+    ) -> (
+        std::sync::mpsc::Receiver<metal::MTLCommandBufferStatus>,
+        std::sync::mpsc::Sender<()>,
+    ) {
         let (entered, hold) = std::sync::mpsc::channel();
         let (resume, release) = std::sync::mpsc::channel();
         let release = Mutex::new(release);
-        *service.shared.before_completed.lock().unwrap() = Some(Arc::new(move |status| {
+        let mut next = service.shared.before_completed.lock().unwrap();
+        *next = Some(Arc::new(move |status| {
             let _ = entered.send(status);
             let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
         }));
+        let failing = &service.shared.invalidate_next_submission;
+        failing.store(invalid, std::sync::atomic::Ordering::Relaxed);
+        drop(next);
         (hold, resume)
     }
 
@@ -7898,11 +7915,7 @@ mod worker_tests {
         let service = EngineService::start(pm_gpu::Gpu::new("failed-flight").unwrap()).unwrap();
         let v = shapes_viewer(&service, None);
         wait_for_pose(&v, seconds(0.));
-        let (hold, resume) = hold_next_completion(&service);
-        service
-            .shared
-            .invalidate_next_submission
-            .store(true, Ordering::Relaxed);
+        let (hold, resume) = hold_next(&service, true);
         v.scrub(seconds(0.2)).unwrap();
         assert_eq!(
             hold.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -9030,8 +9043,8 @@ mod worker_tests {
             .unwrap()
             .iter()
             .rev()
-            .find(|(exact, m, _)| !exact && *m == Moment::Paused)
-            .and_then(|(_, _, paths)| paths.paths.get("large-clip").cloned());
+            .filter(|(exact, m, _)| !exact && *m == Moment::Paused)
+            .find_map(|(_, _, paths)| paths.paths.get("large-clip").cloned());
         assert_eq!(last, Some(optimized));
         v.retire();
     }

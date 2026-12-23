@@ -1527,11 +1527,17 @@ impl Engine {
                     }
                 }
             }
-            if request != u64::MAX || crate::memory::pressure() == crate::memory::Pressure::Critical
-            {
-                // The settled picture being drawn gives way (it is asked
-                // again once its viewer rests), and the settler lets go of
-                // what it keeps.
+            // Another engine that starts or ends only moves the grant, and the
+            // settler's budget above follows it.
+            let short = match pressure {
+                crate::memory::Pressure::Normal => request == 0,
+                crate::memory::Pressure::Warning => request != u64::MAX,
+                crate::memory::Pressure::Critical => true,
+            };
+            if short {
+                // Memory is short: the settled picture being drawn gives way
+                // (it is asked again once its viewer rests), and the settler
+                // lets go of what it keeps.
                 if let Some(settler) = &self.settler {
                     settler.release();
                 }
@@ -4121,12 +4127,23 @@ mod lifetime_tests {
         };
         assert!(engine.settle_now(&scene, spec, || false).unwrap());
         let held = |engine: &Engine| engine.settler_held().unwrap();
+        // The grant moves with the engines that share it: no picture being
+        // drawn gives way for that.
+        engine.memory_client = crate::memory::Registration::alone(256 << 20);
+        engine
+            .memory_request
+            .store(256 << 20, std::sync::atomic::Ordering::Release);
+        engine.govern_memory();
+        if engine.budgeted_pressure == crate::memory::Pressure::Normal {
+            assert!(!engine.settler.as_ref().unwrap().gives_way());
+        }
         // The grant as governed now: an eighth of what the output surfaces
         // leave goes to the settler, whose next turn takes it.
         engine
             .memory_request
-            .store(1, std::sync::atomic::Ordering::Release);
+            .store(0, std::sync::atomic::Ordering::Release);
         engine.govern_memory();
+        assert!(engine.settler.as_ref().unwrap().gives_way());
         let share = engine.memory_client.grant();
         let surfaces = engine.memory_usage().surface_bytes;
         let expected = split_for_settling(share.saturating_sub(surfaces)).1;
@@ -5159,8 +5176,9 @@ mod playback_pool_tests {
             None,
         )
         .unwrap();
+        let grant = 256 << 20;
+        engine.memory_client = crate::memory::Registration::alone(grant);
         let size = Size::new(1612, 850);
-        let grant = engine.memory_client.grant();
         let held: Vec<_> = (0..6)
             .map(|_| engine.cache_surface(size).unwrap())
             .collect();
@@ -5278,6 +5296,7 @@ mod playback_pool_tests {
     fn in_flight_stand_ins_share_the_output_cache_allowance() {
         let mut engine =
             Engine::without_definitions(Gpu::new("playback-output-pool").unwrap(), None).unwrap();
+        engine.memory_client = crate::memory::Registration::alone(256 << 20);
         let size = Size::new(1920, 1080);
         let bytes = u64::from(size.width) * u64::from(size.height) * 8;
         let capacity =
