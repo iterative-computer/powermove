@@ -156,7 +156,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.export_job_row` | Two-line export job row height | 44 | 44 | 44 | 44 |
 | `metrics.export_preview` | Export progress sheet's picture of the frame last encoded | 315 | 315 | 315 | 315 |
 | `metrics.fader_knob` | Mixer fader knob height | 14 | 14 | 14 | 14 |
-| `metrics.field` | Value well height inside a row | 22 | 22 | 22 | 22 |
+| `metrics.field` | Value well height inside a row | 24 | 24 | 24 | 24 |
 | `metrics.field_menu_height` | Field menu maximum height | 280 | 280 | 280 | 280 |
 | `metrics.field_menu_width` | Field menu width | 300 | 300 | 300 | 300 |
 | `metrics.form_row` | Minimum Settings row height | 40 | 40 | 40 | 40 |
@@ -177,10 +177,11 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.hit` | Minimum pointer target | 24 | 24 | 24 | 24 |
 | `metrics.inner_radius` | Control nested in a control (segment in a track) | 6 | 6 | 6 | 6 |
 | `metrics.inset` | Content inset inside a panel | 12 | 12 | 12 | 12 |
+| `metrics.inspector_row` | Inspector row height | 32 | 32 | 32 | 32 |
 | `metrics.keyboard_step` | Splitter arrow-key step | 10 | 10 | 10 | 10 |
 | `metrics.keyframe` | Keyframe diamond size | 9 | 9 | 9 | 9 |
 | `metrics.kind_badge` | Layer-kind badge square in the timeline and Project list | 18 | 18 | 18 | 18 |
-| `metrics.label_column` | Most an inspector row's label takes before its value | 120 | 120 | 120 | 120 |
+| `metrics.label_column` | Most an inspector row's label takes before its value | 126 | 126 | 126 | 126 |
 | `metrics.layer_column` | Timeline layer list column width | 320 | 320 | 320 | 320 |
 | `metrics.list_gap` | Space between adjacent hoverable or selectable list rows: highlights never touch | 2 | 2 | 2 | 2 |
 | `metrics.mark_bracket` | Width of In and Out brackets on rulers and scrubbers | 6 | 6 | 6 | 6 |
@@ -275,6 +276,8 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.tree_indent` | Indent per outline level | 16 | 16 | 16 | 16 |
 | `metrics.value_column` | Least width of an inspector row's value column | 128 | 128 | 128 | 128 |
 | `metrics.value_column_most` | Most width of a capped inspector row's value column (Effect Controls) | 240 | 240 | 240 | 240 |
+| `metrics.value_pair` | Least joined pair of axes | 164 | 164 | 164 | 164 |
+| `metrics.value_well` | Least marked value well | 84 | 84 | 84 | 84 |
 | `metrics.viewer_3d_collapse` | Viewer width below which the 3D toolbar becomes one pull-down | 560 | 560 | 560 | 560 |
 | `metrics.viewer_3d_labels` | Minimum viewer width for labels in the 3D toolbar | 860 | 860 | 860 | 860 |
 | `metrics.viewer_ruler` | The viewer's ruler bands | 16 | 16 | 16 | 16 |

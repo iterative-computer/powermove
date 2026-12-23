@@ -71,18 +71,16 @@ test("Point Position's one trailing diamond drives the Path key action", async (
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
-    expect(read(p.commits).lines.slice(-7)).toEqual([
+    expect(read(p.commits).lines.slice(-5)).toEqual([
       'DisclosureTriangle "2 points selected" open',
       'Group "Position"',
-      '"X"',
-      'NumberInput "Position X" = "22 pixels"',
-      '"Y"',
-      'NumberInput "Position Y" = "40 pixels"',
+      'NumberInput "Position X" = "22"',
+      'NumberInput "Position Y" = "40"',
       'Button "Keyframe, Position" = "not animated"',
     ]);
     const mark = p.node("key:vector-point.position");
     const slot = p.result.nodes[String(mark.parent)];
-    expect(slot?.props["data-pm-slot"]).toBe("trailing");
+    expect(slot?.props["data-pm-slot"]).toBe("cell");
     expect(mark.props.metadata).toEqual({ symbol: "diamond" });
     expect(p.node("value:vector-point.position:X").props.mixed).toBe(true);
     await p.drive(mark.id, "click");

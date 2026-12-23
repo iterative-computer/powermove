@@ -94,11 +94,27 @@ export function InspectorRow(
       display: "flex",
       flexDirection: "row",
       alignItems: "center",
-      height: token("metrics.row"),
+      height: token("metrics.inspector_row"),
       paddingLeft: token("metrics.inset"),
       paddingRight: token("metrics.inset"),
     },
   );
+}
+/** One property's well. What it is edited with stands in it side by side:
+ * its axes (parted by a cut), its menu, its marks. None draws its own well.
+ * `plain`: a check or a track of segments, which needs none, with its marks
+ * where a well's would stand. */
+export function Cell({ plain, ...props }: SurfaceProps & { plain?: boolean }) {
+  return h("div", {
+    ...props,
+    "data-pm-slot": "cell",
+    ...(plain ? { metadata: { ...props.metadata, plain } } : {}),
+    style: { flexGrow: 1, ...props.style },
+  });
+}
+/** The cut between a cell's axes. */
+export function CellDivide(_: { key?: string }) {
+  return h("div", { "data-pm-slot": "divide", role: "presentation" });
 }
 function field(
   kind: string,
@@ -123,10 +139,14 @@ export interface NumberFieldProps extends Bound<number> {
   speed?: number;
   precision?: number;
   unit?: string;
+  /** What the value is, in the well's leading square: an axis letter or a
+   * glyph. Dragging it scrubs the value. */
+  prefix?: { text: string } | { symbol: string };
 }
-export function NumberField(props: NumberFieldProps) {
+export function NumberField({ prefix, ...props }: NumberFieldProps) {
   return field("number-field", "number", "input", {
     ...props,
+    ...(prefix ? { metadata: { ...props.metadata, prefix } } : {}),
     style: {
       fontVariantNumeric: "tabular-nums",
       textAlign: "left",
@@ -376,6 +396,10 @@ export function DisclosureGroup(
     onChange: (open: boolean) => void;
     /** Keep the chevron visible while expanded. */
     alwaysShowChevron?: boolean;
+    /** The heading's own height and ink. */
+    headingStyle?: Style;
+    /** Parted from what is above by a hairline across the panel, not a gap. */
+    ruled?: boolean;
     /** The section's own action, at the trailing edge of its heading row
      * (Refresh Fonts, Add Mask). */
     accessory?: ComponentChildren;
@@ -391,6 +415,8 @@ export function DisclosureGroup(
     accessory,
     leading,
     alwaysShowChevron,
+    headingStyle,
+    ruled,
     ...rest
   } = props;
   const id = useId();
@@ -404,8 +430,16 @@ export function DisclosureGroup(
       disabled: props.disabled,
       "aria-expanded": open,
       "aria-controls": id,
-      ...(alwaysShowChevron
-        ? { metadata: kitMetadata({}, { alwaysShowChevron }) }
+      ...(alwaysShowChevron || ruled
+        ? {
+            metadata: kitMetadata(
+              {},
+              {
+                ...(alwaysShowChevron ? { alwaysShowChevron } : {}),
+                ...(ruled ? { still: true } : {}),
+              },
+            ),
+          }
         : {}),
       onClick: () => {
         if (!props.disabled) onChange(!open);
@@ -422,10 +456,12 @@ export function DisclosureGroup(
       ...(accessory || leading ? { flexGrow: 1 } : {}),
       // The title follows what leads it by a gap, not a second inset.
       ...(leading ? { paddingLeft: token("metrics.gap") } : {}),
+      ...headingStyle,
     },
   );
   return kit("disclosure-group", "div", {
     ...rest,
+    ...(ruled ? { metadata: kitMetadata(props, { ruled }) } : {}),
     role: "group",
     children: [
       accessory || leading

@@ -23,13 +23,19 @@ export interface PanelProps {
   /** Properties shares the stack without the standalone panel chrome. */
   embedded?: boolean;
   controller: EffectsController;
-  /** Must be resolved from pm-design Tokens.metrics.row by the native worker. */
+  /** Must be resolved from pm-design Tokens.metrics.inspector_row by the native worker. */
   rowHeight: number;
   increaseContrast?: boolean;
   reduceMotion?: boolean;
   /** Native focus ownership, never inferred from a pointer-generated focus event. */
   keyboardFocus?: boolean;
 }
+/** How a row sets its label and value: Effect Controls keeps them together
+ * on a wide panel; in Properties wells end where every other well ends. */
+const rowColumns = (embedded?: boolean) => ({
+  valueColumn: "panel",
+  ...(embedded ? {} : { valueMostToken: "metrics.value_column_most" }),
+});
 interface Drag {
   id?: string;
   definition?: string;
@@ -272,16 +278,16 @@ export function EffectControls(props: PanelProps) {
           attr={{ symbol: "wand.and.rays" }}
           action={null}
         />
-      ) : p.count === 0 ? (
+      ) : p.count === 0 && props.embedded && !drag ? null : p.count === 0 ? (
         <div
           id={`${PANEL_ID}:empty`}
           style={{
             display: "flex",
             alignItems: "center",
-            minHeight: t("metrics.row"),
+            minHeight: t("metrics.inspector_row"),
             paddingLeft: t("metrics.inset"),
             paddingRight: t("metrics.inset"),
-            color: t("colors.secondary"),
+            color: t("colors.muted"),
             fontSize: t("typography.body"),
             ...(drag ? { background: t("colors.selected_fill") } : {}),
           }}
@@ -332,7 +338,7 @@ export function EffectControls(props: PanelProps) {
               range={p.range}
               itemSize={props.rowHeight}
               metadata={{
-                tokenSource: "metrics.row",
+                tokenSource: "metrics.inspector_row",
                 overscanViewports: 1,
                 anchor: p.rows[0]?.id ?? null,
               }}
@@ -374,11 +380,19 @@ export function EffectControls(props: PanelProps) {
                     <div
                       key={row.id}
                       role="presentation"
-                      style={{ height: t("metrics.row"), flexShrink: 0 }}
+                      style={{
+                        height: t("metrics.inspector_row"),
+                        flexShrink: 0,
+                      }}
                     />
                   )
                 ) : row.kind === "ramp" ? (
-                  <RampView key={row.id} row={row} locked={p.locked} />
+                  <RampView
+                    key={row.id}
+                    row={row}
+                    locked={p.locked}
+                    embedded={props.embedded}
+                  />
                 ) : row.kind === "point" ? (
                   <PointView
                     key={row.id}
@@ -392,6 +406,7 @@ export function EffectControls(props: PanelProps) {
                     key={row.id}
                     row={row}
                     locked={p.locked}
+                    embedded={props.embedded}
                     send={send}
                   />
                 ) : row.kind === "summary" ? (
@@ -399,6 +414,7 @@ export function EffectControls(props: PanelProps) {
                     key={row.id}
                     row={row}
                     locked={p.locked}
+                    embedded={props.embedded}
                     controller={c}
                   />
                 ) : row.kind === "parameter" ? (
@@ -406,6 +422,7 @@ export function EffectControls(props: PanelProps) {
                     key={row.id}
                     row={row}
                     locked={p.locked}
+                    embedded={props.embedded}
                     controller={c}
                   />
                 ) : (
@@ -483,7 +500,12 @@ export function EffectControls(props: PanelProps) {
                       // parameters' keyframe marks stand in.
                       fontSize: t("typography.label"),
                       fontWeight: t("typography.semibold_weight"),
-                      paddingLeft: t("metrics.border"),
+                      // Its chevron and its last action stand on the
+                      // panel's inset, as every heading's title and action.
+                      marginLeft: t("space.hair"),
+                      marginRight: t("space.hair"),
+                      paddingLeft: t("space.xs"),
+                      paddingRight: t("space.xs"),
                       borderRadius: t("metrics.control_radius"),
                       ...(drag?.slot === row.ordinal
                         ? {
@@ -631,8 +653,9 @@ export function EffectControls(props: PanelProps) {
             />
           )}
           {/* The stack's one action stands on the panel's inset under the
-              last effect (it sat on the panel's edge, cut off by it). */}
-          <div
+              last effect (it sat on the panel's edge, cut off by it). In
+              Properties the section's heading has it. */}
+          {props.embedded ? null : <div
             style={{
               display: "flex",
               flexDirection: "row",
@@ -643,7 +666,7 @@ export function EffectControls(props: PanelProps) {
             }}
           >
             {trailingAdd}
-          </div>
+          </div>}
         </>
       )}
     </div>
@@ -656,10 +679,12 @@ export function EffectControls(props: PanelProps) {
 function RampView({
   row,
   locked,
+  embedded,
 }: {
   key?: string;
   row: RampRow;
   locked: boolean;
+  embedded?: boolean;
 }) {
   const [start, end, midpoint] = row.parameters;
   const muted = locked || !row.enabled;
@@ -667,13 +692,8 @@ function RampView({
     <div role="group" label={`${row.effectLabel}, ${row.label}`}>
       <UI.InspectorRow
         label={row.label}
-        metadata={{
-          indentToken: "metrics.tree_indent",
-          valueColumn: "panel",
-          valueMostToken: "metrics.value_column_most",
-        }}
+        metadata={rowColumns(embedded)}
         style={{ color: t(muted ? "colors.muted" : "colors.secondary") }}
-        leading={<div role="presentation" style={hit} />}
       >
         <UI.GradientBar
           id={`${PANEL_ID}:ramp:${row.id}`}
@@ -718,6 +738,37 @@ function PointView({
     : animated
       ? "animated"
       : "not animated";
+  const mark = (
+    <UI.ToolbarItem
+      label={`Keyframe, ${row.label}`}
+      title={state}
+      disabled={disabled}
+      aria-pressed={key}
+      attr={{
+        symbol: key
+          ? "diamond.fill"
+          : animated
+            ? "diamond.lefthalf.filled"
+            : "diamond",
+        value: state,
+      }}
+      onClick={(e) => {
+        stop(e);
+        if (disabled) return;
+        for (const p of axes)
+          c.send({
+            type: "parameter",
+            id: p.id,
+            action: e.altKey ? "stopwatch" : "diamond",
+          });
+      }}
+      style={{
+        ...hit,
+        color: t(animated ? "colors.accent" : "colors.faint"),
+        symbolSize: t("metrics.symbol_inline"),
+      }}
+    />
+  );
   return (
     <div
       role="group"
@@ -732,49 +783,13 @@ function PointView({
     >
       <UI.InspectorRow
         label={row.label}
-        metadata={{
-          parameter: axes[0].id,
-          indentToken: "metrics.tree_indent",
-          valueColumn: "panel",
-          valueMostToken: "metrics.value_column_most",
-        }}
+        metadata={{ parameter: axes[0].id, ...rowColumns(embedded) }}
         style={{
           ...(embedded ? { height: null, flexShrink: 0 } : {}),
           color: t(
             locked || !row.enabled ? "colors.muted" : "colors.secondary",
           ),
         }}
-        leading={
-          <UI.ToolbarItem
-            label={`Keyframe, ${row.label}`}
-            title={state}
-            disabled={disabled}
-            aria-pressed={key}
-            attr={{
-              symbol: key
-                ? "diamond.fill"
-                : animated
-                  ? "diamond.lefthalf.filled"
-                  : "diamond",
-              value: state,
-            }}
-            onClick={(e) => {
-              stop(e);
-              if (disabled) return;
-              for (const p of axes)
-                c.send({
-                  type: "parameter",
-                  id: p.id,
-                  action: e.altKey ? "stopwatch" : "diamond",
-                });
-            }}
-            style={{
-              ...hit,
-              color: t(animated ? "colors.accent" : "colors.muted"),
-              symbolSize: t("metrics.symbol_inline"),
-            }}
-          />
-        }
       >
         <div
           style={{
@@ -783,8 +798,8 @@ function PointView({
             // Only the virtual list uses a following spacer. In Properties,
             // the pad and stacked fields determine the row's own height.
             alignItems: "flex-start",
-            ...(embedded ? {} : { height: t("metrics.row") }),
-            paddingTop: t("metrics.border"),
+            ...(embedded ? {} : { height: t("metrics.inspector_row") }),
+            paddingTop: t("space.xs"),
             gap: t("metrics.gap"),
             flexGrow: 1,
           }}
@@ -799,40 +814,24 @@ function PointView({
             max={[axes[0].max ?? 100, axes[1].max ?? 100]}
             disabled={disabled}
             onKeyDown={stop}
+            style={{ flexGrow: 2 }}
           />
           <div
             style={{
               display: "flex",
               flexDirection: "column",
-              gap: t("metrics.border"),
-              flexGrow: 1,
+              gap: t("space.xs"),
+              // Room for four digits beside the letter and the mark.
+              flexGrow: 3,
               flexBasis: 0,
             }}
           >
             {axes.map((p, i) => (
-              <div
-                key={p.id}
-                style={{
-                  display: "flex",
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: t("metrics.border"),
-                }}
-              >
-                <text
-                  style={{
-                    color: t("colors.muted"),
-                    fontSize: t("typography.label"),
-                    ...(embedded
-                      ? { width: t("metrics.symbol_inline"), flexShrink: 0 }
-                      : {}),
-                  }}
-                >
-                  {i ? "Y" : "X"}
-                </text>
+              <UI.Cell key={p.id}>
                 <UI.NumberField
                   id={`${PANEL_ID}:field:${row.id}:${i}`}
                   label={p.label}
+                  prefix={{ text: "XY"[i] }}
                   binding={p.binding}
                   disabled={disabled || p.readonly}
                   mixed={p.mixed}
@@ -841,16 +840,11 @@ function PointView({
                   min={p.min}
                   max={p.max}
                   precision={p.precision}
-                  unit={p.unit}
                   onKeyDown={stop}
                   onClick={stop}
-                  style={
-                    embedded
-                      ? { width: t("metrics.grade_field"), flexShrink: 1 }
-                      : undefined
-                  }
                 />
-              </div>
+                {i === 0 ? mark : null}
+              </UI.Cell>
             ))}
           </div>
         </div>
@@ -863,11 +857,13 @@ function PointView({
 function MoreView({
   row,
   locked,
+  embedded,
   send,
 }: {
   key?: string;
   row: MoreRow;
   locked: boolean;
+  embedded?: boolean;
   send: (intent: Intent) => void;
 }) {
   const toggle = (e: SurfaceEvent) => {
@@ -882,11 +878,7 @@ function MoreView({
     >
       <UI.InspectorRow
         label="More"
-        metadata={{
-          indentToken: "metrics.tree_indent",
-          valueColumn: "panel",
-          valueMostToken: "metrics.value_column_most",
-        }}
+        metadata={rowColumns(embedded)}
         style={{
           color: t(
             locked || !row.enabled ? "colors.muted" : "colors.secondary",
@@ -952,11 +944,13 @@ function signed(v: unknown) {
 function SummaryView({
   row,
   locked,
+  embedded,
   controller: c,
 }: {
   key?: string;
   row: SummaryRow;
   locked: boolean;
+  embedded?: boolean;
   controller: EffectsController;
 }) {
   const by = (suffix: string) =>
@@ -980,13 +974,8 @@ function SummaryView({
     >
       <UI.InspectorRow
         label={row.label}
-        metadata={{
-          indentToken: "metrics.tree_indent",
-          valueColumn: "panel",
-          valueMostToken: "metrics.value_column_most",
-        }}
+        metadata={rowColumns(embedded)}
         style={{ color: t(muted ? "colors.muted" : "colors.secondary") }}
-        leading={<div role="presentation" style={hit} />}
         trailing={
           <UI.ToolbarItem
             id={`${PANEL_ID}:open-color:${row.id}`}
@@ -1094,11 +1083,13 @@ function scalar(value: unknown): string | undefined {
 function ParameterView({
   row,
   locked,
+  embedded,
   controller: c,
 }: {
   key?: string;
   row: ParameterRow;
   locked: boolean;
+  embedded?: boolean;
   controller: EffectsController;
 }) {
   const p = row.parameter;
@@ -1128,7 +1119,22 @@ function ParameterView({
   else if (p.control === "toggle")
     field = <UI.Checkbox {...common} value={p.value as boolean} />;
   else if (p.control === "color")
-    field = <UI.ColourWell {...common} value={p.value as string} />;
+    field = (
+      <>
+        <UI.ColourWell {...common} value={p.value as string} />
+        <text
+          style={{
+            color: t(disabled ? "colors.muted" : "colors.text"),
+            fontSize: t("typography.body"),
+            fontVariantNumeric: "tabular-nums",
+            flexGrow: 1,
+            paddingLeft: t("metrics.gap"),
+          }}
+        >
+          {String(p.value ?? "").toUpperCase()}
+        </text>
+      </>
+    );
   else if (p.control === "text")
     field = <UI.TextField {...common} value={p.value as string} />;
   else if (p.control === "choice")
@@ -1154,6 +1160,36 @@ function ParameterView({
     : p.animated
       ? "animated"
       : "not animated";
+  const mark = (
+    <UI.ToolbarItem
+      label={`Keyframe, ${p.label}`}
+      title={state}
+      disabled={disabled}
+      aria-pressed={p.keyAtPlayhead}
+      attr={{
+        symbol: p.keyAtPlayhead
+          ? "diamond.fill"
+          : p.animated
+            ? "diamond.lefthalf.filled"
+            : "diamond",
+        value: state,
+      }}
+      onClick={(e) => {
+        stop(e);
+        if (!disabled)
+          c.send({
+            type: "parameter",
+            id: p.id,
+            action: e.altKey ? "stopwatch" : "diamond",
+          });
+      }}
+      style={{
+        ...hit,
+        color: t(p.animated ? "colors.accent" : "colors.faint"),
+        symbolSize: t("metrics.symbol_inline"),
+      }}
+    />
+  );
   return (
     <div
       role="group"
@@ -1168,49 +1204,19 @@ function ParameterView({
     >
       <UI.InspectorRow
         label={p.label}
-        metadata={{
-          parameter: p.id,
-          indentToken: "metrics.tree_indent",
-          valueColumn: "panel",
-          valueMostToken: "metrics.value_column_most",
-        }}
+        metadata={{ parameter: p.id, ...rowColumns(embedded) }}
         style={{
           color: t(
             locked || !row.enabled ? "colors.muted" : "colors.secondary",
           ),
         }}
-        leading={
-          <UI.ToolbarItem
-            label={`Keyframe, ${p.label}`}
-            title={state}
-            disabled={disabled}
-            aria-pressed={p.keyAtPlayhead}
-            attr={{
-              symbol: p.keyAtPlayhead
-                ? "diamond.fill"
-                : p.animated
-                  ? "diamond.lefthalf.filled"
-                  : "diamond",
-              value: state,
-            }}
-            onClick={(e) => {
-              stop(e);
-              if (!disabled)
-                c.send({
-                  type: "parameter",
-                  id: p.id,
-                  action: e.altKey ? "stopwatch" : "diamond",
-                });
-            }}
-            style={{
-              ...hit,
-              color: t(p.animated ? "colors.accent" : "colors.muted"),
-              symbolSize: t("metrics.symbol_inline"),
-            }}
-          />
-        }
       >
-        {field}
+        <UI.Cell
+          plain={!["number", "color", "text", "choice"].includes(p.control)}
+        >
+          {field}
+          {mark}
+        </UI.Cell>
       </UI.InspectorRow>
     </div>
   );

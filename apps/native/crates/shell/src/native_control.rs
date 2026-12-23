@@ -1996,6 +1996,7 @@ pub struct NativeControl {
     slot: Rc<NativeControlSlot>,
     _target: Retained<Target>,
     width: f32,
+    overhang: f32,
     height: f32,
     inline: bool,
     /// A borderless caption uses secondary ink even after a style reset.
@@ -2059,6 +2060,11 @@ impl NativeControl {
     /// The width the control fits its title in.
     pub fn width(&self) -> f32 {
         self.width
+    }
+    /// How far a mark's hit area reaches past what is seen, on each side: a
+    /// layout takes it back, so the mark itself stands on the column.
+    pub fn overhang(&self) -> f32 {
+        self.overhang
     }
     pub fn height(&self) -> f32 {
         self.height
@@ -2457,6 +2463,11 @@ fn make_control_with_sink(
                     v.setKeyEquivalent(&NSString::from_str("\r"));
                 }
             }
+            // The mark alone, so the control is as wide as what is seen and
+            // what follows stands a gap from it.
+            if matches!(kind, Kind::Checkbox | Kind::Radio) {
+                v.setImagePosition(NSCellImagePosition::ImageOnly);
+            }
             v.setFont(Some(&NSFont::systemFontOfSize(body_size)));
             if matches!(kind, Kind::Push) && v.image().is_some() {
                 // The system draws a title low in its button, which shows
@@ -2618,6 +2629,11 @@ impl NativeControl {
         } else {
             (intrinsic.width as f32).max(t.metrics.hit)
         };
+        let overhang = if matches!(kind, Kind::Checkbox | Kind::Radio) {
+            (width - intrinsic.width as f32) / 2.
+        } else {
+            0.
+        };
         let height = if well {
             t.metrics.field
         } else {
@@ -2658,6 +2674,7 @@ impl NativeControl {
             slot,
             _target: target,
             width,
+            overhang,
             height,
             inline,
             quiet,

@@ -488,9 +488,9 @@ impl Properties {
                     (FieldType::Choice, _) => {
                         let options = match id {
                             "content.shape" => {
-                                json!(["rect", "ellipse", "polygon", "star", "line"])
+                                titled(&["rect", "ellipse", "polygon", "star", "line"])
                             }
-                            "content.fit" => json!(["cover", "contain", "stretch"]),
+                            "content.fit" => titled(&["cover", "contain", "stretch"]),
                             "content.weight" => {
                                 let mut options = vec![
                                     json!({"v":100,"label":"Thin"}),
@@ -558,8 +558,8 @@ impl Properties {
                                 ]
                                 .map(|(v, label)| json!({"v": v, "label": label}))
                             ),
-                            // The registry/spec owns choice labels and order.
-                            // DESIGN-TODO(opus): supply blend menu descriptors.
+                            // The kernel's modes, in its order.
+                            "layer.blend" => titled(&pm_kernel::commands::layers::BLEND_MODES),
                             _ => continue,
                         };
                         let mut choice = json!({"kind":"choice","binding":lease,"value":value,"options":options,"mixed":state.mixed});
@@ -596,6 +596,10 @@ impl Properties {
                     )?
                 {
                     row["expression"] = expression;
+                }
+                if id == "layer.blend" && matches!(kind, "camera" | "light" | "null") {
+                    // Nothing it draws to blend.
+                    continue;
                 }
                 if id.starts_with("layer.") {
                     layer_rows.push(row);
@@ -2914,10 +2918,10 @@ impl Properties {
                 let value = super::data::wire(&state.value);
                 let control = match (key, &value) {
                     ("shape", Value::String(_)) => {
-                        json!({"kind":"choice","binding":lease,"value":value,"options":["rect","ellipse"],"mixed":state.mixed})
+                        json!({"kind":"choice","binding":lease,"value":value,"options":titled(&["rect","ellipse"]),"mixed":state.mixed})
                     }
                     ("mode", Value::String(_)) => {
-                        json!({"kind":"choice","binding":lease,"value":value,"options":["add","subtract"],"mixed":state.mixed})
+                        json!({"kind":"choice","binding":lease,"value":value,"options":titled(&["add","subtract"]),"mixed":state.mixed})
                     }
                     (_, Value::Bool(_)) => {
                         json!({"kind":"toggle","binding":lease,"value":value,"mixed":state.mixed})
@@ -4908,6 +4912,22 @@ fn font_facts(family: &str) -> pm_panel_inspector::content::FontFacts {
             .collect(),
         faces: vec![],
     }
+}
+/// The model's names for a choice, as its menu says them.
+fn titled(names: &[&str]) -> Value {
+    json!(
+        names
+            .iter()
+            .map(|name| {
+                let label = match *name {
+                    "rect" => "Rectangle".into(),
+                    "softlight" => "Soft Light".into(),
+                    _ => name[..1].to_uppercase() + &name[1..],
+                };
+                json!({"v": name, "label": label})
+            })
+            .collect::<Vec<_>>()
+    )
 }
 /// The registered axes by name (OpenType); custom axes keep their tag.
 fn axis_label(tag: &str) -> String {

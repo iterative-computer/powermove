@@ -29,6 +29,11 @@ pub struct TextField {
     /// No well of its own: the field sits inside a control that draws one
     /// (the search field).
     bare: bool,
+    /// It stands in a well its row draws, a well high: no fill or edge of
+    /// its own, but its own ring while it is edited.
+    segment: bool,
+    /// What the value is, in the well's leading square.
+    prefix: Option<FieldPrefix>,
     inline_name: bool,
     /// Source text, in this family: one line least, and the face is kept
     /// when the tokens change.
@@ -46,13 +51,45 @@ impl EventEmitter<TextEvent> for TextField {}
 /// Whether `window` can host a native field (an AppKit window, not a
 /// headless test window).
 /// The room between a value and its unit: a hairline (`34 px`), none for a
-/// ratio, whose unit belongs to the number (`3:1`).
+/// sign that belongs to the number (`3:1`, `100%`, `45°`).
 pub fn unit_gap(unit: &str, hair: f32) -> f32 {
-    if unit.starts_with(':') { 0. } else { hair }
+    if unit.starts_with([':', '%', '°', '×']) { 0. } else { hair }
 }
 /// A value and its unit as one line of text (`34 px`, `3:1`).
 pub fn with_unit(text: &str, unit: &str) -> String {
     if unit_gap(unit, 1.) == 0. { format!("{text}{unit}") } else { format!("{text} {unit}") }
+}
+/// What a value is, said inside its well: an axis letter or a glyph,
+/// centred in the well's leading square. Dragging it scrubs the value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldPrefix {
+    Text(SharedString),
+    Symbol(SharedString),
+}
+impl FieldPrefix {
+    pub fn element(&self, t: &pm_design::Tokens, window: &Window) -> gpui::Div {
+        let square = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size(px(t.metrics.field))
+            .flex()
+            .items_center()
+            .justify_center();
+        match self {
+            Self::Text(text) => square
+                .text_size(px(t.typography.label))
+                .text_color(rgb(t.colors.muted))
+                .child(text.clone()),
+            Self::Symbol(name) => square.child(crate::symbol::symbol(
+                name,
+                t.metrics.symbol_inline,
+                crate::symbol::Weight::Regular,
+                t.colors.muted,
+                window,
+            )),
+        }
+    }
 }
 pub fn available(window: &Window) -> bool {
     gpui_view(window).is_some()
@@ -114,6 +151,8 @@ impl TextField {
             host_value: 0,
             fill: false,
             bare: false,
+            segment: false,
+            prefix: None,
             inline_name: false,
             code: None,
             ink: None,
@@ -221,6 +260,12 @@ impl TextField {
         self.bare = bare;
     }
     /// An inline name keeps the surrounding text's line box while editing.
+    pub fn set_segment(&mut self, segment: bool) {
+        self.segment = segment;
+    }
+    pub fn set_prefix(&mut self, prefix: Option<FieldPrefix>) {
+        self.prefix = prefix;
+    }
     pub fn set_inline_name(&mut self, inline: bool) {
         self.inline_name = inline;
     }
@@ -415,8 +460,23 @@ impl TextField {
         if self.kind == TextKind::Composer {
             COMPOSER_TEXT_ORIGIN
         } else {
-            MULTILINE_TEXT_ORIGIN
+            let (x, y) = MULTILINE_TEXT_ORIGIN;
+            let (left, top) = self.multiline_nudge();
+            (x + left, y + top)
         }
+    }
+    /// How far a multi-line editor moves in its well: its text starts on the
+    /// inset every other value starts on, and one line stands in the middle
+    /// of a well taller than it.
+    fn multiline_nudge(&self) -> (f32, f32) {
+        if self.kind != TextKind::Multiline || self.fill || self.bare {
+            return (0., 0.);
+        }
+        let line = (self.tokens.typography.body * 1.3).ceil() + 2. * MULTILINE_TEXT_ORIGIN.1;
+        (
+            self.tokens.metrics.gap - MULTILINE_TEXT_ORIGIN.0,
+            ((self.tokens.metrics.field - line) / 2.).max(0.),
+        )
     }
     /// Select a UTF-16 prefix, leaving a filename extension intact.
     pub fn begin_editing_selecting_to(&mut self, end: usize, cx: &mut Context<Self>) {
@@ -600,7 +660,9 @@ const MULTILINE_TEXT_ORIGIN: (f32, f32) = (9., 3.);
 const COMPOSER_TEXT_ORIGIN: (f32, f32) = (7., 7.);
 /// How far under a dense well's top its one-line editor starts, so the
 /// text being edited stands on the baseline of the value drawn at rest.
-const DENSE_EDIT_DROP: f32 = 3.;
+const DENSE_EDIT_DROP: f32 = 4.5;
+/// How far inside its frame a one-line editor starts its text.
+const DENSE_EDIT_PADDING: f32 = 2.;
 /// A character's advance in the fixed-width face, in ems.
 const MONO_ADVANCE: f32 = 0.602;
 /// The most lines a multi-line field grows to before it scrolls.
@@ -634,6 +696,14 @@ impl Render for TextField {
         let dense = matches!(self.kind, TextKind::DenseText | TextKind::DenseNumber);
         let editing = self.slot.is_editing() && build.is_none();
         let (t, bare) = (&self.tokens, self.bare);
+        let segment = self.segment;
+        // The leading square a prefix stands in, and how far it moves the
+        // value (and its editor) from where an unprefixed one starts.
+        let lead = t.metrics.field;
+        let shift = if self.prefix.is_some() { lead - t.metrics.gap } else { 0. };
+        let nudge = self.multiline_nudge();
+        // The editor pads its own text; what is left of the well's inset.
+        let start = if bare { 0. } else { t.metrics.gap - DENSE_EDIT_PADDING };
         let single = !matches!(self.kind, TextKind::Composer | TextKind::Multiline) && !self.fill;
         // A well is a soft ink fill with no outline; while it is edited a
         // neutral ring marks it (never the accent).
@@ -665,7 +735,7 @@ impl Render for TextField {
                     // As tall as its lines: the text view's line height and
                     // its inset above and below.
                     (lines * (self.tokens.typography.body * 1.3).ceil()
-                        + 2. * MULTILINE_TEXT_ORIGIN.1)
+                        + 2. * (MULTILINE_TEXT_ORIGIN.1 + nudge.1))
                         .max(self.tokens.metrics.field)
                 } else {
                     self.tokens.metrics.field
@@ -673,7 +743,7 @@ impl Render for TextField {
             })
             // Every value starts on one inset down a column; a well with a
             // unit trades its trailing padding for the value's room.
-            .pl(px(if bare { 0. } else { self.tokens.metrics.gap }))
+            .pl(px(if bare { 0. } else { self.tokens.metrics.gap + shift }))
             .pr(px(if bare {
                 0.
             } else if self.unit.is_some() {
@@ -687,9 +757,12 @@ impl Render for TextField {
                 } else {
                     t.metrics.control_radius
                 }))
-                .bg(crate::kit::ink(t.colors.text, t.translucency.hover))
+                .when(!segment, |d| {
+                    d.bg(crate::kit::ink(t.colors.text, t.translucency.hover))
+                        .shadow(crate::kit::well_edge(t))
+                })
                 // A step deeper under the pointer: the well takes input.
-                .when(!editing, |d| {
+                .when(!editing && !segment, |d| {
                     let over = crate::kit::ink(t.colors.text, t.translucency.selected);
                     d.hover_style(move |s| s.bg(over))
                 })
@@ -722,6 +795,7 @@ impl Render for TextField {
             )
             .flex()
             .items_center()
+            .children(self.prefix.as_ref().map(|prefix| prefix.element(t, window)))
             .when(dense && !editing && self.value.is_empty(), |d| {
                 d.text_color(rgb(self.tokens.colors.muted))
                     .child(self.placeholder.clone())
@@ -787,7 +861,13 @@ impl Render for TextField {
                         if dense {
                             bounds.origin.y += px(DENSE_EDIT_DROP);
                             bounds.size.height -= px(DENSE_EDIT_DROP);
+                            bounds.origin.x += px(start);
+                            bounds.size.width -= px(start);
                         }
+                        bounds.origin.x += px(nudge.0);
+                        bounds.size.width -= px(2. * nudge.0);
+                        bounds.origin.y += px(nudge.1);
+                        bounds.size.height -= px(nudge.1);
                         if build.is_none() {
                             slot.stage_build_alpha(1.);
                         }
@@ -828,7 +908,8 @@ impl Render for TextField {
                     },
                 )
                 .absolute()
-                .inset_0(),
+                .inset_0()
+                .left(px(shift)),
             )
             .into_any_element()
     }
@@ -839,6 +920,7 @@ mod unit_tests {
     fn a_ratio_unit_sits_on_its_number() {
         assert_eq!(super::with_unit("3", ":1"), "3:1");
         assert_eq!(super::with_unit("34", "px"), "34 px");
+        assert_eq!(super::with_unit("45", "°"), "45°");
         assert_eq!(super::unit_gap(":1", 1.), 0.);
         assert_eq!(super::unit_gap("dB", 1.), 1.);
     }

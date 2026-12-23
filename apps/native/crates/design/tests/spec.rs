@@ -321,6 +321,9 @@ const ROLES: &[(&str, &str)] = &[
         "metrics.label_column",
         "Most an inspector row's label takes before its value",
     ),
+    ("metrics.inspector_row", "Inspector row height"),
+    ("metrics.value_well", "Least marked value well"),
+    ("metrics.value_pair", "Least joined pair of axes"),
     ("metrics.keyframe", "Keyframe diamond size"),
     (
         "metrics.border",

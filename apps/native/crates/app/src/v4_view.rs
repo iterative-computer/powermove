@@ -569,6 +569,8 @@ pub struct SurfaceView {
     /// The control the left button is down on: it shows pressed (a deeper
     /// wash than hover) until the button comes up, as a Mac button does.
     pressed: Option<Id>,
+    /// The section heading that shows its chevron.
+    heading: HeadingHover,
     scrolls: BTreeMap<Id, ScrollHandle>,
     leases: BTreeMap<Id, Option<SharedString>>,
     option_sets: BTreeMap<Id, Value>,
@@ -861,6 +863,7 @@ impl SurfaceView {
             motion: Default::default(),
             washes: Default::default(),
             pressed: None,
+            heading: HeadingHover::default(),
             ready_text: None,
             presence: HashMap::new(),
             subscriptions: BTreeMap::new(),
@@ -2365,6 +2368,8 @@ impl SurfaceView {
                 // The field is reused after a retheme. Reset the bare
                 // flag too when the enclosing custom fill disappears.
                 f.set_bare(field_bare);
+                f.set_segment(view.segment);
+                f.set_prefix(view.prefix.clone());
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
@@ -2429,6 +2434,8 @@ impl SurfaceView {
             // A composer's panel draws the surface it is written on; a
             // colour's hex stands in its row's well.
             field.set_bare(field_bare);
+            field.set_segment(view.segment);
+            field.set_prefix(view.prefix.clone());
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
                 field.set_code(pm_design::MONO_FONT);
@@ -5414,7 +5421,8 @@ impl SurfaceView {
             // A control whose node may shrink gives way (and truncates)
             // before its row pushes later controls out of the panel.
             let shrinks = node.style.flex_shrink.is_some_and(|s| s > 0.);
-            let (fill, width) = control.read_with(cx, |c, _| (c.fill, c.width()));
+            let (fill, width, overhang) =
+                control.read_with(cx, |c, _| (c.fill, c.width(), c.overhang()));
             if fill != shrinks {
                 control.update(cx, |c, _| c.fill = shrinks);
             }
@@ -5430,8 +5438,17 @@ impl SurfaceView {
                     .min_w(px(0.))
                     .h(px(t.metrics.field))
                     .rounded(px(t.metrics.inner_radius))
-                    .bg(crate::v4_compile::well(t))
+                    .when(!node.segment, |d| {
+                        d.bg(crate::v4_compile::well(t)).shadow(pm_shell::kit::well_edge(t))
+                    })
                     .overflow_hidden()
+            } else if node.segment && node.component == Some(Component::Checkbox) {
+                // A check on a cell's line: its marks stand at the far end.
+                div()
+                    .flex_1()
+                    .h(px(t.metrics.field))
+                    .flex()
+                    .items_center()
             } else if control.read(cx).stretches() {
                 // A segmented control its panel lets grow fills its row.
                 div().w_full()
@@ -5444,6 +5461,9 @@ impl SurfaceView {
                     .flex_shrink(1.)
                     .min_w(px(0.))
                     .overflow_hidden()
+            } else if overhang > 0. {
+                // As wide as the mark that is seen: its hit area reaches past.
+                div().flex_none().w(px(width - 2. * overhang))
             } else {
                 div().flex_none()
             };
@@ -5489,6 +5509,13 @@ impl SurfaceView {
                 div()
                     .w_full()
                     .ml(px(-t.space.hair))
+                    .child(control.clone())
+                    .into_any_element()
+            } else if overhang > 0. {
+                div()
+                    .relative()
+                    .left(px(-overhang))
+                    .w(px(width))
                     .child(control.clone())
                     .into_any_element()
             } else {
@@ -6282,7 +6309,7 @@ impl SurfaceView {
         // animation must not paint a wash behind a ring-only grid card.
         // A split pill's part washes through the pill its row draws.
         let own_wash = !node.selection_ring_only && node.pill != Some(pm_shell::pill::Role::Part);
-        let pressed = self.pressed == Some(id) && own_wash;
+        let pressed = self.pressed == Some(id) && own_wash && !node.still;
         let (text, translucency) = (self.table.tokens.colors.text, self.table.tokens.translucency);
         let styled = node.control_style.as_ref().filter(|cs| cs.has_override);
         if let Some(cs) = styled {
@@ -7157,7 +7184,7 @@ impl SurfaceView {
         // A selectable item (a media row is a `cell` with `aria-selected`)
         // or a control by role washes; a plain container does not.
         let wash = washes(node);
-        if wash {
+        if wash && !node.cell {
             // Pressed while the button is down on it; any release ends it.
             element = element
                 .on_mouse_down(
@@ -7185,14 +7212,22 @@ impl SurfaceView {
                 );
         }
         let group = node.hover_group;
+        // A section heading draws no wash; its chevron shows instead.
+        let still = node.still;
         let part = node.pill == Some(pm_shell::pill::Role::Part);
-        if wash || events.hover || group {
+        if wash || events.hover || group || still {
             element = element.on_hover(cx.listener(move |v, hovered: &bool, window, cx| {
                 // The pointer crossed a group: draw again, which finds the
                 // groups under it (`hovered_groups`).
                 if group {
                     let _ = hovered;
                     cx.notify();
+                }
+                if still {
+                    v.heading.cross(id, *hovered);
+                    if !v.scrolling() && v.heading.settle() {
+                        cx.notify();
+                    }
                 }
                 if wash {
                     // While the panel scrolls, the rows move under a still
@@ -7516,6 +7551,9 @@ impl SurfaceView {
                 .inset_0(),
             );
         }
+        if let Some(prefix) = &node.prefix {
+            element = element.child(prefix.element(t, window));
+        }
         match &node.kit {
             // The drawn check (no AppKit slot): the look's checkbox family,
             // `secondary` in the stock look; the mark is cut out of the box.
@@ -7668,10 +7706,13 @@ impl SurfaceView {
                     .copied()
                     .unwrap_or(*open);
                 let group: SharedString = format!("disclosure-{}", node.id).into();
+                let shown = self.heading.shows(node.id);
                 element = element.group(group.clone()).child(
                     div()
-                        .when(open && !always_show, |d| {
-                            d.opacity(0.).group_hover_style(group, |s| s.opacity(1.))
+                        .when(open && !always_show && !shown, |d| {
+                            d.opacity(0.).when(!node.still, |d| {
+                                d.group_hover_style(group, |s| s.opacity(1.))
+                            })
                         })
                         .child(pm_shell::symbol::symbol(
                             if open {
@@ -7805,7 +7846,7 @@ impl SurfaceView {
                         .as_ref()
                         .filter(|cs| cs.has_override)
                         .and_then(|cs| cs.muted_text_color.or(cs.text_color))
-                        .unwrap_or(t.colors.secondary)
+                        .unwrap_or(t.colors.text)
                 };
                 // Native slots return before decoration. This is the kit's
                 // real non-AppKit rendering, using the same published title.
@@ -7813,9 +7854,10 @@ impl SurfaceView {
                     .gap(px(t.metrics.gap))
                     .child(div().flex_1().min_w(px(0.)).truncate().child(text.clone()))
                     .child(pm_shell::symbol::symbol(
+                        // As AppKit draws it in the pop-ups beside this one.
                         "chevron.up.chevron.down",
                         t.metrics.symbol_inline,
-                        pm_shell::symbol::Weight::Regular,
+                        pm_shell::symbol::Weight::Medium,
                         chevron_color,
                         window,
                     ));
@@ -8079,6 +8121,31 @@ fn file_drop(paths: &[std::path::PathBuf], alt: bool) -> EventDetail {
 const TURN_KEY: Id = 1 << 62;
 /// Marks a split pill part's lit (brightening) value in the motion values.
 const LIT_KEY: Id = 1 << 61;
+/// The section heading whose chevron shows: the one under the pointer. It
+/// holds while the panel scrolls, whose steps replay the rows as they were
+/// drawn, and catches up once the scroll rests.
+#[derive(Default)]
+struct HeadingHover {
+    under: Option<Id>,
+    shown: Option<Id>,
+}
+impl HeadingHover {
+    fn cross(&mut self, id: Id, hovered: bool) {
+        if hovered {
+            self.under = Some(id);
+        } else if self.under == Some(id) {
+            self.under = None;
+        }
+    }
+    /// Shows the chevron of the heading under the pointer; whether that
+    /// changed.
+    fn settle(&mut self) -> bool {
+        std::mem::replace(&mut self.shown, self.under) != self.under
+    }
+    fn shows(&self, id: Id) -> bool {
+        self.shown == Some(id)
+    }
+}
 /// Marks a revealed node's spring-in value in the motion values.
 const REVEAL_KEY: Id = 1 << 60;
 const FOLDER_KEY: Id = 1 << 59;
@@ -8100,9 +8167,10 @@ fn clickable(node: &NodeView) -> bool {
 /// item, a media row, is one by its role), a container that listens to
 /// clicks to keep them from its list does not.
 fn washes(node: &NodeView) -> bool {
-    clickable(node)
+    node.cell || clickable(node)
         && (node.component.is_some() || node.control_role)
         && !node.selection_ring_only
+        && !node.still
 }
 
 /// A token colour as GPUI holds it, back to 0xRRGGBB.
@@ -8331,6 +8399,16 @@ impl Tooltip {
             source: Some((view, id)),
         }
     }
+    /// A value being typed or scrubbed is not covered by its own name.
+    fn in_the_way(&self, cx: &App) -> bool {
+        self.source
+            .as_ref()
+            .and_then(|(view, _)| view.upgrade())
+            .is_some_and(|view| {
+                let view = view.read(cx);
+                view.scrub.is_some() || view.fields.values().any(|f| f.read(cx).is_editing())
+            })
+    }
     /// Its node's title now (the last one, when the node has none left).
     pub(crate) fn current_title(&mut self, cx: &App) -> SharedString {
         if let Some(title) = self.source.as_ref().and_then(|(view, id)| {
@@ -8344,6 +8422,9 @@ impl Tooltip {
 }
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.in_the_way(cx) {
+            return div().into_any_element();
+        }
         self.current_title(cx);
         let t = &self.tokens;
         // Line 1 names the thing (with its shortcut); an optional line 2,
@@ -8379,7 +8460,7 @@ impl Render for Tooltip {
         if let Some(style) = &self.resolved {
             bubble = pm_shell::kit::apply_resolved_surface(bubble, style);
         }
-        bubble
+        bubble.into_any_element()
     }
 }
 /// What to announce: statuses that appeared or changed since the last frame,

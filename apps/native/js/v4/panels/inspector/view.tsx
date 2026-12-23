@@ -3,6 +3,8 @@ import type { EffectsController } from "../effect-controls/controller";
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Fragment, type ComponentChildren } from "preact";
 import {
+  Cell,
+  CellDivide,
   Checkbox,
   ColourWell,
   DisclosureGroup,
@@ -39,6 +41,7 @@ import type {
   VectorAnimator,
 } from "./contracts";
 import { CommentsList, commenting } from "./comments";
+import { arrange, prefixOf, type Prefix } from "./layout";
 import { InspectorSession } from "./session";
 
 const well = {
@@ -46,7 +49,6 @@ const well = {
   borderRadius: token("metrics.inner_radius"),
 };
 const menuWell = {
-  ...well,
   color: token("colors.text"),
   fontSize: token("typography.body"),
 };
@@ -79,9 +81,6 @@ const problem = {
   color: token("colors.danger"),
   fontSize: token("typography.minimum"),
 };
-/** The gutter a row's keyframe mark stands in, kept by rows that have none,
- * so every label of the panel starts on one x. */
-const gutter = <div role="presentation" />;
 const column = { display: "flex", flexDirection: "column" };
 const horizontal = {
   display: "flex",
@@ -103,6 +102,8 @@ const sectionActions: Partial<Record<SectionAction, string>> = {
 };
 const sectionSymbols: Partial<Record<SectionAction, string>> = {
   "refresh-fonts": "arrow.clockwise",
+  mask: "plus",
+  animator: "plus",
   // Time's three share the heading row: short words, no glyph, so they fit
   // beside "Time" in a narrow panel (their labels keep the full names).
   "time-remap": "",
@@ -113,8 +114,9 @@ const sectionSymbols: Partial<Record<SectionAction, string>> = {
   "fill-frame": "",
   "centre-frame": "",
 };
-/** What a heading action shows when its full name would not fit. */
+/** What a heading action says; one with a glyph shows only that. */
 const sectionShort: Partial<Record<SectionAction, string>> = {
+  "release-precomp": "Release",
   "time-remap": "Remap",
   "freeze-frame": "Freeze",
   reverse: "Reverse",
@@ -238,8 +240,9 @@ function AlignmentStrip({
         // distribute is also in the palette).
         flexWrap: "wrap",
         gap: token("metrics.gap"),
-        height: token("metrics.row"),
-        minHeight: token("metrics.row"),
+        height: token("metrics.inspector_row"),
+        minHeight: token("metrics.inspector_row"),
+        marginBottom: token("space.xs"),
         overflow: "hidden",
         paddingLeft: token("metrics.inset"),
         paddingRight: token("metrics.inset"),
@@ -320,9 +323,12 @@ function AlignmentStrip({
 function Field({
   row,
   session,
+  marked,
 }: {
   row: Row;
   session: InspectorSession;
+  /** It stands without its label: each axis says what it is in its well. */
+  marked?: boolean;
   key?: string;
 }) {
   const control = row.control;
@@ -339,7 +345,13 @@ function Field({
     return (
       <>
         {fields.map((axis, index) => {
-          const field = (
+          const prefix: Prefix | undefined = marked
+            ? prefixOf(row, index)
+            : axis.axis
+              ? { text: axis.axis }
+              : undefined;
+          return [
+            index ? <CellDivide key={`cut:${index}`} /> : null,
             <NumberField
               key={axis.axis ?? index}
               id={`value:${row.id}:${axis.axis ?? index}`}
@@ -348,35 +360,28 @@ function Field({
               value={axis.value}
               mixed={axis.mixed}
               disabled={disabled(axis.binding, axis.disabled)}
-              unit={axis.unit}
+              // A value beside its mark or its other axes keeps the room:
+              // pixels go unsaid.
+              unit={
+                (marked || fields.length > 1) && axis.unit === "px"
+                  ? undefined
+                  : axis.unit
+              }
+              prefix={prefix}
               step={axis.step}
               precision={axis.precision}
               min={axis.min}
               max={axis.max}
               style={style}
-            />
-          );
-          return row.pointPosition ? (
-            <div
-              key={axis.axis ?? index}
-              style={{
-                ...horizontal,
-                flexGrow: 1,
-                minWidth: token("metrics.hit"),
-                gap: token("metrics.pill_inset"),
-              }}
-            >
-              <text style={caption}>{axis.axis}</text>
-              {field}
-            </div>
-          ) : (
-            field
-          );
+            />,
+          ];
         })}
         {control.kind === "point" ? (
           <Action
             id={`pad:${row.id}`}
             label={`${row.label} Pad`}
+            symbol="scope"
+            style={{ symbolSize: token("metrics.symbol_inline") }}
             disabled={blocked}
             onActivate={(event) =>
               session.nativeRequest({
@@ -448,8 +453,8 @@ function Field({
         <Action
           {...common}
           disabled={bound.disabled}
-          // A well that opens a menu: the value in the text ink and the
-          // pop-up's chevrons at its trailing end.
+          // It opens a menu: the value in the text ink and the pop-up's
+          // chevrons at the well's trailing end.
           style={menuWell}
           menu
           children={menuValue(
@@ -564,7 +569,7 @@ function KeyframeMark({
           : {}),
         symbolSize: token("metrics.symbol_inline"),
         color: token(
-          row.animation === "static" ? "colors.muted" : "colors.accent",
+          row.animation === "static" ? "colors.faint" : "colors.accent",
         ),
       }}
       // Option-click adds (or edits) an expression, as Option-click
@@ -589,6 +594,225 @@ function KeyframeMark({
   ) : null;
 }
 
+/** Whether what edits the row stands in the row's own well, beside its
+ * marks; a check, a fact or a track of segments has none. */
+const inWell = (row: Row) =>
+  !["toggle", "status", "segmented", "gradient"].includes(row.control.kind);
+
+/** What acts on the value from its well's end: the aspect lock, the focus
+ * pick, then the keyframe mark, on one x down the panel. */
+function RowMarks({
+  row,
+  session,
+  partTransform,
+}: {
+  row: Row;
+  session: InspectorSession;
+  partTransform?: boolean;
+}) {
+  const disabled = !!row.locked || !!row.disabled;
+  return (
+    <>
+      {row.id === "camera.focusDistance" ? (
+        <Action
+          id="pick-focus"
+          symbol="scope"
+          label="Pick Focus Distance"
+          tooltip="Click a surface in the viewer to focus there (Esc to cancel)"
+          disabled={disabled}
+          style={{ symbolSize: token("metrics.symbol_inline") }}
+          onActivate={() =>
+            session.send({
+              type: "row-action",
+              row: row.id,
+              action: "pick-focus",
+            })
+          }
+        />
+      ) : null}
+      {row.linked !== undefined ? (
+        <Action
+          id={`link:${row.id}`}
+          // One glyph (the system has no slashed link: it drew
+          // nothing); its ink says linked or not.
+          symbol="link"
+          label="Lock aspect ratio"
+          tooltip={row.linked ? "Unlock Aspect Ratio" : "Lock Aspect Ratio"}
+          value={row.linked ? "linked" : "not linked"}
+          style={{
+            color: token(row.linked ? "colors.secondary" : "colors.faint"),
+            symbolSize: token("metrics.symbol_inline"),
+          }}
+          disabled={disabled}
+          onActivate={() =>
+            session.send({ type: "row-action", row: row.id, action: "link" })
+          }
+        />
+      ) : null}
+      <KeyframeMark row={row} session={session} partTransform={partTransform} />
+    </>
+  );
+}
+function requestRowMenu(
+  event: SurfaceEvent,
+  row: Row,
+  session: InspectorSession,
+  partTransform?: boolean,
+) {
+  session.nativeRequest({
+    type: "row-menu",
+    anchor: event.currentTarget,
+    row: row.id,
+    items: row.pathNavigation
+      ? rowMenu(row)
+          .filter(
+            ({ action }) =>
+              action === "add-key" ||
+              action === "remove-animation" ||
+              action === "show-graph" ||
+              action.startsWith("ease:"),
+          )
+          .map((item) =>
+            item.action === "show-graph"
+              ? { ...item, label: "Edit Easing…" }
+              : item,
+          )
+      : partTransform
+        ? rowMenu(row).filter(
+            ({ action }) =>
+              action === "add-key" || action === "remove-animation",
+          )
+        : rowMenu(row),
+  });
+}
+/** Under a row: its expression in the fixed-width face, as many lines as it
+ * has, and what is wrong with it or with the value. A valid one says nothing. */
+function RowDetail({ row, session }: { row: Row; session: InspectorSession; key?: string }) {
+  if (!row.expression && !row.error) return null;
+  return (
+    <div data-pm-slot="detail" style={column}>
+      {row.expression ? (
+        <TextField
+          id={`expression:${row.id}`}
+          label={`Expression for ${row.label}`}
+          binding={row.expression.binding.handle}
+          value={row.expression.source}
+          multiline
+          metadata={{ code: true }}
+          disabled={
+            !!row.locked ||
+            !!row.disabled ||
+            !session.ready(row.expression.binding.handle)
+          }
+        />
+      ) : null}
+      {row.expression?.error ? (
+        <text role="status" style={problem}>
+          {row.expression.error}
+        </text>
+      ) : null}
+      {row.error ? (
+        <text role="status" style={problem}>
+          {row.error.kind === "number"
+            ? "Enter a number."
+            : `Enter a value from ${row.error.min} to ${row.error.max}.`}
+        </text>
+      ) : null}
+    </div>
+  );
+}
+/** Properties side by side, each its own cell with no label: what one is
+ * stands in its well, and its name in the tooltip. A pair of axes takes two
+ * thirds of the line, so wells stand in the same columns down the section. */
+function PropertyLine({
+  rows,
+  session,
+}: {
+  rows: Row[];
+  session: InspectorSession;
+  key?: string;
+}) {
+  return (
+    <>
+      <div
+        style={{
+          ...horizontal,
+          flexWrap: "wrap",
+          alignItems: "start",
+          columnGap: token("space.md"),
+          paddingLeft: token("metrics.inset"),
+          paddingRight: token("metrics.inset"),
+        }}
+      >
+        {rows.map((row) => {
+          const axes = "axes" in row.control ? row.control.axes.length : 1;
+          return (
+            <div
+              key={row.id}
+              id={`row:${row.id}`}
+              role="group"
+              label={row.label}
+              title={
+                row.locked ? "Locked layers can’t be edited." : row.label
+              }
+              style={{
+                ...horizontal,
+                flexGrow: Math.min(axes, 2),
+                minWidth: token(
+                  axes > 1
+                    ? "metrics.value_pair"
+                    : "axes" in row.control
+                      ? "metrics.value_well"
+                      : "metrics.value_column",
+                ),
+                paddingTop: token("space.xs"),
+                paddingBottom: token("space.xs"),
+              }}
+              onPointerDown={(event) => {
+                if (event.button === 2) requestRowMenu(event, row, session);
+              }}
+            >
+              <Cell plain={!inWell(row)}>
+                <Field row={row} session={session} marked />
+                <RowMarks row={row} session={session} />
+              </Cell>
+            </div>
+          );
+        })}
+      </div>
+      {rows.map((row) => (
+        <RowDetail key={row.id} row={row} session={session} />
+      ))}
+    </>
+  );
+}
+/** A section's rows: what reads by its mark in lines of cells, the rest one
+ * to a line after its label. */
+function Properties({
+  rows,
+  session,
+}: {
+  rows: Row[];
+  session: InspectorSession;
+  key?: string;
+}) {
+  return (
+    <>
+      {arrange(rows).map((line) =>
+        "cells" in line ? (
+          <PropertyLine
+            key={line.cells[0].id}
+            rows={line.cells}
+            session={session}
+          />
+        ) : (
+          <Property key={line.row.id} row={line.row} session={session} />
+        ),
+      )}
+    </>
+  );
+}
+
 function Property({
   row,
   session,
@@ -611,35 +835,6 @@ function Property({
     row.id === "vector-control.ghosts";
   const compactValue =
     compact || row.stepper || row.id === "vector-control.point.cornerRadius";
-  const requestMenu = (event: SurfaceEvent) =>
-    session.nativeRequest({
-      type: "row-menu",
-      anchor: event.currentTarget,
-      row: row.id,
-      items: row.pathNavigation
-        ? rowMenu(row)
-            .filter(
-              ({ action }) =>
-                action === "add-key" ||
-                action === "remove-animation" ||
-                action === "show-graph" ||
-                action.startsWith("ease:"),
-            )
-            .map((item) =>
-              item.action === "show-graph"
-                ? { ...item, label: "Edit Easing…" }
-                : item,
-            )
-        : partTransform
-          ? rowMenu(row).filter(
-              ({ action }) =>
-                action === "add-key" || action === "remove-animation",
-            )
-          : rowMenu(row),
-    });
-  const mark = row.animation ? (
-    <KeyframeMark row={row} session={session} partTransform={partTransform} />
-  ) : null;
   return (
     <div
       id={`row:${row.id}`}
@@ -651,7 +846,7 @@ function Property({
           !row.id.startsWith("vector-control.") &&
           row.control.kind !== "gradient"
         ) {
-          requestMenu(event);
+          requestRowMenu(event, row, session, partTransform);
         }
       }}
     >
@@ -673,9 +868,9 @@ function Property({
           row.control.kind === "text" && row.control.multiline
             ? {
                 height: null,
-                minHeight: token("metrics.row"),
-                paddingTop: token("metrics.pill_inset"),
-                paddingBottom: token("metrics.pill_inset"),
+                minHeight: token("metrics.inspector_row"),
+                paddingTop: token("space.xs"),
+                paddingBottom: token("space.xs"),
               }
             : compact
               ? { paddingLeft: token("metrics.gap"), paddingRight: token("metrics.gap") }
@@ -683,56 +878,11 @@ function Property({
                 ? { paddingRight: token("space.xs") }
                 : undefined
         }
-        leading={
-          row.pathNavigation || row.keyTrailing
-            ? undefined
-            : (mark ?? (compact || vectorLabel ? undefined : gutter))
-        }
         trailing={
-          trailingAction ? trailingAction : row.pathNavigation || row.keyTrailing ? (
-            mark
-          ) : row.id === "camera.focusDistance" ? (
-            <Action
-              id="pick-focus"
-              symbol="scope"
-              label="Pick Focus Distance"
-              tooltip="Click a surface in the viewer to focus there (Esc to cancel)"
-              disabled={disabled}
-              style={{ symbolSize: token("metrics.symbol_inline") }}
-              onActivate={() =>
-                session.send({
-                  type: "row-action",
-                  row: row.id,
-                  action: "pick-focus",
-                })
-              }
-            />
-          ) : row.linked !== undefined ? (
-            <Action
-              id={`link:${row.id}`}
-              // One glyph (the system has no slashed link: it drew
-              // nothing); its ink says linked or not.
-              symbol="link"
-              label="Lock aspect ratio"
-              tooltip={row.linked ? "Unlock Aspect Ratio" : "Lock Aspect Ratio"}
-              value={row.linked ? "linked" : "not linked"}
-              style={{
-                color: token(row.linked ? "colors.secondary" : "colors.faint"),
-                symbolSize: token("metrics.symbol_inline"),
-              }}
-              disabled={disabled}
-              onActivate={() =>
-                session.send({
-                  type: "row-action",
-                  row: row.id,
-                  action: "link",
-                })
-              }
-            />
-          ) : row.removable ? (
+          trailingAction ? trailingAction : row.removable ? (
             <Action
               id={`remove-animator-property:${row.id}`}
-              symbol="minus"
+              symbol="xmark"
               label={`Remove ${row.label}`}
               tooltip="Remove from Animator"
               style={{
@@ -801,43 +951,16 @@ function Property({
                 />
               );
             })}
+            <KeyframeMark row={row} session={session} />
           </div>
         ) : (
-          <Field row={row} session={session} />
+          <Cell plain={!inWell(row)}>
+            <Field row={row} session={session} />
+            <RowMarks row={row} session={session} partTransform={partTransform} />
+          </Cell>
         )}
       </InspectorRow>
-      {row.expression || row.error ? (
-        // Under its row, from the label's x to the panel's inset: the
-        // expression in the fixed-width face, as many lines as it has, and
-        // what is wrong with it or with the value. A valid one says nothing.
-        <div data-pm-slot="detail" style={column}>
-          {row.expression ? (
-            <TextField
-              id={`expression:${row.id}`}
-              label={`Expression for ${row.label}`}
-              binding={row.expression.binding.handle}
-              value={row.expression.source}
-              multiline
-              metadata={{ code: true }}
-              disabled={
-                disabled || !session.ready(row.expression.binding.handle)
-              }
-            />
-          ) : null}
-          {row.expression?.error ? (
-            <text role="status" style={problem}>
-              {row.expression.error}
-            </text>
-          ) : null}
-          {row.error ? (
-            <text role="status" style={problem}>
-              {row.error.kind === "number"
-                ? "Enter a number."
-                : `Enter a value from ${row.error.min} to ${row.error.max}.`}
-            </text>
-          ) : null}
-        </div>
-      ) : null}
+      <RowDetail row={row} session={session} />
     </div>
   );
 }
@@ -1572,6 +1695,8 @@ function VectorActions({
         ...vectorInset,
         flexWrap: "wrap",
         gap: token("metrics.gap"),
+        paddingTop: token("space.xs"),
+        paddingBottom: token("space.xs"),
       }}
     >
       {actions.map(({ id, label, value, disabled }) => (
@@ -1732,7 +1857,7 @@ function AnimatorDisclosure({
           onKeyDown={(event) => activate(event, toggle)}
           style={{
             ...horizontal,
-            height: token("metrics.row"),
+            height: token("metrics.inspector_row"),
             flexGrow: 1,
             justifyContent: "start",
             paddingLeft: token("metrics.inset"),
@@ -2045,6 +2170,7 @@ function TextAnimatorGroup({
             label={`Add to ${animator.name}`}
             tooltip=""
             symbol="plus"
+            style={{ symbolSize: token("metrics.symbol_inline") }}
             menu
             disabled={locked}
             onActivate={(event) =>
@@ -2060,7 +2186,8 @@ function TextAnimatorGroup({
             id={`remove-animator:${id}`}
             label={`Remove ${animator.name}`}
             tooltip=""
-            symbol="minus"
+            symbol="xmark"
+            style={{ symbolSize: token("metrics.symbol_inline") }}
             disabled={locked}
             onActivate={() =>
               session.send({ type: "remove-animator", animator: id })
@@ -2222,7 +2349,8 @@ function VectorAnimatorStack({
                 <Action
                   id={`remove-vector-animator:${animator.id}`}
                   label={`Remove ${animator.name}`}
-                  symbol="minus"
+                  symbol="xmark"
+                  style={{ symbolSize: token("metrics.symbol_inline") }}
                   disabled={locked}
                   onActivate={() =>
                     session.send({
@@ -2299,7 +2427,7 @@ function ToolColorRow({
   onChange: (next: string) => void;
 }) {
   return (
-    <InspectorRow id={`row:${id}`} label={label} leading={gutter}>
+    <InspectorRow id={`row:${id}`} label={label}>
       <ColourWell
         id={`value:${id}`}
         label={label}
@@ -2361,12 +2489,14 @@ function ToolDefaultsSection({
     <DisclosureGroup
       id="section:tool-defaults"
       label={title}
+      ruled
+      headingStyle={headingStyle(false)}
       open={!collapsed}
       onChange={(open) => setCollapsed(!open)}
     >
       {kind === "text" ? (
         <>
-          <InspectorRow id="row:tool.text.font" label="Font" leading={gutter}>
+          <InspectorRow id="row:tool.text.font" label="Font">
             <Action
               id="value:tool.text.font"
               label="Font"
@@ -2383,7 +2513,7 @@ function ToolDefaultsSection({
               }
             />
           </InspectorRow>
-          <InspectorRow id="row:tool.text.weight" label="Weight" leading={gutter}>
+          <InspectorRow id="row:tool.text.weight" label="Weight">
             <PopUpButton
               id="value:tool.text.weight"
               label="Weight"
@@ -2398,7 +2528,7 @@ function ToolDefaultsSection({
               }}
             />
           </InspectorRow>
-          <InspectorRow id="row:tool.text.size" label="Size" leading={gutter}>
+          <InspectorRow id="row:tool.text.size" label="Size">
             <NumberField
               id="value:tool.text.size"
               label="Size"
@@ -2423,7 +2553,7 @@ function ToolDefaultsSection({
             value={toolState.defaults.text.color}
             onChange={(color) => commit("text", { color })}
           />
-          <InspectorRow id="row:tool.text.italic" label="Italic" leading={gutter}>
+          <InspectorRow id="row:tool.text.italic" label="Italic">
             <Checkbox
               id="value:tool.text.italic"
               label="Italic"
@@ -2434,7 +2564,7 @@ function ToolDefaultsSection({
               }
             />
           </InspectorRow>
-          <InspectorRow id="row:tool.text.align" label="Alignment" leading={gutter}>
+          <InspectorRow id="row:tool.text.align" label="Alignment">
             <SegmentedControl
               id="value:tool.text.align"
               label="Alignment"
@@ -2447,7 +2577,7 @@ function ToolDefaultsSection({
               }}
             />
           </InspectorRow>
-          <InspectorRow id="row:tool.text.tracking" label="Tracking" leading={gutter}>
+          <InspectorRow id="row:tool.text.tracking" label="Tracking">
             <NumberField
               id="value:tool.text.tracking"
               label="Tracking"
@@ -2464,7 +2594,7 @@ function ToolDefaultsSection({
               }}
             />
           </InspectorRow>
-          <InspectorRow id="row:tool.text.leading" label="Leading" leading={gutter}>
+          <InspectorRow id="row:tool.text.leading" label="Leading">
             <NumberField
               id="value:tool.text.leading"
               label="Leading"
@@ -2484,7 +2614,7 @@ function ToolDefaultsSection({
         </>
       ) : kind === "shape" ? (
         <>
-          <InspectorRow id="row:tool.shape.variant" label="Variant" leading={gutter}>
+          <InspectorRow id="row:tool.shape.variant" label="Variant">
             <PopUpButton
               id="value:tool.shape.variant"
               label="Variant"
@@ -2517,7 +2647,6 @@ function ToolDefaultsSection({
           <InspectorRow
             id="row:tool.shape.strokeWidth"
             label="Stroke Width"
-            leading={gutter}
           >
             <NumberField
               id="value:tool.shape.strokeWidth"
@@ -2539,7 +2668,6 @@ function ToolDefaultsSection({
           <InspectorRow
             id="row:tool.shape.cornerRadius"
             label="Corner Radius"
-            leading={gutter}
           >
             <NumberField
               id="value:tool.shape.cornerRadius"
@@ -2558,7 +2686,7 @@ function ToolDefaultsSection({
               }}
             />
           </InspectorRow>
-          <InspectorRow id="row:tool.shape.sides" label="Sides" leading={gutter}>
+          <InspectorRow id="row:tool.shape.sides" label="Sides">
             <NumberField
               id="value:tool.shape.sides"
               label="Sides"
@@ -2589,7 +2717,6 @@ function ToolDefaultsSection({
           <InspectorRow
             id="row:tool.pen.strokeWidth"
             label="Stroke Width"
-            leading={gutter}
           >
             <NumberField
               id="value:tool.pen.strokeWidth"
@@ -2615,7 +2742,7 @@ function ToolDefaultsSection({
             value={toolState.defaults.pen.fill}
             onChange={(fill) => commit("pen", { fill })}
           />
-          <InspectorRow id="row:tool.pen.closed" label="Closed" leading={gutter}>
+          <InspectorRow id="row:tool.pen.closed" label="Closed">
             <Checkbox
               id="value:tool.pen.closed"
               label="Closed"
@@ -2678,6 +2805,90 @@ function InspectorSectionSlotView({
     </div>
   );
 }
+
+const headingStyle = (quiet: boolean) => ({
+  height: token("metrics.inspector_row"),
+  minHeight: token("metrics.inspector_row"),
+  ...(quiet ? { color: token("colors.secondary") } : {}),
+});
+/** The switch that turns one of a stack's items on and off. */
+const enabled = (rows: Row[]) =>
+  rows.find((row) => row.control.kind === "toggle" && row.label === "Enabled");
+/** One of a section's stack (a mask, an audio effect), headed as an effect
+ * is: its switch, its name and what removes it. */
+function StackHead({
+  name,
+  enabled: row,
+  off,
+  session,
+  children,
+}: {
+  name: string;
+  enabled?: Row;
+  off?: boolean;
+  session: InspectorSession;
+  children?: ComponentChildren;
+  key?: string;
+}) {
+  return (
+    <>
+      <div
+        role="group"
+        label={name}
+        onPointerDown={(event) => {
+          if (row && event.button === 2) requestRowMenu(event, row, session);
+        }}
+        style={{
+          ...horizontal,
+          height: token("metrics.inspector_row"),
+          paddingLeft: token("metrics.inset"),
+          paddingRight: token("space.sm"),
+        }}
+      >
+        {row ? <Field row={row} session={session} /> : null}
+        <text
+          style={{
+            color: token(off ? "colors.muted" : "colors.text"),
+            fontSize: token("typography.label"),
+            fontWeight: token("typography.semibold_weight"),
+            flexGrow: 1,
+            overflow: "hidden",
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
+            ...(row ? { paddingLeft: token("metrics.gap") } : {}),
+          }}
+        >
+          {name}
+        </text>
+        {row ? <RowMarks row={row} session={session} /> : null}
+        {children}
+      </div>
+      {row ? <RowDetail row={row} session={session} /> : null}
+    </>
+  );
+}
+/** A switch named as its section (Extrude) stands in the heading: the
+ * section is on or off, not a row that says its title again. */
+const headed = (section: Section) => {
+  const [row] = section.rows;
+  return row?.control.kind === "toggle" &&
+    row.label === section.title &&
+    !row.hidden
+    ? row
+    : undefined;
+};
+/** Nothing in it yet: one quiet line that says it can have something. */
+const empty = (section: Section) =>
+  section.rows.every((row) => row.hidden || row === headed(section)) &&
+  !section.masks?.length &&
+  !section.animators?.length &&
+  !section.vectorAnimators?.length &&
+  !section.audioEffects?.length &&
+  !section.finishes?.length &&
+  !section.vectorActions?.length &&
+  !section.vectorDisclosure &&
+  !section.parts &&
+  !section.note;
 
 export function InspectorPanel({
   session,
@@ -2757,13 +2968,16 @@ export function InspectorPanel({
             : `section-action:${section.id}`
         }
         label={label}
-        symbol={sectionSymbols[action] ?? "plus"}
-        children={sectionShort[action] ?? label}
+        symbol={sectionSymbols[action] ?? ""}
+        children={sectionShort[action]}
         style={{
-          gap: token("metrics.border"),
-          paddingLeft: token("metrics.gap"),
-          paddingRight: token("metrics.gap"),
-          color: token("colors.muted"),
+          ...(sectionShort[action]
+            ? {
+                paddingLeft: token("metrics.gap"),
+                paddingRight: token("metrics.gap"),
+              }
+            : {}),
+          color: token("colors.secondary"),
           fontSize: token("typography.label"),
           symbolSize: token("metrics.symbol_inline"),
         }}
@@ -2917,6 +3131,7 @@ export function InspectorPanel({
               id={`section:${section.id}`}
             label={section.title}
             open={!section.collapsed}
+            ruled
             style={
               section.id === "vector-point"
                 ? { background: token("colors.accent_wash") }
@@ -2924,6 +3139,11 @@ export function InspectorPanel({
                   ? { background: token("colors.selected_fill") }
                   : undefined
             }
+            headingStyle={headingStyle(
+              section.id === "effects" && effects
+                ? effects.controller.snapshot().effectCount === 0
+                : empty(section),
+            )}
             onChange={(open) =>
               session.send({
                 type: "collapse",
@@ -2953,11 +3173,7 @@ export function InspectorPanel({
                   symbol="plus"
                   menu
                   disabled={locked}
-                  style={{
-                    ...well,
-                    background: token("colors.accent_wash"),
-                    color: token("colors.accent"),
-                  }}
+                  style={{ symbolSize: token("metrics.symbol_inline") }}
                   onActivate={(event) =>
                     session.nativeRequest({
                       type: "vector-menu",
@@ -3007,6 +3223,7 @@ export function InspectorPanel({
                     id="audio:add-effect"
                     label="Add Audio Effect"
                     symbol="plus"
+                    style={{ symbolSize: token("metrics.symbol_inline") }}
                     menu
                     disabled={locked}
                     onActivate={(event) =>
@@ -3023,11 +3240,16 @@ export function InspectorPanel({
                   id="inspector:add-effect"
                   label="Add effect"
                   symbol="plus"
+                  style={{ symbolSize: token("metrics.symbol_inline") }}
                   disabled={target.kind !== "layers" || target.first.locked}
                   onActivate={() => {
                     void effects.controller.add().catch(session.onError);
                   }}
                 />
+              ) : headed(section) ? (
+                <div style={{ paddingRight: token("metrics.gap") }}>
+                  <Field row={headed(section)!} session={session} />
+                </div>
               ) : section.actions ? (
                 // Several actions (Time) stand in a row at the trailing edge.
                 <div style={{ ...horizontal, gap: token("metrics.border") }}>
@@ -3084,17 +3306,19 @@ export function InspectorPanel({
               />
             ))}
             {section.audioEffects?.flatMap((fx) => [
-              <InspectorRow
+              <StackHead
                 key={fx.id}
-                label={fx.name}
-                leading={gutter}
-                labelStyle={fx.on ? undefined : { color: token("colors.muted") }}
+                name={fx.name}
+                enabled={enabled(fx.rows)}
+                off={!fx.on}
+                session={session}
               >
                 <Action
                   id={`remove-audio:${fx.id}`}
                   label={`Remove ${fx.name}`}
                   tooltip="Remove Audio Effect"
-                  symbol="minus"
+                  symbol="xmark"
+                  style={{ symbolSize: token("metrics.symbol_inline") }}
                   disabled={locked}
                   onActivate={() =>
                     session.send({
@@ -3104,30 +3328,40 @@ export function InspectorPanel({
                     })
                   }
                 />
-              </InspectorRow>,
+              </StackHead>,
               ...(fx.graph
                 ? [<AudioGraph key={`${fx.id}:graph`} card={fx} />]
                 : []),
-              ...fx.rows.map((row) => (
-                <Property key={row.id} row={row} session={session} />
-              )),
+              ...fx.rows
+                .filter((row) => row !== enabled(fx.rows))
+                .map((row) => (
+                  <Property key={row.id} row={row} session={session} />
+                )),
             ])}
             {section.masks?.flatMap((mask) => [
-              <InspectorRow key={mask.id} label={mask.name} leading={gutter}>
+              <StackHead
+                key={mask.id}
+                name={mask.name}
+                enabled={enabled(mask.rows)}
+                session={session}
+              >
                 <Action
                   id={`remove-mask:${mask.id}`}
                   label={`Remove ${mask.name}`}
                   tooltip="Remove Mask"
-                  symbol="minus"
+                  symbol="xmark"
+                  style={{ symbolSize: token("metrics.symbol_inline") }}
                   disabled={target.kind === "layers" && target.first.locked}
                   onActivate={() =>
                     session.send({ type: "remove-mask", mask: mask.id })
                   }
                 />
-              </InspectorRow>,
-              ...mask.rows.map((row) => (
-                <Property key={row.id} row={row} session={session} />
-              )),
+              </StackHead>,
+              <Properties
+                key={`${mask.id}:rows`}
+                rows={mask.rows.filter((row) => row !== enabled(mask.rows))}
+                session={session}
+              />,
             ])}
             {section.parts ? (
               <PartsTree
@@ -3138,11 +3372,12 @@ export function InspectorPanel({
                 locked={target.kind === "layers" && target.first.locked}
               />
             ) : (
-              section.rows
-                .filter((row) => !row.hidden)
-                .map((row) => (
-                  <Property key={row.id} row={row} session={session} />
-                ))
+              <Properties
+                rows={section.rows.filter(
+                  (row) => !row.hidden && row !== headed(section),
+                )}
+                session={session}
+              />
             )}
             {section.vectorActions?.length ? (
               <VectorActions

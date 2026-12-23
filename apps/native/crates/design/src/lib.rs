@@ -380,6 +380,13 @@ pub struct Metrics {
     /// The most a row's label takes before its value; it gives way first
     /// when the panel is too narrow for both.
     pub label_column: f32,
+    /// An inspector row: a `field` and the room that parts it from the next.
+    pub inspector_row: f32,
+    /// The least a marked value keeps in a line of wells ("100%" with its
+    /// mark and its keyframe), and a pair of axes in one: a narrower panel
+    /// gives each a line of its own.
+    pub value_well: f32,
+    pub value_pair: f32,
     /// Keyframe-toggle diamond and its column.
     pub keyframe: f32,
     /// Timeline geometry.
@@ -1131,11 +1138,14 @@ impl Tokens {
                 pill_radius: radius.md,
                 pill_inset: space.hair,
                 segment_radius: radius.nested(radius.md, space.hair),
-                field: 22.,
+                field: 24.,
+                inspector_row: 32.,
+                value_well: 84.,
+                value_pair: 164.,
                 value_column: 128.,
                 align_well: 72.,
                 value_column_most: 240.,
-                label_column: 120.,
+                label_column: 126.,
                 keyframe: 9.,
                 // v1's row height: the strip is 26 pt, tall enough for its
                 // material to read, with no density lost against v1.

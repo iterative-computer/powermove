@@ -62,16 +62,15 @@ test("one text layer: who it is, how to align it, then its values", () => {
     ...align("composition"),
     ...distribute(" disabled"),
     'DisclosureTriangle "Transform" open',
-    'Button "Keyframe, Opacity" = "not animated"',
-    '"Opacity"',
     'NumberInput "Opacity" = "100 percent"',
+    'Button "Keyframe, Opacity" = "not animated"',
   ]);
   expect(usual.tabStops).toEqual([
     "Add Effect",
     "Align Left",
     "Transform",
-    "Keyframe, Opacity",
     "Opacity",
+    "Keyframe, Opacity",
   ]);
 });
 
@@ -114,12 +113,10 @@ test("with no layer selected it shows the composition", async () => {
   expect(composition.lines).toEqual([
     'Group "Properties"',
     'DisclosureTriangle "Composition" open',
-    'Button "Keyframe, Width" = "not animated"',
-    '"Width"',
     'NumberInput "Width" = "100 percent"',
-    'Button "Keyframe, Frame Rate" = "not animated"',
-    '"Frame Rate"',
+    'Button "Keyframe, Width" = "not animated"',
     'NumberInput "Frame Rate" = "100 percent"',
+    'Button "Keyframe, Frame Rate" = "not animated"',
     'ColorWell "Background" = "#F5F3EF"',
     '"Select a layer to edit its properties."',
   ]);
@@ -158,8 +155,8 @@ test("a locked layer shows its values and changes nothing", async () => {
     "+ (Locked layers can’t be edited.)",
     ...changed(align("composition", " disabled")),
     '+ Group "Opacity" (Locked layers can’t be edited.)',
-    '~ Button "Keyframe, Opacity" = "not animated" disabled',
     '~ NumberInput "Opacity" = "100 percent" disabled',
+    '~ Button "Keyframe, Opacity" = "not animated" disabled',
   ]);
   expect(locked.tabStops).toEqual(["Transform"]);
 });
@@ -180,9 +177,8 @@ test("an audio layer has nothing to align and takes no effects", async () => {
     '"Headline"',
     '"· Audio"',
     'DisclosureTriangle "Transform" open',
-    'Button "Keyframe, Opacity" = "not animated"',
-    '"Opacity"',
     'NumberInput "Opacity" = "100 percent"',
+    'Button "Keyframe, Opacity" = "not animated"',
   ]);
 });
 
@@ -211,8 +207,8 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
     "a value that cannot be edited now",
     (_, row) => (row.disabled = true),
     [
-      '~ Button "Keyframe, Opacity" = "not animated" disabled',
       '~ NumberInput "Opacity" = "100 percent" disabled',
+      '~ Button "Keyframe, Opacity" = "not animated" disabled',
     ],
   ],
   [
@@ -224,9 +220,8 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
     "a closed section",
     (value) => (value.sections[0].collapsed = true),
     [
-      '- Button "Keyframe, Opacity"',
-      '- "Opacity"',
       '- NumberInput "Opacity"',
+      '- Button "Keyframe, Opacity"',
       '~ DisclosureTriangle "Transform" closed',
     ],
   ],
@@ -239,8 +234,9 @@ test("an expression stands under the value it drives", async () => {
   const { lines } = await show((_, row) => {
     row.expression = { binding: binding("expr"), source: "t", error: null };
   });
-  expect(lines.slice(-2)).toEqual([
+  expect(lines.slice(-3)).toEqual([
     'NumberInput "Opacity" = "100 percent"',
+    'Button "Keyframe, Opacity" = "not animated"',
     'TextInput "Expression for Opacity" = "t"',
   ]);
 });
@@ -403,7 +399,7 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
     expect(ax("value:position:X")).toMatchObject({
       role: "NumberInput",
       label: "Position X",
-      value: "960 pixels",
+      value: "960",
       step: 1,
       increment: true,
       decrement: true,
@@ -421,12 +417,12 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
       "inspector:add-effect",
       "align:left",
       "Transform",
-      "key:position",
       "value:position:X",
       "value:position:Y",
-      "key:scale",
+      "key:position",
       "value:scale:0",
       "link:scale",
+      "key:scale",
       "value:visible",
       "value:colour",
       "hex:colour",
@@ -953,4 +949,36 @@ test("Custom Spring previews Bounce and Speed and edits the existing tracks only
     await p.dispose();
     await f.session.dispose();
   }
+});
+
+test("a mask is headed as an effect is: its switch, its name, its removal", async () => {
+  const { lines } = await show((value, row) => {
+    row.hidden = true;
+    value.sections[0].masks = [
+      {
+        id: "m1",
+        name: "Mask 1",
+        rows: [
+          {
+            id: "m.m1.on",
+            label: "Enabled",
+            animation: "static",
+            control: { kind: "toggle", value: true, binding: binding("on") },
+          },
+          numberRow("m.m1.w", "Width"),
+          numberRow("m.m1.h", "Height"),
+        ],
+      },
+    ];
+  });
+  expect(lines.slice(-8)).toEqual([
+    'CheckBox "Enabled" on',
+    '"Mask 1"',
+    'Button "Keyframe, Enabled" = "not animated"',
+    'Button "Remove Mask 1" (Remove Mask)',
+    'NumberInput "Width" = "100 percent"',
+    'Button "Keyframe, Width" = "not animated"',
+    'NumberInput "Height" = "100 percent"',
+    'Button "Keyframe, Height" = "not animated"',
+  ]);
 });

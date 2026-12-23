@@ -82,17 +82,16 @@ test("a layer's effects in order, the open one with its parameter", () => {
     'Button "Reset Glow" (Reset Effect)',
     'Button "Remove Glow" (Remove Effect)',
     'Group "Glow"',
-    'Button "Keyframe, Radius" (not animated)',
-    '"Radius"',
     'NumberInput "Radius" = "24 pixels"',
+    'Button "Keyframe, Radius" (not animated)',
     ...effect("Film Grain", "2 of 2", ""),
     'Button "Add Effect…"',
   ]);
   expect(usual.tabStops).toEqual([
     "Add Effect",
     "Effects",
-    "Keyframe, Radius",
     "Radius",
+    "Keyframe, Radius",
     "Add Effect…",
   ]);
 });
@@ -139,10 +138,11 @@ test.each<[string, string, string[]]>([
     [
       '+ "Not installed" (Glow isn’t installed. The layer draws without it, and exports stop until it’s installed or removed.)',
       '~ Button "Reset Glow" disabled (Reset Effect)',
-      '~ Button "Keyframe, Radius" disabled (not animated)',
       '- NumberInput "Radius"',
+      '+ Group "Radius"',
       '+ "Radius, custom value, read only"',
       '+ "Custom value"',
+      '~ Button "Keyframe, Radius" disabled (not animated)',
     ],
   ],
   [
@@ -154,9 +154,8 @@ test.each<[string, string, string[]]>([
       '+ ListItem "Glow effect, enabled, collapsed, 1 of 2" selected',
       '+ Button "Expand Glow" closed',
       '- Group "Glow"',
-      '- Button "Keyframe, Radius"',
-      '- "Radius"',
       '- NumberInput "Radius"',
+      '- Button "Keyframe, Radius"',
     ],
   ],
   [
@@ -405,8 +404,8 @@ test("empty effects is one quiet row and shows a wash only for accepted drops", 
     nodes(f.root).some((n) => n.props.id === "layer-effects:add-bottom"),
   ).toBe(false);
   expect(empty().props.style).toMatchObject({
-    minHeight: { token: "metrics.row" },
-    color: { token: "colors.secondary" },
+    minHeight: { token: "metrics.inspector_row" },
+    color: { token: "colors.muted" },
     fontSize: { token: "typography.body" },
   });
   await event(f.root, empty().id, "dragover", {
