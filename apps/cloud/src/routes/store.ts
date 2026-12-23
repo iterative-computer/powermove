@@ -3,7 +3,7 @@ import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, lte, or, sql } f
 import { ApiError, Category, clientApi, Store } from '@powermove/registry/wire';
 import { EXTENSION_API_VERSION } from '@powermove/registry/manifest';
 import { base64url } from '../base64url';
-import { clientIp, enforce } from '../abuse';
+import { clientIp, enforce, rateLimited } from '../abuse';
 import { decodeLoose, hashObject, hexToBytes, sha256Hex } from '@powermove/registry/git';
 import { diffTrees } from '@powermove/registry/diff';
 import { normalizePath, SnapshotError, treesOf } from '@powermove/registry/snapshot';
@@ -13,16 +13,14 @@ import type { Context } from 'hono';
 import type { Env } from '../env';
 import type { Db } from '../db/client';
 import { extensions, featured, objects, publishers, refs, releaseObjects, releases, repos } from '../db/schema';
-import { lineageFor, toDetail, toListing, toRelease } from '../dto';
+import { latestColumns, lineageFor, lineagesFor, releaseColumns, toDetail, toListing, toRelease } from '../dto';
 import { canBrowse, canReadFiles, canViewDetail, updateOffered, type Viewer } from '../lifecycle';
-type Repo = typeof repos.$inferSelect;
 type Release = typeof releases.$inferSelect;
-type ListingRow = {
-  repo: Repo;
-  extension: typeof extensions.$inferSelect;
-  owner: typeof publishers.$inferSelect;
-  latest: Release | null;
-};
+type ListingRow = Awaited<ReturnType<typeof listingQuery>>[number];
+/** A shelf of the Store's front page shows this many listings. */
+const SHELF = 12;
+/** The detail page lists at most this many releases, newest first. */
+const DETAIL_RELEASES = 200;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const bad = () => new ApiError({ error: 'bad_request' });
 const missing = () => new ApiError({ error: 'not_found' });
@@ -48,9 +46,12 @@ async function viewer(c: Context<Env>): Promise<Viewer> {
   ).limit(1);
   return { publisherId: publisher?.id ?? null, admin: false };
 }
-/** Listings with `latest` the newest release an app running `api` can install (null: none). */
+/**
+ * Listings with `latest` the newest release an app running `api` can install (null: none), as its summary columns:
+ * a catalog read never loads a release's manifest or file inventory.
+ */
 export function listingQuery(db: Db, api: number) {
-  return db.select({ repo: repos, extension: extensions, owner: publishers, latest: releases })
+  return db.select({ repo: repos, extension: extensions, owner: publishers, latest: latestColumns })
     .from(repos).innerJoin(extensions, eq(extensions.repoId, repos.id))
     .innerJoin(publishers, eq(publishers.id, repos.ownerId))
     .leftJoin(releases, compatibleLatest(api));
@@ -69,9 +70,13 @@ export async function onlyNewer(db: Db, repoId: string, api: number) {
   }).from(releases).where(eq(releases.repoId, repoId));
   return row?.newer === true;
 }
-async function listing(db: Db, row: ListingRow) {
-  return toListing(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo));
+/** The rows as listings, in order; their fork lineage is one query for all of them. */
+async function listings(db: Db, rows: ListingRow[]) {
+  const lineage = await lineagesFor(db, rows.map((row) => row.repo));
+  return rows.map((row) => toListing(row.repo, row.extension, row.owner, row.latest, lineage.get(row.repo.id) ?? null));
 }
+// JS Dates have millisecond precision; sort and seek on that same precision.
+const newTime = sql<Date>`date_trunc('milliseconds', ${repos.updatedAt})`;
 /** Listings an app is offered: public, and with a release it can run (`listingQuery`'s `latest`). */
 function browseFilter() {
   return and(
@@ -360,6 +365,11 @@ export const storeRoutes = new Hono<Env>()
   // newer extension API than it sends. Metadata (JSON) changes with every publish, yank and moderation decision: it is
   // revalidated on every use, and kept by no cache when read signed in (the owner's head, hidden repos).
   .use('*', async (c, next) => {
+    // Most of these routes are read signed out, icons and reports included (they share this path): an address is held
+    // to a pace no app reaches, a first visit's icons counted.
+    if (!(await c.env.RL_STORE.limit({ key: clientIp(c) })).success) {
+      rateLimited(c, 60);
+    }
     apiOf(c);
     await next();
     if (!c.res.headers.has('Cache-Control')) {
@@ -368,45 +378,40 @@ export const storeRoutes = new Hono<Env>()
     c.res.headers.append('Vary', 'Authorization, Cookie');
   })
   .get('/browse', async (c) => {
-    const db = c.var.data.db, v = await viewer(c);
-    // Browse still loads the catalog; a later windowed section query can cap this at the database.
-    const base = await listingQuery(db, apiOf(c)).where(browseFilter());
-    const available = new Map(
-      base.filter((row) => canBrowse(row.repo, v) && row.latest).map((row) => [row.repo.id, row]),
-    );
+    const db = c.var.data.db, v = await viewer(c), api = apiOf(c);
     const pinned = await db.select().from(featured).where(inArray(featured.section, ['featured', 'picks'])).orderBy(
       asc(featured.position),
     );
-    const section = async (id: 'featured' | 'picks', title: string) => ({
-      id,
-      title,
-      items: await Promise.all(
-        pinned.filter((p) => p.section === id).flatMap((p) => {
-          const row = available.get(p.repoId);
-          return row ? [row] : [];
-        }).map((row) => listing(db, row)),
-      ),
-    });
-    const newest = [...available.values()].sort((a, b) =>
-      b.repo.updatedAt.getTime() - a.repo.updatedAt.getTime() || b.repo.id.localeCompare(a.repo.id)
-    );
+    // The database cuts each shelf: the newest overall and in each category, and the pinned ones. A front page
+    // loads at most that many listings, whatever the catalog holds.
+    const newest = sql`${newTime} desc, ${repos.id} desc`;
+    const ranked = db.select({
+      repoId: repos.id,
+      overall: sql<number>`row_number() over (order by ${newest})`.as('overall'),
+      inCategory: sql<number>`row_number() over (partition by ${extensions.category} order by ${newest})`.as('in_category'),
+    }).from(repos).innerJoin(extensions, eq(extensions.repoId, repos.id)).leftJoin(releases, compatibleLatest(api))
+      .where(browseFilter()).as('ranked');
+    const rows = await listingQuery(db, api).innerJoin(ranked, eq(ranked.repoId, repos.id)).where(or(
+      lte(ranked.overall, SHELF),
+      lte(ranked.inCategory, SHELF),
+      pinned.length ? inArray(repos.id, pinned.map((p) => p.repoId)) : undefined,
+    )).orderBy(newest);
+    const items = await listings(db, rows.filter((row) => canBrowse(row.repo, v) && row.latest));
+    const shelf = (id: 'featured' | 'picks') =>
+      pinned.filter((p) => p.section === id).flatMap((p) => items.find((item) => item.repoId === p.repoId) ?? []);
     const sections: {
       id: 'featured' | 'picks' | 'new' | typeof Category.options[number];
       title: string;
-      items: Awaited<ReturnType<typeof listing>>[];
-    }[] = [await section('featured', 'Featured'), await section('picks', 'Picks'), {
+      items: typeof items;
+    }[] = [{ id: 'featured', title: 'Featured', items: shelf('featured') }, { id: 'picks', title: 'Picks', items: shelf('picks') }, {
       id: 'new',
       title: 'New',
-      items: await Promise.all(newest.slice(0, 12).map((row) => listing(db, row))),
+      items: items.slice(0, SHELF),
     }];
     for (const category of Category.options) {
-      const rows = newest.filter((row) => row.extension.category === category).slice(0, 12);
-      if (rows.length) {
-        sections.push({
-          id: category,
-          title: category[0]!.toUpperCase() + category.slice(1),
-          items: await Promise.all(rows.map((row) => listing(db, row))),
-        });
+      const inCategory = items.filter((item) => item.category === category).slice(0, SHELF);
+      if (inCategory.length) {
+        sections.push({ id: category, title: category[0]!.toUpperCase() + category.slice(1), items: inCategory });
       }
     }
     return c.json({ sections });
@@ -415,8 +420,6 @@ export const storeRoutes = new Hono<Env>()
     const query = Store.Extensions.Req.shape.query.parse(c.req.query());
     const db = c.var.data.db, v = await viewer(c), sort = query.sort ?? 'new', limit = query.limit ?? 24;
     const cursor = query.cursor ? decodeCursor(query.cursor, sort) : null;
-    // JS Dates have millisecond precision; sort and seek on that same precision.
-    const newTime = sql<Date>`date_trunc('milliseconds', ${repos.updatedAt})`;
     const column = sort === 'new' ? newTime : sort === 'installs' ? extensions.installCount : extensions.name;
     const value = cursor ? sort === 'new' ? new Date(cursor[0] as string) : cursor[0] : null;
     const keyset = cursor
@@ -457,25 +460,31 @@ export const storeRoutes = new Hono<Env>()
         ? last.extension.installCount
         : last.extension.name);
     return c.json({
-      items: await Promise.all(page.map((row) => listing(db, row))),
+      items: await listings(db, page),
       nextCursor: visible.length > limit && last ? encodeCursor(sortValue!, last.repo.id) : null,
     });
   })
   .get('/x/:handle/:slug', async (c) => {
     const { handle, slug } = Store.Detail.Req.shape.params.parse(c.req.param());
     const db = c.var.data.db, api = apiOf(c), v = await viewer(c), row = await coordinate(db, handle, slug, v, api);
-    // The owner publishes the next release on this page: it lists every release, withdrawn ones and ones newer than
-    // `api` included, so the next version goes above all of them, with the head it must name as its parent.
+    // The owner publishes the next release on this page: it lists withdrawn releases and ones newer than `api` too, so
+    // the next version goes above them, with the head it must name as its parent. Every viewer gets the newest
+    // `DETAIL_RELEASES`, without their file inventories.
     const owner = v.publisherId === row.repo.ownerId;
     if (!owner && await onlyNewer(db, row.repo.id, api)) {
       throw missing();
     }
-    const releaseRows = await db.select().from(releases).where(
+    const releaseRows = await db.select(releaseColumns).from(releases).where(
       and(eq(releases.repoId, row.repo.id), owner ? undefined : lte(releases.apiVersion, api)),
     ).orderBy(
       desc(releases.publishedAt),
       desc(releases.id),
-    );
+    ).limit(DETAIL_RELEASES);
+    // The release on offer is always among them, also below that many withdrawn or too-new ones.
+    const offered = row.latest?.id;
+    if (offered && !releaseRows.some(({ id }) => id === offered)) {
+      releaseRows.splice(-1, 1, ...await db.select(releaseColumns).from(releases).where(eq(releases.id, offered)));
+    }
     const detail = toDetail(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo), releaseRows);
     if (owner) {
       const [main] = await db.select({ sha: refs.sha }).from(refs).where(and(eq(refs.repoId, row.repo.id), eq(refs.name, 'main')))
@@ -546,10 +555,13 @@ export const storeRoutes = new Hono<Env>()
     return c.json({
       items: items.map((item) => {
         const row = byRepo.get(item.repoId), existing = byRelease.get(item.releaseId);
-        if (!row) {
+        const detail = row && canViewDetail(row.repo, v);
+        // A listing the viewer may not open is answered like an id that was never a listing: its id tells nobody that
+        // it is hidden or removed, nor whose it was. One its owner deleted says that and no more.
+        if (!row || detail !== 'ok') {
           return {
             repoId: item.repoId,
-            state: 'removed' as const,
+            state: detail === 'gone_tombstoned' ? 'tombstoned' as const : 'removed' as const,
             ownerPublisherId: null,
             current: { yanked: false },
             latest: null,
@@ -557,14 +569,7 @@ export const storeRoutes = new Hono<Env>()
             slug: null,
           };
         }
-        const detail = canViewDetail(row.repo, v);
-        const state = detail === 'gone_removed'
-          ? 'removed' as const
-          : detail === 'gone_tombstoned'
-          ? 'tombstoned' as const
-          : row.repo.moderation === 'hidden'
-          ? 'hidden' as const
-          : 'ok' as const;
+        const state = row.repo.moderation === 'hidden' ? 'hidden' as const : 'ok' as const;
         const latest = row.latest && updateOffered(row.repo, row.latest)
           ? {
             releaseId: row.latest.id,

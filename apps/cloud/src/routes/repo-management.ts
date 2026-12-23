@@ -43,6 +43,7 @@ export const repoManagement = new Hono<Env>()
    const {handle,slug}=Publish.PatchRepo.Req.shape.params.parse(c.req.param());
    const body=Publish.PatchRepo.Req.shape.body.parse(await c.req.json().catch(()=>null));
    const {owner,repo}=await owned(c,handle,slug);
+   await enforce(c,'listing_patch_user',owner.userId!);
    const iconKey=await storeIcon(c.env.ICONS,body.iconPng);
    const [updated]=await c.var.data.db.update(repos).set({...(body.visibility?{visibility:body.visibility}:{}),updatedAt:new Date()}).where(eq(repos.id,repo.id)).returning();
    if (body.listing || iconKey) await c.var.data.db.update(extensions).set({...body.listing,...(iconKey?{iconKey}:{})}).where(eq(extensions.repoId,repo.id));

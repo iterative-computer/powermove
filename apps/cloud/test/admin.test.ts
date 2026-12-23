@@ -162,11 +162,12 @@ test('grant by email, revoke, and never the last admin', () =>
 test('web sign-in hands its one-time token only to ADMIN_ORIGIN, then the PKCE exchange', () =>
   withData(async (data) => {
     const env = makeEnv(data), app = createApp({ data: () => data });
-    const browser = await seedSession(data, env);
     const verifier = b64(crypto.getRandomValues(new Uint8Array(32)));
     const challenge = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', Uint8Array.from(atob(verifier.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)))));
     const state = crypto.randomUUID().replaceAll('-', '');
     await data.db.insert(desktopAuth).values({ state, challenge, expiresAt: new Date(Date.now() + 600000) });
+    // The browser signs in after the flow starts, as it does through Google.
+    const browser = await seedSession(data, env);
 
     const done = await app.request(`/v1/auth/web/done?state=${state}`, { headers: browser.headers }, env);
     expect(done.status).toBe(302);
