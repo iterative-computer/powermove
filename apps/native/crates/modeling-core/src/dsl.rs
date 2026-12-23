@@ -256,6 +256,18 @@ impl BuiltScene {
 
 /// Four significant digits are plenty for reading.
 fn push_short(s: &mut String, v: f64) {
+    // The volume of a small part in metres would otherwise read as 0.
+    if v.abs() > 1e-30 && v.abs() < 1e-3 {
+        let (mut m, mut e) = (v, 0);
+        while m.abs() < 0.9995 {
+            m *= 10.0;
+            e -= 1;
+        }
+        crate::glb::push_f64(s, fround(m * 1000.0) / 1000.0);
+        s.push('e');
+        crate::glb::push_i64(s, e);
+        return;
+    }
     let mut step = 1.0;
     while v.abs() < 1000.0 * step && step > 1e-6 {
         step /= 10.0;

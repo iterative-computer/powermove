@@ -447,21 +447,23 @@ pub fn hollow(m: &Mesh, t: f64, open: bool) -> Result<Option<Mesh>> {
     stitch(faces, None).map(Some)
 }
 
-/// Supporting-plane segmented fillet on convex edges.
+/// Round or chamfer the chosen edges. Convex bodies are cut by planes.
 pub fn bevel(m: &Mesh, edges: &str, width: f64, steps: usize) -> Result<Mesh> {
+    let matches = crate::bevel::selector(edges)
+        .ok_or("unknown edges (all sharp top bot rim vertical horizontal)")?;
     let fc = m.face_count();
     let mut ns = Vec::with_capacity(fc);
     for i in 0..fc {
         ns.push(m.face_normal(i));
     }
     if fc > 1024 {
-        return Err("bevel a convex part before combining or bending it");
+        return crate::bevel::bevel(m, matches, width, steps);
     }
     for i in 0..fc {
         let f0 = m.p[m.face(i)[0] as usize];
         let n = ns[i];
         if m.p.iter().any(|&p| n.dot(p - f0) > EPS) {
-            return Err("bevel a convex part before combining or bending it");
+            return crate::bevel::bevel(m, matches, width, steps);
         }
     }
     let mut faces: Vec<Loop> = (0..fc)
@@ -473,17 +475,7 @@ pub fn bevel(m: &Mesh, edges: &str, width: f64, steps: usize) -> Result<Mesh> {
         let (p, q) = (m.p[i as usize], m.p[j as usize]);
         let (u, v) = (ns[a as usize], ns[b as usize]);
         let cos = u.dot(v);
-        let vertical = (q - p).normalize().y.abs();
-        let matched = match edges {
-            "vertical" | "vert" => vertical > 0.999,
-            "horizontal" | "horiz" => vertical < 0.001,
-            "top_rim" | "top" => u.y.max(v.y) > 0.999,
-            "bottom_rim" | "bot" => u.y.min(v.y) < -0.999,
-            "rim" => u.y.abs().max(v.y.abs()) > 0.999,
-            "sharp" | "outer_rim" => cos < 0.8,
-            "all" | "seam" => true,
-            _ => false,
-        };
+        let matched = matches(u, v, (q - p).normalize());
         if cos > 0.999999 || !matched {
             continue;
         }

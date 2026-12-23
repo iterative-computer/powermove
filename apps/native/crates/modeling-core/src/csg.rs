@@ -187,7 +187,7 @@ fn newell(p: &[V3], ring: &[u32]) -> V3 {
 
 /// Drop the axis a normal points along most, keeping the winding.
 #[inline(always)]
-fn flat(n: V3) -> impl Fn(V3) -> (f64, f64) + Copy {
+pub(crate) fn flat(n: V3) -> impl Fn(V3) -> (f64, f64) + Copy {
     let a = n.abs();
     let axis = a.max_axis();
     let pos = n.get(axis) > 0.0;

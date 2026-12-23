@@ -555,7 +555,7 @@ impl Mesh {
     }
 
     /// Check that the surface is closed, in time linear in its size.
-    /// Returns `(unique_edge_count, genus, components)`.
+    /// Returns `(unique_edge_count, genus, pieces)`.
     pub fn verify_manifold(&self) -> Result<(usize, usize, usize)> {
         let fc = self.face_count();
         if fc == 0 || self.p.is_empty() {
@@ -599,7 +599,19 @@ impl Mesh {
             return Err("invalid surface topology");
         }
         let genus = (components as isize - chi / 2) as usize;
-        Ok((n_edges, genus, components))
+        if components == 1 {
+            return Ok((n_edges, genus, 1));
+        }
+        // The walls of a cavity face inwards and are not a piece of their own.
+        let mut volume = vec![0.0f64; self.p.len()];
+        for i in 0..fc {
+            let f = self.face(i);
+            let r = find(&mut parent, f[0]) as usize;
+            let at = |k: usize| self.p[f[k] as usize] - self.p[r];
+            volume[r] += (1..f.len() - 1).map(|k| at(0).dot(at(k).cross(at(k + 1)))).sum::<f64>();
+        }
+        let pieces = volume.iter().filter(|&&v| v > 0.0).count();
+        Ok((n_edges, genus, pieces.max(1)))
     }
 
     /// Build edge adjacency map as flat sorted `(lo, hi, face_a, face_b)` tuples.
@@ -646,11 +658,10 @@ impl Mesh {
         Ok(out)
     }
 
-    /// Fast triangulation: O(1) for triangles and quads, ear-clipping only for N-gons (N >= 5).
+    /// Every face as triangles, in the order of the faces.
     pub fn triangles(&self) -> Result<Vec<Tri>> {
         let fc = self.face_count();
         let mut out = Vec::with_capacity(self.tri_count_estimate());
-        let mut ring = Vec::new();
         for fi in 0..fc {
             let f = self.face(fi);
             match f.len() {
@@ -698,52 +709,22 @@ impl Mesh {
                     if n == V3::ZERO {
                         return Err("degenerate face");
                     }
-                    ring.clear();
-                    ring.extend_from_slice(f);
-                    let turn = |a: u32, b: u32, c: u32| {
-                        (self.p[b as usize] - self.p[a as usize])
-                            .cross(self.p[c as usize] - self.p[a as usize])
-                            .dot(n)
+                    // Look along the axis closest to the normal.
+                    let axis = n.abs().max_axis();
+                    let up = n.get(axis) > 0.0;
+                    let (u, v) = match (axis, up) {
+                        (0, true) => (1, 2),
+                        (0, false) => (2, 1),
+                        (1, true) => (2, 0),
+                        (1, false) => (0, 2),
+                        (_, true) => (0, 1),
+                        (_, false) => (1, 0),
                     };
-                    while ring.len() > 3 {
-                        let len = ring.len();
-                        let mut found = false;
-                        for j in 0..len {
-                            let a = ring[(j + len - 1) % len];
-                            let b = ring[j];
-                            let c = ring[(j + 1) % len];
-                            let area = turn(a, b, c);
-                            if area <= 1e-18 {
-                                continue;
-                            }
-                            let eps = -area * 1e-10;
-                            let mut blocked = false;
-                            for &d in &ring {
-                                if d != a && d != b && d != c
-                                    && turn(a, b, d) >= eps
-                                    && turn(b, c, d) >= eps
-                                    && turn(c, a, d) >= eps
-                                {
-                                    blocked = true;
-                                    break;
-                                }
-                            }
-                            if blocked {
-                                continue;
-                            }
-                            out.push([a, b, c]);
-                            ring.remove(j);
-                            found = true;
-                            break;
-                        }
-                        if !found {
-                            return Err("profile folds over itself or is collinear");
-                        }
-                    }
-                    if turn(ring[0], ring[1], ring[2]) <= 1e-18 {
-                        return Err("degenerate triangle");
-                    }
-                    out.push([ring[0], ring[1], ring[2]]);
+                    let flat = |i: u32| {
+                        let q = self.p[i as usize];
+                        (q.get(u), q.get(v))
+                    };
+                    crate::tri2d::triangulate(f, &[f.len() as u32], flat, &mut out)?;
                 }
             }
         }

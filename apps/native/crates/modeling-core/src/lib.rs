@@ -2,6 +2,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
 
+pub mod bevel;
 pub mod boolean;
 pub mod csg;
 pub mod dsl;

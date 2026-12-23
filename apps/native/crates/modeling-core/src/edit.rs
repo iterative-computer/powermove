@@ -79,10 +79,126 @@ pub fn shell(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
     })
 }
 
+/// The step that takes a corner off each of its planes `(n, d)` by `d`.
+fn inward(planes: &[(V3, f64)], t: f64) -> Option<V3> {
+    let fits = |s: V3, slack: f64| planes.iter().all(|&(n, d)| (n.dot(s) - d).abs() <= slack * t);
+    // Three planes that differ most define the corner; the rest should agree.
+    let (a, da) = *planes.first()?;
+    let far = |f: &dyn Fn(V3) -> f64| planes.iter().copied().max_by(|x, y| f(x.0).total_cmp(&f(y.0)));
+    let (b, db) = far(&|n| a.cross(n).len_sq())?;
+    let ab = a.cross(b);
+    if ab.len_sq() < 1e-9 {
+        return Some(a * da).filter(|&s| fits(s, 0.02));
+    }
+    let on_edge = (b.cross(ab) * da + ab.cross(a) * db) / ab.len_sq();
+    let (c, dc) = far(&|n| ab.dot(n).abs())?;
+    let det = ab.dot(c);
+    if det.abs() > 0.05 * ab.len() {
+        let s = on_edge + ab * ((dc - c.dot(on_edge)) / det);
+        if fits(s, 1e-6) {
+            return Some(s);
+        }
+    }
+    if fits(on_edge, 1e-6) {
+        return Some(on_edge);
+    }
+    // A rounded corner: share the difference evenly.
+    let sum = planes.iter().filter(|q| q.1 > 0.0).fold(V3::ZERO, |s, q| s + q.0).normalize_or_zero();
+    let least = planes.iter().filter(|q| q.1 > 0.0).fold(1.0f64, |k, q| k.min(q.0.dot(sum)));
+    if least <= 1e-3 {
+        return None;
+    }
+    Some(sum * (t / least))
+}
+
+/// A face with no neighbour in its own plane.
+const ALONE: u32 = u32::MAX;
+
+/// For each face, the first face of the flat side it belongs to.
+fn flat_sides(normals: &[V3], adj: &[(u32, u32, u32, u32)]) -> Vec<u32> {
+    let mut of: Vec<u32> = (0..normals.len() as u32).collect();
+    let root = |of: &mut Vec<u32>, mut i: u32| {
+        while of[i as usize] != i {
+            of[i as usize] = of[of[i as usize] as usize];
+            i = of[i as usize];
+        }
+        i
+    };
+    let mut shared = vec![false; normals.len()];
+    for &(_, _, f, g) in adj {
+        if normals[f as usize].dot(normals[g as usize]) > 1.0 - 1e-10 {
+            let (x, y) = (root(&mut of, f), root(&mut of, g));
+            of[x.max(y) as usize] = x.min(y);
+            shared[f as usize] = true;
+            shared[g as usize] = true;
+        }
+    }
+    (0..normals.len()).map(|i| if shared[i] { root(&mut of, i as u32) } else { ALONE }).collect()
+}
+
+/// The outline of each flat side: its name, the corners of all loops with the
+/// outer one first, and the loops' lengths.
+fn outlines(m: &Mesh, region: &[u32]) -> Vec<(u32, Vec<u32>, Vec<u32>)> {
+    // Every step from corner to corner, with its face and place there.
+    let mut steps: Vec<(u64, u32, u32)> = Vec::new();
+    let key = |a: u32, b: u32| (a as u64) << 32 | b as u64;
+    for (fi, _) in region.iter().enumerate().filter(|&(_, &r)| r != ALONE) {
+        let f = m.face(fi);
+        for k in 0..f.len() {
+            steps.push((key(f[k], f[(k + 1) % f.len()]), fi as u32, k as u32));
+        }
+    }
+    steps.sort_unstable();
+    // The same edge seen from the other face of this side, if there is one.
+    let across = |i: usize| {
+        let (k, f, _) = steps[i];
+        let j = steps.binary_search_by_key(&(k << 32 | k >> 32), |s| s.0).ok()?;
+        (region[steps[j].1 as usize] == region[f as usize]).then_some(j)
+    };
+    let next = |i: usize| {
+        let (_, fi, k) = steps[i];
+        let f = m.face(fi as usize);
+        let (a, b) = (f[(k as usize + 1) % f.len()], f[(k as usize + 2) % f.len()]);
+        steps.partition_point(|s| (s.0, s.1) < (key(a, b), fi))
+    };
+    let mut seen = vec![false; steps.len()];
+    let mut loops: Vec<(u32, f64, Vec<u32>)> = Vec::new();
+    for start in 0..steps.len() {
+        if seen[start] || across(start).is_some() {
+            continue;
+        }
+        let (mut i, mut ring) = (start, Vec::new());
+        while !seen[i] {
+            seen[i] = true;
+            ring.push((steps[i].0 >> 32) as u32);
+            i = next(i);
+            while let Some(j) = across(i) {
+                i = next(j);
+            }
+        }
+        let id = region[steps[start].1 as usize];
+        let (n, o) = (m.face_normal(id as usize), m.p[ring[0] as usize]);
+        let at = |k: usize| m.p[ring[k % ring.len()] as usize] - o;
+        let area = (0..ring.len()).map(|k| at(k).cross(at(k + 1)).dot(n)).sum();
+        loops.push((id, area, ring));
+    }
+    // The outer loop is the largest and the only one to run forwards.
+    loops.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    let mut out: Vec<(u32, Vec<u32>, Vec<u32>)> = Vec::new();
+    for (id, _, ring) in loops {
+        if out.last().is_none_or(|o| o.0 != id) {
+            out.push((id, Vec::new(), Vec::new()));
+        }
+        let o = out.last_mut().unwrap();
+        o.2.push(ring.len() as u32);
+        o.1.extend(ring);
+    }
+    out
+}
+
 fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
     let fc = m.face_count();
     let vp = m.p.len();
-    let mut sums = vec![V3::ZERO; vp];
     let mut normals = Vec::with_capacity(fc);
     let mut up = 0.0f64;
     for fi in 0..fc {
@@ -93,38 +209,33 @@ fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
         }
         normals.push(n);
     }
-    let removed: Vec<bool> = normals
-        .iter()
-        .map(|n| open_top && up > 0.0 && n.y >= up - 1e-8)
-        .collect();
+    // Of the faces that look up, the highest are the top; steps stay closed.
+    let looks_up = |fi: usize| open_top && up > 0.0 && normals[fi].y >= up - 1e-8;
+    let height = |fi: usize| m.face(fi).iter().map(|&i| m.p[i as usize].y).fold(f64::MIN, f64::max);
+    let top = (0..fc).filter(|&fi| looks_up(fi)).map(height).fold(f64::MIN, f64::max);
+    let slack = 1e-6 * m.bounds().extent().max_elem();
+    let removed: Vec<bool> = (0..fc).map(|fi| looks_up(fi) && height(fi) >= top - slack).collect();
     if open_top && !removed.iter().any(|&r| r) {
         return Err("no top face to open");
     }
+    // The different planes that meet at each corner, and how far each moves.
     // The rim stays level: an open face does not push its corners inwards.
-    for fi in (0..fc).filter(|&fi| !removed[fi]) {
+    let mut planes: Vec<Vec<(V3, f64)>> = vec![Vec::new(); vp];
+    for fi in 0..fc {
+        let (n, move_by) = (normals[fi], if removed[fi] { 0.0 } else { t });
         for &i in m.face(fi) {
-            sums[i as usize] += normals[fi];
-        }
-    }
-    let mut scale = vec![1.0f64; vp];
-    for fi in (0..fc).filter(|&fi| !removed[fi]) {
-        let n = normals[fi];
-        for &i in m.face(fi) {
-            let vi = i as usize;
-            let d = sums[vi].normalize_or_zero().dot(n);
-            if d < scale[vi] {
-                scale[vi] = d;
+            let list = &mut planes[i as usize];
+            if !list.iter().any(|&(o, _)| o.dot(n) > 1.0 - 1e-10) {
+                list.push((n, move_by));
             }
         }
     }
     let mut inner = Vec::with_capacity(vp);
-    for i in 0..vp {
-        if scale[i] <= 1e-6 {
-            return Err("cannot offset folded corner");
-        }
-        inner.push(m.p[i] - sums[i].normalize() * (t / scale[i]));
+    for (list, &p) in planes.iter().zip(&m.p) {
+        inner.push(p - inward(list, t).ok_or("cannot offset folded corner")?);
     }
     let adj = m.adjacency_list()?;
+    let region = flat_sides(&normals, &adj);
     let mut b = Builder::with_capacity(vp * 2, fc * 2);
     for fi in 0..fc {
         if removed[fi] {
@@ -132,7 +243,9 @@ fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
         }
         let f = m.face(fi);
         b.face(f.iter().map(|&i| m.p[i as usize]));
-        b.face(f.iter().rev().map(|&i| inner[i as usize]));
+        if region[fi] == ALONE {
+            b.face(f.iter().rev().map(|&i| inner[i as usize]));
+        }
         let n = f.len();
         for j in 0..n {
             let a = f[j] as usize;
@@ -140,6 +253,20 @@ fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
             if (m.p[c] - m.p[a]).dot(inner[c] - inner[a]) <= 0.0 {
                 return Err("shell thickness exceeds feature size");
             }
+        }
+    }
+    // A flat side made of several faces gets new ones: a hole in it grows, and
+    // may reach over the seams between the old faces.
+    for (id, ring, lens) in outlines(m, &region) {
+        let n = normals[id as usize];
+        if removed[id as usize] {
+            continue;
+        }
+        let f = crate::csg::flat(n);
+        let mut tris = Vec::new();
+        crate::tri2d::triangulate(&ring, &lens, |v| f(inner[v as usize]), &mut tris)?;
+        for [x, y, z] in tris {
+            b.face([z, y, x].map(|i| inner[i as usize]));
         }
     }
     // Stitch rim along edges between kept and removed faces

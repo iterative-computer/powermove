@@ -190,3 +190,65 @@ fn previews_are_small_and_valid() {
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     assert!(png.len() < 256 * 256 * 3 / 10, "{} bytes", png.len());
 }
+
+#[test]
+fn bevels_follow_the_edges_of_cut_and_joined_bodies() {
+    let volume = |src: &str| {
+        let s = scene(src);
+        assert_eq!(s.parts.len(), 1, "{src}");
+        s.parts[0].volume
+    };
+    // A chamfer takes a triangle off every edge; the corners differ little.
+    let hole = volume("(B(4,1,4)-C(1,0))");
+    let cut = hole - volume("(B(4,1,4)-C(1,0))bev(all,.05,1)");
+    let edges = 8.0 * 4.0 + 4.0 + 2.0 * core::f64::consts::TAU;
+    assert!((cut / (edges * 0.05 * 0.05 / 2.0) - 1.0).abs() < 0.04, "{cut}");
+    // Rounding takes less off than a chamfer, and more steps take less.
+    for body in [
+        "(B(4,1,4)-C(1,0))",
+        "(B(4,2,4)-B(1)@,1,)",
+        "(B(4,1,2)+B(1,4,2)@-1.5,1.5,)",
+        "(B(4,1,2)+C(.5,3)@,1,)",
+        "(B(2)-B(1)@.5,.5,.5)",
+        "(Cx(1,4)-C(.4,0))",
+        "(B(2)-B(3,1,1)@,.6,)",
+    ] {
+        let sizes: Vec<f64> = ["", "bev(all,.05,1)", "bev(all,.05,2)", "bev(all,.05,4)"].iter().map(|b| volume(&format!("{body}{b}"))).collect();
+        assert!(sizes[1] < sizes[2] && sizes[2] < sizes[3] && sizes[3] < sizes[0], "{body} {sizes:?}");
+    }
+    // Only the chosen edges.
+    let top = volume("(B(4,1,4)-C(1,0))bev(top,.05,1)");
+    let both = volume("(B(4,1,4)-C(1,0))bev(rim,.05,1)");
+    assert!(((hole - both) - 2.0 * (hole - top)).abs() < 1e-9);
+    fails("(B(1)-C(.1,0))bev(sides,.1)", "unknown");
+}
+
+#[test]
+fn walls_are_even_on_cut_and_joined_bodies() {
+    let part = |src: &str| {
+        let mut s = scene(src);
+        assert_eq!(s.parts.len(), 1, "{src}");
+        s.parts.remove(0)
+    };
+    let near = |src: &str, want: f64| {
+        let p = part(src);
+        assert!((p.volume - want).abs() < 1e-9 * want, "{src}: {} not {want}", p.volume);
+        assert_eq!(p.pieces, 1, "{src}");
+    };
+    // An L: the inside is an L again, a wall thickness away on every side.
+    near("(B(4,1,2)+B(1,4,2)@-1.5,1.5,)shell(.1)", 14.0 - (3.8 * 0.8 + 0.8 * 3.0) * 1.8);
+    // A notch, open at the top; the step below it stays closed.
+    near("(B(4,2,3)-B(1)@2,1,1.5)shell(.1,1)", (24.0 - 0.125) - (3.8 * 1.9 * 2.8 - 0.5 * 0.5 * 0.6));
+    // A plate with a square hole through it.
+    near("(B(4,1,4)-B(1,2,1))shell(.1)", 15.0 - (3.8 * 3.8 - 1.2 * 1.2) * 0.8);
+    // Slanted walls keep their thickness too.
+    let cone = part("K(1,.5,2,64)shell(.1,1)").volume;
+    let (slant, pi) = ((4.0f64 + 0.25).sqrt(), core::f64::consts::PI);
+    let gap = 0.1 * slant / 2.0;
+    let (r0, r1) = (1.0 - gap - 0.05 * 0.5, 0.5 - gap);
+    let inside = pi * 1.9 * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0;
+    let all = pi * 2.0 * (1.0 + 0.5 + 0.25) / 3.0;
+    assert!((cone / (all - inside) - 1.0).abs() < 0.01, "{cone} {}", all - inside);
+    part("(B(4,2,3)-C(1,1)@,1,)shell(.1)");
+    part("(C(2,1)-C(.5,0)-C(.3,0)rad(6,1.2))shell(.1)");
+}
