@@ -58,8 +58,7 @@ fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics
     r.detail_samples = q.max_samples;
     r.caustics_enabled = caustics;
     r.set_precomputed_caustics(caustics);
-    // As in the temporal path: video leaves out a map that does not show, and
-    // looks again as the shot goes on.
+    // Tells a video's frames, which measure where to aim at glowing meshes.
     r.watch_caustics = (video && !q.unhurried()).then_some(pm_studio::gpu::Cadence::Export);
     r.set_time_seed(salt);
 }
