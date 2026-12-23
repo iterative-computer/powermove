@@ -4,6 +4,8 @@ struct Pack {
   texture_only: u32,
   flip_y: u32,
   film_mode: u32,
+  // w: 0 for nothing behind the scene, 1 where the film already holds the
+  // backdrop, 2 where it is still to be put behind what the scene covers.
   backdrop: vec4f,
 }
 @group(0) @binding(0) var<uniform> Q: Pack;
@@ -173,6 +175,10 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     linear = max(receiver.foreground.xyz, vec3f(0.));
   }
   var c = vec4f(0.0);
+  if (Q.backdrop.w > 1.5) {
+    // As light, like the other films: a bright backdrop eats into a dark edge.
+    linear += inv_neutral(decode_srgb(Q.backdrop.xyz)) * (1. - cov);
+  }
   if (Q.backdrop.w < 0.5 || Q.dims.z != 0u) {
     if (cov > 0.001) {
       let straight = linear / max(cov, 0.001);

@@ -4968,7 +4968,7 @@ fn path_core(px: vec2f)->Sample {
   // Looking through several panes uses up bounces before the view begins.
   var clear_bounces = 0u;
   var frosted = false; // this path has met frosted glass
-  let leg_count = select(select(1u, 2u, (mode() == 2u || mode() == 3u) && (spec_on(134217728u) || spec_on(131072u))),
+  let leg_count = select(select(1u, 2u, ((mode() == 2u || mode() == 3u) && spec_on(134217728u)) || (mode() != 1u && !opaque_native && spec_on(131072u))),
       3u, mode() == 3u && cap_on(8u));
   for (var leg = 0u; leg < leg_count; leg++) {
     if (leg >= 1u) {
@@ -5017,7 +5017,7 @@ fn path_core(px: vec2f)->Sample {
         chain = select(3, 0, map_count() > 0u);
       }
     }
-    let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() == 3u), split_leg);
+    let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() != 2u), split_leg);
     var hair_exits = 0u;
   for (var b = 0u; b <= leg_max + 2u + clear_bounces; b++) {
     path_depth = b;
@@ -5678,14 +5678,17 @@ fn path_core(px: vec2f)->Sample {
       var F = fresnel_dielectric(cos_h, eta);
       if (full_color) { F = dot(reflectance, vec3f(1. / 3.)); }
       let refr_d = select(refract(-v, hm, 1.0 / eta), -v, thin_glass(m));
-      // In Instant modes, deterministically split the primary dielectric
-      // entry into reflection + refraction to eliminate binary grazing Fresnel noise.
+      // Deterministically split the primary dielectric entry into reflection +
+      // refraction to eliminate binary grazing Fresnel noise. A faint highlight
+      // left to chance is also what adaptive sampling stops too early on: some
+      // pixels have yet to meet it, and look finished.
       var trans_pdf = 0.0;
-      if (!opaque_native && was_primary && front && (mode() == 2u || mode() == 3u) && all(split_tp <= vec3f(0.0)) && dot(refr_d, refr_d) >= 0.5 && F > 0.001 && F < 0.999) {
+      if (!opaque_native && was_primary && front && mode() != 1u && all(split_tp <= vec3f(0.0)) && dot(refr_d, refr_d) >= 0.5 && F > 0.001 && F < 0.999) {
         if (sampling_lobes.y > 0.0) {
           shading.prev_light_group = shading.light_group;
           split_tp = tp * F;
-          if (parting) { split_tp = whole * glass_spectrum(m.extra.x, m.layers.z, cos_h, entering); }
+          if (full_color) { split_tp = whole * reflectance; }
+          else if (parting) { split_tp = whole * glass_spectrum(m.extra.x, m.layers.z, cos_h, entering); }
           split_ro = sf.p + ng * ray_epsilon();
           split_rd = reflect(-v, hm);
           split_lg = shading.light_group;
@@ -5693,6 +5696,7 @@ fn path_core(px: vec2f)->Sample {
         if (limits.z > 0u && used.z >= limits.z) { break; }
         used.z++;
         rd = refr_d; ro = sf.p - ng * ray_epsilon(); tp *= (1.0 - F) * m.base.xyz;
+        if (full_color) { tp *= transmitted_band(reflectance, F, band); }
         if (volume.w > 0.0) {
           volume_absorption = glass_absorption(volume);
         }

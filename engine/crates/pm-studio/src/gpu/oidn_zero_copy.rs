@@ -170,29 +170,6 @@ struct AdaptivePrepare {
 @group(0) @binding(4) var<storage, read_write> ebuf: array<vec4f>;
 @group(0) @binding(5) var<storage, read> aov: array<vec4f>;
 
-fn decode_srgb(c: vec3f) -> vec3f {
-  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
-}
-
-fn inv_neutral(y0: vec3f) -> vec3f {
-  let y = max(y0, vec3f(0.0));
-  let np_raw = max(y.x, max(y.y, y.z));
-  let np = min(np_raw, 0.975);
-  let y_clamped = y * (np / max(np_raw, 1e-6));
-  var c1 = y_clamped;
-  if (np >= 0.76) {
-    let peak = 0.52 + 0.0576 / max(1.0 - np, 1e-4);
-    let d = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0);
-    c1 = max(vec3f(0.0), (y_clamped - vec3f(np) * d) / max(1.0 - d, 1e-5)) * (peak / np);
-  }
-  if (np_raw > 0.975) {
-    c1 += vec3f((np_raw - 0.975) * 80.0);
-  }
-  let m1 = min(c1.x, min(c1.y, c1.z));
-  let x = select(m1 + 0.04, sqrt(max(m1, 0.0) / 6.25), m1 < 0.04);
-  return c1 + vec3f(x - m1);
-}
-
 fn safe_normalize(v: vec3f) -> vec3f {
   let s = max(max(abs(v.x), abs(v.y)), abs(v.z));
   if (any(v != v) || s == 0.0 || s > 1e30) { return vec3f(0.0); }
@@ -917,7 +894,10 @@ impl ZeroCopyOidn {
         });
         let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oidn-pack"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/oidn-pack.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(
+                include_str!("../shaders/oidn-pack.wgsl"),
+                include_str!("../shaders/inverse-tone.wgsl"),
+            ).into()),
         });
         let pipeline_layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oidn-pack layout"),
@@ -959,7 +939,10 @@ impl ZeroCopyOidn {
         });
         let prepare_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oidn-adaptive-prepare"),
-            source: wgpu::ShaderSource::Wgsl(OIDN_ADAPTIVE_PREPARE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl([
+                OIDN_ADAPTIVE_PREPARE_WGSL,
+                include_str!("../shaders/inverse-tone.wgsl"),
+            ].concat().into()),
         });
         let prepare_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oidn adaptive prepare layout"),
@@ -2284,7 +2267,11 @@ impl Renderer {
         self.live = live;
     }
 
-    /// `before`: prepare the filter's input. Otherwise finish its output.
+    /// Whether a film traced in one pass has the backdrop behind the scene, and
+    /// so covers every pixel. The kernel adds it with the floor that catches
+    /// the scene's shadows; without one the coverage says where it goes.
+    fn film_holds_backdrop(&self) -> bool { self.base.backdrop[3] >= 0.5 }
+
     /// Average the grain out of a blurred shot's coverage: see `cover_tiles`.
     fn smooth_coverage(&self, w: u32, h: u32) {
         let zc = self.oidn_zc.as_ref().unwrap();
@@ -2316,6 +2303,7 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
     }
 
+    /// `before`: prepare the filter's input. Otherwise finish its output.
     fn encode_export_temporal(&mut self, w: u32, h: u32, before: bool) {
         let camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
         let ortho = self.base.opts[3] & 1;
@@ -2658,7 +2646,7 @@ impl Renderer {
             self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 });
             self.queue.submit([enc.finish()]);
         }
-        if !use_guides && self.base.cam_pos[3] > 0.0 && self.backdrop[3] < 0.5 {
+        if !use_guides && self.base.cam_pos[3] > 0.0 && (self.backdrop[3] < 0.5 || !use_adaptive && !self.film_holds_backdrop()) {
             self.smooth_coverage(w, h);
         }
         let use_neural_aux = !use_guides && q_int >= 6;
@@ -2766,6 +2754,11 @@ impl Renderer {
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
+        // One pass adds the backdrop itself only where it also draws its floor.
+        let mut backdrop = self.backdrop;
+        if !use_adaptive && !self.film_holds_backdrop() && backdrop[3] > 0.5 {
+            backdrop[3] = 2.0;
+        }
         let pack_params = Pack {
             dims: [w, h, contact_radius, shadow_radius],
             film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
@@ -2778,7 +2771,7 @@ impl Renderer {
             } else {
                 u32::from(directional_film)
             },
-            backdrop: self.backdrop,
+            backdrop,
         };
         let slot = {
             let zc_mut = self.oidn_zc.as_mut().unwrap();
