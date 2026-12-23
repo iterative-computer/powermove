@@ -56,9 +56,13 @@ struct PanelDrag {
     scroll_tick: Option<std::time::Instant>,
     /// Tells this drag from any other.
     serial: u64,
-    /// The layout under the drag: `original`, or with the tab beside a torn
-    /// one showing in its place.
+    /// The workspace without the panel in the hand: `original`, or with the
+    /// tab beside a torn one showing in its place.
+    base: Layout,
+    /// The layout under the drag: `base`, or what a release would give.
     resting: Layout,
+    /// The columns' scroll at pick-up.
+    scroll: HashMap<String, f32>,
     shot: Shot,
     pace: staged_drag::Pace,
     /// The target the stage shows, and one it waits to show.
@@ -139,7 +143,7 @@ impl PanelHistoryEntry {
 pub struct Editor {
     scene: Entity<WorkspaceView>,
     /// Whether this frame drew the workspace rather than replaying it.
-    scene_drawn: Rc<std::cell::Cell<bool>>,
+    scene_drawn: Rc<std::cell::Cell<u64>>,
     pub integration: Option<Rc<dyn crate::integration::Integration>>,
     pub layout: Layout,
     /// The mod state last sent for reconciling (`interface.reconcile`).
@@ -1030,7 +1034,7 @@ impl Editor {
     /// The UI on screen this frame.
     fn shown_control_plane(&self) -> crate::control_plane::EditorControlPlane {
         crate::control_plane::EditorControlPlane {
-            layout: self.layout.clone(),
+            layout: self.kept_layout().clone(),
             maximized_panel: self.maximized_panel.clone(),
             active_tool: self.tool.clone(),
             active_shape_variant: "rect".into(),
@@ -1552,12 +1556,21 @@ impl Editor {
     /// Save the layout in its workspace record and session.
     pub fn save(&mut self) {
         self.dismissed_panels.retain(|id| self.layout.find(id).is_none());
-        let after = self.workspace_with_layout(&self.layout);
+        let after = self.workspace_with_layout(self.kept_layout());
         if after != self.record {
             self.commit(after);
         }
         self.persist_session();
         self.persist_interface_mod();
+    }
+
+    /// The layout that is the workspace's own: the one under a drag's stage
+    /// is only what a release would make it.
+    fn kept_layout(&self) -> &Layout {
+        match &self.gesture {
+            Some(Gesture::Panel(d)) if self.layout == d.resting => &d.original,
+            _ => &self.layout,
+        }
     }
 
     fn workspace_with_layout(&self, layout: &Layout) -> serde_json::Value {
@@ -2914,7 +2927,9 @@ impl Editor {
             lifted: false,
             scroll_tick: None,
             serial: staged_drag::serial(),
+            base: self.layout.clone(),
             resting: self.layout.clone(),
+            scroll: self.dock_scroll.clone(),
             shot: Shot::default(),
             pace: Default::default(),
             staged: Default::default(),
@@ -2966,29 +2981,36 @@ impl Editor {
         let (bounds, tokens) = (self.dock_bounds, &self.tokens);
         let at = (f32::from(drag.at.x), f32::from(drag.at.y));
         // A tab in a strip lands where the strip has made room for it.
-        let slot = drag.slot(&zones, tokens);
-        let was = drag.carry.as_mut().and_then(|carry| std::mem::replace(&mut carry.over, slot));
-        let aim = match slot {
+        let along = drag.slot(&zones, tokens);
+        let was = drag.carry.as_ref().and_then(|carry| carry.over);
+        let aim = match along {
             Some(slot) => Some(DropPreview {
                 target: drag.slot_target(slot),
                 rect: Rect::default(),
                 near: layout::Near::Tab(slot.key.0, slot.key.1),
             }),
-            None => crate::drag::steady(drag.aim.filter(|_| was.is_none()), at, |at| {
+            None => crate::drag::steady(drag.aim.filter(|_| !was.is_some_and(|slot| slot.along)), at, |at| {
                 drag.original
                     .drag_zone(&zones, bounds, at, tokens, &drag.id, drag.stack)
                     .ok()
             }),
         };
-        let changed = aim.map(|p| p.target) != drag.aim.map(|p| p.target)
-            || slot.is_some() != was.is_some();
+        let slot = along.or_else(|| drag.joins(&zones, aim, tokens));
+        if let Some(carry) = &mut drag.carry {
+            carry.over = slot;
+        }
+        let showing = |p: Option<DropPreview>| p.map(|p| (p.target, p.near));
+        let changed = showing(aim) != showing(drag.aim) || slot != was;
         if !changed && !scrolled {
             return;
         }
         drag.aim = aim;
         drag.preview = aim.and_then(|mut p| {
+            if let Some(slot) = slot {
+                p.target = drag.slot_target(slot);
+            }
             let mut next = drag.original.clone();
-            next.apply_drop(&drag.id, &p, drag.stack).ok()?;
+            next.drop_in(&drag.id, &p, drag.stack, &drag.geometry, tokens).ok()?;
             if next == drag.original {
                 return None;
             }
@@ -3018,7 +3040,7 @@ impl Editor {
         if !drag.live || !drag.moved {
             return false;
         }
-        if drag.carry.as_ref().is_some_and(|carry| carry.over.is_some()) {
+        if drag.carry.as_ref().is_some_and(|carry| carry.over.is_some_and(|slot| slot.along)) {
             let dt = drag.scroll_dt();
             let zones = Self::drag_zones(drag);
             if drag.scroll_strip(&zones, dt, &self.tokens) {
@@ -3031,13 +3053,14 @@ impl Editor {
             return false;
         }
         let (x, y) = (f32::from(drag.at.x), f32::from(drag.at.y));
-        let column = self
+        // The columns the hand sees: the layout under the stage has others.
+        let column = drag
             .geometry
             .side_docks
             .iter()
             .find(|(_, r)| r.contains(x, y))
             .and_then(|(di, r)| {
-                let id = self.layout.docks.get(*di)?.id.clone();
+                let id = drag.original.docks.get(*di)?.id.clone();
                 let speed = crate::drag::autoscroll(y, r.y, r.y + r.h);
                 let old = self.dock_scroll.get(&id).copied().unwrap_or(0.);
                 let most = self.dock_scroll_max.get(&id).copied().unwrap_or(0.);
@@ -3135,7 +3158,9 @@ impl Editor {
                     std::io::stderr().lock(),
                     "Dock panel move cancelled: {message}"
                 );
-                self.gesture = None;
+                if let Some(Gesture::Panel(drag)) = self.gesture.take() {
+                    self.put_back(&drag);
+                }
                 self.stage = None;
                 self.slides.snap();
                 self.tab_slides.snap();
@@ -3169,7 +3194,11 @@ impl Editor {
         let pointer = point(px(at.0), px(at.1));
         let mut drag = match self.gesture.take() {
             Some(Gesture::Panel(d)) if !d.live => d,
-            Some(Gesture::Panel(_)) | None => self.new_drag(id, pointer, false, false),
+            Some(Gesture::Panel(d)) => {
+                self.put_back(&d);
+                self.new_drag(id, pointer, false, false)
+            }
+            None => self.new_drag(id, pointer, false, false),
             Some(g) => {
                 self.layout = g.original();
                 self.new_drag(id, pointer, false, false)
@@ -3214,7 +3243,8 @@ impl Editor {
             .layout
             .plan_floating_drop(id, preview.target, &self.panels(cx))
         {
-            Ok(next) => {
+            Ok(mut next) => {
+                next.keep_heights(&self.layout, id, &preview, false, &drag.geometry, &self.tokens);
                 self.commit_panel_drop(next);
                 self.land_panel(&drag, cx);
                 true
@@ -3263,7 +3293,7 @@ impl Editor {
         let preview = drag.preview.filter(|_| drag.resting == self.layout)?;
         self.put_back(&drag);
         let mut next = drag.original;
-        next.apply_drop(&drag.id, &preview, drag.stack).ok()?;
+        next.drop_in(&drag.id, &preview, drag.stack, &drag.geometry, &self.tokens).ok()?;
         self.commit_panel_drop(next);
         Some(preview.target)
     }
@@ -3504,7 +3534,7 @@ impl Editor {
         };
         let (near, kind) = self.near_name(preview.near, &drag, &panels);
         let mut next = drag.original.clone();
-        if let Err(error) = next.apply_drop(&drag.id, &preview, drag.stack) {
+        if let Err(error) = next.drop_in(&drag.id, &preview, drag.stack, &drag.geometry, &self.tokens) {
             self.notify_status(error.to_string(), cx);
             self.land_panel(&drag, cx);
             return;
@@ -3575,7 +3605,7 @@ impl Editor {
         stack: bool,
         cx: &mut Context<Self>,
     ) {
-        self.guard_panel_drag(cx, |editor, _| {
+        self.guard_panel_drag(cx, |editor, cx| {
             // A panel still landing is where it belongs already.
             editor.stage = None;
             // As a tab anywhere does, it shows on the press: what the drag
@@ -3593,6 +3623,7 @@ impl Editor {
             editor.maximized_panel = None;
             editor.gesture = Some(Gesture::Panel(drag));
             editor.split_focus = None;
+            editor.stage_drag(cx);
         });
     }
 
@@ -4364,6 +4395,7 @@ impl Render for Editor {
             h.finish()
         };
         if self.reconciled != Some(wanted)
+            && !self.dragging_panel()
             && let Some(host) = &self.host
         {
             self.reconciled = Some(wanted);
@@ -4391,11 +4423,10 @@ impl Render for Editor {
         } else {
             scene.into_any_element()
         };
-        self.scene_drawn.set(false);
-        let drawn = self.scene_drawn.clone();
+        let (drawn, before) = (self.scene_drawn.clone(), self.scene_drawn.get());
         let keep = dragging.then(|| {
             canvas(|_, _, _| (), move |_, _, w, _| {
-                if !drawn.get() {
+                if drawn.get() == before {
                     crate::native_control::keep_shown(w);
                 }
             })
@@ -4408,7 +4439,7 @@ impl Render for Editor {
 
 impl Editor {
     fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.scene_drawn.set(true);
+        self.scene_drawn.set(self.scene_drawn.get() + 1);
         // Development builds: a frame as slow as asked, to check that input
         // keeps its order behind it (PM-465).
         #[cfg(debug_assertions)]
@@ -11286,7 +11317,7 @@ mod tests {
                 let Some(super::Gesture::Panel(d)) = &v.gesture else { panic!("no drag") };
                 let preview = d.preview.unwrap();
                 let mut shown = before.clone();
-                shown.apply_drop(id, &preview, false).unwrap();
+                shown.drop_in(id, &preview, false, &d.geometry, &v.tokens).unwrap();
                 (shown, Some(preview.target))
             });
             match (kind, aimed) {
@@ -11532,17 +11563,17 @@ mod tests {
         let tab = view.read_with(cx, |v, _| target(v));
         assert!(matches!(tab, Some(DropTarget::Tab { .. })), "{tab:?}");
         // Just over the line and back, nothing changes.
-        for dy in [2., -2., 3., -1., 4., 0.] {
+        for dy in [2., -2., 9., -1., 11., 0.] {
             cx.simulate_mouse_move(at((x, boundary + dy)), gpui::MouseButton::Left, drag_none());
             cx.run_until_parked();
             assert_eq!(view.read_with(cx, |v, _| target(v)), tab, "held at {dy}");
         }
         // Clear of the line: the neighbouring target, steadily.
-        cx.simulate_mouse_move(at((x, boundary + 9.)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_move(at((x, boundary + 14.)), gpui::MouseButton::Left, drag_none());
         cx.run_until_parked();
         let below = view.read_with(cx, |v, _| target(v));
         assert!(matches!(below, Some(DropTarget::Split { .. })), "{below:?}");
-        for dy in [-2., 1., -4.] {
+        for dy in [-2., 1., -10.] {
             cx.simulate_mouse_move(at((x, boundary + dy)), gpui::MouseButton::Left, drag_none());
             cx.run_until_parked();
             assert_eq!(view.read_with(cx, |v, _| target(v)), below, "held at {dy}");

@@ -18,17 +18,18 @@ use std::{
 
 use super::still_drag::Key;
 
-/// A hand on its way elsewhere does not part the panels it crosses: a place
-/// opens once the pointer has been over it this long.
-const DWELL: Duration = Duration::from_millis(70);
+/// A hand on its way elsewhere opens no place in the panels it crosses: one
+/// this fast, in points a second, has to slow down or stay this long.
+const PASSING: f32 = 1100.;
+const DWELL: Duration = Duration::from_millis(40);
 /// A press that changed what shows is drawn within this.
 const DRAWN: Duration = Duration::from_millis(50);
-/// Pictures of a stack a tab was torn from: soon, and once its tabs are still.
-const AFTER: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(180)];
-/// Pictures of the workspace a drag leaves: as the panel arrives, and once
-/// everything is still.
-const LANDING: [Duration; 2] = [Duration::from_millis(220), Duration::from_millis(140)];
+/// Pictures of a workspace laid out anew under the stage: as soon as it is
+/// drawn, and once everything in it is still.
+const LAID: [Duration; 2] = [Duration::ZERO, Duration::from_millis(180)];
 const FRAME: Duration = Duration::from_millis(16);
+/// Frames without a change until what is drawn is on screen, and all of it.
+const STILL: usize = 3;
 /// The hand's speed is read over about this many seconds, and is nothing
 /// once it has rested for `REST`.
 const PACE: f32 = 0.04;
@@ -72,6 +73,10 @@ impl Pace {
         }
         self.last = Some((now, at));
     }
+    fn passing(&self) -> bool {
+        let (x, y) = self.speed();
+        x.hypot(y) > PASSING
+    }
     fn speed(&self) -> (f32, f32) {
         match self.last {
             Some((then, _)) if drag::now().duration_since(then).as_secs_f32() < REST => (
@@ -90,8 +95,10 @@ pub(super) struct Showing {
     pub target: Option<DropTarget>,
     /// What it would land against there.
     near: Option<Near>,
-    /// The strip the tab in hand is in.
+    /// The strip the tab in hand is taken along.
     pub strip: Option<Key>,
+    /// The stack it would join: its strip makes room for the tab.
+    joins: Option<Key>,
 }
 
 /// Each panel stack of `layout` and what shows of it, in window points: its
@@ -121,19 +128,34 @@ pub(super) fn shown_panels(
         .collect()
 }
 
-/// The workspace as `layout`, whose stacks show at `shown`, while the panels
-/// `moving` are in the hand: every other stack is a card, and the place of
-/// one all in the hand stands open. `look` says how the stack at a key looks.
-fn scene(layout: &Layout, shown: &[(Key, Rect)], moving: &[String], look: impl Fn(Key) -> Look) -> Scene {
-    let mut scene = Scene::default();
+/// The stacks of `layout`, which show at `shown`, while the panels `moving`
+/// are in the hand. Only what `place` opens in steps aside for it, `gap`
+/// clear of it; every other panel stays where it is.
+fn scene(
+    layout: &Layout,
+    shown: &[(Key, Rect)],
+    moving: &[String],
+    place: Option<Place>,
+    gap: f32,
+    look: impl Fn(Key) -> Look,
+) -> Scene {
+    let mut scene = Scene { place: place.map(|p| p.rect), ..Scene::default() };
+    let aside = place.filter(|p| p.parts).map(|p| p.rect);
     for &((dock, group), rect) in shown {
         let tabs = &layout.docks[dock].groups[group].tabs;
-        match tabs.iter().find(|tab| !moving.contains(tab)) {
-            Some(key) => scene.cards.push(Card { key: key.clone(), rect, look: look((dock, group)) }),
-            None => scene.place = Some(rect),
+        if let Some(key) = tabs.iter().find(|tab| !moving.contains(tab)) {
+            let rect = aside.map_or(rect, |place| rect.beside(place, gap));
+            scene.cards.push(Card { key: key.clone(), rect, look: look((dock, group)) });
         }
     }
     scene
+}
+/// The place the panel in the hand would take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    rect: Rect,
+    /// The panels it opens in step aside; else it is over one they join.
+    parts: bool,
 }
 
 impl PanelDrag {
@@ -144,59 +166,115 @@ impl PanelDrag {
             _ => vec![self.id.clone()],
         }
     }
-    fn strip(&self) -> Option<Key> {
-        Some(self.carry.as_ref()?.over?.key)
+    /// Each column's scroll: as at pick-up, but for the drag's own.
+    fn scrolls(&self) -> HashMap<String, f32> {
+        let mut scrolls = self.scroll.clone();
+        for (id, by) in &self.scrolled {
+            *scrolls.entry(id.clone()).or_default() += by;
+        }
+        scrolls
     }
     fn showing(&self) -> Showing {
-        let strip = self.strip();
-        let preview = self.preview.filter(|_| strip.is_none());
+        let over = self.carry.as_ref().and_then(|carry| carry.over);
+        let preview = self.preview.filter(|_| over.is_none());
         Showing {
             target: preview.map(|p| p.target),
             near: preview.map(|p| p.near),
-            strip,
+            strip: over.filter(|slot| slot.along).map(|slot| slot.key),
+            joins: over.map(|slot| slot.key),
         }
     }
 }
 
 impl Editor {
     fn shown(&self, layout: &Layout) -> Vec<(Key, Rect)> {
+        self.shown_at(layout, &self.dock_scroll)
+    }
+    fn shown_at(&self, layout: &Layout, scroll: &HashMap<String, f32>) -> Vec<(Key, Rect)> {
         shown_panels(
             layout,
             self.dock_bounds,
             &self.tokens,
             &self.dock_natural_heights,
             &self.absent,
-            &self.dock_scroll,
+            scroll,
         )
+    }
+    /// The workspace `d` would leave if it were let go doing `showing`; with
+    /// nowhere to land, the one it was lifted from.
+    fn laid(&self, d: &PanelDrag, showing: Showing) -> Layout {
+        let there = || {
+            let preview = DropPreview { target: showing.target?, near: showing.near?, rect: Rect::default() };
+            let mut next = d.original.clone();
+            next.drop_in(&d.id, &preview, d.stack, &d.geometry, &self.tokens).ok()?;
+            Some(next)
+        };
+        there().unwrap_or_else(|| d.base.clone())
+    }
+    /// The place `d` would take doing `showing`, among the panels `shown`:
+    /// where the hand is, whatever else a release changes.
+    fn place(&self, d: &PanelDrag, showing: Showing, shown: &[(Key, Rect)], cx: &gpui::App) -> Option<Place> {
+        let at = |key: Key| shown.iter().find(|(k, _)| *k == key).map(|(_, rect)| *rect);
+        let body = |key: Key| {
+            let r = at(key)?;
+            let header = self.tokens.metrics.header.min(r.h);
+            Some(Place { rect: Rect { y: r.y + header, h: r.h - header, ..r }, parts: false })
+        };
+        if let Some(key) = showing.joins {
+            return body(key);
+        }
+        let Some(target) = showing.target else {
+            // Let go here it goes back.
+            let (dock, group, _) = d.original.find(&d.id).filter(|_| d.live)?;
+            let whole = d.original.docks[dock].groups[group].tabs.iter().all(|tab| d.moving().contains(tab));
+            return at((dock, group)).filter(|_| whole).map(|rect| Place { rect, parts: false });
+        };
+        if let DropTarget::Tab { dock, group, .. } = target {
+            return body((dock, group));
+        }
+        if let Some(near @ (Near::Above(dock, group) | Near::Below(dock, group))) = showing.near {
+            let across = d.base.horizontal_docks.contains(&d.base.docks.get(dock)?.id);
+            let half = at((dock, group))?.half(near == Near::Below(dock, group), across, self.tokens.metrics.dock_gap);
+            return Some(Place { rect: half, parts: true });
+        }
+        // A dock of its own at an edge.
+        let next = if d.live {
+            self.laid(d, showing)
+        } else {
+            self.layout.plan_floating_drop(&d.id, target, &self.panels(cx)).ok()?
+        };
+        let (dock, group, _) = next.find(&d.id)?;
+        let rect = self.shown(&next).into_iter().find(|(key, _)| *key == (dock, group))?.1;
+        Some(Place { rect, parts: true })
     }
     /// The workspace `d` shows while it does `showing`.
     fn drag_scene(&self, d: &PanelDrag, showing: Showing, cx: &gpui::App) -> Scene {
-        let next = showing
-            .target
-            .filter(|target| !matches!(target, DropTarget::Tab { .. }))
-            .and_then(|target| {
-                if !d.live {
-                    return self.layout.plan_floating_drop(&d.id, target, &self.panels(cx)).ok();
-                }
-                let preview = DropPreview { target, near: showing.near?, rect: Rect::default() };
-                let mut next = d.original.clone();
-                next.apply_drop(&d.id, &preview, d.stack).ok()?;
-                Some(next)
-            });
-        let layout = next.as_ref().unwrap_or(&d.resting);
-        let receives = match showing.target {
-            Some(DropTarget::Tab { dock, group, .. }) => Some((dock, group)),
-            _ => None,
-        };
-        scene(layout, &self.shown(layout), &d.moving(), |key| {
-            if showing.strip == Some(key) {
-                Look::Live
-            } else if receives == Some(key) {
-                Look::Receives
-            } else {
-                Look::Plain
-            }
+        let shown = self.shown_at(&d.base, &d.scrolls());
+        let ready = self.stage.as_ref().is_none_or(|stage| stage.ready);
+        let place = self.place(d, showing, &shown, cx);
+        scene(&d.base, &shown, &d.moving(), place, self.tokens.metrics.dock_gap, |key| {
+            if showing.joins == Some(key) && ready { Look::Live } else { Look::Plain }
         })
+    }
+    /// Lays the workspace out under the stage as `next`. The panels shown
+    /// over it take their new pictures on their way there, and a release
+    /// finds everything where it will be.
+    fn lay(&mut self, next: Layout, cx: &mut Context<Self>) {
+        let (Some(Gesture::Panel(d)), Some(stage)) = (&mut self.gesture, &mut self.stage) else {
+            return;
+        };
+        if self.layout != d.resting || next == d.resting {
+            return;
+        }
+        d.resting = next.clone();
+        self.layout = next;
+        self.dock_scroll = d.scrolls();
+        stage.laid += 1;
+        stage.ready = false;
+        stage.forget_arrival();
+        self.scene.update(cx, |_, cx| cx.notify());
+        cx.notify();
+        self.repicture(&LAID, FADE, cx);
     }
     fn dragged(&self, serial: u64) -> Option<&PanelDrag> {
         match &self.gesture {
@@ -239,6 +317,10 @@ impl Editor {
             .detach();
             return;
         }
+        if d.moved && d.live {
+            // The stage's window coming and going would show the arrow.
+            objc2_app_kit::NSCursor::closedHandCursor().set();
+        }
         let showing = d.showing();
         let home = d.original.find(&d.id).map(|(dock, group, _)| (dock, group));
         if self.stage.is_none() {
@@ -253,12 +335,13 @@ impl Editor {
                 return;
             }
         }
-        let Some(stage) = &mut self.stage else { return };
-        stage.hold(showing.strip.is_none());
+        self.stage_hold();
         let Some(Gesture::Panel(d)) = &mut self.gesture else { return };
         if showing == d.staged {
             d.awaiting = None;
         } else if showing.strip != d.staged.strip {
+            self.stage_show(showing, cx);
+        } else if !d.pace.passing() {
             self.stage_show(showing, cx);
         } else if d.awaiting != Some(showing) {
             d.awaiting = Some(showing);
@@ -273,17 +356,38 @@ impl Editor {
             .detach();
         }
     }
+    /// The panel shows in the hand until a strip shows it as a tab.
+    fn stage_hold(&mut self) {
+        let Some(Gesture::Panel(d)) = &self.gesture else { return };
+        let strip = d.showing().strip.is_some();
+        if let Some(stage) = &mut self.stage {
+            stage.hold(!(strip && stage.ready));
+        }
+    }
     fn stage_show(&mut self, showing: Showing, cx: &mut Context<Self>) {
         let Some(Gesture::Panel(d)) = &mut self.gesture else { return };
         d.staged = showing;
         d.awaiting = None;
         let Some(Gesture::Panel(d)) = &self.gesture else { return };
-        let scene = self.drag_scene(d, showing, cx);
-        if let Some(stage) = &mut self.stage {
+        if d.live {
+            // A stack a tab was torn from has to be pictured first.
+            let based = self.stage.as_ref().is_some_and(|stage| stage.based);
+            let next = if based { self.laid(d, showing) } else { d.base.clone() };
+            self.lay(next, cx);
+        }
+        self.restage(cx);
+        self.stage_hold();
+        if self.stage.is_some() && (showing.target.is_some() || showing.joins.is_some()) {
+            crate::appkit::haptic();
+        }
+    }
+    /// The stage as the drag stands now: panels may have asked for other
+    /// heights, and a strip shows through once it is drawn.
+    fn restage(&mut self, cx: &mut Context<Self>) {
+        let Some(Gesture::Panel(d)) = &self.gesture else { return };
+        let scene = self.drag_scene(d, d.staged, cx);
+        if let Some(stage) = self.stage.as_mut().filter(|stage| stage.scene != scene) {
             stage.show(scene, true);
-            if showing.target.is_some() {
-                crate::appkit::haptic();
-            }
         }
     }
     /// The column under the drag scrolled: its panels move with it, and
@@ -305,27 +409,32 @@ impl Editor {
         let own = d.original.find(&d.id).filter(|_| d.live).map(|(dock, group, _)| (dock, group));
         let shown = self.shown(&d.original);
         let moving = d.moving();
+        // A tab torn from others: the one beside it shows in its place.
+        let beside = own.and_then(|(dock, group)| d.original.shown_after(dock, group, &d.id, d.stack));
+        let base = beside.filter(|_| self.layout == d.original).and_then(|beside| {
+            let mut base = d.original.clone();
+            base.set_active_tab(&beside).ok()?;
+            Some(base)
+        });
         let (mut home, mut held) = (vec![], None);
         for (key, rect) in shown {
             let group = &d.original.docks[key.0].groups[key.1];
             let viewer = group.active() == layout::VIEWER;
             if own == Some(key) {
                 let press = (f32::from(d.start.x), f32::from(d.start.y));
-                held = Some((Home { key: d.id.clone(), rect, viewer, tab: d.torn(&self.tokens) }, press));
+                held = Some((Home { key: d.id.clone(), rect, viewer, tab: d.torn(&self.tokens), tear: None }, press));
             }
+            let (viewer, tear) = match &base {
+                Some(base) if own == Some(key) => {
+                    let viewer = base.docks[key.0].groups[key.1].active() == layout::VIEWER;
+                    (viewer, d.tear(&self.tokens))
+                }
+                _ => (viewer, None),
+            };
             if let Some(tab) = group.tabs.iter().find(|tab| !moving.contains(tab)) {
-                home.push(Home { key: tab.clone(), rect, viewer, tab: None });
+                home.push(Home { key: tab.clone(), rect, viewer, tab: None, tear });
             }
         }
-        // A tab torn from others: the one beside it shows in its place.
-        let resting = own.filter(|key| home.iter().any(|h| {
-            d.original.docks[key.0].groups[key.1].tabs.contains(&h.key)
-        })).and_then(|(dock, group)| {
-            let beside = d.original.shown_after(dock, group, &d.id, d.stack)?;
-            let mut resting = d.original.clone();
-            resting.set_active_tab(&beside).ok()?;
-            Some(resting).filter(|_| self.layout == d.resting)
-        });
         let window = host.borrow().window.clone();
         let Some(mut stage) = Stage::new(
             &window,
@@ -340,11 +449,11 @@ impl Editor {
         stage.serial = d.serial;
         stage.lift((f32::from(d.at.x), f32::from(d.at.y)));
         self.stage = Some(stage);
-        if let (Some(resting), Some(Gesture::Panel(d))) = (resting, &mut self.gesture) {
-            d.resting = resting.clone();
-            self.layout = resting;
-            self.scene.update(cx, |_, cx| cx.notify());
-            self.repicture(&AFTER, FADE, cx);
+        if let (Some(base), Some(Gesture::Panel(d))) = (base, &mut self.gesture) {
+            d.base = base;
+            if let Some(stage) = &mut self.stage {
+                stage.based = false;
+            }
         }
         self.stage_show(Showing::default(), cx);
         true
@@ -352,10 +461,13 @@ impl Editor {
     /// New pictures of the workspace as it is, each after its wait; they
     /// come up over the old ones in `seconds`.
     fn repicture(&self, waits: &'static [Duration], seconds: f64, cx: &mut Context<Self>) {
-        let Some(serial) = self.stage.as_ref().map(|stage| stage.serial) else { return };
+        let Some((serial, laid)) = self.stage.as_ref().map(|s| (s.serial, s.laid)) else { return };
         cx.spawn(async move |this, cx| {
             for wait in waits {
                 cx.background_executor().timer(*wait).await;
+                if !this.update(cx, |v, _| v.staged(serial).is_some_and(|s| s.laid == laid)).unwrap_or(false) {
+                    return;
+                }
                 Self::retake(&this, serial, seconds, cx).await;
             }
             let _ = this.update(cx, |v, _| {
@@ -382,58 +494,77 @@ impl Editor {
             })
     }
     async fn retake(this: &WeakEntity<Self>, serial: u64, seconds: f64, cx: &mut AsyncApp) {
+        // A panel at a new size may take a few frames to fit what it holds
+        // to it: still is drawn, and nothing drawn since.
+        let (mut still, mut last) = (0, None);
         for _ in 0..12 {
-            if this.update(cx, |v, _| v.drawn()).unwrap_or(true) {
+            let Ok(now) = this.update(cx, |v, _| v.drawn().then(|| v.scene_drawn.get())) else {
+                return;
+            };
+            still = if now.is_some() && now == last { still + 1 } else { 0 };
+            if still == STILL {
                 break;
             }
+            last = now;
             cx.background_executor().timer(FRAME).await;
         }
-        // Drawn, then shown: never while the next frame is on its way.
-        for _ in 0..2 {
-            cx.background_executor().timer(2 * FRAME).await;
-            if this.update(cx, |_, _| ()).is_err() {
-                return;
-            }
-        }
-        let Ok(Some((cards, held, number))) = this.update(cx, |v, _| {
+        let Ok(Some((cards, held, number, laid))) = this.update(cx, |v, cx| {
             let number = v.host.as_ref()?.borrow().window.windowNumber();
-            v.staged_panels(serial).map(|(cards, held)| (cards, held, number))
+            let drawn = v.drawn();
+            let stage = v.staged(serial)?;
+            let laid = stage.laid;
+            if stage.landing.is_none() {
+                stage.ready |= drawn;
+                v.restage(cx);
+                v.stage_hold();
+            }
+            v.staged_panels(serial).map(|(cards, held)| (cards, held, number, laid))
         }) else {
             return;
         };
         let shot = cx.background_executor().spawn(async move { photograph(number) }).await;
-        let _ = this.update(cx, |v, _| {
-            if let (Some(shot), Some(stage)) = (shot, v.staged(serial)) {
-                stage.picture(&shot, &cards, held, seconds);
+        let _ = this.update(cx, |v, cx| {
+            // Not one of a workspace laid out anew since.
+            if let (Some(shot), Some(stage)) = (shot, v.staged(serial).filter(|s| s.laid == laid)) {
+                stage.picture(&Rc::new(shot), cards, held, seconds);
+                if !std::mem::replace(&mut stage.based, true)
+                    && let Some(showing) = v.dragged(serial).map(|d| d.staged)
+                {
+                    v.stage_show(showing, cx);
+                }
             }
         });
     }
     fn staged(&mut self, serial: u64) -> Option<&mut Stage> {
         self.stage.as_mut().filter(|stage| stage.serial == serial)
     }
-    /// Where the stage's panels stand in the window now, and the one that
-    /// was in the hand once it is let go.
+    /// Where the stage's panels stand in the window now, and the one that is
+    /// or was in the hand, if it shows there.
     fn staged_panels(&self, serial: u64) -> Option<(Vec<(String, Rect)>, Option<Rect>)> {
         let stage = self.stage.as_ref().filter(|s| s.serial == serial)?;
         let shown = self.shown(&self.layout);
-        let held = stage.landing.as_ref().and_then(|landing| {
-            let (dock, group, _) = self.layout.find(&landing.id)?;
-            shown.iter().find(|(key, _)| *key == (dock, group))
-        });
+        let group = |key: Key| &self.layout.docks[key.0].groups[key.1];
+        let moving = match (&stage.landing, self.dragged(serial)) {
+            (Some(landing), _) => landing.moving.clone(),
+            (None, Some(d)) => d.moving(),
+            _ => vec![],
+        };
+        let own = |key: Key| moving.iter().any(|id| group(key).active() == id);
+        let held = shown.iter().find(|(key, _)| own(*key)).map(|(_, rect)| *rect);
         let cards = shown
             .iter()
-            .filter_map(|(key, rect)| {
-                let tabs = &self.layout.docks[key.0].groups[key.1].tabs;
-                Some((tabs.iter().find(|tab| stage.has(tab))?.clone(), *rect))
-            })
+            // It would join these tabs, and they still show their own.
+            .filter(|(key, _)| stage.landing.is_some() || !own(*key))
+            .filter_map(|(key, rect)| Some((group(*key).tabs.iter().find(|tab| stage.has(tab))?.clone(), *rect)))
             .collect();
-        Some((cards, held.map(|(_, rect)| *rect)))
+        Some((cards, held))
     }
 
     /// The workspace as it was picked up from, before a drag's end changes it.
     pub(super) fn put_back(&mut self, drag: &PanelDrag) {
-        if self.layout == drag.resting {
+        if self.layout == drag.resting && drag.resting != drag.original {
             self.layout = drag.original.clone();
+            self.dock_scroll = drag.scrolls();
         }
     }
     /// The drag is over and the workspace is as it leaves it: the panel
@@ -441,11 +572,16 @@ impl Editor {
     pub(super) fn land_panel(&mut self, drag: &PanelDrag, cx: &mut Context<Self>) {
         let Some(stage) = &mut self.stage else { return };
         let serial = stage.serial;
+        let foreseen = self.layout == drag.resting;
+        let showing = drag.showing();
+        stage.laid += 1;
         stage.landing = Some(Landing {
             id: drag.id.clone(),
             moving: drag.moving(),
-            strip: drag.strip().is_some(),
+            strip: showing.strip.is_some(),
+            joins: showing.joins.is_some(),
         });
+        stage.arrive(foreseen);
         let moved = self.settle_stage(serial, drag.pace.speed());
         // A panel from a window of its own does not fly: once the others
         // stand where it left them, it shows as soon as it is drawn.
@@ -459,13 +595,13 @@ impl Editor {
                 Self::retake(&this, serial, FADE, cx).await;
             }
             for _ in 0..if still { 0 } else { 4 } {
-                let mut moved = false;
-                for wait in LANDING {
+                let (start, mut moved) = (Instant::now(), false);
+                for wait in LAID {
                     cx.background_executor().timer(wait).await;
                     moved = settled(&this, serial, cx);
                     Self::retake(&this, serial, FADE, cx).await;
                 }
-                cx.background_executor().timer(LANDED.saturating_sub(LANDING[0] + LANDING[1])).await;
+                cx.background_executor().timer(LANDED.saturating_sub(start.elapsed())).await;
                 if !moved && !settled(&this, serial, cx) {
                     break;
                 }
@@ -493,9 +629,18 @@ impl Editor {
         };
         let shown = self.shown(&self.layout);
         let own = self.layout.find(&landing.id).map(|(dock, group, _)| (dock, group));
-        let last = scene(&self.layout, &shown, &landing.moving, |key| {
-            if landing.strip && own == Some(key) { Look::Live } else { Look::Plain }
+        // Its strip has shown it since before it was let go; the panel itself
+        // is on its way.
+        let joined = shown.iter().find(|(key, _)| own == Some(*key) && landing.joins && !landing.strip);
+        let header = self.tokens.metrics.header;
+        let place = joined.map(|(_, r)| Place {
+            rect: Rect { y: r.y + header.min(r.h), h: (r.h - header).max(0.), ..*r },
+            parts: false,
         });
+        let mut last = scene(&self.layout, &shown, &landing.moving, place, 0., |key| {
+            if landing.joins && own == Some(key) { Look::Live } else { Look::Plain }
+        });
+        last.taken = place.is_some();
         let to = shown.iter().find(|(key, _)| own == Some(*key) && !landing.strip);
         let Some(stage) = &mut self.stage else { return false };
         stage.landing = Some(landing);
@@ -533,38 +678,27 @@ mod tests {
         layout.docks.iter().flat_map(|d| &d.groups).count()
     }
 
-    /// The panel in the hand leaves its place open, and every other panel
-    /// shows once, wherever the hand is about to put it.
+    /// Only the panel under the hand makes room, and the place it makes is
+    /// under the hand: nothing else moves until the panel is let go.
     #[test]
-    fn the_place_a_panel_would_take_stands_open() {
-        let before = Layout::preset("edit");
-        let id = "inspector".to_owned();
-        let moving = [id.clone()];
-        let at_home = scene(&before, &shown(&before), &moving, |_| Look::Plain);
-        let (d, g, _) = before.find(&id).unwrap();
-        let home = shown(&before).into_iter().find(|(key, _)| *key == (d, g)).unwrap().1;
-        assert_eq!(at_home.place, Some(home));
-        let targets = [
-            DropTarget::Split { dock: 0, group: 0 },
-            DropTarget::Split { dock: 0, group: 1 },
-            DropTarget::Split { dock: 2, group: 0 },
-            DropTarget::Beside { dock: 0, after: true },
-            DropTarget::Edge(layout::Edge::Top),
-        ];
-        for target in targets {
-            let mut next = before.clone();
-            next.move_panel_to(&id, target).expect("the panel may go there");
-            let there = scene(&next, &shown(&next), &moving, |_| Look::Plain);
-            let place = there.place.expect("a place opens");
-            assert!(place.w > 0. && place.h > 0., "{target:?}: {place:?}");
-            let mut keys: Vec<_> = there.cards.iter().map(|c| c.key.clone()).collect();
-            let mut were: Vec<_> = at_home.cards.iter().map(|c| c.key.clone()).collect();
-            keys.sort();
-            were.sort();
-            assert_eq!(keys, were, "{target:?}: the same panels, by the same names");
-            for card in &there.cards {
-                let over = card.rect.intersection(place);
-                assert!(over.w <= 0.5 || over.h <= 0.5, "{target:?}: {} is in the way", card.key);
+    fn a_place_opens_in_the_panel_it_is_aimed_at_and_nowhere_else() {
+        let layout = Layout::preset("edit");
+        let moving = ["inspector".to_owned()];
+        let shown = shown(&layout);
+        let still = scene(&layout, &shown, &moving, None, 8., |_| Look::Plain);
+        assert!(still.cards.iter().all(|c| shown.iter().any(|(_, rect)| *rect == c.rect)));
+        for (aimed, rect) in &shown {
+            for below in [false, true] {
+                let place = Place { rect: rect.half(below, false, 8.), parts: true };
+                let there = scene(&layout, &shown, &moving, Some(place), 8., |_| Look::Plain);
+                assert_eq!(there.cards.len(), still.cards.len());
+                for (card, was) in there.cards.iter().zip(&still.cards) {
+                    if was.rect == *rect {
+                        assert_eq!(card.rect, rect.half(!below, false, 8.), "{aimed:?}: the other half");
+                    } else {
+                        assert_eq!(card, was, "{aimed:?} is not its neighbour's business");
+                    }
+                }
             }
         }
     }
@@ -581,8 +715,7 @@ mod tests {
             .find(|g| g.tabs.len() > 1)
             .expect("the preset has a stack");
         let moving = [group.tabs[0].clone()];
-        let scene = scene(&layout, &shown(&layout), &moving, |_| Look::Plain);
-        assert_eq!(scene.place, None);
+        let scene = scene(&layout, &shown(&layout), &moving, None, 8., |_| Look::Plain);
         assert_eq!(scene.cards.len(), tabs(&layout));
         assert!(scene.cards.iter().any(|c| c.key == group.tabs[1]));
         assert!(scene.cards.iter().all(|c| c.key != moving[0]));

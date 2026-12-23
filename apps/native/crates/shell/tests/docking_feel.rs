@@ -158,12 +158,11 @@ fn every_drop_lands_where_its_preview_showed() {
     }
 }
 
-/// The original app's zones (owner request, 2026-11-14): over a body, its
-/// top and bottom 30% dock above and below, its middle joins its tabs; the
-/// viewer (no tabs) splits at its middle; a panel's left and right edges
-/// never make a new column.
+/// Over a body, its top and bottom 30% dock above and below, its middle joins
+/// its tabs; the viewer (no tabs) splits at its middle; a panel's left and
+/// right edges never make a new column.
 #[test]
-fn zones_follow_the_original_app() {
+fn a_panels_parts_dock_above_it_join_it_and_dock_below_it() {
     let t = tokens();
     let bounds = SIZES[1];
     let l = Layout::preset("design");
@@ -196,20 +195,18 @@ fn zones_follow_the_original_app() {
             group: vg + 1
         }
     );
-    // A stackable panel's middle and header join its stack.
+    // A stackable panel's middle joins its stack; its header, off the tabs,
+    // is its top.
     let effects = rect_of(&l, bounds, "fxbrowser");
     let (ed, eg, _) = l.find("fxbrowser").unwrap();
     for (zone, x, y) in spots(effects, &t) {
-        if zone == "middle" || zone == "header" {
-            assert!(
-                matches!(
-                    l.drop_target_for(&g, bounds, (x, y), &t, "assets", false)
-                        .unwrap()
-                        .target,
-                    DropTarget::Tab { dock, group, .. } if (dock, group) == (ed, eg)
-                ),
-                "{zone}"
-            );
+        let target = || l.drop_target_for(&g, bounds, (x, y), &t, "assets", false).unwrap().target;
+        match zone {
+            "middle" => assert!(
+                matches!(target(), DropTarget::Tab { dock, group, .. } if (dock, group) == (ed, eg))
+            ),
+            "header" => assert_eq!(target(), DropTarget::Split { dock: ed, group: eg }),
+            _ => {}
         }
     }
 }
@@ -488,4 +485,36 @@ fn a_double_click_puts_two_panels_back_at_their_heights() {
         }
     }
     assert!(checked >= 3, "{checked} splits reset");
+}
+
+/// What the drag showed is what the release keeps: put beside a panel of
+/// another column it takes half of that one, and no other panel there moves;
+/// moved within its column every panel keeps its height.
+#[test]
+fn a_drop_changes_only_the_panel_it_was_aimed_at() {
+    let t = tokens();
+    let bounds = SIZES[1];
+    let l = Layout::preset("design");
+    let g = l.geometry(bounds, &t);
+    let height = |l: &Layout, id: &str| rect_of(l, bounds, id).h;
+    let aim = |id: &str, below: bool| {
+        let r = rect_of(&l, bounds, id);
+        (r.x + r.w / 2., if below { r.y + r.h - 4. } else { r.y + t.metrics.header + 4. })
+    };
+    let drop = |id: &str, at: (f32, f32)| {
+        let preview = l.drop_target_for(&g, bounds, at, &t, id, false).unwrap();
+        let mut next = l.clone();
+        next.drop_in(id, &preview, false, &g, &t).unwrap();
+        next
+    };
+    let next = drop("assets", aim("fxbrowser", true));
+    let half = (height(&l, "fxbrowser") - t.metrics.dock_gap) / 2.;
+    for id in ["fxbrowser", "assets"] {
+        assert!((height(&next, id) - half).abs() < 1., "{id}: {} of {half}", height(&next, id));
+    }
+    assert!((height(&next, "agent") - height(&l, "agent")).abs() < 1.);
+    let next = drop("agent", aim("fxbrowser", false));
+    for id in ["fxbrowser", "agent"] {
+        assert!((height(&next, id) - height(&l, id)).abs() < 1., "{id} keeps its height");
+    }
 }
