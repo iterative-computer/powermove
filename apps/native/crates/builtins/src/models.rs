@@ -1638,6 +1638,7 @@ impl Backend {
             let context = pm_panel_timeline::v4::Context {
                 time,
                 expected_document: p.snapshot.doc_id,
+                expected_revision: p.revision(),
                 millis: intent["millis"].as_u64().unwrap_or_else(|| {
                     static CLOCK: std::sync::OnceLock<std::time::Instant> =
                         std::sync::OnceLock::new();

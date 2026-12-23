@@ -45,6 +45,7 @@ fn dispatch(c: &mut TimelineClient, value: Value) -> Result<Vec<HostEffect>, v4:
     let context = v4::Context {
         time: 0.,
         expected_document: c.model.index.doc_id,
+        expected_revision: c.model.index.revision,
         millis: 100,
         in_field: false,
         keys_admitted: true,
@@ -222,6 +223,7 @@ fn shortcuts_require_shell_admission_and_preserve_exact_repeat_policy() {
     let context = v4::Context {
         time: 0.,
         expected_document: c.model.index.doc_id,
+        expected_revision: c.model.index.revision,
         millis: 0,
         in_field: false,
         keys_admitted: false,
@@ -298,6 +300,7 @@ fn stale_surface_and_malformed_requests_fail_before_any_edit() {
     let context = v4::Context {
         time: 0.,
         expected_document: c.model.index.doc_id + 1,
+        expected_revision: revision,
         millis: 0,
         in_field: false,
         keys_admitted: true,
@@ -332,6 +335,7 @@ fn a_write_between_a_click_and_its_command_does_not_drop_the_click() {
     let context = v4::Context {
         time: 0.,
         expected_document: c.model.index.doc_id,
+        expected_revision: c.model.index.revision,
         millis: 0,
         in_field: false,
         keys_admitted: true,
@@ -349,6 +353,12 @@ fn a_write_between_a_click_and_its_command_does_not_drop_the_click() {
     let elsewhere = v4::Context { expected_document: context.expected_document + 1, ..context };
     let click = json!({"type":"selectRow","id":id("a:[]"),"modifiers":{}});
     assert!(block_on(v4::dispatch(&mut c, &click, &elsewhere)).is_err());
+    // A lane is named by its place, which that write may have given to another.
+    for lane in [r#"["track","Video",0]"#, r#"["track","Linked",0]"#] {
+        let click = json!({"type":"selectRow","id":lane,"modifiers":{}});
+        let refused = block_on(v4::dispatch(&mut c, &click, &context)).unwrap_err();
+        assert_eq!(refused.refusal(), Some(ClientError::DocumentChanged.to_string()));
+    }
     assert_eq!(selected(), ["b".to_string()]);
 }
 #[test]
@@ -409,6 +419,7 @@ fn property_navigation_uses_model_composition_times_and_does_not_wrap() {
     let context = v4::Context {
         time: 0.5,
         expected_document: c.model.index.doc_id,
+        expected_revision: c.model.index.revision,
         millis: 0,
         in_field: false,
         keys_admitted: true,

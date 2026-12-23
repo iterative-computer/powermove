@@ -232,6 +232,7 @@ fn heavy_comp_timeline_work() {
     let context = v4::Context {
         time: 0.,
         expected_document: client.model.index.doc_id,
+        expected_revision: client.model.index.revision,
         millis: 0,
         in_field: false,
         keys_admitted: true,

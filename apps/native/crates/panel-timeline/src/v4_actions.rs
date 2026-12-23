@@ -214,7 +214,7 @@ pub(super) async fn dispatch(
     // u64 document identity through a JS Number. Existing v4 controls use Context.
     for (field, expected) in [
         ("document", context.expected_document),
-        ("revision", c.model.index.revision),
+        ("revision", context.expected_revision),
     ] {
         if let Some(value) = v.get(field) {
             let actual = value

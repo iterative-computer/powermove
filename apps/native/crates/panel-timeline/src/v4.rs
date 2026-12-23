@@ -25,9 +25,11 @@ impl Error {
     /// rest are a control's own mistakes, for the log.
     pub fn refusal(&self) -> Option<String> {
         match self {
-            Self::Client(e @ (ClientError::Kernel(_) | ClientError::Rejected(_))) => {
-                Some(e.to_string())
-            }
+            Self::Client(
+                e @ (ClientError::Kernel(_)
+                | ClientError::Rejected(_)
+                | ClientError::DocumentChanged),
+            ) => Some(e.to_string()),
             _ => None,
         }
     }
@@ -49,10 +51,11 @@ impl From<ClientError> for Error {
 /// key events. Coordinates never become authored times in this adapter.
 pub struct Context<'a> {
     pub time: f64,
-    /// The document the command is for. Its revision may move on before the
-    /// command runs (an agent edits, a drag is saved): what it is on is looked
-    /// up then, and an edit carries the revision it was made from to the kernel.
     pub expected_document: u64,
+    /// The document may move on before the command runs (an agent edits, a drag
+    /// is saved): what it is on is found again by its id. Only a command on a
+    /// lane, which is named by its place, needs the revision it was made on.
+    pub expected_revision: u64,
     pub millis: u64,
     pub in_field: bool,
     pub keys_admitted: bool,
@@ -162,6 +165,12 @@ pub fn parse_track_row(id: &str) -> Option<(crate::tracks::Area, usize)> {
 fn track_row(intent: &Value) -> Option<(crate::tracks::Area, usize)> {
     parse_track_row(intent.get("id")?.as_str()?)
 }
+/// Whether the command names a lane, by its place among the others.
+fn on_lane(intent: &Value) -> bool {
+    intent.get("tracks").is_some()
+        || track_row(intent).is_some()
+        || linked_row(intent).is_some()
+}
 fn linked_row(intent: &Value) -> Option<usize> {
     crate::tracks::parse_linked_row(intent.get("id")?.as_str()?)
 }
@@ -196,6 +205,9 @@ pub async fn dispatch(
     client.sync()?;
     if client.model.index.doc_id != context.expected_document {
         return Err(Error::InvalidIntent("stale native surface"));
+    }
+    if on_lane(intent) && client.model.index.revision != context.expected_revision {
+        return Err(ClientError::DocumentChanged.into());
     }
     if let Some(effects) = crate::v4_actions::dispatch(client, intent, context).await? {
         return Ok(effects);
