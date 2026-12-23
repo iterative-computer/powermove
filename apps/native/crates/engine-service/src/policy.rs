@@ -161,7 +161,7 @@ pub enum Quality {
 /// The resolution 3D moves at in Auto. Changing it rebuilds the scaler and
 /// drops temporal history, so it starts at a step that the picture at rest shows
 /// will hold, goes straight to one that fits when frames keep missing, and comes
-/// back up at most once a run.
+/// back up only when the picture stops.
 #[derive(Default)]
 pub(crate) struct StudioAuto {
     doc: u64,
@@ -198,9 +198,6 @@ pub(crate) struct StudioAuto {
     no_help: Option<f64>,
     /// How far frames are behind at this step, in frames. Quick ones catch up.
     late: f64,
-    /// Frames in a row that would have fit a higher step.
-    cheap: u32,
-    climbed: bool,
 }
 
 impl StudioAuto {
@@ -234,7 +231,6 @@ impl StudioAuto {
         self.measured = 0;
         self.recent_ms = [0.; 4];
         self.late = 0.;
-        self.cheap = 0;
     }
 
     /// The scale for the next moving frame, of a project whose frames last
@@ -245,14 +241,14 @@ impl StudioAuto {
             self.doc = doc;
             self.comp = comp.to_owned();
             self.size = size;
-            (self.fixed, self.left, self.no_help, self.climbed) = (0., None, None, false);
+            (self.fixed, self.left, self.no_help) = (0., None, None);
             (self.at_rest, self.lowered) = (None, false);
             (self.seen, self.before_edit) = (None, None);
             self.change(self.unseen());
         }
         // A play right after an edit, before a frame of it was timed, starts
-        // as for a scene not seen yet: rather up from there than losing
-        // pictures on the way down.
+        // as for a scene not seen yet: rather softer than losing pictures on
+        // the way down.
         if self.transport && !std::mem::replace(&mut self.playing, true)
             && self.seen != Some(self.content)
             && self.unseen() > self.step
@@ -396,16 +392,6 @@ impl StudioAuto {
             self.left = Some((self.step, sustained));
             (self.lowered, self.before_edit) = (true, None);
             self.change(target);
-        } else if self.step > 0 {
-            // In the middle of a run only for full size or a clear gain: one
-            // step hardly shows, its change might. It waits for a pause.
-            let worth = self.step.saturating_sub(2);
-            let fits = self.predict(ms, worth) < Self::CLIMBS * self.frame_ms;
-            self.cheap = if fits { self.cheap + 1 } else { 0 };
-            if self.cheap >= QUICK_PLAYS && !self.climbed {
-                self.climbed = true;
-                self.climb(ordered[2]);
-            }
         }
     }
 
@@ -420,14 +406,15 @@ impl StudioAuto {
     }
 
     /// The picture came to rest: the next run starts at the step this one
-    /// showed it can hold, with a fresh timing window.
+    /// showed it can hold, with a fresh timing window. Going up during the
+    /// run would show, and cost it a picture.
     pub fn rest(&mut self) {
         if self.measured >= 5 {
             let mut ordered = self.recent_ms;
             ordered.sort_unstable_by(f64::total_cmp);
             self.climb(ordered[2]);
         }
-        (self.climbed, self.playing) = (false, false);
+        self.playing = false;
         self.change(self.step);
     }
 
@@ -916,7 +903,7 @@ mod tests {
     }
 
     /// Play pressed before a picture of the scene, or of its last edit, was
-    /// timed: the run starts low and goes up once, when its frames are quick.
+    /// timed: the run stays low, and the next one goes by what its frames took.
     #[test]
     fn studio_auto_starts_low_after_an_edit_it_has_not_seen() {
         const UHD: (u32, u32) = (3840, 2160);
@@ -932,10 +919,12 @@ mod tests {
             scales
         };
         // At once after opening it.
-        for (full_ms, scales) in [(9., vec![0.375, 1.]), (40., vec![0.375])] {
+        for (full_ms, next) in [(9., 1.), (40., 0.5)] {
             let mut auto = StudioAuto::default();
             motion(&mut auto);
-            assert_eq!(run(&mut auto, full_ms), scales);
+            assert_eq!(run(&mut auto, full_ms), [0.375]);
+            auto.rest();
+            assert_eq!(run(&mut auto, full_ms), [next]);
         }
         let seen = || {
             let mut auto = StudioAuto::default();
@@ -945,12 +934,12 @@ mod tests {
             auto
         };
         assert_eq!(run(&mut seen(), 9.), [1.]);
-        for (full_ms, scales) in [(9., vec![0.375, 1.]), (40., vec![0.375])] {
+        for full_ms in [9., 40.] {
             let mut auto = seen();
             auto.content = 2;
-            assert_eq!(run(&mut auto, full_ms), scales, "just edited");
+            assert_eq!(run(&mut auto, full_ms), [0.375], "just edited");
         }
-        // Too short a run to go up again: the next picture at rest does it,
+        // Too short a run to time its frames: the next picture at rest does it,
         // unless the edit made the scene slower.
         for (rest_ms, scale) in [(38., 1.), (106., 0.5)] {
             let mut auto = seen();
@@ -1053,21 +1042,17 @@ mod tests {
         assert!(motion(&mut auto) < 5. / 6.);
     }
 
-    /// A long run goes back up on its own, but not by one step: that change
-    /// waits for a pause.
+    /// Going up shows, and costs a picture: it waits for a pause.
     #[test]
-    fn studio_auto_goes_up_in_a_run_only_for_a_clear_gain() {
-        for (ms, playing, next) in [(17., 2. / 3., 0.75), (13., 5. / 6., 5. / 6.), (8., 1., 1.)] {
+    fn studio_auto_goes_up_only_when_the_picture_stops() {
+        for (ms, next) in [(17., 0.75), (13., 5. / 6.), (8., 1.)] {
             let mut auto = studio_at_full();
             let motion = |a: &mut StudioAuto| a.motion(1, "main", HD, FRAME_30).0;
             motion(&mut auto);
             auto.change(3);
-            for _ in 0..4 + QUICK_PLAYS {
+            for _ in 0..200 {
                 auto.record(ms);
-            }
-            assert_eq!(motion(&mut auto), playing, "{ms} ms");
-            for _ in 0..8 {
-                auto.record(if playing == 2. / 3. { ms } else { 26. });
+                assert_eq!(motion(&mut auto), 2. / 3., "{ms} ms");
             }
             auto.rest();
             assert_eq!(motion(&mut auto), next, "{ms} ms, after a pause");
@@ -1097,22 +1082,13 @@ mod tests {
                 assert_eq!(motion(&mut auto), held, "no going up and down");
             }
         }
-        // A cheaper shot in the same run goes back to full, once.
+        // After a cheaper shot the next run is back at full.
         for _ in 0..30 {
             auto.record(cost(held) / 2.);
         }
-        assert_eq!(motion(&mut auto), 1.);
-        for _ in 0..40 {
-            auto.record(cost(1.));
-        }
-        let down = motion(&mut auto);
-        assert!(down < 1.);
-        for _ in 0..60 {
-            auto.record(8.);
-        }
-        assert_eq!(motion(&mut auto), down, "once a run");
+        assert_eq!(motion(&mut auto), held);
         auto.rest();
-        assert_eq!(motion(&mut auto), 1., "and the next one starts there");
+        assert_eq!(motion(&mut auto), 1.);
     }
 
     #[test]
@@ -1153,11 +1129,15 @@ mod tests {
         auto.rest();
         assert_eq!(motion(&mut auto).0, floor);
         // The first four say what the step costs.
-        for _ in 0..3 + QUICK_PLAYS {
+        for _ in 0..4 {
             auto.record(1.);
         }
+        auto.rest();
         assert_eq!(motion(&mut auto).0, floor, "not after a few quick frames");
-        auto.record(1.);
+        for _ in 0..5 {
+            auto.record(1.);
+        }
+        auto.rest();
         assert_eq!(motion(&mut auto).0, 1.);
     }
 
