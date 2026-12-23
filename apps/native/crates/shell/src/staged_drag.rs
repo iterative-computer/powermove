@@ -187,7 +187,7 @@ impl PanelDrag {
         }
     }
     /// Each column's scroll: as at pick-up, but for the drag's own.
-    fn scrolls(&self) -> HashMap<String, f32> {
+    pub(super) fn scrolls(&self) -> HashMap<String, f32> {
         let mut scrolls = self.scroll.clone();
         for (id, by) in &self.scrolled {
             *scrolls.entry(id.clone()).or_default() += by;

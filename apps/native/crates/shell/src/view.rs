@@ -61,8 +61,9 @@ struct PanelDrag {
     base: Layout,
     /// The layout under the drag: `base`, or what a release would give.
     resting: Layout,
-    /// The columns' scroll at pick-up.
+    /// The columns' scroll at pick-up, and how far each could go.
     scroll: HashMap<String, f32>,
+    scroll_max: HashMap<String, f32>,
     shot: Shot,
     pace: staged_drag::Pace,
     /// The target the stage shows, and one it waits to show.
@@ -93,6 +94,18 @@ impl PanelDrag {
         self.scroll_tick.replace(now).map_or(0., |last| {
             now.saturating_duration_since(last).as_secs_f32().min(0.05)
         })
+    }
+    /// The column whose edge the hand is at: how fast it scrolls, where it is
+    /// and how far it goes. As the hand sees it, at pick-up and the drag's own
+    /// scroll since: the layout under the stage has other columns.
+    fn edge_scroll(&self) -> Option<(String, f32, f32, f32)> {
+        let (x, y) = (f32::from(self.at.x), f32::from(self.at.y));
+        let (di, r) = self.geometry.side_docks.iter().find(|(_, r)| r.contains(x, y))?;
+        let id = self.original.docks.get(*di)?.id.clone();
+        let speed = crate::drag::autoscroll(y, r.y, r.y + r.h);
+        let old = self.scrolls().get(&id).copied().unwrap_or(0.);
+        let most = self.scroll_max.get(&id).copied().unwrap_or(0.);
+        ((speed < 0. && old > 0.) || (speed > 0. && old < most)).then_some((id, speed, old, most))
     }
 }
 
@@ -2930,6 +2943,7 @@ impl Editor {
             base: self.layout.clone(),
             resting: self.layout.clone(),
             scroll: self.dock_scroll.clone(),
+            scroll_max: self.dock_scroll_max.clone(),
             shot: Shot::default(),
             pace: Default::default(),
             staged: Default::default(),
@@ -3052,22 +3066,7 @@ impl Editor {
             // Only the strip moved, and the overlay draws that.
             return false;
         }
-        let (x, y) = (f32::from(drag.at.x), f32::from(drag.at.y));
-        // The columns the hand sees: the layout under the stage has others.
-        let column = drag
-            .geometry
-            .side_docks
-            .iter()
-            .find(|(_, r)| r.contains(x, y))
-            .and_then(|(di, r)| {
-                let id = drag.original.docks.get(*di)?.id.clone();
-                let speed = crate::drag::autoscroll(y, r.y, r.y + r.h);
-                let old = self.dock_scroll.get(&id).copied().unwrap_or(0.);
-                let most = self.dock_scroll_max.get(&id).copied().unwrap_or(0.);
-                ((speed < 0. && old > 0.) || (speed > 0. && old < most))
-                    .then_some((id, speed, old, most))
-            });
-        let Some((id, speed, old, most)) = column else {
+        let Some((id, speed, old, most)) = drag.edge_scroll() else {
             drag.scroll_tick = None;
             return false;
         };
@@ -8732,6 +8731,32 @@ mod keyboard_tests {
                 assert_eq!(v.dock_body_fade(dock, clip), expected);
                 let middle = Rect { y: 40., h: 20., ..viewport };
                 assert_eq!(v.dock_body_fade(dock, middle), [0., 0.]);
+            }
+        }).unwrap();
+    }
+
+    /// The layout under a drag is what a release would give: a column that
+    /// overflows only there does not scroll the one the hand sees.
+    #[::core::prelude::v1::test]
+    fn a_drag_scrolls_a_column_as_far_as_it_went_at_pick_up() {
+        let mut cx = app();
+        let window = cx.open_window(size(px(1000.), px(800.)), |_, cx| {
+            cx.new(|cx| Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx))
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(&mut cx, |v, _, _| {
+            let dock = v.layout.docks.iter().position(|dock| dock.id == "right").unwrap();
+            let column = v.geometry.side_docks[&dock];
+            let foot = point(px(column.x + column.w / 2.), px(column.y + column.h - 1.));
+            v.dock_scroll.insert("right".into(), 0.);
+            for (at_pick_up, under_the_drag) in [(0., 80.), (5., 0.)] {
+                v.dock_scroll_max.insert("right".into(), at_pick_up);
+                let mut drag = v.new_drag("media", foot, false, true);
+                v.dock_scroll_max.insert("right".into(), under_the_drag);
+                assert_eq!(drag.edge_scroll().map(|(_, _, old, most)| (old, most)),
+                    (at_pick_up > 0.).then_some((0., at_pick_up)));
+                drag.scrolled.insert("right".into(), at_pick_up);
+                assert_eq!(drag.edge_scroll(), None, "at its foot");
             }
         }).unwrap();
     }
