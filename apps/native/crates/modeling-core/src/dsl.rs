@@ -226,20 +226,47 @@ impl BuiltScene {
     }
 
     /// One line per part: name, reach along each axis, volume and through holes.
+    /// Copies of one part (`leg_0`, `leg_1`, ..) share a line with their joint reach.
     pub fn part_lines(&self) -> String {
         let mut s = String::with_capacity(64 * self.parts.len());
-        for p in &self.parts {
-            s.push_str(&p.id);
-            let b = p.world_aabb;
+        // Where the number at the end of a name begins.
+        let number = |id: &str| id.rfind('_').map(|i| i + 1).filter(|&i| i < id.len() && id[i..].bytes().all(|c| c.is_ascii_digit()));
+        let mut next = 0;
+        while let Some(p) = self.parts.get(next) {
+            let stem = number(&p.id);
+            let copies = 1 + self.parts[next + 1..]
+                .iter()
+                .take_while(|q| q.mesh_idx == p.mesh_idx && stem.is_some_and(|i| number(&q.id) == stem && q.id[..i] == p.id[..i]))
+                .count();
+            let mut b = p.world_aabb;
+            for q in &self.parts[next + 1..next + copies] {
+                b.include(q.world_aabb.min);
+                b.include(q.world_aabb.max);
+            }
+            next += copies;
+            match stem {
+                Some(i) if copies > 1 => {
+                    s.push_str(&p.id[..i - 1]);
+                    s.push_str(" *");
+                    crate::glb::push_usize(&mut s, copies);
+                }
+                _ => s.push_str(&p.id),
+            }
+            // A rounding error is no place to be.
+            let least = b.extent().max_elem() * 1e-9;
+            let place = |v: f64| if v.abs() < least { 0.0 } else { v };
             for (axis, lo, hi) in [(" x ", b.min.x, b.max.x), (" y ", b.min.y, b.max.y), (" z ", b.min.z, b.max.z)] {
                 s.push_str(axis);
-                push_short(&mut s, lo);
+                push_short(&mut s, place(lo));
                 s.push_str("..");
-                push_short(&mut s, hi);
+                push_short(&mut s, place(hi));
             }
             let k = p.transform.scale;
             s.push_str(" vol ");
             push_short(&mut s, p.volume * (k.x * k.y * k.z).abs());
+            if copies > 1 {
+                s.push_str(" each");
+            }
             if p.genus > 0 {
                 s.push_str(" holes ");
                 crate::glb::push_usize(&mut s, p.genus);

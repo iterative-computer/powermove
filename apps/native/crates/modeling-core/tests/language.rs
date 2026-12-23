@@ -256,5 +256,20 @@ fn walls_are_even_on_cut_and_joined_bodies() {
     let all = pi * 2.0 * (1.0 + 0.5 + 0.25) / 3.0;
     assert!((cone / (all - inside) - 1.0).abs() < 0.01, "{cone} {}", all - inside);
     part("(B(4,2,3)-C(1,1)@,1,)shell(.1)");
+    // The facets of the round end are shorter than the wall is thick.
+    part("(B(12,5,8)+C(3,5,64)@6,,)shell(.35,1)");
+    part("(B(12,5,8)+C(3,5,64)@6,,)bev(vertical,.8,6)shell(.35,1)");
+    part("(B(12,5,8)-B(3,5,3)@6,,)bev(vertical,.4,3)shell(.2,1)");
     part("(C(2,1)-C(.5,0)-C(.3,0)rad(6,1.2))shell(.1)");
+}
+
+#[test]
+fn copies_share_a_line_in_the_report() {
+    let s = scene("plate: B(9,1,9)\npin: C(.2,2)@,1,rep(4,2)\nlone_0: S(1)@,9,");
+    assert_eq!(s.parts.len(), 6);
+    let lines = s.part_lines();
+    let lines: Vec<&str> = lines.lines().collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[1].starts_with("pin *4 x -0.2..6.2 y 0..2") && lines[1].contains(" each"), "{lines:?}");
+    assert!(lines[2].starts_with("lone_0 x"), "{lines:?}");
 }

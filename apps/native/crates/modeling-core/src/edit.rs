@@ -73,7 +73,8 @@ pub fn shell(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
     }
     // Moving corners inwards keeps the faces matched one to one. Where walls
     // are thicker than a rounding, some faces vanish instead.
-    shell_by_corners(m, t, open_top).or_else(|e| match crate::boolean::hollow(m, t, open_top)? {
+    let tidy = without_midpoints(m)?;
+    shell_by_corners(tidy.as_ref().unwrap_or(m), t, open_top).or_else(|e| match crate::boolean::hollow(m, t, open_top)? {
         Some(inside) => crate::boolean::combine(m, &inside, crate::boolean::BoolMode::Cut),
         None => Err(e),
     })
@@ -134,6 +135,50 @@ fn flat_sides(normals: &[V3], adj: &[(u32, u32, u32, u32)]) -> Vec<u32> {
         }
     }
     (0..normals.len()).map(|i| if shared[i] { root(&mut of, i as u32) } else { ALONE }).collect()
+}
+
+/// Booleans leave points along straight edges. They are no corners, and a wall
+/// has nowhere to move them, so give the flat sides outlines without them.
+fn without_midpoints(m: &Mesh) -> Result<Option<Mesh>> {
+    let normals: Vec<V3> = (0..m.face_count()).map(|i| m.face_normal(i)).collect();
+    let mut planes: Vec<([V3; 2], u8)> = vec![([V3::ZERO; 2], 0); m.p.len()];
+    for (fi, &n) in normals.iter().enumerate() {
+        for &v in m.face(fi) {
+            let (list, count) = &mut planes[v as usize];
+            if *count < 3 && !list[..(*count).min(2) as usize].iter().any(|o| o.dot(n) > 1.0 - 1e-10) {
+                if *count < 2 {
+                    list[*count as usize] = n;
+                }
+                *count += 1;
+            }
+        }
+    }
+    if !planes.iter().any(|p| p.1 == 2) {
+        return Ok(None);
+    }
+    let mut region = flat_sides(&normals, &m.adjacency_list()?);
+    for (i, r) in region.iter_mut().enumerate() {
+        if *r == ALONE {
+            *r = i as u32;
+        }
+    }
+    let mut b = Builder::with_capacity(m.p.len(), m.face_count());
+    for (id, ring, lens) in outlines(m, &region) {
+        let (mut ids, mut counts, mut from) = (Vec::new(), Vec::new(), 0);
+        for len in lens {
+            let start = ids.len();
+            ids.extend(ring[from..from + len as usize].iter().filter(|&&v| planes[v as usize].1 != 2));
+            from += len as usize;
+            counts.push((ids.len() - start) as u32);
+        }
+        let f = crate::csg::flat(normals[id as usize]);
+        let mut tris = Vec::new();
+        crate::tri2d::triangulate(&ids, &counts, |v| f(m.p[v as usize]), &mut tris)?;
+        for t in tris {
+            b.face(t.map(|i| m.p[i as usize]));
+        }
+    }
+    Ok(Some(b.mesh))
 }
 
 /// The outline of each flat side: its name, the corners of all loops with the
@@ -236,6 +281,14 @@ fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
     }
     let adj = m.adjacency_list()?;
     let region = flat_sides(&normals, &adj);
+    // An edge that turns around has no room for the walls beside it.
+    for &(x, y, f, g) in &adj {
+        let seam = region[f as usize] != ALONE && region[f as usize] == region[g as usize];
+        let (x, y) = (x as usize, y as usize);
+        if !seam && !(removed[f as usize] && removed[g as usize]) && (m.p[y] - m.p[x]).dot(inner[y] - inner[x]) <= 0.0 {
+            return Err("shell thickness exceeds feature size");
+        }
+    }
     let mut b = Builder::with_capacity(vp * 2, fc * 2);
     for fi in 0..fc {
         if removed[fi] {
@@ -245,14 +298,6 @@ fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
         b.face(f.iter().map(|&i| m.p[i as usize]));
         if region[fi] == ALONE {
             b.face(f.iter().rev().map(|&i| inner[i as usize]));
-        }
-        let n = f.len();
-        for j in 0..n {
-            let a = f[j] as usize;
-            let c = f[(j + 1) % n] as usize;
-            if (m.p[c] - m.p[a]).dot(inner[c] - inner[a]) <= 0.0 {
-                return Err("shell thickness exceeds feature size");
-            }
         }
     }
     // A flat side made of several faces gets new ones: a hole in it grows, and
