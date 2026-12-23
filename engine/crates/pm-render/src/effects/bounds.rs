@@ -754,7 +754,12 @@ fn deep_glow_scissors(step: &EffectStep, input: Rect, size: (u32, u32)) -> Optio
     let crosses = !separate && (output.0 == 0 || output.0 + output.2 == size.0);
     let keep_full_width = |r: Rect| if crosses { (0, r.1, size.0, r.3) } else { r };
     output = keep_full_width(output);
-    let packed = intermediate.map(|r| packed_tiles(keep_full_width(r), size.0));
+    let mut packed = intermediate.map(|r| packed_tiles(keep_full_width(r), size.0));
+    if separate {
+        // The final pass reads only the bloom's tile.
+        let [(x, y, w, h), _] = packed[6];
+        packed[6] = [(x, y, w.min(size.0 / 2 - x), h), (0, 0, 0, 0)];
+    }
     Some(Scissor {
         output,
         packed: Some(packed),
@@ -1215,10 +1220,10 @@ pub(crate) mod tests {
         // At an even width the tiles share no texel: only the reached part.
         let even = scissors(&step, &def, (18, 97, 8, 26), (500, 301), [0., 0.]).unwrap();
         assert_eq!(even.output, (0, 39, 84, 142));
-        assert_eq!(
-            even.packed.unwrap()[6],
-            [(0, 22, 40, 66), (250, 22, 40, 66)]
-        );
+        let tiles = even.packed.unwrap();
+        assert_eq!(tiles[5], [(0, 25, 37, 60), (250, 25, 37, 60)]);
+        // Nothing reads the last blur's highlights.
+        assert_eq!(tiles[6], [(0, 22, 40, 66), (0, 0, 0, 0)]);
 
         step.raster_space = false;
         step.density = [0.5, 0.5];
