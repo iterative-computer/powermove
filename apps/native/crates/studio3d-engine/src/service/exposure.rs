@@ -23,7 +23,7 @@ impl StudioService {
         ready: &mut dyn FnMut(&SceneRequest) -> Result<(), String>,
     ) -> Result<Option<RenderedScene>, String> {
         let start = std::time::Instant::now();
-        let (Tier::Final { salt, .. }, Some(last)) = (tier, requests.last()) else {
+        let Tier::Final { salt, .. } = tier else {
             return Ok(None);
         };
         if !(2..=MOST_MOMENTS).contains(&requests.len())
@@ -33,6 +33,21 @@ impl StudioService {
         {
             return Ok(None);
         }
+        // The moments lie evenly about the frame's own time. Those past a cut
+        // show the frame as it is then. Half a tick lost there is on the far
+        // side of a cut at that very time, so it rounds up.
+        let middle = &requests[requests.len() / 2];
+        let around = middle.ticks + requests[(requests.len() - 1) / 2].ticks;
+        let own = SceneRequest { ticks: (around + 1).div_euclid(2), ..middle.clone() };
+        let mut requests: Vec<_> = requests.iter().collect();
+        if [requests[0], requests[requests.len() - 1]].iter().any(|end| !source.same_shot(end, &own)) {
+            for request in &mut requests {
+                if !source.same_shot(request, &own) {
+                    *request = &own;
+                }
+            }
+        }
+        let last = requests[requests.len() - 1];
         let moments = requests.len() as u32;
         let before = self.previous.clone();
         let before_export = self.last_instant_export.take();
@@ -43,7 +58,7 @@ impl StudioService {
         // cost nothing when the frame before showed the same.
         let mut moves = false;
         let mut first: Option<Vec<u8>> = None;
-        for request in requests {
+        for &request in &requests {
             let Some(scene) = self.pose(source, request, tier, layers, ready)? else {
                 return Ok(None);
             };
@@ -95,7 +110,8 @@ impl StudioService {
                 } else {
                     if moment == 0 {
                         r.export_temporal = std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
-                        let follows = before.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, last));
+                        let follows = before.as_ref()
+                            .is_some_and(|(prev, _)| next_video_frame(prev, last) && source.same_shot(prev, last));
                         if !(r.export_temporal && follows) {
                             r.reset_export_temporal();
                         }

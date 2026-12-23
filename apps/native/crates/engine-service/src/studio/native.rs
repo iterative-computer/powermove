@@ -1226,6 +1226,13 @@ impl SceneSource for DocumentSource {
     fn is_video_sequence(&self) -> bool {
         self.video_sequence
     }
+    fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
+        match (self.resolve(one), self.resolve(other)) {
+            (Ok(one), Ok(other)) => one.camera_id == other.camera_id,
+            // What failed is reported where the scene is drawn.
+            _ => true,
+        }
+    }
     fn layer_failures(
         &self,
         request: &SceneRequest,
@@ -2295,6 +2302,9 @@ mod immutable_mesh_cache_tests {
         let source = DocumentSource::new(doc.clone(), Default::default());
         let (before, after) = (sample(second - 1000), sample(second + 1000));
         assert_eq!(source.within_shot(&after).unwrap(), after);
+        let whole = |ticks| SceneRequest { still: None, ..sample(ticks) };
+        assert!(source.same_shot(&whole(second), &whole(second + 1000)));
+        assert!(!source.same_shot(&whole(second - 1000), &whole(second)));
         let at = source.within_shot(&before).unwrap();
         assert_eq!((at.ticks, at.still), (second, None));
     }
