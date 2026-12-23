@@ -159,8 +159,8 @@ fn every_drop_lands_where_its_preview_showed() {
 }
 
 /// Over a body, its top and bottom 30% dock above and below, its middle joins
-/// its tabs; the viewer (no tabs) splits at its middle; a panel's left and
-/// right edges never make a new column.
+/// its tabs, or in the viewer (no tabs) does nothing, so a hand crossing it
+/// moves nothing; a panel's left and right edges never make a new column.
 #[test]
 fn a_panels_parts_dock_above_it_join_it_and_dock_below_it() {
     let t = tokens();
@@ -173,27 +173,19 @@ fn a_panels_parts_dock_above_it_join_it_and_dock_below_it() {
             .into_iter()
             .find(|s| s.0 == zone)
             .unwrap();
-        l.drop_target_for(&g, bounds, (x, y), &t, "inspector", false)
-            .unwrap()
-            .target
+        l.drop_target_for(&g, bounds, (x, y), &t, "inspector", false).map(|p| p.target)
     };
     let (vd, vg, _) = l.find("viewer").unwrap();
     for zone in ["left", "right", "middle"] {
-        assert!(!matches!(at(zone), DropTarget::Beside { .. }), "{zone}");
+        assert_eq!(at(zone), None, "{zone}");
     }
     assert_eq!(
         at("top"),
-        DropTarget::Split {
-            dock: vd,
-            group: vg
-        }
+        Some(DropTarget::Split { dock: vd, group: vg })
     );
     assert_eq!(
         at("bottom"),
-        DropTarget::Split {
-            dock: vd,
-            group: vg + 1
-        }
+        Some(DropTarget::Split { dock: vd, group: vg + 1 })
     );
     // A stackable panel's middle joins its stack; its header, off the tabs,
     // is its top.

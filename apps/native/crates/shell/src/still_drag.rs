@@ -504,7 +504,9 @@ impl Editor {
             let rect = lane.strip.rect(header, t);
             let end = lane.end(&d.id);
             let shown = (end - lane.offset).max(lane.strip.drawn).min(rect.w);
-            let active = d.base.docks[key.0].groups[key.1].active();
+            // The tab that joins a stack is the one it shows.
+            let joined = carry.over.is_some_and(|slot| slot.key == *key);
+            let active = (!joined).then(|| d.base.docks[key.0].groups[key.1].active());
             let mut strip = positioned(Rect { w: shown, ..rect })
                 .bg(rgb(lane.strip.ground))
                 .overflow_hidden();
@@ -529,7 +531,7 @@ impl Editor {
                         .w(px(width))
                         .h(px(m.control))
                         .rounded(px(radius))
-                        .when(face.id == active, |d| {
+                        .when(active == Some(face.id.as_str()), |d| {
                             d.bg(tint(tab::ink(t.scheme), tab::FILL))
                         })
                         .child(face.inside(width, 0., t, w)),

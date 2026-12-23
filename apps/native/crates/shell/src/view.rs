@@ -143,7 +143,7 @@ impl PanelHistoryEntry {
 pub struct Editor {
     scene: Entity<WorkspaceView>,
     /// Whether this frame drew the workspace rather than replaying it.
-    scene_drawn: Rc<std::cell::Cell<u64>>,
+    scene_drawn: Rc<std::cell::Cell<bool>>,
     pub integration: Option<Rc<dyn crate::integration::Integration>>,
     pub layout: Layout,
     /// The mod state last sent for reconciling (`interface.reconcile`).
@@ -4423,10 +4423,11 @@ impl Render for Editor {
         } else {
             scene.into_any_element()
         };
-        let (drawn, before) = (self.scene_drawn.clone(), self.scene_drawn.get());
+        self.scene_drawn.set(false);
+        let drawn = self.scene_drawn.clone();
         let keep = dragging.then(|| {
             canvas(|_, _, _| (), move |_, _, w, _| {
-                if drawn.get() == before {
+                if !drawn.get() {
                     crate::native_control::keep_shown(w);
                 }
             })
@@ -4439,7 +4440,7 @@ impl Render for Editor {
 
 impl Editor {
     fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.scene_drawn.set(self.scene_drawn.get() + 1);
+        self.scene_drawn.set(true);
         // Development builds: a frame as slow as asked, to check that input
         // keeps its order behind it (PM-465).
         #[cfg(debug_assertions)]
@@ -6079,6 +6080,8 @@ impl Editor {
             if options {
                 header = header.pr(px(options_inset));
             }
+            let content = track.widths.iter().sum::<f32>() + gaps;
+            let mut strip_offset = 0.;
             if shell_title {
                 // Quiet text tabs (language §9): the active title in `text`, the
                 // rest in `muted`; a pill appears only on hover. The whole tab is
@@ -6087,7 +6090,6 @@ impl Editor {
                 if scrolling {
                     fit_scrolling.push(tabs.iter().map(|t| t.to_string()).collect());
                 }
-                let content = track.widths.iter().sum::<f32>() + gaps;
                 let limit = (content - viewport).max(0.);
                 let tab_key = native_tabs[0].clone();
                 let offset = if scrolling {
@@ -6098,6 +6100,7 @@ impl Editor {
                     self.tab_scrolls.remove(&tab_key);
                     0.
                 };
+                strip_offset = offset;
                 let (first, visible) = visible_tabs(&track.widths, offset, viewport);
                 if !protected && let Some(facts) = header_facts.last_mut() {
                     facts["overflow"] = serde_json::json!(overflow);
@@ -6324,25 +6327,6 @@ impl Editor {
                 } else {
                     tab_spans.insert((p.dock, p.group), spans);
                 }
-                // A header drawn in an order of its own, or one that takes no
-                // tabs, keeps the plain drop line.
-                if tabs == native_tabs && !header_replaced && tabs.iter().all(|id| layout::stacks(id)) {
-                    let lone = (!multi).then(|| m.inset - TAB_PADDING - tab_inset);
-                    let mut tabs = faces.clone();
-                    if let (Some(_), [face]) = (lone, tabs.as_mut_slice()) {
-                        face.weight = FontWeight::NORMAL;
-                    }
-                    strips.insert((p.dock, p.group), Strip {
-                        left: tab_inset,
-                        viewport,
-                        free: viewport - if tools > 0. && tools_fit { tools + t.space.xs } else { 0. },
-                        offset,
-                        drawn: lone.map_or(content, |x| x + widths[0]).min(viewport),
-                        lone,
-                        ground: header_style.fill.unwrap_or(c.panel),
-                        tabs,
-                    });
-                }
                 if multi {
                     let strip_width = content.min(viewport);
                     let strip = div()
@@ -6431,6 +6415,27 @@ impl Editor {
                             })),
                     );
                 }
+            }
+            // A header drawn in an order of its own, or one that takes no
+            // tabs, keeps the plain drop line. A lone panel that draws its own
+            // header starts it with its title too.
+            if (shell_title || custom.is_some()) && tabs == native_tabs && !header_replaced
+                && tabs.iter().all(|id| layout::stacks(id)) {
+                let lone = (!multi).then(|| m.inset - TAB_PADDING - tab_inset);
+                let mut tabs = faces.clone();
+                if let (Some(_), [face]) = (lone, tabs.as_mut_slice()) {
+                    face.weight = FontWeight::NORMAL;
+                }
+                strips.insert((p.dock, p.group), Strip {
+                    left: tab_inset,
+                    viewport,
+                    free: viewport - if tools > 0. && tools_fit { tools + t.space.xs } else { 0. },
+                    offset: strip_offset,
+                    drawn: lone.map_or(content, |x| x + widths[0]).min(viewport),
+                    lone,
+                    ground: header_style.fill.unwrap_or(c.panel),
+                    tabs,
+                });
             }
             let [viewer_left, viewer_right] = if !header_replaced && is_viewer && !hide_header {
                 ["viewer.controls.left", "viewer.controls.right"].map(|id| slot(id, w, cx))
@@ -10456,7 +10461,7 @@ mod tests {
                 .unwrap()
                 .rect
         });
-        let to = (viewer.x + viewer.w * 0.92, viewer.y + viewer.h * 0.6);
+        let to = (viewer.x + viewer.w * 0.92, viewer.y + viewer.h * 0.8);
         drag(cx, from, to);
         let previewed = view.read_with(cx, |v, _| match &v.gesture {
             Some(super::Gesture::Panel(d)) => d.preview.map(|p| p.target),

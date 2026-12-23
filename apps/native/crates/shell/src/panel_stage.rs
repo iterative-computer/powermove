@@ -8,14 +8,15 @@
 //! spring added to the ones under way, so a change of mind bends the motion
 //! and never restarts it.
 use crate::{layout::Rect, window_capture::Picture};
-use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::AnyObject};
+use gpui_macos::composition::NeverWaits;
+use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::{AnyClass, AnyObject}};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSFont, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGColor, CGEvent, CGImage, CGMutablePath, CGPath};
-use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{
     CABasicAnimation, CAFrameRateRange, CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction,
     kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAGravityLeft, kCAGravityResizeAspect,
@@ -47,8 +48,8 @@ const MARGIN: f32 = 400.;
 /// The most room a panel in the hand takes, how far it may shrink, and how
 /// wide for its height and high for its width it may be there: past that it
 /// draws in, so what it says stays readable.
-const HELD: (f32, f32) = (340., 260.);
-const HELD_SCALE: (f32, f32) = (0.35, 0.92);
+const HELD: (f32, f32) = (280., 220.);
+const HELD_SCALE: (f32, f32) = (0.3, 0.92);
 const HELD_SHAPE: (f32, f32) = (1.9, 1.25);
 /// A panel no wider than this keeps its width in the hand.
 const HELD_WIDTH: f32 = 360.;
@@ -73,6 +74,8 @@ pub struct Scene {
     pub cards: Vec<Card>,
     /// The place the panel in the hand would take.
     pub place: Option<Rect>,
+    /// The panel it opens in, by one of its tabs.
+    pub over: Option<String>,
     /// It has taken it, and is on its way there.
     pub taken: bool,
 }
@@ -486,6 +489,16 @@ pub struct Stage {
     /// The workspace as a release would leave it: its picture, and where its
     /// panels and the one in the hand stand there.
     arrival: Option<(Rc<Picture>, Vec<(String, Rect)>, Option<Rect>)>,
+    /// The window under it is drawn all along and must not wait.
+    _under: Option<NeverWaits>,
+}
+/// The editor's window as GPUI draws it: its view on a Metal layer.
+fn drawn_view(window: &NSWindow) -> Option<Retained<NSView>> {
+    let metal = AnyClass::get(c"CAMetalLayer")?;
+    let content = window.contentView()?;
+    std::iter::once(content.clone())
+        .chain(content.subviews())
+        .find(|view| view.layer().is_some_and(|layer| layer.isKindOfClass(metal)))
 }
 /// A panel as it stands when it is picked up.
 pub struct Home {
@@ -620,6 +633,7 @@ impl Stage {
         held: Option<(Home, (f32, f32))>,
     ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
+        let under = drawn_view(parent).map(|view| NeverWaits::new(&view));
         let frame = parent.frame();
         let top = NSScreen::screens(mtm).firstObject()?.frame().size.height;
         let origin = NSPoint::new(frame.origin.x, top - frame.origin.y - frame.size.height);
@@ -758,6 +772,7 @@ impl Stage {
                 ready: true,
                 based: true,
                 arrival: None,
+                _under: under,
             };
             stage.open(&[]);
             stage
@@ -879,21 +894,16 @@ impl Stage {
                 fade(&sheet.layer, if card.look == Look::Live { 0. } else { 1. }, FADE);
             }
             match scene.place.filter(|r| r.w > 0. && r.h > 0.) {
-                Some(r) => self.open_place(r, scene.taken, motion),
+                Some(r) => self.open_place(r, scene.over == self.scene.over, scene.taken, motion),
                 None => fade(&self.place, 0., FADE),
             }
         });
         self.scene = scene;
     }
-    /// Shows the place at `r`. There is one, so it travels to a place beside
-    /// the last one; further off it opens anew.
-    fn open_place(&mut self, r: Rect, taken: bool, motion: Option<(f64, f64)>) {
+    /// Shows the place at `r`: it travels within the panel it opened in, and
+    /// opens anew in another.
+    fn open_place(&mut self, r: Rect, near: bool, taken: bool, motion: Option<(f64, f64)>) {
         let was = self.scene.place;
-        let near = |was: Rect| {
-            let reach = 40.;
-            was.x - reach < r.x + r.w && r.x - reach < was.x + was.w
-                && was.y - reach < r.y + r.h && r.y - reach < was.y + was.h
-        };
         let layer = &self.place;
         let fill = if taken { &self.paint.panel } else { &self.paint.place };
         // SAFETY: a copy of the layer's state, read at once.
@@ -910,7 +920,7 @@ impl Stage {
         layer.setBounds(NSRect::new(NSPoint::ZERO, cg(r).size));
         layer.setPosition(to);
         match (was, from, motion) {
-            (Some(was), Some(from), Some(motion)) if near(was) => {
+            (Some(was), Some(from), Some(motion)) if near => {
                 if was != r {
                     spring(layer, "position.x", from.x - to.x, 0., motion);
                     spring(layer, "position.y", from.y - to.y, 0., motion);
@@ -1036,7 +1046,7 @@ fn scaled(by: f64) -> objc2_core_foundation::CGAffineTransform {
 
 #[cfg(test)]
 mod tests {
-    use super::{HELD, in_hand};
+    use super::{HELD, HELD_SCALE, in_hand};
 
     /// Whatever its size, a panel in the hand leaves the workspace in view,
     /// and is never so small that its title cannot be read.
@@ -1045,7 +1055,7 @@ mod tests {
         for (w, h) in [(1400., 380.), (1120., 220.), (300., 900.), (900., 700.), (260., 120.)] {
             let ((w, h), s) = in_hand(w, h);
             assert!(w * s <= HELD.0 + 0.1 && h * s <= HELD.1 + 0.1, "{w}x{h}: {s}");
-            assert!(s >= 0.35, "{w}x{h}: {s}");
+            assert!(s >= HELD_SCALE.0, "{w}x{h}: {s}");
         }
     }
 }

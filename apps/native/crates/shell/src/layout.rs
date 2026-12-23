@@ -1535,8 +1535,8 @@ impl Layout {
     /// - over a panel's header: join its tabs where the pointer is, before
     ///   the first tab whose middle is right of it;
     /// - over its body: the top 30% docks above it, the bottom 30% below,
-    ///   the middle joins its tabs (last); a panel that takes no tabs (the
-    ///   viewer) splits at its middle into above and below;
+    ///   the middle joins its tabs (last), and is no zone in a panel that
+    ///   takes none (the viewer);
     /// - off every panel: the nearest dock within `dock_reach` takes it
     ///   between the panels nearest the pointer, and where no left, right or
     ///   bottom dock stands a strip along that edge makes one.
@@ -1562,7 +1562,7 @@ impl Layout {
                     .get(&p.dock)
                     .is_none_or(|r| r.contains(x, y))
         }) {
-            return Some(self.panel_zone(geometry, p, x, y, t, true));
+            return self.panel_zone(geometry, p, x, y, t, true);
         }
         // A folded panel is not a zone (its header is all there is of it):
         // the dock around it places the panel above or below it.
@@ -1571,7 +1571,7 @@ impl Layout {
             .iter()
             .find(|p| p.rect.contains(x, y) && self.placed(p).is_some_and(|g| !g.collapsed))
         {
-            return Some(self.panel_zone(geometry, p, x, y, t, true));
+            return self.panel_zone(geometry, p, x, y, t, true);
         }
         self.off_panel_target(geometry, bounds, x, y, t)
     }
@@ -1825,7 +1825,8 @@ impl Layout {
     }
 
     /// The zones over panel `p` (see [`Layout::drop_target`]). `groupable`
-    /// false when the dragged panel cannot join a stack (the viewer).
+    /// false when the dragged panel cannot join a stack (the viewer). None in
+    /// the middle of a panel it cannot join.
     fn panel_zone(
         &self,
         geometry: &Geometry,
@@ -1834,7 +1835,7 @@ impl Layout {
         y: f32,
         t: &Tokens,
         groupable: bool,
-    ) -> DropPreview {
+    ) -> Option<DropPreview> {
         let r = p.rect;
         let tabs = self.placed(p).map_or(&[][..], |g| g.tabs.as_slice());
         let group = groupable && tabs.iter().all(|id| stacks(id));
@@ -1873,7 +1874,7 @@ impl Layout {
                 // trailing space belongs after the last actually painted
                 // tab, not necessarily after the last logical tab.
                 .map_or_else(|| spans.last().map_or(tabs.len(), |(i, ..)| (i + 1).min(tabs.len())), |(i, ..)| *i);
-            return tab(index);
+            return Some(tab(index));
         }
         let across = self.docks.get(p.dock).is_some_and(|d| self.horizontal_docks.contains(&d.id));
         let relative = if across {
@@ -1897,15 +1898,12 @@ impl Layout {
                 },
             }
         };
-        if !group {
-            return split(relative >= 0.5);
-        }
         if relative < BODY_EDGE {
-            split(false)
+            Some(split(false))
         } else if relative > 1. - BODY_EDGE {
-            split(true)
+            Some(split(true))
         } else {
-            tab(tabs.len())
+            group.then(|| tab(tabs.len()))
         }
     }
     /// Resolve a real drag: the target under the pointer and, as its preview,
@@ -1995,8 +1993,7 @@ impl Layout {
         let source_stacks =
             stacks(id) && (!stack || self.docks[di].groups[gi].tabs.iter().all(|id| stacks(id)));
         if !source_stacks && let DropTarget::Tab { dock, group, .. } = preview.target {
-            // A panel that takes no tabs splits the panel instead, at the
-            // middle of its body.
+            // A panel that joins no tabs docks above or below the panel.
             let Some(p) = geometry
                 .panels
                 .iter()
@@ -2004,7 +2001,7 @@ impl Layout {
             else {
                 return Err(DropOutcome::Nowhere);
             };
-            preview = self.panel_zone(geometry, p, at.0, at.1, t, false);
+            preview = self.panel_zone(geometry, p, at.0, at.1, t, false).ok_or(DropOutcome::Nowhere)?;
         } else if !stack
             && let DropTarget::Tab { dock, group, .. } = preview.target
             && let Some(p) = geometry.panels.iter().find(|p| (p.dock, p.group) == (dock, group))
@@ -2012,7 +2009,7 @@ impl Layout {
         {
             // Off its tabs a header is the top of the panel, where a hand
             // goes to put something before it.
-            preview = self.panel_zone(geometry, p, at.0, p.rect.y, t, false);
+            preview = self.panel_zone(geometry, p, at.0, p.rect.y, t, false).ok_or(DropOutcome::Nowhere)?;
         }
         Ok(preview)
     }
@@ -2050,7 +2047,7 @@ impl Layout {
     }
     /// A drag's drop with the panels as `shown`: nobody else's place changes
     /// for it.
-    pub(crate) fn drop_in(
+    pub fn drop_in(
         &mut self,
         id: &str,
         preview: &DropPreview,
@@ -3730,7 +3727,8 @@ pub const FLOATING_EDGE: f32 = 32.;
 /// ... or this near the seam between two of its panels (the original app's).
 pub const FLOATING_SEAM: f32 = 24.;
 /// Share of a panel body's height at its top and its bottom that docks
-/// above or below it (the original app's 30%); the middle joins its tabs.
+/// above or below it (the original app's 30%); the middle joins its tabs,
+/// or does nothing where it cannot.
 pub const BODY_EDGE: f32 = 0.3;
 
 #[cfg(test)]

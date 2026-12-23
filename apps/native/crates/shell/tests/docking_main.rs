@@ -58,17 +58,14 @@ fn viewer_neither_accepts_nor_joins_tabs() {
     let g = l.geometry(BOUNDS, &t);
     for (source, target) in [("assets", "viewer"), ("viewer", "inspector")] {
         let r = panel(&l, target);
-        // On the header (below the window's top-edge zone), the middle and
-        // near the bottom.
+        // On the header (below the window's top-edge zone) and near the
+        // bottom; the middle is no zone.
         let header = r.y + t.metrics.dock_gap + 4.;
-        for y in [header, r.y + r.h / 2., r.y + r.h * 0.9] {
-            assert!(matches!(
-                l.drop_target_for(&g, BOUNDS, (r.x + r.w / 2., y), &t, source, false)
-                    .unwrap()
-                    .target,
-                DropTarget::Split { .. }
-            ));
+        let at = |y: f32| l.drop_target_for(&g, BOUNDS, (r.x + r.w / 2., y), &t, source, false);
+        for y in [header, r.y + r.h * 0.9] {
+            assert!(matches!(at(y).unwrap().target, DropTarget::Split { .. }));
         }
+        assert_eq!(at(r.y + r.h / 2.), None);
     }
     let before = l.clone();
     assert!(l.place_relative("assets", "viewer", "group").is_err());

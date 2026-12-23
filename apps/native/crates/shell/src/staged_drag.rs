@@ -19,17 +19,20 @@ use std::{
 use super::still_drag::Key;
 
 /// A hand on its way elsewhere opens no place in the panels it crosses: one
-/// this fast, in points a second, has to slow down or stay this long.
-const PASSING: f32 = 1100.;
-const DWELL: Duration = Duration::from_millis(40);
+/// this fast, in points a second, has to slow down first. One that stops dead
+/// says so by silence, so it is looked at again this often.
+const PASSING: f32 = 400.;
+const AGAIN: Duration = Duration::from_millis(30);
 /// A press that changed what shows is drawn within this.
 const DRAWN: Duration = Duration::from_millis(50);
 /// Pictures of a workspace laid out anew under the stage: as soon as it is
 /// drawn, and once everything in it is still.
 const LAID: [Duration; 2] = [Duration::ZERO, Duration::from_millis(180)];
 const FRAME: Duration = Duration::from_millis(16);
-/// Frames without a change until what is drawn is on screen, and all of it.
-const STILL: usize = 3;
+/// Frames until a workspace that is drawn is on screen, and the most to wait
+/// for it.
+const SHOWN: usize = 2;
+const WAITED: usize = 20;
 /// The hand's speed is read over about this many seconds, and is nothing
 /// once it has rested for `REST`.
 const PACE: f32 = 0.04;
@@ -100,6 +103,17 @@ pub(super) struct Showing {
     /// The stack it would join: its strip makes room for the tab.
     joins: Option<Key>,
 }
+impl Showing {
+    /// The panel stack that makes room for it.
+    fn panel(&self) -> Option<Key> {
+        self.joins.or(match self.near? {
+            Near::Tab(dock, group) | Near::Above(dock, group) | Near::Below(dock, group) => {
+                Some((dock, group))
+            }
+            _ => None,
+        })
+    }
+}
 
 /// Each panel stack of `layout` and what shows of it, in window points: its
 /// side column scrolled as it is now and cut to the column's viewport.
@@ -144,6 +158,12 @@ fn scene(
     for &((dock, group), rect) in shown {
         let tabs = &layout.docks[dock].groups[group].tabs;
         if let Some(key) = tabs.iter().find(|tab| !moving.contains(tab)) {
+            if place.is_some_and(|p| {
+                let at = p.rect.intersection(rect);
+                at.w > p.rect.w * 0.9 && at.h > p.rect.h * 0.9
+            }) {
+                scene.over = Some(key.clone());
+            }
             let rect = aside.map_or(rect, |place| rect.beside(place, gap));
             scene.cards.push(Card { key: key.clone(), rect, look: look((dock, group)) });
         }
@@ -344,14 +364,29 @@ impl Editor {
         } else if !d.pace.passing() {
             self.stage_show(showing, cx);
         } else if d.awaiting != Some(showing) {
+            // The panel it has left closes at once.
+            if d.staged.panel() != showing.panel() && d.staged != Showing::default() {
+                self.stage_show(Showing::default(), cx);
+            }
+            let Some(Gesture::Panel(d)) = &mut self.gesture else { return };
             d.awaiting = Some(showing);
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(DWELL).await;
-                let _ = this.update(cx, |v, cx| {
-                    if v.dragged(serial).is_some_and(|d| d.awaiting == Some(showing)) {
-                        v.stage_show(showing, cx);
+                loop {
+                    cx.background_executor().timer(AGAIN).await;
+                    let waits = this.update(cx, |v, cx| {
+                        let Some(d) = v.dragged(serial).filter(|d| d.awaiting == Some(showing)) else {
+                            return false;
+                        };
+                        let passing = d.pace.passing();
+                        if !passing {
+                            v.stage_show(showing, cx);
+                        }
+                        passing
+                    });
+                    if !waits.unwrap_or(false) {
+                        return;
                     }
-                });
+                }
             })
             .detach();
         }
@@ -411,7 +446,7 @@ impl Editor {
         let moving = d.moving();
         // A tab torn from others: the one beside it shows in its place.
         let beside = own.and_then(|(dock, group)| d.original.shown_after(dock, group, &d.id, d.stack));
-        let base = beside.filter(|_| self.layout == d.original).and_then(|beside| {
+        let base = beside.filter(|id| !moving.contains(id) && self.layout == d.original).and_then(|beside| {
             let mut base = d.original.clone();
             base.set_active_tab(&beside).ok()?;
             Some(base)
@@ -494,31 +529,34 @@ impl Editor {
             })
     }
     async fn retake(this: &WeakEntity<Self>, serial: u64, seconds: f64, cx: &mut AsyncApp) {
-        // A panel at a new size may take a few frames to fit what it holds
-        // to it: still is drawn, and nothing drawn since.
-        let (mut still, mut last) = (0, None);
-        for _ in 0..12 {
-            let Ok(now) = this.update(cx, |v, _| v.drawn().then(|| v.scene_drawn.get())) else {
-                return;
-            };
-            still = if now.is_some() && now == last { still + 1 } else { 0 };
-            if still == STILL {
+        let Ok(Some(laid)) = this.update(cx, |v, _| v.staged(serial).map(|stage| stage.laid)) else {
+            return;
+        };
+        let mut drawn = 0;
+        for _ in 0..WAITED {
+            let now = this.update(cx, |v, _| {
+                let same = v.staged(serial).is_some_and(|stage| stage.laid == laid);
+                same.then(|| v.drawn())
+            });
+            let Ok(Some(now)) = now else { return };
+            drawn = if now { drawn + 1 } else { 0 };
+            if drawn > SHOWN {
                 break;
             }
-            last = now;
             cx.background_executor().timer(FRAME).await;
         }
-        let Ok(Some((cards, held, number, laid))) = this.update(cx, |v, cx| {
+        if drawn <= SHOWN {
+            return;
+        }
+        let Ok(Some((cards, held, number))) = this.update(cx, |v, cx| {
             let number = v.host.as_ref()?.borrow().window.windowNumber();
-            let drawn = v.drawn();
             let stage = v.staged(serial)?;
-            let laid = stage.laid;
             if stage.landing.is_none() {
-                stage.ready |= drawn;
+                stage.ready = true;
                 v.restage(cx);
                 v.stage_hold();
             }
-            v.staged_panels(serial).map(|(cards, held)| (cards, held, number, laid))
+            v.staged_panels(serial).map(|(cards, held)| (cards, held, number))
         }) else {
             return;
         };
