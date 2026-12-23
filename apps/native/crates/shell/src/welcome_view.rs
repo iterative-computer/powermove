@@ -1987,7 +1987,7 @@ impl WelcomeView {
                     crate::native_symbol::NativeSymbol::new(
                         "sparkles",
                         150.,
-                        0xffffff,
+                        crate::scale().colors.white,
                         if still {
                             crate::native_symbol::SymbolMotion::None
                         } else {
