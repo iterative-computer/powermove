@@ -1,10 +1,10 @@
-import { expect, test } from 'bun:test';
+import { expect, setSystemTime, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
 import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
 import { withData } from './db';
 import { seedSession } from './helpers';
 import { type Stack, buyPack, stack, subscribe } from './billing-helpers';
-import { user, verification } from '../src/db/auth-schema';
+import { session as sessionTable, user, verification } from '../src/db/auth-schema';
 import { aeroBlocks, moderationLog } from '../src/db/schema';
 
 /* Support (Median): Mallo's tools route, and signing people in to the help site (the app's ticket, or the browser). */
@@ -66,6 +66,42 @@ test('the tools route: anonymous and wrong-key requests get 401 with no tool nam
       for (const t of manifest.tools) expect(t.description.length).toBeLessThanOrEqual(500);
       expect(manifest.diagnostics).toBe(true);
     } finally { await s.stop(); }
+  }));
+
+test('connecting the tools route: only the key connects, and reads without a signature have a budget per caller', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    const real = globalThis.fetch;
+    // Median's own API, which a connect registers the route with: answered here, never called.
+    const registered: Array<string | null> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/tool-endpoints')) return real(input, init);
+      registered.push(new Headers(init?.headers).get('authorization'));
+      return Response.json({});
+    }) as typeof fetch;
+    try {
+      const read = (headers: Record<string, string>, ip = '203.0.113.5') => s.app.request('/v1/median', { headers: { 'cf-connecting-ip': ip, ...headers } }, s.env);
+      const key = s.env.MEDIAN_KEY!;
+      // Keys that differ from the real one anywhere, or only in length, connect nothing.
+      for (const wrong of [testKey(), `${key.slice(0, -1)}${key.endsWith('0') ? '1' : '0'}`, key.slice(0, -1), `${key}0`]) {
+        expect((await read({ authorization: `Bearer ${wrong}` })).status).toBe(401);
+      }
+      expect(registered).toEqual([]);
+      const connected = await read({ authorization: `Bearer ${key}` });
+      expect(connected.status).toBe(200);
+      expect(await connected.json() as unknown).toMatchObject({ connected: true, tools: Object.keys(TOOLS).length });
+      expect(registered).toEqual([`Bearer ${key}`]);
+      // Twenty unsigned reads an hour from one caller; then even the key waits.
+      for (let i = 5; i < 20; i++) expect((await read({})).status).toBe(401);
+      const limited = await read({ authorization: `Bearer ${key}` });
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get('retry-after')).toBeTruthy();
+      expect(limited.headers.get('cache-control')).toBe('private, no-store');
+      expect(registered).toHaveLength(1);
+      // Median's signed reads are not counted, and another caller has its own budget.
+      expect((await read({ 'median-signature': await signature(key, '') })).status).toBe(200);
+      expect((await read({}, '203.0.113.6')).status).toBe(401);
+    } finally { globalThis.fetch = real; await s.stop(); }
   }));
 
 test('account tools refuse without a verified visitor and read only that visitor’s account', async () =>
@@ -347,10 +383,27 @@ test('browser sign-in for the help site: the page only returns to our own route,
       expect(ok.status).toBe(200);
       const session = ok.headers.getSetCookie().find(c => c.includes('session_token='))!;
       expect(session).toContain('HttpOnly');
-      const signed = await s.app.request('/v1/support/site?median_request=req_email', { headers: { cookie: session.split(';')[0]! } }, s.env);
+      const visit = (request: string) => s.app.request(`/v1/support/site?median_request=${request}`, { headers: { cookie: session.split(';')[0]! } }, s.env);
+      const signed = await visit('req_email');
       expect(signed.status).toBe(302);
       const claims = await siteToken(s, signed.headers.get('location'), 'req_email');
       const [mara] = await data.db.select().from(user).where(eq(user.email, email));
       expect(claims).toMatchObject({ sub: mara!.id, email });
-    } finally { await s.stop(); }
+      // Signed in to the site: the browser session has a minute left.
+      const ends = async () => (await data.db.select().from(sessionTable).where(eq(sessionTable.userId, mara!.id)))[0]?.expiresAt.getTime();
+      const end = (await ends())!;
+      expect(end - Date.now()).toBeGreaterThan(50_000);
+      expect(end - Date.now()).toBeLessThanOrEqual(60_000);
+      // A browser that loads the page twice is signed in both times, one load after the other or together; that
+      // never puts the end off.
+      setSystemTime(new Date(end - 5000));
+      for (const again of [await visit('req_email'), ...await Promise.all([visit('req_email'), visit('req_email')])]) {
+        expect(await siteToken(s, again.headers.get('location'), 'req_email')).toMatchObject({ sub: mara!.id, email });
+      }
+      expect(await ends()).toBe(end);
+      // Past it, the browser signs in again.
+      setSystemTime(new Date(end + 1000));
+      const late = await visit('req_late');
+      expect(new URL(late.headers.get('location')!).pathname).toBe('/v1/support/sign-in');
+    } finally { setSystemTime(); await s.stop(); }
   }));

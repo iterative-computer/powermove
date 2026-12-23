@@ -13,7 +13,7 @@ import { extensions, objects, publishers, refs, releaseObjects, releases, repos 
 import { requireHuman } from '../turnstile';
 import { enforce } from '../abuse';
 import { presentShas } from '../objects/presence';
-import { storeIcon } from '../objects/icon';
+import { putIcon, readIcon } from '../objects/icon';
 import { canReadFiles } from '../lifecycle';
 import { lineageFor, toListing, toRelease } from '../dto';
 import { requirePublisher, requireSession } from './session';
@@ -317,7 +317,7 @@ export function publishRoutes(deps: PublishDeps = {}) {
       }
       const shas = [...new Set([body.commitSha, ...walked.shas])];
       await authorize(shas);
-      const iconKey = await storeIcon(c.env.ICONS, body.iconPng);
+      const icon = await readIcon(body.iconPng), iconKey = icon?.key;
       const releaseId = crypto.randomUUID(), tarKey = `tars/${releaseId}.tar.gz`;
       const tar = await writeTarGz(walked.files), tarSha256 = await sha256Hex(tar);
       const put = await c.env.TARS.put(tarKey, tar, { onlyIf: { etagDoesNotMatch: '*' } });
@@ -486,6 +486,11 @@ export function publishRoutes(deps: PublishDeps = {}) {
           throw e;
         }
       })();
+      // The icon is stored once its listing is: a publish that fails leaves none behind. The release stands if this
+      // write fails; setting the icon again stores it.
+      if (icon) {
+        await putIcon(c.env.ICONS, icon).catch((e) => console.error('icon store failed', e));
+      }
       return c.json({
         repo: toListing(result.repo, result.extension, publisher, result.release, await lineageFor(db, result.repo)),
         release: toRelease(result.release),

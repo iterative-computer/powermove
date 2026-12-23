@@ -4,11 +4,14 @@ import { ListingDto, ReleaseDto } from '@powermove/registry/wire';
 import { encodeCommit, encodeLoose, encodeTree, hashObject, sha256Hex } from '@powermove/registry/git';
 import { extensions, moderationLog, objectLeases, refs, releaseObjects, releases, reports, repos } from '../src/db/schema';
 import { createApp } from '../src/app';
+import { RULES } from '../src/abuse';
+import { ICON_MAX_SIDE, storeIcon } from '../src/objects/icon';
 import { presentShas } from '../src/objects/presence';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { seedAdmin } from './helpers';
-import { files, publisher, publishRequest, uploadTree, v4Files } from './publish-fixture';
+import { files, iconPng, publisher, publishRequest, uploadTree, v4Files } from './publish-fixture';
+import { FakeR2 } from './r2';
 const txt = (s: string) => new TextEncoder().encode(s);
 test('rejects a reserved extension slug at publish', () =>
   withData(async data => {
@@ -381,9 +384,7 @@ test('401 files is limit_exceeded', () =>
 test('icon is content addressed and served with bounded cache', () =>
   withData(async (data) => {
     const env = makeEnv(data), a = await publisher(data, env, 'alice'), built = await uploadTree(data, env, a, files());
-    const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
-    const iconPng = btoa(String.fromCharCode(...png));
-    const r = await publishRequest(data, env, a, 'demo', built.commitSha, { iconPng });
+    const r = await publishRequest(data, env, a, 'demo', built.commitSha, { iconPng: iconPng() });
     expect(r.status).toBe(201);
     const listing = (await r.json() as any).repo;
     expect(listing.iconUrl).toContain('/v1/store/icons/');
@@ -399,6 +400,65 @@ test('icon is content addressed and served with bounded cache', () =>
     expect(ownerImage.headers.get('Cache-Control')).toBe('private, no-store');
     await data.db.update(repos).set({ moderation: 'removed' }).where(eq(repos.id, listing.repoId));
     expect((await app.request(listing.iconUrl, { headers: a.headers }, env)).status).toBe(404);
+  }));
+test('an icon is a PNG whose first chunk is a standard header with no side over 1024 pixels', async () => {
+  const bucket = new FakeR2(), stored = async () => (await bucket.list()).objects.length;
+  for (const accepted of [iconPng(), iconPng(1, 1), iconPng(ICON_MAX_SIDE, ICON_MAX_SIDE), iconPng(64, 64, { depth: 1, colour: 0 }), iconPng(64, 64, { interlace: 1 })]) {
+    expect(await storeIcon(bucket, accepted)).toMatch(/^[a-f0-9]{64}\.png$/);
+  }
+  const kept = await stored();
+  const refused = [
+    iconPng(ICON_MAX_SIDE + 1, 64), iconPng(64, ICON_MAX_SIDE + 1), iconPng(16384, 16384, { depth: 1, colour: 0 }), iconPng(0, 64), iconPng(64, 0),
+    iconPng(0xffffffff, 0xffffffff), iconPng(64, 64, { type: 'IDAT' }), iconPng(64, 64, { length: 12 }), iconPng(64, 64, { colour: 5 }),
+    iconPng(64, 64, { depth: 16, colour: 3 }), iconPng(64, 64, { depth: 4, colour: 6 }), iconPng(64, 64, { interlace: 2 }),
+    // The signature alone, and a header cut short.
+    btoa(String.fromCharCode(137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0)), btoa(atob(iconPng()).slice(0, 32)),
+  ];
+  for (const icon of refused) {
+    await expect(storeIcon(bucket, icon)).rejects.toMatchObject({ body: { error: 'bad_request', detail: 'invalid PNG' } });
+  }
+  expect(await stored()).toBe(kept);
+});
+test('an icon is stored when its publish commits, not when the commit fails', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), a = await publisher(data, env, 'alice'), first = await uploadTree(data, env, a, files());
+    const icons = async () => (await env.ICONS.list()).objects.map((object) => object.key);
+    const refused = await publishRequest(data, env, a, 'demo', first.commitSha, { iconPng: iconPng(32, 32) }, async () => {
+      await data.db.insert(repos).values({ ownerId: a.publisher.id, slug: 'demo' });
+    });
+    expect([refused.status, await icons()]).toEqual([409, []]);
+    await data.db.delete(repos);
+    const published = await publishRequest(data, env, a, 'demo', first.commitSha, { iconPng: iconPng(32, 32) });
+    const key = (await published.json() as any).repo.iconUrl.replace('/v1/store/icons/', 'icons/');
+    expect([published.status, await icons()]).toEqual([201, [key]]);
+    const next = await uploadTree(data, env, a, files('demo', '2.0.0'), { parents: [first.commitSha] });
+    const lost = await publishRequest(data, env, a, 'demo', next.commitSha, { version: '2.0.0', iconPng: iconPng(48, 48) }, async () => {
+      await data.db.update(refs).set({ sha: 'f'.repeat(40) });
+    });
+    expect([lost.status, await icons()]).toEqual([409, [key]]);
+  }));
+test('listing edits are held to an hourly pace per account, and a refused one stores no icon', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), a = await publisher(data, env, 'alice'), b = await publisher(data, env, 'bob');
+    const app = createApp({ data: () => data });
+    for (const [actor, slug] of [[a, 'demo'], [b, 'other']] as const) {
+      const built = await uploadTree(data, env, actor, files(slug));
+      expect((await publishRequest(data, env, actor, slug, built.commitSha)).status).toBe(201);
+    }
+    const patch = (actor: typeof a, slug: string, body: unknown) => app.request(`/v1/repos/${actor.publisher.handle}/${slug}`, {
+      method: 'PATCH', headers: { ...actor.headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }, env);
+    const limit = RULES.listing_patch_user.limit;
+    for (let i = 0; i < limit; i++) {
+      expect((await patch(a, 'demo', { listing: { tagline: `Edit ${i}` } })).status).toBe(200);
+    }
+    const refused = await patch(a, 'demo', { listing: { tagline: 'One more' }, iconPng: iconPng() });
+    expect([refused.status, refused.headers.get('Retry-After') !== null, await refused.json()]).toEqual([429, true, { error: 'rate_limited' }]);
+    expect((await env.ICONS.list()).objects).toHaveLength(0);
+    expect((await data.db.select().from(extensions).where(eq(extensions.slug, 'demo')))[0]?.tagline).toBe(`Edit ${limit - 1}`);
+    // Another account's edits are counted apart.
+    expect((await patch(b, 'other', { iconPng: iconPng() })).status).toBe(200);
+    expect((await env.ICONS.list()).objects).toHaveLength(1);
   }));
 test('main ref changed before commit causes head_moved and tar cleanup', () =>
   withData(async (data) => {
