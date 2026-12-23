@@ -1974,6 +1974,17 @@ impl Engine {
         self.studio_activity(scene).may_draw(time.get())
     }
 
+    /// The next moving 3D frame is likely one of `spec`: has its scaler made on
+    /// another thread. Whether it is there. (A zoomed view's 3D has another
+    /// size: its first frame makes it.)
+    pub(crate) fn expect_studio_motion(&mut self, spec: &FrameSpec, moving: bool) -> bool {
+        if self.studio_source.is_none() || spec.output.is_zoomed() {
+            return true;
+        }
+        let size = spec.render_size();
+        self.renderer.expect_studio_motion(size.width, size.height, moving)
+    }
+
     /// What a frame of `scene` reads besides its document, as observed: its
     /// media files (looked at every 2 s, as the disk render cache looks)
     /// and the override wrappers answering. A frame kept in memory is the

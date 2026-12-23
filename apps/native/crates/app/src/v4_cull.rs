@@ -17,8 +17,8 @@
 use super::SurfaceView;
 use crate::v4_control::Kind;
 use gpui::{
-    AnyElement, Display, FlexDirection, IntoElement, ParentElement, Position, ScrollHandle,
-    Styled, Window, canvas, div, px,
+    AbsoluteLength, AnyElement, DefiniteLength, Display, FlexDirection, IntoElement, Length,
+    ParentElement, Position, ScrollHandle, Styled, Window, canvas, div, px,
 };
 use pm_surface::Id;
 use std::{
@@ -106,16 +106,6 @@ impl Cull {
         for extent in self.extents.borrow_mut().values_mut() {
             extent.0 = f32::NAN;
         }
-    }
-    /// What stands in for a node left out: a box of its height, keeping its
-    /// place recorded when it was measured.
-    pub(super) fn stand_in(&self, id: Id) -> Option<AnyElement> {
-        let height = *self.culled.get(&id)?;
-        let mut stand_in = div().flex_none().w_full().h(px(height));
-        if let Some(record) = self.record(id) {
-            stand_in = stand_in.relative().child(record);
-        }
-        Some(stand_in.into_any_element())
     }
     /// Records where a built node sits, when it is one whose place is kept.
     pub(super) fn record(&self, id: Id) -> Option<AnyElement> {
@@ -263,6 +253,36 @@ impl SurfaceView {
                 "ms": started.elapsed().as_secs_f64() * 1000.}));
         }
     }
+    /// What stands in for a node left out: a box of its height with the
+    /// space the node keeps above and below it (the rows of a list stand
+    /// apart by theirs), so the rows after it stay where they are. Its place
+    /// stays recorded when it was measured.
+    pub(super) fn stand_in(&self, id: Id) -> Option<AnyElement> {
+        let height = *self.cull.culled.get(&id)?;
+        let mut stand_in = div().flex_none().w_full().h(px(height));
+        if let Some(node) = self.prepared.node(id).filter(|_| self.keeps_margins(id)) {
+            stand_in.style().margin.top = node.style.margin.top;
+            stand_in.style().margin.bottom = node.style.margin.bottom;
+        }
+        if let Some(record) = self.cull.record(id) {
+            stand_in = stand_in.relative().child(record);
+        }
+        Some(stand_in.into_any_element())
+    }
+    /// Whether node `id` is drawn with its style's margins: a native control
+    /// or a text field stands in a slot of its own, which has none.
+    fn keeps_margins(&self, id: Id) -> bool {
+        !self.controls.contains_key(&id)
+            && !self.fields.contains_key(&id)
+            && !self.cull.deferred.contains_key(&id)
+    }
+    /// The space node `id` keeps above and below it in a stack.
+    fn margins(&self, id: Id) -> (f32, f32) {
+        self.prepared
+            .node(id)
+            .filter(|_| self.keeps_margins(id))
+            .map_or((0., 0.), |n| (points(n.style.margin.top), points(n.style.margin.bottom)))
+    }
     /// Lays out the children of node `id` (at `top` in its scroller's
     /// content) as far as deciding which are left out, and returns the
     /// node's height.
@@ -306,13 +326,19 @@ impl SurfaceView {
             }
             return known.map_or_else(|| tallest.max(self.estimate(id, extents)), |(_, h)| h);
         }
+        // Where the next child goes, when its own place is not known.
         let mut cursor = known.map_or(top, |(t, _)| t);
+        let gap = gap(&node.style);
+        let mut first = true;
         for &child in &node.children {
             let Some(c) = prepared.node(child) else {
                 continue;
             };
             if c.hidden {
                 continue;
+            }
+            if c.style.position != Some(Position::Absolute) && !std::mem::take(&mut first) {
+                cursor += gap;
             }
             // A virtual list places its own rows; a native view draws itself.
             if c.virtual_window.is_some() || c.native.is_some() {
@@ -325,6 +351,8 @@ impl SurfaceView {
                 cursor += if c.is_plain_text { self.leaf() } else { 0. };
                 continue;
             }
+            let (above, below) = self.margins(child);
+            cursor += above;
             self.cull.measured.insert(child, handle.clone());
             let measured = extents.get(&child).copied();
             let (child_top, height) = match measured {
@@ -345,10 +373,10 @@ impl SurfaceView {
                     self.cull.pending = true;
                 }
                 self.cull.culled.insert(child, height);
-                cursor = child_top + height;
+                cursor = child_top + height + below;
             } else {
                 let built = self.flow(child, scroller, child_top, near, extents, budget);
-                cursor = child_top + built;
+                cursor = child_top + built + below;
             }
         }
         known.map_or(cursor - top, |(_, h)| h)
@@ -366,11 +394,16 @@ impl SurfaceView {
             return self.leaf();
         }
         if stacks(&node.style) {
-            node.children
+            let heights: Vec<f32> = node
+                .children
                 .iter()
                 .filter(|c| self.prepared.node(**c).is_some_and(|c| !c.hidden))
-                .map(|c| self.estimate(*c, extents))
-                .sum()
+                .map(|c| {
+                    let (above, below) = self.margins(*c);
+                    above + self.estimate(*c, extents) + below
+                })
+                .collect();
+            heights.iter().sum::<f32>() + gap(&node.style) * heights.len().saturating_sub(1) as f32
         } else {
             self.table.tokens.metrics.form_row
         }
@@ -564,6 +597,19 @@ fn stacks(style: &gpui::StyleRefinement) -> bool {
         ),
         Some(Display::Block) | None => true,
         _ => false,
+    }
+}
+
+/// The space a stack keeps between its children.
+fn gap(style: &gpui::StyleRefinement) -> f32 {
+    points(style.gap.height.map(Length::Definite))
+}
+
+/// A length in points; the compiler gives every space of a panel in them.
+pub(super) fn points(length: Option<Length>) -> f32 {
+    match length {
+        Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(p)))) => p.into(),
+        _ => 0.,
     }
 }
 

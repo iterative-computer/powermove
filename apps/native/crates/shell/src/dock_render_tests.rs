@@ -82,12 +82,13 @@ impl crate::integration::Integration for DockFixture {
         _: &mut Window,
         _: &mut App,
     ) -> Option<AnyElement> {
-        if !self.1 || (!tabbed && id != "scopes") {
+        if !self.1 || (!tabbed && !["scopes", "easing"].contains(&id)) {
             return None;
         }
         let controls: &[(&str, f32)] = match id {
             "agent" => &[("Threads", 94.), ("+", 26.)],
             "scopes" => &[("Waveform", 80.), ("More", 24.)],
+            "easing" => &[("Easing", 60.)],
             "assets" => &[("List", 26.), ("Grid", 26.), ("Search Media", 24.), ("Add", 24.)],
             _ => return None,
         };
@@ -171,6 +172,30 @@ fn solo_scopes_header_shows_the_shell_title_and_custom_controls(cx: &mut gpui::T
         assert!(editor.painted_header_tabs.borrow().contains_key(&(dock, group)));
     });
     assert!(probes.borrow().iter().any(|(label, _, _)| label == "Waveform"));
+}
+
+/// A panel alone in its place shows the tab about to join it, also when it
+/// draws its own header.
+#[gpui::test]
+fn a_lone_panel_with_its_own_header_takes_a_tab(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+        let mut editor = Editor::new(tokens, None, cx);
+        editor.integration = Some(Rc::new(DockFixture(Rc::default(), true, RefCell::default())));
+        let right = editor.layout.docks.iter_mut().find(|dock| dock.id == "right").unwrap();
+        right.groups = ["easing", "agent"]
+            .map(|id| layout::Group { tabs: vec![id.into()], active: 0, size: None, collapsed: false })
+            .into();
+        editor
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |editor, _| {
+        for id in ["easing", "agent"] {
+            let (dock, group, _) = editor.layout.find(id).unwrap();
+            let strip = editor.strips.get(&(dock, group)).unwrap_or_else(|| panic!("{id} takes no tab"));
+            assert!(strip.lone.is_some() && strip.tabs.len() == 1, "{id}");
+        }
+    });
 }
 
 #[gpui::test]

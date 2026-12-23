@@ -100,8 +100,35 @@ const INPUT_FORMATS: [wgpu::TextureFormat; 12] = [
     wgpu::TextureFormat::Rgba16Float, // 11: firefly-clamped color (native export only)
 ];
 
+/// A scaler no renderer has yet.
+struct Loose(*mut c_void);
+// SAFETY: as for `MetalFX`: it may move between threads, and one uses it.
+unsafe impl Send for Loose {}
+impl Drop for Loose {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { studio_metalfx_destroy(self.0) };
+        }
+    }
+}
+/// A scaler for the next size, on its way on another thread.
+struct Ahead {
+    input: (u32, u32),
+    output: (u32, u32),
+    job: std::thread::JoinHandle<Result<Loose, String>>,
+}
+/// Lets go of a scaler no frame is encoded with any more.
+fn retire(context: Loose) {
+    if !context.0.is_null() {
+        // Waits for its last frames.
+        unsafe { studio_metalfx_detach_textures(context.0) };
+    }
+}
+
 pub(super) struct MetalFX {
+    /// Null once it made way for the next one (`ahead`).
     context: *mut c_void,
+    ahead: Option<Ahead>,
     queue: wgpu::Queue,
     pub(super) output_size: (u32, u32),
     synchronous_init: bool,
@@ -269,6 +296,12 @@ fn create_context(
         return Err("MetalFX temporal denoised scaling is unavailable on this Mac".into());
     }
     Ok(context)
+}
+
+/// Whether a scaler is small enough to keep beside another: up to a 1080p
+/// composition.
+fn parks((iw, ih): (u32, u32), (w, h): (u32, u32)) -> bool {
+    u64::from(iw) * u64::from(ih) <= 1280 * 720 && u64::from(w) * u64::from(h) <= 2560 * 1440
 }
 
 impl MetalFX {
@@ -778,6 +811,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             guide_module,
             guide_pl,
             guides_specialized: std::collections::HashMap::new(),
+            ahead: None,
             guide_group: None,
             distance_pipeline,
             distance_group: None,
@@ -934,6 +968,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
     }
     pub(super) fn park(&mut self, device: &wgpu::Device) {
         self.valid = false;
+        self.ahead = None;
         self.guide_group = None;
         self.distance_group = None;
         self.stable = [None, None];
@@ -1062,12 +1097,13 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         self.stabilize_groups = [None, None];
         self.stable_valid = false;
         self.invalidate_pack_groups();
-        let previous = std::mem::replace(&mut self.context, std::ptr::null_mut());
-        if !previous.is_null() {
-            unsafe {
-                studio_metalfx_detach_textures(previous);
-                studio_metalfx_destroy(previous);
-            }
+        let ahead = self.ahead.take().filter(|a| (a.input, a.output) == ((iw, ih), (ow, oh)));
+        let previous = Loose(std::mem::replace(&mut self.context, std::ptr::null_mut()));
+        if ahead.is_some() {
+            // The next one is there already: do not wait for this one's frames.
+            std::thread::spawn(move || retire(previous));
+        } else {
+            retire(previous);
         }
         self.inputs.clear();
         if output_changed {
@@ -1092,11 +1128,33 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                 });
             }
         }
-        self.context = create_context(device, &self.queue, (iw, ih), (ow, oh), self.synchronous_init)?;
+        self.context = match ahead.and_then(|a| a.job.join().ok()?.ok()) {
+            Some(mut made) => std::mem::replace(&mut made.0, std::ptr::null_mut()),
+            None => create_context(device, &self.queue, (iw, ih), (ow, oh), self.synchronous_init)?,
+        };
         // ensure_io_textures creates the inputs/output and the groups that read them.
         self.input_size = (iw, ih);
         self.output_size = (ow, oh);
         Ok(())
+    }
+    fn comes(&self, input: (u32, u32), output: (u32, u32)) -> bool {
+        self.ahead.as_ref().is_some_and(|a| (a.input, a.output) == (input, output))
+    }
+    /// Makes a scaler of the next size on another thread. This one draws until
+    /// then, or makes way first, as in `resize_io`; its pictures stay.
+    fn resize_ahead(&mut self, device: &wgpu::Device, input: (u32, u32), output: (u32, u32), keep: bool) {
+        let mut previous = Loose(std::ptr::null_mut());
+        if !keep {
+            previous.0 = std::mem::replace(&mut self.context, std::ptr::null_mut());
+            self.valid = false;
+            self.input_size = (0, 0);
+        }
+        let (device, queue, synchronous) = (device.clone(), self.queue.clone(), self.synchronous_init);
+        let job = std::thread::Builder::new().name("pm-studio-scaler".into()).spawn(move || {
+            retire(previous);
+            create_context(&device, &queue, input, output, synchronous).map(Loose)
+        });
+        self.ahead = job.ok().map(|job| Ahead { input, output, job });
     }
     #[cfg(test)]
     fn resize_inputs(&mut self, device: &wgpu::Device, iw: u32, ih: u32) -> Result<(), String> {
@@ -1111,6 +1169,22 @@ impl Renderer {
         let hal=unsafe{self.device.as_hal::<wgpu::hal::api::Metal>()}?;
         let raw=(&**hal.raw_device() as *const _ as *mut c_void).cast();
         Some(unsafe{studio_metal_allocated_bytes(raw)})
+    }
+    /// Frames traced at `input` and scaled to `output` come next: makes their
+    /// scaler on another thread. At 4K it takes about 80 ms. Whether they can
+    /// be drawn without waiting for it. In a `moving` picture others are drawn
+    /// until then; at rest a large scaler makes way, not to hold two.
+    pub fn expect_scaler(&mut self, input: (u32, u32), output: (u32, u32), moving: bool) -> bool {
+        let is = |f: &MetalFX| (f.input_size, f.output_size) == (input, output);
+        if !self.metalfx_enabled || self.parked_fx.as_ref().is_some_and(is) {
+            return true;
+        }
+        let Some(fx) = self.metalfx.as_mut().filter(|fx| !is(fx)) else { return true };
+        if !fx.comes(input, output) {
+            let keep = moving || parks(fx.input_size, fx.output_size);
+            fx.resize_ahead(&self.device, input, output, keep);
+        }
+        fx.ahead.as_ref().is_none_or(|ahead| ahead.job.is_finished())
     }
     /// Drop the scaler parked for the paused picture. Its textures went when it
     /// was parked, but a scaler's own memory is 190 to 340 MB at 1080p. While
@@ -1489,7 +1563,7 @@ fn fill(@builtin(global_invocation_id) g:vec3u){
 }
 impl Renderer {
     pub fn release_surface(&mut self, frame: u64) {
-        if let Some(fx) = &self.metalfx {
+        if let Some(fx) = self.metalfx.as_ref().filter(|fx| !fx.context.is_null()) {
             unsafe { studio_metalfx_release(fx.context, frame) };
         }
     }
@@ -1778,12 +1852,8 @@ impl Renderer {
             && f.ray_queries == rt;
         if !self.metalfx.as_ref().is_some_and(matches) {
             // Orbit and refinement alternate between two predictable sizes.
-            // Park just that pair and only up to a 1080p composition. A
-            // resize outside the pair evicts the spare before allocation.
-            let fits = |(iw, ih): (u32, u32), (w, h): (u32, u32)| {
-                u64::from(iw) * u64::from(ih) <= 1280 * 720
-                    && u64::from(w) * u64::from(h) <= 2560 * 1440
-            };
+            // Park just that pair. A resize outside the pair evicts the spare
+            // before allocation.
             let parked = self.parked_fx.take().filter(|f| texture_only && matches(f));
             let growing = self.metalfx.as_ref().is_some_and(|f| {
                 u64::from(f.output_size.0) * u64::from(f.output_size.1)
@@ -1792,9 +1862,10 @@ impl Renderer {
                         && f.input_size.0 * f.input_size.1 < input.0 * input.1)
             });
             if texture_only && self.metalfx.as_ref().is_some_and(|f| {
-                f.ray_queries == rt && fits(f.input_size, f.output_size)
+                f.ray_queries == rt && parks(f.input_size, f.output_size)
+                    && !f.context.is_null() && !f.comes(input, (ow, oh))
                     && (parked.is_some()
-                        || !fits(input, (ow, oh))
+                        || !parks(input, (ow, oh))
                         || growing)
             }) {
                 let mut fx = self.metalfx.take().unwrap();

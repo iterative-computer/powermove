@@ -186,7 +186,7 @@
     "checks": [
       "unreferenced: max 78.00 p99.9 16.00 mean 0.121 from today (bound p99.9 1, max 4)"
     ],
-    "measurement_sha256": "f2c5b0d63079d4e28d1a49d986d5f4ea958ca799f3a6cfc38b62c6031640e4dc"
+    "measurement_sha256": "5197a9c3ad03c1c4b310c53eacc62a198c7310a1e8f0eff897a99b7c22bc7e3b"
   },
   {
     "frame": "2aa091190f1359245cd64e2e82c4630da47f902351bfc92b5fcbd386bbb49b35",
@@ -751,9 +751,9 @@
     "owner": "L4",
     "reason": "groups with effects, motion blur or transitions",
     "checks": [
-      "unreferenced: max 86.54 p99.9 18.30 mean 0.099 from today (bound p99.9 1, max 1)"
+      "unreferenced: max 86.54 p99.9 18.30 mean 0.112 from today (bound p99.9 1, max 1)"
     ],
-    "measurement_sha256": "90aa479796aab21cfe44af61a7f17d5bce1395018702def000a8072f47831755"
+    "measurement_sha256": "32bff59a7f10a9c20d804111b1de6d586ba19ac9e1e8a799c10cb57b5415d0ac"
   },
   {
     "frame": "8d74d7631dad1179471298ca81c63d22805aadca8e20a2c8e43985e5b1d85b0a",
@@ -1993,9 +1993,9 @@
     "owner": "L4",
     "reason": "image sources outside the f64 mip-zero model (resampled content)",
     "checks": [
-      "unreferenced: max 96.00 p99.9 88.00 mean 8.702 from today (bound p99.9 1, max 4)"
+      "unreferenced: max 96.00 p99.9 88.00 mean 8.975 from today (bound p99.9 1, max 4)"
     ],
-    "measurement_sha256": "97e8ea06305542d212723a330d24e0fb2e937188240b5ed8928664e820e96702"
+    "measurement_sha256": "4cba6a5039b52c6f2a6fd60308aa463b89b6eb40820b192f7444b316b53319c4"
   },
   {
     "frame": "afbb841f2b3ef8c5896b443a48271a032d6799ec1b67c6178c9c03562015c5ba",
@@ -2110,9 +2110,9 @@
     "owner": "L4",
     "reason": "image sources outside the f64 mip-zero model (resampled content)",
     "checks": [
-      "unreferenced: max 95.19 p99.9 88.03 mean 8.716 from today (bound p99.9 1, max 1)"
+      "unreferenced: max 95.19 p99.9 88.09 mean 8.962 from today (bound p99.9 1, max 1)"
     ],
-    "measurement_sha256": "7edf7106a457a0f2991539e28bbbeea7f541d462f2ed75be779d6e227e438803"
+    "measurement_sha256": "a69a058e2c9b8eeb2d3b21ce01c3ef2e27ddff5e241faa2eb28aca802b96a002"
   },
   {
     "frame": "e767a5c273a183f5303a001abe9fef7550210e9bfcfe2d36caea6c4e47ec5889",

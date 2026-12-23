@@ -8,21 +8,23 @@
 //! spring added to the ones under way, so a change of mind bends the motion
 //! and never restarts it.
 use crate::{layout::Rect, window_capture::Picture};
-use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::AnyObject};
+use gpui_macos::composition::NeverWaits;
+use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::{AnyClass, AnyObject}};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSFont, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGColor, CGEvent, CGImage, CGMutablePath, CGPath};
-use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction,
-    kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAGravityResizeAspect,
+    CABasicAnimation, CAFrameRateRange, CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction,
+    kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAGravityLeft, kCAGravityResizeAspect,
 };
 use pm_design::{Tokens, motion::Spring};
 use std::{
     collections::HashMap,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,13 +33,13 @@ use std::{
 };
 
 /// Panels making room, and one let go flying home: no overshoot.
-const PART: (f64, f64) = (0.4, 0.);
+const PART: (f64, f64) = (0.26, 0.);
 /// The panel coming off the workspace into the hand.
-const LIFT: (f64, f64) = (0.32, 0.);
+const LIFT: (f64, f64) = (0.24, 0.);
 /// The panel landing: it carries the hand's speed, and gives a little.
-const LAND: (f64, f64) = (0.38, 0.12);
+const LAND: (f64, f64) = (0.3, 0.1);
 /// Everything has landed this long after the release.
-pub const LANDED: Duration = Duration::from_millis(460);
+pub const LANDED: Duration = Duration::from_millis(380);
 /// Cross-fades: a panel's new picture, the stage leaving.
 pub const FADE: f64 = 0.16;
 /// The window reaches this far past the editor's: the panel in the hand is
@@ -46,8 +48,8 @@ const MARGIN: f32 = 400.;
 /// The most room a panel in the hand takes, how far it may shrink, and how
 /// wide for its height and high for its width it may be there: past that it
 /// draws in, so what it says stays readable.
-const HELD: (f32, f32) = (340., 260.);
-const HELD_SCALE: (f32, f32) = (0.35, 0.92);
+const HELD: (f32, f32) = (280., 220.);
+const HELD_SCALE: (f32, f32) = (0.3, 0.92);
 const HELD_SHAPE: (f32, f32) = (1.9, 1.25);
 /// A panel no wider than this keeps its width in the hand.
 const HELD_WIDTH: f32 = 360.;
@@ -56,8 +58,6 @@ const HELD_WIDTH: f32 = 360.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
     Plain,
-    /// The panel in the hand would join its tabs.
-    Receives,
     /// Not a picture: the live panel shows through (its tabs make room).
     Live,
 }
@@ -72,8 +72,12 @@ pub struct Card {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub cards: Vec<Card>,
-    /// The open place the panel in the hand would take.
+    /// The place the panel in the hand would take.
     pub place: Option<Rect>,
+    /// The panel it opens in, by one of its tabs.
+    pub over: Option<String>,
+    /// It has taken it, and is on its way there.
+    pub taken: bool,
 }
 
 /// The size a panel of `w` by `h` takes in the hand, and the scale it shows
@@ -152,6 +156,7 @@ fn spring(layer: &CALayer, path: &str, delta: f64, speed: f64, (duration, bounce
         a.setToValue(Some(&NSNumber::new_f64(0.)));
     }
     a.setDuration(a.settlingDuration());
+    a.setPreferredFrameRateRange(CAFrameRateRange::new(80., 120., 120.));
     layer.addAnimation_forKey(&a, None);
 }
 fn fade(layer: &CALayer, to: f32, seconds: f64) {
@@ -187,6 +192,22 @@ fn crop(picture: &Picture, r: NSRect, scale: f64) -> Option<CFRetained<CGImage>>
         ),
     )
 }
+/// Takes `layer` away once what comes up over it in `seconds` covers it: both
+/// are opaque, so the one dissolves into the other and never into what is
+/// under them.
+fn fade_after(layer: &CALayer, seconds: f64) {
+    // SAFETY: a copy of the layer's state, read at once.
+    let from = unsafe { layer.presentationLayer() }.map_or(layer.opacity(), |l| l.opacity());
+    let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+    // SAFETY: numbers for a numeric key path.
+    unsafe {
+        a.setFromValue(Some(&NSNumber::new_f32(from)));
+        a.setToValue(Some(&NSNumber::new_f32(1.)));
+    }
+    a.setDuration(seconds);
+    layer.setOpacity(0.);
+    layer.addAnimation_forKey(&a, Some(&NSString::from_str("fade")));
+}
 /// Shows `image` on `layer`, over what it showed in `seconds`.
 fn contents(layer: &CALayer, image: &CGImage, seconds: f64) {
     // SAFETY: a CGImage is what a layer's contents take.
@@ -209,14 +230,18 @@ struct Face {
     size: NSSize,
     /// The viewer's header and its body, fitted to what its panel leaves it.
     viewer: Option<[Retained<CALayer>; 2]>,
+    /// Part of it is gone (a tab was torn out): the next picture is a face
+    /// of its own.
+    spent: bool,
 }
 /// One panel: its surface and edge, clipped to its rounded shape.
 struct Sheet {
     layer: Retained<CALayer>,
+    /// The size its panel has in the workspace the drag began in.
+    home: (f32, f32),
     face: Option<Face>,
-    /// The face before, under the one coming up.
-    before: Option<Face>,
-    shade: f32,
+    /// The faces before, under the one coming up.
+    before: Vec<Face>,
     rect: Rect,
     viewer: bool,
 }
@@ -235,9 +260,9 @@ impl Sheet {
         layer.setPosition(middle(rect));
         Self {
             layer,
+            home: (rect.w, rect.h),
             face: None,
-            before: None,
-            shade: 1.,
+            before: vec![],
             rect,
             viewer,
         }
@@ -270,7 +295,7 @@ impl Sheet {
         let (top, rest) = (part(0., header), part(header, size.height - header));
         // The same panel again: its picture changes where it is, whatever
         // way it is on.
-        if let Some(face) = &mut self.face {
+        if let Some(face) = self.face.as_mut().filter(|face| !face.spent) {
             if let Some([head, body]) = &face.viewer {
                 place(head, top);
                 cut(head, top, seconds);
@@ -298,24 +323,63 @@ impl Sheet {
         if viewer.is_none() {
             place(&layer, part(0., size.height));
             cut(&layer, part(0., size.height), 0.);
+            // Laid out for another size than the sheet has on its way: no
+            // corner of the window behind the panel shows in the middle.
+            layer.setMasksToBounds(true);
+            layer.setCornerRadius(paint.radius - inset);
+            // SAFETY: a constant of the framework.
+            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
         }
         self.layer.addSublayer(&layer);
-        if let Some(gone) = self.before.take() {
-            gone.layer.removeFromSuperlayer();
+        let face = Face { layer, size, viewer, spent: false };
+        let Some(before) = self.face.replace(face) else { return };
+        fade_after(&before.layer, seconds);
+        if let (Some(face), true) = (&self.face, seconds > 0.) {
+            face.layer.setOpacity(0.);
+            fade(&face.layer, 1., seconds);
         }
-        self.before = self.face.replace(Face { layer: layer.clone(), size, viewer });
-        layer.setOpacity(self.shade);
-        if let Some(before) = &self.before {
-            fade(&before.layer, 0., seconds.max(0.01));
-            layer.setOpacity(0.);
-            fade(&layer, self.shade, seconds.max(0.01));
+        self.before.push(before);
+        // One under the last may still be all there is to see of it.
+        if self.before.len() > 2 {
+            self.before.remove(0).layer.removeFromSuperlayer();
         }
     }
-    /// How much of the panel's picture shows over its surface.
-    fn shade(&mut self, to: f32) {
-        self.shade = to;
-        if let Some(face) = &self.face {
-            fade(&face.layer, to, FADE);
+    /// A tab was torn out of the panel: what it showed is gone, and the tabs
+    /// that stay close up.
+    fn close_up(&mut self, tear: &Tear, picture: &Picture, paint: &Paint, scale: f64) {
+        let Some(face) = &self.face else { return };
+        let at = face.layer.position();
+        let part = |r: NSRect| NSRect::new(NSPoint::new(r.origin.x - at.x, r.origin.y - at.y), r.size);
+        let (body, strip) = (CALayer::new(), CALayer::new());
+        body.setBackgroundColor(Some(if self.viewer { &paint.viewer } else { &paint.panel }));
+        body.setFrame(part(self.body(paint)));
+        strip.setBackgroundColor(Some(&colour(tear.ground, 1.)));
+        strip.setMasksToBounds(true);
+        let (x, y) = (tear.strip.x - self.rect.x, tear.strip.y - self.rect.y);
+        strip.setFrame(part(cg(Rect { x, y, ..tear.strip })));
+        for tab in &tear.tabs {
+            let layer = CALayer::new();
+            if let Some(image) = crop(picture, cg(tab.pictured), scale) {
+                contents(&layer, &image, 0.);
+            }
+            // SAFETY: a constant of the framework.
+            layer.setContentsGravity(unsafe { kCAGravityLeft });
+            layer.setContentsScale(scale);
+            layer.setMasksToBounds(true);
+            let x = |x: f32| f64::from(x - tear.strip.x);
+            layer.setAnchorPoint(NSPoint::ZERO);
+            layer.setBounds(cg(Rect { x: 0., y: 0., w: tab.pictured.w, h: tab.pictured.h }));
+            layer.setPosition(NSPoint::new(x(tab.to), 0.));
+            if !paint.still {
+                spring(&layer, "position.x", x(tab.from) - x(tab.to), 0., PART);
+            }
+            strip.addSublayer(&layer);
+        }
+        // It goes with the face it is on.
+        if let Some(face) = &mut self.face {
+            face.spent = true;
+            face.layer.addSublayer(&body);
+            face.layer.addSublayer(&strip);
         }
     }
     fn body(&self, paint: &Paint) -> NSRect {
@@ -376,6 +440,13 @@ struct Held {
 }
 
 impl Held {
+    /// Shows the panel as it stands at `from` in `picture`.
+    fn arrive(&mut self, picture: &Picture, from: Rect, paint: &Paint, scale: f64, seconds: f64) {
+        self.sheet.picture(picture, from, paint, scale, seconds);
+        if let Some(label) = &self.label {
+            fade(label, 0., seconds);
+        }
+    }
     fn size(&mut self, w: f32, h: f32, paint: &Paint, motion: Option<(f64, f64)>) {
         let was = self.sheet.rect;
         self.sheet.size(w, h, paint, motion);
@@ -409,6 +480,25 @@ pub struct Stage {
     pub scene: Scene,
     /// New pictures are on their way.
     pub refreshing: bool,
+    /// How often the workspace under it was laid out anew, and whether the
+    /// window has drawn the last.
+    pub laid: u64,
+    pub ready: bool,
+    /// The stack a tab was torn from has its picture without it.
+    pub based: bool,
+    /// The workspace as a release would leave it: its picture, and where its
+    /// panels and the one in the hand stand there.
+    arrival: Option<(Rc<Picture>, Vec<(String, Rect)>, Option<Rect>)>,
+    /// The window under it is drawn all along and must not wait.
+    _under: Option<NeverWaits>,
+}
+/// The editor's window as GPUI draws it: its view on a Metal layer.
+fn drawn_view(window: &NSWindow) -> Option<Retained<NSView>> {
+    let metal = AnyClass::get(c"CAMetalLayer")?;
+    let content = window.contentView()?;
+    std::iter::once(content.clone())
+        .chain(content.subviews())
+        .find(|view| view.layer().is_some_and(|layer| layer.isKindOfClass(metal)))
 }
 /// A panel as it stands when it is picked up.
 pub struct Home {
@@ -417,6 +507,21 @@ pub struct Home {
     pub viewer: bool,
     /// The strip it is torn from, and its title as its own tab.
     pub tab: Option<Tab>,
+    /// The tabs a torn one leaves.
+    pub tear: Option<Tear>,
+}
+/// A strip a tab was torn from, and the tabs that stay in it.
+pub struct Tear {
+    pub strip: Rect,
+    pub ground: u32,
+    pub tabs: Vec<Staying>,
+}
+/// A tab that stays: where the picture shows it, and its left edge now and
+/// once the strip has closed up.
+pub struct Staying {
+    pub pictured: Rect,
+    pub from: f32,
+    pub to: f32,
 }
 pub struct Tab {
     pub strip: Rect,
@@ -511,6 +616,8 @@ pub struct Landing {
     pub moving: Vec<String>,
     /// It was let go in a strip, as a tab.
     pub strip: bool,
+    /// It joined a stack, from its strip or from over it.
+    pub joins: bool,
 }
 
 impl Stage {
@@ -526,6 +633,7 @@ impl Stage {
         held: Option<(Home, (f32, f32))>,
     ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
+        let under = drawn_view(parent).map(|view| NeverWaits::new(&view));
         let frame = parent.frame();
         let top = NSScreen::screens(mtm).firstObject()?.frame().size.height;
         let origin = NSPoint::new(frame.origin.x, top - frame.origin.y - frame.size.height);
@@ -587,14 +695,18 @@ impl Stage {
             root.addSublayer(&ground);
             let place = CALayer::new();
             place.setBackgroundColor(Some(&paint.place));
+            place.setBorderColor(Some(&paint.lifted));
+            place.setBorderWidth(1.);
             place.setCornerRadius(paint.radius);
             place.setCornerCurve(unsafe { kCACornerCurveContinuous });
             place.setOpacity(0.);
-            root.addSublayer(&place);
             let sheet = |home: &Home| {
                 let mut sheet = Sheet::new(home.rect, home.viewer, &paint, scale);
                 if let Some(picture) = picture {
                     sheet.picture(picture, home.rect, &paint, scale, 0.);
+                    if let Some(tear) = &home.tear {
+                        sheet.close_up(tear, picture, &paint, scale);
+                    }
                 }
                 sheet
             };
@@ -606,6 +718,8 @@ impl Stage {
                     (home.key.clone(), sheet)
                 })
                 .collect();
+            // Over the panels: it marks the one it would join.
+            root.addSublayer(&place);
             let held = held.map(|(home, press)| {
                 let sheet = sheet(&home);
                 let r = home.rect;
@@ -654,6 +768,11 @@ impl Stage {
                 landing: None,
                 scene: Scene::default(),
                 refreshing: false,
+                laid: 0,
+                ready: true,
+                based: true,
+                arrival: None,
+                _under: under,
             };
             stage.open(&[]);
             stage
@@ -759,7 +878,7 @@ impl Stage {
                 let sheet = self.cards.entry(card.key.clone()).or_insert_with(|| {
                     let sheet = Sheet::new(card.rect, false, &self.paint, self.scale);
                     sheet.layer.setOpacity(0.);
-                    self.root.insertSublayer_above(&sheet.layer, Some(&self.place));
+                    self.root.insertSublayer_below(&sheet.layer, Some(&self.place));
                     sheet
                 });
                 sheet.travel(card.rect, &self.paint, motion);
@@ -773,31 +892,58 @@ impl Stage {
                     sheet.layer.setOpacity(1.);
                 }
                 fade(&sheet.layer, if card.look == Look::Live { 0. } else { 1. }, FADE);
-                if was == card.look {
-                    continue;
-                }
-                let small = |look| if look == Look::Receives { 0.97 } else { 1. };
-                sheet.layer.setAffineTransform(scaled(small(card.look)));
-                if let Some(motion) = motion {
-                    let by = small(was) - small(card.look);
-                    spring(&sheet.layer, "transform.scale", by, 0., motion);
-                }
-                sheet.shade(if card.look == Look::Receives { 0.45 } else { 1. });
             }
             match scene.place.filter(|r| r.w > 0. && r.h > 0.) {
-                Some(r) => {
-                    // It opens where the panels part, and does not travel.
-                    if self.place.frame() != cg(r) {
-                        self.place.setFrame(cg(r));
-                        self.place.setOpacity(0.);
-                        self.place.removeAllAnimations();
-                    }
-                    fade(&self.place, 1., FADE);
-                }
+                Some(r) => self.open_place(r, scene.over == self.scene.over, scene.taken, motion),
                 None => fade(&self.place, 0., FADE),
             }
         });
         self.scene = scene;
+    }
+    /// Shows the place at `r`: it travels within the panel it opened in, and
+    /// opens anew in another.
+    fn open_place(&mut self, r: Rect, near: bool, taken: bool, motion: Option<(f64, f64)>) {
+        let was = self.scene.place;
+        let layer = &self.place;
+        let fill = if taken { &self.paint.panel } else { &self.paint.place };
+        // SAFETY: a copy of the layer's state, read at once.
+        let before = unsafe { layer.presentationLayer() }.and_then(|l| l.backgroundColor());
+        layer.setBackgroundColor(Some(fill));
+        if let Some(before) = before.filter(|_| was.is_some()) {
+            let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("backgroundColor")));
+            // SAFETY: a CGColor is what the key path takes.
+            unsafe { a.setFromValue(Some(&*(&*before as *const CGColor).cast::<AnyObject>())) };
+            a.setDuration(0.1);
+            layer.addAnimation_forKey(&a, Some(&NSString::from_str("fill")));
+        }
+        let (from, to) = (was.map(middle), middle(r));
+        layer.setBounds(NSRect::new(NSPoint::ZERO, cg(r).size));
+        layer.setPosition(to);
+        match (was, from, motion) {
+            (Some(was), Some(from), Some(motion)) if near => {
+                if was != r {
+                    spring(layer, "position.x", from.x - to.x, 0., motion);
+                    spring(layer, "position.y", from.y - to.y, 0., motion);
+                    spring(layer, "bounds.size.width", (was.w - r.w).into(), 0., motion);
+                    spring(layer, "bounds.size.height", (was.h - r.h).into(), 0., motion);
+                }
+            }
+            (Some(was), ..) if was == r => {}
+            _ => {
+                layer.removeAllAnimations();
+                let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+                // SAFETY: a number for a numeric key path.
+                unsafe { a.setFromValue(Some(&NSNumber::new_f32(0.))) };
+                a.setDuration(0.12);
+                layer.setOpacity(1.);
+                layer.addAnimation_forKey(&a, Some(&NSString::from_str("fade")));
+                if let Some(motion) = motion {
+                    spring(layer, "transform.scale", -0.03, 0., motion);
+                }
+                return;
+            }
+        }
+        fade(layer, 1., 0.12);
     }
     /// Lets the panel go at `speed`, to land at `to`.
     pub fn land(&mut self, to: Rect, speed: (f32, f32)) {
@@ -834,27 +980,43 @@ impl Stage {
             layer.addAnimation_forKey(&a, None);
         });
     }
+    /// The workspace changes under the stage: how a release would leave it
+    /// is not known yet.
+    pub fn forget_arrival(&mut self) {
+        self.arrival = None;
+    }
+    /// The panel is let go, and the workspace is what was `foreseen` or not:
+    /// its panels show what they will on their way there.
+    pub fn arrive(&mut self, foreseen: bool) {
+        if let Some((picture, cards, held)) = self.arrival.take().filter(|_| foreseen) {
+            self.picture(&picture, cards, held, FADE);
+        }
+    }
     /// New pictures of the panels, each from where it stood in `picture`;
-    /// they come up over the old ones in `seconds`.
+    /// they come up over the old ones in `seconds`. While the panel is in the
+    /// hand those laid out for another size wait: theirs is what a release
+    /// would make them.
     pub fn picture(
         &mut self,
-        picture: &Picture,
-        cards: &[(String, Rect)],
+        picture: &Rc<Picture>,
+        cards: Vec<(String, Rect)>,
         held: Option<Rect>,
         seconds: f64,
     ) {
+        let landing = self.landing.is_some();
         at_once(|| {
-            for (key, from) in cards {
+            for (key, from) in &cards {
                 if let Some(sheet) = self.cards.get_mut(key) {
-                    sheet.picture(picture, *from, &self.paint, self.scale, seconds);
+                    let (w, h) = sheet.home;
+                    if landing || ((w - from.w).abs() < 0.5 && (h - from.h).abs() < 0.5) {
+                        sheet.picture(picture, *from, &self.paint, self.scale, seconds);
+                    }
                 }
             }
-            if let (Some(held), Some(from)) = (&mut self.held, held) {
-                held.sheet
-                    .picture(picture, from, &self.paint, self.scale, seconds);
-                if let Some(label) = &held.label {
-                    fade(label, 0., seconds);
-                }
+            if !landing {
+                self.arrival = Some((picture.clone(), cards, held));
+            } else if let (Some(held), Some(from)) = (&mut self.held, held) {
+                held.arrive(picture, from, &self.paint, self.scale, seconds);
             }
         });
     }
@@ -884,7 +1046,7 @@ fn scaled(by: f64) -> objc2_core_foundation::CGAffineTransform {
 
 #[cfg(test)]
 mod tests {
-    use super::{HELD, in_hand};
+    use super::{HELD, HELD_SCALE, in_hand};
 
     /// Whatever its size, a panel in the hand leaves the workspace in view,
     /// and is never so small that its title cannot be read.
@@ -893,7 +1055,7 @@ mod tests {
         for (w, h) in [(1400., 380.), (1120., 220.), (300., 900.), (900., 700.), (260., 120.)] {
             let ((w, h), s) = in_hand(w, h);
             assert!(w * s <= HELD.0 + 0.1 && h * s <= HELD.1 + 0.1, "{w}x{h}: {s}");
-            assert!(s >= 0.35, "{w}x{h}: {s}");
+            assert!(s >= HELD_SCALE.0, "{w}x{h}: {s}");
         }
     }
 }
