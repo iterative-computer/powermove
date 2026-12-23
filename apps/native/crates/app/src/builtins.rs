@@ -8451,20 +8451,26 @@ impl PanelBody {
     }
     /// The body in its slot. The dock's column moves it: it replays its last
     /// drawing at the new place, as far as its rows were built.
+    /// While a list inside is being scrolled, that list records its rows
+    /// instead: inside this recording its steps could not be replayed, and
+    /// the start of every scroll drew Properties twice.
     pub(crate) fn shown(body: &Entity<PanelBody>) -> impl IntoElement {
         let built = body.downgrade();
         body.clone()
             .cached(StyleRefinement::default().size_full())
             .moves(move |cx| {
                 let Some(body) = built.upgrade() else {
-                    return px(0.);
+                    return Some(px(0.));
                 };
                 let body = body.read(cx);
                 std::iter::once(&body.view)
                     .chain(&body.leading_slots)
                     .chain(&body.trailing_slots)
-                    .map(|v| v.read(cx).built_past())
-                    .fold(Pixels::MAX, Pixels::min)
+                    .map(|v| {
+                        let v = v.read(cx);
+                        (!v.scrolls_itself()).then(|| v.built_past())
+                    })
+                    .try_fold(Pixels::MAX, |least, past| Some(least.min(past?)))
             })
     }
 }
