@@ -1984,7 +1984,7 @@ impl Renderer {
     /// Bytes of cached vector textures (shape rasters and level 2 scenes):
     /// the render cache category of the lease.
     pub fn vector_cache_bytes(&self) -> u64 {
-        self.vector.bytes()
+        self.vector.bytes() + self.vector.kept_bytes()
     }
 
     fn supports_precision(&self, precision: Precision) -> bool {
@@ -3374,8 +3374,17 @@ mod vector_trim_tests {
             assert!(frame < 2 || kept > 0, "frame {frame} reuses memory");
             assert!(draw(&mut playing, frame) == draw(&mut renderer(), frame), "frame {frame}");
         }
-        playing.set_playback_retention(0, 0);
-        assert_eq!(playing.pool.blocks().idle_bytes(), 0);
+        // Counted with the pool's targets, and freed with them.
+        let idle = |r: &Renderer| r.pool.blocks().idle_bytes();
+        let (kept, total) = (idle(&playing), playing.target_pool_bytes());
+        assert!(kept > 0 && total >= kept);
+        playing.pool.blocks().trim(kept / 2);
+        assert!(idle(&playing) <= kept / 2);
+        assert_eq!(playing.target_pool_bytes(), total - kept + idle(&playing));
+        playing.set_playback_target_budget(24 << 20, 24 << 20, 0);
+        assert!(idle(&playing) <= 36 << 20, "a smaller grant");
+        playing.trim(0);
+        assert_eq!(idle(&playing), 0, "memory pressure, or playback stopped");
     }
 }
 

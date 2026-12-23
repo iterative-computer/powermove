@@ -52,12 +52,12 @@ impl<M> Idle<M> {
         block
     }
 
-    /// Down to the budget. The blocks the last frames left unused go first,
+    /// Down to `limit`. The blocks the last frames left unused go first,
     /// then those given back last: a budget too small for a frame's blocks
     /// keeps the same ones every frame, and does not lose each just before
     /// its next use.
-    fn fit(&mut self) {
-        while self.bytes > self.budget {
+    fn fit(&mut self, limit: u64) {
+        while self.bytes > limit {
             let unused = |block: &Block<M>| self.frame - block.since > 1;
             let index = self.blocks.iter().position(unused);
             self.remove(index.unwrap_or(self.blocks.len() - 1));
@@ -82,7 +82,7 @@ impl<M> Idle<M> {
             since: self.frame,
         });
         self.bytes += bytes;
-        self.fit();
+        self.fit(self.budget);
     }
 
     /// The smallest block that holds `bytes` and is mostly filled by them.
@@ -129,7 +129,12 @@ impl Blocks {
     pub fn set_budget(&self, bytes: u64) {
         let mut idle = lock(&self.0);
         idle.budget = bytes;
-        idle.fit();
+        idle.fit(bytes);
+    }
+
+    /// Frees idle memory until at most `bytes` stay.
+    pub fn trim(&self, bytes: u64) {
+        lock(&self.0).fit(bytes);
     }
 
     pub fn budget(&self) -> u64 {
@@ -304,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn unused_blocks_and_a_lost_budget_free_their_memory() {
+    fn unused_blocks_go_and_a_trim_frees_the_rest() {
         let mut kept = idle(1000, &[100]);
         for _ in 0..IDLE_FRAMES {
             kept.begin_frame();
@@ -314,8 +319,7 @@ mod tests {
         assert_eq!((kept.bytes, kept.blocks.len()), (0, 0));
 
         kept.give(100, 100);
-        kept.budget = 0;
-        kept.fit();
+        kept.fit(0);
         assert_eq!((kept.bytes, kept.blocks.len()), (0, 0));
     }
 

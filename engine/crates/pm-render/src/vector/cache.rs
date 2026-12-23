@@ -168,13 +168,18 @@ impl Kept {
                 self.values.push((buffer, page.value_capacity));
             }
         }
-        self.fit();
+        self.fit(u64::MAX);
     }
 
-    /// Down to a sixth of the budget for blocks: none unless playing.
-    fn fit(&mut self) {
-        let room = self.blocks.budget() / 6;
-        let mut bytes: u64 = self.values.iter().map(|(_, bytes)| bytes).sum();
+    fn bytes(&self) -> u64 {
+        self.values.iter().map(|(_, bytes)| bytes).sum()
+    }
+
+    /// Down to `limit`, and a sixth of the budget for blocks: none unless
+    /// playing.
+    fn fit(&mut self, limit: u64) {
+        let room = limit.min(self.blocks.budget() / 6);
+        let mut bytes = self.bytes();
         self.values.retain(|(_, kept)| {
             let fits = bytes <= room;
             if !fits {
@@ -925,6 +930,12 @@ impl VectorCache {
         self.bytes + self.scene_scratch_bytes()
     }
 
+    /// Bytes kept for later frames beside the cache's own ([`Self::bytes`]).
+    /// The memory it shares with the target pool is counted there.
+    pub fn kept_bytes(&self) -> u64 {
+        self.kept.bytes()
+    }
+
     /// Why the most recent SVG miss used resvg. This is observable at runtime
     /// without changing the texture resolve contract.
     pub fn svg_fallback_reason(&self) -> Option<&str> {
@@ -988,7 +999,7 @@ impl VectorCache {
         }
         self.frame_slots.reset(SLOT_KEEP_BYTES);
         self.fit_scene_scratch(self.max_bytes);
-        self.kept.fit();
+        self.kept.fit(u64::MAX);
         self.svg_fallbacks.clear();
         self.evict(
             self.max_bytes.saturating_sub(self.scene_scratch_bytes()),
@@ -1001,12 +1012,12 @@ impl VectorCache {
     /// stay (lease pressure, between frames: every entry may go).
     pub fn trim(&mut self, budget: u64) {
         self.fit_scene_scratch(budget);
-        self.kept.fit();
         self.evict(
             budget.saturating_sub(self.scene_scratch_bytes()),
             self.max_entries,
             true,
         );
+        self.kept.fit(budget.saturating_sub(self.bytes()));
     }
 
     /// Release consumed rasters and scratch after a frame prefix has been
@@ -2343,6 +2354,33 @@ mod scene_pool_tests {
                 .is_err()
         );
         assert_eq!(page.bytes(), 0);
+    }
+
+    #[test]
+    fn kept_coverage_values_are_counted_and_trimmed() {
+        let gpu = pm_gpu::Gpu::new("kept coverage values").expect("GPU");
+        let blocks = pm_gpu::Blocks::default();
+        blocks.set_budget(96 << 20);
+        let mut cache = VectorCache::new().with_blocks(&blocks);
+        let keep = |cache: &mut VectorCache| {
+            let mut page = ScenePage::default();
+            page.ensure(&gpu.device, &mut cache.kept, 16, 16, 8 << 20).unwrap();
+            cache.scene_pages.push(page);
+            assert_eq!(cache.kept_bytes(), 0, "in use");
+            cache.clear_scene_scratch();
+            assert_eq!((cache.kept_bytes(), cache.bytes()), (8 << 20, 0));
+        };
+        keep(&mut cache);
+        // The next page takes the same buffer.
+        keep(&mut cache);
+        cache.trim(8 << 20);
+        assert_eq!(cache.kept_bytes(), 8 << 20);
+        cache.trim(4 << 20);
+        assert_eq!(cache.kept_bytes(), 0);
+        keep(&mut cache);
+        blocks.set_budget(0);
+        cache.begin_frame();
+        assert_eq!(cache.kept_bytes(), 0, "nothing is kept once playback stops");
     }
 
     #[test]

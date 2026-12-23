@@ -523,11 +523,13 @@ impl TargetPool {
     pub fn trim(&mut self, bytes: u64) {
         let taken = self.live_bytes.saturating_sub(self.free_bytes);
         self.evict_over(bytes.saturating_sub(taken));
+        self.blocks.trim(bytes.saturating_sub(self.live_bytes));
     }
 
-    /// Bytes of every target this pool created and has not freed.
+    /// Bytes of every target this pool created and has not freed, and of the
+    /// idle memory in [`Self::blocks`] (counted here only, whoever shares it).
     pub fn bytes(&self) -> u64 {
-        self.live_bytes
+        self.live_bytes + self.blocks.idle_bytes()
     }
 
     /// Idle targets.
