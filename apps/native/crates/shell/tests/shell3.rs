@@ -84,7 +84,7 @@ fn drop_previews_cover_only_the_drop_zone() {
     assert!(half.rect.h < viewer.h / 2. + 0.5);
     // Near its side: never a new column (the original app), below it here.
     let side = l
-        .drop_target(&g, BOUNDS, viewer.x + 40., viewer.y + viewer.h * 0.6, &t)
+        .drop_target(&g, BOUNDS, viewer.x + 40., viewer.y + viewer.h * 0.8, &t)
         .unwrap();
     assert!(matches!(side.target, DropTarget::Split { .. }));
     assert!(side.rect.h < viewer.h / 2. + 0.5);
