@@ -2894,6 +2894,15 @@ impl SurfaceView {
     pub fn test_scroll_offset(&self, id: Id) -> Option<Point<Pixels>> {
         self.scrolls.get(&id).map(|scroll| scroll.offset())
     }
+    /// How far each vertical scroller goes.
+    #[cfg(test)]
+    pub(crate) fn test_scroll_ranges(&self) -> BTreeMap<Id, f32> {
+        self.scrolls
+            .iter()
+            .filter(|(id, _)| self.prepared.node(**id).is_some_and(|n| n.scroll_y))
+            .map(|(id, scroll)| (*id, f32::from(scroll.max_offset().y)))
+            .collect()
+    }
     #[cfg(test)]
     pub(crate) fn test_scroll_state(&self, id: Id) -> Option<(Point<Pixels>, Bounds<Pixels>, Point<Pixels>)> {
         self.scrolls.get(&id).map(|s| (s.offset(), s.bounds(), s.max_offset()))
@@ -5063,7 +5072,7 @@ impl SurfaceView {
             if !self.hover_shown(*child) {
                 continue;
             }
-            if let Some(stand_in) = self.cull.stand_in(*child) {
+            if let Some(stand_in) = self.stand_in(*child) {
                 children.push(stand_in);
                 continue;
             }
@@ -5240,15 +5249,9 @@ impl SurfaceView {
             if shown { 1. } else { 0. },
             spring,
         );
-        let points = |l: Option<Length>| match l {
-            Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(p)))) => {
-                f32::from(p)
-            }
-            _ => 0.,
-        };
         let (width, margin) = pm_shell::pill::reveal(
-            points(node.style.size.width),
-            points(node.style.margin.left),
+            cull::points(node.style.size.width),
+            cull::points(node.style.margin.left),
             amount,
         );
         element
