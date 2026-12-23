@@ -283,14 +283,37 @@ impl Backend {
     pub(crate) fn time(&self) -> f64 {
         self.native.facts["time"].as_f64().unwrap_or(0.)
     }
+    fn field(&self, name: &str) -> String {
+        format!(
+            "builtin:{}:{}:{}",
+            self.panel_id, self.identity.generation, name
+        )
+    }
+    /// `fields` for a Store extension's panel, which holds at most
+    /// `confined::FIELDS` names of at most 256 bytes each.
+    pub(crate) fn store_fields(&mut self, names: &Value) -> Result<Value, String> {
+        let asked = names
+            .as_array()
+            .ok_or("field names")?
+            .iter()
+            .filter_map(Value::as_str);
+        let long = asked.clone().any(|name| name.len() > 256);
+        let more = asked
+            .filter(|name| !self.native.fields.contains_key(&self.field(name)))
+            .count();
+        if long || self.native.fields.len() + more > crate::confined::FIELDS {
+            return Err(format!(
+                "A Store extension’s panel registers at most {} fields, with names of at most 256 bytes",
+                crate::confined::FIELDS
+            ));
+        }
+        self.fields(names)
+    }
     pub(crate) fn fields(&mut self, names: &Value) -> Result<Value, String> {
         let mut fields = serde_json::Map::new();
         for name in names.as_array().ok_or("field names")? {
             let name = name.as_str().ok_or("field name")?;
-            let id = format!(
-                "builtin:{}:{}:{}",
-                self.panel_id, self.identity.generation, name
-            );
+            let id = self.field(name);
             self.native.fields.insert(id.clone(), name.into());
             fields.insert(name.into(), json!(id));
         }
@@ -1145,7 +1168,7 @@ impl Backend {
                         .and_then(|h| h.get("error"))
                         .and_then(pm_model::Value::as_str)
                         .map(pm_runtime_v8::plain_error))
-                        .flatten(),"author":author.filter(|name| name != "agent"),
+                        .flatten(),"author":author.filter(|name| name != "agent" && name != "powermove"),
                     "shortcuts":[],"files":[],"variables":[],"canArchive":can_archive})
             })
             .collect::<Vec<_>>();
@@ -1277,6 +1300,23 @@ impl Backend {
         query: &Query,
         channels: Option<&[String]>,
     ) -> Result<Option<Value>, String> {
+        // The app's own sheets and chrome answer only the built-in panel that
+        // draws them (a fork runs as the panel it replaces): Settings carries
+        // the account, the installed extensions and where the project is.
+        const OWNED: [(&str, &str); 4] = [
+            ("settings", "settings"),
+            ("agent", "agent"),
+            ("viewer.chrome", "viewer"),
+            ("export", "export"),
+        ];
+        if let Some([channel]) = channels
+            && let Some((_, owner)) = OWNED.iter().find(|(owned, _)| owned == channel)
+            && self.panel_id != *owner
+        {
+            return Err(format!(
+                "The {channel} channel belongs to the {owner} panel"
+            ));
+        }
         if channels == Some(&["settings".to_owned()][..]) {
             return self.settings_snapshot().map(Some);
         }

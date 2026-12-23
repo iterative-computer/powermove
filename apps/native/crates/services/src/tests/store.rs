@@ -29,6 +29,8 @@ impl store::StoreTransport for TransportDouble {
     fn send(&mut self, request: store::Request, max: usize) -> Result<store::Response> {
         let expected = if request.url.path().ends_with("/objects") {
             64 * 1024 * 1024
+        } else if request.url.path().starts_with("/v1/store/icons/") {
+            512 * 1024
         } else {
             4 * 1024 * 1024
         };
@@ -101,6 +103,46 @@ fn unsafe_icon_is_replaced_with_null() {
         ]);
         assert!(client.search(store::Search::default()).unwrap().items[0]["iconUrl"].is_null());
     }
+}
+/// The start of a PNG that declares `width` by `height` pixels.
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes.extend([1, 0, 0, 0, 0]);
+    bytes
+}
+#[test]
+fn icons_are_admitted_by_the_pixel_size_their_header_declares() {
+    for (width, height) in [(1, 1), (256, 256), (1024, 1024), (512, 300)] {
+        assert!(store::admit_icon(&png_header(width, height)).is_ok());
+    }
+    for (width, height) in [(1025, 1), (1, 1025), (16384, 16384), (0, 64), (u32::MAX, 1)] {
+        assert!(store::admit_icon(&png_header(width, height)).is_err());
+    }
+    for bytes in [
+        &b""[..],
+        b"\x89PNG\r\n\x1a\n",
+        &png_header(64, 64)[..23],
+        b"\xff\xd8\xff not a PNG at all",
+    ] {
+        assert!(store::admit_icon(bytes).is_err());
+    }
+}
+#[test]
+fn a_fetched_icon_beyond_the_pixel_bound_is_refused() {
+    let icon = format!("/v1/store/icons/{}.png", "a".repeat(64));
+    let fetch = |body: Vec<u8>| {
+        let mut transport = TransportDouble::default();
+        transport
+            .responses
+            .push_back(store::Response { status: 200, body });
+        store::StoreClient::new("https://registry.invalid", transport)
+            .unwrap()
+            .icon(&icon)
+    };
+    assert_eq!(fetch(png_header(256, 256)).unwrap(), png_header(256, 256));
+    assert!(fetch(png_header(16384, 16384)).is_err());
 }
 #[test]
 fn store_rejects_credential_origins_and_invalid_queries_before_transport() {

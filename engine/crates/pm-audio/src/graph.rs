@@ -33,7 +33,8 @@
 //! * Animated `audioMuted`, precomposition `on`, and groups enclosing a
 //!   precomposition are evaluated over time, not only when static.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -416,7 +417,7 @@ impl<'d> Walk<'_, 'd> {
             }
             let group_indexes: Vec<usize> = groups
                 .iter()
-                .filter_map(|g| layers.iter().position(|l| std::ptr::eq(l, *g)))
+                .filter_map(|g| layers.element_offset(g))
                 .collect();
             let groups_animated = groups.iter().any(|g| animated(node::member(Some(g), "on")));
             let from = number(node::member(Some(layer), "from"), 0.0);
@@ -926,22 +927,32 @@ impl MixGraph {
             retimed: false,
         };
         walk.visit(comp_id, 0, &start)?;
-        let mut strips: Vec<String> = Vec::new();
-        for v in &walk.voices {
-            if !strips.contains(&v.strip) {
-                strips.push(v.strip.clone());
-            }
-        }
+        // The strips in the order of their first voice, and the first layer
+        // of the open composition with each one's id. Both are read through
+        // a map: a timeline of thousands of clips has a strip per clip.
+        let strips: Vec<String> = {
+            let mut seen: HashSet<&str> = HashSet::new();
+            walk.voices
+                .iter()
+                .filter(|v| seen.insert(v.strip.as_str()))
+                .map(|v| v.strip.clone())
+                .collect()
+        };
         let rate = walk.rate;
         let layers = open.layers();
-        let strip_layers: Vec<Option<usize>> = strips
-            .iter()
-            .map(|id| {
-                layers.iter().position(|l| {
-                    node::string(node::member(Some(l), "id")).is_some_and(|s| s.to_string_lossy() == *id)
-                })
-            })
-            .collect();
+        let mut first: HashMap<Cow<'_, str>, usize> = HashMap::new();
+        if !strips.is_empty() {
+            for (index, layer) in layers.iter().enumerate() {
+                if let Some(id) = node::string(node::member(Some(layer), "id")) {
+                    let id = id
+                        .as_str()
+                        .map_or_else(|| Cow::Owned(id.to_string_lossy()), Cow::Borrowed);
+                    first.entry(id).or_insert(index);
+                }
+            }
+        }
+        let strip_layers: Vec<Option<usize>> =
+            strips.iter().map(|id| first.get(id.as_str()).copied()).collect();
         let strip_fx = strip_layers
             .iter()
             .map(|l| {
@@ -1251,6 +1262,93 @@ mod tests {
 
     fn audible_in(doc: &Document) -> bool {
         audible(doc, "C", &mut Evaluator::new()).unwrap()
+    }
+
+    /// The graph of `doc` with every asset resolved to one second of tone.
+    fn graph_of(doc: &Document) -> MixGraph {
+        use crate::offline::{PcmFormat, WavWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let tone = dir.path().join("tone.wav");
+        let mut w = WavWriter::new(
+            std::fs::File::create(&tone).unwrap(),
+            PcmFormat::F32,
+            1,
+            48_000,
+        )
+        .unwrap();
+        w.write(0, &vec![0.1f32; 48_000]).unwrap();
+        w.finish().unwrap();
+        let cache = SourceCache::new(8 << 20, 0);
+        MixGraph::build(doc, "C", &mut Evaluator::new(), &cache, &|_: &str| {
+            Some(tone.clone())
+        })
+        .unwrap()
+    }
+
+    /// A strip per top-level layer that sounds, in the order of its first
+    /// voice; its layer is the first of the open composition whose id is
+    /// that string; a clip's groups are their places in its composition.
+    #[test]
+    fn strips_name_the_first_layer_with_their_id() {
+        let audio = |id: &str, extra: &str| layer(id, "audio", extra, r#""asset":"tone""#);
+        let nested = format!(
+            r#""N":{{"id":"N","w":64,"h":64,"fps":30,"dur":4,"layers":[{},{}]}}"#,
+            audio("n1", ""),
+            audio("n2", "")
+        );
+        let numbered = audio("5", "").replace(r#""id":"5""#, r#""id":5"#);
+        let layers = [
+            layer("g", "group", "", ""),
+            audio("a1", r#","group":"g""#),
+            audio("a2", ""),
+            audio("a1", ""),
+            layer("p", "precomp", "", r#""comp":"N""#),
+            numbered,
+            layer("5", "solid", "", r##""color":"#ff0000""##),
+        ];
+        let graph = graph_of(&document(&layers.join(","), &nested));
+        assert!(graph.problems.is_empty(), "{:?}", graph.problems);
+        let voices: Vec<(&str, &str)> = graph
+            .voices
+            .iter()
+            .map(|v| (v.id.as_str(), v.strip.as_str()))
+            .collect();
+        assert_eq!(
+            voices,
+            [("a1", "a1"), ("a2", "a2"), ("a1", "a1"), ("p/n1", "p"), ("p/n2", "p"), ("5", "5")]
+        );
+        assert_eq!(graph.strips, ["a1", "a2", "p", "5"]);
+        // The number 5 is not the string: the strip's layer is the solid.
+        assert_eq!(graph.strip_layers, [Some(1), Some(2), Some(4), Some(6)]);
+        let groups: Vec<&[usize]> = graph
+            .voices
+            .iter()
+            .map(|v| v.levels.last().unwrap().groups.as_slice())
+            .collect();
+        assert_eq!(groups[0], [0]);
+        assert!(groups[1..].iter().all(|g| g.is_empty()), "{groups:?}");
+    }
+
+    /// Thousands of clips, each its own strip: every strip names its own
+    /// layer.
+    #[test]
+    fn a_timeline_of_thousands_of_clips_keeps_a_strip_per_clip() {
+        const CLIPS: usize = 4000;
+        let layers: Vec<String> = (0..CLIPS)
+            .flat_map(|i| {
+                [
+                    layer(&format!("s{i}"), "solid", "", r##""color":"#ff0000""##),
+                    layer(&format!("a{i}"), "audio", "", r#""asset":"tone""#),
+                ]
+            })
+            .collect();
+        let graph = graph_of(&document(&layers.join(","), ""));
+        assert_eq!(graph.voices.len(), CLIPS);
+        assert_eq!(graph.strips.len(), CLIPS);
+        for (i, (strip, layer)) in graph.strips.iter().zip(&graph.strip_layers).enumerate() {
+            assert_eq!(strip, &format!("a{i}"));
+            assert_eq!(*layer, Some(2 * i + 1));
+        }
     }
 
     #[test]

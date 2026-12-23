@@ -280,7 +280,7 @@ fn forks_copy_a_pristine_base_and_rebases_merge_upstream_changes() {
     let written: Value =
         serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(written["replaces"], json!(["timeline"]));
-    assert_eq!(written["author"], "powermove");
+    assert_eq!(written["author"], "user");
     assert_eq!(
         fs::read(dir.join(".forked-from/manifest.json")).unwrap(),
         manifest("1.0.0").into_bytes()

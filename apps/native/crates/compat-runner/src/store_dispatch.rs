@@ -91,12 +91,16 @@ impl KernelStoreDispatch {
                 let command = self.qualify(text(value, "command", 128)?);
                 schema(value.get("args").is_none_or(Value::is_array))?;
                 schema(value.get("priority").is_none_or(|p| p.as_i64().is_some_and(|p| p.abs() <= 1000)))?;
-                let flag = |name: &str| value.get(name).is_some_and(|v| v == true);
+                // A Store binding never comes before the app's own: the app
+                // sorts a contributed binding at its floor plus this
+                // `priority`, so that is never negative here. It answers its
+                // exact chord only, and never while a text field has focus. A
+                // release that asks for more still registers, without it.
                 json!({"id": format!("{key}::{command}"), "key": key, "chord": key,
                     "command": command, "args": value.get("args").cloned().unwrap_or(json!([])),
-                    "priority": value.get("priority").and_then(Value::as_i64).unwrap_or(0),
-                    "inFields": flag("inFields"), "repeat": flag("repeat"),
-                    "looseModifiers": flag("looseModifiers")})
+                    "priority": value.get("priority").and_then(Value::as_i64).unwrap_or(0).max(0),
+                    "inFields": false, "repeat": value.get("repeat").is_some_and(|v| v == true),
+                    "looseModifiers": false})
             }
             "palette" => {
                 schema(value.as_object().is_some_and(|o| o.len() == 1) && handle(&value["provider"]))?;

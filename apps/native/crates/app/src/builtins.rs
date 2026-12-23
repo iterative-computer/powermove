@@ -831,6 +831,10 @@ impl Controller {
             crate::media::for_session(&published.snapshot, &published.media, published.path.as_deref(), &cache)
                 .ok()?.catalog.originals.remove(asset)
         }));
+        let profile = environment.profile.clone();
+        cx.background_executor()
+            .spawn(async move { pm_agents::launch::clear_leftovers(&profile) })
+            .detach();
         runtime.set_agent_environment(environment, open);
         runtime.set_agent_media_preview(Arc::new(crate::media_thumbs::reply_preview));
         let coedit_host = self.mcp.clone();

@@ -7,6 +7,8 @@
 //! in order; the store applies them to its own scratch tree again and
 //! captures their inverses.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pm_model::ops::diff_node_ops;
@@ -14,6 +16,7 @@ use pm_model::patch::{Patch, PathPart};
 use pm_model::{Document, JsString, Node, NodeKind, Op, Value};
 
 use super::Origin;
+use super::hierarchy::Hierarchy;
 use crate::error::CommandError;
 use crate::model::{self, LayerLoc, str_of};
 
@@ -59,6 +62,8 @@ pub struct Cx<'a> {
     pub(super) text: Option<&'a crate::text_host::SharedTextHost>,
     origin: Origin,
     pub(super) layer_index: Option<&'a model::LayerIndex>,
+    /// The group tree of each composition asked about, as written so far.
+    hierarchies: RefCell<Vec<(Option<String>, Rc<Hierarchy>)>>,
     doc: Document,
     ops: Vec<Op>,
     revision: u64,
@@ -78,6 +83,7 @@ impl<'a> Cx<'a> {
             text: None,
             origin,
             layer_index: None,
+            hierarchies: RefCell::default(),
             doc: Document::from_root(Some(root.clone()), revision),
             ops: Vec::new(),
             revision,
@@ -120,9 +126,13 @@ impl<'a> Cx<'a> {
 
     /// Applies one operation to the scratch tree and records it.
     pub fn write(&mut self, op: Op) -> Result<(), CommandError> {
-        if self.layer_index.is_some() && model::changes_layer_index(std::slice::from_ref(&op), true)
+        // The index and the group trees read ids, types, groups, locks and
+        // which layers a composition holds.
+        if (self.layer_index.is_some() || !self.hierarchies.get_mut().is_empty())
+            && model::changes_layer_index(std::slice::from_ref(&op), true)
         {
             self.layer_index = None;
+            self.hierarchies.get_mut().clear();
         }
         self.revision += 1;
         self.doc
@@ -201,8 +211,33 @@ impl<'a> Cx<'a> {
             Some((indexed, locked)) if indexed == *loc => {
                 super::spine::check_layer_lock(layer, layer_id, locked)
             }
-            _ => super::spine::check_lock(self.root(), loc, layer, layer_id),
+            _ => super::spine::check_layer_lock(layer, layer_id, self.locked(loc, layer)),
         }
+    }
+
+    /// Whether `layer` (at `loc`) or a group above it is locked.
+    fn locked(&self, loc: &LayerLoc, layer: &Node) -> bool {
+        layer.get("lock").and_then(model::bool_of) == Some(true)
+            || (layer
+                .get("group")
+                .and_then(str_of)
+                .is_some_and(|g| !g.is_empty())
+                && self.hierarchy(loc.comp_id.as_deref()).locked(loc.index))
+    }
+
+    /// The group tree of a composition (`None`: the open one): built on first
+    /// use, and again after a write that can change it.
+    pub(crate) fn hierarchy(&self, comp: Option<&str>) -> Rc<Hierarchy> {
+        let id = self.comp_id(comp);
+        if let Some((_, tree)) = self.hierarchies.borrow().iter().find(|(c, _)| *c == id) {
+            return tree.clone();
+        }
+        let tree = Rc::new(match self.comp_node(comp) {
+            Ok(comp) => Hierarchy::of_nodes(model::layers_of(comp)),
+            Err(_) => Hierarchy::default(),
+        });
+        self.hierarchies.borrow_mut().push((id, tree.clone()));
+        tree
     }
 
     /// Every layer of every composition: the open one first.
@@ -374,31 +409,45 @@ impl<'a> Cx<'a> {
             .unwrap_or_default()
     }
 
+    /// The layer nodes of a composition, in stack order.
+    pub(crate) fn layer_nodes(&self, comp: Option<&str>) -> &[Node] {
+        let layers = self.comp_node(comp).ok().and_then(|c| c.get("layers"));
+        match layers.map(Node::kind) {
+            Some(NodeKind::Array(items)) => items.as_slice(),
+            _ => &[],
+        }
+    }
+
     /// The layers of a composition with only what stacking, grouping and
     /// lock rules read: id, type, name, group, parent, lock, solo and matte
     /// source.
     pub fn layer_stack(&self, comp: Option<&str>) -> Vec<Value> {
-        const FIELDS: [&str; 8] = [
-            "id",
-            "type",
-            "name",
-            "group",
-            "parent",
-            "lock",
-            "solo",
-            "matteSource",
-        ];
+        self.layer_fields(
+            comp,
+            &[
+                "id",
+                "type",
+                "name",
+                "group",
+                "parent",
+                "lock",
+                "solo",
+                "matteSource",
+            ],
+        )
+    }
+
+    /// The layers of a composition as values holding only `fields`.
+    pub(crate) fn layer_fields(&self, comp: Option<&str>, fields: &[&str]) -> Vec<Value> {
         let head = |layer: &Node| {
             Value::Object(
-                FIELDS
+                fields
                     .iter()
                     .filter_map(|&k| Some((k.into(), layer.get(k)?.to_value())))
                     .collect(),
             )
         };
-        self.comp_node(comp)
-            .map(|c| model::layers_of(c).map(head).collect())
-            .unwrap_or_default()
+        self.layer_nodes(comp).iter().map(head).collect()
     }
 
     /// `['comps', id, 'layers']`.

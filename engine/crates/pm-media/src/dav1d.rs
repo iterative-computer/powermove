@@ -15,6 +15,10 @@ use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 
 const EAGAIN: c_int = -libc::EAGAIN;
+/// The most pixels a frame may hold. dav1d refuses a larger one when it
+/// reads the frame header, before a picture is allocated. The largest frame
+/// of any AV1 level (6.3) is 35,651,584 pixels.
+pub const MAX_FRAME_PIXELS: usize = 1 << 28;
 /// Plane alignment: Metal's linear-texture alignment is 16 bytes on Apple
 /// silicon; 256 keeps every offset and stride valid on any Metal device.
 const ALIGN: usize = 256;
@@ -108,6 +112,7 @@ impl Dav1dDecoder {
             let mut s: Dav1dSettings = std::mem::zeroed();
             dav1d_default_settings(&mut s);
             s.n_threads = threads.max(0);
+            s.frame_size_limit = MAX_FRAME_PIXELS as u32;
             s.allocator = Dav1dPicAllocator {
                 cookie: &*cookie as *const Cookie as *mut c_void,
                 alloc_picture_callback: Some(alloc_picture),
@@ -234,6 +239,7 @@ pub fn decode_image(obus: &[u8], threads: i32) -> Result<Av1Image> {
         let mut s: Dav1dSettings = std::mem::zeroed();
         dav1d_default_settings(&mut s);
         s.n_threads = threads.max(0);
+        s.frame_size_limit = MAX_FRAME_PIXELS as u32;
         s.max_frame_delay = 1;
         // Every frame of the item, not only the highest spatial layer.
         s.all_layers = 0;
@@ -413,5 +419,26 @@ fn adopt(pic: Dav1dPicture) -> Result<DecodedFrame> {
             })),
             color: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_larger_than_the_limit_is_refused_from_its_header() {
+        // A temporal delimiter, a still picture's sequence header for
+        // 65536×65536 and its frame header. No tile follows, so there is
+        // nothing to decode.
+        const HEADERS: [u8; 19] = [
+            0x12, 0x00, 0x0a, 0x09, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc0, 0x00, 0x80, 0x1a,
+            0x04, 0x10, 0x00, 0x00, 0x01,
+        ];
+        let e = decode_image(&HEADERS, 1).err().expect("refused");
+        assert!(
+            matches!(&e, MediaError::Dav1d { what, code } if what == "send data" && *code == -libc::ERANGE),
+            "{e}"
+        );
     }
 }

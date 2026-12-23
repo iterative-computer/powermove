@@ -28,6 +28,10 @@
 //! so, the layers not yet resolved are left out and the frame ends as
 //! [`crate::RenderError::Abandoned`]: what was recorded still runs (in
 //! slices), so every cache that names GPU content stays true.
+//!
+//! Every frame, sliced or not, is also submitted in pieces when it records
+//! more passes than the backend lets wait in one encoder ([`relieve`]): a
+//! composition of a few hundred layers with blend modes or effects.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +52,79 @@ const RUNAWAY: Duration = Duration::from_secs(2);
 const AT_MOST: u32 = 256;
 /// While a slice runs, the watchdog looks at its frames this often.
 const WATCH_EVERY: Duration = Duration::from_millis(100);
+/// The passes one submission holds at most. wgpu's Metal backend lets 4096
+/// command buffers wait unsubmitted on a queue and loses the device at the
+/// next one, and wgpu opens up to three for a pass (its own, the one that
+/// readies its resources, and one for the copies recorded before the next
+/// pass). At 256 passes a submission stays under a fifth of that, which
+/// leaves room for one unit of any size met so far and for the other
+/// renderers recording on the same queue.
+const PASSES_AT_MOST: u64 = 256;
+
+/// The passes recorded since the frame's encoder was last submitted, from
+/// this thread's pass counts (`pm_perf`, counted by the vendored wgpu front
+/// crate at every `begin_render_pass` and `begin_compute_pass`). Passes of
+/// encoders submitted on their own in between count too: the frame is then
+/// submitted a little early. A `pm-perf/noop` build counts nothing and
+/// never submits for this reason.
+#[derive(Default)]
+pub(crate) struct Recorded {
+    /// The thread's pass count when the encoder was new.
+    since: u64,
+    /// The frame's submissions so far.
+    pieces: u32,
+    /// [`crate::Renderer::set_on_piece`].
+    pub(crate) on_piece: Option<OnPiece>,
+}
+
+/// Called when a piece of a frame was submitted, with how long submitting it
+/// took (the GPU may start on it as that begins).
+pub type OnPiece = Box<dyn Fn(Duration) + Send + Sync>;
+
+impl Recorded {
+    fn passes() -> u64 {
+        pm_perf::read(pm_perf::Counter::RenderPasses)
+            + pm_perf::read(pm_perf::Counter::ComputePasses)
+    }
+
+    /// The frame's encoder is new: it holds no pass.
+    pub(crate) fn reset(&mut self) {
+        self.since = Self::passes();
+    }
+
+    /// A frame starts.
+    pub(crate) fn begin_frame(&mut self) {
+        self.pieces = 0;
+        self.reset();
+    }
+
+    /// A piece of the frame, not its last, was submitted from `started` on.
+    pub(crate) fn piece_submitted(&mut self, started: Instant) {
+        self.pieces += 1;
+        if let Some(on_piece) = &self.on_piece {
+            on_piece(started.elapsed());
+        }
+    }
+
+    /// The end of the frame was submitted from `started` on: its last piece,
+    /// or all of it.
+    pub(crate) fn frame_submitted(&mut self, started: Instant) {
+        if self.pieces > 0 {
+            self.piece_submitted(started);
+        }
+    }
+
+    /// Whether the encoder holds as many passes as one submission may.
+    fn full(&mut self) -> bool {
+        let now = Self::passes();
+        // A renderer that moved to another thread reads that thread's
+        // count: start over from it.
+        if now < self.since {
+            self.since = now;
+        }
+        now - self.since >= PASSES_AT_MOST
+    }
+}
 
 /// Asked before a submission expected to take about the given time (zero:
 /// nothing is submitted, only whether to go on). May wait; true: stop.
@@ -232,6 +309,70 @@ impl Slices {
     }
 }
 
+/// Submits the passes recorded so far and makes `encoder` the frame's next
+/// one. `wait`: as a slice, admitted by its gate and waited for.
+fn submit(
+    effects: &mut crate::effects::Effects,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    label: &'static str,
+    wait: bool,
+) {
+    let done = std::mem::replace(
+        encoder,
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) }),
+    );
+    effects.recorded.reset();
+    effects.uniforms.flush(queue);
+    let Some(slices) = effects.slices.as_mut().filter(|_| wait) else {
+        let done = done.finish();
+        let started = Instant::now();
+        queue.submit([done]);
+        effects.recorded.piece_submitted(started);
+        // Nothing waits for these passes; let the device retire the ones
+        // that have finished.
+        let _ = device.poll(wgpu::PollType::Poll);
+        return;
+    };
+    slices.admit();
+    let done = done.finish();
+    let started = Instant::now();
+    let index = queue.submit([done]);
+    effects.recorded.piece_submitted(started);
+    let watchdog = &mut effects.watchdog;
+    slices.submitted(device, index, || {
+        if watchdog.frames_in_flight() > 0 {
+            watchdog.collect(device, queue, false);
+        }
+    });
+}
+
+/// Submits what `encoder` holds once that is as many passes as one
+/// submission may hold ([`PASSES_AT_MOST`]), whatever the frame: called at
+/// every slice point and before every compositor node. The commands and
+/// their order stay the frame's own. A frame drawn in slices submits them
+/// as a slice (through its gate, and waits) unless it has run away.
+pub(crate) fn relieve(
+    effects: &mut crate::effects::Effects,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+) {
+    if !effects.recorded.full() {
+        return;
+    }
+    let wait = effects.slices.as_ref().is_some_and(|s| !s.runaway);
+    submit(
+        effects,
+        device,
+        queue,
+        encoder,
+        "pm frame (pass limit)",
+        wait,
+    );
+}
+
 /// A slice point before a unit of `class` is recorded into `encoder`: what
 /// is recorded so far is submitted and waited for when the unit would take
 /// the slice past its budget. False: the frame is giving way, and a layer
@@ -244,26 +385,14 @@ pub(crate) fn point(
     class: Class,
 ) -> bool {
     let Some(slices) = effects.slices.as_mut() else {
+        relieve(effects, device, queue, encoder);
         return true;
     };
     slices.ask();
     if slices.due(class) {
-        let done = std::mem::replace(
-            encoder,
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pm frame (slice)"),
-            }),
-        );
-        effects.uniforms.flush(queue);
-        let slices = effects.slices.as_mut().expect("checked above");
-        slices.admit();
-        let index = queue.submit([done.finish()]);
-        let watchdog = &mut effects.watchdog;
-        slices.submitted(device, index, || {
-            if watchdog.frames_in_flight() > 0 {
-                watchdog.collect(device, queue, false);
-            }
-        });
+        submit(effects, device, queue, encoder, "pm frame (slice)", true);
+    } else {
+        relieve(effects, device, queue, encoder);
     }
     let slices = effects.slices.as_mut().expect("checked above");
     if slices.stopped() && class == Class::Draw {
@@ -276,6 +405,41 @@ pub(crate) fn point(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_perf::Counter;
+
+    #[test]
+    fn an_encoder_is_full_at_the_pass_limit() {
+        if !pm_perf::ENABLED {
+            return;
+        }
+        let mut recorded = Recorded::default();
+        recorded.reset();
+        pm_perf::add(Counter::RenderPasses, PASSES_AT_MOST - 1);
+        assert!(!recorded.full());
+        pm_perf::bump(Counter::ComputePasses);
+        assert!(recorded.full());
+        recorded.reset();
+        assert!(!recorded.full());
+    }
+
+    /// A renderer used on another thread reads that thread's count, which
+    /// may be lower than the one it started from.
+    #[test]
+    fn a_count_from_another_thread_starts_over() {
+        if !pm_perf::ENABLED {
+            return;
+        }
+        pm_perf::add(Counter::RenderPasses, 10 * PASSES_AT_MOST);
+        let mut recorded = Recorded::default();
+        recorded.reset();
+        std::thread::spawn(move || {
+            assert!(!recorded.full());
+            pm_perf::add(Counter::RenderPasses, PASSES_AT_MOST);
+            assert!(recorded.full());
+        })
+        .join()
+        .unwrap();
+    }
 
     fn slices(budget_ms: u64) -> Slices {
         Slices::new(Duration::from_millis(budget_ms), Arc::new(|_| false))

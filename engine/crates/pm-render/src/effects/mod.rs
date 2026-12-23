@@ -879,6 +879,8 @@ pub struct Effects {
     pub(crate) uniforms: crate::exec::UniformPool,
     /// The frame runs in time slices (`crate::slices`).
     pub(crate) slices: Option<crate::slices::Slices>,
+    /// The passes the frame's encoder holds (`crate::slices::relieve`).
+    pub(crate) recorded: crate::slices::Recorded,
     /// Effects and transitions only the fallback runner draws
     /// ([`fallback`]).
     pub fallback: fallback::EffectFallback,
@@ -1095,6 +1097,7 @@ impl Effects {
             watchdog: Watchdog::default(),
             uniforms: crate::exec::UniformPool::default(),
             slices: None,
+            recorded: Default::default(),
             fallback: Default::default(),
             dummies: Default::default(),
             simple: Default::default(),

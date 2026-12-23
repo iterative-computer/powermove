@@ -85,6 +85,7 @@ pub mod pro_transport;
 
 mod channels;
 mod cx;
+mod hierarchy;
 mod spine;
 mod track;
 // Shared legacy Number coercion for storage recovery sequence metadata.

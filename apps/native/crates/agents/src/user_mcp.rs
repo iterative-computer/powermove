@@ -257,31 +257,30 @@ impl Loaded {
             .retain(|name, _| !failed.contains(&(provider, name.clone())));
         self
     }
-    pub fn codex_argv(&self) -> Vec<String> {
-        fn inline(v: &Value) -> String {
+    /// The servers as Codex's `mcp_servers` configuration table, when there
+    /// are any.
+    pub(crate) fn codex_table(&self) -> Option<toml_edit::InlineTable> {
+        fn toml(v: &Value) -> toml_edit::Value {
             match v {
-                Value::Object(o) => format!(
-                    "{{{}}}",
-                    o.iter()
-                        .map(|(k, v)| format!("{}={}", json!(k), inline(v)))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-                Value::Array(a) => {
-                    format!("[{}]", a.iter().map(inline).collect::<Vec<_>>().join(","))
+                Value::Bool(b) => (*b).into(),
+                Value::Number(n) => match n.as_i64() {
+                    Some(n) => n.into(),
+                    None => n.as_f64().unwrap_or_default().into(),
+                },
+                Value::Array(a) => toml_edit::Value::Array(a.iter().map(toml).collect()),
+                Value::Object(o) => {
+                    toml_edit::Value::InlineTable(o.iter().map(|(k, v)| (k, toml(v))).collect())
                 }
-                _ => v.to_string(),
+                // `load` admits no null.
+                Value::String(_) | Value::Null => v.as_str().unwrap_or_default().into(),
             }
         }
-        self.servers
-            .iter()
-            .flat_map(|(name, s)| {
-                [
-                    "--config".into(),
-                    format!("mcp_servers.{}={}", json!(name), inline(s)),
-                ]
-            })
-            .collect()
+        (!self.servers.is_empty()).then(|| {
+            self.servers
+                .iter()
+                .map(|(name, server)| (name, toml(server)))
+                .collect()
+        })
     }
 }
 /// Servers that failed to start, by harness, until Powermove restarts.
@@ -579,17 +578,20 @@ mod tests {
         );
         assert_eq!(loaded.servers["remote"]["startup_timeout_sec"], json!(90.));
         assert_eq!(loaded.servers["remote"]["tool_timeout_sec"], json!(240));
-        let argv = loaded.codex_argv();
-        let doc: toml_edit::DocumentMut = argv
-            .chunks(2)
-            .map(|p| p[1].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .parse()
-            .unwrap();
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["mcp_servers"] = toml_edit::value(loaded.codex_table().unwrap());
+        let doc: toml_edit::DocumentMut = doc.to_string().parse().unwrap();
         assert_eq!(
             doc["mcp_servers"]["with.dots"]["command"].as_str(),
             Some("fixture-server")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["remote"]["startup_timeout_sec"].as_float(),
+            Some(90.)
+        );
+        assert_eq!(
+            doc["mcp_servers"]["remote"]["tool_timeout_sec"].as_integer(),
+            Some(240)
         );
         std::fs::write(&file, "model='changed'").unwrap();
         assert!(

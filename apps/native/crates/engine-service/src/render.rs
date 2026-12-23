@@ -646,6 +646,23 @@ fn tone_id(tone: Option<pm_render::OutputTone>) -> u64 {
     format!("{tone:?}").hash(&mut hash);
     hash.finish()
 }
+/// Calls `note` once the GPU is done with everything before `marker` on its
+/// queue, with when it was done with what came before that and when it was
+/// done with this (host seconds).
+fn on_gpu_done(
+    marker: &metal::CommandBufferRef,
+    gpu_free: Arc<std::sync::atomic::AtomicU64>,
+    note: impl Fn(f64, f64) + 'static,
+) {
+    marker.add_completed_handler(
+        &block::ConcreteBlock::new(move |_: &metal::CommandBufferRef| {
+            let done = now();
+            let free = gpu_free.swap(done.to_bits(), std::sync::atomic::Ordering::AcqRel);
+            note(f64::from_bits(free), done);
+        })
+        .copy(),
+    );
+}
 pub fn metal_device(gpu: &Gpu) -> metal::Device {
     // HAL owns +1; to_owned retains a separate +1 for metal 0.33 and GPUI.
     unsafe {
@@ -2865,15 +2882,8 @@ impl Engine {
             found
         } else {
             let uploading = std::time::Instant::now();
-            // Keep the long output queue only for a loop that can fit in it.
-            // Linear playback gives those bytes back to working targets and
-            // video decode as the playhead moves through the composition.
-            let surface = self.cache_surface_for(
-                size,
-                spec.moment == Moment::Playing
-                    && !spec.exact
-                    && (!self.keep_playback_loop || self.renderer.reads_video()),
-            )?;
+            let playing = spec.moment == Moment::Playing && !spec.exact;
+            let surface = self.cache_surface_for(size, playing)?;
             if let Some((_, pixels)) = disk {
                 self.upload(&surface, size, &pixels);
                 if let Some(error) = self.failed.lock().unwrap().take() {
@@ -2961,6 +2971,8 @@ impl Engine {
                 let work = count_work.then(pm_perf::snapshot);
                 pm_render::media::note_reads();
                 pm_perf::stall::stall(pm_perf::stall::Stage::Render);
+                let time_pieces = self.time_pieces(&trace);
+                self.renderer.set_on_piece(Some(time_pieces));
                 let rendered = self.renderer.render_into(
                     &scene.doc,
                     &scene.comp,
@@ -2970,6 +2982,7 @@ impl Engine {
                     &target,
                     None,
                 );
+                self.renderer.set_on_piece(None);
                 let reads = pm_render::media::take_reads();
                 {
                     let mut t = trace.lock().unwrap();
@@ -3203,21 +3216,32 @@ impl Engine {
         self.draws += 1;
         let marker = self.queue.new_command_buffer();
         marker.encode_signal_event(&self.drawn, self.draws);
-        let (trace, gpu_free) = (trace.cloned(), self.gpu_free.clone());
-        marker.add_completed_handler(
-            &block::ConcreteBlock::new(move |_: &metal::CommandBufferRef| {
-                let done = now();
-                let free = gpu_free.swap(done.to_bits(), std::sync::atomic::Ordering::AcqRel);
-                if let Some(trace) = &trace {
-                    let mut t = trace.lock().unwrap();
-                    let start = t.render_submitted.max(f64::from_bits(free));
-                    t.render_gpu_ms = Some(((done - start) * 1e3).max(0.));
-                }
-            })
-            .copy(),
-        );
+        let trace = trace.cloned();
+        on_gpu_done(marker, self.gpu_free.clone(), move |free, done| {
+            if let Some(trace) = &trace {
+                let mut t = trace.lock().unwrap();
+                let ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
+                t.render_gpu_ms = Some(t.render_gpu_pieces_ms + ms);
+            }
+        });
         marker.commit();
         self.draws
+    }
+    /// Notes in `trace` the GPU time of each piece of a frame the renderer
+    /// submits in several: the GPU is drawing the first long before the
+    /// frame's last submission.
+    fn time_pieces(&self, trace: &Arc<std::sync::Mutex<Trace>>) -> pm_render::slices::OnPiece {
+        let (queue, gpu_free, trace) = (self.queue.clone(), self.gpu_free.clone(), trace.clone());
+        Box::new(move |took| {
+            let submitted = now() - took.as_secs_f64();
+            let marker = queue.new_command_buffer();
+            let trace = trace.clone();
+            on_gpu_done(marker, gpu_free.clone(), move |free, done| {
+                trace.lock().unwrap().render_gpu_pieces_ms +=
+                    ((done - submitted.max(free)) * 1e3).max(0.);
+            });
+            marker.commit();
+        })
     }
     #[cfg(test)]
     pub(crate) fn invalidate_submission(&self, submission: &mut Submission) {
@@ -3297,7 +3321,11 @@ impl Engine {
         self.cache_surface_for(size, false)
     }
     fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
-        let mut capacity = self.output_capacity(size, playing, 0);
+        // Keep the long output queue only for a loop that can fit in it.
+        // Linear playback gives those bytes back to working targets and
+        // video decode as the playhead moves through the composition.
+        let linear = playing && (!self.keep_playback_loop || self.renderer.reads_video());
+        let mut capacity = self.output_capacity(size, linear, 0);
         if playing {
             // The room for frames ahead is for those waiting, this one and
             // the one on screen, not for frames already shown.
@@ -4908,6 +4936,117 @@ mod lifetime_tests {
 }
 
 #[cfg(test)]
+mod gpu_time_tests {
+    use super::*;
+    use serde_json::json;
+    const SIZE: (u32, u32) = (1920, 1080);
+    /// `count` solids over most of the canvas, each with a blend mode, so
+    /// each is drawn in passes of its own.
+    fn blended(count: usize) -> Scene {
+        let ch = |v: f64| json!({"v": v, "kf": [], "expr": null});
+        let layers: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "id": format!("s{i}"), "type": "solid", "name": "s", "from": 0, "dur": 1,
+                    "on": true, "solo": false, "mblur": false, "blend": "add", "fx": [], "masks": [],
+                    "p": {
+                        "position.x": ch((i % 16) as f64), "position.y": ch((i % 9) as f64),
+                        "anchor.x": ch(0.), "anchor.y": ch(0.), "scale.x": ch(100.),
+                        "scale.y": ch(100.), "rotation": ch(0.), "opacity": ch(1.)
+                    },
+                    "d": {"color": "#FF6B1A", "w": 1800, "h": 1000}
+                })
+            })
+            .collect();
+        let project = json!({
+            "id": "P", "name": "P", "compId": "C", "compName": "C", "w": SIZE.0, "h": SIZE.1,
+            "fps": 30, "dur": 1, "bg": "#000000", "layers": layers, "comps": {}, "assets": {},
+            "markers": [], "work": [0, 1], "params": {}
+        });
+        Scene {
+            doc: Arc::new(pm_model::Document::new(
+                Some(pm_model::canonical::canonical_project(
+                    pm_model::json::parse(&project.to_string()).unwrap(),
+                )),
+                1,
+            )),
+            comp: "C".into(),
+            media: Arc::default(),
+            content: 1,
+        }
+    }
+    /// Draws `scene` and returns the GPU time its trace reports, its passes
+    /// and, `held`, how long the GPU took over all of the frame: it is kept
+    /// from starting until the frame is submitted whole.
+    fn draw(engine: &mut Engine, scene: &Scene, held: bool) -> (f64, u64, f64) {
+        engine.cache.clear();
+        let spec = FrameSpec::exact(
+            Ticks::ZERO,
+            Output {
+                width: SIZE.0,
+                height: SIZE.1,
+                display: 0,
+                headroom: 1.,
+                crop: None,
+            },
+        );
+        let gate = engine.metal.new_shared_event();
+        if held {
+            let wait = engine.queue.new_command_buffer();
+            wait.encode_wait_for_event(&gate, 1);
+            wait.commit();
+        }
+        let trace = Arc::new(std::sync::Mutex::new(Trace {
+            count_work: true,
+            ..Default::default()
+        }));
+        let sub = engine
+            .frame(scene, spec, None, &Default::default(), false, trace.clone())
+            .unwrap()
+            .unwrap();
+        assert!(sub.failures.is_empty(), "{:?}", sub.failures);
+        sub.commit();
+        let started = now();
+        gate.set_signaled_value(1);
+        sub.complete().unwrap();
+        let took = (now() - started) * 1e3;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let t = trace.lock().unwrap();
+            if let Some(ms) = t.render_gpu_ms {
+                let passes = t.work.get(pm_perf::Counter::RenderPasses)
+                    + t.work.get(pm_perf::Counter::ComputePasses);
+                return (ms, passes, took);
+            }
+            drop(t);
+            assert!(Instant::now() < deadline, "no GPU time was noted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    /// A frame of a thousand passes is submitted in pieces, and the GPU is
+    /// well into it when the last one is submitted: the time reported is
+    /// what the GPU takes over all of them.
+    #[test]
+    fn a_frame_submitted_in_pieces_reports_the_time_of_all_of_them() {
+        let mut engine = Engine::new(Gpu::new("frame-pieces-time").unwrap()).unwrap();
+        let scene = blended(700);
+        draw(&mut engine, &scene, false);
+        let (mut reported, mut real) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..5 {
+            let (ms, passes, _) = draw(&mut engine, &scene, false);
+            assert!((800..4000).contains(&passes), "{passes} passes");
+            reported = reported.min(ms);
+            real = real.min(draw(&mut engine, &scene, true).2);
+        }
+        println!("reported {reported:.1} ms, real {real:.1} ms");
+        assert!(
+            reported > real * 0.7 && reported < real * 1.5,
+            "{reported:.1} ms reported of a frame the GPU takes {real:.1} ms over"
+        );
+    }
+}
+
+#[cfg(test)]
 mod playback_pool_tests {
     use super::*;
 
@@ -5027,6 +5166,7 @@ mod playback_pool_tests {
             .collect();
         assert_eq!(engine.pool.len(), 6);
         drop(held);
+        engine.keep_playback_loop = false;
         let mut flights = VecDeque::new();
         for _ in 0..32 {
             if flights.len() == 3 {
@@ -5083,6 +5223,55 @@ mod playback_pool_tests {
                 "nothing waits, nothing more is held"
             );
         }
+    }
+
+    /// A short loop keeps every 4K frame it draws ahead until its turn.
+    #[test]
+    fn a_short_loop_keeps_the_frames_it_draws_ahead() {
+        let mut engine =
+            Engine::without_definitions(Gpu::new("loop-ahead").unwrap(), None).unwrap();
+        let project = pm_model::json::parse(r##"{"id":"P","compId":"C","w":3840,"h":2160,"fps":30,"dur":2,"layers":[],"comps":{},"assets":{}}"##).unwrap();
+        let scene = Scene {
+            doc: Arc::new(pm_model::Document::new(
+                Some(pm_model::canonical::canonical_project(project)),
+                1,
+            )),
+            comp: "C".into(),
+            media: Arc::default(),
+            content: 1,
+        };
+        let size = Size::new(3840, 2160);
+        let output = Output { width: 3840, height: 2160, display: 0, headroom: 1., crop: None };
+        let key = engine.cache_key(&scene, &FrameSpec::exact(Ticks::ZERO, output), size);
+        engine.playing_frame = Some(1. / 30.);
+        engine.budgeted_spare = 768 << 20;
+        assert!(engine.keep_playback_loop);
+        // Another test may simulate pressure meanwhile: none wait then.
+        let kept = loop {
+            engine.cache.clear();
+            let normal = || crate::memory::pressure() == crate::memory::Pressure::Normal;
+            let before = normal();
+            let depth = engine.output_capacity(size, true, engine.ahead_room()) - 1;
+            // The one on screen, then those ahead of their turn.
+            for n in 0..=depth {
+                let surface = engine.cache_surface_for(size, true).unwrap();
+                engine.cache.push_back(CachedFrame {
+                    key: key.clone(),
+                    composition: "C".into(),
+                    surface,
+                    failures: Arc::default(),
+                    whole: true,
+                    ahead: n > 0,
+                    drawn: None,
+                });
+            }
+            let waiting = engine.cache.iter().filter(|c| c.ahead).count();
+            if before && normal() && depth >= 3 {
+                break (waiting, depth);
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(kept.0, kept.1, "a frame was dropped before its turn");
     }
 
     #[test]

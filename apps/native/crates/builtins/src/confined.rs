@@ -103,6 +103,8 @@ pub const CHUNKS_PER_SECOND: u32 = 4096;
 pub const MESSAGES_PER_SECOND: u32 = 120;
 /// The largest value `host.setSetting` keeps, as JSON text.
 pub const SETTING_BYTES: usize = 256 * 1024;
+/// The field names one panel of a Store extension holds at a time.
+pub const FIELDS: usize = 4096;
 
 /// The op an engine call is: the operation itself, or for a queued call the
 /// call it queues (`platform.enqueue/<operation>`,
