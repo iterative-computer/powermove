@@ -4302,6 +4302,67 @@ fn a_panel_that_left_rows_out_builds_them_on_the_first_wheel_step(cx: &mut TestA
     );
 }
 
+/// Rows that stand apart (by margins of their own, as list and tree rows do,
+/// and by their list's gap) keep their places whichever of them are left out:
+/// one left out stood in without its margins, so a draw at rest moved the
+/// rows after it up by them (8 points in Effects after a flick).
+#[gpui::test]
+fn rows_left_out_keep_the_space_around_them(cx: &mut TestAppContext) {
+    const ROWS: u64 = 60;
+    // Margins above and below, a row, and the list's gap.
+    const PITCH: f32 = 1. + 20. + 2. + 3.;
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let page = || {
+        let list = json!({"display":"flex","flexDirection":"column","width":100,"height":90,"gap":3});
+        let mut ops = node_ops(1, 0, "scroll", json!({"id": "list", "style": list}), &[]);
+        for i in 0..ROWS {
+            let row = json!({"id": format!("spaced-{i}"), "style":
+                {"height":20,"flexShrink":0,"marginTop":1,"marginBottom":2}});
+            ops.extend(node_ops(2 + i, 1, "div", row, &[]));
+        }
+        synthetic(&rig, ops)
+    };
+    let (surface, runtime) = (page(), rig.runtime.clone());
+    cx.executor().allow_parking();
+    let (root, vcx) = cx.add_window_view(|window, cx| Slot {
+        child: cx
+            .new(|cx| SurfaceView::new(runtime, surface, tokens(), Default::default(), window, cx)),
+    });
+    let mut vcx = vcx.clone();
+    let view = root.read_with(&vcx, |r, _| r.child.clone());
+    let check = |vcx: &mut VisualTestContext, what: &str| {
+        // Frames measure a few more rows each, as long as one is not known.
+        for _ in 0..ROWS {
+            vcx.run_until_parked();
+            vcx.simulate_frame();
+        }
+        let (offset, list, max) = view.read_with(vcx, |v, _| v.test_scroll_state(1).unwrap());
+        let content = f32::from(max.y + list.size.height);
+        // From the first row's top to the last one's bottom.
+        let all = (ROWS - 1) as f32 * PITCH + 20.;
+        assert_eq!(content, all, "{what}: the content's height");
+        for i in 0..ROWS {
+            let top = list.top() + offset.y + px(1. + i as f32 * PITCH);
+            if top + px(20.) > list.top() && top < list.bottom() {
+                let row = bounds(vcx, &format!("spaced-{i}"));
+                assert_eq!(row.top(), top, "{what}: where row {i} stands");
+            }
+        }
+    };
+    check(&mut vcx, "at the top");
+    for to in [130., 700., 60., f32::MAX] {
+        view.update(&mut vcx, |v, cx| v.review_scroll_to(to, cx));
+        check(&mut vcx, &format!("scrolled to {to}"));
+        assert!(view.read_with(&vcx, |v, _| v.rows_left_out()) > 0);
+    }
+    // A new tree forgets where the rows were, and places them by the rows
+    // before them: the ones that show are still the ones built.
+    view.update(&mut vcx, |v, cx| v.publish(page(), cx));
+    settle(cx, |cx| !view.read_with(cx, |v, _| v.compiling()));
+    check(&mut vcx, "published at the end");
+}
+
 /// PM-732: a panel whose own list takes the wheel (Properties) knows it is
 /// being scrolled, so the list replays its steps as a layer; a hover the
 /// rows move under the still pointer draws the panel once, on the step that
