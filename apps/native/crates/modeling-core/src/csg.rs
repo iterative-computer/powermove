@@ -7,7 +7,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use crate::boolean::BoolMode;
-use crate::math::{Aabb, V3, ffloor};
+use crate::math::{Aabb, V3, ffloor, sort_by};
 use crate::mesh::{Mesh, Result};
 use crate::tri2d;
 
@@ -159,6 +159,14 @@ impl Side {
     #[inline(always)]
     fn ring(&self, i: usize) -> &[u32] {
         self.pieces[i].ring(&self.pool)
+    }
+    /// A face that nothing comes near. It needs no plane.
+    fn idle(&mut self, ring: &[u32], src: u32) {
+        let start = self.pool.len() as u32;
+        self.pool.extend_from_slice(ring);
+        self.pieces.push(Piece {
+            start, len: ring.len() as u32, n: V3::ZERO, d: 0.0, bb: Aabb::EMPTY, src, cuts: NONE, pts: NONE, lines: NONE, flush: NONE,
+        });
     }
     fn push(&mut self, p: &[V3], ring: &[u32], n: V3, src: u32) {
         let start = self.pool.len() as u32;
@@ -384,9 +392,16 @@ struct Region {
     whole: bool,
 }
 
+/// What is known about a corner: an edge that ends here has points on it, it
+/// lies on a line where surfaces meet, or it was looked at already.
+const SPLIT: u8 = 1;
+const SEAM: u8 = 2;
+const SEEN: u8 = 4;
+
 struct Work {
     tol: f64,
     p: Vec<V3>,
+    marks: Vec<u8>,
     weld: Weld,
     /// Points inserted on edges: edge -> list
     on_edge: Map,
@@ -402,6 +417,24 @@ struct Work {
 }
 
 impl Work {
+    #[inline]
+    fn mark(&mut self, v: u32, bit: u8) {
+        if v as usize >= self.marks.len() {
+            self.marks.resize((v as usize + 1).max(self.p.len()), 0);
+        }
+        self.marks[v as usize] |= bit;
+    }
+    /// Whether both ends of an edge have the mark.
+    #[inline(always)]
+    fn marked(&self, a: u32, b: u32, bit: u8) -> bool {
+        let at = |v: u32| self.marks.get(v as usize).copied().unwrap_or(0);
+        at(a) & at(b) & bit != 0
+    }
+    /// The first point on an edge, if it has any.
+    #[inline(always)]
+    fn first_on(&self, a: u32, b: u32) -> u32 {
+        if self.marked(a, b, SPLIT) { self.on_edge.get(ekey(a, b)).unwrap_or(NONE) } else { NONE }
+    }
     fn vertex(&mut self, e: &End) -> u32 {
         if e.v != NONE {
             return e.v;
@@ -429,11 +462,14 @@ impl Work {
         }
         self.edge_pts.push((v, *head));
         *head = self.edge_pts.len() as u32 - 1;
+        self.mark(e.0, SPLIT | SEAM);
+        self.mark(e.1, SPLIT | SEAM);
+        self.mark(v, SEAM);
     }
 
     #[inline]
     fn each_on_edge(&self, a: u32, b: u32, mut f: impl FnMut(u32)) {
-        let mut i = self.on_edge.get(ekey(a, b)).unwrap_or(NONE);
+        let mut i = self.first_on(a, b);
         while i != NONE {
             f(self.edge_pts[i as usize].0);
             i = self.edge_pts[i as usize].1;
@@ -601,7 +637,7 @@ impl Work {
         for i in 0..ring.len() {
             let (a, b) = (ring[i], ring[if i + 1 == ring.len() { 0 } else { i + 1 }]);
             out.push(a);
-            let mut k = self.on_edge.get(ekey(a, b)).unwrap_or(NONE);
+            let mut k = self.first_on(a, b);
             if k == NONE {
                 continue;
             }
@@ -613,7 +649,7 @@ impl Work {
                 tmp.push(((self.p[v as usize] - pa).dot(dir), v));
                 k = next;
             }
-            tmp.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+            sort_by(tmp, |x, y| x.0 < y.0);
             out.extend(tmp.iter().map(|x| x.1));
         }
         changed
@@ -726,7 +762,7 @@ fn split_piece(w: &mut Work, piece: &Piece, index: u32, outline: &[u32], sp: &mu
                 }
             }
             if !on.is_empty() {
-                on.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                sort_by(&mut on, |a, b| a.0 < b.0);
                 let mut prev = a;
                 for &(_, v) in &on {
                     // The face on the other side of this cut needs it as well.
@@ -743,6 +779,8 @@ fn split_piece(w: &mut Work, piece: &Piece, index: u32, outline: &[u32], sp: &mu
     sp.segs.dedup();
     for &(a, b) in &sp.segs {
         *w.seam.slot(ekey(a, b)) = 1;
+        w.mark(a, SEAM);
+        w.mark(b, SEAM);
     }
     // Cuts along the outline divide nothing.
     let mut rim: Vec<(u32, u32)> = (0..outline.len())
@@ -824,7 +862,7 @@ fn split_piece(w: &mut Work, piece: &Piece, index: u32, outline: &[u32], sp: &mu
     for v in 0..m {
         let s = &mut fan[sp.start[v] as usize..sp.start[v + 1] as usize];
         if s.len() > 2 {
-            s.sort_unstable_by(|&a, &b| angle(a).total_cmp(&angle(b)));
+            sort_by(s, |&a, &b| angle(a) < angle(b));
         }
         // Arriving along the twin of s[i], leave by the edge clockwise of it.
         for i in 0..s.len() {
@@ -895,7 +933,7 @@ fn split_piece(w: &mut Work, piece: &Piece, index: u32, outline: &[u32], sp: &mu
         }
         owner.push((best.1, hi));
     }
-    owner.sort_unstable();
+    sort_by(&mut owner, |a, b| a < b);
     // Regions with islands get their loops stored next to each other.
     let mut i = 0;
     while i < owner.len() {
@@ -929,7 +967,7 @@ fn in_ring(ring: &[u32], at: impl Fn(u32) -> (f64, f64), q: (f64, f64)) -> bool 
 }
 
 /// Whether `q`, which is not on the surface, lies inside mesh `m`.
-fn inside_mesh(p: &[V3], idx: &[u32], off: &[u32], boxes: &[[f32; 6]], q: V3, first_axis: usize) -> bool {
+fn inside_mesh(p: &[V3], idx: &[u32], off: &[u32], boxes: &[[f32; 6]], tree: Option<&Tree>, q: V3, first_axis: usize) -> bool {
     let qf = [q.x, q.y, q.z];
     for k in 0..3 {
         let axis = (first_axis + k) % 3;
@@ -937,10 +975,7 @@ fn inside_mesh(p: &[V3], idx: &[u32], off: &[u32], boxes: &[[f32; 6]], q: V3, fi
         let (qu, qv, qa) = (qf[u] as f32, qf[v] as f32, qf[axis] as f32);
         let mut inside = false;
         let mut sure = true;
-        for (i, b) in boxes.iter().enumerate() {
-            if !((b[u] <= qu) & (b[u + 3] >= qu) & (b[v] <= qv) & (b[v + 3] >= qv) & (b[axis + 3] >= qa)) {
-                continue;
-            }
+        let mut hit = |i: usize| {
             let ring = &idx[off[i] as usize..off[i + 1] as usize];
             let o = p[ring[0] as usize];
             // Bent faces are tested as the triangles that make them up.
@@ -960,6 +995,19 @@ fn inside_mesh(p: &[V3], idx: &[u32], off: &[u32], boxes: &[[f32; 6]], q: V3, fi
                 let depth = o.get(axis) - ((qf[u] - o.get(u)) * n.get(u) + (qf[v] - o.get(v)) * n.get(v)) / na;
                 if depth > qf[axis] {
                     inside = !inside;
+                }
+            }
+        };
+        match tree {
+            Some(t) => {
+                let mut ray = [0.0f32; 6];
+                (ray[u], ray[u + 3], ray[v], ray[v + 3]) = (qu, qu, qv, qv);
+                (ray[axis], ray[axis + 3]) = (qa, f32::INFINITY);
+                t.query(boxes, &ray, |i| hit(i as usize));
+            }
+            None => for (i, b) in boxes.iter().enumerate() {
+                if (b[u] <= qu) & (b[u + 3] >= qu) & (b[v] <= qv) & (b[v + 3] >= qv) & (b[axis + 3] >= qa) {
+                    hit(i);
                 }
             }
         }
@@ -1031,11 +1079,16 @@ impl Solid {
 
     /// Apply one boolean in place. On error the solid is unchanged.
     pub fn apply(&mut self, tool: &Mesh, mode: BoolMode) -> Result<()> {
+        self.apply_parts(tool, &[], mode)
+    }
+
+    /// The same for a tool made of separate bodies whose boxes are known.
+    pub fn apply_parts(&mut self, tool: &Mesh, parts: &[Aabb], mode: BoolMode) -> Result<()> {
         // Most inputs pass with the first tolerance. Near misses at that scale
         // are settled by a slightly wider or tighter one.
         let mut first = None;
         for scale in [1.0, 40.0, 0.04, 400.0] {
-            match self.attempt(tool, mode, scale) {
+            match self.attempt(tool, parts, mode, scale) {
                 Ok(()) => return Ok(()),
                 Err(e) if e == EMPTY => return Err(e),
                 Err(e) => first = first.or(Some(e)),
@@ -1061,10 +1114,10 @@ impl Solid {
                 None => batches.push((c, vec![b])),
             }
         }
-        batches.iter().try_for_each(|(all, _)| self.apply(all, BoolMode::Cut))
+        batches.iter().try_for_each(|(all, boxes)| self.apply_parts(all, boxes, BoolMode::Cut))
     }
 
-    fn attempt(&mut self, tool: &Mesh, mode: BoolMode, scale: f64) -> Result<()> {
+    fn attempt(&mut self, tool: &Mesh, parts: &[Aabb], mode: BoolMode, scale: f64) -> Result<()> {
         let a = &self.mesh;
         let tool_boxes = face_boxes(tool);
         let (bba, bbb) = (union_box(&self.boxes), union_box(&tool_boxes));
@@ -1075,12 +1128,23 @@ impl Solid {
             [b[0] - t, b[1] - t, b[2] - t, b[3] + t, b[4] + t, b[5] + t]
         };
         let (bba, bbb) = (grow(bba), grow(bbb));
-        let near_a: Vec<u32> = (0..self.boxes.len() as u32).filter(|&i| meet(&self.boxes[i as usize], &bbb)).collect();
+        let mut near_a: Vec<u32> = (0..self.boxes.len() as u32).filter(|&i| meet(&self.boxes[i as usize], &bbb)).collect();
+        if parts.len() > 1 && mode != BoolMode::Intersect {
+            // Leave out what lies between the bodies of the tool.
+            let boxes: Vec<_> = parts.iter().map(|b| box32(b, tol * 8.0)).collect();
+            let tree = Tree::new(&boxes);
+            near_a.retain(|&i| {
+                let mut any = false;
+                tree.query(&boxes, &self.boxes[i as usize], |_| any = true);
+                any
+            });
+        }
         let near_b: Vec<u32> = (0..tool_boxes.len() as u32).filter(|&i| meet(&tool_boxes[i as usize], &bba)).collect();
         let base = a.p.len() as u32;
         let mut w = Work {
             tol,
             p: Vec::new(),
+            marks: Vec::new(),
             weld: Weld::new(near_a.len() * 2 + near_b.len() * 2, tol * 4.0),
             on_edge: Map::new(64),
             edge_pts: Vec::new(),
@@ -1093,6 +1157,7 @@ impl Solid {
         };
         // Borrow the big vertex list instead of copying it.
         w.p = core::mem::take(&mut self.mesh.p);
+        w.marks = vec![0; w.p.len() + tool.p.len()];
         let faces = self.mesh.face_count();
         let out = self.run(tool, &tool_boxes, mode, &near_a, &near_b, &mut w);
         self.mesh.p = w.p;
@@ -1118,16 +1183,17 @@ impl Solid {
     fn run(&mut self, tool: &Mesh, tool_boxes: &[[f32; 6]], mode: BoolMode, near_a: &[u32], near_b: &[u32], w: &mut Work) -> Result<Option<Faces>> {
         let base = w.p.len();
         // Corners near the cut can merge with each other's.
-        let mut known = Map::new(near_a.len() * 2);
         let mut copies: Vec<(u32, u32)> = Vec::new();
         for &i in near_a {
             for &v in self.mesh.face(i as usize) {
-                let s = known.slot(v as u64);
-                if *s == NONE {
-                    *s = 0;
+                if w.marks[v as usize] & SEEN == 0 {
+                    w.marks[v as usize] |= SEEN;
                     let q = w.p[v as usize];
                     match w.weld.find(&w.p, q) {
-                        Some(k) if w.p[k as usize] == q => copies.push((v, k)),
+                        Some(k) if w.p[k as usize] == q => {
+                            w.marks[k as usize] |= SEAM;
+                            copies.push((v, k));
+                        }
                         _ => w.weld.insert(q, v),
                     }
                 }
@@ -1136,7 +1202,7 @@ impl Solid {
         if !copies.is_empty() {
             // Bodies that touch came with their own copies of the shared
             // corners. Here a place must have one name; `finish` parts them.
-            copies.sort_unstable();
+            sort_by(&mut copies, |a, b| a < b);
             for v in &mut self.mesh.face_idx {
                 if let Ok(k) = copies.binary_search_by_key(v, |c| c.0) {
                     *v = copies[k].1;
@@ -1149,7 +1215,10 @@ impl Solid {
             if map[v as usize] == NONE {
                 let q = tool.p[v as usize];
                 map[v as usize] = match w.weld.find(&w.p, q) {
-                    Some(k) => k,
+                    Some(k) => {
+                        w.mark(k, SEAM);
+                        k
+                    }
                     None => {
                         let k = w.p.len() as u32;
                         w.p.push(q);
@@ -1160,13 +1229,45 @@ impl Solid {
             }
             map[v as usize]
         };
-        let (mut sa, mut sb) = (Side::default(), Side::default());
-        let mut tris = core::mem::take(&mut w.tris);
-        for &i in near_a {
-            add_face(&mut sa, &w.p, a.face(i as usize), i, w.tol, &mut tris)?;
+        // Every pair of faces whose boxes meet. Faces that meet none stay whole.
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(near_a.len() + near_b.len());
+        if !near_a.is_empty() && !near_b.is_empty() {
+            let pad = (w.tol * 4.0) as f32;
+            let wide = |b: &[f32; 6]| [b[0] - pad, b[1] - pad, b[2] - pad, b[3] + pad, b[4] + pad, b[5] + pad];
+            let ba: Vec<_> = near_a.iter().map(|&i| wide(&self.boxes[i as usize])).collect();
+            let bb: Vec<_> = near_b.iter().map(|&i| wide(&tool_boxes[i as usize])).collect();
+            if ba.len() >= bb.len() {
+                let t = Tree::new(&ba);
+                for (j, q) in bb.iter().enumerate() {
+                    t.query(&ba, q, |i| pairs.push((i, j as u32)));
+                }
+            } else {
+                let t = Tree::new(&bb);
+                for (i, q) in ba.iter().enumerate() {
+                    t.query(&bb, q, |j| pairs.push((i as u32, j)));
+                }
+            }
         }
+        let (mut hit_a, mut hit_b) = (vec![false; near_a.len()], vec![false; near_b.len()]);
+        for &(i, j) in &pairs {
+            hit_a[i as usize] = true;
+            hit_b[j as usize] = true;
+        }
+        let (mut sa, mut sb) = (Side::default(), Side::default());
+        // Where the pieces of each face begin.
+        let (mut at_a, mut at_b) = (Vec::with_capacity(near_a.len() + 1), Vec::with_capacity(near_b.len() + 1));
+        let mut tris = core::mem::take(&mut w.tris);
+        for (&i, &hit) in near_a.iter().zip(&hit_a) {
+            at_a.push(sa.pieces.len());
+            if hit {
+                add_face(&mut sa, &w.p, a.face(i as usize), i, w.tol, &mut tris)?;
+            } else {
+                sa.idle(a.face(i as usize), i);
+            }
+        }
+        at_a.push(sa.pieces.len());
         let mut ring = Vec::new();
-        for &i in near_b {
+        for (&i, &hit) in near_b.iter().zip(&hit_b) {
             ring.clear();
             for &v in tool.face(i as usize) {
                 let k = add(w, &mut map, v);
@@ -1180,29 +1281,23 @@ impl Solid {
             if ring.len() < 3 {
                 return Err("a tool detail is too small for this model");
             }
-            add_face(&mut sb, &w.p, &ring, i, w.tol, &mut tris)?;
-        }
-        w.tris = tris;
-
-        // Every pair of faces whose boxes meet.
-        if !sa.pieces.is_empty() && !sb.pieces.is_empty() {
-            let ba: Vec<_> = sa.pieces.iter().map(|f| box32(&f.bb, w.tol * 2.0)).collect();
-            let bb: Vec<_> = sb.pieces.iter().map(|f| box32(&f.bb, w.tol * 2.0)).collect();
-            let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(ba.len() + bb.len());
-            if ba.len() >= bb.len() {
-                let t = Tree::new(&ba);
-                for (j, q) in bb.iter().enumerate() {
-                    t.query(&ba, q, |i| pairs.push((i, j as u32)));
-                }
+            at_b.push(sb.pieces.len());
+            if hit {
+                add_face(&mut sb, &w.p, &ring, i, w.tol, &mut tris)?;
             } else {
-                let t = Tree::new(&bb);
-                for (i, q) in ba.iter().enumerate() {
-                    t.query(&bb, q, |j| pairs.push((i as u32, j)));
-                }
+                sb.idle(&ring, i);
             }
-            let (mut da, mut db) = (Vec::new(), Vec::new());
-            for (i, j) in pairs {
-                w.intersect(&mut sa, i as usize, &mut sb, j as usize, &mut da, &mut db);
+        }
+        at_b.push(sb.pieces.len());
+        w.tris = tris;
+        let (mut da, mut db) = (Vec::new(), Vec::new());
+        for (i, j) in pairs {
+            for i in at_a[i as usize]..at_a[i as usize + 1] {
+                for j in at_b[j as usize]..at_b[j as usize + 1] {
+                    if sa.pieces[i].bb.overlaps(sb.pieces[j].bb, w.tol * 4.0) {
+                        w.intersect(&mut sa, i, &mut sb, j, &mut da, &mut db);
+                    }
+                }
             }
         }
 
@@ -1246,6 +1341,7 @@ impl Solid {
         let mut gone = vec![false; if keep_a.list.iter().zip(&place_a).all(|(r, &p)| r.whole && want_a(p)) { 0 } else { self.boxes.len() }];
         let mut fresh = |w: &mut Work, r: &Region, all: &Regions, n: V3, flip: bool| -> Result<()> {
             let ring = all.ring(r.first);
+            let n = if n == V3::ZERO { newell(&w.p, ring).normalize_or_zero() } else { n };
             let f = flat(n);
             let simple = r.count == 1 && (ring.len() < 5 || {
                 // Straight corners and dents are fine, a corner used twice is not.
@@ -1257,7 +1353,7 @@ impl Solid {
                 if flip { idx.extend(ring.iter().rev()) } else { idx.extend_from_slice(ring) }
                 off.push(idx.len() as u32);
             };
-            if simple && (ring.len() == 3 || is_convex(&w.p, ring, n)) {
+            if simple && (ring.len() == 3 || r.whole && ring.len() == 4 || is_convex(&w.p, ring, n)) {
                 put(ring);
                 return Ok(());
             }
@@ -1316,6 +1412,7 @@ impl Solid {
         }
         // Keep only the new corners in use.
         let mut slot = vec![NONE; w.p.len() - base];
+        w.marks.resize(w.p.len(), 0);
         let mut n = base;
         for v in &mut idx {
             if *v as usize >= base {
@@ -1329,6 +1426,7 @@ impl Solid {
             if *s != NONE {
                 *s = n as u32;
                 w.p[n] = w.p[base + i];
+                w.marks[n] = w.marks[base + i];
                 n += 1;
             }
         }
@@ -1337,7 +1435,7 @@ impl Solid {
                 *v = slot[*v as usize - base];
             }
         }
-        let touching = self.seal(&gone, both, near_a, &idx, &off)?;
+        let touching = self.seal(w, &gone, both, near_a, &idx, &off)?;
         w.p.truncate(n);
         let undo = touching.then(|| (self.mesh.face_idx.clone(), self.mesh.face_off.clone(), self.boxes.clone()));
 
@@ -1417,7 +1515,7 @@ impl Solid {
                 let f = &side.pieces[k];
                 f.cuts == NONE && (single || f.flush == NONE) && {
                     let r = side.ring(k);
-                    (0..r.len()).all(|q| w.on_edge.get(ekey(r[q], r[(q + 1) % r.len()])).is_none())
+                    (0..r.len()).all(|q| w.first_on(r[q], r[if q + 1 == r.len() { 0 } else { q + 1 }]) == NONE)
                 }
             });
             if quiet {
@@ -1458,59 +1556,79 @@ impl Solid {
             }
             x
         }
-        // Regions joined by an edge off the seam are on the same side. An edge
-        // with no partner leads to a face far away, which is outside.
-        let mut seen = Map::new(regs.pool.len());
-        let mut joins: Vec<(u32, u32)> = Vec::with_capacity(regs.pool.len() / 2);
+        // A corner off the seam has all its faces on the same side. Between two
+        // corners on the seam an edge off it says the same. Both faces at an edge
+        // add up to nothing, so a patch with something left goes on to a face
+        // far away, which is outside.
+        let mut open = vec![0u64; n];
+        let mut home = vec![NONE; w.p.len()];
+        let mut seen = Map::new(64);
+        let mut joins: Vec<(u32, u32)> = Vec::new();
         for (i, r) in regs.list.iter().enumerate() {
             for l in r.first..r.first + r.count {
                 let ring = regs.ring(l);
                 for q in 0..ring.len() {
-                    let key = ekey(ring[q], ring[if q + 1 == ring.len() { 0 } else { q + 1 }]);
-                    if w.seam.len > 0 && w.seam.get(key).is_some() {
+                    let (a, b) = (ring[q], ring[if q + 1 == ring.len() { 0 } else { q + 1 }]);
+                    let both = w.marked(a, b, SEAM);
+                    if both && w.seam.get(ekey(a, b)).is_some() {
                         continue;
                     }
-                    let s = seen.slot(key);
-                    if *s == NONE {
-                        *s = i as u32;
-                    } else if (*s as usize) < n {
-                        joins.push((*s, i as u32));
-                        *s = (n + joins.len() - 1) as u32;
-                    } else {
-                        // Bodies touch here, so the edge joins nothing.
-                        joins[*s as usize - n].0 = NONE;
+                    let h = crate::math::scramble(ekey(a, b));
+                    open[i] = if a < b { open[i].wrapping_add(h) } else { open[i].wrapping_sub(h) };
+                    if both {
+                        let s = seen.slot(ekey(a, b));
+                        if *s == NONE {
+                            *s = i as u32;
+                        } else if (*s as usize) < n {
+                            joins.push((*s, i as u32));
+                            *s = (n + joins.len() - 1) as u32;
+                        } else {
+                            // Bodies touch here, so the edge joins nothing.
+                            joins[*s as usize - n].0 = NONE;
+                        }
+                    } else if !w.marked(a, a, SEAM) {
+                        let s = &mut home[a as usize];
+                        if *s == NONE {
+                            *s = i as u32;
+                        } else if *s != i as u32 {
+                            joins.push((*s, i as u32));
+                        }
                     }
                 }
             }
         }
-        for &(x, y) in &joins {
-            if x != NONE {
-                let (x, y) = (root(&mut parent, x), root(&mut parent, y));
-                parent[x.max(y) as usize] = x.min(y);
-            }
+        for &(x, y) in joins.iter().filter(|j| j.0 != NONE) {
+            let (x, y) = (root(&mut parent, x), root(&mut parent, y));
+            parent[x.max(y) as usize] = x.min(y);
         }
-        let mut away = vec![false; n];
-        for s in &seen.slots {
-            if s.0 != u64::MAX && (s.1 as usize) < n {
-                away[root(&mut parent, s.1) as usize] = true;
+        for i in 0..n {
+            let g = root(&mut parent, i as u32) as usize;
+            if g != i {
+                open[g] = open[g].wrapping_add(open[i]);
             }
         }
         // One sample per connected patch, from its largest simple region.
         let mut pick: Vec<(f64, u32)> = vec![(-1.0, NONE); n];
         for (i, r) in regs.list.iter().enumerate() {
             let g = root(&mut parent, i as u32) as usize;
-            if away[g] {
+            if open[g] != 0 {
                 continue;
             }
             let ring = regs.ring(r.first);
-            let mut area = newell(&w.p, ring).len();
-            if r.count > 1 || !(ring.len() == 3 || is_convex(&w.p, ring, side.pieces[r.piece as usize].n)) {
-                area *= 1e-6;
-            }
+            let normal = newell(&w.p, ring);
+            let mut area = normal.len();
             if area > pick[g].0 {
-                pick[g] = (area, i as u32);
+                if r.count > 1 || !(ring.len() == 3 || is_convex(&w.p, ring, normal * (1.0 / area))) {
+                    area *= 1e-6;
+                }
+                if area > pick[g].0 {
+                    pick[g] = (area, i as u32);
+                }
             }
         }
+        // A box tree pays off once there are many patches to place.
+        let many = pick.iter().filter(|p| p.1 != NONE).count() > 24;
+        let tree = many.then(|| Tree::new(boxes));
         let mut place = vec![Place::Out; n];
         for g in 0..n {
             let (_, i) = pick[g];
@@ -1519,7 +1637,8 @@ impl Solid {
             }
             let r = &regs.list[i as usize];
             let piece = &side.pieces[r.piece as usize];
-            let q = sample(w, regs, r, piece.n)?;
+            let n = if piece.n == V3::ZERO { newell(&w.p, regs.ring(r.first)).normalize() } else { piece.n };
+            let q = sample(w, regs, r, n)?;
             let mut found = None;
             let mut k = piece.flush;
             while k != NONE {
@@ -1540,7 +1659,7 @@ impl Solid {
             }
             place[g] = match found {
                 Some(p) => p,
-                None if inside_mesh(p, idx, off, boxes, q, piece.n.abs().max_axis()) => Place::In,
+                None if inside_mesh(p, idx, off, boxes, tree.as_ref(), q, n.abs().max_axis()) => Place::In,
                 None => Place::Out,
             };
         }
@@ -1554,49 +1673,48 @@ impl Solid {
     /// Check that the new faces close the hole left by the removed ones: over
     /// every edge, the new faces must run exactly as the removed ones did.
     /// Returns whether bodies now touch along an edge.
-    fn seal(&self, gone: &[bool], both: bool, near: &[u32], idx: &[u32], off: &[u32]) -> Result<bool> {
-        // Four counters per edge: new and removed, each way.
-        let mut uses = Map::new(idx.len());
-        let mut add = |ring: &[u32], old: u32| {
+    fn seal(&self, w: &Work, gone: &[bool], both: bool, near: &[u32], idx: &[u32], off: &[u32]) -> Result<bool> {
+        // Every edge has its own large number, added for one way and taken off
+        // for the other. Only a closed surface comes to nothing.
+        let mut sum = 0u64;
+        // Bodies can only touch along the seam. There, uses each way.
+        let mut uses = Map::new(64);
+        let mut add = |ring: &[u32], new: bool| {
             for i in 0..ring.len() {
                 let (a, b) = (ring[i], ring[if i + 1 == ring.len() { 0 } else { i + 1 }]);
-                let s = uses.slot(ekey(a, b));
-                if *s == NONE {
-                    *s = 0;
+                let h = crate::math::scramble(ekey(a, b));
+                sum = if (a < b) == new { sum.wrapping_add(h) } else { sum.wrapping_sub(h) };
+                if new && w.marked(a, b, SEAM) {
+                    let s = uses.slot(ekey(a, b));
+                    if *s == NONE {
+                        *s = 0;
+                    }
+                    *s += 1 << if a < b { 0 } else { 8 };
                 }
-                *s += 1 << (old + if a < b { 0 } else { 8 });
             }
         };
         for k in 0..off.len() - 1 {
-            add(&idx[off[k] as usize..off[k + 1] as usize], 0);
+            add(&idx[off[k] as usize..off[k + 1] as usize], true);
         }
         for &i in near {
             let out = gone.get(i as usize).copied().unwrap_or(false);
             // An intersection keeps only faces near the tool, so those that
             // stay have to close together with the new ones.
-            if both && !out {
-                add(self.mesh.face(i as usize), 0);
-            } else if !both && out {
-                add(self.mesh.face(i as usize), 16);
+            if both != out {
+                add(self.mesh.face(i as usize), both);
             }
         }
-        let mut touching = false;
+        if sum != 0 {
+            return Err("the boolean left an open edge");
+        }
+        let mut touching = uses.slots.iter().any(|s| s.0 != u64::MAX && { let c = s.1.to_le_bytes(); c[0] > 1 || c[1] > 1 });
         for &i in near {
             if !both && !gone.get(i as usize).copied().unwrap_or(false) {
                 let f = self.mesh.face(i as usize);
                 touching |= (0..f.len()).any(|k| {
-                    let u = uses.get(ekey(f[k], f[if k + 1 == f.len() { 0 } else { k + 1 }]));
-                    u.is_some_and(|c| c & 0xff > 0 && c & 0xff00 > 0 && c >> 16 == 0)
+                    let (a, b) = (f[k], f[if k + 1 == f.len() { 0 } else { k + 1 }]);
+                    w.marked(a, b, SEAM) && uses.get(ekey(a, b)).is_some_and(|c| c & 0xff > 0 && c & 0xff00 > 0)
                 });
-            }
-        }
-        for s in &uses.slots {
-            if s.0 != u64::MAX {
-                let c = s.1.to_le_bytes();
-                touching |= c[0] > 1 || c[1] > 1;
-                if c[0] as i8 - c[1] as i8 != c[2] as i8 - c[3] as i8 {
-                    return Err("the boolean left an open edge");
-                }
             }
         }
         Ok(touching)

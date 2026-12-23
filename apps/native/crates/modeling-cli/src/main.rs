@@ -23,6 +23,9 @@ unsafe extern "C" {
     fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
     fn close(fd: i32) -> i32;
     fn exit(code: i32) -> !;
+    fn fork() -> i32;
+    fn pipe(ends: *mut [i32; 2]) -> i32;
+    fn sysconf(name: i32) -> isize;
 }
 
 #[repr(C)]
@@ -47,6 +50,12 @@ const PROT_RW: i32 = 3;
 const MAP_PRIV_ANON: i32 = 0x1002;
 #[cfg(not(target_os = "macos"))]
 const MAP_PRIV_ANON: i32 = 0x0022;
+
+/// The name `sysconf` has for the number of processor cores.
+#[cfg(target_os = "macos")]
+const CORES: i32 = 58;
+#[cfg(not(target_os = "macos"))]
+const CORES: i32 = 84;
 
 const HEAP_CAP: usize = 256 * 1024 * 1024; // 256 MiB virtual reservation (0 physical RAM until touched)
 
@@ -461,20 +470,34 @@ struct Options<'a> {
     many: bool,
 }
 
-/// Print a message about one file to standard error.
-fn complain(o: &Options, path: &[u8], msg: &[u8]) -> bool {
-    note(o, path, b"error: ", msg)
+/// What building one file has to say, kept until it is that file's turn.
+#[derive(Default)]
+struct Said {
+    out: Vec<u8>,
+    err: Vec<u8>,
 }
 
-fn note(o: &Options, path: &[u8], kind: &[u8], msg: &[u8]) -> bool {
-    write_fd(2, kind);
-    if o.many {
-        write_fd(2, path);
-        write_fd(2, b":");
+impl Said {
+    /// Note a problem with a file. Returns `false`.
+    fn complain(&mut self, o: &Options, path: &[u8], msg: &[u8]) -> bool {
+        self.note(o, path, b"error: ", msg)
     }
-    write_fd(2, msg);
-    write_fd(2, b"\n");
-    false
+
+    fn note(&mut self, o: &Options, path: &[u8], kind: &[u8], msg: &[u8]) -> bool {
+        self.err.extend_from_slice(kind);
+        if o.many {
+            self.err.extend_from_slice(path);
+            self.err.push(b':');
+        }
+        self.err.extend_from_slice(msg);
+        self.err.push(b'\n');
+        false
+    }
+
+    fn print(&self) {
+        write_fd(2, &self.err);
+        write_fd(1, &self.out);
+    }
 }
 
 fn now() -> f64 {
@@ -495,13 +518,13 @@ fn target(out: &[u8], input: &[u8]) -> Vec<u8> {
     v
 }
 
-fn run(path: &[u8], o: &Options) -> bool {
+fn run(path: &[u8], o: &Options, said: &mut Said) -> bool {
     let start = now();
     let Some(bytes) = read_file(path) else {
-        return complain(o, path, b"failed to read input file");
+        return said.complain(o, path, b"failed to read input file");
     };
     let Ok(src) = core::str::from_utf8(&bytes) else {
-        return complain(o, path, b"input is not valid UTF-8");
+        return said.complain(o, path, b"input is not valid UTF-8");
     };
     let out = o.out.map(|out| target(out, path));
     let stl = out.as_ref().is_some_and(|p| p.ends_with(b".stl"));
@@ -509,7 +532,7 @@ fn run(path: &[u8], o: &Options) -> bool {
     let glb = (out.is_some() && !stl && !obj).then_some(o.compress);
     let (scene, chunks) = match dsl::build(src, o.strict, glb, stl || obj || o.png.is_some()) {
         Ok(v) => v,
-        Err(e) => return complain(o, path, e.describe(src).as_bytes()),
+        Err(e) => return said.complain(o, path, e.describe(src).as_bytes()),
     };
     if let Some(out) = &out {
         let ok = match &chunks {
@@ -518,18 +541,18 @@ fn run(path: &[u8], o: &Options) -> bool {
             None => write_file(out, &export::obj(&scene)),
         };
         if !ok {
-            return complain(o, path, b"failed to write the model");
+            return said.complain(o, path, b"failed to write the model");
         }
     }
     if let Some(png) = o.png {
         match scene.preview_png(o.view, o.size) {
             Ok(data) if write_file(png, &data) => {}
-            Ok(_) => return complain(o, path, b"failed to write PNG preview"),
-            Err(e) => return complain(o, path, e.as_bytes()),
+            Ok(_) => return said.complain(o, path, b"failed to write PNG preview"),
+            Err(e) => return said.complain(o, path, e.as_bytes()),
         }
     }
     for w in &scene.warnings {
-        note(o, path, b"warning: ", w.describe(src).as_bytes());
+        said.note(o, path, b"warning: ", w.describe(src).as_bytes());
     }
     let mut s = if o.json { scene.to_report_json() } else { scene.summary() };
     if !o.json {
@@ -542,11 +565,78 @@ fn run(path: &[u8], o: &Options) -> bool {
         s.push_str(&scene.part_lines());
     }
     if o.many {
-        write_fd(1, path);
-        write_fd(1, b": ");
+        said.out.extend_from_slice(path);
+        said.out.extend_from_slice(b": ");
     }
-    write_fd(1, s.as_bytes());
+    said.out.extend_from_slice(s.as_bytes());
     true
+}
+
+/// Read exactly as much as `buf` holds.
+fn read_exact(fd: i32, mut buf: &mut [u8]) -> bool {
+    while !buf.is_empty() {
+        let n = unsafe { read(fd, buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 {
+            return false;
+        }
+        buf = &mut buf[n as usize..];
+    }
+    true
+}
+
+/// Start a process that builds every `step`th file from `first` on. Returns the
+/// pipe with its reports, or `None` when the system has no process to spare.
+fn worker(inputs: &[&[u8]], o: &Options, first: usize, step: usize) -> Option<i32> {
+    let mut ends = [0i32; 2];
+    if unsafe { pipe(&mut ends) } != 0 {
+        return None;
+    }
+    let child = unsafe { fork() };
+    if child != 0 {
+        unsafe { close(ends[1]) };
+        if child < 0 {
+            unsafe { close(ends[0]) };
+            return None;
+        }
+        return Some(ends[0]);
+    }
+    for path in inputs.iter().skip(first).step_by(step) {
+        let mut said = Said::default();
+        let ok = run(path, o, &mut said);
+        let head = [ok as u32, said.out.len() as u32, said.err.len() as u32].map(u32::to_ne_bytes);
+        if !(write_fd(ends[1], head.as_flattened()) && write_fd(ends[1], &said.out) && write_fd(ends[1], &said.err)) {
+            break;
+        }
+    }
+    unsafe { exit(0) }
+}
+
+/// Build all files, several at a time, and report on them in order.
+fn run_all(inputs: &[&[u8]], o: &Options) -> bool {
+    let cores = unsafe { sysconf(CORES) }.clamp(1, 8) as usize;
+    let step = if inputs.contains(&&b"-"[..]) { 1 } else { cores.min(inputs.len() / 3).max(1) };
+    let mut pipes: Vec<Option<i32>> = Vec::new();
+    if step > 1 {
+        pipes.extend((0..step).map(|k| worker(inputs, o, k, step)));
+    }
+    let mut good = true;
+    for (i, path) in inputs.iter().enumerate() {
+        let mut said = Said::default();
+        good &= match pipes.get(i % step).copied().flatten() {
+            None => run(path, o, &mut said),
+            Some(fd) => {
+                let mut head = [[0u8; 4]; 3];
+                let mut whole = read_exact(fd, head.as_flattened_mut());
+                let [ok, out, err] = head.map(u32::from_ne_bytes);
+                said.out.resize(out as usize, 0);
+                said.err.resize(err as usize, 0);
+                whole = whole && read_exact(fd, &mut said.out) && read_exact(fd, &mut said.err);
+                if whole { ok != 0 } else { said.complain(o, path, b"internal error") }
+            }
+        };
+        said.print();
+    }
+    good
 }
 
 #[unsafe(no_mangle)]
@@ -621,9 +711,5 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         write_fd(2, b"error: several files need -o folder/ and take no --preview\n");
         return 1;
     }
-    let mut ok = true;
-    for path in inputs {
-        ok &= run(path, &o);
-    }
-    !ok as i32
+    !run_all(&inputs, &o) as i32
 }

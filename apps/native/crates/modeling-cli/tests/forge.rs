@@ -76,3 +76,23 @@ fn several_files_build_in_one_run() {
     assert!(err.contains("b.pmm:1:"), "{err}");
     assert_eq!(made, [true, false, true]);
 }
+
+#[test]
+fn many_files_come_out_in_order_and_whole() {
+    let dir = std::env::temp_dir().join(format!("pm-forge-many-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<_> = (0..20).map(|i| dir.join(format!("p{i:02}.pmm"))).collect();
+    for (i, f) in files.iter().enumerate() {
+        // One of them has a mistake.
+        std::fs::write(f, if i == 7 { "B(".into() } else { format!("B({})-C(.2,0)", i + 1) }).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_pm-forge")).arg("build").args(&files).arg("-o").arg(format!("{}/", dir.display())).output().unwrap();
+    assert!(!out.status.success());
+    let (said, wrong) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
+    let names: Vec<_> = said.lines().map(|l| l.split(": ").next().unwrap().to_string()).collect();
+    let good: Vec<_> = files.iter().enumerate().filter(|f| f.0 != 7).map(|f| f.1.display().to_string()).collect();
+    assert_eq!(names, good);
+    assert!(wrong.contains("p07.pmm"), "{wrong}");
+    assert_eq!((0..20).filter(|i| dir.join(format!("p{i:02}.glb")).exists()).count(), 19);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

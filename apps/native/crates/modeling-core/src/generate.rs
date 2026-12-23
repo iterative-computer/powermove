@@ -859,7 +859,7 @@ pub fn holes_apart(outer: &[(f64, f64)], holes: &[Profile]) -> bool {
     let all = ring_box(outer);
     let slack = 1e-9 * (all[2] - all[0]).max(all[3] - all[1]);
     let mut boxes: Vec<([f64; 4], usize)> = holes.iter().map(|h| ring_box(h)).zip(0..).collect();
-    boxes.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    crate::math::sort_by(&mut boxes, |a, b| a.0[0] < b.0[0]);
     let widest = boxes.iter().fold(0.0f64, |w, (b, _)| w.max(b[2] - b[0])) + slack;
     let near = |a: &[f64; 4], b: &[f64; 4]| a[1] <= b[3] + slack && b[1] <= a[3] + slack && a[0] <= b[2] + slack && b[0] <= a[2] + slack;
     for (k, (bb, i)) in boxes.iter().enumerate() {

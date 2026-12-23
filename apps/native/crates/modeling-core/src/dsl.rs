@@ -1547,7 +1547,7 @@ impl<'a> Eval<'a> {
         }
         let own = (0..3).filter(|&k| used >> k & 1 == 1 && is_symmetric(&shape.mesh, k)).fold(0u8, |m, k| m | 1 << k);
         let mut kinds: Vec<u8> = tfs.iter().map(|t| (t.1 ^ self.flip) & !own).collect();
-        kinds.sort_unstable();
+        crate::math::sort_by(&mut kinds, |a, b| a < b);
         kinds.dedup();
         let mut stored = Vec::with_capacity(kinds.len());
         for (i, &k) in kinds.iter().enumerate() {
@@ -2784,8 +2784,9 @@ fn apply_all(body: &mut Solid, tools: Vec<Mesh>, mode: BoolMode) -> Result<bool>
 const UNKNOWN_SHAPE: &str = "unknown shape (B RB C K S CAP T R L LO SW W P G TH, or a def)";
 const MISSED: &str = "this cut misses the body";
 
-/// A body and the cuts or joins still to be made to it. Tools of one kind that
-/// keep clear of each other wait here, so that one pass can apply them all.
+/// A body and the cuts or joins still to be made to it. Tools of one kind wait
+/// here. Their order makes no difference, so those that keep clear of each
+/// other are applied in one pass.
 struct Chain {
     body: Body,
     mode: BoolMode,
@@ -2818,35 +2819,52 @@ impl Chain {
     }
 
     fn add(&mut self, tool: Mesh, mode: BoolMode, from: usize) -> core::result::Result<(), (usize, &'static str)> {
-        let b = tool.bounds();
-        let gap = 1e-6 * b.extent().max_elem();
-        if mode != self.mode || self.tools.len() >= 1024 || self.boxes.iter().any(|o| o.overlaps(b, gap)) {
+        if mode != self.mode || self.tools.len() >= 1024 {
             self.flush()?;
             self.mode = mode;
         }
+        self.boxes.push(tool.bounds());
         self.tools.push((from, tool));
-        self.boxes.push(b);
         Ok(())
     }
 
     /// Apply what is waiting. An error names the place of the tool behind it.
     fn flush(&mut self) -> core::result::Result<(), (usize, &'static str)> {
-        let tools = core::mem::take(&mut self.tools);
-        let boxes = core::mem::take(&mut self.boxes);
+        let mut waiting: Vec<_> = core::mem::take(&mut self.tools).into_iter().zip(core::mem::take(&mut self.boxes)).collect();
+        let alone = waiting.len() == 1;
+        while !waiting.is_empty() {
+            let (mut tools, mut boxes) = (Vec::new(), Vec::<Aabb>::new());
+            let mut later = Vec::new();
+            for (t, b) in waiting {
+                let gap = 1e-6 * b.extent().max_elem();
+                if boxes.iter().any(|o| o.overlaps(b, gap)) {
+                    later.push((t, b));
+                } else {
+                    boxes.push(b);
+                    tools.push(t);
+                }
+            }
+            waiting = later;
+            self.pass(tools, boxes, alone)?;
+        }
+        Ok(())
+    }
+
+    /// Apply tools that keep clear of each other.
+    fn pass(&mut self, tools: Vec<(usize, Mesh)>, boxes: Vec<Aabb>, alone: bool) -> core::result::Result<(), (usize, &'static str)> {
         let mode = self.mode;
-        if let [(from, tool)] = &tools[..] {
+        if alone {
+            let (from, tool) = &tools[0];
             self.solid().apply(tool, mode).map_err(|e| (*from, e))?;
             if self.solid().missed {
                 self.missed.push(*from);
             }
             return Ok(());
         }
+        // Among several cuts, one may find its place already cut away.
         if mode == BoolMode::Cut {
             let body = self.body.bounds();
             self.missed.extend(tools.iter().zip(&boxes).filter(|(_, b)| !b.overlaps(body, 0.0)).map(|(t, _)| t.0));
-        }
-        if tools.is_empty() {
-            return Ok(());
         }
         let mut all = Mesh::with_capacity(
             tools.iter().map(|t| t.1.p.len()).sum(),
@@ -2857,7 +2875,7 @@ impl Chain {
         for t in &tools {
             all.append(&t.1);
         }
-        if self.solid().apply(&all, mode).is_ok() {
+        if self.solid().apply_parts(&all, &boxes, mode).is_ok() {
             return Ok(());
         }
         tools.iter().try_for_each(|(from, tool)| self.solid().apply(tool, mode).map_err(|e| (*from, e)))

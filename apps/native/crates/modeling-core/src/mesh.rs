@@ -343,12 +343,7 @@ impl Mesh {
                     return Err("degenerate zero-length edge");
                 }
                 let (lo, hi, fwd) = if a < b { (a, b, true) } else { (b, a, false) };
-                let mut h = ((lo as u64) << 32) | (hi as u64);
-                h ^= h >> 30;
-                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                h ^= h >> 27;
-                h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-                h ^= h >> 31;
+                let h = crate::math::scramble(((lo as u64) << 32) | (hi as u64));
                 xor_acc ^= h;
                 if fwd {
                     sum_acc = sum_acc.wrapping_add(h);
@@ -461,7 +456,7 @@ impl Mesh {
             let into = n.cross(if back { -d } else { d });
             around.push((crate::math::fatan2(into.dot(v), into.dot(u)), c, back));
         }
-        around.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        crate::math::sort_by(&mut around, |a, b| a.0 < b.0);
         let k = around.len();
         for i in 0..k {
             let (x, y) = (around[i], around[(i + 1) % k]);
@@ -535,7 +530,7 @@ impl Mesh {
             known.push(key);
         }
         if !extra.is_empty() {
-            extra.sort_unstable();
+            crate::math::sort_by(&mut extra, |a, b| a < b);
             let old = core::mem::take(&mut self.face_idx);
             let (mut e, mut f) = (0, 1);
             for (c, v) in old.into_iter().enumerate() {

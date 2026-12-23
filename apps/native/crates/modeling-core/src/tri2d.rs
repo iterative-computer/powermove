@@ -120,7 +120,7 @@ fn bridge(r: &mut Ring, loops: &[u32]) -> Result<()> {
         order.push((r.p[best].0, best as u32, at as u32));
         at += len as usize;
     }
-    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    crate::math::sort_by(&mut order, |a, b| a.0 > b.0 || a.0 == b.0 && a.1 < b.1);
     for (_, m, start) in order {
         let m = m as usize;
         let q = r.p[m];

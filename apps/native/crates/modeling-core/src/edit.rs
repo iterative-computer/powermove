@@ -190,7 +190,9 @@ fn shell_by_slabs(m: &Mesh, t: f64, vary: f64, open_top: bool) -> Result<Mesh> {
         cutters.push(w.mesh);
     }
     // Large slabs first: they leave less for the small ones to meet.
-    cutters.sort_by_cached_key(|c| core::cmp::Reverse((c.signed_volume() / (t * t * t) * 1e3) as u64));
+    let mut sized: Vec<(_, Mesh)> = cutters.into_iter().enumerate().map(|(i, c)| (((c.signed_volume() / (t * t * t) * 1e3) as u64, core::cmp::Reverse(i)), c)).collect();
+    crate::math::sort_by(&mut sized, |a, b| a.0 > b.0);
+    let cutters = sized.into_iter().map(|c| c.1).collect();
     let mut inside = crate::csg::Solid::new(m.clone());
     inside.cut_all(cutters).map_err(|e| if e == crate::csg::EMPTY { NO_ROOM } else { e })?;
     let inside = inside.finish()?;
@@ -311,7 +313,7 @@ fn outlines(m: &Mesh, region: &[u32]) -> Vec<(u32, Vec<u32>, Vec<u32>)> {
             steps.push((key(f[k], f[(k + 1) % f.len()]), fi as u32, k as u32));
         }
     }
-    steps.sort_unstable();
+    crate::math::sort_by(&mut steps, |a, b| a < b);
     // The same edge seen from the other face of this side, if there is one.
     let across = |i: usize| {
         let (k, f, _) = steps[i];
@@ -346,7 +348,7 @@ fn outlines(m: &Mesh, region: &[u32]) -> Vec<(u32, Vec<u32>, Vec<u32>)> {
         loops.push((id, area, ring));
     }
     // The outer loop is the largest and the only one to run forwards.
-    loops.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    crate::math::sort_by(&mut loops, |a, b| a.0 < b.0 || a.0 == b.0 && a.1 > b.1);
     let mut out: Vec<(u32, Vec<u32>, Vec<u32>)> = Vec::new();
     for (id, _, ring) in loops {
         if out.last().is_none_or(|o| o.0 != id) {

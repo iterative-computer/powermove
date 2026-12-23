@@ -450,11 +450,19 @@ impl Aabb {
     }
 }
 
-/// Compact O(n log n) in-place heapsort (zero alloc, avoids ~17 KB of stdlib sort monomorphizations).
+/// Sorts in place with little code: by insertion when short, else as a heap.
+/// Each use of the standard sort for another type adds about 8 KB.
 #[inline(never)]
 pub(crate) fn sort_by<T, F: FnMut(&T, &T) -> bool>(a: &mut [T], mut lt: F) {
     let n = a.len();
-    if n < 2 {
+    if n <= 20 {
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && lt(&a[j], &a[j - 1]) {
+                a.swap(j, j - 1);
+                j -= 1;
+            }
+        }
         return;
     }
     let mut sift = |a: &mut [T], mut root: usize, end: usize| loop {
@@ -479,4 +487,14 @@ pub(crate) fn sort_by<T, F: FnMut(&T, &T) -> bool>(a: &mut [T], mut lt: F) {
         a.swap(0, end);
         sift(a, 0, end);
     }
+}
+
+/// A number that looks random but depends only on `h`.
+#[inline(always)]
+pub fn scramble(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
