@@ -20,9 +20,29 @@ function utf8Number(n: number): number[] {
   return [0xf0 | (n >> 18), 0x80 | ((n >> 12) & 0x3f), 0x80 | ((n >> 6) & 0x3f), 0x80 | (n & 0x3f)];
 }
 
-/** `seconds` of 16-bit audio at `rate` with `channels` channels (only mono gets frames; others are header only).
-    `declare` overrides STREAMINFO's sample count (a file that lies about its length). */
-export function flac(seconds: number, options: { rate?: number; channels?: number; declare?: number } = {}): Uint8Array {
+/** A frame header: fixed blocksize, its size in 16 bits (block size code 7), the rate its code names (STREAMINFO's
+    16 kHz, code 0, by default), mono, 16-bit, then the CRC-8. */
+function frameHeader(number: number, samples: number, rateCode = 0): number[] {
+  const header = [0xff, 0xf8, 0x70 | rateCode, 0x08, ...utf8Number(number), (samples - 1) >> 8, (samples - 1) & 0xff];
+  return [...header, crc8(header)];
+}
+
+export interface FlacOptions {
+  rate?: number;
+  channels?: number;
+  /** STREAMINFO's sample count, when it is not the audio's own (a file that misstates its length). */
+  declare?: number;
+  /** The number each frame's header carries (its place in the stream, by default). */
+  number?: (frame: number) => number;
+  /** `decoys[i]`: the first bytes of frame i's audio read as a frame header of that many samples. */
+  decoys?: number[];
+  /** The rate codes the frames' headers and the decoys' name: 4 is 8 kHz, 5 is 16 kHz, 8 is 32 kHz. */
+  rateCode?: number;
+  decoyRateCode?: number;
+}
+
+/** `seconds` of 16-bit audio at `rate` with `channels` channels (only mono gets frames; others are header only). */
+export function flac(seconds: number, options: FlacOptions = {}): Uint8Array {
   const rate = options.rate ?? 16_000, channels = options.channels ?? 1;
   const total = Math.round(seconds * rate);
   const declared = options.declare ?? total;
@@ -37,11 +57,12 @@ export function flac(seconds: number, options: { rate?: number; channels?: numbe
   if (channels !== 1 || rate !== 16_000) return new Uint8Array(out);
   for (let frame = 0, first = 0; first < total; frame++, first += BLOCK) {
     const samples = Math.min(BLOCK, total - first);
-    // Sync, fixed blocksize; block size code 7 (16-bit size follows), 16 kHz from STREAMINFO (code 0); mono, 16-bit.
-    const header = [0xff, 0xf8, 0x70, 0x08, ...utf8Number(frame), (samples - 1) >> 8, (samples - 1) & 0xff];
-    header.push(crc8(header));
-    const body = [...header, 0x02]; // subframe: VERBATIM, no wasted bits
-    for (let i = 0; i < samples; i++) { const v = Math.round(Math.sin((first + i) / 20) * 800) & 0xffff; body.push(v >> 8, v & 0xff); }
+    const body = [...frameHeader(options.number ? options.number(frame) : frame, samples, options.rateCode), 0x02]; // subframe: VERBATIM, no wasted bits
+    const audio: number[] = [];
+    for (let i = 0; i < samples; i++) { const v = Math.round(Math.sin((first + i) / 20) * 800) & 0xffff; audio.push(v >> 8, v & 0xff); }
+    const decoy = options.decoys?.[frame];
+    if (decoy) audio.splice(0, 8, ...frameHeader(0, decoy, options.decoyRateCode));
+    body.push(...audio);
     const crc = crc16(body);
     out.push(...body, crc >> 8, crc & 0xff);
   }

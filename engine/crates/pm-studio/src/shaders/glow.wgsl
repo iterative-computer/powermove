@@ -695,7 +695,14 @@ fn glow_surface(r: GlowReceiver, m: Material, w: Lobes, dir: vec3f) -> Reflectio
 // the tree cannot see which way a lamp faces. Worth its cost only with several
 // lamps about (see Glow::crowded), where much of what it draws is turned away.
 const GLOW_TRIES: u32 = 4u;
-struct GlowChoice { light: vec3f, dir: vec3f, dist: f32 }
+struct GlowChoice { light: vec3f, dir: vec3f, dist: f32, odds: f32 }
+// What this draw would add to the picture's noise if only a bounce could find
+// the light: the second moment of light / bounce pdf. `per` is how much solid
+// angle the draw stands for.
+fn glow_chance(light: vec3f, bounce: f32, per: f32) -> f32 {
+  let l = dot(light, vec3f(.2126, .7152, .0722));
+  return l * l * per / max(bounce, 1e-6);
+}
 fn glow_choose(r: GlowReceiver, m: Material, w: Lobes, u: vec2f) -> GlowChoice {
   var best: GlowPoint;
   var total = 0.;
@@ -712,7 +719,8 @@ fn glow_choose(r: GlowReceiver, m: Material, w: Lobes, u: vec2f) -> GlowChoice {
   var contrib = rp.total * best.light * (best.pdf / (best.pdf * best.pdf + rp.pdf * rp.pdf));
   contrib *= total / (best.guess * f32(GLOW_TRIES));
   if (all(contrib <= vec3f(0.))) { return GlowChoice(); }
-  return GlowChoice(contrib, best.dir, best.dist);
+  let per = total / (best.guess * f32(GLOW_TRIES) * best.pdf);
+  return GlowChoice(contrib, best.dir, best.dist, glow_chance(rp.total * best.light, rp.pdf, per));
 }
 
 // One place on one glowing mesh, weighted against the bounce that might find
@@ -758,13 +766,14 @@ fn glow_single(r: GlowReceiver, m: Material, w: Lobes) -> GlowChoice {
   }
   let contrib = f * emit * (mis / p_glow);
   if (all(contrib <= vec3f(0.))) { return GlowChoice(); }
-  return GlowChoice(contrib, dir, dist);
+  return GlowChoice(contrib, dir, dist, glow_chance(f * emit, rp.pdf, 1. / p_glow));
 }
 
 // Inline emissive-mesh NEE + exact MIS for Adaptive (mode 0) and Native (mode 3).
 // Reuses the 2-level emissive-triangle BVH (`glow` buffer) at every bounce,
 // including open-aperture depth of field, with zero tile-memory overhead.
 fn glow_inline_from(r: GlowReceiver, m: Material, w: Lobes) -> vec3f {
+  glow_odds = 0.;
   if (bitcast<u32>(glow[0].y) == 0u) { return vec3f(0.); }
   let p = r.p;
   var at: GlowChoice;
@@ -782,9 +791,13 @@ fn glow_inline_from(r: GlowReceiver, m: Material, w: Lobes) -> vec3f {
   if (shadows_on() && (u32(m.policy.y) & 2u) != 0u) {
     let end = at.dist + 2. * ray_epsilon() - 4. * coverage_minimum(p, at.dist);
     if (end > ray_epsilon()) {
-      return at.light * transmittance(p, at.dir, end);
+      let through = transmittance(p, at.dir, end);
+      let l = dot(through, vec3f(.2126, .7152, .0722));
+      glow_odds = at.odds * l * l;
+      return at.light * through;
     }
   }
+  glow_odds = at.odds;
   return at.light;
 }
 

@@ -1,5 +1,5 @@
 #![cfg(target_os = "macos")]
-//! Shell 2 renderer captures: drag-to-dock preview, the docked result and the
+//! Shell 2 renderer captures: a drag to a dock, the docked result and the
 //! mockup tab strip, on the real GPUI tree + P-HEADLESS Metal renderer.
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use pm_design::{Accessibility, Scheme, Tokens};
@@ -10,7 +10,6 @@ use std::sync::Arc;
 fn drag_to_dock_preview_and_result_render() {
     objc2::rc::autoreleasepool(|_| {
         let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
-        let c = tokens.colors.clone();
         let m = tokens.metrics;
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(
@@ -38,9 +37,9 @@ fn drag_to_dock_preview_and_result_render() {
         std::fs::create_dir_all(dir).unwrap();
         let before = cx.capture_screenshot(window.into()).unwrap();
         before.save(dir.join("headless-1-default.png")).unwrap();
-        let scale = before.width() / m.window_width as u32;
-        let rgb = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
 
+        // The drag runs on this clock, not on how long the machine takes.
+        pm_shell::drag::set_frame_time(Some(std::time::Instant::now()));
         // Drag Effects to the window's bottom edge, over the timeline.
         let (x, y) = (700., m.window_height - m.status - m.dock_gap - 2.);
         window
@@ -50,7 +49,7 @@ fn drag_to_dock_preview_and_result_render() {
             })
             .unwrap();
         cx.run_until_parked();
-        // The preview springs into place: read it once it has come to rest.
+        // Anything a drag sets off has come to rest by then.
         for _ in 0..60 {
             pm_shell::drag::advance_frame_time(1. / 60.);
             cx.advance_clock(std::time::Duration::from_secs_f64(1. / 60.));
@@ -62,12 +61,18 @@ fn drag_to_dock_preview_and_result_render() {
         dragging
             .save(dir.join("headless-2-drag-preview.png"))
             .unwrap();
-        // The preview tints the bottom dock with the accent; the timeline body was solid panel.
-        let probe = dragging
-            .get_pixel(400 * scale, (m.window_height as u32 - 120) * scale)
-            .0;
-        assert_ne!(&probe[..3], &rgb(c.panel), "preview must tint the target");
-        assert!(probe[0] > probe[2], "accent (orange) tint, got {probe:?}");
+        // Where it would land shows on the drag's own window (docking_feel.rs
+        // checks the place); the timeline under it stands still.
+        // Only the label in the hand, with its shadow, is drawn around the
+        // pointer: a headless window has no second one to carry the panel.
+        let scale = before.width() as f32 / m.window_width;
+        let moved = before.enumerate_pixels().find(|(px, py, was)| {
+            let (dx, dy) = (*px as f32 / scale - x, *py as f32 / scale - y);
+            *py >= before.height() * 6 / 10
+                && !(dx.abs() < 150. && dy.abs() < 100.)
+                && *was != dragging.get_pixel(*px, *py)
+        });
+        assert!(moved.is_none(), "a drag moved the panel under it: {moved:?}");
 
         let applied = window
             .update(&mut cx, |v, _, cx| {

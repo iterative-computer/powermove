@@ -83,6 +83,7 @@ fn request() -> SceneRequest {
         ticks: 0,
         width: 64,
         height: 48,
+        still: None,
     }
 }
 fn pixels(
@@ -1067,6 +1068,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
         ticks: 0,
         width: 1920,
         height: 1080,
+        still: None,
     };
     let tier = Tier::Final {
         samples: 128,
@@ -1459,6 +1461,11 @@ fn playback_holds_a_finished_still_of_a_glass_scene() {
     let mut service = StudioService::default();
     let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Guided };
     let paused = service.render(&source, request(), still).unwrap();
+    // Only a viewer at rest may trade the scene's own denoiser for a lighter one.
+    let export = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
+    let mut other = StudioService::default();
+    let exported = other.render(&source, request(), export).unwrap();
+    assert!(pixels(&other, &exported) == pixels(&service, &paused), "a caller's default weakened an export");
     let next = SceneRequest { ticks: FRAME_30, ..request() };
     let playing = service.render(&source, next, Tier::QualityPlayback).unwrap();
     assert!(playing.timings.reused_history, "an unchanged scene must keep the finished still");
@@ -1577,20 +1584,6 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
         height: h as u32,
         ..request()
     };
-    let mut service = StudioService::default();
-    let ref_frame = service
-        .render(
-            &cross,
-            req.clone(),
-            Tier::Final {
-                samples: 16,
-                salt: 1,
-                denoise: Denoise::None,
-            },
-        )
-        .unwrap();
-    let ref_px = pixels(&service, &ref_frame).remove(0);
-
     let luma = |img: &[u8], x: usize, y: usize| -> f64 {
         let i = (y * w + x) * 4;
         0.2126 * img[i] as f64 + 0.7152 * img[i + 1] as f64 + 0.0722 * img[i + 2] as f64
@@ -1620,8 +1613,10 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
         num / den
     };
 
-    let ref_cx = vert_centroid(&ref_px);
-    let ref_cy = horiz_centroid(&ref_px);
+    // Where the strips' middles lie: 0.65 pixels from the view's, whose first
+    // pixel has its centre at a half. A still of a few samples is no measure:
+    // its own strip lay up to 0.3 pixels off.
+    let (true_cx, true_cy) = (w as f64 / 2. + 0.65 - 0.5, h as f64 / 2. - 0.65 - 0.5);
 
     let mut live_service = StudioService::default();
     let mut xs = Vec::new();
@@ -1638,8 +1633,8 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
         let img = pixels(&live_service, &rendered).remove(0);
         let cx = vert_centroid(&img);
         let cy = horiz_centroid(&img);
-        xs.push(cx - ref_cx);
-        ys.push(cy - ref_cy);
+        xs.push(cx - true_cx);
+        ys.push(cy - true_cy);
     }
     let settled_dx = xs[6..].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
     let settled_dy = ys[6..].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
@@ -2902,6 +2897,56 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
     check(false, Path::Native);
     #[cfg(feature = "metalfx")]
     check(true, Path::Temporal);
+}
+
+/// The blur of a frame in which something stops belongs to that frame alone,
+/// though its last moment already shows the pose that then holds.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn a_stop_within_the_shutter_does_not_hold_its_blur() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct Stops(Source);
+    impl SceneSource for Stops {
+        fn is_video_sequence(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            input.instances[0].world.0[13] = 1. - (req.ticks as f32 / FRAME_30 as f32).min(1.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Stops(Source::new());
+    let at = |ticks| SceneRequest { ticks, width: 320, height: 180, ..request() };
+    let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
+    let layers = ["left", "right"];
+    let mut service = StudioService::for_image_comparison();
+    let mut expose = |frame: i64, count: i64| {
+        let moments: Vec<_> = (1..=count).map(|i| at((frame - 1) * FRAME_30 + i * FRAME_30 / count)).collect();
+        let picture = service.render_exposure(&source, &moments, tier, &layers, &mut |_| Ok(())).unwrap()?;
+        Some(pixels(&service, &picture).remove(0))
+    };
+    // Devices without the native denoiser render the moments apart.
+    let Some(stopping) = expose(1, 5) else { return };
+    let [held, later] = [2, 3].map(|frame| expose(frame, 5).unwrap());
+    let mut alone = StudioService::for_image_comparison();
+    let sharp = alone.render_bottom_up_combined(&source, at(2 * FRAME_30), tier, &layers).unwrap();
+    let sharp = pixels(&alone, &sharp).remove(0);
+    let error = |a: &[u8]| {
+        a.iter().zip(&sharp).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum::<f64>() / a.len() as f64
+    };
+    assert!(error(&stopping) > 50., "the stop is blurred: {}", error(&stopping));
+    assert!(error(&held) < error(&stopping) / 20., "{} of {}", error(&held), error(&stopping));
+    assert!(held == later, "a hold shows one picture");
+    // The most moments that an export takes, opaque and with alpha.
+    assert!([16, 20].into_iter().all(|count| expose(1, count).is_some()));
 }
 
 /// A scaler made ahead for motion, or for a size that never comes, draws the

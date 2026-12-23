@@ -57,28 +57,29 @@ fn no_side_by_side_column_from_a_panel_edge() {
     for id in ["viewer", "inspector", "timeline"] {
         let (.., r) = placed(&l, &g, id);
         for x in [r.x + r.w * 0.05, r.x + r.w * 0.95] {
-            let p = l.drop_target(&g, BOUNDS, x, body_at(r, &t, 0.5), &t).unwrap();
-            assert!(
-                !matches!(p.target, DropTarget::Beside { .. }),
-                "{id}: {:?}",
-                p.target
-            );
+            for f in [0.1, 0.5, 0.9] {
+                let p = l.drop_target(&g, BOUNDS, x, body_at(r, &t, f), &t);
+                assert!(
+                    !p.is_some_and(|p| matches!(p.target, DropTarget::Beside { .. })),
+                    "{id}: {p:?}"
+                );
+            }
         }
     }
 }
 
 #[test]
-fn the_viewer_splits_at_its_middle() {
+fn the_viewer_splits_at_its_edges_and_not_in_its_middle() {
     let (l, t) = (Layout::preset("design"), tokens());
     let g = l.geometry(BOUNDS, &t);
     let (d, gi, r) = placed(&l, &g, "viewer");
     let at = |f: f32| {
-        l.drop_target(&g, BOUNDS, r.x + r.w / 2., body_at(r, &t, f), &t)
-            .unwrap()
-            .target
+        l.drop_target(&g, BOUNDS, r.x + r.w / 2., body_at(r, &t, f), &t).map(|p| p.target)
     };
-    assert_eq!(at(0.45), DropTarget::Split { dock: d, group: gi });
-    assert_eq!(at(0.55), DropTarget::Split { dock: d, group: gi + 1 });
+    assert_eq!(at(0.25), Some(DropTarget::Split { dock: d, group: gi }));
+    assert_eq!(at(0.45), None);
+    assert_eq!(at(0.55), None);
+    assert_eq!(at(0.75), Some(DropTarget::Split { dock: d, group: gi + 1 }));
 }
 
 #[test]

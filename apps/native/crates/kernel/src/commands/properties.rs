@@ -481,7 +481,7 @@ fn set_property_inner(
     } else {
         Vec::new()
     };
-    let snapped = values::snap(local, fps).max(0.0);
+    let snapped = track::playhead_key_time(&layer, time, fps);
     let multi = selected.len() > 1
         && track::keys_of(&prop).iter().any(|key| {
             key.get("t")
@@ -505,17 +505,15 @@ fn set_property_inner(
         }
     } else if keyed {
         let prop = channels::get_mut(&mut layer, &path).expect("resolved");
-        let before = track::keys_of(prop).len();
-        let (id, _) = track::set_key_on(
+        let (id, created) = track::set_snapped_key(
             prop,
-            local,
+            snapped,
             value,
             c.ease.as_ref().map_or("linear", EaseSpec::initial_preset),
             fps,
             true,
             || new_id("k"),
         );
-        let created = track::keys_of(prop).len() != before;
         let keys = track::keys_mut(prop);
         if let Some(hold) = c.hold
             && let Some(i) = track::index_of(keys, &id)
@@ -546,7 +544,7 @@ fn set_property_inner(
     if channel == "c.size" && cx.origin().is_human() && values::text(&layer, "type") == Some("text")
     {
         let size = channels::get(&layer, &path).expect("resolved").clone();
-        resize_text_anchor(&mut layer, Some(&prop), &size, local, fps);
+        resize_text_anchor(&mut layer, Some(&prop), &size, time, fps);
     }
     if c.mark_intent {
         mark_intent(&mut layer, &channel, local);
@@ -577,7 +575,7 @@ pub(super) fn resize_text_anchor(
     layer: &mut Value,
     previous: Option<&Value>,
     size: &Value,
-    local: f64,
+    time: f64,
     fps: f64,
 ) {
     let has_expression = |prop: &Value| prop.get("expr").is_some_and(Value::is_truthy);
@@ -585,8 +583,12 @@ pub(super) fn resize_text_anchor(
         return;
     }
     let size_keys = track::keys_of(size);
-    let snapped = values::snap(local, fps).max(0.);
-    let at = if size_keys.is_empty() { local } else { snapped };
+    let snapped = track::playhead_key_time(layer, time, fps);
+    let at = if size_keys.is_empty() {
+        track::local_time(layer, time)
+    } else {
+        snapped
+    };
     let font_size = |value: &Value| {
         let value = if values::is_property(value) {
             keyframes::value_at(value, at, "c.size")
@@ -662,7 +664,7 @@ pub(super) fn resize_text_anchor(
         let value = Value::Number(next_anchor);
         if animated {
             let (id, created) =
-                track::set_key_on(prop, snapped, value, "linear", fps, true, || new_id("k"));
+                track::set_snapped_key(prop, snapped, value, "linear", fps, true, || new_id("k"));
             if created && let Some(i) = track::index_of(track::keys_of(prop), &id) {
                 track::apply_preset(track::keys_mut(prop), i, "linear");
             }
@@ -822,11 +824,13 @@ fn toggle_stopwatch(
 ) -> Result<(), CommandError> {
     let (loc, mut layer, _, path) = resolve(cx, layer_id, channel)?;
     let fps = cx.fps(loc.comp_id.as_deref());
-    let local = track::local_time(&layer, values::finite(time, "time")?);
+    let time = values::finite(time, "time")?;
+    let local = track::local_time(&layer, time);
+    let snapped = track::playhead_key_time(&layer, time, fps);
     let prop = channels::get_mut(&mut layer, &path).expect("resolved");
     if track::keys_of(prop).is_empty() {
         let v = prop.get("v").cloned().unwrap_or(Value::Null);
-        track::set_key_on(prop, local, v, "linear", fps, true, || new_id("k"));
+        track::set_snapped_key(prop, snapped, v, "linear", fps, true, || new_id("k"));
     } else {
         let v = super::keyframes::value_at(prop, local, channel);
         let m = values::obj(prop);

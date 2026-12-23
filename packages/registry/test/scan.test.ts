@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { declarePermissionsHint, scanCapabilities, scanDynamicImports, scanFiles, scanText, undeclaredCapabilities, undeclaredCapabilitiesText } from '../src/scan';
+import { type CapabilityFinding, declarePermissionsHint, scanCapabilities, scanDynamicImports, type ScanFinding, scanFiles, scanText, undeclaredCapabilities, undeclaredCapabilitiesText } from '../src/scan';
+import { REGISTRY_LIMITS } from '../src/limits';
 import scanCases from './fixtures/scan-cases.json';
 import v3Permissions from '../src/v3-permissions.json';
 /* Fixtures are assembled at runtime so no provider-shaped literal exists in
@@ -97,4 +98,54 @@ test('the shared scan cases', () => {
 test('every v3 alias reaches a gated method', () => {
   const methods = Object.values(v3Permissions.methods).flat();
   for (const method of Object.values(v3Permissions.aliases)) expect(methods).toContain(method);
+});
+
+/* A scan costs its input's length. Each input below is as large as a release's largest file and built so that a scan
+   which starts over at every token start, or at every tag, does not finish within a test's time. */
+const fileSized = (unit: string) => unit.repeat(REGISTRY_LIMITS.fileBytes / unit.length);
+test('a file-sized line of token starts is scanned in its length, and what it holds is still found', () => {
+  const starts = fileSized('eyJ-'), found = (kind: ScanFinding['kind']): ScanFinding[] => [{ path: 'notes.md', line: 1, kind, hard: true }];
+  expect(scanText('notes.md', starts)).toEqual([]);
+  expect(scanText('notes.md', `${starts}.one`)).toEqual([]);
+  expect(scanText('notes.md', `${starts}.one.-`)).toEqual([]);
+  expect(scanText('notes.md', `${starts}.one.two`)).toEqual(found('jwt'));
+  expect(scanText('notes.md', `${starts} ${samples.jwt} ${starts}`)).toEqual(found('jwt'));
+  expect(scanText('notes.md', `${starts} ${samples.github_token}`)).toEqual(found('github_token'));
+  expect(scanText('notes.md', `${starts}\n${starts}\nkey: ${samples.aws_access_key}`)).toEqual([{ path: 'notes.md', line: 3, kind: 'aws_access_key', hard: true }]);
+  for (const unit of ['sk-', 'sk-ant-', 'ghp_', 'xoxb-', 'AIza', '"', `"a'`, '-----BEGIN ']) {
+    expect(scanText('notes.md', `${fileSized(unit)} ${samples.jwt}`).some((f) => f.kind === 'jwt')).toBe(true);
+  }
+});
+test('a token is a JWT by its three dotted parts wherever it sits in a line', () => {
+  const jwt = (text: string) => scanText('notes.md', text).some((f) => f.kind === 'jwt');
+  for (const text of [samples.jwt, `Bearer ${samples.jwt}`, `token=${samples.jwt};`, `x-${samples.jwt}`, `a.${samples.jwt}.b`, 'eyJh.b.c', 'eyJh.b.--c-', 'eyJh.b.c.d']) {
+    expect([text, jwt(text)]).toEqual([text, true]);
+  }
+  for (const text of ['eyJ.b.c', 'eyJh.b', 'eyJh..c', 'eyJh.b.', 'eyJh.b.--', 'xeyJh.b.c', '_eyJh.b.c', 'eyJh b.c.d', 'eyJh.b .c']) {
+    expect([text, jwt(text)]).toEqual([text, false]);
+  }
+});
+test('a line of many quoted strings reads its waiver comment once', () => {
+  const value = 'q7Az9M2bP4xT8nV6kR3wY5cH1jL0sD4fG9uQ', count = Math.floor(REGISTRY_LIMITS.fileBytes / 2 / (value.length + 3));
+  const line = `${`'${value}' `.repeat(count)}//${'x'.repeat(REGISTRY_LIMITS.fileBytes / 2)}`;
+  expect(scanText('data.ts', line)).toHaveLength(count);
+  const waived = scanText('data.ts', `${line} powermove-secret-ok: generated table`);
+  expect([waived.length, waived.every((f) => f.kind === 'high_entropy' && f.waived === 'generated table')]).toEqual([count, true]);
+});
+test('script and style tags left open cost a file its length, and code in closed elements is still read', () => {
+  const v4 = { apiVersion: 4, permissions: [] }, scan = (path: string, text: string) => undeclaredCapabilities([{ path, text }], v4);
+  for (const unit of ['<script>', '<script ', '<SCRIPT lang="ts">', '</script>', '<script><style>']) {
+    expect([unit, scan('page.html', fileSized(unit))]).toEqual([unit, []]);
+    expect([unit, scan('Panel.svelte', fileSized(unit))]).toEqual([unit, []]);
+  }
+  for (const unit of ['<style>', '<style ', '</style>']) expect([unit, scan('Panel.svelte', fileSized(unit))]).toEqual([unit, []]);
+  // What a closed element holds is read as before, with tags left open around it.
+  const script = '<script lang="ts">\nawait ctx.net.fetch(url)\n</script >\n';
+  expect(scan('page.html', script + fileSized('<script>'))).toEqual([{ path: 'page.html', line: 2, capability: 'network' }]);
+  expect(scan('page.html', `<p>ctx.net.fetch(url)</p>\n${script}`)).toEqual([{ path: 'page.html', line: 3, capability: 'network' }]);
+  expect(scan('page.html', `<script\n${fileSized('data-x ')}`)).toEqual([]);
+  const svelte = `${script}<style>\n.a { content: ctx.net.fetch }\n</style>\n<p>{ctx.host.edit(move)}</p>\n<STYLE>.b {}</STYLE\n>{clipboard.writeText(hex)}\n`;
+  const uses: CapabilityFinding[] = [{ path: 'Panel.svelte', line: 2, capability: 'network' }, { path: 'Panel.svelte', line: 7, capability: 'project:write' }, { path: 'Panel.svelte', line: 9, capability: 'clipboard' }];
+  expect(scan('Panel.svelte', svelte)).toEqual(uses);
+  expect(scan('Panel.svelte', svelte + fileSized('<style>'))).toEqual(uses);
 });

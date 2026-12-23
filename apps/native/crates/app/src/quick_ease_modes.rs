@@ -1,5 +1,5 @@
-//! Both modes show the same time/value graph. Together uses unit coordinates
-//! only to transfer easing between segments of different lengths or directions.
+//! Both modes show the same time/value graph. Together exposes every
+//! eligible segment for individual edits. Only Match All copies easing.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -148,16 +148,6 @@ impl Span {
         Some(c)
     }
 
-    pub(super) fn set_unit(&mut self, [x, y, u, v]: ease::Curve) {
-        let [a, b] = self.ends;
-        self.curve = [
-            a.0 + x * (b.0 - a.0),
-            a.1 + y * (b.1 - a.1),
-            a.0 + u * (b.0 - a.0),
-            a.1 + v * (b.1 - a.1),
-        ];
-    }
-
     fn apply_unit(&self, curve: ease::Curve) -> KeyframeCommand {
         KeyframeCommand::SetEasing {
             key_ids: self.keys.clone(),
@@ -212,17 +202,6 @@ impl Editor {
             }
         }
         vec![]
-    }
-
-    pub(super) fn group_edits(&self, originals: &[(usize, ease::Curve)]) -> Vec<KeyframeCommand> {
-        originals
-            .iter()
-            .filter_map(|&(i, old)| {
-                let span = &self.spans[i];
-                let curve = span.unit()?;
-                (!same(curve, old)).then(|| span.apply_unit(curve))
-            })
-            .collect()
     }
 
     pub(super) fn layout(&self, bounds: Bounds<Pixels>, t: &Tokens) -> Layout {
@@ -445,42 +424,10 @@ impl Editor {
     }
 }
 
-// Always sample from the press snapshot. Clamp the common delta once, so
-// reaching the edge never flattens differences between the other curves.
-pub(super) fn move_group(
-    spans: &mut [Span],
-    originals: &[(usize, ease::Curve)],
-    side: usize,
-    mut dx: f64,
-    mut dy: f64,
-) {
-    let j = side * 2;
-    for &(index, c) in originals {
-        let min = if spans[index].source.is_some_and(|s| s.numeric) {
-            pm_eval::temporal::MIN_INFLUENCE / 100.
-        } else {
-            0.
-        };
-        let (left, right) = if side == 0 {
-            (min.min(c[j]), 1.)
-        } else {
-            (0., (1. - min).max(c[j]))
-        };
-        dx = dx.clamp(left - c[j], right - c[j]);
-        dy = dy.clamp(-ease::OVERSHOOT - c[j + 1], ease::OVERSHOOT - c[j + 1]);
-    }
-    for &(i, mut c) in originals {
-        c[j] += dx;
-        c[j + 1] += dy;
-        spans[i].set_unit(c);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, EaseSpec, Editor, KeyframeCommand, Layout, Mode, Scale, Span, Track, move_group,
-        same,
+        Control, EaseSpec, Editor, KeyframeCommand, Layout, Mode, Scale, Span, Track, same,
     };
     use crate::timeline_tests::{Stage, stage};
     use crate::v4_view_tests::PROJECT;
@@ -603,15 +550,70 @@ mod tests {
         assert_eq!(originals.len(), 4);
         assert!(e.activate(Control::Match).is_empty());
         e.spans[1].curve[0] = 0.8;
-        let originals = e.group();
-        move_group(&mut e.spans, &originals, 0, 0.9, 0.);
-        assert!((e.spans[0].curve[0] - 0.45).abs() < 1e-9);
-        assert_eq!(e.spans[1].curve[0], 1.);
-        assert!(e.spans[4..].iter().all(|s| s.curve[0] == 0.25));
+        let commands = e.activate(Control::Match);
+        assert_eq!(commands.len(), 1);
+        assert!(
+            matches!(&commands[0], KeyframeCommand::SetEasing { key_ids, .. }
+            if key_ids == &e.spans[1].keys)
+        );
     }
 
     #[gpui::test]
-    fn quick_easing_focus_together_match_and_group_undo(cx: &mut TestAppContext) {
+    fn quick_easing_together_drags_only_the_chosen_overlapping_scale_handle(
+        cx: &mut TestAppContext,
+    ) {
+        let mut project: serde_json::Value =
+            serde_json::from_str(&crate::v4_view_tests::project_json(1)).unwrap();
+        let mut ids = Vec::new();
+        for axis in ["sx", "sy"] {
+            let keys: Vec<_> = [50., 80., 150.]
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    let id = format!("{axis}{i}");
+                    ids.push(id.clone());
+                    serde_json::json!({"i": id, "t": 0.5 + 0.5 * i as f64, "v": value})
+                })
+                .collect();
+            project["layers"][0]["p"][axis]["kf"] = keys.into();
+        }
+        let mut s = crate::timeline_tests::stage_project(cx, project.to_string());
+        s.rig
+            .kernel
+            .call(
+                PROJECT,
+                Request::new(Caller::native(), pm_kernel::SelectionCall::Keys(ids)),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        s.surface.update(&mut s.vcx, |t, cx| {
+            t.published(cx);
+            t.reveal("l0".into(), vec!["sx".into(), "sy".into()], cx);
+        });
+        s.idle(cx);
+        s.surface.update(&mut s.vcx, |t, cx| t.open_easing(cx));
+        s.idle(cx);
+        click(&mut s, cx, Control::Mode(Mode::Together));
+        click(&mut s, cx, Control::Select(2));
+        let (before, from) = editor_state(&s, |e, l| {
+            assert_eq!(e.group().len(), 4);
+            assert_eq!(e.spans[0].curve, e.spans[2].curve);
+            let [_, _, x, y] = e.spans[2].curve;
+            (e.group(), l.graph.to_point((x, y)))
+        });
+        s.drag(cx, from, from + point(px(-12.), px(-8.)), Modifiers::none());
+        let after = editor_state(&s, |e, _| e.group());
+        assert_eq!(after[..2], before[..2]);
+        assert_eq!(after[2].1[..2], before[2].1[..2]);
+        assert_ne!(after[2].1[2..], before[2].1[2..]);
+        assert_eq!(after[3], before[3]);
+        s.undo(cx);
+        assert_eq!(editor_state(&s, |e, _| e.group()), before);
+    }
+
+    #[gpui::test]
+    fn quick_easing_individual_handles_in_together_and_match_all_undo(cx: &mut TestAppContext) {
         let mut s = stage(cx, 2);
         let mut commands = Vec::new();
         for (id, channel, time, value) in [
@@ -770,9 +772,9 @@ mod tests {
         let dx = shifted[1].1[0] - before[1].1[0];
         let dy = shifted[1].1[1] - before[1].1[1];
         assert!(dx > 0. && dy < 0., "dragging up on a falling segment");
-        for ((_, old), (_, new)) in before.iter().zip(&shifted) {
-            assert!(same(*new, [old[0] + dx, old[1] + dy, old[2], old[3]]));
-        }
+        assert_eq!(shifted[0], before[0]);
+        assert_eq!(shifted[1].1[2..], before[1].1[2..]);
+        assert_eq!(shifted[2..], before[2..]);
         s.undo(cx);
         assert_eq!(group(&s), before);
         click(&mut s, cx, Control::Match);
@@ -780,8 +782,10 @@ mod tests {
         assert!(matched.iter().all(|(_, curve)| same(*curve, before[1].1)));
         drag(&mut s, cx);
         let after = group(&s);
-        assert!(!same(after[0].1, matched[0].1));
-        assert!(after.iter().all(|(_, curve)| same(*curve, after[0].1)));
+        // Match All copies the curve once. It does not link subsequent drags.
+        assert_ne!(after[1], matched[1]);
+        assert_eq!(after[0], matched[0]);
+        assert_eq!(after[2..], matched[2..]);
         s.surface.read_with(&s.vcx, |t, _| {
             for (id, time, value) in [
                 ("a", 0.5, 10.),

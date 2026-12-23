@@ -1,13 +1,17 @@
 /* Metering one transcription on the same ledger, and the same credits, as Aero: hold, then settle.
 
    Cost is the audio's length at ElevenLabs Scribe's list price, $0.20 an hour, billed per second and rounded up
-   (40 credits an hour at 1 credit = $0.005). Before the audio goes to the provider the whole cost of the uploaded
-   length (its FLAC STREAMINFO) is held, plan credits first and the rest from extra usage, under the account's lock;
-   a balance that can't cover it is refused (402). After the provider answers, the hold becomes the spend:
-   - a transcript: the uploaded length's exact cost;
+   (40 credits an hour at 1 credit = $0.005). Before the audio goes to the provider the cost of the most it may be
+   billed for is held (the length its FLAC STREAMINFO declares plus the slack its measured length is allowed,
+   transcribe/flac.ts), plan credits first and the rest from extra usage, under the account's lock; a balance that
+   can't cover it is refused (402). After the provider answers, the hold becomes the spend:
+   - a transcript: the cost of the audio's length, the longest of what it declared, what its frames measured (those
+     in another form than it declares only when its own fall short) and where its last word ended, never more than
+     the hold;
    - a definitive refusal (a 4xx before any work, per its API): nothing;
-   - anything else (a 5xx, a cut connection, a Worker that died before settling): the whole hold, marked
-     estimated. A hold that never settles is swept into that spend after HOLD_TTL_MS (billing/ledger.ts). */
+   - anything else (a 5xx, a cut connection, an upload stopped for carrying more audio than its hold covers): the
+     same length as far as it is known, marked estimated. A hold that never settles (a Worker that died) is swept
+     into a spend of the whole hold after HOLD_TTL_MS (billing/ledger.ts). */
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
@@ -77,17 +81,18 @@ export async function reserve(data: Data, options: { userId: string; key: string
 
 export type Outcome = 'transcribed' | 'refused' | 'uncertain';
 
-/** The hold becomes its spend (once: a settled row stays as it is), plan credits first; then plan credits free
-    again repay extra usage of the period. Retried; throws when the database stays down (the sweep bills the hold). */
-export async function settle(data: Data, hold: Hold, outcome: Outcome): Promise<boolean> {
-  const nano = outcome === 'refused' ? 0 : hold.holdNano;
+/** The hold becomes its spend (once: a settled row stays as it is): nothing for a refusal, else the cost of
+    `seconds` of audio, never more than the hold; plan credits first, then plan credits free again repay extra usage
+    of the period. Retried; throws when the database stays down (the sweep bills the hold). */
+export async function settle(data: Data, hold: Hold, outcome: Outcome, seconds: number): Promise<boolean> {
+  const nano = outcome === 'refused' ? 0 : Math.min(hold.holdNano, costNano(seconds));
   let lastError: unknown;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const updated = await data.db.update(creditLedger).set({
         kind: 'spend', costNanoUsd: nano, estimated: outcome === 'uncertain', usageSource: outcome === 'transcribed' ? 'reported' : outcome === 'refused' ? 'none' : 'hold',
         extraNanoUsd: sql`greatest(0, ${nano}::bigint - (${creditLedger.holdNanoUsd} - ${creditLedger.extraNanoUsd}))`,
-        inputTokens: outcome === 'refused' ? 0 : billedSeconds(hold.seconds),
+        inputTokens: outcome === 'refused' ? 0 : billedSeconds(seconds),
       }).where(and(eq(creditLedger.idempotencyKey, hold.key), eq(creditLedger.userId, hold.userId), eq(creditLedger.kind, 'hold')))
         .returning({ start: creditLedger.periodStart, end: creditLedger.periodEnd });
       if (updated.length === 0) return false;

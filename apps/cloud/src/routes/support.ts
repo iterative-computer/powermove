@@ -1,12 +1,13 @@
 import { Hono, type Context } from 'hono';
-import { and, eq, gt } from 'drizzle-orm';
+import { and, eq, gt, sql } from 'drizzle-orm';
 import { median, medianIdentity } from '@mediansh/agent-tools';
 import type { Env } from '../env';
-import { user, verification } from '../db/auth-schema';
+import { session as sessionTable, user, verification } from '../db/auth-schema';
 import { createAuth } from '../auth';
-import { clientIp, enforce } from '../abuse';
+import { clientIp, enforce, enforceVerify } from '../abuse';
 import { medianConfig } from '../median/config';
 import { base64url } from '../base64url';
+import { constantTimeEqual } from '../constant-time';
 import { escapeHtml, icons, page } from '../page';
 import { rateAuth, requireSession } from './session';
 
@@ -17,13 +18,15 @@ import { rateAuth, requireSession } from './session';
    - GET /v1/support/open#ticket=…: the app opens this in the browser (a fragment, so the ticket never reaches a log).
      Its page trades the ticket (POST /v1/support/open) for a support cookie on this origin, then goes to the site.
    - GET /v1/support/site?median_request=…: the site's sign-in route. It signs whoever this browser is (the app's
-     support cookie, or a browser sign-in with Google or an email code) into the site; nobody, and it offers the
-     browser sign-in at /v1/support/sign-in.
+     support cookie, or a browser sign-in with Google or an email code) into the site: the cookie ends here, and the
+     session a minute later. Nobody, and it offers the browser sign-in at /v1/support/sign-in.
    Every identity here comes from a ticket, a session or a code we verified: never from an id the browser sent. */
 
 const TICKET_SECONDS = 120;
 /** The app's support cookie: long enough to press Sign in on the site, used once. */
 const VISIT_SECONDS = 30 * 60;
+/** What is left of a browser sign-in once it has signed the site in: enough for a browser that loads the page twice. */
+const SIGNED_IN_SECONDS = 60;
 const VISIT_COOKIE = '__Host-pm-support';
 const SITE = 'https://support.trypowermove.com';
 const MEDIAN_REQUEST = /^[A-Za-z0-9._~-]{1,512}$/;
@@ -57,18 +60,23 @@ function cookieOf(c: Context<Env>, name: string): string | null {
 }
 const visitCookie = (value: string, maxAge: number) => `${VISIT_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 
-/** Who this browser is: the app's support cookie (used up here), else a browser session from signing in on this
-    origin. The cookie session alone: a bearer header never stands in for it. */
-async function browserUser(c: Context<Env>): Promise<{ userId: string; usedVisit: boolean } | null> {
+/** Who this browser is: the app's support cookie, else a browser session from signing in on this origin. The cookie is
+    used up here (`spent` takes it out of the browser); the session ends a minute after its first use, and using it
+    again never puts that off. The cookie session alone: a bearer header never stands in for it. */
+async function browserUser(c: Context<Env>): Promise<{ userId: string; spent?: string } | null> {
   const visit = cookieOf(c, VISIT_COOKIE);
   if (visit && /^[A-Za-z0-9_-]{43}$/.test(visit)) {
     const userId = await take(c, await hashed('support-visit', visit));
-    if (userId) return { userId, usedVisit: true };
+    if (userId) return { userId, spent: visitCookie('', 0) };
   }
   const cookie = c.req.header('Cookie');
   if (!cookie) return null;
-  const browser = await createAuth(c.var.data, c.env).api.getSession({ headers: new Headers({ cookie }) }).catch(() => null);
-  return browser ? { userId: browser.user.id, usedVisit: false } : null;
+  // Reading a session this close to its end would renew it for its full length.
+  const browser = await createAuth(c.var.data, c.env).api.getSession({ headers: new Headers({ cookie }), query: { disableRefresh: true } }).catch(() => null);
+  if (!browser) return null;
+  const end = new Date(Date.now() + SIGNED_IN_SECONDS * 1000).toISOString();
+  await c.var.data.db.update(sessionTable).set({ expiresAt: sql`least(${sessionTable.expiresAt}, ${end}::timestamptz)` }).where(eq(sessionTable.id, browser.session.id));
+  return { userId: browser.user.id };
 }
 
 /** A same-origin POST from our own pages (fetch always sends Origin): no other site can sign a browser in. */
@@ -157,11 +165,11 @@ const site=${site};const match=location.hash.match(/^#ticket=([A-Za-z0-9_-]{43})
     const request = c.req.query('median_request');
     if (!request || !MEDIAN_REQUEST.test(request)) return c.json({ error: 'not_found' }, 404);
     await enforce(c, 'support_site_ip', clientIp(c));
-    let usedVisit = false;
+    let spent: string | undefined;
     const answer = await medianIdentity(async () => {
       const found = await browserUser(c);
       if (!found) return null;
-      usedVisit = found.usedVisit;
+      spent = found.spent;
       return await person(c, found.userId);
     }, {
       key: c.env.MEDIAN_KEY,
@@ -169,7 +177,7 @@ const site=${site};const match=location.hash.match(/^#ticket=([A-Za-z0-9_-]{43})
     }).GET(c.req.raw);
     const headers = new Headers(answer.headers);
     headers.set('Referrer-Policy', 'no-referrer');
-    if (usedVisit) headers.append('Set-Cookie', visitCookie('', 0));
+    if (spent) headers.append('Set-Cookie', spent);
     return new Response(answer.body, { status: answer.status, headers });
   })
   .get('/sign-in', (c) => {
@@ -184,6 +192,7 @@ const site=${site};const match=location.hash.match(/^#ticket=([A-Za-z0-9_-]{43})
       }), 400);
     }
     const google = `/v1/support/google?return=${encodeURIComponent(back)}`;
+    // The page's human check carries the ticket's hash as its cData, which /v1/human/verify requires of every check.
     const config = JSON.stringify({ back, sitekey: c.env.TURNSTILE_SITE_KEY ?? null }).replaceAll('<', '\\u003c');
     return c.html(page({
       title: 'Sign in to support', nonce,
@@ -198,7 +207,9 @@ const site=${site};const match=location.hash.match(/^#ticket=([A-Za-z0-9_-]{43})
 const config=${config};const $=(id)=>document.getElementById(id);let clearance=null;
 function say(text,tone){$('status').textContent=text;$('status').dataset.tone=tone||'';}
 async function post(path,body,extra){const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json',...(extra||{})},body:JSON.stringify(body)});return{response,body:await response.json().catch(()=>({}))};}
-function human(ticket){return new Promise((resolve,reject)=>{const render=()=>turnstile.render('#widget',{sitekey:config.sitekey,action:'email_send',appearance:'interaction-only',
+async function human(ticket){const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(ticket)));
+const cData=btoa(String.fromCharCode(...digest)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+return new Promise((resolve,reject)=>{const render=()=>turnstile.render('#widget',{sitekey:config.sitekey,action:'email_send',cData,appearance:'interaction-only',
 'error-callback':()=>{reject();return true;},'expired-callback':reject,'timeout-callback':reject,
 callback:async(token)=>{try{if(!(await post('/v1/human/verify',{ticket,token})).response.ok)throw Error();const answer=await post('/v1/human/result',{ticket});if(!answer.body.clearance)throw Error();$('widget').innerHTML='';resolve(answer.body.clearance);}catch{reject();}}});
 if(window.turnstile)return render();const script=document.createElement('script');script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';script.nonce=${JSON.stringify(nonce)};script.onload=render;script.onerror=reject;document.head.append(script);});}
@@ -240,16 +251,26 @@ $('email').addEventListener('keydown',(e)=>{if(e.key==='Enter')send();});$('code
     const otp = typeof body?.otp === 'string' ? body.otp.trim() : '';
     if (!email || email.length > 320 || !/^\d{6}$/.test(otp)) return c.json({ error: 'bad_request', detail: "Couldn't verify the code. Try again." }, 400);
     await rateAuth(c);
-    await enforce(c, 'email_verify_addr', email);
-    await enforce(c, 'email_verify_ip', clientIp(c));
+    await enforceVerify(c, email);
     const result = await createAuth(c.var.data, c.env).api.signInEmailOTP({ body: { email, otp }, headers: new Headers(), returnHeaders: true }).catch(() => null);
     if (!result) return c.json({ error: 'bad_request', detail: "Couldn't verify the code. Try again." }, 400);
     for (const cookie of result.headers?.getSetCookie() ?? []) c.header('Set-Cookie', cookie, { append: true });
     return c.json({ ok: true });
   });
 
-/** One handler per request: the Worker hands its env and connection to each call. */
-export const medianTools = new Hono<Env>().on(['GET', 'POST'], '/', (c) => {
+/** One handler per request: the Worker hands its env and connection to each call. Median signs its tool calls and its
+    reads of the manifest. A read without a signature is someone offering the key to connect the route: those have a
+    budget per caller, and the offered key is compared here in constant time, so one that is not the key never reaches
+    the library's own comparison. */
+export const medianTools = new Hono<Env>().on(['GET', 'POST'], '/', async (c) => {
   const routes = median(medianConfig(c.var.data, c.env, new URL(c.req.url).origin), { key: c.env.MEDIAN_KEY, url: c.env.MEDIAN_TOOLS_URL });
-  return c.req.method === 'GET' ? routes.GET(c.req.raw) : routes.POST(c.req.raw);
+  if (c.req.method === 'POST') return routes.POST(c.req.raw);
+  const request = new Request(c.req.raw);
+  if (!request.headers.has('median-signature') && !request.headers.has('portal-signature')) {
+    c.header('Cache-Control', 'private, no-store');
+    await enforce(c, 'median_connect_ip', clientIp(c));
+  }
+  const offered = request.headers.get('Authorization')?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (offered !== undefined && !constantTimeEqual(offered, c.env.MEDIAN_KEY ?? '')) request.headers.delete('Authorization');
+  return routes.GET(request);
 });

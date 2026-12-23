@@ -510,6 +510,9 @@ struct Follow {
 /// How far from the end still counts as at the end (the original panel's
 /// jump threshold).
 const FOLLOW_SLACK: f32 = 48.;
+/// How far past its edges a list whose rows are all built records them while
+/// it is scrolled, in its own heights: all of an ordinary Properties page.
+const WHOLE_REACH: f32 = 8.;
 /// A publication compiled off the main thread, waiting to install.
 struct Compiled {
     ticket: u64,
@@ -5754,7 +5757,16 @@ impl SurfaceView {
                 && !self.prepared.native_subtrees.contains(&id)
                 && !(fits && self.culls_in(id))
             {
-                element = element.scroll_layer();
+                // Every row is built already (no row left out, none a virtual
+                // list places by its offset): all of them are recorded as the
+                // scroll begins, so no step past them draws the panel again.
+                let whole = !self.culls()
+                    && !self.prepared.nodes.values().any(|n| n.virtual_window.is_some());
+                element = if whole {
+                    element.scroll_layer_reach(WHOLE_REACH)
+                } else {
+                    element.scroll_layer()
+                };
             }
             if follows || starts {
                 // A new token or anchor changes where the scroll area starts.

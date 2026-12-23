@@ -1926,10 +1926,21 @@ impl GizmoSurface {
             };
             for i in 0..c.len() {
                 let (a, b) = (c[i], c[(i + 1) % c.len()]);
-                lines.push(OverlayLine {
-                    ends: [a[0] / w, a[1] / h, b[0] / w, b[1] / h].map(|v| v as f32),
-                    color: [1., 1., 1., 1.],
-                });
+                let ends = [a[0] / w, a[1] / h, b[0] / w, b[1] / h].map(|v| v as f32);
+                if drawn.is_some() {
+                    marks.push(Mark {
+                        shape: Shape::InvertTo([ends[2], ends[3]]),
+                        at: [ends[0], ends[1]],
+                        size: 0.,
+                        fill: None,
+                        stroke: Some([1.; 4]),
+                        width: 1.,
+                        under: false,
+                        halo: None,
+                    });
+                } else {
+                    lines.push(OverlayLine { ends, color: [1.; 4] });
+                }
             }
         }
         if self.controls && !editing {

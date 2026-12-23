@@ -601,6 +601,34 @@ impl Exec<'_> {
             ) {
                 break;
             }
+            // A stack of Studio layers where some have motion blur is exposed
+            // as a whole, instead of rendering the scene for every layer.
+            if !self.depth_id
+                && over
+                && let Some((covered, exposed)) = crate::scene3d::exposure::expose(&draws[idx..])
+                && self.scene3d.joins_studio_layers(self.device, self.queue, &exposed)
+            {
+                let r = match self.scene3d.render_exposed_studio(
+                    self.device, self.queue, encoder, self.pool, &exposed,
+                ) {
+                    Ok(Some(rendered)) => self.studio_picture(draw, rendered),
+                    Ok(None) => self.resolve_draw(encoder, plan, &exposed, region),
+                    Err(error) => {
+                        let failure = match error {
+                            crate::scene3d::Error3d::Unsupported(f) => MediaFailure::Unsupported(f),
+                            crate::scene3d::Error3d::Failed(m) => MediaFailure::Failed(m),
+                        };
+                        for d in &draws[idx..idx + covered] {
+                            self.fail(plan, d, failure.clone());
+                        }
+                        idx += covered;
+                        continue;
+                    }
+                };
+                out.push(r);
+                idx += covered;
+                continue;
+            }
             // Coalesce contiguous plain unmodified Studio 3D layers into one
             // combined texture so multi-layer scenes pack, copy, and composite
             // once instead of N times per frame. Falls back cleanly if any
@@ -670,28 +698,7 @@ impl Exec<'_> {
                         *shutter_samples,
                     ) {
                         Ok(Some(rendered)) => {
-                            let r = Resolved {
-                                transient_source: self.pool.playback_retention(),
-                                sample_bounds: None,
-                                matrix: draw.matrix,
-                                view: Some(rendered.color.view.clone()),
-                                depth: rendered.depth.as_ref().map(|d| d.view.clone()),
-                                alpha: 1.0,
-                                opaque: false,
-                                solid: None,
-                                from_fbo: true,
-                                encoded: true,
-                                scene: None,
-                                uv: [0.0, 0.0, 1.0, 1.0],
-                                layer: draw.layer.clone(),
-                                plane: None,
-                                level2: None,
-                                pyramid: None,
-                            };
-                            self.taken.push(rendered.color);
-                            if let Some(d) = rendered.depth {
-                                self.taken.push(d);
-                            }
+                            let r = self.studio_picture(draw, rendered);
                             out.push(r);
                             idx = end;
                             continue;
@@ -726,6 +733,33 @@ impl Exec<'_> {
             idx += 1;
         }
         out
+    }
+
+    /// A Studio picture of several layers, drawn over the full output.
+    fn studio_picture(&mut self, draw: &Draw, rendered: crate::scene3d::Rendered3d) -> Resolved {
+        let r = Resolved {
+            transient_source: self.pool.playback_retention(),
+            sample_bounds: None,
+            matrix: draw.matrix,
+            view: Some(rendered.color.view.clone()),
+            depth: rendered.depth.as_ref().map(|d| d.view.clone()),
+            alpha: 1.0,
+            opaque: false,
+            solid: None,
+            from_fbo: true,
+            encoded: true,
+            scene: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            layer: draw.layer.clone(),
+            plane: None,
+            level2: None,
+            pyramid: None,
+        };
+        self.taken.push(rendered.color);
+        if let Some(d) = rendered.depth {
+            self.taken.push(d);
+        }
+        r
     }
 
     /// The last of `draws` that shows a video over the whole frame, when

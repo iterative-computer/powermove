@@ -1,8 +1,11 @@
 import { expect, test, spyOn } from 'bun:test';
+import { consume, RULES } from '../src/abuse';
 import { createApp } from '../src/app';
 import { withData } from './db';
 import { makeEnv, FakeEmail } from './env';
 import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
+import { eq } from 'drizzle-orm';
+import { abuseCounters } from '../src/db/schema';
 
 const post = (body: unknown, clearance?: string) => ({ method: 'POST', headers: { 'Content-Type': 'application/json', ...(clearance ? { 'X-Powermove-Human': clearance } : {}) }, body: JSON.stringify(body) });
 const configure = (env: CloudflareBindings) => { env.TURNSTILE_SITE_KEY = 'real-site-key'; env.TURNSTILE_SECRET_KEY = 'real-secret-key'; };
@@ -41,6 +44,54 @@ test('email clearance is verified, bound to identity/action, expires, and never 
       expect((await app.request('/v1/human/verify', post({ ticket: challenge.ticket, token: 'test-token' }), env)).status).toBe(400);
     }
   } finally { verify.mockRestore(); }
+}));
+
+test('the help site\'s sign-in page binds its human check to the ticket, as the verifier requires', () => withData(async data => {
+  const env = makeEnv(data); configure(env);
+  const app = createApp({ data: () => data });
+  const back = 'https://cloud.trypowermove.com/v1/support/site?median_request=req_check';
+  const html = await (await app.request(`/v1/support/sign-in?return=${encodeURIComponent(back)}`, {}, env)).text();
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1]!;
+  // The page's own script, run against stand-ins: a document, a widget that passes at once, and this app as the network.
+  const elements = new Map<string, any>();
+  const document = { getElementById: (id: string) => elements.get(id) ?? elements.set(id, {
+    value: '', dataset: {}, listeners: {} as Record<string, () => Promise<void>>, focus() {},
+    addEventListener(type: string, listener: () => Promise<void>) { this.listeners[type] = listener; },
+  }).get(id) };
+  const rendered: Array<{ action?: string; cData?: string; callback: (token: string) => void }> = [];
+  const turnstile = { render: (_target: string, options: (typeof rendered)[number]) => { rendered.push(options); queueMicrotask(() => options.callback('widget-token')); } };
+  new Function('document', 'window', 'turnstile', 'fetch', script)(document, { turnstile }, turnstile, (path: string, init: RequestInit) => app.request(path, init, env));
+  // Cloudflare's answer for the widget exactly as the page rendered it.
+  const verify = spyOn(globalThis, 'fetch').mockImplementation((async () =>
+    Response.json({ success: true, hostname: 'cloud.trypowermove.com', action: rendered.at(-1)!.action, cdata: rendered.at(-1)!.cData })) as unknown as typeof fetch);
+  try {
+    document.getElementById('email').value = 'mara@example.com';
+    await document.getElementById('send').listeners.click();
+  } finally { verify.mockRestore(); }
+  expect(rendered).toHaveLength(1);
+  expect(rendered[0]).toMatchObject({ action: 'email_send', cData: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+  expect(document.getElementById('status').textContent).toBe('We sent a code to mara@example.com.');
+  expect((env.EMAIL as unknown as FakeEmail).outbox.map(message => message.to)).toEqual(['mara@example.com']);
+}));
+
+test('asking for a check\'s result has a budget per caller, roomy enough for the app\'s polling', () => withData(async data => {
+  const env = makeEnv(data); configure(env);
+  const app = createApp({ data: () => data });
+  const required = await app.request('/v1/auth/email/send', post({ email: 'alice@example.com' }), env);
+  const { ticket } = await required.json() as { ticket: string };
+  const ask = (ip: string, body: unknown) => app.request('/v1/human/result', { ...post(body), headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': ip } }, env);
+  const result = (ip: string) => ask(ip, { ticket });
+  // A request without a ticket we signed is refused before anything is counted or read.
+  for (const body of [{}, { ticket: 'junk' }, { ticket: `${ticket.split('.')[0]}.AAAA` }, 'junk']) expect((await ask('203.0.113.7', body)).status).toBe(400);
+  expect(await data.db.select().from(abuseCounters).where(eq(abuseCounters.scope, 'human_result_ip'))).toEqual([]);
+  // A check's page open for five minutes, polled every 1.5 seconds, fits several times over.
+  expect(RULES.human_result_ip.limit).toBeGreaterThanOrEqual(3 * 200);
+  for (let i = 1; i < RULES.human_result_ip.limit; i++) await consume(data.db, 'human_result_ip', '203.0.113.7');
+  expect((await result('203.0.113.7')).status).toBe(204);
+  const blocked = await result('203.0.113.7');
+  expect(blocked.status).toBe(429);
+  expect(blocked.headers.get('Retry-After')).toBeTruthy();
+  expect((await result('203.0.113.8')).status).toBe(204);
 }));
 
 test('missing configuration fails closed when enabled; disabled development stays usable', () => withData(async data => {

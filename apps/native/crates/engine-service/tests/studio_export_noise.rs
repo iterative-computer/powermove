@@ -4,7 +4,9 @@
 //!
 //! PM_NOISE_PROJECT=<file.pmv> PM_NOISE_OUT=<dir> PM_NOISE_FIRST=<frame>
 //! PM_NOISE_FRAMES=<n> PM_NOISE_FPS=<fps> [PM_NOISE_QUALITY=<preset>]
-//! [PM_NOISE_W=960 PM_NOISE_H=540]
+//! [PM_NOISE_W=960 PM_NOISE_H=540] [PM_NOISE_PNG=1: lossless frames]
+//! [PM_NOISE_TRIM=1: leave out layers that are not on during the range, e.g.
+//! those whose extension effects this harness has no definitions for]
 
 use pm_export::render::{
     ExportJob, MediaPaths, Unrestricted, plan_export_for, run_export_into, sink_for,
@@ -58,7 +60,20 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
     let scratch = tempfile::tempdir().unwrap();
     let project = open_project(project_path, Default::default()).unwrap();
     let comp = var("PM_NOISE_COMP").unwrap_or_else(|| project.open_comp.clone().unwrap());
-    let doc = Arc::new(project.document);
+    let mut document = project.document;
+    if var("PM_NOISE_TRIM").is_some() {
+        let from = first as f64 / fps as f64;
+        let to = (first + frames) as f64 / fps as f64;
+        let text = pm_model::json::to_canonical_string(&document.to_value().unwrap());
+        let mut root: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let on = |layer: &serde_json::Value| {
+            let start = layer["from"].as_f64().unwrap_or(0.);
+            start < to && start + layer["dur"].as_f64().unwrap_or(f64::MAX) > from
+        };
+        root["comps"][&comp]["layers"].as_array_mut().unwrap().retain(on);
+        document = pm_model::Document::new(Some(pm_model::json::parse(&root.to_string()).unwrap()), 1);
+    }
+    let doc = Arc::new(document);
     let assets = pm_eval::node::member(doc.root(), "assets");
     let mut media = MediaPaths::default();
     for (index, entry) in project.file.media.iter().enumerate() {
@@ -76,8 +91,9 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
     }
     let media = Arc::new(media);
     let at = |index: i64| Ticks::new(index * (TICKS_PER_SECOND / fps)).unwrap();
+    let lossless = var("PM_NOISE_PNG").is_some();
     let settings = ExportSettings {
-        format: ExportFormat::H264,
+        format: if lossless { ExportFormat::PngSequence { sixteen_bit: false } } else { ExportFormat::H264 },
         alpha: AlphaOutput::None,
         quality: QualityTier::High,
         size,
@@ -86,13 +102,17 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
         audio: false,
         audio_index_playhead: None,
         motion_blur: true,
-        color: OutputColor::Rec709QuickTime { candidate: QuickTimeTag::Cicp1_13_1 },
+        color: if lossless {
+            OutputColor::SrgbImage
+        } else {
+            OutputColor::Rec709QuickTime { candidate: QuickTimeTag::Cicp1_13_1 }
+        },
         precision: Precision::Float16,
         dither: false,
         draft_from_proxies: false,
         delivery: Default::default(),
     };
-    let destination = output.join("export.mp4");
+    let destination = if lossless { output.join("frames") } else { output.join("export.mp4") };
     let mut renderer = Renderer::headless().unwrap();
     renderer.set_document_effects(&doc, &[]).unwrap();
     fonts.sync(&mut renderer, &mut None);
@@ -121,6 +141,9 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
     .unwrap();
     let elapsed = started.elapsed().as_secs_f64();
     println!("NOISE_EXPORT frames={frames} wall_s={elapsed:.3} per_frame_ms={:.1}", elapsed * 1000. / frames as f64);
+    if lossless {
+        return;
+    }
     let status = Command::new("ffmpeg")
         .env_remove("DYLD_LIBRARY_PATH")
         .args(["-v", "error", "-y", "-i"])

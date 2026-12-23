@@ -816,32 +816,6 @@ fn set_easing(cx: &mut Cx<'_>, key_ids: &[String], curve: &EaseSpec) -> Result<(
     Ok(())
 }
 
-/// Write at a snapped layer-local time, including frames before a delayed layer.
-fn set_snapped_key(
-    prop: &mut Value,
-    time: f64,
-    value: Value,
-    ease: &str,
-    fps: f64,
-    new_id: impl FnOnce() -> String,
-) -> (String, bool) {
-    if time >= 0.0 {
-        return track::set_key_on(prop, time, value, ease, fps, false, new_id);
-    }
-    let keys = track::keys_mut(prop);
-    if let Some(key) = keys.iter_mut().find(|key| {
-        key.get("t")
-            .is_some_and(|t| (track::js_number(t) - time).abs() < 0.5 / fps)
-    }) {
-        values::obj(key).insert("v", value);
-        return (track::key_id(key), false);
-    }
-    let id = new_id();
-    keys.push(track::legacy_key(time, value, ease, id.clone()));
-    track::sort_keys(keys);
-    (id, true)
-}
-
 /// Inserts a new keyframe at `snapped` while preserving an existing enclosing
 /// numeric curve segment (via exact de Casteljau subdivision for Bézier
 /// segments, or hold propagation for held segments) so placing a keyframe on
@@ -1034,12 +1008,10 @@ fn add_key(
     let (loc, mut layer, channel, path) =
         properties::resolve(cx, layer_id, channel)?;
     let fps = track::safe_fps(cx.fps(loc.comp_id.as_deref()));
-    let min_time = track::local_time(&layer, 0.0).min(0.0);
-    let local = track::local_time(&layer, values::finite(time, "time")?.max(0.0));
-    let snapped = values::snap(local, fps).max(min_time);
+    let snapped = track::playhead_key_time(&layer, values::finite(time, "time")?, fps);
     let prop = channels::get_mut(&mut layer, &path).expect("resolved");
     let existing = track::keys_of(prop).iter().position(|k| {
-        (track::js_number(k.get("t").unwrap_or(&Value::Null)) - local).abs() < 0.5 / fps
+        (track::js_number(k.get("t").unwrap_or(&Value::Null)) - snapped).abs() < 0.5 / fps
     });
     match existing {
         Some(i) if toggle => {
@@ -1055,7 +1027,9 @@ fn add_key(
                     None => value_at(prop, snapped, &channel),
                 };
                 let (id, created) =
-                    set_snapped_key(prop, snapped, v, "linear", fps, || key_id.to_owned());
+                    track::set_snapped_key(prop, snapped, v, "linear", fps, false, || {
+                        key_id.to_owned()
+                    });
                 if created {
                     track::apply_easing(track::keys_mut(prop), &[(id, EaseSpec::linear(), None)])?;
                 } else {
@@ -1319,15 +1293,12 @@ fn paste(
         .iter()
         .zip(new_ids)
         .filter_map(|(c, id)| {
-            let at = values::js_round((c.at + time) * fps) / fps;
+            let at = values::snap(c.at + time, fps);
             (at >= -1e-9 && at <= duration + 1e-9).then(|| {
                 let mut k = c.key.clone();
                 let m = values::obj(&mut k);
                 m.insert("i", values::s(id));
-                m.insert(
-                    "t",
-                    Value::Number(values::js_round((at - from) * fps) / fps),
-                );
+                m.insert("t", Value::Number(at - from));
                 k
             })
         })
@@ -1335,8 +1306,10 @@ fn paste(
     if keys.is_empty() {
         return Ok(());
     }
-    let frame =
-        |k: &Value| values::js_round(track::js_number(k.get("t").unwrap_or(&Value::Null)) * fps);
+    let frame = |k: &Value| {
+        let local = track::js_number(k.get("t").unwrap_or(&Value::Null));
+        values::js_round((from + local) * fps)
+    };
     let frames: Vec<f64> = keys.iter().map(frame).collect();
     let list = track::keys_mut(prop);
     list.retain(|k| !frames.contains(&frame(k)));
@@ -1505,12 +1478,13 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
         for (time, value, key) in &next {
             let ease = key.ease.clone().unwrap_or_else(EaseSpec::linear);
             let time = values::snap(*time, fps).max(min_time);
-            let (id, _) = set_snapped_key(
+            let (id, _) = track::set_snapped_key(
                 prop,
                 time,
                 value.clone(),
                 ease.initial_preset(),
                 fps,
+                false,
                 || new_id("k"),
             );
             edits.push((id, ease, Some(key.hold)));

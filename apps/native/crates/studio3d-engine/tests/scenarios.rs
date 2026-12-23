@@ -818,6 +818,7 @@ fn export(source: &Source, salt: u32, frames: u32, w: u32, h: u32) -> Run {
             ticks: i64::from(f) * TPS / 30,
             width: w,
             height: h,
+            still: None,
         };
         let start = std::time::Instant::now();
         let r = service
@@ -929,6 +930,7 @@ fn hard_scenarios() {
                 ticks: i64::from(frames - 1) * TPS / 30,
                 width: w,
                 height: h,
+                still: None,
             };
             let rendered = service
                 .render(&r, request, Tier::Final { samples: spp, salt: 7, denoise: Denoise::Oidn })

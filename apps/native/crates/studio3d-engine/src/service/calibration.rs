@@ -448,6 +448,7 @@ mod tests {
             ticks: 0,
             width: 64,
             height: 48,
+            still: None,
         };
         let mut full = StudioService::default();
         full.render(

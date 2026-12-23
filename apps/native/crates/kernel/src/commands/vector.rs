@@ -479,7 +479,7 @@ fn edit_path(
 ) -> Result<(), CommandError> {
     let time = values::finite(time, "time")?;
     let fps = cx.fps(loc.comp_id.as_deref());
-    let local = track::local_time(layer, time);
+    let frame = track::playhead_key_time(layer, time, fps);
     let (steps, prefix) = locate_path(layer, path_id)?;
     if cx.origin().preserves_hand_edits(false) && properties::locked_intent(layer, &format!("{prefix}.path")) {
         return Err(invalid("This Path has protected hand edits."));
@@ -505,7 +505,6 @@ fn edit_path(
     let was_legacy = channel_fields.remove("legacyVertices").is_some()
         | channel_fields.remove("legacyShape").is_some();
     let selected_key = || {
-        let frame = values::snap(local, fps).max(0.0);
         track::keys_of(&channel).iter().position(|key| {
             key.get("t")
                 .and_then(Value::as_f64)
@@ -545,13 +544,13 @@ fn edit_path(
             source_path_id,
         } => {
             let target = morph_source(cx, loc, source_layer_id, source_path_id.as_deref(), time)?;
-            set_key(&mut channel, local, target, fps);
+            set_key(&mut channel, frame, target, fps);
         }
         PathEdit::SetMorphGeometry { geometry } => {
             let mut target = geometry.clone();
             validate_geometry(&target)?;
             ensure_ids(&mut target, "morph");
-            set_key(&mut channel, local, target, fps);
+            set_key(&mut channel, frame, target, fps);
         }
         PathEdit::OutlineStroke => {
             let mut style_at = |t: f64| {
@@ -631,7 +630,7 @@ fn edit_path(
         _ => {
             change_geometry(&mut at_time, edit, None)?;
             if keyed || matches!(edit, PathEdit::Key) {
-                set_key(&mut channel, local, at_time, fps);
+                set_key(&mut channel, frame, at_time, fps);
             } else {
                 values::obj(&mut channel).insert("v", at_time.encode());
             }
@@ -643,7 +642,7 @@ fn edit_path(
 }
 
 fn set_key(channel: &mut Value, time: f64, geometry: PathGeometry, fps: f64) {
-    track::set_key_on(
+    track::set_snapped_key(
         channel,
         time,
         geometry.encode(),

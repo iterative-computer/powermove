@@ -92,7 +92,7 @@ pub(super) struct Glow {
     /// Row where the leaves of cut triangles are listed.
     pieces: u32,
     /// Brightness of each material: now, and when its triangles were scanned.
-    bright: Vec<f32>,
+    pub(super) bright: Vec<f32>,
     scanned: Vec<f32>,
     exposure: f32,
     stale: bool,
@@ -649,7 +649,7 @@ fn read<T: bytemuck::AnyBitPattern + bytemuck::NoUninit>(device: &wgpu::Device, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::math::{v3, Vec3};
     use crate::scene::{Camera, Material, Object, Scene};
@@ -660,7 +660,7 @@ mod tests {
     }
 
     /// A damp floor below two small lamps, one of them half behind a post.
-    fn street() -> Scene {
+    pub(crate) fn street() -> Scene {
         let mut s = crate::scene::preset("hero", "starlight", 0.).unwrap();
         s.camera = Camera::lens(v3(0., 1.6, 6.), v3(0., 0., 0.), 35., 0.);
         s.environment = (Vec3::ZERO, Vec3::ZERO);
@@ -686,7 +686,7 @@ mod tests {
         s
     }
 
-    fn mean_and_noise(frames: &[Vec<f32>]) -> (Vec<f64>, f64) {
+    pub(crate) fn mean_and_noise(frames: &[Vec<f32>]) -> (Vec<f64>, f64) {
         let n = frames.len() as f64;
         let mut mean = vec![0f64; frames[0].len()];
         for f in frames {

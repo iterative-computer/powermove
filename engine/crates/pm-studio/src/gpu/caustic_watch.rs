@@ -96,6 +96,10 @@ impl Renderer {
             // The catcher's focus is composited apart from the traced light.
             self.uses_photons(false) && self.precompute_caustics
                 && self.uses_hardware_rt() && !self.has_shadow_catcher()
+                // Without the map a native trace lights the floor straight
+                // through glass. An answer comes frames after the glass, so
+                // its shadow would change shape in the middle of a shot.
+                && self.trace_mode() != 3
         });
         let Some(cadence) = cadence else {
             self.end_caustic_watch();
@@ -340,5 +344,27 @@ mod tests {
         // A still taken next is drawn in full.
         r.trace_instant_neural(1, 4, 64, true);
         assert!(!r.caustic_watch.muted());
+    }
+
+    /// Glass that comes into view has the shadow it keeps from its first frame.
+    #[cfg(feature = "oidn")]
+    #[test]
+    fn a_native_video_keeps_the_map_for_glass_still_out_of_view() {
+        use crate::oidn::Quality;
+        let mut r = Renderer::new(192, 108).unwrap();
+        if !r.has_hardware_rt() || !r.has_zero_copy_oidn() { return; }
+        let mut away = lens();
+        away.camera = Camera::lens(v3(4.9, 1.2, 4.), v3(4., 0., 4.), 24., 0.);
+        r.set_precomputed_caustics(true);
+        r.watch_caustics = Some(Cadence::Export);
+        r.export_temporal = true;
+        r.set_scene(&away, &away.prepare());
+        assert!(r.uses_photons(false));
+        for frame in 0..8 {
+            if frame == 6 { r.set_camera(&lens()); }
+            r.seed_salt = frame + 1;
+            r.render_instant_cycles_texture(1, 4, Quality::Balanced, false).unwrap();
+        }
+        assert_eq!(r.caustic_watch.maps, [true; 8]);
     }
 }

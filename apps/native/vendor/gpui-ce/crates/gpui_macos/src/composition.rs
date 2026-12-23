@@ -193,6 +193,50 @@ pub(crate) fn pending(view: usize, painted: bool) -> bool {
             || crate::native_control::pending(view))
 }
 
+thread_local! {
+    /// Views whose frames take the direct pace whatever they move, and for
+    /// how many holders.
+    static NEVER_WAITS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+}
+/// While it lives, no frame of the view's window waits on the main thread for
+/// a drawable: they come through the direct pace. For a host about to order a
+/// window over this one. The window server keeps back what this window
+/// presents until AppKit's transaction with that order commits, and a main
+/// thread waiting in `nextDrawable` cannot commit it: both would stand still
+/// for the layer's one second timeout.
+pub struct NeverWaits {
+    key: usize,
+    _main_thread: MainThreadMarker,
+}
+impl NeverWaits {
+    pub fn new(view: &NSView) -> Self {
+        let mtm = MainThreadMarker::new().expect("composition requires main thread");
+        let key = view as *const NSView as usize;
+        NEVER_WAITS.with(|n| *n.borrow_mut().entry(key).or_default() += 1);
+        Self {
+            key,
+            _main_thread: mtm,
+        }
+    }
+}
+impl Drop for NeverWaits {
+    fn drop(&mut self) {
+        NEVER_WAITS.with(|n| {
+            let mut n = n.borrow_mut();
+            if let Some(count) = n.get_mut(&self.key) {
+                *count -= 1;
+                if *count == 0 {
+                    n.remove(&self.key);
+                }
+            }
+        });
+    }
+}
+/// Whether a [`NeverWaits`] holds the view.
+pub(crate) fn never_waits(view: usize) -> bool {
+    NEVER_WAITS.with(|n| n.borrow().contains_key(&view))
+}
+
 /// Where a window's frames get their drawables (P-120).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pace {
