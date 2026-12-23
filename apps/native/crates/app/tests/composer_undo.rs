@@ -7,8 +7,8 @@
 use gpui_macos::native_text::{NativeTextSlot, TextKind};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSResponder, NSView,
-    NSWindow, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSResponder, NSTextView,
+    NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSUndoManager};
 
@@ -104,6 +104,55 @@ fn main() {
     assert!(!pm_shell::composer_passes(responder, "contextUndo"));
     undo.undo();
     assert_eq!(slot.value(), "", "the new draft's typing undoes");
+    window.makeFirstResponder(Some(&gpui));
+
+    // Leave another editor's typing on the window stack. Keep that editor
+    // alive so a misrouted Undo fails the assertion instead of crashing.
+    let previous = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+    previous.setAllowsUndo(true);
+    gpui.addSubview(&previous);
+    assert!(window.makeFirstResponder(Some(&previous)));
+    type_text(&previous, "Earlier edit");
+    settle();
+    window.makeFirstResponder(Some(&gpui));
+    previous.removeFromSuperview();
+    assert!(window.undoManager().unwrap().canUndo());
+
+    for kind in [TextKind::Composer, TextKind::Multiline, TextKind::Canvas] {
+        let comment = NativeTextSlot::new(&gpui, kind, "Comment", "");
+        let view = comment.native_view();
+        comment.begin_editing();
+        assert!(window.makeFirstResponder(Some(view)));
+        type_text(view, "First draft");
+        settle();
+        let history = view.undoManager().expect("local typing history");
+        assert!(history.canUndo(), "{kind:?} recorded typing");
+        // The Edit menu reaches NSWindow through the responder chain.
+        // Specify the window because this test never makes it key.
+        assert!(unsafe { app.sendAction_to_from(objc2::sel!(undo:), Some(&window), None) });
+        assert_eq!(previous.string().to_string(), "Earlier edit");
+        assert_eq!(comment.value(), "", "{kind:?} undoes its own typing");
+        assert!(unsafe { app.sendAction_to_from(objc2::sel!(redo:), Some(&window), None) });
+        assert_eq!(comment.value(), "First draft");
+        if kind == TextKind::Multiline {
+            // Also exercise closing with Redo pending.
+            history.undo();
+            assert!(history.canRedo());
+        }
+        window.makeFirstResponder(Some(&gpui));
+        drop(comment);
+        settle();
+        assert!(
+            !history.canUndo(),
+            "{kind:?} left undo targeting a closed editor"
+        );
+        assert!(
+            !history.canRedo(),
+            "{kind:?} left redo targeting a closed editor"
+        );
+    }
+    assert!(window.undoManager().unwrap().canUndo());
+    assert_eq!(previous.string().to_string(), "Earlier edit");
     window.close();
     println!("composer_undo: ok");
 }
