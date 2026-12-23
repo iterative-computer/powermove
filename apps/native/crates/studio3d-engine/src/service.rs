@@ -456,6 +456,14 @@ impl StudioService {
         Some(pm_render::scene3d::provider::FocusGrid { width, height, points })
     }
 
+    /// See [`pm_render::scene3d::provider::Backend::release_at_rest`].
+    pub fn release_at_rest(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_at_rest();
+            self.last_trace_size = None;
+        }
+    }
+
     /// See [`pm_render::scene3d::provider::Backend::expect_motion`].
     pub fn expect_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
@@ -883,7 +891,7 @@ impl StudioService {
         }
         // Release the previous frame before allocating the next output.
         self.held_frame = None;
-        let reset = self
+        let mut reset = self
             .previous
             .as_ref()
             .is_none_or(|(r, k)| r != &request || *k != key)
@@ -1007,7 +1015,7 @@ impl StudioService {
             width = request.width;
             height = request.height;
         }
-        renderer.resize(width, height)?;
+        reset |= renderer.resize(width, height)?;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!(
                 "STUDIO_ROUTE path={path:?} instant_cycles={instant_cycles} instant_export={instant_export} \

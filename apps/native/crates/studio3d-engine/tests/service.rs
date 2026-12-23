@@ -3059,6 +3059,50 @@ fn a_scaler_made_ahead_draws_the_same_frames() {
     }
 }
 
+/// What a scene lets go of at rest is not seen: motion, stills and refinement
+/// go on with the pictures they would have drawn anyway.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_scene_released_at_rest_draws_the_same_frames() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Viewer(Source);
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> { self.0.scene(req) }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Viewer(Source::new());
+    let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
+    let draw = |size: (u32, u32), tiers: &[Tier], rest: bool| {
+        let mut service = StudioService::for_image_comparison();
+        let mut drawn = Vec::new();
+        for (frame, &tier) in tiers.iter().enumerate() {
+            let ticks = if matches!(tier, Tier::QualityRefine { .. }) { 0 } else { frame as i64 * FRAME_30 };
+            let at = SceneRequest { ticks, width: size.0, height: size.1, ..request() };
+            let picture = service.render(&source, at, tier).unwrap();
+            if !picture.hardware_rt { return None; }
+            if rest { service.release_at_rest(); }
+            drawn.push(pixels(&service, &picture));
+        }
+        Some(drawn)
+    };
+    let refine = |samples| Tier::QualityRefine { samples };
+    for size in [(3200, 1800), (1280, 720)] {
+        let tiers = [still, Tier::QualityPlayback, still, still];
+        let Some(plain) = draw(size, &tiers, false) else { return };
+        assert!(draw(size, &tiers, true).unwrap() == plain, "{size:?}");
+        let refined = draw(size, &[refine(8), refine(16)], true).unwrap();
+        assert!(refined[1] == draw(size, &[refine(16)], false).unwrap()[0], "{size:?} refined");
+    }
+}
+
 /// Auto may change the size of a playing scene. The first frame at the other
 /// size has no history: it looks like one that was drawn at that size all
 /// along, not like a flash of grain.
