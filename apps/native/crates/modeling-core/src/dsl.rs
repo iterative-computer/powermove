@@ -620,7 +620,12 @@ impl<'a> Eval<'a> {
             self.bump();
             Ok(())
         } else {
-            Err("unexpected token")
+            Err(match expected {
+                Tok::RParen => "expected ) or ,",
+                Tok::LParen => "expected (",
+                Tok::Comma => "expected ,",
+                _ => "unexpected token",
+            })
         }
     }
     #[inline(never)]
@@ -652,6 +657,9 @@ impl<'a> Eval<'a> {
             return idx;
         }
         let idx = self.materials.len();
+        if Material::known(name).is_none() {
+            self.warn(self.pos - 1, "no material of this name, so it stays plain");
+        }
         self.materials.push(Material::preset(name));
         self.mat_map.insert(name, idx);
         idx

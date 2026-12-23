@@ -161,6 +161,8 @@ fn likely_mistakes_come_with_a_warning() {
     assert_eq!(w.len(), 1);
     assert!(w[0].starts_with("1:5: this cut misses"), "{w:?}");
     assert!(warned("B(4)-C(1)-B(1)@2,,").is_empty());
+    assert!(warned("B(1):stel")[0].contains("no material of this name"));
+    assert!(warned("M body #c33\nB(1):body\nB(1):steel").is_empty());
     assert_eq!(scene("B(1)+B(1)@5,,").parts[0].pieces, 2);
     assert_eq!(scene("B(1)+B(1)@.5,,").parts[0].pieces, 1);
 }
@@ -221,6 +223,10 @@ fn bevels_follow_the_edges_of_cut_and_joined_bodies() {
     let both = volume("(B(4,1,4)-C(1,0))bev(rim,.05,1)");
     assert!(((hole - both) - 2.0 * (hole - top)).abs() < 1e-9);
     fails("(B(1)-C(.1,0))bev(sides,.1)", "unknown");
+    fails("B(1)bev(all,.6,1)", "wider than the body");
+    fails("B(1,2,3", "expected )");
+    // Three crossed cylinders.
+    assert!((volume("B(1)bev(all,.5,8)") - (2.0 - 2.0f64.sqrt())).abs() < 0.02);
 }
 
 #[test]

@@ -497,6 +497,17 @@ pub fn bevel(m: &Mesh, edges: &str, width: f64, steps: usize) -> Result<Mesh> {
         return Err("no matching bevel edges");
     }
     let mut res = stitch(faces, None)?;
+    // A bevel may take corners off a flat side, but not the whole side.
+    let (old, new) = (m.bounds(), res.bounds());
+    let slack = 1e-6 * old.extent().max_elem();
+    let gone = |n: V3| {
+        let k = n.abs().max_axis();
+        n.get(k).abs() > 1.0 - 1e-9
+            && if n.get(k) > 0.0 { new.max.get(k) < old.max.get(k) - slack } else { new.min.get(k) > old.min.get(k) + slack }
+    };
+    if ns.iter().any(|&n| gone(n)) {
+        return Err("bevel is wider than the body has room for");
+    }
     res.analytic_clean = true;
     Ok(res)
 }
