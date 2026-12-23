@@ -117,9 +117,16 @@ struct Ahead {
     output: (u32, u32),
     job: std::thread::JoinHandle<Result<Loose, String>>,
 }
+/// Lets go of a scaler no frame is encoded with any more.
+fn retire(context: Loose) {
+    if !context.0.is_null() {
+        // Waits for its last frames.
+        unsafe { studio_metalfx_detach_textures(context.0) };
+    }
+}
 
 pub(super) struct MetalFX {
-    /// Null while the next one is made (`ahead`).
+    /// Null once it made way for the next one (`ahead`).
     context: *mut c_void,
     ahead: Option<Ahead>,
     queue: wgpu::Queue,
@@ -961,6 +968,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
     }
     pub(super) fn park(&mut self, device: &wgpu::Device) {
         self.valid = false;
+        self.ahead = None;
         self.guide_group = None;
         self.distance_group = None;
         self.stable = [None, None];
@@ -1089,12 +1097,13 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         self.stabilize_groups = [None, None];
         self.stable_valid = false;
         self.invalidate_pack_groups();
-        let previous = std::mem::replace(&mut self.context, std::ptr::null_mut());
-        if !previous.is_null() {
-            unsafe {
-                studio_metalfx_detach_textures(previous);
-                studio_metalfx_destroy(previous);
-            }
+        let ahead = self.ahead.take().filter(|a| (a.input, a.output) == ((iw, ih), (ow, oh)));
+        let previous = Loose(std::mem::replace(&mut self.context, std::ptr::null_mut()));
+        if ahead.is_some() {
+            // The next one is there already: do not wait for this one's frames.
+            std::thread::spawn(move || retire(previous));
+        } else {
+            retire(previous);
         }
         self.inputs.clear();
         if output_changed {
@@ -1119,7 +1128,6 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                 });
             }
         }
-        let ahead = self.ahead.take().filter(|a| (a.input, a.output) == ((iw, ih), (ow, oh)));
         self.context = match ahead.and_then(|a| a.job.join().ok()?.ok()) {
             Some(mut made) => std::mem::replace(&mut made.0, std::ptr::null_mut()),
             None => create_context(device, &self.queue, (iw, ih), (ow, oh), self.synchronous_init)?,
@@ -1129,21 +1137,21 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         self.output_size = (ow, oh);
         Ok(())
     }
-    /// Swaps the scaler for one of the next size on another thread. The
-    /// pictures made with this one stay, and it goes first, as in `resize_io`.
-    fn resize_ahead(&mut self, device: &wgpu::Device, input: (u32, u32), output: (u32, u32)) {
-        if self.ahead.as_ref().is_some_and(|a| (a.input, a.output) == (input, output)) {
-            return;
+    fn comes(&self, input: (u32, u32), output: (u32, u32)) -> bool {
+        self.ahead.as_ref().is_some_and(|a| (a.input, a.output) == (input, output))
+    }
+    /// Makes a scaler of the next size on another thread. This one draws until
+    /// then, or makes way first, as in `resize_io`; its pictures stay.
+    fn resize_ahead(&mut self, device: &wgpu::Device, input: (u32, u32), output: (u32, u32), keep: bool) {
+        let mut previous = Loose(std::ptr::null_mut());
+        if !keep {
+            previous.0 = std::mem::replace(&mut self.context, std::ptr::null_mut());
+            self.valid = false;
+            self.input_size = (0, 0);
         }
-        let previous = Loose(std::mem::replace(&mut self.context, std::ptr::null_mut()));
-        self.valid = false;
-        self.input_size = (0, 0);
         let (device, queue, synchronous) = (device.clone(), self.queue.clone(), self.synchronous_init);
         let job = std::thread::Builder::new().name("pm-studio-scaler".into()).spawn(move || {
-            if !previous.0.is_null() {
-                unsafe { studio_metalfx_detach_textures(previous.0) };
-            }
-            drop(previous);
+            retire(previous);
             create_context(&device, &queue, input, output, synchronous).map(Loose)
         });
         self.ahead = job.ok().map(|job| Ahead { input, output, job });
@@ -1163,19 +1171,20 @@ impl Renderer {
         Some(unsafe{studio_metal_allocated_bytes(raw)})
     }
     /// Frames traced at `input` and scaled to `output` come next: makes their
-    /// scaler on another thread. At 4K it takes about 80 ms. Smaller ones
-    /// are parked instead.
-    pub fn expect_scaler(&mut self, input: (u32, u32), output: (u32, u32)) {
+    /// scaler on another thread. At 4K it takes about 80 ms. Whether they can
+    /// be drawn without waiting for it. In a `moving` picture others are drawn
+    /// until then; at rest a large scaler makes way, not to hold two.
+    pub fn expect_scaler(&mut self, input: (u32, u32), output: (u32, u32), moving: bool) -> bool {
         let is = |f: &MetalFX| (f.input_size, f.output_size) == (input, output);
         if !self.metalfx_enabled || self.parked_fx.as_ref().is_some_and(is) {
-            return;
+            return true;
         }
-        if let Some(fx) = &mut self.metalfx
-            && !is(fx)
-            && !parks(fx.input_size, fx.output_size)
-        {
-            fx.resize_ahead(&self.device, input, output);
+        let Some(fx) = self.metalfx.as_mut().filter(|fx| !is(fx)) else { return true };
+        if !fx.comes(input, output) {
+            let keep = moving || parks(fx.input_size, fx.output_size);
+            fx.resize_ahead(&self.device, input, output, keep);
         }
+        fx.ahead.as_ref().is_none_or(|ahead| ahead.job.is_finished())
     }
     /// Drop the scaler parked for the paused picture. Its textures went when it
     /// was parked, but a scaler's own memory is 190 to 340 MB at 1080p. While
@@ -1854,6 +1863,7 @@ impl Renderer {
             });
             if texture_only && self.metalfx.as_ref().is_some_and(|f| {
                 f.ray_queries == rt && parks(f.input_size, f.output_size)
+                    && !f.context.is_null() && !f.comes(input, (ow, oh))
                     && (parked.is_some()
                         || !parks(input, (ow, oh))
                         || growing)

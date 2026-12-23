@@ -867,10 +867,8 @@ impl Renderer {
             .map_or_else(Default::default, |p| p.counters())
     }
     /// See [`crate::scene3d::provider::Backend::expect_motion`].
-    pub fn expect_studio_motion(&mut self, width: u32, height: u32) {
-        if let Some(provider) = self.scene3d.provider.as_mut() {
-            provider.expect_motion(width, height);
-        }
+    pub fn expect_studio_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
+        self.scene3d.provider.as_mut().is_none_or(|p| p.expect_motion(width, height, moving))
     }
     pub fn studio_focus_grid(
         &mut self, request: &crate::scene3d::provider::SceneRequest,

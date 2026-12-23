@@ -2904,8 +2904,8 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
     check(true, Path::Temporal);
 }
 
-/// Above 1440 lines the scaler is made again for each size. One made ahead for
-/// motion, or for a size that never comes, draws the same pictures.
+/// A scaler made ahead for motion, or for a size that never comes, draws the
+/// same pictures as one made when its first frame needs it.
 #[cfg(all(feature = "metalfx", target_os = "macos"))]
 #[test]
 fn a_scaler_made_ahead_draws_the_same_frames() {
@@ -2925,23 +2925,30 @@ fn a_scaler_made_ahead_draws_the_same_frames() {
     }
     let source = Viewer(Source::new());
     let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
-    let draw = |expected: Option<(u32, u32)>| {
+    let draw = |(width, height): (u32, u32), expected: Option<(u32, u32)>| {
         let mut service = StudioService::for_image_comparison();
         let mut drawn = Vec::new();
         for (frame, tier) in [still, Tier::QualityPlayback, Tier::QualityPlayback, still].into_iter().enumerate() {
-            let at = SceneRequest { ticks: frame as i64 * FRAME_30, width: 3200, height: 1800, ..request() };
+            let at = SceneRequest { ticks: frame as i64 * FRAME_30, width, height, ..request() };
             let picture = service.render(&source, at, tier).unwrap();
             if !picture.hardware_rt || picture.timings.export_path.is_none() { return None; }
             if let Some((width, height)) = expected {
-                service.expect_motion(width, height);
+                let moving = tier == Tier::QualityPlayback;
+                let start = std::time::Instant::now();
+                while !service.expect_motion(width, height, moving) {
+                    assert!(start.elapsed().as_secs() < 20, "never ready");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             drawn.push(pixels(&service, &picture));
         }
         Some(drawn)
     };
-    let Some(plain) = draw(None) else { return };
-    for size in [(3200, 1800), (1600, 900)] {
-        assert!(draw(Some(size)).unwrap() == plain, "{size:?}");
+    for size in [(3200, 1800), (1280, 720)] {
+        let Some(plain) = draw(size, None) else { return };
+        for expected in [size, (1600, 900)] {
+            assert!(draw(size, Some(expected)).unwrap() == plain, "{size:?} {expected:?}");
+        }
     }
 }
 

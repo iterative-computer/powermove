@@ -1947,12 +1947,14 @@ impl Engine {
     }
 
     /// The next moving 3D frame is likely one of `spec`: has its scaler made on
-    /// another thread. (A zoomed view's 3D has another size, and waits for it.)
-    pub(crate) fn expect_studio_motion(&mut self, spec: &FrameSpec) {
-        if self.studio_source.is_some() && !spec.output.is_zoomed() {
-            let size = spec.render_size();
-            self.renderer.expect_studio_motion(size.width, size.height);
+    /// another thread. Whether it is there. (A zoomed view's 3D has another
+    /// size: its first frame makes it.)
+    pub(crate) fn expect_studio_motion(&mut self, spec: &FrameSpec, moving: bool) -> bool {
+        if self.studio_source.is_none() || spec.output.is_zoomed() {
+            return true;
         }
+        let size = spec.render_size();
+        self.renderer.expect_studio_motion(size.width, size.height, moving)
     }
 
     /// What a frame of `scene` reads besides its document, as observed: its

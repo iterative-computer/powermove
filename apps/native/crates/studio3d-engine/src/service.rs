@@ -418,15 +418,16 @@ impl StudioService {
         Some(pm_render::scene3d::provider::FocusGrid { width, height, points })
     }
 
-    /// Moving frames of this size are likely next.
-    pub fn expect_motion(&mut self, width: u32, height: u32) {
+    /// See [`pm_render::scene3d::provider::Backend::expect_motion`].
+    pub fn expect_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         if let (Some(renderer), Some(scene)) = (&mut self.renderer, &self.geometry_identity) {
             let dense = scene.extracted.triangle_count >= DENSE_TRIANGLES;
-            renderer.expect_scaler(interactive_size(width, height, dense, true), (width, height));
+            let traced = interactive_size(width, height, dense, true);
+            return renderer.expect_scaler(traced, (width, height), moving);
         }
-        #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
-        let _ = (width, height);
+        let _ = (width, height, moving);
+        true
     }
 
     /// Top-left normalized composition coordinates, pinhole camera, world-space

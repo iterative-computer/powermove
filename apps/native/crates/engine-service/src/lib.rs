@@ -2476,6 +2476,8 @@ struct Runtime {
     was_playing: bool,
     auto: policy::AutoQuality,
     studio_auto: policy::StudioAuto,
+    /// The scale of the moving 3D frame before this one.
+    studio_scale: Option<f64>,
     /// A transient refusal: draw again no earlier than this.
     not_before: f64,
     /// Frames in a row the layer gave no drawable (`nextDrawable` returned
@@ -3860,10 +3862,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         })
                     {
                         r.studio_auto.rested(f.stamp.doc_id, ms, f.spec.scale);
-                        engine.expect_studio_motion(&FrameSpec {
-                            scale: r.studio_auto.scale(),
-                            ..f.spec
-                        });
+                        let spec = FrameSpec { scale: r.studio_auto.scale(), ..f.spec };
+                        engine.expect_studio_motion(&spec, false);
                     }
                     let cost = (t.completed - t.worker_start) * 1000.;
                     #[cfg(test)]
@@ -4424,6 +4424,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     was_playing: false,
                     auto: Default::default(),
                     studio_auto: Default::default(),
+                    studio_scale: None,
                     not_before: 0.,
                     drawable_misses: 0,
                     refusals: 0,
@@ -4858,7 +4859,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 r.studio_auto.content = scene.doc.edition();
                 r.studio_auto.transport = transport_running;
             }
-            let grid = (motion || opening).then(|| {
+            let mut grid = (motion || opening).then(|| {
                 let output = v.config.output;
                 r.studio_auto.motion(
                     v.stamp.doc_id, &scene.comp, (output.width, output.height), project_frame * 1000.,
@@ -4866,6 +4867,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             });
             if studio_scene && !motion {
                 r.studio_auto.rest();
+            }
+            let before = r.studio_scale.take();
+            if motion && let Some((scale, epoch)) = &mut grid {
+                // A moving picture keeps its size until the scaler for the next
+                // one is made. Those frames say nothing about the next size.
+                if let Some(before) = before.filter(|before| before != scale) {
+                    let output = v.config.output;
+                    let next = FrameSpec { scale: *scale, ..FrameSpec::exact(time, output) };
+                    if !engine.expect_studio_motion(&next, true) {
+                        (*scale, *epoch) = (before, epoch.wrapping_sub(1));
+                    }
+                }
+                r.studio_scale = Some(*scale);
             }
             let studio_epoch = grid.filter(|_| motion).map(|(_, epoch)| epoch);
             let quality = if capture {
