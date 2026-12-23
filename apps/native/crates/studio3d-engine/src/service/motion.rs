@@ -710,6 +710,7 @@ mod tests {
     fn real_frame_rates_start_history_and_reject_skips() {
         let a = SceneRequest {
             composition: "shot".into(), revision: 2, ticks: 0, width: 1920, height: 1080,
+            still: None,
         };
         let key = &[0, 1, 2];
         let check = |f: &Export, dt| {
@@ -740,6 +741,7 @@ mod tests {
             ticks: 0,
             width: 256,
             height: 144,
+            still: None,
         };
         let b = SceneRequest {
             ticks: TICKS_PER_SECOND / 30,
@@ -792,6 +794,7 @@ mod tests {
             ticks: 0,
             width: 1920,
             height: 1080,
+            still: None,
         };
         let b = SceneRequest {
             ticks: TICKS_PER_SECOND / 30,

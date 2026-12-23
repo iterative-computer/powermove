@@ -24,6 +24,17 @@ struct Refine {
 struct Args { count: atomic<u32>, x: u32, y: u32, z: u32 }
 @group(0) @binding(4) var<storage, read_write> args: Args;
 
+// The doubt left on fine detail in focus, which shows sooner.
+const DETAIL_DOUBT = 0.017;
+// About what the first look took of such a pixel (see trace_pixel).
+const FIRST_LOOK = 6.;
+
+// Samples to add, in whole sets, until the squared doubt `now` is down to
+// `goal` squared: it falls with their number.
+fn settle(now: f32, goal: f32, most: f32) -> f32 {
+  return clamp(8. * ceil(FIRST_LOOK * (now / (goal * goal) - 1.) / 8.), 0., most);
+}
+
 const BLOCK = 4;
 // The blocks of a tile and its eight neighbours, with one more all around.
 const SPAN = 8;
@@ -57,6 +68,7 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
   // Include four pixels around this tile. Cover both sides of a
   // material boundary and the interior of small curved highlights.
   var details = 0.;
+  var worst = 0.;
   var block: array<vec2f, 64>;
   for (var b = 0; b < SPAN * SPAN; b++) {
     let p = clamp(vec2i(tile.xy) * 2 - 3 + vec2i(b % SPAN, b / SPAN), vec2i(0), size - 1);
@@ -64,6 +76,7 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
     block[b] = sample.xy;
     if (b % SPAN >= 2 && b % SPAN <= 5 && b / SPAN >= 2 && b / SPAN <= 5) {
       details += sample.z;
+      worst = max(worst, sample.y);
     }
   }
   var doubt = 0.;
@@ -84,8 +97,8 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
   var extra = 0.;
   if (need > Q.limits.x) { extra = min(8. * ceil(saturate((need - Q.limits.x) / (Q.limits.y - Q.limits.x)) * most / 8. + 1e-3), most); }
   // Isolated detail is hard to denoise, and averaged tile contrast misses
-  // it. Two sets settle it: more only cost time without showing.
-  if (details > 0. && doubt > 0.) { extra = max(extra, f32(Q.dims.w)); }
+  // it. Much of it is clean already: go by the block in most doubt.
+  if (details > 0.) { extra = max(extra, settle(worst, DETAIL_DOUBT, f32(Q.dims.w))); }
   let id = tile.y * tiles().x + tile.x;
   scratch[blocks().x * blocks().y + id] = vec4f(extra, 0., 0., 0.);
   if (extra > 0.) { ebuf[list() + 1u + atomicAdd(&args.count, 1u)] = vec4f(f32(id), 0., 0., 0.); }

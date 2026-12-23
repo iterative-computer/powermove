@@ -96,6 +96,8 @@ impl Renderer {
             // The catcher's focus is composited apart from the traced light.
             self.uses_photons(false) && self.precompute_caustics
                 && self.uses_hardware_rt() && !self.has_shadow_catcher()
+                // That kernel keeps its film footprint where the answer goes.
+                && !(self.trace_mode() == 3 && self.can_trace_opaque_native())
         });
         let Some(cadence) = cadence else {
             self.end_caustic_watch();

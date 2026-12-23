@@ -83,6 +83,7 @@ fn request() -> SceneRequest {
         ticks: 0,
         width: 64,
         height: 48,
+        still: None,
     }
 }
 fn pixels(
@@ -1067,6 +1068,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
         ticks: 0,
         width: 1920,
         height: 1080,
+        still: None,
     };
     let tier = Tier::Final {
         samples: 128,

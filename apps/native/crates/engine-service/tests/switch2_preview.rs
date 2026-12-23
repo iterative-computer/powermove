@@ -84,6 +84,7 @@ fn switch2_fast_preview_matches_full(file: &Path, output: &Path, fonts: &RenderF
             ticks: ticks.get(),
             width: size.width,
             height: size.height,
+            still: None,
         };
         fonts.sync(&mut renderer, &mut None);
         studio::attach_with_camera_fonts(

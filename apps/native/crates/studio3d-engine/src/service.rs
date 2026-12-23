@@ -40,6 +40,30 @@ fn next_video_frame(prev: &SceneRequest, next: &SceneRequest) -> bool {
             .contains(&next.ticks.saturating_sub(prev.ticks))
 }
 
+/// Draw fresh paths on every video frame. The export history averages them,
+/// where a repeated pattern would stay on screen.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn frame_salt(salt: u32, ticks: i64) -> u32 {
+    if std::env::var_os("STUDIO_FIXED_SALT").is_some() {
+        return salt;
+    }
+    salt.wrapping_add((ticks / (pm_protocol::common::TICKS_PER_SECOND / 240).max(1)) as u32)
+}
+
+/// What every native trace sets on the renderer, whichever way it is driven.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics: bool, video: bool, salt: u32) {
+    r.live = false;
+    r.sampling_policy = q.sampling;
+    r.detail_samples = q.max_samples;
+    r.caustics_enabled = caustics;
+    r.set_precomputed_caustics(caustics);
+    // As in the temporal path: video leaves out a map that does not show, and
+    // looks again as the shot goes on.
+    r.watch_caustics = (video && !q.unhurried()).then_some(pm_studio::gpu::Cadence::Export);
+    r.set_time_seed(salt);
+}
+
 fn final_trace_size(
     request: &SceneRequest,
     native: bool,
@@ -141,6 +165,8 @@ fn same_geometry(a: &Extracted, b: &Extracted) -> bool {
     a.geometry_digest == b.geometry_digest
 }
 pub mod calibration;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod exposure;
 mod motion;
 use pm_studio::strategy::{Features, Path};
 #[cfg(feature = "oidn")]
@@ -1478,13 +1504,7 @@ impl StudioService {
                 _ => 0,
             };
             let salt = salt.wrapping_add(salt_offset());
-            // Draw fresh paths on every video frame. The export history
-            // averages them, where a repeated pattern would stay on screen.
-            let salt = if sequence_export && std::env::var_os("STUDIO_FIXED_SALT").is_none() {
-                salt.wrapping_add((request.ticks / (pm_protocol::common::TICKS_PER_SECOND / 240).max(1)) as u32)
-            } else {
-                salt
-            };
+            let salt = if sequence_export { frame_salt(salt, request.ticks) } else { salt };
             // Use variable stream-compacted adaptive tracing and Quality::High
             // OIDN on stills and Full Quality viewer frames, honoring authored
             // sample bounds and noise thresholds (including custom <32 spp and
@@ -1555,12 +1575,7 @@ impl StudioService {
                 }
             };
             let r = self.renderer.as_mut().unwrap();
-            r.live = false;
-            r.sampling_policy = q.sampling;
-            r.detail_samples = q.max_samples;
-            r.caustics_enabled = q.caustics && !(preview_final && heavy);
-            r.set_precomputed_caustics(q.caustics && !(preview_final && heavy));
-            r.set_time_seed(salt);
+            configure_native(r, &q, q.caustics && !(preview_final && heavy), sequence_export, salt);
             // Consecutive video frames reuse the previous frame's denoised
             // result where the same surface is visible, within its noise.
             let follows = self.previous.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, &request));
@@ -2532,6 +2547,7 @@ mod tests {
     fn heavy_native_sequence_keeps_the_same_full_size_after_frame_zero() {
         let request = SceneRequest {
             composition: "street".into(), revision: 3, ticks: 0, width: 1921, height: 1081,
+            still: None,
         };
         for half in [false, true] {
             for heavy in [false, true] {
@@ -2548,6 +2564,7 @@ mod tests {
     fn photon_forecast_is_only_seeded_at_playback_start() {
         let prev = SceneRequest {
             composition: "street".into(), revision: 3, ticks: 0, width: 714, height: 402,
+            still: None,
         };
         let next = SceneRequest { ticks: 23_520_000, ..prev.clone() };
         let playing = Some(Tier::QualityPlayback);
@@ -2721,6 +2738,7 @@ mod tests {
             ticks: 0,
             width: 320,
             height: 180,
+            still: None,
         };
         let err = service
             .prepare_scene(

@@ -366,6 +366,9 @@ fn change_trust(@builtin(global_invocation_id) g: vec3u) {
   tiles[base + 2u * plane + g.y * n.x + g.x] = vec2f(trust, sigma);
 }
 
+// How far out of focus a pixel is: 0 where it can show detail, 1 where it cannot.
+fn softness(i: u32) -> f32 { return smoothstep(1.0, 2.5, normals[i].w); }
+
 @compute @workgroup_size(8, 8)
 fn blend(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= T.dims.x || g.y >= T.dims.y) { return; }
@@ -375,7 +378,8 @@ fn blend(@builtin(global_invocation_id) g: vec3u) {
   let e = hist_out[i];
   let bn = unpack2x16float(e.y);
   if (bitcast<f32>(e.w) <= 0.0) { return; }
-  if (bn.y <= 0.0) {
+  let soft = softness(i);
+  if (bn.y <= 0.0 && soft <= 0.0) {
     // Nothing to lean on: this frame starts the history.
     hist_out[i] = vec4u(e.x, pack2x16float(vec2f(bn.x, 1.0)), e.z, e.w);
     return;
@@ -417,8 +421,42 @@ fn blend(@builtin(global_invocation_id) g: vec3u) {
   // screen has almost no band at all.
   let band = min(T.k.x * sigma, T.energy.w * lum) + T.k.z * lum + T.k.w;
   let clipped = clamp(hist, cur - vec3f(band), cur + vec3f(band));
-  let count = min(mix(1.0, bn.y + 1.0, area.x), T.k.y);
-  let result = max(mix(clipped, cur, 1.0 / count), vec3f(0.0));
+  var correction = select(vec3f(0.0), clipped - cur, bn.y > 0.0);
+  var seen = max(bn.y, 0.0);
+  var share = select(0.0, 1.0, bn.y > 0.0);
+  if (soft > 0.0) {
+    // Out of focus, lens samples give neighbours the distance, and so the
+    // history, of different surfaces. Taken pixel by pixel that is grain on
+    // what should be smooth. Nothing here is finer than the blur, so what
+    // history has to say is not either: take it from the pixels around.
+    let reach = clamp(i32(normals[i].w * 0.4), 1, 3);
+    var sum = vec3f(0.0);
+    var frames = 0.0;
+    var found = 0.0;
+    var all = 0.0;
+    for (var dy = -2; dy <= 2; dy++) {
+      for (var dx = -2; dx <= 2; dx++) {
+        let q = vec2i(g.xy) + vec2i(dx, dy) * reach;
+        if (any(q < vec2i(0)) || q.x >= i32(w) || q.y >= i32(h)) { continue; }
+        let j = u32(q.y) * w + u32(q.x);
+        let a = softness(j) * exp(-f32(dx * dx + dy * dy) / 4.0);
+        let t = hist_out[j];
+        let tn = unpack2x16float(t.y);
+        all += a;
+        if (bitcast<f32>(t.w) <= 0.0 || tn.y <= 0.0) { continue; }
+        sum += a * clamp(vec3f(unpack2x16float(t.x), tn.x) - max(denoised[j].xyz, vec3f(0.0)), vec3f(-band), vec3f(band));
+        frames += a * tn.y;
+        found += a;
+      }
+    }
+    if (found > 0.0) {
+      correction = mix(correction, sum / found, soft);
+      seen = mix(seen, frames / found, soft);
+      share = mix(share, found / all, soft);
+    }
+  }
+  let count = min(mix(1.0, seen + 1.0, area.x * share), T.k.y);
+  let result = max(cur + correction * (1.0 - 1.0 / count), vec3f(0.0));
   hist_out[i] = vec4u(pack2x16float(result.xy), pack2x16float(vec2f(result.z, count)), e.z, e.w);
 }
 

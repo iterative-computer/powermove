@@ -4,12 +4,30 @@
 //! shadow one surface at a time. Nearly everything in a scene is solid, so
 //! instances made only of solid materials carry their own ray mask: any hit on
 //! them ends the shadow ray, and only the rest is walked.
+//!
+//! Shadow rays have instances of their own for that, so that one ray usually
+//! has the answer: a hit on a marked instance is a shadow, and so is light
+//! after a miss. A mesh can be nearly all solid too, like a laptop with a glass
+//! lens: there its solid and its clear triangles are two such instances.
+use std::ops::Range;
+
 use super::{RtGeometry, RtPlacement};
 use crate::scene::{GpuMaterial, GpuTri};
 
-/// Ray masks. Must match SOLID and CLEAR in gpu.rs's ray queries.
+/// Instance masks. Must match the ray masks in gpu.rs's RT_WGSL.
 pub(super) const SOLID: u8 = 1;
-pub(super) const CLEAR: u8 = 2;
+/// Something to walk through. It is its own shadow.
+pub(super) const CLEAR: u8 = MIXED | CLEAR_SHADOW;
+/// Walked like CLEAR, with its two parts beside it.
+pub(super) const MIXED: u8 = 2;
+/// Only for shadow rays: what is solid, and what is clear in a mixed instance.
+pub(super) const SOLID_SHADOW: u8 = 4;
+pub(super) const CLEAR_SHADOW: u8 = 8;
+/// The custom data of SOLID_SHADOW. Others hold a triangle there, or 0.
+pub(super) const BLOCKS: u32 = 0xff_ffff;
+
+/// Smaller meshes are walked as quickly as they are tested in two parts.
+const SPLIT_TRIANGLES: u32 = 512;
 
 /// Meshes rarely interleave materials. Past this many changes along the
 /// triangle list, every instance keeps the complete walk.
@@ -23,6 +41,13 @@ enum Solidity {
     Layer(usize),
 }
 
+/// The triangles of a mixed mesh, as ranges over the whole scene's.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub(super) struct Split {
+    pub solid: Vec<Range<u32>>,
+    pub clear: Vec<Range<u32>>,
+}
+
 #[derive(Default)]
 pub(super) struct Solids {
     /// (first triangle, material), in triangle order.
@@ -31,10 +56,15 @@ pub(super) struct Solids {
     overflow: bool,
     /// (first triangle, triangles) of each instance.
     spans: Vec<(u32, u32)>,
+    /// One mesh without placements, which is not split.
+    whole: bool,
     materials: Vec<Solidity>,
     /// The texture opacity that `masks` was derived from.
     layers: Vec<bool>,
     masks: Vec<u8>,
+    splits: Vec<Split>,
+    /// The split of each instance with MIXED for a mask.
+    split_of: Vec<Option<usize>>,
 }
 
 impl Solids {
@@ -67,7 +97,8 @@ impl Solids {
         layers: &[bool],
     ) {
         self.materials = materials.iter().map(solidity).collect();
-        self.spans = if placements.is_empty() {
+        self.whole = placements.is_empty();
+        self.spans = if self.whole {
             vec![(0, self.triangles)]
         } else {
             placements
@@ -82,14 +113,22 @@ impl Solids {
         &self.masks
     }
 
-    /// New masks when texture opacity changed since the last update.
-    pub fn refresh(&mut self, layers: &[bool]) -> Option<&[u8]> {
+    pub fn splits(&self) -> &[Split] {
+        &self.splits
+    }
+
+    pub fn split_of(&self) -> &[Option<usize>] {
+        &self.split_of
+    }
+
+    /// Whether texture opacity changed the masks or splits since the last update.
+    pub fn refresh(&mut self, layers: &[bool]) -> bool {
         if self.layers == layers {
-            return None;
+            return false;
         }
-        let before = self.masks.clone();
+        let before = (self.masks.clone(), self.splits.clone());
         self.derive(layers);
-        (before != self.masks).then_some(self.masks.as_slice())
+        before.0 != self.masks || before.1 != self.splits
     }
 
     fn derive(&mut self, layers: &[bool]) {
@@ -105,23 +144,44 @@ impl Solids {
             .collect();
         // Copies of one mesh share their answer.
         let mut known = std::collections::HashMap::new();
-        self.masks = self
+        let mut splits = Vec::new();
+        (self.masks, self.split_of) = self
             .spans
             .iter()
-            .map(|&span| *known.entry(span).or_insert_with(|| self.mask(span, &solid)))
-            .collect();
+            .map(|&span| {
+                *known.entry(span).or_insert_with(|| {
+                    let parts = self.split(span, &solid);
+                    if parts.clear.is_empty() {
+                        (if parts.solid.is_empty() { CLEAR } else { SOLID }, None)
+                    } else if parts.solid.is_empty() || span.1 < SPLIT_TRIANGLES || self.whole {
+                        (CLEAR, None)
+                    } else {
+                        splits.push(parts);
+                        (MIXED, Some(splits.len() - 1))
+                    }
+                })
+            })
+            .unzip();
+        self.splits = splits;
     }
 
-    fn mask(&self, (first, count): (u32, u32), solid: &[bool]) -> u8 {
+    /// Both empty where the triangles are not known.
+    fn split(&self, (first, count): (u32, u32), solid: &[bool]) -> Split {
+        let mut parts = Split::default();
         if self.overflow || count == 0 || first.saturating_add(count) > self.triangles {
-            return CLEAR;
+            return parts;
         }
+        let end = first + count;
         let start = self.runs.partition_point(|r| r.0 <= first).saturating_sub(1);
-        let all = self.runs[start..]
-            .iter()
-            .take_while(|r| r.0 < first + count)
-            .all(|r| solid.get(r.1 as usize) == Some(&true));
-        if all { SOLID } else { CLEAR }
+        for (i, run) in self.runs.iter().enumerate().skip(start).take_while(|(_, r)| r.0 < end) {
+            let next = self.runs.get(i + 1).map_or(end, |r| r.0.min(end));
+            let list = if solid.get(run.1 as usize) == Some(&true) { &mut parts.solid } else { &mut parts.clear };
+            match list.last_mut() {
+                Some(last) if last.end == run.0 => last.end = next,
+                _ => list.push(run.0.max(first)..next),
+            }
+        }
+        parts
     }
 }
 
@@ -174,10 +234,44 @@ mod tests {
         s.update(&materials, &geometries, &placements, &[true, true]);
         assert_eq!(s.masks(), [SOLID, CLEAR, SOLID, CLEAR, SOLID]);
         // A hole in the printed texture opens that instance only.
-        assert_eq!(s.refresh(&[true, true]), None);
-        assert_eq!(s.refresh(&[true, false]).unwrap(), [SOLID, CLEAR, CLEAR, CLEAR, SOLID]);
+        assert!(!s.refresh(&[true, true]));
+        assert!(s.refresh(&[true, false]));
+        assert_eq!(s.masks(), [SOLID, CLEAR, CLEAR, CLEAR, SOLID]);
+        assert!(s.splits().is_empty());
         // The whole scene as one mesh is as open as its most open part.
         s.update(&materials, &[], &[], &[true, true]);
         assert_eq!(s.masks(), [CLEAR]);
+    }
+
+    #[test]
+    fn a_large_mesh_with_a_little_glass_is_split() {
+        let mut solid: GpuMaterial = bytemuck::Zeroable::zeroed();
+        solid.extra = [1.5, 1., 1., 0.];
+        solid.policy[1] = 3.;
+        solid.maps = [-1.; 4];
+        solid.maps2 = [-1.; 4];
+        let mut glass = solid;
+        glass.spec[3] = 1.;
+        let mut printed = solid;
+        printed.maps[0] = 1.;
+        let mut s = Solids::default();
+        s.begin_triangles();
+        s.add_triangles(&[0, 0].map(tri));
+        for (material, count) in [(0, 500), (2, 100), (1, 10), (0, 200)] {
+            s.add_triangles(&vec![tri(material); count]);
+        }
+        let geometries =
+            [RtGeometry { first_vertex: 0, vertex_count: 6 }, RtGeometry { first_vertex: 6, vertex_count: 3 * 810 }];
+        let placements: Vec<_> = [(1, 2), (0, 0), (1, 2)]
+            .map(|(g, first)| RtPlacement { geometry: g, transform: [0.; 12], triangle_offset: first })
+            .into();
+        s.update(&[solid, glass, printed], &geometries, &placements, &[true, true]);
+        assert_eq!(s.masks(), [MIXED, SOLID, MIXED]);
+        assert_eq!(s.split_of(), [Some(0), None, Some(0)]);
+        assert_eq!(s.splits(), [Split { solid: vec![2..602, 612..812], clear: vec![602..612] }]);
+        // A hole in the printed part joins the glass.
+        assert!(s.refresh(&[true, false]));
+        assert_eq!(s.masks(), [MIXED, SOLID, MIXED]);
+        assert_eq!(s.splits(), [Split { solid: vec![2..502, 612..812], clear: vec![502..612] }]);
     }
 }
