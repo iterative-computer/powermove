@@ -3,7 +3,7 @@
 use super::{Editor, Gesture, PanelDrag};
 use crate::{
     drag,
-    layout::{self, DropTarget, Layout, Rect},
+    layout::{self, DropPreview, DropTarget, Layout, Near, Rect},
     panel_stage::{Card, FADE, Home, LANDED, Landing, Look, Scene, Stage},
     window_capture::{self, Picture},
 };
@@ -88,6 +88,8 @@ impl Pace {
 pub(super) struct Showing {
     /// Where it would land, off every strip.
     pub target: Option<DropTarget>,
+    /// What it would land against there.
+    near: Option<Near>,
     /// The strip the tab in hand is in.
     pub strip: Option<Key>,
 }
@@ -147,8 +149,10 @@ impl PanelDrag {
     }
     fn showing(&self) -> Showing {
         let strip = self.strip();
+        let preview = self.preview.filter(|_| strip.is_none());
         Showing {
-            target: self.preview.filter(|_| strip.is_none()).map(|p| p.target),
+            target: preview.map(|p| p.target),
+            near: preview.map(|p| p.near),
             strip,
         }
     }
@@ -174,7 +178,7 @@ impl Editor {
                 if !d.live {
                     return self.layout.plan_floating_drop(&d.id, target, &self.panels(cx)).ok();
                 }
-                let preview = d.preview.filter(|p| p.target == target)?;
+                let preview = DropPreview { target, near: showing.near?, rect: Rect::default() };
                 let mut next = d.original.clone();
                 next.apply_drop(&d.id, &preview, d.stack).ok()?;
                 Some(next)
@@ -209,6 +213,10 @@ impl Editor {
             return;
         };
         let serial = d.serial;
+        if self.stage.as_ref().is_some_and(|stage| stage.serial != serial) {
+            // The last drag's panel is still landing: it is where it belongs.
+            self.stage = None;
+        }
         if matches!(d.shot, Shot::Unasked) {
             d.shot = Shot::Asked;
             let number = host.borrow().window.windowNumber();
@@ -278,8 +286,10 @@ impl Editor {
             }
         }
     }
-    /// The column under the drag scrolled: its panels move with it.
+    /// The column under the drag scrolled: its panels move with it, and
+    /// another may have come under the hand.
     pub(super) fn stage_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.stage_drag(cx);
         let Some(Gesture::Panel(d)) = &self.gesture else { return };
         let scene = self.drag_scene(d, d.staged, cx);
         let Some(stage) = &mut self.stage else { return };
