@@ -73,6 +73,8 @@ pub(super) struct Cull {
     /// edge, as its layer records, until the steps stop (counted, so only
     /// the last step's rest ends it).
     wheeling: Option<u64>,
+    /// Where the panel's own scrollers were when that scroll began.
+    wheeled_from: f32,
 }
 
 impl Cull {
@@ -426,6 +428,7 @@ impl SurfaceView {
             // The scroll moves the rows under the pointer: washes stop where
             // they head (PM-732: one fading out drew the panel every frame).
             self.washes.finish();
+            self.cull.wheeled_from = self.scroll_offsets();
         }
         // A panel that left no row out has every row built already: wider
         // margins would build nothing more (PM-710).
@@ -498,6 +501,11 @@ impl SurfaceView {
     /// until the steps rest or the pointer moves.
     pub(crate) fn scrolling(&self) -> bool {
         self.cull.wheeling.is_some()
+    }
+    /// Whether the scroll under way moves a list of the panel's own, which
+    /// records its rows to replay them, and not the body around the panel.
+    pub(crate) fn scrolls_itself(&self) -> bool {
+        self.scrolling() && self.scroll_offsets() != self.cull.wheeled_from
     }
     /// Whether the last frame left rows out: a body that scrolls around the
     /// panel draws it again on each step, so rows come back as they near.

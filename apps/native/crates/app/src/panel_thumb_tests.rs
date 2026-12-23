@@ -107,6 +107,28 @@ fn rows(rig: &crate::v4_view_tests::Rig, rows: u64) -> Publication {
     first
 }
 
+/// `rows` rows of 20 points in a list as tall as the panel's slot.
+fn own_list(rig: &crate::v4_view_tests::Rig, rows: u64) -> Publication {
+    let _ = publication(rig);
+    let column = |height: f32| {
+        json!({"style":{"display":"flex","flexDirection":"column","height":height,"flexShrink":0}})
+    };
+    let mut ops = node_ops(1, 0, "div", column(HEIGHT), &[]);
+    ops.extend(node_ops(2, 1, "scroll", column(HEIGHT), &[]));
+    for row in 0..rows {
+        ops.extend(node_ops(
+            3 + row,
+            2,
+            "div",
+            json!({"style":{"height":20,"flexShrink":0}}),
+            &[],
+        ));
+    }
+    let mut first = synthetic(rig, ops);
+    first.panel = "inspector".into();
+    first
+}
+
 fn wheel(y: f32) -> ScrollWheelEvent {
     ScrollWheelEvent {
         position: point(px(WIDTH / 2.), px(HEIGHT / 2.)),
@@ -126,9 +148,15 @@ struct Stage {
 }
 impl Stage {
     fn new(cx: &mut TestAppContext, count: u64) -> Self {
+        Self::with(cx, |rig| rows(rig, count))
+    }
+    fn with(
+        cx: &mut TestAppContext,
+        panel: impl FnOnce(&crate::v4_view_tests::Rig) -> Publication,
+    ) -> Self {
         cx.executor().allow_parking();
         let rig = rig("inspector", 1);
-        let first = rows(&rig, count);
+        let first = panel(&rig);
         let runtime = rig.runtime.clone();
         let (slot, vcx) = cx.add_window_view(|window, cx| {
             Slot::new(runtime, first, crate::v4_view_tests::tokens(), window, cx)
@@ -235,6 +263,35 @@ fn a_panels_thumb_follows_its_scroll(cx: &mut TestAppContext) {
             assert!(!s.asked.take(), "{name}: drawn again");
         }
         s.shows_at(end, name);
+    }
+}
+
+/// Properties fits its body and scrolls in a list of its own: each scroll
+/// draws the panel once as it starts, and the steps after replay.
+#[gpui::test]
+fn a_scroll_of_a_panels_own_list_draws_it_once(cx: &mut TestAppContext) {
+    let mut s = Stage::with(cx, |rig| own_list(rig, 60));
+    let list = |s: &Stage| {
+        s.slot
+            .read_with(&s.vcx, |slot, cx| slot.view.read(cx).scroll_offsets())
+    };
+    for scroll in 1..4 {
+        // The last scroll's settle, and the panel at rest again.
+        s.vcx.executor().advance_clock(Duration::from_millis(900));
+        s.vcx.run_until_parked();
+        // Drawn a few times in a row, the body rests from recording for
+        // sixty frames (`gpui::scroll_layer`): as on screen, those pass.
+        for _ in 0..64 {
+            s.slot.update(&mut s.vcx, |_, cx| cx.notify());
+            s.vcx.run_until_parked();
+        }
+        let (from, renders) = (list(&s), s.renders());
+        for step in 1..=6 {
+            s.wheel(-4.);
+            assert_eq!(list(&s), from + 4. * step as f32, "the list took the step");
+            assert_eq!(s.renders(), renders + 1, "scroll {scroll}, step {step}");
+        }
+        assert_eq!(s.offset(), 0., "the body stays");
     }
 }
 
