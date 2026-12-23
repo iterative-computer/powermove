@@ -4858,13 +4858,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if adaptive {
                 r.studio_auto.content = scene.doc.edition();
                 r.studio_auto.transport = transport_running;
-            }
-            let mut grid = (motion || opening).then(|| {
+                // Also while it rests: the picture timed then is of this view.
                 let output = v.config.output;
-                r.studio_auto.motion(
+                r.studio_auto.shows(
                     v.stamp.doc_id, &scene.comp, (output.width, output.height), project_frame * 1000.,
-                )
-            });
+                );
+            }
+            let mut grid = (motion || opening).then(|| r.studio_auto.motion());
             if studio_scene && !motion {
                 r.studio_auto.rest();
             }
