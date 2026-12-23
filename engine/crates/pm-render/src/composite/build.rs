@@ -269,9 +269,16 @@ pub fn matte_mode<'d>(
     }
 }
 
-/// `proj.layers.find(l => l.id === L.matteSource)`.
-pub fn matte_source<'d>(layers: &'d [Node], layer: &Node) -> Option<&'d Node> {
+/// `proj.layers.find(l => l.id === L.matteSource)`. A string id is read from
+/// the composition's layer index, which keeps the first layer of each id, so
+/// a matted layer costs one lookup however long the stack is.
+pub fn matte_source<'d>(scope: &mut Scope<'_, 'd>, layer: &Node) -> Option<&'d Node> {
     let id = node::get(layer, b"matteSource").to_js();
+    let layers = scope.layers();
+    if let JsValue::String(id) = &id {
+        let index = scope.layer_index();
+        return index.strings.get(id).map(|&(first, _)| &layers[first]);
+    }
     layers
         .iter()
         .find(|l| pm_eval::js_sem::strict_eq(&node::get(l, b"id").to_js(), &id))

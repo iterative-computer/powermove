@@ -8405,20 +8405,28 @@ pub(crate) fn status_announcements(
 }
 /// Opens a validated prose link: web/mailto links go to the browser/mail app,
 /// while local paths and `file://` URLs are resolved off the main thread and
-/// opened safely as documents/folders (or revealed in Finder for executables).
+/// opened as [`crate::platform::open_local_link`] decides.
 fn open_prose_link(view: &WeakEntity<SurfaceView>, href: &str, cx: &mut App) {
     match crate::v4_compile::classify_prose_link(href) {
         Some(crate::v4_compile::ProseLink::Web(url)) => {
             crate::platform::open_url(&url);
         }
         Some(crate::v4_compile::ProseLink::LocalFile(raw)) => {
-            cx.background_executor()
-                .spawn(async move {
-                    if let Err(err) = crate::platform::open_local_link(&raw) {
-                        eprintln!("Powermove: could not open link `{raw}`: {err}");
-                    }
+            let opened = cx.background_executor().spawn(async move {
+                crate::platform::open_local_link(&raw).unwrap_or_else(|err| {
+                    eprintln!("Powermove: could not open link `{raw}`: {err}");
+                    None
                 })
-                .detach();
+            });
+            cx.spawn(async move |cx| {
+                // A project opens as one opened from Finder does.
+                if let Some(project) = opened.await
+                    && let Ok(url) = url::Url::from_file_path(project)
+                {
+                    cx.update(|cx| crate::entry::receive(vec![url.into()], cx));
+                }
+            })
+            .detach();
         }
         Some(crate::v4_compile::ProseLink::Moment(time)) => {
             let _ = view.update(cx, |_, cx| cx.emit(GoTo(time)));

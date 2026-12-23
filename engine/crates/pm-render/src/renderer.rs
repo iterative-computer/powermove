@@ -283,7 +283,10 @@ fn quads_of(draw: &plan::Draw, out: &mut Vec<LayerQuad>) {
 
 /// Commands recorded around each frame's own commands, in the frame's
 /// command buffer: the job engine's GPU timestamps (contract 13), which must
-/// not count the time the GPU waits for the frame to be encoded.
+/// not count the time the GPU waits for the frame to be encoded. A frame of
+/// more passes than one submission holds is submitted in pieces
+/// (`slices::relieve`): `begin` is in its first piece and `end` in its last,
+/// so what lies between them then includes any wait for the later pieces.
 pub trait CommandBracket: Send + Sync {
     /// Recorded first.
     fn begin(&self, encoder: &mut wgpu::CommandEncoder);
@@ -1071,6 +1074,7 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        self.effects.recorded.reset();
         let mut taken = Vec::new();
         let mut unsupported = Vec::new();
         let out = {
@@ -1364,6 +1368,14 @@ impl Renderer {
     /// each frame is one submission.
     pub fn set_slices(&mut self, slices: Option<crate::slices::Slices>) {
         self.effects.slices = slices;
+    }
+
+    /// Calls `on_piece` on the rendering thread after each submission of a
+    /// frame that takes several: one of many passes does
+    /// (`crate::slices`), and the GPU starts on the first while the rest is
+    /// recorded. A frame of one submission calls nothing.
+    pub fn set_on_piece(&mut self, on_piece: Option<crate::slices::OnPiece>) {
+        self.effects.recorded.on_piece = on_piece;
     }
 
     /// The slices of the frames drawn since they were set.
@@ -2544,6 +2556,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pm frame"),
             });
+        self.effects.recorded.begin_frame();
         if let Some(bracket) = &self.bracket {
             bracket.begin(&mut encoder);
         }
@@ -2771,7 +2784,10 @@ impl Renderer {
         if let Some(slices) = &mut self.effects.slices {
             slices.admit();
         }
-        let last = self.queue.submit([encoder.finish()]);
+        let last = encoder.finish();
+        let started = std::time::Instant::now();
+        let last = self.queue.submit([last]);
+        self.effects.recorded.frame_submitted(started);
         self.effects.watchdog.submitted(&self.queue);
         let abandoned = if let Some(slices) = &mut self.effects.slices {
             let (device, queue, watchdog) = (&self.device, &self.queue, &mut self.effects.watchdog);

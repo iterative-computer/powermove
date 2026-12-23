@@ -172,6 +172,35 @@ pub static BUILTIN_PANELS: std::sync::LazyLock<Vec<BuiltinPanel>> =
 pub fn builtin_panel(id: &str) -> Option<&'static BuiltinPanel> {
     BUILTIN_PANELS.iter().find(|p| p.id == id)
 }
+/// App facts only the app's own panels show: the account, the sign-ins, this
+/// Mac's settings and folders, and where its projects are.
+const PRIVATE_FACTS: [&str; 9] = [
+    "cloud",
+    "provider",
+    "agentClients",
+    "userMcp",
+    "settingsHeader",
+    "shortcuts",
+    "extensionHistory",
+    "mediaSettings",
+    "storageSettings",
+];
+/// The app facts an extension's backend holds: none of [`PRIVATE_FACTS`] but
+/// the account's revision, which every backend follows.
+fn extension_facts(facts: &Value) -> Arc<Value> {
+    let mut kept: serde_json::Map<String, Value> = facts
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !PRIVATE_FACTS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    kept.insert(
+        "cloud".into(),
+        json!({"revision": facts["cloud"]["revision"]}),
+    );
+    Arc::new(Value::Object(kept))
+}
 const BUNDLE: &str = include_str!(concat!(env!("OUT_DIR"), "/builtins.js"));
 /// Each built-in panel's source as a v4 extension tree (`scripts/builtin-sources.ts`).
 const SOURCES: &str = include_str!(concat!(env!("OUT_DIR"), "/builtin-sources.json"));
@@ -2879,8 +2908,16 @@ impl Builtins {
     pub fn update_facts(&self, facts: Value) {
         let facts = Arc::new(facts);
         *self.broker.facts.shared() = facts.clone();
+        let mut extension = None;
         for entry in self.broker.all_entries() {
-            entry.shared().backend.shared().native.facts = facts.clone();
+            let backend = entry.shared().backend.clone();
+            let mut backend = backend.shared();
+            backend.native.facts = match builtin_panel(&backend.panel_id) {
+                Some(_) => facts.clone(),
+                None => extension
+                    .get_or_insert_with(|| extension_facts(&facts))
+                    .clone(),
+            };
         }
     }
     /// Worker-only native observations. Never expose filesystem paths to JSX.
@@ -3878,7 +3915,10 @@ impl EngineProxy for Broker {
             }
             let facts = self.facts.shared().clone();
             if !facts.is_null() && facts.as_object().is_some_and(|m| !m.is_empty()) {
-                backend_value.native.facts = facts;
+                backend_value.native.facts = match builtin_panel(panel) {
+                    Some(_) => facts,
+                    None => extension_facts(&facts),
+                };
             }
             let writer = backend_value.caller.writer;
             let live_agent = if panel == "agent" {
@@ -4090,6 +4130,14 @@ impl EngineProxy for Broker {
                     .filter(|a| a.len() <= 64)
                     .ok_or(Error::Invalid("definition list"))?;
                 let owner = entry.backend.shared().caller.writer;
+                // A Store extension provides definitions under its own name
+                // only (`tally` or `tally.glow`): it never becomes the provider
+                // of an id the app or another extension owns.
+                let confined = self.confined.shared().contains(panel);
+                let own = |id: &str| {
+                    id.strip_prefix(panel)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                };
                 let state = self.kernel.state();
                 let previous: Vec<_> = state
                     .registries
@@ -4103,15 +4151,20 @@ impl EngineProxy for Broker {
                 let mut ops = vec![];
                 for item in list {
                     let mut definition = item["definition"].clone();
+                    let id = definition["id"]
+                        .as_str()
+                        .ok_or(Error::Invalid("definition id"))?
+                        .to_owned();
+                    if confined && !own(&id) {
+                        return Err(Error::Host(format!(
+                            "A Store extension’s {registry} ids start with its own id: name this one {panel}.{id}"
+                        )));
+                    }
                     let snapshot: pm_protocol::definitions::DefinitionSnapshot =
                         serde_json::from_value(item["snapshot"].clone())
                             .map_err(|e| Error::Host(e.to_string()))?;
                     pm_protocol::Validate::validate(&snapshot)
                         .map_err(|e| Error::Host(e.message))?;
-                    let id = definition["id"]
-                        .as_str()
-                        .ok_or(Error::Invalid("definition id"))?
-                        .to_owned();
                     if snapshot.id.as_str() != id || snapshot.kind != expected_kind {
                         return Err(Error::Invalid("definition snapshot identity"));
                     }
@@ -4526,7 +4579,14 @@ impl EngineProxy for Broker {
                     json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
                 Ok(Value::Null)
             }
-            "fields.register" => entry.backend.shared().fields(input).map_err(Error::Host),
+            "fields.register" => {
+                let mut backend = entry.backend.shared();
+                match self.confined.shared().contains(panel) {
+                    true => backend.store_fields(input),
+                    false => backend.fields(input),
+                }
+                .map_err(Error::Host)
+            }
             "inspector.snapshot" => entry
                 .backend
                 .shared()
@@ -4892,6 +4952,8 @@ impl WatchdogHooks for Broker {
     }
 }
 
+#[cfg(test)]
+mod store_boundary_tests;
 #[cfg(test)]
 mod tests;
 

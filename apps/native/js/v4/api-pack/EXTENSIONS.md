@@ -394,7 +394,9 @@ An extension installed from the Store runs confined. Its code runs in a
 separate sandboxed process, and each call it makes is checked against the
 `permissions` in its manifest (`"permissions": ["network"]`), which the person
 allows when they install it. When you publish, the Store reads your code and
-tells you which permissions to declare.
+tells you which permissions to declare. Give each effect, transition and layer
+it registers your extension's id, or an id that starts with it and a dot: `tally`
+or `tally.glow` for the extension `tally`. Any other id is refused.
 
 - No permission: drawing, `commands`, `themes`, `menus`, `toolbar`,
   `statusBar`, `panelHeader`, `menuBar`, `tools`, `slots`, `overlays`,

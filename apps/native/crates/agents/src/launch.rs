@@ -427,8 +427,55 @@ impl FileLock {
         Ok(Self { _held: file })
     }
 }
+/// The person's MCP servers each running `codex exec` turn was started with,
+/// and the Codex home it lists them in.
+static EXEC_SERVERS: std::sync::Mutex<Vec<(u64, PathBuf, toml_edit::InlineTable)>> =
+    std::sync::Mutex::new(Vec::new());
+/// The names of the servers Powermove itself put in `config.toml`, beside it.
+const LISTED_SERVERS: &str = ".powermove-listed-servers.json";
+/// Keeps the person's MCP servers in the configuration file of Powermove's
+/// Codex home (only the user can read it) while a `codex exec` turn uses
+/// them. Exec takes configuration there or in its arguments, and another
+/// account on this Mac can read a process's arguments.
+struct ExecServers {
+    home: PathBuf,
+    id: u64,
+}
+impl ExecServers {
+    fn new(home: &Path, servers: toml_edit::InlineTable) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let listed = Self {
+            home: home.into(),
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        EXEC_SERVERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((listed.id, home.into(), servers));
+        listed.write()?;
+        Ok(listed)
+    }
+    fn write(&self) -> Result<(), String> {
+        let _lock = FileLock::take(&self.home.join(".powermove-store.lock"))?;
+        private_store(&self.home.join("config.toml")).map_err(|e| e.to_string())
+    }
+}
+impl Drop for ExecServers {
+    fn drop(&mut self) {
+        EXEC_SERVERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, ..)| *id != self.id);
+        let _ = self.write();
+    }
+}
 /// Codex's file store, always (never `keyring` or `auto`, which would put
-/// the login in the Keychain under the shared name "Codex Auth").
+/// the login in the Keychain under the shared name "Codex Auth"). The file
+/// lists the person's MCP servers only while a `codex exec` turn needs them;
+/// every other run is handed its servers when it starts. Servers somebody
+/// added to this home (`codex mcp add`) are theirs: only a name Powermove
+/// listed is ever replaced or removed. The names are kept in a file, which is
+/// written first, so what a crash left behind is removed by the next call.
 fn private_store(config: &Path) -> std::io::Result<()> {
     let current = match fs::read_to_string(config) {
         Ok(text) => text,
@@ -440,14 +487,91 @@ fn private_store(config: &Path) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     document["cli_auth_credentials_store"] = toml_edit::value("file");
     document["suppress_unstable_features_warning"] = toml_edit::value(true);
+    let home = config.parent().unwrap_or(Path::new(""));
+    let names = home.join(LISTED_SERVERS);
+    let listed: Vec<String> = match fs::read(&names) {
+        Ok(text) => serde_json::from_slice(&text).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(e),
+    };
+    let wanted = EXEC_SERVERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rfind(|(_, of, _)| of == home)
+        .map(|(.., servers)| servers.clone())
+        .unwrap_or_default();
+    let mut now = vec![];
+    if !listed.is_empty() || !wanted.is_empty() {
+        let table = document
+            .entry("mcp_servers")
+            .or_insert_with(|| toml_edit::value(toml_edit::InlineTable::new()))
+            .as_table_like_mut()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        for name in &listed {
+            table.remove(name);
+        }
+        for (name, server) in wanted.iter() {
+            if !table.contains_key(name) {
+                table.insert(name, toml_edit::value(server.clone()));
+                now.push(name.to_owned());
+            }
+        }
+        if table.is_empty() {
+            document.remove("mcp_servers");
+        }
+    }
+    let mut either = listed.clone();
+    either.extend(now.iter().filter(|name| !listed.contains(name)).cloned());
+    if either != listed {
+        write_private(&names, &json!(either).to_string())?;
+    }
     let next = document.to_string();
     if next != current {
-        let part = config.with_extension("toml.powermove-part");
-        fs::write(&part, next)?;
-        fs::set_permissions(&part, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&part, config)?;
+        write_private(config, &next)?;
+    }
+    if now.is_empty() {
+        if !listed.is_empty() {
+            fs::remove_file(&names)?;
+        }
+    } else if now != either {
+        write_private(&names, &json!(now).to_string())?;
     }
     fs::set_permissions(config, fs::Permissions::from_mode(0o600))
+}
+/// Replaces `path` whole; only the user can read it, from its first byte.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut part = path.as_os_str().to_owned();
+    part.push(".powermove-part");
+    let part = PathBuf::from(part);
+    let _ = fs::remove_file(&part);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&part)?
+        .write_all(text.as_bytes())?;
+    fs::rename(&part, path)
+}
+/// Removes what turns cut off by a crash left in `profile`: their files beside
+/// each thread's workspace, and their MCP servers in the Codex home. Turns that
+/// are running keep theirs. Waits on a file lock: call it off the main thread,
+/// once the app has started.
+pub fn clear_leftovers(profile: &Path) {
+    let folders = |path: &Path| fs::read_dir(path).into_iter().flatten().flatten();
+    for project in folders(&profile.join("Agent State")) {
+        for thread in folders(&project.path().join("threads")) {
+            RunFiles::sweep(&thread.path());
+        }
+    }
+    let home = profile.join("codex-runtime");
+    if home.join(LISTED_SERVERS).exists()
+        && let Ok(_lock) = FileLock::take(&home.join(".powermove-store.lock"))
+        && let Err(error) = private_store(&home.join("config.toml"))
+    {
+        eprintln!("Powermove: the agent's settings couldn't be tidied: {error}");
+    }
 }
 fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -905,21 +1029,15 @@ fn run_instructions(request: &Request) -> String {
     format!("{INSTRUCTIONS}\n\n{}", request.additional())
 }
 /// Each in-app provider's system instructions for a request, built by the
-/// same code its launch uses (Claude Code's `--system-prompt`, Codex's
+/// same code its launch uses (Claude Code's system prompt file, Codex's
 /// turn and exec instructions, a compatible model's system message).
 pub fn system_prompts(
     env: &Environment,
     request: &Request,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let authority = Authority::new(request.access, request.approval, request.computer_consent)?;
-    let argv = claude_options(env, request.clone(), "synthetic", &Default::default(), None)
-        .argv(&authority)?;
-    let claude = argv
-        .iter()
-        .position(|a| a == "--system-prompt")
-        .and_then(|i| argv.get(i + 1))
-        .cloned()
-        .ok_or("Claude Code was launched without a system prompt")?;
+    let claude = claude_options(env, request.clone(), "synthetic", &Default::default(), None)
+        .system_prompt(&authority);
     Ok(vec![
         ("claude", claude),
         ("codex", run_instructions(request)),
@@ -1053,7 +1171,7 @@ fn codex_project(
         }),
         automated,
     };
-    let mut mcp_config = powermove
+    let mcp_config = powermove
         .as_object()
         .unwrap()
         .iter()
@@ -1064,17 +1182,24 @@ fn codex_project(
             ]
         })
         .collect::<Vec<_>>();
-    mcp_config.extend(user_mcp.codex_argv());
+    let user_servers = user_mcp.codex_table();
     let exec_spec = spec.clone();
     let mut accepted = Vec::<transport::Direction>::new();
     let profile = env.profile.clone();
     let mut sign_in = crate::workspace::sign_in_mark(&profile, Provider::Chatgpt);
     transport::spawn_project(spec, run, before_spawn, move |session, directions| {
         let mut spec = exec_spec.clone();
-        let reply = reply_files(&spec.cwd).map_err(|e| e.to_string())?;
-        let schema = reply.0.join("reply-schema.json");
+        let reply = RunFiles::new(&spec.cwd).map_err(|e| e.to_string())?;
+        let schema = reply
+            .write("reply-schema.json", &reply_schema().to_string())
+            .map_err(|e| e.to_string())?;
         let output = reply.0.join("reply.json");
-        fs::write(&schema, reply_schema().to_string()).map_err(|e| e.to_string())?;
+        // A turn whose servers cannot be listed runs with Powermove's tools.
+        // One without any says so too, or it would start with those of a turn
+        // that is still running.
+        let servers = spec.env.get("CODEX_HOME").and_then(|home| {
+            ExecServers::new(Path::new(home), user_servers.clone().unwrap_or_default()).ok()
+        });
         let mut session = session;
         let signed_in = crate::workspace::sign_in_mark(&profile, Provider::Chatgpt);
         if signed_in != sign_in {
@@ -1091,10 +1216,10 @@ fn codex_project(
                 accepted.clone()
             },
         );
-        spec.args = codex_exec::Options {
+        let options = codex_exec::Options {
             authority: authority.clone(),
             extensions: spec.cwd.to_string_lossy().into_owned(),
-            schema_path: schema.to_string_lossy().into_owned(),
+            schema_path: schema,
             output_path: output.to_string_lossy().into_owned(),
             prompt,
             instructions: instructions.clone(),
@@ -1104,17 +1229,18 @@ fn codex_project(
             image_paths,
             shell_network: true,
             mcp_config: mcp_config.clone(),
-        }
-        .argv()?;
+        };
+        spec.args = options.argv()?;
         Ok(transport::spawn(
             spec,
             Machine::CodexExec {
-                client: codex_exec::Client::new(request.run.clone(), authority.clone(), 0),
+                client: codex_exec::Client::new(request.run.clone(), authority.clone(), 0)
+                    .with_input(options.input()),
                 output,
             },
             vec![],
         )
-        .hold(reply))
+        .hold((reply, servers)))
     })
 }
 
@@ -1151,27 +1277,68 @@ fn fallback_input(
     (prompt, images)
 }
 
-/// Each fallback turn owns its reply files until the CLI has exited.
-struct ReplyFiles(PathBuf);
-impl Drop for ReplyFiles {
+/// A folder beside the workspace for what one CLI process is handed as files:
+/// not in it, where the agent looks for its own files. Only the user can open
+/// it or read what is written there. It is removed when dropped, once that
+/// process has exited; the ones of an app that is gone, when another is made
+/// beside them and by [`clear_leftovers`].
+pub struct RunFiles(PathBuf);
+/// Before the process id and a number, the name of a [`RunFiles`] folder.
+const RUN_FILES: &str = ".run-";
+impl Drop for RunFiles {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn reply_files(workspace: &Path) -> std::io::Result<ReplyFiles> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let directory = workspace.join(format!(
-            ".reply-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match fs::DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => return Ok(ReplyFiles(directory)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+impl RunFiles {
+    pub fn new(workspace: &Path) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let beside = workspace
+            .parent()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        Self::sweep(beside);
+        loop {
+            let directory = beside.join(format!(
+                "{RUN_FILES}{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&directory) {
+                Ok(()) => return Ok(Self(directory)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
         }
+    }
+    /// Removes the folders in `beside` whose app is no longer running.
+    fn sweep(beside: &Path) {
+        for entry in fs::read_dir(beside).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let pid = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(RUN_FILES)?.split_once('-'))
+                .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok())
+                .filter(|pid| *pid > 0);
+            // SAFETY: signal 0 only asks whether the process exists.
+            if pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0)
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    /// Writes a new file `name` and returns its path.
+    pub fn write(&self, name: &str, text: &str) -> std::io::Result<String> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let path = self.0.join(name);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(text.as_bytes())?;
+        Ok(path.to_string_lossy().into_owned())
     }
 }
 /// The user-visible text of a structured reply; other text passes unchanged.
@@ -1234,6 +1401,140 @@ mod tests {
         assert!(super::private_store(&config).is_err());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "not = [toml");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// Servers somebody added to Powermove's Codex home stay, whatever turns
+    /// run, overlap or are cut off; the ones a turn listed always go.
+    #[test]
+    fn only_servers_powermove_listed_leave_the_codex_home() {
+        use super::*;
+        let profile = std::env::temp_dir().join(format!("pm-agents-listed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&profile);
+        let home = profile.join("codex-runtime");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.toml");
+        let read = || fs::read_to_string(&config).unwrap();
+        let names = || -> Vec<String> {
+            let written: toml_edit::DocumentMut = read().parse().unwrap();
+            let table = written.get("mcp_servers").and_then(|t| t.as_table_like());
+            let mut all: Vec<_> =
+                table.map_or(vec![], |t| t.iter().map(|(k, _)| k.to_owned()).collect());
+            all.sort_unstable();
+            all
+        };
+        let servers = |names: &[&str], key: &str| {
+            let all = names
+                .iter()
+                .map(|n| format!("{n}={{command='c',env={{K='{key}'}}}}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let d: toml_edit::DocumentMut = format!("x={{{all}}}").parse().unwrap();
+            d["x"].as_inline_table().unwrap().clone()
+        };
+        fs::write(
+            &config,
+            "model = \"m\"\n\n[mcp_servers.linear]\ncommand = \"theirs\"\n\n[mcp_servers.linear.env]\nA = \"1\"\n",
+        )
+        .unwrap();
+        // No turn runs.
+        private_store(&config).unwrap();
+        assert_eq!(names(), ["linear"]);
+        // Two turns overlap, and somebody adds a server while they do. A name
+        // that is already theirs stays theirs.
+        let first = ExecServers::new(&home, servers(&["mine", "linear"], "key-one")).unwrap();
+        assert_eq!(names(), ["linear", "mine"]);
+        assert!(read().contains("theirs") && read().contains("key-one"));
+        let second = ExecServers::new(&home, servers(&["other"], "key-two")).unwrap();
+        assert_eq!(names(), ["linear", "other"]);
+        // A turn without servers starts with none of theirs.
+        let without = ExecServers::new(&home, Default::default()).unwrap();
+        assert_eq!(names(), ["linear"]);
+        drop(without);
+        assert_eq!(names(), ["linear", "other"]);
+        let mut document: toml_edit::DocumentMut = read().parse().unwrap();
+        document["mcp_servers"]["added"]["command"] = toml_edit::value("theirs-too");
+        fs::write(&config, document.to_string()).unwrap();
+        drop(second);
+        assert_eq!(names(), ["added", "linear", "mine"]);
+        drop(first);
+        assert_eq!(names(), ["added", "linear"]);
+        assert!(!read().contains("key-") && read().contains("theirs-too"));
+        assert!(!home.join(LISTED_SERVERS).exists());
+        // The app is gone with a turn running: its record holds no key, and the
+        // next start removes what the turn listed, and nothing else.
+        let cut_off = ExecServers::new(&home, servers(&["mine"], "key-three")).unwrap();
+        EXEC_SERVERS
+            .lock()
+            .unwrap()
+            .retain(|(id, ..)| *id != cut_off.id);
+        std::mem::forget(cut_off);
+        assert!(read().contains("key-three"));
+        assert_eq!(
+            fs::read_to_string(home.join(LISTED_SERVERS)).unwrap(),
+            r#"["mine"]"#
+        );
+        clear_leftovers(&profile);
+        assert_eq!(names(), ["added", "linear"]);
+        assert!(!read().contains("key-three"));
+        // A turn that ends while the home is in use elsewhere leaves its
+        // servers to the next turn or start.
+        let busy = ExecServers::new(&home, servers(&["mine"], "key-four")).unwrap();
+        let held = FileLock::take(&home.join(".powermove-store.lock")).unwrap();
+        drop(busy);
+        assert!(read().contains("key-four"));
+        drop(held);
+        clear_leftovers(&profile);
+        assert_eq!(names(), ["added", "linear"]);
+        fs::remove_dir_all(&profile).unwrap();
+    }
+    /// What a CLI is handed is never in the agent's own folder, and goes with
+    /// the app that wrote it: at once, or once that app is gone.
+    #[test]
+    fn run_files_are_beside_the_workspace_and_never_outlive_their_app() {
+        use super::*;
+        let profile = std::env::temp_dir().join(format!("pm-agents-runs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&profile);
+        let thread = |name: &str| {
+            let thread = profile.join("Agent State/project/threads").join(name);
+            fs::create_dir_all(thread.join("workspace")).unwrap();
+            thread
+        };
+        let (thread, quiet) = (thread("busy"), thread("quiet"));
+        let entries = |path: &Path| {
+            let mut names: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        // An app that is gone: a process that has ended and been waited for.
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let gone = ended.id();
+        ended.wait().unwrap();
+        let leave = |thread: &Path, name: &str| {
+            fs::create_dir(thread.join(name)).unwrap();
+            fs::write(thread.join(name).join("mcp-config.json"), "fixture").unwrap();
+        };
+        leave(&thread, &format!(".run-{gone}-0"));
+        leave(&quiet, &format!(".run-{gone}-4"));
+        // Launchd is always running; the last is no folder of ours.
+        leave(&thread, ".run-1-0");
+        leave(&thread, ".run-notes");
+        let running = RunFiles::new(&thread.join("workspace")).unwrap();
+        let path = PathBuf::from(running.write("mcp-config.json", "fixture").unwrap());
+        assert_eq!(path.parent().unwrap().parent(), Some(thread.as_path()));
+        assert_eq!(entries(&thread.join("workspace")), [""; 0]);
+        let own = path.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        let mut kept = vec![".run-1-0", own, ".run-notes", "workspace"];
+        kept.sort_unstable();
+        assert_eq!(entries(&thread), kept);
+        // A thread nobody runs again is tidied as the app starts.
+        clear_leftovers(&profile);
+        assert_eq!(entries(&quiet), ["workspace"]);
+        assert_eq!(entries(&thread), kept);
+        drop(running);
+        assert_eq!(entries(&thread), [".run-1-0", ".run-notes", "workspace"]);
+        fs::remove_dir_all(&profile).unwrap();
     }
     #[test]
     fn claude_resumes_only_a_session_its_config_home_keeps() {

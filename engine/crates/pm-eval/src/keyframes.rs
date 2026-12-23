@@ -579,6 +579,7 @@ impl PreparedTrack {
             Some(NodeKind::Array(keys)) if !keys.is_empty() => keys,
             _ => return PreparedTrack::Null,
         };
+        pm_perf::add(pm_perf::Counter::TracksPrepared, 1);
         let first = &keys[0];
         let last = &keys[keys.len() - 1];
         if node::is_nullish(Some(first)) {
@@ -596,6 +597,16 @@ impl PreparedTrack {
         match adoption_error(keys) {
             None => PreparedTrack::Temporal(Arc::new(TemporalTrack::new(keys.clone()))),
             Some(e) => PreparedTrack::Throws(e),
+        }
+    }
+
+    /// The memory this holds beyond the keys it was prepared from.
+    pub(crate) fn held_bytes(&self) -> usize {
+        match self {
+            PreparedTrack::Temporal(track) => {
+                size_of::<TemporalTrack>() + size_of_val(&*track.curves)
+            }
+            _ => 0,
         }
     }
 

@@ -459,6 +459,17 @@ fn max_depth(body: &[u8]) -> usize {
     max
 }
 
+/// How many elements deep an XML parser can be while it reads `text`, or
+/// `None` when the text nests deeper than [`MAX_ELEMENT_DEPTH`]. An entity's
+/// replacement text may hold elements and the parser expands entities up to
+/// ten deep, so a text that declares entities counts eleven times its
+/// deepest nesting.
+pub(super) fn parser_levels(text: &str) -> Option<usize> {
+    let depth = max_depth(text.as_bytes());
+    let expansions = if text.contains("<!ENTITY") { 11 } else { 1 };
+    (depth <= MAX_ELEMENT_DEPTH).then_some(depth * expansions)
+}
+
 /// [`broken_image`] for a file, cached by path, size and modification time
 /// so plan builds do not re-read unchanged SVG assets.
 pub fn broken_image_file(path: &Path) -> std::io::Result<bool> {

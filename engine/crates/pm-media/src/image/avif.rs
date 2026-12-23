@@ -16,14 +16,14 @@
 //! ignored. Gain maps are not applied: the primary item is the base image.
 
 use super::{ImageBackend, ImageColor, ImageFormat, StillImage};
-use crate::dav1d::{Av1Image, decode_image};
+use crate::dav1d::{Av1Image, MAX_FRAME_PIXELS, decode_image};
 use crate::error::{MediaError, Result};
 use crate::frame::{
     DecodedFrame, Layout, PixelFormat, Pixels, PlaneDesc, PlaneFormat, PoolFrame, PoolPlane,
 };
 use crate::pool::FramePool;
 use pm_protocol::color::{AlphaMode, Range, SampleAlignment, Transfer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -443,6 +443,26 @@ fn av1_item(meta: &Meta, id: u32) -> Result<Av1Image> {
     decode_image(&data, 4)
 }
 
+/// Refuses a grid from its description alone, before any tile is decoded:
+/// an output larger than an image may be, a tile count other than one per
+/// cell, or a tile named twice.
+fn check_grid(rows: usize, columns: usize, w: usize, h: usize, tiles: &[u32]) -> Result<()> {
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > MAX_FRAME_PIXELS) {
+        return Err(invalid(format!("a {w}×{h} grid")));
+    }
+    if tiles.len() != rows * columns {
+        return Err(invalid(format!(
+            "grid of {rows}×{columns} with {} tiles",
+            tiles.len()
+        )));
+    }
+    let mut seen = HashSet::new();
+    if !tiles.iter().all(|t| seen.insert(t)) {
+        return Err(invalid("grid names a tile twice"));
+    }
+    Ok(())
+}
+
 /// The image of `id`: an AV1 item, or a `grid` of them.
 fn image(meta: &Meta, id: u32) -> Result<Av1Image> {
     match meta.types.get(&id) {
@@ -459,17 +479,17 @@ fn image(meta: &Meta, id: u32) -> Result<Av1Image> {
             } else {
                 (usize::from(c.u16()?), usize::from(c.u16()?))
             };
-            let tiles = meta.referenced(b"dimg", id);
-            if tiles.len() != rows * columns {
-                return Err(invalid(format!(
-                    "grid of {rows}×{columns} with {} tiles",
-                    tiles.len()
-                )));
+            let ids = meta.referenced(b"dimg", id);
+            check_grid(rows, columns, w, h, &ids)?;
+            // Every tile has the first one's size, so the first decode says
+            // how many pixels the tiles hold together.
+            let mut tiles = vec![av1_item(meta, ids[0])?];
+            if tiles[0].width * tiles[0].height * ids.len() > MAX_FRAME_PIXELS {
+                return Err(invalid("grid tiles hold more pixels than an image may"));
             }
-            let tiles = tiles
-                .iter()
-                .map(|&t| av1_item(meta, t))
-                .collect::<Result<Vec<_>>>()?;
+            for &t in &ids[1..] {
+                tiles.push(av1_item(meta, t)?);
+            }
             let first = &tiles[0];
             if tiles.iter().any(|t| {
                 (t.width, t.height, t.bits, t.log2_chroma, t.full_range)
@@ -620,7 +640,7 @@ fn planar(
     const ALIGN: usize = 256;
     let bps = color.bytes_per_sample();
     let (w, h) = (color.width, color.height);
-    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > 1 << 28) {
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > MAX_FRAME_PIXELS) {
         return Err(invalid(format!("a {w}×{h} image")));
     }
     let (lw, lh) = color.log2_chroma.unwrap_or((1, 1));
@@ -755,6 +775,118 @@ fn planar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn boxed(ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend(ty);
+        b.extend(body);
+        b
+    }
+
+    fn full(ty: &[u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+        boxed(ty, &[&[version, 0, 0, 0][..], body].concat())
+    }
+
+    /// An AVIF whose primary item is a grid of `rows` × `columns` cells with
+    /// a `w` × `h` output. It names `tiles`, and every tile item holds the
+    /// bytes of `tile`.
+    fn grid_file(rows: u8, columns: u8, (w, h): (u32, u32), tiles: &[u16], tile: &[u8]) -> Vec<u8> {
+        let mut idat = vec![0, 1, rows - 1, columns - 1];
+        idat.extend(w.to_be_bytes());
+        idat.extend(h.to_be_bytes());
+        let grid_len = idat.len() as u32;
+        idat.extend(tile);
+        let mut ids = tiles.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let count = (1 + ids.len() as u16).to_be_bytes();
+        let (mut iinf, mut iloc) = (count.to_vec(), [&[0x44, 0][..], &count].concat());
+        let mut item = |id: u16, ty: &[u8; 4], at: u32, len: u32| {
+            iinf.extend(full(
+                b"infe",
+                2,
+                &[&id.to_be_bytes()[..], &[0, 0], ty].concat(),
+            ));
+            // Data in `idat`, one extent.
+            iloc.extend(id.to_be_bytes());
+            iloc.extend([0, 1, 0, 0, 0, 1]);
+            iloc.extend(at.to_be_bytes());
+            iloc.extend(len.to_be_bytes());
+        };
+        item(1, b"grid", 0, grid_len);
+        for &id in &ids {
+            item(id, b"av01", grid_len, tile.len() as u32);
+        }
+        let mut dimg = [1u16.to_be_bytes(), (tiles.len() as u16).to_be_bytes()].concat();
+        dimg.extend(tiles.iter().flat_map(|t| t.to_be_bytes()));
+        let meta = [
+            full(b"pitm", 0, &1u16.to_be_bytes()),
+            full(b"iinf", 0, &iinf),
+            full(b"iloc", 1, &iloc),
+            boxed(b"idat", &idat),
+            full(b"iref", 0, &boxed(b"dimg", &dimg)),
+            boxed(b"iprp", &boxed(b"ipco", &[])),
+        ]
+        .concat();
+        full(b"meta", 0, &meta)
+    }
+
+    fn grid(file: &[u8]) -> Result<Av1Image> {
+        let meta = Meta::parse(file)?;
+        image(&meta, meta.primary)
+    }
+
+    fn refusal(file: &[u8]) -> String {
+        grid(file).err().expect("refused").to_string()
+    }
+
+    /// The AV1 item of a 192×128 8-bit fixture.
+    fn tile() -> Vec<u8> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/still-avif-444-full.avif"
+        );
+        let file = std::fs::read(path).unwrap();
+        let meta = Meta::parse(&file).unwrap();
+        meta.data(meta.primary).unwrap()
+    }
+
+    #[test]
+    fn a_grid_is_refused_from_its_description_before_any_tile_is_decoded() {
+        // These tiles are not AV1: decoding one would fail another way.
+        let junk = [0xFF; 8];
+        let twice = refusal(&grid_file(1, 2, (8, 8), &[2, 2], &junk));
+        assert!(twice.contains("names a tile twice"), "{twice}");
+        let large = refusal(&grid_file(1, 1, (1 << 14, (1 << 14) + 1), &[2], &junk));
+        assert!(large.contains("a 16384×16385 grid"), "{large}");
+        let short = refusal(&grid_file(2, 2, (8, 8), &[2, 3, 4], &junk));
+        assert!(short.contains("with 3 tiles"), "{short}");
+    }
+
+    #[test]
+    fn grid_tiles_together_hold_no_more_than_an_image_may() {
+        // 43 × 255 tiles of 192×128 pixels are more than an image may hold,
+        // whatever the output size.
+        let ids: Vec<u16> = (2..2 + 43 * 255).collect();
+        let e = refusal(&grid_file(43, 255, (192, 128), &ids, &tile()));
+        assert!(e.contains("tiles hold more pixels"), "{e}");
+    }
+
+    #[test]
+    fn a_sound_grid_still_decodes() {
+        let tile = tile();
+        let one = decode_image(&tile, 1).unwrap();
+        assert_eq!((one.width, one.height, one.bits), (192, 128, 8));
+        // The output is cropped from the 384×256 the four tiles cover.
+        let all = grid(&grid_file(2, 2, (374, 250), &[2, 3, 4, 5], &tile)).unwrap();
+        assert_eq!((all.width, all.height), (374, 250));
+        for row in [0, 127, 128, 249] {
+            let (got, tile_row) = (&all.planes[0][row * 374..][..374], row % 128);
+            let want = &one.planes[0][tile_row * 192..][..192];
+            assert_eq!(got[..192], want[..]);
+            assert_eq!(got[192..], want[..182]);
+        }
+    }
 
     #[test]
     fn blink_orientation_table() {

@@ -9,6 +9,25 @@ use url::Url;
 const MAX_JSON: usize = 4 * 1024 * 1024;
 /// A release's objects, held to the cap its archive has.
 const MAX_OBJECTS: usize = 64 * 1024 * 1024;
+/// Longest edge, in pixels, of a Store icon the app keeps or decodes.
+const MAX_ICON_EDGE: u32 = 1024;
+/// Admits icon bytes only when they open with a PNG header that declares at
+/// most 1024 by 1024 pixels. A decoder allocates for the declared size, so
+/// this bounds decoding however small the file is.
+pub fn admit_icon(bytes: &[u8]) -> Result<()> {
+    ensure!(
+        bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+        InvalidInput;
+        "Store icon is not a PNG"
+    );
+    let edge = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    ensure!(
+        (1..=MAX_ICON_EDGE).contains(&edge(16)) && (1..=MAX_ICON_EDGE).contains(&edge(20)),
+        InvalidInput;
+        "Store icon must be 1 to {MAX_ICON_EDGE} pixels on each side"
+    );
+    Ok(())
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -294,7 +313,8 @@ impl<T: StoreTransport> StoreClient<T> {
         Ok(response.body)
     }
 
-    /// Fetches a Store listing's admitted content-addressed PNG icon.
+    /// Fetches a Store listing's admitted content-addressed PNG icon. The
+    /// bytes returned have passed `admit_icon`.
     pub fn icon(&mut self, icon_url: &str) -> Result<Vec<u8>> {
         let url = self.origin.join(icon_url).context("invalid icon URL")?;
         ensure!(
@@ -328,6 +348,7 @@ impl<T: StoreTransport> StoreClient<T> {
             "Store icon unavailable (HTTP {})",
             response.status
         );
+        admit_icon(&response.body)?;
         Ok(response.body)
     }
     /// Required listing fields, and the tagged icon policy: only

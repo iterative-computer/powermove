@@ -765,10 +765,7 @@ impl StoreWindow {
                 let mut client = client_fn().ok();
                 for url in pending {
                     let cache = icon_cache_file(&profile, &url);
-                    let cached = cache
-                        .as_ref()
-                        .and_then(|path| std::fs::read(path).ok())
-                        .filter(|bytes| !bytes.is_empty());
+                    let cached = cache.as_deref().and_then(cached_icon);
                     let bytes = cached.or_else(|| {
                         let fetched = client.as_mut()?.icon(&url).ok()?;
                         if let Some(path) = &cache
@@ -783,7 +780,7 @@ impl StoreWindow {
                         }
                         Some(fetched)
                     });
-                    let image = bytes.map(|b| Arc::new(Image::from_bytes(image_format(&b), b)));
+                    let image = bytes.map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b)));
                     let _ = tx.send_blocking(Reply::IconLoaded(url, image));
                 }
             })
@@ -5841,14 +5838,12 @@ fn icon_cache_file(profile: &std::path::Path, icon_url: &str) -> Option<PathBuf>
     (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| profile.join("caches").join("store-icons").join(name))
 }
-fn image_format(bytes: &[u8]) -> ImageFormat {
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        ImageFormat::Jpeg
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        ImageFormat::Webp
-    } else {
-        ImageFormat::Png
-    }
+/// A cached Store icon, when its bytes pass the admission a fetched icon
+/// passes. One cached before that admission existed is not decoded.
+fn cached_icon(path: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(path)
+        .ok()
+        .filter(|bytes| pm_services::store::admit_icon(bytes).is_ok())
 }
 /// Titled shelves of listings, dropping the redundant `new` shelf and empty shelves.
 fn shelves_of<'a>(shelves: impl Iterator<Item = (&'a str, &'a str, &'a Vec<Value>)>) -> Vec<Shelf> {
@@ -5898,6 +5893,25 @@ fn cached_shelves(profile: &std::path::Path) -> Option<Vec<Shelf>> {
 #[cfg(test)]
 mod final_polish_tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn a_cached_icon_beyond_the_pixel_bound_is_not_decoded() {
+        let png = |edge: u32| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            bytes.extend([edge.to_be_bytes(), edge.to_be_bytes()].concat());
+            bytes.extend([1, 0, 0, 0, 0]);
+            bytes
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let (kept, refused) = (
+            cache.path().join("kept.png"),
+            cache.path().join("refused.png"),
+        );
+        std::fs::write(&kept, png(256)).unwrap();
+        std::fs::write(&refused, png(16384)).unwrap();
+        assert_eq!(cached_icon(&kept), Some(png(256)));
+        assert_eq!(cached_icon(&refused), None);
+        assert_eq!(cached_icon(&cache.path().join("absent.png")), None);
+    }
     fn listing(repo: &str, name: &str, latest: Option<&str>) -> Listing {
         Listing::from_value(&json!({
             "repoId": repo, "owner": {"handle": "mara"}, "slug": "shot-notes", "name": name,

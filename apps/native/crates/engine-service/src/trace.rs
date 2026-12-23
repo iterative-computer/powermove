@@ -31,8 +31,10 @@ pub struct Trace {
     pub gpu_done: f64,
     /// The render's own GPU time (ms): from when the GPU was free for it (its
     /// submission, or the frame before leaving the GPU: one queue, in order)
-    /// to its end.
+    /// to its end. A frame submitted in pieces sums them.
     pub render_gpu_ms: Option<f64>,
+    /// The GPU time of the pieces of a frame submitted in several.
+    pub render_gpu_pieces_ms: f64,
     pub completed: f64,
     pub display: Option<f64>,
     pub display_callback: f64,

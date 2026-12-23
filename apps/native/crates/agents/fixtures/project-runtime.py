@@ -34,7 +34,11 @@ if sys.argv[1] != "app-server":
     assert scenario == "startup-failure"
     args = sys.argv[1:]
     assert "exec" in args
-    prompt = args[-1]
+    assert args[-1] == "-"
+    prompt = sys.stdin.read()
+    Path("exec-argv.json").write_text(json.dumps(args), encoding="utf-8")
+    config = Path(os.environ["CODEX_HOME"], "config.toml")
+    Path("exec-config.toml").write_text(config.read_text(encoding="utf-8"), encoding="utf-8")
     resumed = "resume" in args
     if resumed:
         assert args[-2] == "exec-session"

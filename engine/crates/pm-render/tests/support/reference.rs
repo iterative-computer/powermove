@@ -341,7 +341,14 @@ fn render_matte<'d>(
     if depth.matte >= pm_render::composite::MATTE_MAX_DEPTH as usize {
         return Ok(None);
     }
-    let Some(source) = pm_render::composite::build::matte_source(scope.layers(), layer) else {
+    // `proj.layers.find(l => l.id === L.matteSource)`, read as today's
+    // compositor does: the plan's lookup goes through the layer index.
+    let id = node::get(layer, b"matteSource").to_js();
+    let Some(source) = scope
+        .layers()
+        .iter()
+        .find(|l| pm_eval::js_sem::strict_eq(&node::get(l, b"id").to_js(), &id))
+    else {
         return Ok(None);
     };
     let fail = |e: pm_eval::JsThrow| format!("evaluation: {e:?}");
