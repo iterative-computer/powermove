@@ -152,6 +152,9 @@ pub enum Preview {
     /// Internal transport state, never stored as a user preference.
     Playback,
     Refine,
+    /// Internal: a paused viewer in Auto, once it rests. It looks finished, but
+    /// never holds up input: see `settled` in the Studio service.
+    Settled,
     Final,
 }
 impl Preview {
@@ -306,6 +309,11 @@ fn preview_tier(
             samples: source.final_samples(request)?,
             salt: 1,
             denoise: Denoise::Oidn,
+        },
+        Preview::Settled => Tier::Final {
+            samples: source.final_samples(request)?,
+            salt: 1,
+            denoise: Denoise::Guided,
         },
     })
 }

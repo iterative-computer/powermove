@@ -117,6 +117,14 @@ struct Ahead {
     output: (u32, u32),
     job: std::thread::JoinHandle<Result<Loose, String>>,
 }
+/// The viewer's scalers while a still of another size is drawn: the sizes of
+/// the last one, the one that comes next, and the parked one.
+#[cfg(feature = "oidn")]
+pub(super) struct Settling {
+    before: ((u32, u32), (u32, u32)),
+    next: Option<Ahead>,
+    spare: Option<MetalFX>,
+}
 /// Lets go of a scaler no frame is encoded with any more.
 fn retire(context: Loose) {
     if !context.0.is_null() {
@@ -966,9 +974,28 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             entries: &entries,
         }));
     }
-    pub(super) fn park(&mut self, device: &wgpu::Device) {
-        self.valid = false;
+    fn park(&mut self, device: &wgpu::Device) {
         self.ahead = None;
+        self.release_pictures(device);
+    }
+    /// The picture at rest needs no scaler, or no longer: the one for the next
+    /// size is on its way, and this one's memory goes.
+    fn give_way(&mut self) {
+        if self.ahead.is_some() && !self.context.is_null() {
+            let previous = Loose(std::mem::replace(&mut self.context, std::ptr::null_mut()));
+            self.valid = false;
+            self.input_size = (0, 0);
+            std::thread::spawn(move || retire(previous));
+        }
+    }
+    /// A denoised still is drawn without the scaler: lets go of its pictures,
+    /// but not of the scaler for the movement after it.
+    pub(super) fn sit_out(&mut self, device: &wgpu::Device) {
+        self.give_way();
+        self.release_pictures(device);
+    }
+    fn release_pictures(&mut self, device: &wgpu::Device) {
+        self.valid = false;
         self.guide_group = None;
         self.distance_group = None;
         self.stable = [None, None];
@@ -1173,7 +1200,8 @@ impl Renderer {
     /// Frames traced at `input` and scaled to `output` come next: makes their
     /// scaler on another thread. At 4K it takes about 80 ms. Whether they can
     /// be drawn without waiting for it. In a `moving` picture others are drawn
-    /// until then; at rest a large scaler makes way, not to hold two.
+    /// until then, and so is the final still after a quick one; at rest a large
+    /// scaler makes way, not to hold two.
     pub fn expect_scaler(&mut self, input: (u32, u32), output: (u32, u32), moving: bool) -> bool {
         let is = |f: &MetalFX| (f.input_size, f.output_size) == (input, output);
         if !self.metalfx_enabled || self.parked_fx.as_ref().is_some_and(is) {
@@ -1183,6 +1211,8 @@ impl Renderer {
         if !fx.comes(input, output) {
             let keep = moving || parks(fx.input_size, fx.output_size);
             fx.resize_ahead(&self.device, input, output, keep);
+        } else if !moving && !parks(fx.input_size, fx.output_size) {
+            fx.give_way();
         }
         fx.ahead.as_ref().is_none_or(|ahead| ahead.job.is_finished())
     }
@@ -1196,6 +1226,53 @@ impl Renderer {
             && pixels(spare) > pixels(used)
         {
             self.parked_fx = None;
+        }
+    }
+    /// Traces a still at its full size, to be cleaned by a scaler of that size.
+    /// It is made on another thread meanwhile, so that `cancelled` never waits
+    /// for more than a piece of the trace. [`Self::finish_settled`] ends it.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    pub fn trace_settled(&mut self, config: super::AdaptiveConfig, bounces: u32, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        let size = (self.width, self.height);
+        if self.metalfx_enabled
+            && let Some(fx) = self.metalfx.as_mut().filter(|fx| (fx.input_size, fx.output_size) != (size, size))
+        {
+            let before = (fx.input_size, fx.output_size);
+            let next = fx.ahead.take();
+            let keep = parks(before.0, before.1);
+            fx.resize_ahead(&self.device, size, size, keep);
+            self.settling = Some(Settling { before, next, spare: self.parked_fx.take() });
+        }
+        let traced = self.trace_adaptive_variable(config, bounces, 64, false, Some(cancelled)).map(|_| ());
+        let made = |r: &Self| r.metalfx.as_ref().and_then(|fx| fx.ahead.as_ref()).is_none_or(|a| a.job.is_finished());
+        let ready = traced.and_then(|()| {
+            while !made(self) {
+                if cancelled() {
+                    return Err(crate::SUPERSEDED.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
+        });
+        if ready.is_err() {
+            self.finish_settled();
+        }
+        ready
+    }
+    /// Gives the viewer's scalers their places back, as before the still.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    pub fn finish_settled(&mut self) {
+        let Some(Settling { before, next, spare }) = self.settling.take() else { return };
+        self.parked_fx = spare;
+        let Some(fx) = &mut self.metalfx else { return };
+        let drawn = fx.input_size == (self.width, self.height);
+        fx.ahead = next;
+        if drawn {
+            fx.release_pictures(&self.device);
+            if fx.ahead.is_none() && parks(before.0, before.1) {
+                fx.resize_ahead(&self.device, before.0, before.1, false);
+            }
+            fx.give_way();
         }
     }
     pub fn holds_spare_scaler(&self) -> bool {
@@ -1915,7 +1992,10 @@ impl Renderer {
         }
         let mode_opt = self.last_trace_mode;
         let neural = mode_opt == 2;
-        let j = if neural {
+        let j = if mode_opt == 0 {
+            // Its samples cover the pixel evenly.
+            [0.; 2]
+        } else if neural {
             exposure_jitter(self.frame, self.samples)
         } else {
             jitter(self.frame)

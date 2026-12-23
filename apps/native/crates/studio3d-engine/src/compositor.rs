@@ -255,10 +255,12 @@ impl Pass {
                 .allocated_gpu_bytes()
                 .map_or(-1.0, |b| b as f64 / (1024.0 * 1024.0));
             eprintln!(
-                "STUDIO_FRAME_TIMING ticks={} size={}x{} tier={tier:?} hardware_rt={} prepare_ms={:.3} total_ms={:.3} gpu_alloc_mb={gpu_mb:.1} geometry_uploads={} texture_uploads={} scene_updates={} blas_builds={} pipeline={:?}",
+                "STUDIO_FRAME_TIMING ticks={} size={}x{} tier={tier:?} path={:?} samples={} hardware_rt={} prepare_ms={:.3} total_ms={:.3} gpu_alloc_mb={gpu_mb:.1} geometry_uploads={} texture_uploads={} scene_updates={} blas_builds={} pipeline={:?}",
                 request.ticks,
                 request.width,
                 request.height,
+                rendered.timings.export_path,
+                rendered.samples,
                 rendered.hardware_rt,
                 rendered.timings.prepare_ms,
                 rendered.timings.total_ms,

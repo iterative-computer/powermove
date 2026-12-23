@@ -2154,7 +2154,7 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
             r.trace_adaptive_variable(AdaptiveConfig {
                 min_samples: 4, max_samples: 4, relative_error: 0., absolute_error: 0.,
                 budget_ms: 60_000, fast_adaptive: false,
-            }, 1, 64, false, &|| false).unwrap();
+            }, 1, 64, false, None).unwrap();
         }));
         for (name, path) in paths {
             r.set_maps_layers(&[&[255u8; 4]], 1, 1);
@@ -2568,6 +2568,8 @@ pub struct Renderer {
     metalfx:Option<metalfx::MetalFX>,
     #[cfg(all(feature="metalfx",target_os="macos"))]
     parked_fx:Option<metalfx::MetalFX>,
+    #[cfg(all(feature="metalfx",feature="oidn",target_os="macos"))]
+    settling:Option<metalfx::Settling>,
     #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_mtl: [Option<oidn_zero_copy::SharedMetalBuffer>; 3],
     #[cfg(all(feature="oidn",target_os="macos"))]
@@ -2926,6 +2928,7 @@ impl Renderer {
             rt,
             #[cfg(all(feature="metalfx",target_os="macos"))] metalfx:None,
             #[cfg(all(feature="metalfx",target_os="macos"))] parked_fx:None,
+            #[cfg(all(feature="metalfx",feature="oidn",target_os="macos"))] settling:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_mtl:[accum_mtl,bgsum_mtl,gbuf_mtl],
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc_failed: false,
@@ -6146,7 +6149,7 @@ impl Renderer {
                     self.emitters.encode(&mut enc, &group, &self.accum);
                 }
                 if use_compact {
-                    self.encode_compact_step(&mut enc, &group, rebuild, kernel.mask, kernel.caps2, false);
+                    self.encode_compact_step(&mut enc, &group, rebuild, kernel.mask, kernel.caps2, false, None);
                 } else {
                     self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), None);
                 }
@@ -6223,14 +6226,16 @@ impl Renderer {
     /// close-up detail (knurling, metallic bevels, grilles, sharp shadows) climbs
     /// to `max_samples` at 100% SIMD occupancy within `trace_budget_ms`.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    pub(super) fn trace_adaptive_variable(
+    pub fn trace_adaptive_variable(
         &mut self,
         config: AdaptiveConfig,
         bounces: u32,
         clamp: u32,
         instant_detail: bool,
-        cancelled: &dyn Fn() -> bool,
+        interrupt: Option<&dyn Fn() -> bool>,
     ) -> Result<(f64, u32, f64, u32), String> {
+        let cancelled = || interrupt.is_some_and(|stop| stop());
+        let mut parts = interrupt.map(|_| compact::Parts::new());
         let AdaptiveConfig {
             min_samples, max_samples, relative_error, absolute_error,
             budget_ms: trace_budget_ms, fast_adaptive,
@@ -6278,6 +6283,12 @@ impl Renderer {
         let caps2 = self.effective_scene_caps2(0);
         // Compile a single RT pipeline (`main_compact`) for BOTH base and
         // compacted adaptive passes, cutting cold Metal shader compile time in half.
+        while interrupt.is_some() && !self.compact_pipeline_comes(specialize_mask, caps2, opaque_native) {
+            if cancelled() {
+                return Err(crate::SUPERSEDED.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         self.ensure_compact_pipeline(specialize_mask, caps2, opaque_native);
         let glow_add = self.ensure_glow_add(specialize_mask.filter(|_| use_rt));
 
@@ -6328,7 +6339,7 @@ impl Renderer {
             p.counts = [self.light_count, bounces, 1, clamp];
             p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
             p.caustic = [self.bounds[3] / 160.0, 0., if self.precompute_caustics { 2.0 } else { 1.0 }, 0.];
-            if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, cancelled) {
+            if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, &cancelled) {
                 restore(self);
                 return Err(crate::SUPERSEDED.into());
             }
@@ -6384,14 +6395,13 @@ impl Renderer {
             let p = make_params(self, self.frame, n, u32::from(is_first));
             self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
             let group = self.trace_group().clone();
-            let mut enc = self.device.create_command_encoder(&Default::default());
             // First step populates the full-frame active list (counts.z == 1
             // bypasses convergence in compact.wgsl); second base step reuses it.
-            self.encode_compact_step(&mut enc, &group, is_first, specialize_mask, caps2, opaque_native);
-            if let Some(pipeline) = &glow_add {
-                self.encode_glow_add(&mut enc, pipeline, &group);
+            let kernel = (specialize_mask, caps2, opaque_native);
+            if !self.trace_list(&group, kernel, is_first, total_pixels as u32, n, glow_add.as_ref(), parts.as_mut(), &cancelled) {
+                restore(self);
+                return Err(crate::SUPERSEDED.into());
             }
-            self.queue.submit([enc.finish()]);
             if is_first {
                 self.classify_edges();
             }
@@ -6475,12 +6485,11 @@ impl Renderer {
             let p = make_params(self, self.frame, batch, 0);
             self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
             let group = self.trace_group().clone();
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            self.encode_compact_step(&mut enc, &group, false, specialize_mask, caps2, opaque_native);
-            if let Some(pipeline) = &glow_add {
-                self.encode_glow_add(&mut enc, pipeline, &group);
+            let kernel = (specialize_mask, caps2, opaque_native);
+            if !self.trace_list(&group, kernel, false, active, batch, glow_add.as_ref(), parts.as_mut(), &cancelled) {
+                restore(self);
+                return Err(crate::SUPERSEDED.into());
             }
-            self.queue.submit([enc.finish()]);
             self.wait();
             samples_done += batch;
             cumulative_pixel_samples += u64::from(active) * u64::from(batch);
@@ -6495,6 +6504,48 @@ impl Renderer {
         self.timings.sample_mean = Some(mean_spp);
         self.timings.trace_deferred = false;
         Ok((elapsed, samples_done, mean_spp, last_active))
+    }
+
+    /// Trace the active pixel list once and add the glow. With `parts` the list
+    /// is traced a part at a time, each waited for, and `false` means that
+    /// `cancelled` stopped it between two of them. The picture is the same.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    fn trace_list(
+        &mut self,
+        group: &wgpu::BindGroup,
+        (mask, caps2, opaque_native): (Option<u32>, u32, bool),
+        rebuild: bool,
+        active: u32,
+        samples: u32,
+        glow_add: Option<&wgpu::ComputePipeline>,
+        parts: Option<&mut compact::Parts>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if let Some(parts) = parts {
+            let mut start = 0;
+            while start < active {
+                if cancelled() {
+                    return false;
+                }
+                let began = Instant::now();
+                let part = parts.next(start, active, samples);
+                self.encode_compact_step(&mut enc, group, rebuild && start == 0, mask, caps2, opaque_native, Some(part));
+                self.queue.submit([enc.finish()]);
+                self.wait();
+                parts.note(part, samples, began.elapsed().as_secs_f64() * 1000.0);
+                start += part.count;
+                enc = self.device.create_command_encoder(&Default::default());
+            }
+        } else {
+            self.encode_compact_step(&mut enc, group, rebuild, mask, caps2, opaque_native, None);
+        }
+        if let Some(pipeline) = glow_add {
+            self.encode_glow_add(&mut enc, pipeline, group);
+        }
+        self.queue.submit([enc.finish()]);
+        true
     }
 
     fn post_group(&self, slot: usize, src: usize, dst: usize) -> wgpu::BindGroup {
