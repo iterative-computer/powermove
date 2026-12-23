@@ -2003,7 +2003,8 @@ impl<'a> Eval<'a> {
             "sphere" | "S" => {
                 let n = self.parse_nums_rparen(&mut a)?;
                 smooth_deg = 65.0;
-                generate::sphere(a[0], if n > 1 { fround(a[1]) as usize } else { round })?
+                let seg = if n > 1 { fround(a[1]) as usize } else { round };
+                if n > 2 { generate::sphere_rings(a[0], seg, fround(a[2]) as usize)? } else { generate::sphere(a[0], seg)? }
             }
             "capsule" | "CAP" => {
                 let n = self.parse_nums_rparen(&mut a)?;

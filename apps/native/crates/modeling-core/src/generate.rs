@@ -273,11 +273,15 @@ pub fn frustum(r_bot: f64, r_top: f64, height: f64, segs: usize) -> Result<Mesh>
 
 /// Direct-indexed sphere (ZERO HashMap!).
 pub fn sphere(r: f64, segs: usize) -> Result<Mesh> {
+    sphere_rings(r, segs, segs.clamp(6, 512) / 2)
+}
+
+pub fn sphere_rings(r: f64, segs: usize, rings: usize) -> Result<Mesh> {
     if r <= 0.0 {
         return Err("sphere requires positive radius");
     }
-    let n = segs.clamp(6, 512);
-    let rows = (n / 2).max(4);
+    let n = segs.clamp(3, 512);
+    let rows = rings.clamp(2, 256);
     let mut prof = Vec::with_capacity(rows + 1);
     for i in 0..=rows {
         let a = PI * (i as f64) / (rows as f64);

@@ -74,10 +74,128 @@ pub fn shell(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
     // Moving corners inwards keeps the faces matched one to one. Where walls
     // are thicker than a rounding, some faces vanish instead.
     let tidy = without_midpoints(m)?;
-    shell_by_corners(tidy.as_ref().unwrap_or(m), t, open_top).or_else(|e| match crate::boolean::hollow(m, t, open_top)? {
+    shell_by_corners(tidy.as_ref().unwrap_or(m), t, open_top).and_then(|m| crate::spatial::checked(m, true)).or_else(|e| match crate::boolean::hollow(m, t, open_top)? {
         Some(inside) => crate::boolean::combine(m, &inside, crate::boolean::BoolMode::Cut),
-        None => Err(e),
+        // Walls that nearly line up can defeat the booleans. Walls that differ
+        // by a few millionths do not line up.
+        None => [0.0, 4e-6, 3e-5, 2e-4].iter().fold(Err(""), |done, &vary| match done {
+            Err(x) if x != NO_ROOM => shell_by_slabs(tidy.as_ref().unwrap_or(m), t, vary, open_top),
+            _ => done,
+        }).map_err(|x| if x == NO_ROOM { x } else { e }),
     })
+}
+
+const NO_ROOM: &str = "shell thickness leaves no room inside";
+
+/// Which faces an open shell leaves out: the highest of those that look up.
+fn open_faces(m: &Mesh, normals: &[V3], open_top: bool) -> Result<Vec<bool>> {
+    let up = normals.iter().fold(0.0f64, |u, n| u.max(n.y));
+    // Steps further down stay closed.
+    let looks_up = |fi: usize| open_top && up > 0.0 && normals[fi].y >= up - 1e-8;
+    let height = |fi: usize| m.face(fi).iter().map(|&i| m.p[i as usize].y).fold(f64::MIN, f64::max);
+    let top = (0..normals.len()).filter(|&fi| looks_up(fi)).map(height).fold(f64::MIN, f64::max);
+    let slack = 1e-6 * m.bounds().extent().max_elem();
+    let open: Vec<bool> = (0..normals.len()).map(|fi| looks_up(fi) && height(fi) >= top - slack).collect();
+    if open_top && !open.iter().any(|&r| r) {
+        return Err("no top face to open");
+    }
+    Ok(open)
+}
+
+/// Hollow a solid some of whose parts are thinner than the walls. What lies
+/// within `t` of a face is taken off a copy, a slab for each flat side and a
+/// wedge along each inner edge. The rest of the copy is the space inside.
+fn shell_by_slabs(m: &Mesh, t: f64, vary: f64, open_top: bool) -> Result<Mesh> {
+    let normals: Vec<V3> = (0..m.face_count()).map(|fi| face_normal_pts(&m.p, m.face(fi))).collect();
+    let open = open_faces(m, &normals, open_top)?;
+    let adj = m.adjacency_list()?;
+    let mut region = flat_sides(&normals, &adj);
+    for (i, r) in region.iter_mut().enumerate() {
+        if *r == ALONE {
+            *r = i as u32;
+        }
+    }
+    let mut cutters = Vec::new();
+    for (id, ring, lens) in outlines(m, &region) {
+        if open[id as usize] {
+            continue;
+        }
+        let n = normals[id as usize];
+        let t = t * (1.0 + vary * (id * 7 % 11) as f64);
+        let f = crate::csg::flat(n);
+        let mut tris = Vec::new();
+        crate::tri2d::triangulate(&ring, &lens, |v| f(m.p[v as usize]), &mut tris)?;
+        let mut b = Builder::with_capacity(ring.len() * 2, tris.len() * 2 + ring.len());
+        // A little outside too, so that no slab ends flush with the body.
+        let (over, under) = (|v: u32| m.p[v as usize] + n * (0.1 * t), |v: u32| m.p[v as usize] - n * t);
+        for t in tris {
+            b.face(t.map(over));
+            b.face([t[2], t[1], t[0]].map(under));
+        }
+        let mut from = 0;
+        for len in lens {
+            let ring = &ring[from..from + len as usize];
+            from += len as usize;
+            for k in 0..ring.len() {
+                let (x, y) = (ring[k], ring[(k + 1) % ring.len()]);
+                b.face([over(y), over(x), under(x), under(y)]);
+            }
+        }
+        b.mesh.analytic_clean = true;
+        cutters.push(b.mesh);
+    }
+    // The different planes at each corner.
+    let mut planes: Vec<Vec<(V3, f64)>> = vec![Vec::new(); m.p.len()];
+    for (fi, &n) in normals.iter().enumerate() {
+        for &i in m.face(fi) {
+            let list = &mut planes[i as usize];
+            if !list.iter().any(|&(o, _)| o.dot(n) > 1.0 - 1e-10) {
+                list.push((n, if open[fi] { 0.0 } else { t }));
+            }
+        }
+    }
+    for &(x, y, f, g) in &adj {
+        let (u, v) = (normals[f as usize], normals[g as usize]);
+        if open[f as usize] || open[g as usize] || region[f as usize] == region[g as usize] {
+            continue;
+        }
+        let ring = m.face(f as usize);
+        let forward = (0..ring.len()).any(|k| ring[k] == x && ring[(k + 1) % ring.len()] == y);
+        let (x, y) = if forward { (x, y) } else { (y, x) };
+        let (p, q) = (m.p[x as usize], m.p[y as usize]);
+        let dir = (q - p).normalize();
+        // Outer edges need nothing more than their slabs.
+        if v.dot(u.cross(dir)) <= 1e-9 || u.dot(v) < -0.99 {
+            continue;
+        }
+        let across = [V3::ZERO, -u * t, (u + v) * (-t / (1.0 + u.dot(v))), -v * t];
+        // Past the corner as far as the walls beyond it are thick.
+        let past = |i: u32, away: V3| {
+            planes[i as usize].iter().map(|&(n, d)| if n.dot(away) < -0.2 { d / -n.dot(away) } else { 0.0 }).fold(0.0, f64::max)
+        };
+        let (p, q) = (p - dir * past(x, -dir), q + dir * past(y, dir));
+        // Sideways a little over, into the slabs' own space.
+        let out = (u + v).normalize_or_zero() * (0.05 * t);
+        let (a, b) = (across.map(|s| p + s), across.map(|s| q + s));
+        let (a, b) = ([a[0] + out, a[1], a[2], a[3]], [b[0] + out, b[1], b[2], b[3]]);
+        let mut w = Builder::with_capacity(8, 6);
+        for k in 0..4 {
+            let l = (k + 1) % 4;
+            w.face([a[k], a[l], b[l], b[k]]);
+        }
+        w.face([a[3], a[2], a[1], a[0]]);
+        w.face(b);
+        w.mesh.orient();
+        w.mesh.analytic_clean = true;
+        cutters.push(w.mesh);
+    }
+    // Large slabs first: they leave less for the small ones to meet.
+    cutters.sort_by_cached_key(|c| core::cmp::Reverse((c.signed_volume() / (t * t * t) * 1e3) as u64));
+    let mut inside = crate::csg::Solid::new(m.clone());
+    inside.cut_all(cutters).map_err(|e| if e == crate::csg::EMPTY { NO_ROOM } else { e })?;
+    let inside = inside.finish()?;
+    let done = crate::boolean::combine(m, &inside, crate::boolean::BoolMode::Cut)?;
+    if done.analytic_clean { Ok(done) } else { crate::spatial::checked(done, false) }
 }
 
 /// The step that takes a corner off each of its planes `(n, d)` by `d`.
@@ -244,25 +362,8 @@ fn outlines(m: &Mesh, region: &[u32]) -> Vec<(u32, Vec<u32>, Vec<u32>)> {
 fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
     let fc = m.face_count();
     let vp = m.p.len();
-    let mut normals = Vec::with_capacity(fc);
-    let mut up = 0.0f64;
-    for fi in 0..fc {
-        let f = m.face(fi);
-        let n = face_normal_pts(&m.p, f);
-        if n.y > up {
-            up = n.y;
-        }
-        normals.push(n);
-    }
-    // Of the faces that look up, the highest are the top; steps stay closed.
-    let looks_up = |fi: usize| open_top && up > 0.0 && normals[fi].y >= up - 1e-8;
-    let height = |fi: usize| m.face(fi).iter().map(|&i| m.p[i as usize].y).fold(f64::MIN, f64::max);
-    let top = (0..fc).filter(|&fi| looks_up(fi)).map(height).fold(f64::MIN, f64::max);
-    let slack = 1e-6 * m.bounds().extent().max_elem();
-    let removed: Vec<bool> = (0..fc).map(|fi| looks_up(fi) && height(fi) >= top - slack).collect();
-    if open_top && !removed.iter().any(|&r| r) {
-        return Err("no top face to open");
-    }
+    let normals: Vec<V3> = (0..fc).map(|fi| face_normal_pts(&m.p, m.face(fi))).collect();
+    let removed = open_faces(m, &normals, open_top)?;
     // The different planes that meet at each corner, and how far each moves.
     // The rim stays level: an open face does not push its corners inwards.
     let mut planes: Vec<Vec<(V3, f64)>> = vec![Vec::new(); vp];
@@ -334,6 +435,9 @@ fn shell_by_corners(m: &Mesh, t: f64, open_top: bool) -> Result<Mesh> {
         }
         let (a, c) = if forward { (lo as usize, hi as usize) } else { (hi as usize, lo as usize) };
         b.face([m.p[c], m.p[a], inner[a], inner[c]]);
+    }
+    if !b.mesh.touching_edges()?.is_empty() {
+        b.mesh.separate()?;
     }
     Ok(b.mesh)
 }

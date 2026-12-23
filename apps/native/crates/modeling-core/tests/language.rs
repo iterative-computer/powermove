@@ -273,3 +273,29 @@ fn copies_share_a_line_in_the_report() {
     assert!(lines[1].starts_with("pin *4 x -0.2..6.2 y 0..2") && lines[1].contains(" each"), "{lines:?}");
     assert!(lines[2].starts_with("lone_0 x"), "{lines:?}");
 }
+
+#[test]
+fn bevels_cope_with_copies_short_edges_and_crowded_corners() {
+    near(volume("(B(1.5,1,1)rep(3,.5))bev(all,.1)"), volume("B(2.5,1,1)bev(all,.1)"));
+    // Small chamfers at the corners barely matter to a wide bevel over them.
+    let (plain, cut) = (volume("(B(4,1,4)-C(1,0))bev(top,.1,1)"), volume("(B(4,1,4)-C(1,0))bev(vertical,.02,1)bev(top,.1,1)"));
+    assert!(cut < plain && cut > plain - 0.002, "{plain} {cut}");
+    // Three sharp edges at a corner, some shorter than the bevel is wide.
+    let body = "(C(.5,1,16)rz(-30)@-.25,.25,.5-C(.5,2,24)@-.75,.75,0)";
+    let sizes = ["", "bev(all,.005,1)", "bev(all,.02,1)", "bev(all,.05,1)", "bev(all,.1,1)"].map(|b| volume(&format!("{body}{b}")));
+    assert!(sizes.windows(2).all(|w| w[1] < w[0] && w[1] > w[0] * 0.9), "{sizes:?}");
+}
+
+#[test]
+fn walls_thicker_than_a_part_fill_it() {
+    // A fin as thin as the walls stays solid beside the hollow box.
+    near(volume("(B(4,1,4)+B(4,.1,1)@2,,)shell(.1)"), 16.0 + 0.2 - 3.8 * 0.8 * 3.8);
+    near(volume("(B(4,1,4)+B(4,.1,1)@2,,)shell(.1,1)"), 16.0 + 0.2 - 3.8 * 0.9 * 3.8);
+    // Two boxes that touch along an edge.
+    near(volume("(B(1)+B(1)@1,1,0)shell(.1)"), 2.0 * (1.0 - 0.8f64.powi(3)));
+    for body in ["(B(1.75,1.75,2.125)-Cx(.375,1.875,12)@-.75,.3,-.75)", "(B(2,1,2)@-.75,-.5,+B(.25,1,1.25)@.25,.5,-.5)", "(B(2.75,1,1.375)+S(.625,12)@.125,.5,.875)"] {
+        let (thin, wide) = (volume(&format!("{body}shell(.02)")), volume(&format!("{body}shell(.05)")));
+        assert!(0.0 < thin && thin < wide && wide < 0.5 * volume(body), "{body} {thin} {wide}");
+    }
+    fails("(B(1)-B(.4)@.5,.5,.5)shell(.6)", "no room");
+}

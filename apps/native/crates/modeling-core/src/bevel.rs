@@ -5,7 +5,6 @@
 //! the finished edge. Convex bodies take the shorter way in `boolean::bevel`.
 use alloc::vec;
 use alloc::vec::Vec;
-use crate::boolean::BoolMode;
 use crate::csg::Solid;
 use crate::math::{V3, facos, fcos, fsin, ftan};
 use crate::mesh::{Mesh, Result};
@@ -18,6 +17,8 @@ const SMOOTH: f64 = 0.9;
 struct Edge {
     a: u32,
     b: u32,
+    from: V3,
+    to: V3,
     dir: V3,
     nl: V3,
     nr: V3,
@@ -32,7 +33,7 @@ struct Edge {
 
 impl Edge {
     fn reversed(&self) -> Edge {
-        Edge { a: self.b, b: self.a, dir: -self.dir, nl: self.nr, nr: self.nl, tl: self.tr, tr: self.tl, arc: self.arc, reach: self.reach }
+        Edge { a: self.b, b: self.a, from: self.to, to: self.from, dir: -self.dir, nl: self.nr, nr: self.nl, tl: self.tr, tr: self.tl, arc: self.arc, reach: self.reach }
     }
 }
 
@@ -133,7 +134,7 @@ pub fn bevel(m: &Mesh, edges: fn(V3, V3, V3) -> bool, width: f64, steps: usize) 
             return Err("an edge is too sharp to bevel");
         }
         let arc = facos(cos.clamp(-1.0, 1.0));
-        chosen.push(Edge { a, b, dir, nl, nr, tl, tr, arc, reach: width * ftan(arc * 0.5) });
+        chosen.push(Edge { a, b, from: p, to: q, dir, nl, nr, tl, tr, arc, reach: width * ftan(arc * 0.5) });
     }
     if chosen.is_empty() {
         return Err("no matching bevel edges");
@@ -152,65 +153,114 @@ pub fn bevel(m: &Mesh, edges: fn(V3, V3, V3) -> bool, width: f64, steps: usize) 
         }
     }
 
-    let mut used = vec![false; chosen.len()];
-    let mut solid = Solid::new(m.clone());
-    let mut cutters: Vec<Mesh> = Vec::new();
-    for start in 0..chosen.len() {
-        if used[start] {
-            continue;
+    let chains = || -> Result<Vec<Mesh>> {
+        let mut used = vec![false; chosen.len()];
+        let mut cutters: Vec<Mesh> = Vec::new();
+        for start in 0..chosen.len() {
+            if used[start] {
+                continue;
+            }
+            used[start] = true;
+            // Follow the chain to its beginning, then forward from there.
+            let step = |e: &Edge, used: &mut Vec<bool>| -> Option<Edge> {
+                let [i, j] = ends[e.b as usize][..] else { return None };
+                let next = [i, j].into_iter().find(|&k| !used[k as usize])?;
+                used[next as usize] = true;
+                let n = &chosen[next as usize];
+                Some(if n.a == e.b { n.clone() } else { n.reversed() })
+            };
+            let mut back = vec![chosen[start].reversed()];
+            while let Some(e) = step(back.last().unwrap(), &mut used) {
+                back.push(e);
+            }
+            let mut chain: Vec<Edge> = back.iter().rev().map(Edge::reversed).collect();
+            while let Some(e) = step(chain.last().unwrap(), &mut used) {
+                chain.push(e);
+            }
+            let closed = chain.len() > 2 && chain[0].a == chain[chain.len() - 1].b && ends[chain[0].a as usize].len() == 2;
+            cutters.push(wedge(&normals, chain, closed, steps, &inner, &around)?);
         }
-        used[start] = true;
-        // Follow the chain to its beginning, then forward from there.
-        let step = |e: &Edge, used: &mut Vec<bool>| -> Option<Edge> {
-            let [i, j] = ends[e.b as usize][..] else { return None };
-            let next = [i, j].into_iter().find(|&k| !used[k as usize])?;
-            used[next as usize] = true;
-            let n = &chosen[next as usize];
-            Some(if n.a == e.b { n.clone() } else { n.reversed() })
-        };
-        let mut back = vec![chosen[start].reversed()];
-        while let Some(e) = step(back.last().unwrap(), &mut used) {
-            back.push(e);
-        }
-        let mut chain: Vec<Edge> = back.iter().rev().map(Edge::reversed).collect();
-        while let Some(e) = step(chain.last().unwrap(), &mut used) {
-            chain.push(e);
-        }
-        let closed = chain.len() > 2 && chain[0].a == chain[chain.len() - 1].b && ends[chain[0].a as usize].len() == 2;
-        cutters.push(wedge(m, &normals, &chain, closed, steps, &inner, &around)?);
-    }
-    // Wedges that keep clear of each other go together.
-    let mut batch: Option<Mesh> = None;
-    let mut boxes = Vec::new();
-    for c in cutters {
-        let b = c.bounds();
-        match &mut batch {
-            Some(all) if boxes.len() < 512 && boxes.iter().all(|o: &crate::math::Aabb| !o.overlaps(b, 1e-6 * b.extent().max_elem())) => all.append(&c),
-            _ => {
-                if let Some(all) = batch.take() {
-                    solid.apply(&all, BoolMode::Cut)?;
-                    boxes.clear();
-                }
-                batch = Some(c);
+        Ok(cutters)
+    };
+    chains().and_then(|c| cut_away(m, c)).or_else(|e| {
+        // Where bevels crowd each other, one straight cutter for each edge.
+        let mut cutters = Vec::with_capacity(chosen.len());
+        for (k, edge) in chosen.iter().enumerate() {
+            let [a, b] = [edge.reversed(), edge.clone()].map(|e| {
+                let next = match ends[e.b as usize][..] {
+                    [i, j] => {
+                        let n = &chosen[if i as usize == k { j } else { i } as usize];
+                        Some(if n.a == e.b { n.dir } else { -n.dir })
+                    }
+                    _ => None,
+                };
+                (e, next)
+            });
+            if let Some(c) = straight(&normals, a, b, steps, &inner, &around) {
+                cutters.push(c?);
             }
         }
-        boxes.push(b);
-    }
-    if let Some(all) = batch {
-        solid.apply(&all, BoolMode::Cut)?;
-    }
-    solid.finish()
+        cut_away(m, cutters).map_err(|_| e)
+    })
 }
 
-fn wedge(m: &Mesh, normals: &[V3], chain: &[Edge], closed: bool, steps: usize, inner: &[bool], around: &[Vec<u32>]) -> Result<Mesh> {
+/// A cutter for one edge alone. Each end is the edge as seen when leaving
+/// through it, with the way the bevel goes on from there. `None` when the
+/// bevels next to it leave nothing to cut.
+fn straight(normals: &[V3], a: (Edge, Option<V3>), b: (Edge, Option<V3>), steps: usize, inner: &[bool], around: &[Vec<u32>]) -> Option<Result<Mesh>> {
     let n = steps + 2;
-    let mut ring: Vec<V3> = Vec::with_capacity((chain.len() + 1) * n);
-    let mut count = 0;
+    let mut ring: Vec<V3> = Vec::with_capacity(2 * n);
+    let g = b.0.clone();
+    for (e, next) in [&a, &b] {
+        let (at, away, from) = (e.to, e.dir, ring.len());
+        section(at, g.nl + g.nr, g.tl * g.reach, g.tr * g.reach, g.arc, steps, &mut ring);
+        let turn = next.filter(|d| inner[e.b as usize] || d.dot(g.nl).max(d.dot(g.nr)) > 1e-9);
+        let walls = around[e.b as usize].iter().map(|&k| normals[k as usize]).filter(|w| w.dot(g.nl) < 0.999999 && w.dot(g.nr) < 0.999999);
+        if let Some(d) = turn {
+            let w = (away + d).normalize_or_zero();
+            for p in &mut ring[from..] {
+                *p += away * ((at - *p).dot(w) / away.dot(w).max(0.1));
+            }
+        } else if inner[e.b as usize] {
+            let wall = walls.max_by(|a, b| a.dot(away).abs().total_cmp(&b.dot(away).abs()));
+            if let Some(w) = wall.filter(|w| w.dot(away).abs() > 0.2) {
+                for p in &mut ring[from..] {
+                    *p += away * ((at - *p).dot(w) / away.dot(w));
+                }
+            }
+        } else {
+            // As far as the body reaches past the corner, and a little more.
+            let past = ring[from..].iter().map(|&p| {
+                walls.clone().filter(|w| w.dot(away) > 1e-6).map(|w| (at - p).dot(w) / w.dot(away)).fold(4.0 * g.reach, f64::min)
+            }).fold(0.0, f64::max);
+            for p in &mut ring[from..] {
+                *p += away * (past + 0.05 * g.reach);
+            }
+        }
+    }
+    let (p, q) = ring.split_at(n);
+    if (0..n).any(|k| (q[k] - p[k]).dot(g.dir) <= 1e-9 * g.reach) {
+        return None;
+    }
+    Some(sweep(ring, 2, n, false))
+}
+
+/// Cut the wedges off a body.
+fn cut_away(m: &Mesh, cutters: Vec<Mesh>) -> Result<Mesh> {
+    let mut solid = Solid::new(m.clone());
+    solid.cut_all(cutters)?;
+    crate::spatial::checked(solid.finish()?, false)
+}
+
+/// Cross-sections along a chain: how many, and all their points. Fails with
+/// the place of an edge that the bevels next to it use up.
+fn sections(normals: &[V3], chain: &[Edge], closed: bool, steps: usize, inner: &[bool], around: &[Vec<u32>], ring: &mut Vec<V3>) -> Result<core::result::Result<usize, usize>> {
+    let n = steps + 2;
+    let mut starts = Vec::with_capacity(chain.len() + 1);
     // The corner before edge `i`, met by the edge before it.
     for i in 0..chain.len() + !closed as usize {
         let before = if i > 0 { Some(&chain[i - 1]) } else if closed { chain.last() } else { None };
         let after = chain.get(i);
-        let at = |v: u32| m.p[v as usize];
         match (before, after) {
             (Some(e), Some(f)) => {
                 if e.dir.dot(f.dir) > 1.0 - 1e-12 && e.nl.dot(f.nl) > 1.0 - 1e-12 && e.nr.dot(f.nr) > 1.0 - 1e-12 {
@@ -220,17 +270,17 @@ fn wedge(m: &Mesh, normals: &[V3], chain: &[Edge], closed: bool, steps: usize, i
                 let left = corner([e.nl, f.nl], [e.tl, f.tl], reach)?;
                 let right = corner([e.nr, f.nr], [e.tr, f.tr], reach)?;
                 let out = e.nl + e.nr + f.nl + f.nr;
-                section(at(f.a), out, left, right, (e.arc + f.arc) * 0.5, steps, &mut ring);
+                section(f.from, out, left, right, (e.arc + f.arc) * 0.5, steps, ring);
             }
             (e, f) => {
                 // An end. `away` leaves the edge.
-                let (g, v, away) = match (e, f) {
-                    (Some(e), _) => (e, e.b, e.dir),
-                    (_, Some(f)) => (f, f.a, -f.dir),
+                let (g, v, at, away) = match (e, f) {
+                    (Some(e), _) => (e, e.b, e.to, e.dir),
+                    (_, Some(f)) => (f, f.a, f.from, -f.dir),
                     _ => unreachable!(),
                 };
                 let from = ring.len();
-                section(at(v), g.nl + g.nr, g.tl * g.reach, g.tr * g.reach, g.arc, steps, &mut ring);
+                section(at, g.nl + g.nr, g.tl * g.reach, g.tr * g.reach, g.arc, steps, ring);
                 // The face the edge runs into.
                 let wall = around[v as usize]
                     .iter()
@@ -242,22 +292,67 @@ fn wedge(m: &Mesh, normals: &[V3], chain: &[Edge], closed: bool, steps: usize, i
                         // Nothing but air beyond: run past the end.
                         *p += away * (2.0 * g.reach);
                     } else if let Some(w) = wall.filter(|w| w.dot(away).abs() > 0.2) {
-                        *p += away * ((at(v) - *p).dot(w) / away.dot(w));
+                        *p += away * ((at - *p).dot(w) / away.dot(w));
                     }
                 }
             }
         }
-        count += 1;
+        starts.push(i);
     }
-    // Where the bevel turns back on itself it is wider than the edge is long.
-    let spans = if closed { count } else { count - 1 };
-    for i in 0..spans {
+    let count = starts.len();
+    for i in 0..count - !closed as usize {
         let (a, b) = (&ring[i * n..][..n], &ring[(i + 1) % count * n..][..n]);
         let along = b[0] - a[0];
         if (1..n).any(|k| (b[k] - a[k]).dot(along) <= 0.0) {
-            return Err("bevel is wider than an edge next to it");
+            return Ok(Err(starts[i]));
         }
     }
+    Ok(Ok(count))
+}
+
+/// Take edge `i` out of a chain by running the edges next to it on until they
+/// meet. That is where a wide bevel ends up beside a short edge.
+fn drop_edge(chain: &mut Vec<Edge>, closed: bool, i: usize) -> bool {
+    let n = chain.len();
+    if n < 4 || !closed && (i == 0 || i + 1 == n) {
+        return false;
+    }
+    let (j, k) = ((i + n - 1) % n, (i + 1) % n);
+    let (e, f) = (&chain[j], &chain[k]);
+    // Nearest points of the two lines.
+    let (c, w) = (e.dir.dot(f.dir), f.from - e.to);
+    let d = 1.0 - c * c;
+    let s = (w.dot(e.dir) - c * w.dot(f.dir)) / d;
+    let t = (c * w.dot(e.dir) - w.dot(f.dir)) / d;
+    let (x, y) = (e.to + e.dir * s, f.from + f.dir * t);
+    let room = 4.0 * (e.reach + f.reach);
+    if d < 1e-3 || s < 0.0 || t > 0.0 || s > room || -t > room || x.dist(y) > 0.02 * e.reach {
+        return false;
+    }
+    let at = (x + y) * 0.5;
+    chain[j].to = at;
+    chain[k].from = at;
+    chain.remove(i);
+    true
+}
+
+fn wedge(normals: &[V3], mut chain: Vec<Edge>, closed: bool, steps: usize, inner: &[bool], around: &[Vec<u32>]) -> Result<Mesh> {
+    let n = steps + 2;
+    let mut ring: Vec<V3> = Vec::with_capacity((chain.len() + 1) * n);
+    let count = loop {
+        ring.clear();
+        match sections(normals, &chain, closed, steps, inner, around, &mut ring)? {
+            Ok(count) => break count,
+            Err(short) if drop_edge(&mut chain, closed, short) => {}
+            Err(_) => return Err("bevel is wider than an edge next to it"),
+        }
+    };
+    sweep(ring, count, n, closed)
+}
+
+/// The solid through `count` cross-sections of `n` points each.
+fn sweep(ring: Vec<V3>, count: usize, n: usize, closed: bool) -> Result<Mesh> {
+    let spans = if closed { count } else { count - 1 };
     let mut mesh = Mesh::with_capacity(count * n, spans * n * 2 + 2 * n, (spans * n * 2 + 2 * n) * 3);
     mesh.p = ring;
     for i in 0..spans {
@@ -283,19 +378,7 @@ fn wedge(m: &Mesh, normals: &[V3], chain: &[Edge], closed: bool, steps: usize, i
             mesh.push_tri(end, end + k, end + k + 1);
         }
     }
-    // Six times the volume, seen from the first corner.
-    let volume: f64 = (0..mesh.face_count())
-        .flat_map(|i| {
-            let f = mesh.face(i);
-            let at = |k: usize| mesh.p[f[k] as usize] - mesh.p[0];
-            (1..f.len() - 1).map(move |k| at(0).dot(at(k).cross(at(k + 1))))
-        })
-        .sum();
-    if volume < 0.0 {
-        for i in 0..mesh.face_count() {
-            let (from, to) = (mesh.face_off[i] as usize, mesh.face_off[i + 1] as usize);
-            mesh.face_idx[from..to].reverse();
-        }
-    }
+    mesh.orient();
+    mesh.analytic_clean = true;
     Ok(mesh)
 }

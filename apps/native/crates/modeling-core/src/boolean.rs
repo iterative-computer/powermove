@@ -385,6 +385,9 @@ pub(crate) fn combine_bsp(a: &Mesh, b: &Mesh, mode: BoolMode) -> Result<Mesh> {
 
 /// Keep the part of a convex solid behind a plane, closing it there.
 fn slice(faces: Vec<Loop>, plane: &Plane, work: &mut usize) -> Result<(Vec<Loop>, bool)> {
+    if !faces.iter().flatten().any(|&p| plane.distance(p) > EPS) {
+        return Ok((faces, false));
+    }
     let mut next = Vec::with_capacity(faces.len() + 1);
     let mut rim = Vec::new();
     for f in faces {

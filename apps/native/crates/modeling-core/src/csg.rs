@@ -1047,6 +1047,23 @@ impl Solid {
         Ok(())
     }
 
+    /// Cut with many tools, together where they keep clear of each other.
+    pub fn cut_all(&mut self, tools: Vec<Mesh>) -> Result<()> {
+        let mut batches: Vec<(Mesh, Vec<Aabb>)> = Vec::new();
+        for c in tools {
+            let b = c.bounds();
+            let gap = 1e-6 * b.extent().max_elem();
+            match batches.iter_mut().find(|(_, boxes)| boxes.len() < 512 && !boxes.iter().any(|o| o.overlaps(b, gap))) {
+                Some((all, boxes)) => {
+                    all.append(&c);
+                    boxes.push(b);
+                }
+                None => batches.push((c, vec![b])),
+            }
+        }
+        batches.iter().try_for_each(|(all, _)| self.apply(all, BoolMode::Cut))
+    }
+
     fn attempt(&mut self, tool: &Mesh, mode: BoolMode, scale: f64) -> Result<()> {
         let a = &self.mesh;
         let tool_boxes = face_boxes(tool);
@@ -1594,7 +1611,7 @@ impl Solid {
     }
 }
 
-const EMPTY: &str = "nothing is left after the boolean";
+pub(crate) const EMPTY: &str = "nothing is left after the boolean";
 
 /// A point well inside a region.
 fn sample(w: &Work, regs: &Regions, r: &Region, n: V3) -> Result<V3> {
