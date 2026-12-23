@@ -522,7 +522,8 @@ fn reviewed_extension_scissor_is_bit_identical() {
                     "pitch {pitch} detail {detail} resolve {resolve} heat {heat} \
                      {kind:?} ×{scale} {region:?} {precision:?}"
                 );
-                hits += compare_with(&mut r, &v, (W, H), &variant, &what, &[definition.clone()]);
+                let set = std::slice::from_ref(&definition);
+                hits += compare_with(&mut r, &v, (W, H), &variant, &what, set);
             }
         }
     }
