@@ -123,6 +123,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
                 ticks: p.time.get(),
                 width: side(w),
                 height: side(h),
+                still: None,
             };
             Some((
                 *id,

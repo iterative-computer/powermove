@@ -108,7 +108,7 @@ fn trace_primary(ro: vec3f, rd: vec3f) -> Hit {
   if (far <= ray_epsilon()) { return h; }
   if (arrayLength(&pos) < 3u || P.opts.z == 0u) { return h; }
   var rq: ray_query;
-  rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xffu, ray_epsilon(), far, ro, rd));
+  rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 3u, ray_epsilon(), far, ro, rd));
   rayQueryProceed(&rq);
   let x = rayQueryGetCommittedIntersection(&rq);
   if (x.kind != RAY_QUERY_INTERSECTION_TRIANGLE) { return h; }

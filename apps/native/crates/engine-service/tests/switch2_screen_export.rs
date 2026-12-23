@@ -123,6 +123,7 @@ fn compare_range(
         ticks: at(first).get(),
         width: SIZE.width,
         height: SIZE.height,
+        still: None,
     };
     let mut viewer = Renderer::headless().unwrap();
     viewer.set_document_effects(doc, &[]).unwrap();

@@ -23,6 +23,7 @@
 pub(crate) mod bounds;
 mod color_round;
 pub mod describe;
+pub(crate) mod exposure;
 pub mod gltf;
 pub mod gpu;
 pub mod karis;

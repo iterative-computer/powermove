@@ -16,6 +16,12 @@ pub trait Source: SceneSource {
     /// Explicit per-export transport scale; preview and the 2D compositor stay full size.
     fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32,String> {Ok(1.)}
 
+    /// `request`, or the frame it is a motion-blur sample of when a camera cut
+    /// lies between the two: the shot before must not show through.
+    fn within_shot(&self, request: &SceneRequest) -> Result<SceneRequest, String> {
+        Ok(request.clone())
+    }
+
     fn needs_materials(&self, _request: &SceneRequest) -> Result<bool, String> {
         Ok(false)
     }
@@ -123,6 +129,18 @@ impl Pass {
         }
     }
     fn prepare_materials(&mut self, request: &SceneRequest, tier: Tier) -> Result<(), String> {
+        let service = self.service.as_ref();
+        let gpu = service.and_then(|s| s.device().cloned().zip(s.queue().cloned()));
+        let (device, queue) = gpu.ok_or("Studio service is not attached")?;
+        self.prepare_materials_on(&device, &queue, request, tier)
+    }
+    fn prepare_materials_on(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        request: &SceneRequest,
+        tier: Tier,
+    ) -> Result<(), String> {
         let prepared = Some((
             request.clone(),
             tier == Tier::Fast,
@@ -134,15 +152,8 @@ impl Pass {
             self.prepared_materials = prepared;
             return Ok(());
         }
-        let service = self
-            .service
-            .as_ref()
-            .ok_or("Studio service is not attached")?;
         let capture = self.capture.get_or_insert_with(|| {
-            let mut renderer = pm_render::Renderer::new(
-                service.device().unwrap().clone(),
-                service.queue().unwrap().clone(),
-            );
+            let mut renderer = pm_render::Renderer::new(device.clone(), queue.clone());
             // Live screen precomps (e.g. UI mockups with dozens of image layers)
             // easily exceed the 48 MiB default; keep enough still cache to avoid
             // re-decoding from disk across cuts and scrubs.
@@ -178,10 +189,11 @@ impl Pass {
     }
     /// The request the 3D scene is traced at.
     fn traced(&self, request: &SceneRequest, tier: Tier) -> Result<SceneRequest, String> {
+        let request = self.source.within_shot(request)?;
         if matches!(tier, Tier::Final { .. }) {
-            scaled_export_request(request, self.source.final_render_scale(request)?)
+            scaled_export_request(&request, self.source.final_render_scale(&request)?)
         } else {
-            Ok(request.clone())
+            Ok(request)
         }
     }
     /// Get the materials and splats of `request` ready.
@@ -223,7 +235,22 @@ impl Pass {
         } else {
             service.render_bottom_up_combined(self.source.as_ref(), request.clone(), tier, group)?
         };
-        if std::env::var_os("STUDIO_TIMINGS").is_some() {
+        self.report(&rendered, tier);
+        let joined = rendered.layers.first().is_some_and(|l| l.layer.is_empty());
+        self.keep(KeptScene {
+            tier,
+            interactive: self.source.is_interactive_preview(),
+            group: group.iter().filter(|_| joined).map(|id| (*id).to_owned()).collect(),
+            scene: rendered,
+        });
+        self.traces += 1;
+        Ok(self.scenes.len() - 1)
+    }
+    fn report(&self, rendered: &RenderedScene, tier: Tier) {
+        let request = &rendered.request;
+        if std::env::var_os("STUDIO_TIMINGS").is_some()
+            && let Some(service) = &self.service
+        {
             let gpu_mb = service
                 .allocated_gpu_bytes()
                 .map_or(-1.0, |b| b as f64 / (1024.0 * 1024.0));
@@ -250,15 +277,6 @@ impl Pass {
                 rendered.timings.oidn_reused
             );
         }
-        let joined = rendered.layers.first().is_some_and(|l| l.layer.is_empty());
-        self.keep(KeptScene {
-            tier,
-            interactive: self.source.is_interactive_preview(),
-            group: group.iter().filter(|_| joined).map(|id| (*id).to_owned()).collect(),
-            scene: rendered,
-        });
-        self.traces += 1;
-        Ok(self.scenes.len() - 1)
     }
     fn render_texture(
         &mut self,
@@ -344,6 +362,39 @@ impl Pass {
             .find(|l| l.layer == layer)
             .map(|l| l.texture.clone())
             .ok_or_else(|| format!("Studio did not produce layer {layer}"))
+    }
+    #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+    fn render_exposed_texture(&mut self, _: &[&str], _: &[SceneRequest], _: Tier) -> Result<Option<wgpu::Texture>, String> {
+        Ok(None)
+    }
+    /// Every moment of a motion-blurred frame in one picture.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn render_exposed_texture(
+        &mut self,
+        layers: &[&str],
+        requests: &[SceneRequest],
+        tier: Tier,
+    ) -> Result<Option<wgpu::Texture>, String> {
+        let requests = requests.iter().map(|r| self.traced(r, tier)).collect::<Result<Vec<_>, _>>()?;
+        let Some(mut service) = self.service.take() else {
+            return Ok(None);
+        };
+        let source = self.source.clone();
+        let gpu = service.device().cloned().zip(service.queue().cloned());
+        let rendered = service.render_exposure(source.as_ref(), &requests, tier, layers, &mut |request| {
+            let (device, queue) = gpu.as_ref().ok_or("Studio service is not attached")?;
+            self.prepare_materials_on(device, queue, request, tier)
+        });
+        self.service = Some(service);
+        let Some(rendered) = rendered? else {
+            return Ok(None);
+        };
+        // Nothing else in the frame asks for this picture.
+        self.scenes.clear();
+        self.carried = false;
+        self.traces += 1;
+        self.report(&rendered, tier);
+        Ok(rendered.layers.first().map(|l| l.texture.clone()))
     }
     fn render_layers_texture(
         &mut self,
@@ -466,6 +517,22 @@ impl Backend for Pass {
     ) -> Result<Option<wgpu::Texture>, String> {
         self.render_layers_texture(layers, request, tier)
     }
+    fn render_exposure(
+        &mut self,
+        layers: &[&str],
+        requests: &[SceneRequest],
+        tier: Tier,
+    ) -> Result<Option<wgpu::Texture>, String> {
+        self.render_exposed_texture(layers, requests, tier)
+    }
+    fn joins(&mut self, layers: &[&str], request: &SceneRequest, tier: Tier) -> bool {
+        // Splats are drawn on their own, over the traced scene.
+        tier != Tier::Fast
+            && self
+                .source
+                .splat_layers(request)
+                .is_ok_and(|splats| !splats.iter().any(|s| layers.contains(&s.id.as_str())))
+    }
 }
 /// Freeze a document source onto the generic compositor seam.
 pub struct Adapter(pub Arc<dyn Source>);
@@ -510,7 +577,7 @@ mod scale_tests {
     use super::*;
     #[test]
     fn export_scale_preserves_request_identity_and_defaults_to_full_size() {
-        let r=SceneRequest{composition:"C".into(),revision:7,ticks:123,width:1920,height:1080};
+        let r=SceneRequest{composition:"C".into(),revision:7,ticks:123,width:1920,height:1080, still: None};
         assert_eq!(scaled_export_request(&r,1.).unwrap(),r);
         let small=scaled_export_request(&r,0.75).unwrap();
         assert_eq!((small.width,small.height),(1440,810));

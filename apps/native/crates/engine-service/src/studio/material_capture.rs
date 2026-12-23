@@ -649,7 +649,6 @@ impl DocumentSource {
             .and_then(|id| Comp::resolve(&self.snapshot.document, &id).ok())
             .unwrap_or_else(|| receiver.clone());
         let mut scope = Scope::new(&mut evaluator, &receiver, &project);
-        let time = request.ticks as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
         let has_scatter = receiver.layers().iter().any(|layer| {
             layer
                 .get("d")
@@ -664,6 +663,7 @@ impl DocumentSource {
             Option<Frame>,
         > = HashMap::new();
         for (owner, source) in refs {
+            let time = super::pose_time(request, &owner);
             let receiver_layer = receiver
                 .layers()
                 .iter()

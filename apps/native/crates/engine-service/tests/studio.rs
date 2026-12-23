@@ -96,6 +96,7 @@ fn uploaded_material_images_survive_without_a_second_pixel_cache() {
         ticks: 0,
         width: 16,
         height: 16,
+        still: None,
     };
     let frame = service
         .render(&source, request.clone(), studio::Tier::QualityLive)
@@ -127,6 +128,7 @@ fn uploaded_material_images_survive_without_a_second_pixel_cache() {
             ticks: 2,
             width: 16,
             height: 16,
+            still: None,
         })
         .unwrap();
     assert!(input.maps.is_none(), "source retained an extra pixel cache");
@@ -314,6 +316,7 @@ fn failed_material_images_roll_back_their_atlas_and_keep_healthy_geometry() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         };
         let input = source.scene(&req).unwrap();
         assert_eq!(input.instances.len(), 1);
@@ -437,6 +440,7 @@ fn viewer_tiers_reach_the_retained_native_backend_without_document_edits() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let mut request = request();
     request.export = false;
@@ -566,6 +570,7 @@ fn missing_revision_and_resources_fail_visibly() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     assert!(source.scene(&r).is_err());
     let mut project: Value = serde_json::from_str(&pm_model::json::to_canonical_string(
@@ -839,6 +844,7 @@ fn sparse_intrinsic_edits_override_source_identity_and_restore_original_material
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let input = source.scene(&r).unwrap();
     let instance = input
@@ -903,6 +909,7 @@ fn metal_imported_multi_object_reflection_preview_final_and_export() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         })
         .unwrap();
     assert_eq!(
@@ -1049,6 +1056,7 @@ fn metal_imported_step_keeps_xde_parts_preview_final_and_child_export() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         })
         .unwrap();
     assert!(input.instances.len() >= 2, "real CAD assembly parts");
@@ -1276,6 +1284,7 @@ fn environment_input(doc: Arc<pm_model::Document>) -> studio::SceneInput {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     studio::DocumentSource::new(doc, Default::default())
         .scene(&r)
@@ -1403,6 +1412,7 @@ fn saved_quality_and_export_override_drive_samples_without_mutating_the_document
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = studio::DocumentSource::new(doc.clone(), Default::default());
     assert_eq!(source.final_samples(&req).unwrap(), 8);
@@ -1518,6 +1528,7 @@ fn world_and_transformed_fog_reach_transport_without_proxy_surfaces() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = studio::DocumentSource::new(doc, Default::default());
     let input = source.scene(&req).unwrap();
@@ -1655,6 +1666,7 @@ fn retained_hdr_environment_preserves_energy_and_renders_in_live_and_final() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         })
         .unwrap();
     let map = input.scene.world.hdri.unwrap();
@@ -1722,6 +1734,7 @@ fn retained_height_assets_cache_decodes_and_invalidate_geometry_on_replacement()
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = |path| {
         let mut media = pm_export::render::MediaPaths::default();
@@ -2119,6 +2132,7 @@ fn imported_secondary_uvs_vertex_alpha_and_snapshot_geometry_identity_survive() 
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = || studio::DocumentSource::new(doc.clone(), media.clone());
     let input = source().scene(&scene_request).unwrap();
@@ -2236,6 +2250,7 @@ fn imported_physical_maps_keep_uv_sampling_optics_and_shared_pixels() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let input = source.scene(&scene_request).unwrap();
     assert_eq!(
@@ -2308,6 +2323,7 @@ fn indexed_image_replacements_preserve_imported_sampling_and_physical_maps() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = studio::DocumentSource::new(original.clone(), media.clone());
     let before = source.scene(&request).unwrap();
@@ -2400,6 +2416,7 @@ fn authored_image_maps_render_from_retained_assets_and_share_one_image_layer() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let input = source.scene(&scene_request).unwrap();
     assert_eq!(input.maps.as_ref().unwrap().layers.len(), 1);
@@ -2471,6 +2488,7 @@ fn absent_saved_quality_uses_source_production_defaults_without_mutating_legacy_
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = studio::DocumentSource::new(doc.clone(), Default::default());
     let quality = source
@@ -2576,6 +2594,7 @@ fn text_extrusion_reaches_native_geometry_four_surfaces_and_the_compositor() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let scene = source.scene(&req).unwrap();
     assert!(
@@ -2668,6 +2687,7 @@ fn shape_extrusion_and_empty_text_use_the_shared_native_scene() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         };
         let scene = source.scene(&req).unwrap();
         assert!(
@@ -2872,6 +2892,7 @@ fn material_capture_binds_hidden_groups_reuses_pixels_and_tracks_only_source_edi
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = studio::DocumentSource::new(doc.clone(), Default::default());
     assert!(
@@ -2985,6 +3006,7 @@ fn material_capture_rejects_cycles_nested_3d_and_missing_sources_per_receiver() 
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         };
         let source = studio::DocumentSource::new(doc, Default::default());
         source
@@ -3028,6 +3050,7 @@ fn material_capture_screen_clock_uses_each_receiver_and_static_source_edges() {
         ticks: pm_protocol::common::TICKS_PER_SECOND * 3 / 4,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = studio::DocumentSource::new(doc, Default::default());
     source
@@ -3105,6 +3128,7 @@ fn material_capture_deduplicates_same_frame_receivers_and_caches_static_fx() {
         ticks: pm_protocol::common::TICKS_PER_SECOND / 4,
         width: 64,
         height: 64,
+        still: None,
     };
     let source = studio::DocumentSource::new(doc, Default::default());
     source
@@ -3171,6 +3195,7 @@ fn material_capture_redraws_a_replaced_builtin_effect_every_frame() {
             ticks,
             width: 64,
             height: 64,
+            still: None,
         };
         source
             .prepare_materials(&mut renderer, &request, studio::Tier::QualityLive)
@@ -3204,6 +3229,7 @@ fn studio_view_cameras_select_named_layers_and_all_six_orthographic_axes() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let gpu = pm_gpu::Gpu::new("Studio view axes").unwrap();
     let mut service = studio::StudioService::with_device(gpu.device, gpu.queue, 64, 64).unwrap();
@@ -3389,6 +3415,7 @@ fn studio_view_override_does_not_change_a_supplying_compositions_camera() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let input = source.scene(&req).unwrap();
     assert!(
@@ -3424,6 +3451,7 @@ fn studio_backdrop_and_shadow_catcher_reach_every_native_tier() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         };
         let source = studio::DocumentSource::new(doc.clone(), Default::default());
         let input = source.scene(&req).unwrap();
@@ -3510,6 +3538,7 @@ fn legacy_ambient_fog_keeps_a_visible_native_volume_and_foreground() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         };
         for tier in [
             studio::Preview::Live,
@@ -3596,6 +3625,7 @@ fn terrain_live_and_refine_keep_the_same_exposure() {
                 ticks: 0,
                 width: side,
                 height: side,
+                still: None,
             };
             let mut means = Vec::new();
             for tier in [
@@ -3746,6 +3776,7 @@ fn captured_art_is_upright_on_every_cube_face_in_each_tier() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let mut renderer = Renderer::headless().unwrap();
     let mut bad = vec![];
@@ -3836,6 +3867,7 @@ fn front_view_extrusion_live_has_no_dark_speckle_on_a_flat_face() {
         ticks: 0,
         width: 128,
         height: 128,
+        still: None,
     };
     let mut renderer = Renderer::headless().unwrap();
     let mut deviations = vec![];
@@ -3903,6 +3935,7 @@ fn refine_reports_completed_batches_and_denoising_and_honors_supersession() {
         ticks: 0,
         width: 64,
         height: 64,
+        still: None,
     };
     let updates = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let seen = updates.clone();
@@ -4168,7 +4201,7 @@ fn native_studio_fog_activation_keeps_foreground_visible_in_fast_and_quality() {
     store.execute(pm_kernel::PropertyCommand::Set(pm_kernel::commands::properties::SetProperty::new("world","world.fogDensity",0.004,0.)).into(),pm_kernel::Origin::Interface).unwrap();
     let doc=store.snapshot().document;
     let before=doc.to_value();let mut renderer=Renderer::headless().unwrap();
-    let req=studio::SceneRequest{composition:"test".into(),revision:doc.revision(),ticks:0,width:64,height:64};
+    let req=studio::SceneRequest{composition:"test".into(),revision:doc.revision(),ticks:0,width:64,height:64, still: None};
     for tier in [studio::Preview::Live,studio::Preview::Refine] {
         studio::attach_with_preview(&mut renderer,doc.clone(),&Default::default(),&req,tier).unwrap();
         let mut r=request();r.export=false;r.output_kind=OutputKind::Preview;
@@ -4226,6 +4259,7 @@ fn studio_asset_maps_load_deduplicate_and_draw_in_windowless_frames() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         })
         .unwrap();
     let maps = input.maps.unwrap();
@@ -4271,6 +4305,7 @@ fn studio_asset_maps_load_deduplicate_and_draw_in_windowless_frames() {
     let missing = studio::DocumentSource::new(doc.clone(), Default::default());
     let scene_request = studio::SceneRequest {
         composition: "test".into(), revision: doc.revision(), ticks: 0, width: 64, height: 64,
+        still: None,
     };
     missing.scene(&scene_request).unwrap();
     assert!(missing.layer_failures(&scene_request).unwrap()[0].message.contains("Material image is not loaded"));
@@ -4374,6 +4409,7 @@ fn custom_ortho_and_roll_reach_the_shared_renderer_view_without_document_edits()
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         };
         let base = FreeView {
             eye: [3., 2., 6.],
@@ -4567,6 +4603,7 @@ fn free_view_has_its_own_lens_while_active_and_named_cameras_keep_their_fov() {
             ticks: 0,
             width: 64,
             height: 64,
+            still: None,
         };
         let lens = |camera| {
             studio::DocumentSource::new(doc.clone(), Default::default())

@@ -2443,6 +2443,7 @@ impl Engine {
                             ticks: time.get(),
                             width: size.width,
                             height: size.height,
+                            still: None,
                         },
                         self.studio_preview,
                         self.studio_view.clone(),
@@ -2495,6 +2496,7 @@ impl Engine {
                             ticks: time.get(),
                             width: size.width,
                             height: size.height,
+                            still: None,
                         },
                         self.studio_preview,
                     )
@@ -7405,6 +7407,7 @@ mod layer_drag_profile {
         let request = crate::studio::SceneRequest {
             composition: scene.comp.clone(), revision: scene.doc.revision(),
             ticks: 0, width: 64, height: 64,
+            still: None,
         };
 
         for x in [1., 2.] {
