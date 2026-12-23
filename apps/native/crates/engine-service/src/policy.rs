@@ -183,7 +183,7 @@ pub(crate) struct StudioAuto {
     at_rest: Option<f64>,
     /// Frames of this scene were too slow at a higher step.
     lowered: bool,
-    /// The scene's state now, and the last one whose cost was seen.
+    /// The document's edition now, and the last one whose cost was seen.
     pub content: u64,
     seen: Option<u64>,
     /// Whether it plays now, and did at the last moving frame.

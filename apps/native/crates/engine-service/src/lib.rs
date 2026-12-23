@@ -4855,7 +4855,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let opening = adaptive && !motion && !transport_running && v.status.frame.is_none()
                 && FrameSpec::exact(time, v.config.output).settles(&scene);
             if adaptive {
-                r.studio_auto.content = scene.content;
+                r.studio_auto.content = scene.doc.edition();
                 r.studio_auto.transport = transport_running;
             }
             let grid = (motion || opening).then(|| {
