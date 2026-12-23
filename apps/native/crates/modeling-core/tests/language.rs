@@ -1,0 +1,192 @@
+//! The modelling language, checked against sizes and volumes worked out by hand.
+use pm_modeling_core::dsl::{BuiltScene, build, eval_dsl_at};
+use std::f64::consts::PI;
+
+fn scene(src: &str) -> BuiltScene {
+    eval_dsl_at(src, true).unwrap_or_else(|e| panic!("{src}\n{}", e.describe(src)))
+}
+
+fn volume(src: &str) -> f64 {
+    scene(src).parts.iter().map(|p| p.volume * (p.transform.scale.x * p.transform.scale.y * p.transform.scale.z).abs()).sum()
+}
+
+fn bounds(src: &str) -> [f64; 6] {
+    let b = scene(src).world_bounds();
+    [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+}
+
+#[track_caller]
+fn near(a: f64, b: f64) {
+    assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "{a} is not {b}");
+}
+
+#[track_caller]
+fn near_all(a: [f64; 6], b: [f64; 6]) {
+    a.iter().zip(b).for_each(|(a, b)| near(*a, b));
+}
+
+/// Area of a regular polygon with `n` corners on a circle.
+fn disc(r: f64, n: f64) -> f64 {
+    0.5 * n * r * r * (2.0 * PI / n).sin()
+}
+
+#[track_caller]
+fn fails(src: &str, with: &str) {
+    match eval_dsl_at(src, false) {
+        Ok(_) => panic!("{src} should fail"),
+        Err(e) => {
+            let text = e.describe(src);
+            assert!(text.contains(with), "{text:?} does not contain {with:?}");
+        }
+    }
+}
+
+#[test]
+fn operators_go_left_to_right_and_brackets_group() {
+    near(volume("B(4)-B(2)"), 56.0);
+    near(volume("B(4)-B(2)+B(1)"), 57.0);
+    near(volume("B(4)-(B(2)-B(1))"), 57.0);
+    near(volume("B(4)&B(2,8,2)"), 16.0);
+    near(volume("B(4)\n -B(2)\n +B(1)"), 57.0);
+    near(volume("a=B(2)-B(1)\nB(4)-a"), 57.0);
+    near(volume("D post(h)=B(1,h,1)~\npost(3)@5,,\nB(1)-B(.5)"), 3.875);
+}
+
+#[test]
+fn cuts_reach_through_when_their_length_is_left_out() {
+    let want = 4.0 * (100.0 - disc(1.0, 32.0));
+    near(volume("B(10,4,10)-C(1,0)"), want);
+    near(volume("B(10,4,10)-C(1)"), want);
+    near(volume("B(10,10,4)-Cz(1)"), want);
+    near(volume("B(4,10,10)-Cx(1)"), want);
+    fails("C(1)", "length");
+}
+
+#[test]
+fn placements_put_shapes_where_they_say() {
+    near_all(bounds("B(2)@5"), [-1.0, 4.0, -1.0, 1.0, 6.0, 1.0]);
+    near_all(bounds("B(2)@3,,7"), [2.0, -1.0, 6.0, 4.0, 1.0, 8.0]);
+    near_all(bounds("B(2)~"), [-1.0, 0.0, -1.0, 1.0, 2.0, 1.0]);
+    near_all(bounds("B(2)~5"), [-1.0, 5.0, -1.0, 1.0, 7.0, 1.0]);
+    near_all(bounds("B(2,4,6)rx(90)"), [-1.0, -3.0, -2.0, 1.0, 3.0, 2.0]);
+    near_all(bounds("a: B(4,1,4)~\nB(1)on(a)"), [-2.0, 0.0, -2.0, 2.0, 2.0, 2.0]);
+    near_all(bounds("B(1)rep(3,2)"), [-0.5, -0.5, -0.5, 4.5, 0.5, 0.5]);
+    near_all(bounds("B(1)@3,,2 mir(xz)"), [-3.5, -0.5, -2.5, 3.5, 0.5, 2.5]);
+    assert_eq!(scene("B(1)@3,,2 mir(xz)").parts.len(), 4);
+    assert_eq!(scene("B(1)rad(6,5)").parts.len(), 6);
+}
+
+#[test]
+fn mirrored_copies_are_true_reflections() {
+    // A wedge leaning to +x must lean to -x on the other side.
+    let s = scene("P([0,0,3,0,0,1],1)@1,, mir(x)");
+    near_all(
+        { let b = s.world_bounds(); [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z] },
+        [-4.0, -0.5, -1.0, 4.0, 0.5, 0.0],
+    );
+    s.parts.iter().for_each(|p| near(p.volume, 1.5));
+    near(volume("B(20,1,20)-P([0,0,3,0,0,1],9)@1,, mir(xz)"), 400.0 - 6.0);
+}
+
+#[test]
+fn lists_run_over_ranges() {
+    near(volume("P([cos(a),sin(a) for a in 0..360 by 10],2)"), 2.0 * disc(1.0, 36.0));
+    near(volume("P(PO([1,a for a in 0..360 by 10]),2)"), 2.0 * disc(1.0, 36.0));
+    assert_eq!(scene("for i in 0..3 { B(1)@i*3,, }").parts.len(), 3);
+    assert_eq!(scene("for i in 0..=3 { B(1)@i*3,, }").parts.len(), 4);
+    near(volume("D f(t)=t^2\nB(f(3),1,1)"), 9.0);
+}
+
+#[test]
+fn gears_and_threads_are_sound_at_any_size() {
+    for (teeth, module) in [(8, 1.0), (12, 0.3), (17, 2.0), (40, 0.01), (43, 1.0), (120, 1.0), (400, 1.0)] {
+        let s = scene(&format!("G({teeth},{module},{module},{module})"));
+        assert_eq!(s.parts[0].genus, 1);
+        let outer = (teeth + 2) as f64 * module * 0.5;
+        let size = s.world_bounds().extent();
+        assert!((size.x * 0.5 - outer).abs() < 0.02 * outer, "{teeth} teeth reach {} not {outer}", size.x * 0.5);
+    }
+    for (r, pitch, len) in [(0.5f64, 0.2f64, 1.0), (4.0, 0.7, 20.0), (4.0, 1.25, 16.0), (4.0, 1.0, 0.5), (0.003, 0.0005, 0.01)] {
+        let s = scene(&format!("TH({r},{pitch},{len})"));
+        let v = s.parts[0].volume;
+        let (root, crest) = (PI * (r - 0.6134 * pitch).powi(2) * len, PI * r * r * len);
+        assert!(v > root * 0.98 && v < crest, "{v} is outside {root}..{crest}");
+        near(s.world_bounds().extent().y, len);
+    }
+}
+
+#[test]
+fn shells_keep_an_even_wall() {
+    near(volume("B(10)shell(1)"), 1000.0 - 512.0);
+    near(volume("B(10)shell(1,1)"), 1000.0 - 8.0 * 9.0 * 8.0);
+    near_all(bounds("B(10,4,6)shell(1,1)"), [-5.0, -2.0, -3.0, 5.0, 2.0, 3.0]);
+}
+
+#[test]
+fn plates_cut_holes_that_overlap_or_leave_the_edge() {
+    let two = |d: f64| volume(&format!("P(rect(20,10),2,hole(-{d},0,2)+hole({d},0,2))"));
+    near(two(4.0), 2.0 * (200.0 - 2.0 * disc(2.0, 32.0)));
+    let joined = two(1.0);
+    assert!(joined > two(4.0) && joined < 2.0 * (200.0 - disc(2.0, 32.0)));
+    // Half of a hole on the edge, none of one outside.
+    near(volume("P(rect(20,10),2,hole(10,0,2))"), 2.0 * (200.0 - 0.5 * disc(2.0, 32.0)));
+    near(volume("P(rect(20,10),2,hole(30,0,2))"), 400.0);
+    near(volume("P(rect(20,10),2,hole(0,0,3)+hole(0,0,2))"), 2.0 * (200.0 - disc(3.0, 32.0)));
+    let s = eval_dsl_at("P(rect(100,100),1,HG(20,20,4,4,1))", false).ok().unwrap();
+    assert_eq!((s.parts.len(), s.parts[0].genus), (1, 400));
+}
+
+#[test]
+fn materials_start_from_a_preset() {
+    let s = scene("M red paint #c33 r.4\nB(1):red\nB(1)@3,,:steel");
+    assert_eq!(s.materials[s.parts[0].material_idx].roughness, 0.4);
+    assert_eq!(s.materials[s.parts[0].material_idx].clearcoat, 0.79999995);
+    assert_eq!(s.materials[s.parts[1].material_idx].metallic, 1.0);
+}
+
+#[test]
+fn errors_say_where_and_why() {
+    fails("B(1)\nC(1,2)\nQ(3)", "3:1: unknown shape");
+    fails("B(1)@a,,", "1:6: ");
+    fails("B(1) - B(3)", "nothing is left");
+    fails("P([0,0,1,1,1,0,0,1],1)", "crosses itself");
+    fails("B(1", "at the end of the line");
+    fails("for i in 0..9999999 { B(1) }", "1024");
+}
+
+#[test]
+fn likely_mistakes_come_with_a_warning() {
+    let warned = |src: &str| -> Vec<String> { scene(src).warnings.iter().map(|w| w.describe(src)).collect() };
+    let w = warned("B(4)-C(.2,3)@9,,-C(.3,0)");
+    assert_eq!(w.len(), 1);
+    assert!(w[0].starts_with("1:5: this cut misses"), "{w:?}");
+    assert!(warned("B(4)-C(1)-B(1)@2,,").is_empty());
+    assert_eq!(scene("B(1)+B(1)@5,,").parts[0].pieces, 2);
+    assert_eq!(scene("B(1)+B(1)@.5,,").parts[0].pieces, 1);
+}
+
+#[test]
+fn exported_triangles_enclose_the_same_volume() {
+    let src = "u cm\nB(4,2,3)-C(1,0)\nP([0,0,3,0,0,1],1)@5,,rx(30)mir(x)scale(2)";
+    let (scene, glb) = build(src, false, Some(true), true).unwrap_or_else(|e| panic!("{}", e.describe(src)));
+    assert_eq!(&glb.unwrap().to_vec()[..4], b"glTF");
+    let stl = pm_modeling_core::export::stl(&scene);
+    let count = u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize;
+    assert_eq!((count, stl.len()), (scene.total_triangles, 84 + 50 * count));
+    let mut six = 0.0;
+    for t in stl[84..].chunks_exact(50) {
+        let f = |i: usize| f32::from_le_bytes(t[12 + i * 4..16 + i * 4].try_into().unwrap()) as f64;
+        six += f(0) * (f(4) * f(8) - f(5) * f(7)) - f(1) * (f(3) * f(8) - f(5) * f(6)) + f(2) * (f(3) * f(7) - f(4) * f(6));
+    }
+    let want = 24.0 - 2.0 * disc(1.0, 32.0) + 2.0 * 1.5 * 8.0;
+    assert!((six / 6.0 / 1000.0 - want).abs() < 1e-4, "{} cm3, not {want}", six / 6000.0);
+    let obj = String::from_utf8(pm_modeling_core::export::obj(&scene)).unwrap();
+    assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), count);
+}
+
+#[test]
+fn previews_are_small_and_valid() {
+    let png = scene("B(1)-S(.6)").preview_png("quad", 256).unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(png.len() < 256 * 256 * 3 / 10, "{} bytes", png.len());
+}

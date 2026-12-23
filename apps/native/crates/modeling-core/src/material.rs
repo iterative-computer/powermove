@@ -79,8 +79,13 @@ impl Material {
         }
     }
 
-    #[inline(never)]
+    /// The preset of that name, or a plain grey material.
     pub fn preset(name: &str) -> Self {
+        Self::known(name).unwrap_or_else(|| Self::from_srgb(name, [180, 186, 194], 0.0, 0.45))
+    }
+
+    #[inline(never)]
+    pub fn known(name: &str) -> Option<Self> {
         // (names, rgb, met*100, rough*100, cc*100, ccr*100, tr*100, ior*100)
         const PRESETS: &[(&str, [u8; 3], u8, u8, u8, u8, u8, u8)] = &[
             ("chrome", [232, 236, 240], 100, 5, 0, 5, 0, 150),
@@ -124,9 +129,9 @@ impl Material {
                 m.clearcoat_roughness = ccr as f32 * 0.01;
                 m.transmission = tr as f32 * 0.01;
                 m.ior = ior as f32 * 0.01;
-                return m;
+                return Some(m);
             }
         }
-        Self::from_srgb(name, [180, 186, 194], 0.0, 0.45)
+        None
     }
 }

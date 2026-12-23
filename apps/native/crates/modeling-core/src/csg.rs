@@ -979,6 +979,8 @@ type Faces = (Vec<u32>, Vec<u32>, Vec<[f32; 6]>);
 pub struct Solid {
     pub mesh: Mesh,
     boxes: Vec<[f32; 6]>,
+    /// The last cut did not reach the body.
+    pub missed: bool,
 }
 
 fn face_boxes(m: &Mesh) -> Vec<[f32; 6]> {
@@ -1005,7 +1007,7 @@ fn union_box(b: &[[f32; 6]]) -> [f32; 6] {
 impl Solid {
     pub fn new(mesh: Mesh) -> Self {
         let boxes = face_boxes(&mesh);
-        Self { mesh, boxes }
+        Self { mesh, boxes, missed: false }
     }
 
     /// Apply one boolean in place. On error the solid is unchanged.
@@ -1055,8 +1057,10 @@ impl Solid {
         };
         // Borrow the big vertex list instead of copying it.
         w.p = core::mem::take(&mut self.mesh.p);
+        let faces = self.mesh.face_count();
         let out = self.run(tool, &tool_boxes, mode, &near_a, &near_b, &mut w);
         self.mesh.p = w.p;
+        self.missed = matches!(out, Ok(None)) && mode == BoolMode::Cut && faces == self.mesh.face_count();
         let failed = match out {
             Ok(None) => return Ok(()),
             // Bodies may touch along an edge, but not share a whole face.

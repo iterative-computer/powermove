@@ -624,21 +624,28 @@ pub fn gear_2d(teeth: usize, m: f64, pressure_deg: f64) -> Result<Profile> {
     let (pitch, base) = (m * z * 0.5, m * z * 0.5 * fcos(pa));
     let (tip, root) = (pitch + m, pitch - 1.25 * m);
     let inv = crate::math::ftan(pa) - pa;
-    let end = fsqrt((tip / base) * (tip / base) - 1.0);
     let half = PI / (2.0 * z) + inv;
-    let mut out = Vec::with_capacity(teeth * (2 * STEPS + 3));
+    // The involute runs from the base circle, or from the root when that is
+    // further out, to the tip. Below the base circle flanks are radial.
+    let at = |r: f64| fsqrt(((r / base) * (r / base) - 1.0).max(0.0));
+    let (from, to) = (at(root), at(tip));
+    let mut out = Vec::with_capacity(teeth * (2 * STEPS + 4));
+    let mut push = |r: f64, a: f64| out.push((r * fcos(a), r * fsin(a)));
     for k in 0..teeth {
         let mid = TAU * k as f64 / z;
+        let foot = half - (from - crate::math::fatan2(from, 1.0));
+        if root < base {
+            push(root, mid - foot);
+        }
         for side in [-1.0, 1.0] {
             for j in 0..=STEPS {
-                let u = end * if side < 0.0 { j } else { STEPS - j } as f64 / STEPS as f64;
-                let a = mid + side * (half - (u - crate::math::fatan2(u, 1.0)));
-                let r = base * fsqrt(1.0 + u * u);
-                out.push((r * fcos(a), r * fsin(a)));
+                let u = from + (to - from) * if side < 0.0 { j } else { STEPS - j } as f64 / STEPS as f64;
+                push(base * fsqrt(1.0 + u * u), mid + side * (half - (u - crate::math::fatan2(u, 1.0))));
             }
         }
-        let gap = mid + PI / z;
-        out.push((root * fcos(gap), root * fsin(gap)));
+        if root < base {
+            push(root, mid + foot);
+        }
     }
     Ok(out)
 }
@@ -682,9 +689,7 @@ pub fn thread(r: f64, pitch: f64, height: f64, depth: f64, segs: usize) -> Resul
     let mut bottom: Vec<u32> = (0..n).map(|i| at(0, i)).collect();
     bottom.extend([at(4, 0), at(3, 0), at(2, 0), at(1, 0)]);
     let mut top: Vec<u32> = (0..n).map(|i| at(rows - 1, i)).collect();
-    top.extend((0..4).map(|k| at(rows - 5 + k, n - 1)));
-    top[n..].reverse();
-    top[n..].reverse();
+    top.extend((2..6).map(|k| at(rows - k, n - 1)));
     for (ring, y, up) in [(bottom, low - pitch, false), (top, low + pitch * (turns as f64 + 2.0), true)] {
         let c = m.p.len() as u32;
         m.p.push(V3::new(0.0, y, 0.0));

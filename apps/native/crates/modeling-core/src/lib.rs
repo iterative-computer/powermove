@@ -6,6 +6,7 @@ pub mod boolean;
 pub mod csg;
 pub mod dsl;
 pub mod edit;
+pub mod export;
 pub mod generate;
 pub mod glb;
 pub mod material;

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::{self, copy_nonoverlapping};
-use pm_modeling_core::dsl::eval_dsl_cli;
+use pm_modeling_core::{dsl, export, glb};
 
 // With no_std the linker does not receive the usual system libraries.
 #[cfg_attr(target_vendor = "apple", link(name = "System"))]
@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     fn write(fd: i32, buf: *const u8, count: usize) -> isize;
     fn writev(fd: i32, parts: *const IoVec, count: i32) -> isize;
+    fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
     fn close(fd: i32) -> i32;
     fn exit(code: i32) -> !;
 }
@@ -35,6 +36,11 @@ const O_RDONLY: i32 = 0;
 const O_WRONLY_CREAT_TRUNC: i32 = 0x0601;
 #[cfg(not(target_os = "macos"))]
 const O_WRONLY_CREAT_TRUNC: i32 = 0x0241;
+
+#[cfg(target_os = "macos")]
+const CLOCK_MONOTONIC: i32 = 6;
+#[cfg(not(target_os = "macos"))]
+const CLOCK_MONOTONIC: i32 = 1;
 
 const PROT_RW: i32 = 3;
 #[cfg(target_os = "macos")]
@@ -393,7 +399,7 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     Some(data)
 }
 
-fn write_glb_chunks(path: &[u8], chunks: &pm_modeling_core::glb::GlbChunks) -> bool {
+fn write_glb_chunks(path: &[u8], chunks: &glb::GlbChunks) -> bool {
     let fd = open_path(path, O_WRONLY_CREAT_TRUNC);
     if fd < 0 {
         return false;
@@ -431,105 +437,193 @@ fn parse_usize(b: &[u8]) -> usize {
     v
 }
 
+const USAGE: &[u8] = b"\
+usage: pm-forge build file.pmm... [-o out.glb|out.stl|out.obj|folder/] [--preview out.png]
+  build    build and check each file ('-' reads standard input) and print one line for it
+  eval     the same, printing JSON
+  spec     print the language guide
+  --parts          also print each part's place, volume and holes
+  --view V         quad (default) front right left back top iso
+  --size N         preview size in pixels, 640
+  --raw-glb        GLB without compression
+  --strict         check every part for faces that cross
+";
+
+struct Options<'a> {
+    out: Option<&'a [u8]>,
+    png: Option<&'a [u8]>,
+    view: &'a str,
+    size: usize,
+    compress: bool,
+    strict: bool,
+    json: bool,
+    parts: bool,
+    many: bool,
+}
+
+/// Print a message about one file to standard error.
+fn complain(o: &Options, path: &[u8], msg: &[u8]) -> bool {
+    note(o, path, b"error: ", msg)
+}
+
+fn note(o: &Options, path: &[u8], kind: &[u8], msg: &[u8]) -> bool {
+    write_fd(2, kind);
+    if o.many {
+        write_fd(2, path);
+        write_fd(2, b":");
+    }
+    write_fd(2, msg);
+    write_fd(2, b"\n");
+    false
+}
+
+fn now() -> f64 {
+    let mut t = [0i64; 2];
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &mut t) };
+    t[0] as f64 * 1e3 + t[1] as f64 * 1e-6
+}
+
+/// `folder/` and `a/name.pmm` give `folder/name.glb`.
+fn target(out: &[u8], input: &[u8]) -> Vec<u8> {
+    let mut v = out.to_vec();
+    if out.ends_with(b"/") {
+        let name = input.rsplit(|&c| c == b'/').next().unwrap_or(input);
+        let stem = name.iter().rposition(|&c| c == b'.').filter(|&i| i > 0).unwrap_or(name.len());
+        v.extend_from_slice(&name[..stem]);
+        v.extend_from_slice(b".glb");
+    }
+    v
+}
+
+fn run(path: &[u8], o: &Options) -> bool {
+    let start = now();
+    let Some(bytes) = read_file(path) else {
+        return complain(o, path, b"failed to read input file");
+    };
+    let Ok(src) = core::str::from_utf8(&bytes) else {
+        return complain(o, path, b"input is not valid UTF-8");
+    };
+    let out = o.out.map(|out| target(out, path));
+    let stl = out.as_ref().is_some_and(|p| p.ends_with(b".stl"));
+    let obj = out.as_ref().is_some_and(|p| p.ends_with(b".obj"));
+    let glb = (out.is_some() && !stl && !obj).then_some(o.compress);
+    let (scene, chunks) = match dsl::build(src, o.strict, glb, stl || obj || o.png.is_some()) {
+        Ok(v) => v,
+        Err(e) => return complain(o, path, e.describe(src).as_bytes()),
+    };
+    if let Some(out) = &out {
+        let ok = match &chunks {
+            Some(c) => write_glb_chunks(out, c),
+            None if stl => write_file(out, &export::stl(&scene)),
+            None => write_file(out, &export::obj(&scene)),
+        };
+        if !ok {
+            return complain(o, path, b"failed to write the model");
+        }
+    }
+    if let Some(png) = o.png {
+        match scene.preview_png(o.view, o.size) {
+            Ok(data) if write_file(png, &data) => {}
+            Ok(_) => return complain(o, path, b"failed to write PNG preview"),
+            Err(e) => return complain(o, path, e.as_bytes()),
+        }
+    }
+    for w in &scene.warnings {
+        note(o, path, b"warning: ", w.describe(src).as_bytes());
+    }
+    let mut s = if o.json { scene.to_report_json() } else { scene.summary() };
+    if !o.json {
+        s.push_str(", ");
+        glb::push_f64(&mut s, ((now() - start) * 100.0) as u64 as f64 / 100.0);
+        s.push_str(" ms");
+    }
+    s.push('\n');
+    if o.parts {
+        s.push_str(&scene.part_lines());
+    }
+    if o.many {
+        write_fd(1, path);
+        write_fd(1, b": ");
+    }
+    write_fd(1, s.as_bytes());
+    true
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
-    if argc < 2 {
-        write_fd(2, b"usage: pm-forge <build|eval|inspect> <file.pmm|-> [-o out.glb] [--preview out.png] [--view quad|front|iso] [--size 640] [--raw-glb] [--strict] [--json]\n");
-        return 1;
-    }
-
-    let mut input: Option<&[u8]> = None;
-    let mut out_glb: Option<&[u8]> = None;
-    let mut out_png: Option<&[u8]> = None;
-    let mut view: &str = "quad";
-    let mut size: usize = 640;
-    let mut compress = true;
-    let mut strict = false;
-    let mut json = false;
-
     let arg = |idx: usize| cstr_slice(unsafe { *argv.add(idx) });
     let n = argc as usize;
-    let mut i = 1usize;
-    let first = arg(1);
-    if first == b"build" || first == b"inspect" || first == b"eval" {
-        json = first != b"build";
-        i = 2;
+    if n < 2 {
+        write_fd(2, USAGE);
+        return 1;
+    }
+    let mut o = Options {
+        out: None,
+        png: None,
+        view: "quad",
+        size: 640,
+        compress: true,
+        strict: false,
+        json: false,
+        parts: false,
+        many: false,
+    };
+    let mut inputs: Vec<&[u8]> = Vec::new();
+    let mut i = 2;
+    match arg(1) {
+        b"build" => {}
+        b"eval" | b"inspect" => o.json = true,
+        b"spec" => {
+            write_fd(1, include_bytes!("spec.txt"));
+            return 0;
+        }
+        b"help" | b"-h" | b"--help" => {
+            write_fd(1, USAGE);
+            return 0;
+        }
+        _ => i = 1,
     }
     while i < n {
         let a = arg(i);
-        if (a == b"-o" || a == b"--out") && i + 1 < n {
-            out_glb = Some(arg(i + 1));
-            i += 2;
-        } else if a == b"--preview" && i + 1 < n {
-            out_png = Some(arg(i + 1));
-            i += 2;
-        } else if a == b"--view" && i + 1 < n {
-            if let Ok(v) = core::str::from_utf8(arg(i + 1)) {
-                view = v;
-            }
-            i += 2;
-        } else if a == b"--size" && i + 1 < n {
-            let s = parse_usize(arg(i + 1));
-            if (64..=4096).contains(&s) {
-                size = s;
-            }
-            i += 2;
-        } else if a == b"--raw-glb" {
-            compress = false;
-            i += 1;
-        } else if a == b"--strict" {
-            strict = true;
-            i += 1;
-        } else if a == b"--json" {
-            json = true;
-            i += 1;
-        } else {
-            if input.is_none() {
-                input = Some(a);
-            }
-            i += 1;
+        i += 1;
+        let takes_value = matches!(a, b"-o" | b"--out" | b"--preview" | b"--view" | b"--size");
+        if takes_value && i >= n {
+            write_fd(2, b"error: ");
+            write_fd(2, a);
+            write_fd(2, b" needs a value\n");
+            return 1;
         }
+        match a {
+            b"-o" | b"--out" => o.out = Some(arg(i)),
+            b"--preview" => o.png = Some(arg(i)),
+            b"--view" => o.view = core::str::from_utf8(arg(i)).unwrap_or(""),
+            b"--size" => o.size = parse_usize(arg(i)).clamp(64, 4096),
+            b"--raw-glb" => o.compress = false,
+            b"--strict" => o.strict = true,
+            b"--json" => o.json = true,
+            b"--parts" => o.parts = true,
+            _ if a.starts_with(b"--") => {
+                write_fd(2, b"error: unknown option ");
+                write_fd(2, a);
+                write_fd(2, b"\n");
+                return 1;
+            }
+            _ => inputs.push(a),
+        }
+        i += takes_value as usize;
     }
-
-    let Some(in_path) = input else {
+    o.many = inputs.len() > 1;
+    if inputs.is_empty() {
         write_fd(2, b"error: missing input .pmm file\n");
         return 1;
-    };
-    let Some(bytes) = read_file(in_path) else {
-        write_fd(2, b"error: failed to read input file\n");
+    }
+    if o.many && (o.png.is_some() || o.out.is_some_and(|p| !p.ends_with(b"/"))) {
+        write_fd(2, b"error: several files need -o folder/ and take no --preview\n");
         return 1;
-    };
-    let Ok(src) = core::str::from_utf8(&bytes) else {
-        write_fd(2, b"error: input is not valid UTF-8\n");
-        return 1;
-    };
-
-    let preview_req = out_png.map(|_| (view, size));
-    let (chunks, png, mut rep) = match eval_dsl_cli(src, strict, compress, out_glb.is_some(), preview_req) {
-        Ok(v) => v,
-        Err(e) => {
-            write_fd(2, b"error: ");
-            write_fd(2, e.describe(src).as_bytes());
-            write_fd(2, b"\n");
-            return 1;
-        }
-    };
-
-    if let (Some(glb_path), Some(ch)) = (out_glb, chunks.as_ref()) {
-        if !write_glb_chunks(glb_path, ch) {
-            write_fd(2, b"error: failed to write GLB output\n");
-            return 1;
-        }
     }
-    if let (Some(png_path), Some(data)) = (out_png, png.as_ref()) {
-        if !write_file(png_path, data) {
-            write_fd(2, b"error: failed to write PNG preview\n");
-            return 1;
-        }
+    let mut ok = true;
+    for path in inputs {
+        ok &= run(path, &o);
     }
-    if json {
-        rep.push('\n');
-        write_fd(1, rep.as_bytes());
-    }
-    0
+    !ok as i32
 }

@@ -105,6 +105,8 @@ pub struct PartInfo {
     pub triangles: usize,
     pub volume: f64,
     pub genus: usize,
+    /// Bodies that do not touch each other.
+    pub pieces: usize,
     pub watertight: bool,
     pub material_idx: usize,
 }
@@ -117,6 +119,10 @@ pub struct BuiltScene {
     pub total_triangles: usize,
     pub total_holes: usize,
     pub all_watertight: bool,
+    /// Different meshes among the parts.
+    pub mesh_count: usize,
+    /// Likely mistakes that still gave a sound model.
+    pub warnings: Vec<Fault>,
 }
 
 impl BuiltScene {
@@ -170,7 +176,7 @@ impl BuiltScene {
         s.push_str("{\"parts\":");
         push_usize(&mut s, self.parts.len());
         s.push_str(",\"uniqueMeshes\":");
-        push_usize(&mut s, self.meshes.len());
+        push_usize(&mut s, self.mesh_count);
         s.push_str(",\"materials\":");
         push_usize(&mut s, self.materials.len());
         s.push_str(",\"triangles\":");
@@ -192,6 +198,69 @@ impl BuiltScene {
         s.push_str("]}}");
         s
     }
+
+    fn unit(&self) -> &'static str {
+        match self.unit_scale {
+            0.001 => " mm",
+            0.01 => " cm",
+            0.0254 => " in",
+            _ => " m",
+        }
+    }
+
+    /// One line: what was built and how big it is, in the script's units.
+    pub fn summary(&self) -> String {
+        let mut s = String::with_capacity(96);
+        let n = self.parts.len();
+        crate::glb::push_usize(&mut s, n);
+        s.push_str(if n == 1 { " part, " } else { " parts, " });
+        crate::glb::push_usize(&mut s, self.total_triangles);
+        s.push_str(" triangles, ");
+        let e = self.world_bounds().extent();
+        for (i, v) in [e.x, e.y, e.z].into_iter().enumerate() {
+            if i > 0 { s.push_str(" x "); }
+            push_short(&mut s, v);
+        }
+        s.push_str(self.unit());
+        s
+    }
+
+    /// One line per part: name, reach along each axis, volume and through holes.
+    pub fn part_lines(&self) -> String {
+        let mut s = String::with_capacity(64 * self.parts.len());
+        for p in &self.parts {
+            s.push_str(&p.id);
+            let b = p.world_aabb;
+            for (axis, lo, hi) in [(" x ", b.min.x, b.max.x), (" y ", b.min.y, b.max.y), (" z ", b.min.z, b.max.z)] {
+                s.push_str(axis);
+                push_short(&mut s, lo);
+                s.push_str("..");
+                push_short(&mut s, hi);
+            }
+            let k = p.transform.scale;
+            s.push_str(" vol ");
+            push_short(&mut s, p.volume * (k.x * k.y * k.z).abs());
+            if p.genus > 0 {
+                s.push_str(" holes ");
+                crate::glb::push_usize(&mut s, p.genus);
+            }
+            if p.pieces > 1 {
+                s.push_str(" pieces ");
+                crate::glb::push_usize(&mut s, p.pieces);
+            }
+            s.push('\n');
+        }
+        s
+    }
+}
+
+/// Four significant digits are plenty for reading.
+fn push_short(s: &mut String, v: f64) {
+    let mut step = 1.0;
+    while v.abs() < 1000.0 * step && step > 1e-6 {
+        step /= 10.0;
+    }
+    crate::glb::push_f64(s, fround(v / step) * step);
 }
 
 // ============================================================================
@@ -356,8 +425,6 @@ impl Fault {
     }
 }
 
-
-
 // ============================================================================
 // AST / Runtime Evaluation
 // ============================================================================
@@ -419,6 +486,7 @@ struct CachedMesh {
     triangles: usize,
     volume: f64,
     genus: usize,
+    pieces: usize,
 }
 
 struct Eval<'a> {
@@ -431,6 +499,7 @@ struct Eval<'a> {
     meshes: Vec<GlbMesh>,
     glb_stream: Option<GlbStream>,
     keep_meshes: bool,
+    mesh_count: usize,
     mesh_cache: SmallMap<u64, CachedMesh>,
     parts: Vec<PartInfo>,
     part_bounds: SmallMap<String, Aabb>,
@@ -452,6 +521,8 @@ struct Eval<'a> {
     collect: Option<Vec<Shape>>,
     /// Start of the operation that failed.
     blame: Option<usize>,
+    /// Places in the script with a likely mistake.
+    warnings: Vec<(usize, &'static str)>,
 }
 
 impl<'a> Eval<'a> {
@@ -469,6 +540,7 @@ impl<'a> Eval<'a> {
             meshes: Vec::new(),
             glb_stream: None,
             keep_meshes: true,
+            mesh_count: 0,
             mesh_cache: SmallMap::new(),
             parts: Vec::new(),
             part_bounds: SmallMap::new(),
@@ -485,6 +557,7 @@ impl<'a> Eval<'a> {
             flip: 0,
             collect: None,
             blame: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -812,6 +885,11 @@ impl<'a> Eval<'a> {
                 }
                 Tok::Ident(k) => {
                     self.bump();
+                    // `M red paint` starts from another material.
+                    if let Some(p) = Material::known(k).filter(|_| self.peek() != Tok::Eq) {
+                        m = Material { name: m.name, ..p };
+                        continue;
+                    }
                     if k == "em" {
                         if let Tok::Hex(h) = self.peek() {
                             self.bump();
@@ -1161,15 +1239,24 @@ impl<'a> Eval<'a> {
             first.holes += tool.holes;
             let copies = self.copies(tool.mesh, &tm)?;
             let done = if mode == BoolMode::Intersect {
-                chain.flush().and_then(|()| apply_all(chain.solid(), copies, mode).map_err(|e| (from, e)))
+                chain.flush().and_then(|()| apply_all(chain.solid(), copies, mode).map(|_| ()).map_err(|e| (from, e)))
             } else {
                 copies.into_iter().try_for_each(|c| chain.add(c, mode, from))
             };
             done.map_err(|(from, e)| self.blame(from, e))?;
         }
         chain.flush().map_err(|(from, e)| self.blame(from, e))?;
+        for &from in &chain.missed {
+            self.warn(from, MISSED);
+        }
         first.mesh = chain.body.mesh()?;
         Ok(first)
+    }
+
+    fn warn(&mut self, at: usize, what: &'static str) {
+        if self.warnings.len() < 8 && !self.warnings.contains(&(at, what)) {
+            self.warnings.push((at, what));
+        }
     }
 
     /// Point an error at the operation that starts at `from` when its arguments
@@ -1230,7 +1317,9 @@ impl<'a> Eval<'a> {
             }
             let copies = self.copies(tool.mesh, &m)?;
             let mut s = body.solid();
-            apply_all(&mut s, copies, mode)?;
+            if apply_all(&mut s, copies, mode)? {
+                self.warn(self.pos - 1, MISSED);
+            }
             return Ok(Body::Solid(s));
         }
         let mut mesh = body.mesh()?;
@@ -1365,7 +1454,7 @@ impl<'a> Eval<'a> {
                     generate::extrude_plate_baked(&outer, &holes, h, smooth_deg)?;
                 drop(holes);
                 drop(outer);
-                let cached = self.store(baked, mat_idx, triangles, volume, genus);
+                let cached = self.store(baked, mat_idx, triangles, volume, genus, 1);
                 let tfs = self.place(&mut mods, cached.local_aabb)?;
                 let id = self.part_id(explicit_id);
                 return self.emit(id, parent_tf, mat_idx, &tfs, &[(0, cached)]);
@@ -1381,6 +1470,10 @@ impl<'a> Eval<'a> {
             self.parse_placements(&mut mods)?;
         }
         if !matches!(self.peek(), Tok::Newline | Tok::Semi | Tok::RBrace | Tok::RParen | Tok::Eof) && !self.starts_statement() {
+            if matches!(self.peek(), Tok::Plus | Tok::Minus | Tok::Amp) && matches!(self.peek_at(1), Tok::Ident(_)) {
+                self.bump();
+                return Err(UNKNOWN_SHAPE);
+            }
             return Err("expected a placement, a modifier or the end of the statement");
         }
         self.total_holes += shape.holes;
@@ -1441,38 +1534,40 @@ impl<'a> Eval<'a> {
         }
         mesh.budget()?;
         let known = mesh.analytic_clean && mesh.known_genus != Mesh::GENUS_UNKNOWN;
-        let (baked, triangles, volume, genus) = match mesh.fast_tri_count_and_volume() {
+        let (baked, triangles, volume, genus, pieces) = match mesh.fast_tri_count_and_volume() {
             Some((n_tris, vol)) if !self.full_self_check && mesh.analytic_clean => {
                 if !vol.is_finite() || vol <= 0.0 {
                     return Err("expected a closed solid with positive volume");
                 }
-                let g = if known {
+                let (g, pieces) = if known {
                     mesh.verify_watertight_fast()?;
-                    mesh.known_genus as usize
+                    (mesh.known_genus as usize, 1)
                 } else {
-                    mesh.verify_manifold()?.1
+                    let (_, g, pieces) = mesh.verify_manifold()?;
+                    (g, pieces)
                 };
-                (mesh.bake_compact_no_uv(None, smooth_deg), n_tris, vol, g)
+                (mesh.bake_compact_no_uv(None, smooth_deg), n_tris, vol, g, pieces)
             }
             _ => {
                 let surf = Surface::new(mesh, self.full_self_check)?;
                 let b = surf.mesh.bake_compact_no_uv(Some(&surf.tris), smooth_deg);
-                (b, surf.tris.len(), surf.volume, surf.genus)
+                (b, surf.tris.len(), surf.volume, surf.genus, surf.components)
             }
         };
-        let c = self.store(baked, mat_idx, triangles, volume, genus);
+        let c = self.store(baked, mat_idx, triangles, volume, genus, pieces);
         self.mesh_cache.insert(sig, c.clone());
         Ok(c)
     }
 
-    fn store(&mut self, baked: crate::mesh::BakedMesh, mat_idx: usize, triangles: usize, volume: f64, genus: usize) -> CachedMesh {
+    fn store(&mut self, baked: crate::mesh::BakedMesh, mat_idx: usize, triangles: usize, volume: f64, genus: usize, pieces: usize) -> CachedMesh {
         let local_aabb = baked.aabb;
         let id = self.glb_stream.as_mut().map(|s| s.push_mesh(&baked, mat_idx));
-        let mesh_idx = id.unwrap_or(self.meshes.len());
-        if id.is_none() || self.keep_meshes {
+        let mesh_idx = id.unwrap_or(self.mesh_count);
+        self.mesh_count += 1;
+        if self.keep_meshes {
             self.meshes.push(GlbMesh { baked, material_idx: mat_idx });
         }
-        CachedMesh { mesh_idx, local_aabb, triangles, volume, genus }
+        CachedMesh { mesh_idx, local_aabb, triangles, volume, genus, pieces }
     }
 
     /// Where the copies of a part go, stacking it when inside `col`.
@@ -1519,6 +1614,7 @@ impl<'a> Eval<'a> {
                 triangles: cached.triangles,
                 volume: cached.volume,
                 genus: cached.genus,
+                pieces: cached.pieces,
                 watertight: true,
                 material_idx: mat_idx,
             });
@@ -1803,7 +1899,7 @@ impl<'a> Eval<'a> {
         let Tok::Ident(full) = self.peek() else { return Err("expected a shape") };
         let (name, axis) = split_axis(full);
         if !is_shape(name) {
-            return Err("unknown shape (B RB C K S CAP T R L LO SW W P G TH, or a def)");
+            return Err(UNKNOWN_SHAPE);
         }
         self.bump();
         self.expect(Tok::LParen)?;
@@ -2614,7 +2710,8 @@ fn is_symmetric(m: &Mesh, k: usize) -> bool {
 }
 
 /// Apply every tool, together where they keep clear of each other.
-fn apply_all(body: &mut Solid, tools: Vec<Mesh>, mode: BoolMode) -> Result<()> {
+/// Tells whether a cut missed the body.
+fn apply_all(body: &mut Solid, tools: Vec<Mesh>, mode: BoolMode) -> Result<bool> {
     let mut tools = tools.into_iter();
     let first = tools.next().ok_or("nothing to place")?;
     if mode == BoolMode::Intersect {
@@ -2623,7 +2720,7 @@ fn apply_all(body: &mut Solid, tools: Vec<Mesh>, mode: BoolMode) -> Result<()> {
             all.add(t, BoolMode::Union, 0).map_err(|(_, e)| e)?;
         }
         all.flush().map_err(|(_, e)| e)?;
-        return body.apply(&all.body.mesh()?, mode);
+        return body.apply(&all.body.mesh()?, mode).map(|()| false);
     }
     let mut chain = Chain::new(Mesh::with_capacity(0, 0, 0));
     core::mem::swap(chain.solid(), body);
@@ -2633,8 +2730,11 @@ fn apply_all(body: &mut Solid, tools: Vec<Mesh>, mode: BoolMode) -> Result<()> {
     }
     done = done.and_then(|()| chain.flush());
     core::mem::swap(chain.solid(), body);
-    done.map_err(|(_, e)| e)
+    done.map(|()| !chain.missed.is_empty()).map_err(|(_, e)| e)
 }
+
+const UNKNOWN_SHAPE: &str = "unknown shape (B RB C K S CAP T R L LO SW W P G TH, or a def)";
+const MISSED: &str = "this cut misses the body";
 
 /// A body and the cuts or joins still to be made to it. Tools of one kind that
 /// keep clear of each other wait here, so that one pass can apply them all.
@@ -2644,11 +2744,13 @@ struct Chain {
     /// Each tool with the place in the script it came from.
     tools: Vec<(usize, Mesh)>,
     boxes: Vec<Aabb>,
+    /// Places of cuts that did not reach the body.
+    missed: Vec<usize>,
 }
 
 impl Chain {
     fn new(mesh: Mesh) -> Self {
-        Self { body: Body::Mesh(mesh), mode: BoolMode::Union, tools: Vec::new(), boxes: Vec::new() }
+        Self { body: Body::Mesh(mesh), mode: BoolMode::Union, tools: Vec::new(), boxes: Vec::new(), missed: Vec::new() }
     }
 
     fn solid(&mut self) -> &mut Solid {
@@ -2682,10 +2784,18 @@ impl Chain {
     /// Apply what is waiting. An error names the place of the tool behind it.
     fn flush(&mut self) -> core::result::Result<(), (usize, &'static str)> {
         let tools = core::mem::take(&mut self.tools);
-        self.boxes.clear();
+        let boxes = core::mem::take(&mut self.boxes);
         let mode = self.mode;
         if let [(from, tool)] = &tools[..] {
-            return self.solid().apply(tool, mode).map_err(|e| (*from, e));
+            self.solid().apply(tool, mode).map_err(|e| (*from, e))?;
+            if self.solid().missed {
+                self.missed.push(*from);
+            }
+            return Ok(());
+        }
+        if mode == BoolMode::Cut {
+            let body = self.body.bounds();
+            self.missed.extend(tools.iter().zip(&boxes).filter(|(_, b)| !b.overlaps(body, 0.0)).map(|(t, _)| t.0));
         }
         if tools.is_empty() {
             return Ok(());
@@ -2761,94 +2871,41 @@ fn run_script(ev: &mut Eval<'_>, at: &[u32]) -> core::result::Result<(), Fault> 
 
 /// Like `eval_dsl`, telling where an error is.
 pub fn eval_dsl_at(src: &str, full_self_check: bool) -> core::result::Result<BuiltScene, Fault> {
-    let (toks, at) = lex(src)?;
-    let mut ev = Eval::new(&toks, full_self_check);
-    run_script(&mut ev, &at)?;
-    let all_watertight = ev.parts.iter().all(|p| p.watertight);
-    Ok(BuiltScene {
-        unit_scale: ev.unit_scale,
-        materials: ev.materials,
-        meshes: ev.meshes,
-        parts: ev.parts,
-        total_triangles: ev.total_triangles,
-        total_holes: ev.total_holes,
-        all_watertight,
-    })
+    build(src, full_self_check, None, true).map(|b| b.0)
 }
 
-/// Unified ultra-compact single-pass CLI evaluation: streams zero-copy GLB chunks,
-/// optionally renders 4-view preview PNG, and returns the JSON report.
-pub fn eval_dsl_cli(
+/// Run a script. `glb` asks for a GLB, compressed or not, written part by part
+/// as they are made. Without `keep_meshes` the scene then comes without meshes,
+/// which saves the memory for them.
+pub fn build(
     src: &str,
     full_self_check: bool,
-    compress: bool,
-    want_glb: bool,
-    preview: Option<(&str, usize)>,
-) -> core::result::Result<(Option<GlbChunks>, Option<Vec<u8>>, String), Fault> {
+    glb: Option<bool>,
+    keep_meshes: bool,
+) -> core::result::Result<(BuiltScene, Option<GlbChunks>), Fault> {
     let (toks, at) = lex(src)?;
     let mut ev = Eval::new(&toks, full_self_check);
-    ev.glb_stream = if want_glb { Some(GlbStream::new(compress)) } else { None };
-    ev.keep_meshes = preview.is_some();
+    ev.glb_stream = glb.map(GlbStream::new);
+    ev.keep_meshes = keep_meshes;
     run_script(&mut ev, &at)?;
-    let unique_meshes = ev.mesh_cache.0.len();
     let chunks = ev.glb_stream.take().map(|stream| {
         let instances: Vec<GlbInstance> = ev
             .parts
             .iter()
-            .map(|p| GlbInstance {
-                name: p.id.clone(),
-                mesh_idx: p.mesh_idx,
-                transform: p.transform,
-            })
+            .map(|p| GlbInstance { name: p.id.clone(), mesh_idx: p.mesh_idx, transform: p.transform })
             .collect();
         stream.finish_chunks(&instances, &ev.materials, ev.unit_scale)
     });
-    let mut bb = Aabb::EMPTY;
-    for p in &ev.parts {
-        bb = bb.union(p.world_aabb);
-    }
-    let ext = bb.extent() * ev.unit_scale * 1000.0;
-    let mn = bb.min * ev.unit_scale;
-    let mx = bb.max * ev.unit_scale;
-    let mut s = String::with_capacity(256);
-    use crate::glb::{push_f64, push_usize};
-    s.push_str("{\"parts\":");
-    push_usize(&mut s, ev.parts.len());
-    s.push_str(",\"uniqueMeshes\":");
-    push_usize(&mut s, unique_meshes);
-    s.push_str(",\"materials\":");
-    push_usize(&mut s, ev.materials.len());
-    s.push_str(",\"triangles\":");
-    push_usize(&mut s, ev.total_triangles);
-    s.push_str(",\"holes\":");
-    push_usize(&mut s, ev.total_holes);
-    s.push_str(",\"watertight\":true,\"sizeMm\":[");
-    push_f64(&mut s, ext.x); s.push(','); push_f64(&mut s, ext.y); s.push(','); push_f64(&mut s, ext.z);
-    s.push_str("],\"boundsM\":{\"min\":[");
-    push_f64(&mut s, mn.x); s.push(','); push_f64(&mut s, mn.y); s.push(','); push_f64(&mut s, mn.z);
-    s.push_str("],\"max\":[");
-    push_f64(&mut s, mx.x); s.push(','); push_f64(&mut s, mx.y); s.push(','); push_f64(&mut s, mx.z);
-    s.push_str("]}}");
-
-    let png = if let Some((view, size)) = preview {
-        let scene = BuiltScene {
-            unit_scale: ev.unit_scale,
-            materials: ev.materials,
-            meshes: ev.meshes,
-            parts: ev.parts,
-            total_triangles: ev.total_triangles,
-            total_holes: ev.total_holes,
-            all_watertight: true,
-        };
-        Some(scene.preview_png(view, size).map_err(|msg| Fault { msg, at: 0 })?)
-    } else {
-        None
+    let scene = BuiltScene {
+        unit_scale: ev.unit_scale,
+        materials: ev.materials,
+        meshes: ev.meshes,
+        all_watertight: ev.parts.iter().all(|p| p.watertight),
+        mesh_count: ev.parts.iter().map(|p| p.mesh_idx + 1).max().unwrap_or(0),
+        parts: ev.parts,
+        total_triangles: ev.total_triangles,
+        total_holes: ev.total_holes,
+        warnings: ev.warnings.iter().map(|&(i, msg)| Fault { msg, at: at[i.min(at.len() - 1)] as usize }).collect(),
     };
-    Ok((chunks, png, s))
-}
-
-/// Streaming single-pass evaluation directly to zero-copy GLB chunks + JSON report!
-pub fn eval_dsl_streaming_glb(src: &str, full_self_check: bool, compress: bool) -> Result<(GlbChunks, String)> {
-    let (chunks, _, rep) = eval_dsl_cli(src, full_self_check, compress, true, None).map_err(|e| e.msg)?;
-    Ok((chunks.unwrap(), rep))
+    Ok((scene, chunks))
 }

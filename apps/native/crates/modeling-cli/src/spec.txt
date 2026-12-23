@@ -1,0 +1,20 @@
+.pmm: one solid per line, y up, shapes centred on the origin. `u cm` sets units (default m), `seg 48` roundness (32), # comment
+SHAPES B(w,h,d) C(r,h) K(rbottom,rtop,h) S(r) T(R,r) R(router,rinner,h) CAP(r,h) RB(w,h,d,round)
+ L(outline r,y) lathe, P(outline,h,holes) plate, LO([y,outline; y,outline]) loft, SW(outline,path) sweep, W(path,r) tube; r may be [r0,r1..]
+ G(teeth,module,h,bore) gear, TH(r,pitch,len) thread. One more number sets segments: C(r,h,64)
+ x or z after the name lays it along that axis: Cx(1,9). Length 0 in a cut goes right through: -C(2,0)
+OUTLINES [x,y,x,y..] circ(r) rect(w,h) RR(w,h,r) slot(len,r) SE(w,h) F(outline,r) rounds corners, SP(points) curve, PO([r,deg..]). A plate's outline y is -z
+HOLES joined by +: hole(x,y,r) slot(x,y,len,r) HG(nx,ny,dx,dy,r) HR(n,ring,r)
+PATHS [x,y,z,..] or SP([..])
+COMBINE A+B-C&D, left to right
+PLACE @x,y,z (@5 is y, @3,,2 skips y) ~ stands on y=0, ~5 on y=5, rx(deg) ry rz scale(s) rep(n,dx,dy,dz) grid(nx,nz,dx,dz) rad(n,r) round y, rad(n,r,x) round x, mir(xz) keeps the original too, on(name) sits on a part
+EDIT bev(edges,r,seg) edges: all top bot rim vertical; shell(t,1) hollow, 1 = open top; sub(n) smooth; inset(top,in,depth)
+These act on the shape before them; for a whole combination use brackets: (A-B)@5
+LOOK :steel or M red paint #c33 r.4 m0 tr.9 then :red. Presets steel aluminum chrome brass gold copper wood plastic rubber ceramic glass paint fabric leather concrete marble clay
+NAMES a=3; body=B(4,1,2); D leg(h)=C(.2,h)~ then leg(3)@1,,1; `top: B(..)` names a part
+LISTS [cos(a),sin(a) for a in 0..360 by 15]; for i in 0..3 { S(1)@i*3,, } (0..3 leaves out 3, 0..=3 has it). Degrees
+EXAMPLE
+u cm
+base: P(RR(12,8,1),1,HR(6,3.5,.3)+hole(0,0,1))~:steel
+cup: (C(3,5)~bev(rim,.3)-C(2.5,9)~.5)@1:ceramic
+RUN pm-forge build a.pmm -o a.glb --parts; --preview a.png draws it. A build that succeeds is watertight
