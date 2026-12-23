@@ -745,10 +745,14 @@ fn deep_glow_scissors(step: &EffectStep, input: Rect, size: (u32, u32)) -> Optio
     }
     // The final pass unpacks with another clamped bilinear read.
     let mut output = grow_xy(input, spread.map(|v| v.ceil() as u32 + 38), size);
-    let seam = output.0 == 0 || output.0 + output.2 == size.0;
-    let keep_full_width = |r: Rect| if seam { (0, r.1, size.0, r.3) } else { r };
-    // If support reaches either horizontal edge, packed taps can cross
-    // the seam and reach the opposite edge after unpacking.
+    // A tap is clamped half a program texel inside its tile. That is at least
+    // half a texel of the target when its width is even and its density one or
+    // more: the bilinear footprint then stays within the tile. Otherwise a tap
+    // at the seam also reads the other tile, whose first column is the
+    // opposite edge of the picture after unpacking.
+    let separate = size.0.is_multiple_of(2) && dx >= 1.;
+    let crosses = !separate && (output.0 == 0 || output.0 + output.2 == size.0);
+    let keep_full_width = |r: Rect| if crosses { (0, r.1, size.0, r.3) } else { r };
     output = keep_full_width(output);
     let packed = intermediate.map(|r| packed_tiles(keep_full_width(r), size.0));
     Some(Scissor {
@@ -1208,9 +1212,19 @@ pub(crate) mod tests {
         let edge = scissors(&step, &def, (18, 97, 8, 26), size, [0., 0.]).unwrap();
         assert_eq!(edge.output, (0, 39, 501, 142));
         assert_eq!(edge.packed.unwrap()[0][0], (0, 47, 501, 16));
+        // At an even width the tiles share no texel: only the reached part.
+        let even = scissors(&step, &def, (18, 97, 8, 26), (500, 301), [0., 0.]).unwrap();
+        assert_eq!(even.output, (0, 39, 84, 142));
+        assert_eq!(
+            even.packed.unwrap()[6],
+            [(0, 22, 40, 66), (250, 22, 40, 66)]
+        );
 
         step.raster_space = false;
         step.density = [0.5, 0.5];
+        // Half a program texel is a quarter of one here: taps cross the seam.
+        let edge = scissors(&step, &def, (18, 97, 8, 26), (500, 301), [0., 0.]).unwrap();
+        assert_eq!((edge.output.0, edge.output.2), (0, 500));
         assert_eq!(
             scissors(&step, &def, input, size, [0., 0.]).unwrap().output,
             (123, 49, 119, 122)
