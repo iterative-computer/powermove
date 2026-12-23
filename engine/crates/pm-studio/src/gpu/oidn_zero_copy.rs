@@ -256,43 +256,72 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
 // something: grain in what should be a smooth edge. Nothing there is finer
 // than the blur, so average it, over less than the blur so that the edge
 // stays as wide as its colour. Sharp edges are left alone.
-// First note how blurred the surfaces near an empty pixel are, by tile.
+// First note by tile how blurred its surfaces are, and whether what they cover
+// is even. Only where it is not, marked by MIXED in the blur, is there more to do.
+const MIXED: f32 = 1024.;
+fn blur_of(mark: f32) -> f32 { return mark - sign(mark) * select(0., MIXED, abs(mark) >= MIXED); }
 @compute @workgroup_size(8, 8)
 fn cover_tiles(@builtin(global_invocation_id) g: vec3u) {
   let tiles = (Q.dims.xy + 7u) / 8u;
   if (any(g.xy >= tiles)) { return; }
   var most = 0.;
+  var low = 1.;
+  var high = 0.;
   for (var i = 0u; i < 64u; i++) {
     let p = g.xy * 8u + vec2u(i % 8u, i / 8u);
-    if (all(p < Q.dims.xy)) { most = max(most, gbuf[p.y * Q.dims.x + p.x].w); }
+    if (any(p >= Q.dims.xy)) { continue; }
+    let k = p.y * Q.dims.x + p.x;
+    most = max(most, gbuf[k].w);
+    low = min(low, ebuf[k].w);
+    high = max(high, ebuf[k].w);
   }
-  accum[g.y * tiles.x + g.x] = vec4f(most);
+  accum[g.y * tiles.x + g.x] = vec4f(most, low, high, 0.);
 }
 
-// Give it to the empty pixels, as a negative number. Reads the tiles as aov.
+// Give an empty pixel the blur around it, as a negative number. Reads the
+// tiles as aov.
 @compute @workgroup_size(8, 8)
-fn cover_empty(@builtin(global_invocation_id) g: vec3u) {
-  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
-  let i = g.y * Q.dims.x + g.x;
-  if (ebuf[i].w > 0.) { return; }
+fn cover_empty(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u, @builtin(local_invocation_index) lid: u32) {
   let tiles = vec2i((Q.dims.xy + 7u) / 8u);
-  var most = 0.;
-  for (var t = 0; t < 9; t++) {
-    let q = clamp(vec2i(g.xy / 8u) + vec2i(t % 3 - 1, t / 3 - 1), vec2i(0), tiles - 1);
-    most = max(most, aov[u32(q.y * tiles.x + q.x)].x);
+  if (lid < 49u) {
+    let to = vec2i(vec2u(lid % 7u, lid / 7u)) - 3;
+    let q = clamp(vec2i(here.xy) + to, vec2i(0), tiles - 1);
+    around[lid] = aov[u32(q.y * tiles.x + q.x)].xyz;
   }
-  gbuf[i].w = -most;
+  workgroupBarrier();
+  // An average reaches 12 pixels, and what it reads needs a blur as well.
+  if (lid == 0u) {
+    var most = 0.;
+    var range = vec2f(1., 0.);
+    var wide = vec2f(1., 0.);
+    for (var t = 0u; t < 49u; t++) {
+      let tile = around[t];
+      let off = max(abs(i32(t % 7u) - 3), abs(i32(t / 7u) - 3));
+      if (off <= 1) { most = max(most, tile.x); }
+      if (off <= 2) { range = vec2f(min(range.x, tile.y), max(range.y, tile.z)); }
+      wide = vec2f(min(wide.x, tile.y), max(wide.y, tile.z));
+    }
+    around[0] = vec3f(most, range.y - range.x, wide.y - wide.x);
+  }
+  let near = workgroupUniformLoad(&around)[0];
+  if (near.z < .002 || g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  var blur = gbuf[i].w;
+  if (ebuf[i].w <= 0.) { blur = -near.x; }
+  if (near.y >= .002) { blur += select(MIXED, -MIXED, blur < 0.); }
+  gbuf[i].w = blur;
 }
+var<workgroup> around: array<vec3f, 49>;
 
 fn cover_at(i: u32, across: bool) -> f32 {
-  if (across) { return ebuf[i].w; }
+  if (across || abs(gbuf[i].w) < MIXED) { return ebuf[i].w; }
   return accum[i].w;
 }
 
 fn cover_sum(p: vec2i, across: bool) -> f32 {
   let i = u32(p.y) * Q.dims.x + u32(p.x);
   let own = cover_at(i, across);
-  let blur = abs(gbuf[i].w);
+  let blur = abs(gbuf[i].w) - MIXED;
   let soft = smoothstep(1., 2., blur);
   if (soft <= 0.) { return own; }
   let sigma = clamp(0.3 * blur, 0.5, 6.);
@@ -306,7 +335,7 @@ fn cover_sum(p: vec2i, across: bool) -> f32 {
       if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { continue; }
       let k = u32(q.y) * Q.dims.x + u32(q.x);
       // What is in focus has an edge of its own.
-      let a = near * smoothstep(0.6, 1.5, abs(gbuf[k].w));
+      let a = near * smoothstep(0.6, 1.5, abs(blur_of(gbuf[k].w)));
       sum += cover_at(k, across) * a;
       total += a;
     }
@@ -318,31 +347,68 @@ fn cover_sum(p: vec2i, across: bool) -> f32 {
 @compute @workgroup_size(8, 8)
 fn cover_h(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
-  accum[g.y * Q.dims.x + g.x].w = cover_sum(vec2i(g.xy), true);
+  let i = g.y * Q.dims.x + g.x;
+  if (abs(gbuf[i].w) >= MIXED) { accum[i].w = cover_sum(vec2i(g.xy), true); }
 }
 
 // Reads that, writes ebuf.
 @compute @workgroup_size(8, 8)
 fn cover_v(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
-  ebuf[g.y * Q.dims.x + g.x].w = cover_sum(vec2i(g.xy), false);
+  let i = g.y * Q.dims.x + g.x;
+  if (abs(gbuf[i].w) >= MIXED) { ebuf[i].w = cover_sum(vec2i(g.xy), false); }
 }
 
 // The filter copies its guides, so what a handful of lens samples leaves in
 // them shows as mottling and dotted edges. Nothing here is finer than the blur.
 fn dof_aux_radius(blur: f32) -> i32 { return clamp(i32(blur * 1.5), 1, 12); }
+// Blur in front of the focus also covers sharp pixels that happened to meet
+// none of it. Leave those out, and the guide ends in a ragged step where its
+// colour fades. So let that blur run out over as many pixels as it is wide.
+// It is kept as a negative number.
+const DOF_FAR: i32 = 12;
+fn dof_in_front(i: u32) -> f32 {
+  let blur = blur_of(gbuf[i].w);
+  if (blur <= 1.25 || Q.exposure.z <= 0.) { return blur; }
+  let depth = bgsum[i].w;
+  return select(blur, -blur, depth > 0. && depth < Q.exposure.z);
+}
+// The blurs of a workgroup's 8 rows (or columns), and of DOF_FAR to each side.
+var<workgroup> row: array<f32, 256>;
+var<workgroup> row_front: atomic<u32>;
+fn dof_near(lid: vec3u, vertical: bool, d: i32) -> f32 {
+  let along = select(lid.x, lid.y, vertical);
+  let line = select(lid.y, lid.x, vertical);
+  return row[line * 32u + u32(i32(along) + DOF_FAR + d)];
+}
+fn dof_spread(own: f32, lid: vec3u, vertical: bool) -> f32 {
+  if (own <= -1.25 || atomicLoad(&row_front) == 0u) { return own; }
+  var front = -abs(own);
+  for (var d = -DOF_FAR; d <= DOF_FAR; d++) {
+    let there = dof_near(lid, vertical, d);
+    if (there < -1.25) { front = min(front, there + f32(abs(d))); }
+  }
+  return select(own, front, front < -abs(own));
+}
 
 // Horizontal separable DoF-aware aux smooth: reads ONLY bgsum/gbuf, writes ONLY accum (scratch).
 @compute @workgroup_size(8, 8)
-fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
+fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u,
+                    @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  for (var k = lane; k < 256u; k += 64u) {
+    let at = clamp(vec2i(here.xy * 8u + vec2u(k % 32u, k / 32u)) - vec2i(DOF_FAR, 0), vec2i(0), vec2i(Q.dims.xy) - 1);
+    row[k] = dof_in_front(u32(at.y) * Q.dims.x + u32(at.x));
+    if (row[k] < -1.25) { atomicStore(&row_front, 1u); }
+  }
+  workgroupBarrier();
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let w = i32(Q.dims.x);
   let x = i32(g.x);
   let y = i32(g.y);
   let idx = u32(y * w + x);
   let is_normal = (Q.dims.z & 1u) != 0u;
-  let b0 = gbuf[idx].w;
-  if (b0 <= 1.25) {
+  let b0 = dof_spread(dof_near(lid, false, 0), lid, false);
+  if (abs(b0) <= 1.25) {
     if (is_normal) {
       accum[idx] = vec4f(gbuf[idx].xyz, b0);
     } else {
@@ -350,16 +416,16 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
     }
     return;
   }
-  let radius = dof_aux_radius(b0);
+  let radius = dof_aux_radius(abs(b0));
   let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
   var sum = vec3f(0.0);
   var wsum = 0.0;
   for (var d = -radius; d <= radius; d++) {
     let nx = clamp(x + d, 0, w - 1);
     let nidx = u32(y * w + nx);
-    let nb = gbuf[nidx].w;
+    let nb = abs(dof_near(lid, false, d));
     let ws = exp(-f32(d * d) * inv_2s2);
-    let wd = select(smoothstep(0.6, 1.5, nb), 1.0, d == 0);
+    let wd = select(smoothstep(0.6, 1.5, nb), 1.0, d == 0 || b0 < 0.);
     let wt = ws * wd;
     var val = vec3f(0.0);
     if (is_normal) {
@@ -375,7 +441,14 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
 
 // Vertical separable DoF-aware aux smooth: reads ONLY accum (scratch), writes ONLY bgsum or gbuf.
 @compute @workgroup_size(8, 8)
-fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
+fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u,
+                    @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  for (var k = lane; k < 256u; k += 64u) {
+    let at = clamp(vec2i(here.xy * 8u + vec2u(k / 32u, k % 32u)) - vec2i(0, DOF_FAR), vec2i(0), vec2i(Q.dims.xy) - 1);
+    row[k] = accum[u32(at.y) * Q.dims.x + u32(at.x)].w;
+    if (row[k] < -1.25) { atomicStore(&row_front, 1u); }
+  }
+  workgroupBarrier();
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let w = i32(Q.dims.x);
   let h = i32(Q.dims.y);
@@ -384,16 +457,16 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
   let idx = u32(y * w + x);
   let is_normal = (Q.dims.z & 1u) != 0u;
   let center = accum[idx];
-  let b0 = center.w;
-  if (b0 <= 1.25) {
+  let b0 = dof_spread(center.w, lid, true);
+  if (abs(b0) <= 1.25) {
     if (is_normal) {
-      gbuf[idx] = vec4f(center.xyz, b0);
+      gbuf[idx] = vec4f(center.xyz, blur_of(gbuf[idx].w));
     } else {
       bgsum[idx] = vec4f(center.xyz, bgsum[idx].w);
     }
     return;
   }
-  let radius = dof_aux_radius(b0);
+  let radius = dof_aux_radius(abs(b0));
   let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
   var sum = vec3f(0.0);
   var wsum = 0.0;
@@ -402,14 +475,14 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
     let nidx = u32(ny * w + x);
     let tap = accum[nidx];
     let ws = exp(-f32(d * d) * inv_2s2);
-    let wd = select(smoothstep(0.6, 1.5, tap.w), 1.0, d == 0);
+    let wd = select(smoothstep(0.6, 1.5, abs(dof_near(lid, true, d))), 1.0, d == 0 || b0 < 0.);
     let wt = ws * wd;
     sum += tap.xyz * wt;
     wsum += wt;
   }
   let avg = sum / max(wsum, 1e-6);
   if (is_normal) {
-    gbuf[idx] = vec4f(safe_normalize(avg), b0);
+    gbuf[idx] = vec4f(safe_normalize(avg), gbuf[idx].w);
   } else {
     bgsum[idx] = vec4f(clamp(avg, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
   }
@@ -2611,7 +2684,7 @@ impl Renderer {
                 let prep = AdaptivePrepare {
                     dims: [w, h, is_normal, 0],
                     backdrop: [0.0; 4],
-                    exposure: [0.0; 4],
+                    exposure: [0.0, 0.0, self.base.cam_fwd[3], 0.0],
                 };
                 self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
                 let mut enc = self.device.create_command_encoder(&Default::default());
