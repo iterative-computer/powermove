@@ -90,6 +90,7 @@ pub(crate) fn blur_layer<'d>(
     let mut draws = Vec::with_capacity(n as usize);
     let mut result = Ok(());
     let studio_3d = crate::plan::uses_studio_3d(b, layer);
+    let mut held = b.nested_held();
     for s in 0..n {
         b.studio_sample = outer_sample.wrapping_mul(n).wrapping_add(s);
         let mut t = time + sample_offset(s, n, blur.shutter_frames, fps);
@@ -114,6 +115,9 @@ pub(crate) fn blur_layer<'d>(
         if pushed {
             pop_sample_3d(b);
         }
+        if s == 0 {
+            held = b.nested_held();
+        }
         match drawn {
             Ok(Some(d)) => draws.push(d),
             Ok(None) => {}
@@ -135,6 +139,8 @@ pub(crate) fn blur_layer<'d>(
         && draws[1..].iter().all(|d| d == &draws[0])
         && restore_full_alpha(&mut draws[0].content, sample_alpha, alpha)
     {
+        // The other samples' nested compositions go with them.
+        b.drop_nested_to(held);
         return Ok(Some(draws.swap_remove(0)));
     }
     Ok(Some(Draw {

@@ -534,6 +534,7 @@ mod binding_tests {
             let fps = cx.expression_fps();
             let base = JsValue::Number(1.0);
             let key = JsString::from("opacity");
+            let tracks = pm_eval::KeyedTracks::default();
             let context = ExprContext {
                 t: 0.0,
                 time: 0.0,
@@ -544,6 +545,7 @@ mod binding_tests {
                 comp: &cx,
                 channel: &key,
                 idx: 0.0,
+                tracks: &tracks,
             };
             let first = source.bind(&context).unwrap();
             let other = ExprContext {
@@ -570,6 +572,7 @@ mod binding_tests {
             let fps = cx.expression_fps();
             let base = JsValue::Number(1.0);
             let key = JsString::from("opacity");
+            let tracks = pm_eval::KeyedTracks::default();
             let context = ExprContext {
                 t: 0.0,
                 time: 0.0,
@@ -580,6 +583,7 @@ mod binding_tests {
                 comp: &cx,
                 channel: &key,
                 idx: 0.0,
+                tracks: &tracks,
             };
             assert_eq!(bound.binding_matches(&context), Some(false));
             if matches!(value, pm_model::Value::String(_)) {

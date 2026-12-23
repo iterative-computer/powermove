@@ -173,10 +173,10 @@ pub(super) fn group(
     let comp = check_targets(cx, ids)?;
     // Grouping reads ids, types and groups: the layers' heads.
     let layers = cx.layer_stack(comp.as_deref());
+    let tree = cx.hierarchy(comp.as_deref());
     let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    let selected: Vec<&Value> = layers
-        .iter()
-        .filter(|l| values::text(l, "id").is_some_and(|i| wanted.contains(i)))
+    let selected: Vec<usize> = (0..layers.len())
+        .filter(|&l| tree.id(l).is_some_and(|i| wanted.contains(i)))
         .collect();
     if selected.is_empty() {
         return Err(CommandError::Invalid("Select layers to group".into()));
@@ -186,18 +186,12 @@ pub(super) fn group(
     }
     let roots: Vec<String> = selected
         .iter()
-        .filter(|l| {
-            !layers::ancestors(&layers, l)
-                .iter()
-                .any(|g| values::text(g, "id").is_some_and(|i| wanted.contains(i)))
-        })
-        .filter_map(|l| values::text(l, "id").map(str::to_owned))
+        .filter(|&&l| !tree.inside(l, &wanted))
+        .filter_map(|&l| tree.id(l).map(str::to_owned))
         .collect();
     let group_of = |id: &str| {
-        layers
-            .iter()
-            .find(|l| values::text(l, "id") == Some(id))
-            .and_then(|l| values::text(l, "group"))
+        tree.index_of(id)
+            .and_then(|l| values::text(&layers[l], "group"))
             .filter(|g| !g.is_empty())
             .map(str::to_owned)
     };
@@ -254,7 +248,7 @@ pub(super) fn group(
     }
     let group_three_d = has_transformable && all_three_d;
     let root_set: HashSet<&str> = roots.iter().map(String::as_str).collect();
-    let member_ids = layers::expand_groups(&layers, &root_set);
+    let member_ids = tree.expand_groups(&root_set);
     let mut min_from = f64::INFINITY;
     let mut max_end = f64::NEG_INFINITY;
     for id in &member_ids {
@@ -301,7 +295,7 @@ pub(super) fn group(
     let indices: Vec<usize> = next
         .iter()
         .enumerate()
-        .filter(|(_, l)| values::text(l, "id").is_some_and(|i| roots.iter().any(|r| r == i)))
+        .filter(|(_, l)| values::text(l, "id").is_some_and(|i| root_set.contains(i)))
         .map(|(index, _)| index)
         .collect();
     cx.insert_layer(comp.as_deref(), at, g)?;
@@ -335,16 +329,10 @@ pub(super) fn group(
     let next = layers::normalize_group_stack(next);
     layers::write_order(cx, comp.as_deref(), &next)?;
     // The pivot at the members' bounds center (an identity transform).
-    let members: HashSet<&str> = [group_id].into_iter().collect();
-    let now = cx.layer_stack(comp.as_deref());
-    let has_text = layers::expand_groups(&now, &members).iter().any(|id| {
-        now.iter()
-            .find(|l| values::text(l, "id") == Some(id.as_str()))
-            .is_some_and(|l| values::text(l, "type") == Some("text"))
-    });
+    let has_text = holds_text(cx, comp.as_deref(), group_id);
     // Without fonts a text group keeps its default placement; nothing moves.
     if (!has_text || cx.text.is_some())
-        && let Some(index) = index_of(&now, group_id)
+        && let Some(index) = cx.hierarchy(comp.as_deref()).index_of(group_id)
     {
         let mut measure = cx.measure(false)?;
         let mut host = cx.group_host();
@@ -357,11 +345,22 @@ pub(super) fn group(
     Ok(())
 }
 
+/// Whether a group holds a text layer, at any depth.
+pub(super) fn holds_text(cx: &Cx<'_>, comp: Option<&str>, group_id: &str) -> bool {
+    let tree = cx.hierarchy(comp);
+    let layers = cx.layer_nodes(comp);
+    tree.expand_groups(&HashSet::from([group_id]))
+        .iter()
+        .filter_map(|id| tree.index_of(id))
+        .any(|l| layers[l].get("type").and_then(crate::model::str_of) == Some("text"))
+}
+
 /// `PM.ungroupLayers(ids)`: the checks here, the rebasing and baking in the
 /// engine's `groups::ungroup` kernel.
 fn ungroup(cx: &mut Cx<'_>, ids: &[String], time: f64) -> Result<(), CommandError> {
     let comp = check_targets(cx, ids)?;
     let heads = cx.layer_stack(comp.as_deref());
+    let tree = cx.hierarchy(comp.as_deref());
     let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
     // The groups whole (their effects, masks and visibility are checked);
     // every other layer by its head.
@@ -387,12 +386,7 @@ fn ungroup(cx: &mut Cx<'_>, ids: &[String], time: f64) -> Result<(), CommandErro
     if groups.is_empty() {
         return Err(CommandError::Invalid("Select a group to ungroup".into()));
     }
-    if layers.iter().any(|l| {
-        values::flag(l, "lock")
-            && layers::ancestors(&layers, l)
-                .iter()
-                .any(|g| values::text(g, "id").is_some_and(|i| wanted.contains(i)))
-    }) {
+    if (0..layers.len()).any(|l| values::flag(&layers[l], "lock") && tree.inside(l, &wanted)) {
         return Err(CommandError::Invalid(
             "Unlock the group contents before ungrouping".into(),
         ));
@@ -423,15 +417,16 @@ fn ungroup(cx: &mut Cx<'_>, ids: &[String], time: f64) -> Result<(), CommandErro
     // The kernel moves the members; the group itself goes (or becomes a null
     // when outside layers use it as a transform parent).
     let now = cx.layer_stack(comp.as_deref());
+    let parents: HashSet<&str> = now
+        .iter()
+        .filter_map(|o| values::text(o, "parent"))
+        .collect();
     let mut next = Vec::with_capacity(now.len());
     let mut gone = Vec::new();
     for (index, l) in now.iter().enumerate() {
         let id = values::text(l, "id").unwrap_or_default().to_owned();
         if wanted.contains(id.as_str()) && values::text(l, "type") == Some("group") {
-            let parented = now
-                .iter()
-                .any(|o| values::text(o, "parent") == Some(id.as_str()));
-            if parented {
+            if parents.contains(id.as_str()) {
                 let mut l = l.clone();
                 let m = values::obj(&mut l);
                 m.insert("type", values::s("null"));
@@ -503,11 +498,12 @@ fn move_to_group(
 ) -> Result<(), CommandError> {
     let comp = check_targets(cx, ids)?;
     let layers = cx.layer_stack(comp.as_deref());
+    let tree = cx.hierarchy(comp.as_deref());
     let group = match target {
         Some(t) => Some(
             layers
                 .iter()
-                .find(|l| {
+                .position(|l| {
                     values::text(l, "id") == Some(t) && values::text(l, "type") == Some("group")
                 })
                 .ok_or_else(|| CommandError::Invalid("Group not found".into()))?,
@@ -515,42 +511,26 @@ fn move_to_group(
         None => None,
     };
     let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    let selected: Vec<&Value> = layers
-        .iter()
-        .filter(|l| values::text(l, "id").is_some_and(|i| wanted.contains(i)))
+    let selected: Vec<usize> = (0..layers.len())
+        .filter(|&l| tree.id(l).is_some_and(|i| wanted.contains(i)))
         .collect();
     if selected.is_empty() || wanted.len() != selected.len() {
         return Err(CommandError::Invalid("Layer not found".into()));
     }
-    let locked = |l: &Value| {
-        values::flag(l, "lock")
-            || layers::ancestors(&layers, l)
-                .iter()
-                .any(|g| values::flag(g, "lock"))
-    };
-    if group.is_some_and(locked) || selected.iter().any(|l| locked(l)) {
+    if group.is_some_and(|g| tree.locked(g)) || selected.iter().any(|&l| tree.locked(l)) {
         return Err(CommandError::Invalid("Unlock layers before moving".into()));
     }
     if let Some(g) = group
-        && (wanted.contains(values::text(g, "id").unwrap_or_default())
-            || layers::ancestors(&layers, g)
-                .iter()
-                .any(|a| values::text(a, "id").is_some_and(|i| wanted.contains(i))))
+        && (wanted.contains(tree.id(g).unwrap_or_default()) || tree.inside(g, &wanted))
     {
         return Err(CommandError::Invalid(
             "Grouping would create a cycle".into(),
         ));
     }
-    let roots: Vec<usize> = layers
+    let roots: Vec<usize> = selected
         .iter()
-        .enumerate()
-        .filter(|(_, l)| {
-            values::text(l, "id").is_some_and(|i| wanted.contains(i))
-                && !layers::ancestors(&layers, l)
-                    .iter()
-                    .any(|g| values::text(g, "id").is_some_and(|i| wanted.contains(i)))
-        })
-        .map(|(i, _)| i)
+        .copied()
+        .filter(|&l| !tree.inside(l, &wanted))
         .collect();
     let target_index = target.and_then(|t| index_of(&layers, t));
     layers::move_into_group(
@@ -575,8 +555,9 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
     let controls = controls
         .as_array()
         .ok_or_else(|| CommandError::Invalid("Expected a list of Agent Group controls".into()))?;
-    let stack = cx.layer_stack(loc.comp_id.as_deref());
-    let members: HashSet<_> = layers::expand_groups(&stack, &HashSet::from([id]))
+    let members: HashSet<_> = cx
+        .hierarchy(loc.comp_id.as_deref())
+        .expand_groups(&HashSet::from([id]))
         .into_iter()
         .collect();
     let mut seen = HashSet::new();
@@ -668,8 +649,9 @@ fn stretch(cx: &mut Cx<'_>, id: &str, factor: f64) -> Result<(), CommandError> {
         ));
     }
     let origin = values::num(&group, "from").unwrap_or(0.);
-    let stack = cx.layer_stack(loc.comp_id.as_deref());
-    let ids = layers::expand_groups(&stack, &HashSet::from([id]));
+    let ids = cx
+        .hierarchy(loc.comp_id.as_deref())
+        .expand_groups(&HashSet::from([id]));
     for member in ids {
         let (loc, mut layer) = cx.layer_mut_checked(&member)?;
         let start = values::num(&layer, "from").unwrap_or(0.);

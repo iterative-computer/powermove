@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 pm-model = { path = "../pm-model" }
 pm-time = { path = "../pm-time" }
+# Deterministic work counters (no dependencies; builds for wasm32).
+pm-perf = { path = "../pm-perf" }
 # Level 1 text layout (units for text animators, text bounds) without the
 # platform registry, so the same code runs in pm-wasm. `ink` supplies the
 # color-glyph ink placement the native painter uses, without the painter.

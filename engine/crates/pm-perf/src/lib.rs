@@ -131,6 +131,17 @@ counters! {
     LayersPlanned = "engine.layers_planned",
     /// Compositions evaluated and planned (passes built).
     CompPasses = "engine.comp_passes",
+    /// Layers read to find groups' time spans (`pm-eval` `groupSpan`): a
+    /// composition's layers once after they change, then each asked group's
+    /// own members.
+    GroupSpanLayers = "engine.group_span_layers",
+    /// Keyframe tracks prepared (`pm-eval` `PreparedTrack::prepare`): once
+    /// per key array an evaluator's track cache keeps, and on every read of
+    /// a track it does not keep.
+    TracksPrepared = "engine.tracks_prepared",
+    /// Layers read to find matte sources (`pm-eval` `validMatteSource`):
+    /// one per source in a chain, found by its id.
+    MatteSourceLayers = "engine.matte_source_layers",
     /// Microseconds the counting thread spent laying out and painting text
     /// layers' scenes (their plans).
     TextLayoutMicros = "engine.text_layout_us",
@@ -274,6 +285,11 @@ pub fn bump(counter: Counter) {
 #[inline]
 pub fn cache(hits: Counter, misses: Counter, hit: bool) {
     bump(if hit { hits } else { misses });
+}
+
+/// This thread's count of one counter since the thread started.
+pub fn read(counter: Counter) -> u64 {
+    COUNTS.try_with(|c| c[counter as usize].get()).unwrap_or(0)
 }
 
 /// This thread's counters since it started.

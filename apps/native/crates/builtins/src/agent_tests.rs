@@ -815,7 +815,8 @@ fn composition_run_gets_session_and_edit_tools_and_the_chosen_model() {
     );
     // The tool server gets the run's grant token, never its id; the token
     // names this run while it lives.
-    let config: Value = serde_json::from_str(&value("--mcp-config")).unwrap();
+    let config = std::fs::read_to_string(value("--mcp-config")).unwrap();
+    let config: Value = serde_json::from_str(&config).unwrap();
     let server = config["mcpServers"]["powermove"]["args"]
         .as_array()
         .unwrap()

@@ -330,8 +330,10 @@ pub(super) fn after_split(
     clips: &mut [Value],
     splits: &[(String, String)],
 ) -> Result<(), crate::error::CommandError> {
-    use super::{layers, values};
+    use super::hierarchy::Hierarchy;
+    use super::values;
     use crate::error::CommandError;
+    let mut tree = None;
     let index_by_id: std::collections::HashMap<String, usize> = clips
         .iter()
         .enumerate()
@@ -354,10 +356,10 @@ pub(super) fn after_split(
         {
             continue;
         }
-        if values::flag(&clips[index], "lock")
-            || layers::ancestors(clips, &clips[index])
-                .iter()
-                .any(|group| values::flag(group, "lock"))
+        // Repairing a link changes no group or lock: one tree serves every split.
+        if tree
+            .get_or_insert_with(|| Hierarchy::of_values(clips))
+            .locked(index)
         {
             return Err(CommandError::Invalid(
                 "Unlock the other transition clip before splitting.".into(),

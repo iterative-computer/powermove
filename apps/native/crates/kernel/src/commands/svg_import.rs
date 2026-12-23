@@ -1,5 +1,5 @@
 //! Applying an already-parsed SVG to the document. File I/O is worker-owned.
-use super::{BlockLayer, Cx, build_layer, normalize_group_stack, values, write_layers};
+use super::{BlockLayer, Cx, Hierarchy, build_layer, normalize_group_stack, values, write_layers};
 use crate::error::CommandError;
 use pm_model::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -69,7 +69,8 @@ pub(super) fn apply(cx: &mut Cx<'_>, block: &SvgBlock) -> Result<(), CommandErro
         if current.get("d").and_then(|d| d.get("svgSource")).is_none() {
             return Err(invalid("The group has no linked SVG"));
         }
-        for id in super::expand_groups(&stack, &HashSet::from([update.as_str()])) {
+        let members = Hierarchy::of_values(&stack).expand_groups(&HashSet::from([update.as_str()]));
+        for id in members {
             if stack
                 .iter()
                 .any(|layer| values::text(layer, "id") == Some(&id) && svg_id(layer).is_some())
@@ -101,7 +102,8 @@ fn refresh(
 ) -> Result<(), CommandError> {
     let mut root = stack[index].clone();
     let root_id = field(&root, "id").unwrap_or_default();
-    let member_ids = super::expand_groups(stack, &HashSet::from([root_id.as_str()]))
+    let member_ids = Hierarchy::of_values(stack)
+        .expand_groups(&HashSet::from([root_id.as_str()]))
         .into_iter()
         .collect::<HashSet<_>>();
     let mut by_svg_id = HashMap::new();

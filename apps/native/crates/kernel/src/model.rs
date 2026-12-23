@@ -411,29 +411,33 @@ pub fn is_locked(root: &Node, loc: &LayerLoc) -> bool {
 }
 
 /// `groupAncestors(layer, layers)`: the chain of containing group layers.
+/// The composition's groups are read once, and only for a layer in a group.
 pub fn group_ancestors<'a>(comp: &'a Node, layer: &'a Node) -> Vec<&'a Node> {
+    let group_of = |l: &'a Node| l.get("group").and_then(str_of).filter(|s| !s.is_empty());
     let mut out = Vec::new();
+    let mut next = group_of(layer);
+    if next.is_none() {
+        return out;
+    }
+    let mut groups = std::collections::HashMap::new();
+    for l in layers_of(comp) {
+        if l.get("type").and_then(str_of) == Some("group")
+            && let Some(id) = l.get("id").and_then(str_of)
+        {
+            groups.entry(id).or_insert(l);
+        }
+    }
     let mut seen: Vec<&str> = layer.get("id").and_then(str_of).into_iter().collect();
-    let mut next = layer
-        .get("group")
-        .and_then(str_of)
-        .filter(|s| !s.is_empty());
     while let Some(id) = next {
         if seen.contains(&id) {
             break;
         }
         seen.push(id);
-        let Some(group) = layers_of(comp).find(|l| {
-            l.get("id").and_then(str_of) == Some(id)
-                && l.get("type").and_then(str_of) == Some("group")
-        }) else {
+        let Some(&group) = groups.get(id) else {
             break;
         };
         out.push(group);
-        next = group
-            .get("group")
-            .and_then(str_of)
-            .filter(|s| !s.is_empty());
+        next = group_of(group);
     }
     out
 }
