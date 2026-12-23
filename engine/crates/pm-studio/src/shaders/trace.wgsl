@@ -5964,7 +5964,7 @@ fn exposure() -> Exposure {
     return Exposure(0u, 1u, P.ambient.w < -1.5, P.ambient.w < -.5 && P.ambient.w > -1.5, steps);
   }
   let v = u32(-P.ambient.w) - 4u;
-  return Exposure(v & 15u, (v >> 4u) & 31u, (v & 512u) != 0u, (v & 1024u) != 0u, v >> 11u);
+  return Exposure(v & 31u, (v >> 5u) & 31u, (v & 1024u) != 0u, (v & 2048u) != 0u, v >> 12u);
 }
 
 // Set for a video's frames. 1: caustic_watch.rs, 2 and 4: glow_aim.rs.
