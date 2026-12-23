@@ -62,7 +62,6 @@ enum Action {
     Handle {
         motion: crate::infinite_drag::HandleMotion,
         original: ease::Curve,
-        group: Vec<(usize, ease::Curve)>,
     },
     Key(KeyDrag),
 }
@@ -387,7 +386,7 @@ fn selection_spans(
 impl Span {
     fn edit(&self, model: &TimelineModel, knob: usize, isolate: bool) -> Option<KeyframeCommand> {
         let [a, b] = self.ends;
-        // A named row in Focus targets just that channel. Keep
+        // A named row targets just its own channel. Keep
         // existing axis linking for the single combined control.
         let ids = if isolate {
             self.keys.clone()
@@ -665,25 +664,17 @@ impl Editor {
                 dy = dy.clamp(g.min - key.origin_y, g.max - key.origin_y);
                 key.adjust(&mut self.spans, dx, dy);
             }
-            Action::Handle {
-                motion,
-                original,
-                group,
-            } => {
+            Action::Handle { motion, original } => {
                 let position = motion.sample(position);
                 if position == drag.start {
-                    if group.is_empty() {
-                        span.curve = *original;
-                    } else {
-                        modes::move_group(&mut self.spans, group, drag.side, 0., 0.);
-                    }
+                    span.curve = *original;
                     return;
                 }
                 let i = drag.side * 2;
                 let (x, y) = g.to_value(position);
                 let dx = (x - sx) * fine;
                 let dy = (y - sy) * fine;
-                if !group.is_empty() {
+                if self.mode == Mode::Together {
                     // Snap in the grabbed segment's own coordinates. On a
                     // falling segment the signed height reverses the drag.
                     let [a, b] = span.ends;
@@ -697,7 +688,18 @@ impl Editor {
                         (-ease::OVERSHOOT, ease::OVERSHOOT),
                         modifiers.shift,
                     );
-                    modes::move_group(&mut self.spans, group, drag.side, x - u, y - v);
+                    let min = if span.source.is_some_and(|s| s.numeric) {
+                        pm_eval::temporal::MIN_INFLUENCE / 100.
+                    } else {
+                        0.
+                    };
+                    let x = if drag.side == 0 {
+                        x.max(min.min(u))
+                    } else {
+                        x.min((1. - min).max(u))
+                    };
+                    span.curve[i] = a.0 + x * width;
+                    span.curve[i + 1] = a.1 + y * height;
                     return;
                 }
                 let (x, y) = ease::place(
@@ -939,11 +941,6 @@ impl TimelineSurface {
                     Target::Handle => Action::Handle {
                         motion: crate::infinite_drag::HandleMotion::begin(e.position),
                         original: editor.spans[span].curve,
-                        group: if editor.mode == Mode::Together {
-                            editor.group()
-                        } else {
-                            vec![]
-                        },
                     },
                     Target::Key => {
                         let Some(drag) = KeyDrag::new(&self.model, &editor.spans, span, side)
@@ -1005,9 +1002,12 @@ impl TimelineSurface {
             };
             let span = &editor.spans[drag.span];
             match drag.action {
-                Action::Handle { group, .. } if !group.is_empty() => editor.group_edits(&group),
                 Action::Handle { original, .. } if span.curve != original => span
-                    .edit(&self.model, drag.side, editor.tracks.len() > 1)
+                    .edit(
+                        &self.model,
+                        drag.side,
+                        editor.mode == Mode::Together || editor.tracks.len() > 1,
+                    )
                     .into_iter()
                     .collect(),
                 Action::Key(key) if key.delta != 0. || key.value_delta != 0. => {
@@ -1143,8 +1143,7 @@ impl TimelineSurface {
             editor.drag = None;
             editor.pressed = None;
             editor.validate_mode();
-            // Relative group edits may put another property's handle outside
-            // the original value range. Keep all handles reachable on return.
+            // Match All can put another property's handle outside the original range.
             if editor.mode == Mode::Together {
                 for span in &editor.spans {
                     let (lo, hi) = ease::range(&span.curve);

@@ -1569,6 +1569,37 @@ fn channel(layer: &pm_model::Value, mask: bool, key: &str) -> Option<f64> {
     };
     owner.get("p")?.get(key)?.get("v")?.as_f64()
 }
+#[gpui::test]
+fn shape_previews_invert_only_while_drawing(cx: &mut TestAppContext) {
+    use crate::gizmo_layer::drawing;
+    let mut s = stage(cx);
+    let start = s.point_of([300., 200.]);
+    let end = s.point_of([360., 240.]);
+    let inverted = |s: &Stage| {
+        let at = s.recorder.placements.borrow().last().copied().flatten().unwrap();
+        drawing(&s.recorder.lines.borrow(), &s.recorder.marks.borrow(), at, 2.)
+            .into_iter()
+            .filter(|(look, _)| look.invert)
+            .map(|(look, path)| {
+                assert_eq!(look.stroke, Some([1.; 4]));
+                assert_eq!(look.fill, None);
+                path.len()
+            })
+            .collect::<Vec<_>>()
+    };
+    for (variant, edges) in [("rect", 4), ("ellipse", 32)] {
+        s.recorder.tool.set(Some(Tool::Shape));
+        *s.recorder.variant.borrow_mut() = Some(variant.into());
+        s.vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        s.vcx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(inverted(&s), [edges]);
+        assert!(s.surface.update(&mut s.vcx, |g, cx| g.cancel(cx)));
+        s.vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        assert!(inverted(&s).is_empty());
+    }
+}
+
 /// Shape tool with nothing selected: the drag draws a new shape layer of
 /// the drawn size at Scale 100% (After Effects; v1 drew a 100 px shape
 /// scaled to it, which stretched strokes and corners), selected, in one
