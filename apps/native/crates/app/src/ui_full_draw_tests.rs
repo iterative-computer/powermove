@@ -169,3 +169,47 @@ fn a_step_shows_what_a_full_draw_shows(cx: &mut TestAppContext) {
         wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
     );
 }
+
+/// A flick shows complete rows however far it goes past what the panel had
+/// recorded, and one of Properties, whose rows are all recorded as it begins,
+/// draws the panel once.
+#[gpui::test]
+fn a_flick_shows_what_a_full_draw_shows(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut ws = workspace(cx).expect("the workspace opens");
+    let ws = &mut ws;
+    let mut wrong = vec![];
+    // Not Effects: once rows it left out are measured or built again, a full
+    // draw places the rest 8 points off where they were, however it scrolls.
+    for panel in ["inspector", "layer-effects", "assets"] {
+        ws.show_tab(panel);
+        let at = scroll_target(ws, panel, false).expect("the panel scrolls");
+        let step = |ws: &mut Workspace, y: f32| {
+            let d = point(px(0.), px(y));
+            ws.vcx.simulate_event(wheel(at, d, TouchPhase::Moved, false));
+            ws.vcx.run_until_parked();
+        };
+        let view = ws.dock.views.borrow()[panel].clone();
+        for steps in [1, 2, 4, 8, 16] {
+            // From the top, at rest.
+            step(ws, 10_000.);
+            ws.vcx.executor().advance_clock(Duration::from_millis(900));
+            compare(ws, &format!("{panel} at the top"), &mut wrong);
+            let renders = view.read_with(&ws.vcx, |v, _| v.renders);
+            for _ in 0..steps {
+                step(ws, -120.);
+            }
+            if panel == "inspector" {
+                let drew = view.read_with(&ws.vcx, |v, _| v.renders) - renders;
+                assert!(drew <= 1, "{steps} steps drew Properties {drew} times");
+            }
+            compare(ws, &format!("{panel} flicked {steps} steps"), &mut wrong);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} steps kept an old picture:\n{}",
+        wrong.len(),
+        wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
