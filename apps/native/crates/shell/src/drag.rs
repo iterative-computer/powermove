@@ -26,9 +26,6 @@ pub const HYSTERESIS: f32 = 5.;
 pub const SCROLL_EDGE: f32 = 28.;
 /// ... at up to this many points a second, at the very edge.
 pub const SCROLL_SPEED: f32 = 720.;
-/// The chip sits this far right of and below the pointer.
-pub const CHIP_OFFSET: f32 = 10.;
-
 /// The chip keeps this far inside the window's edges.
 pub const CHIP_MARGIN: f32 = 8.;
 /// Where a chip of `size` shows for the place `at` beside the pointer, in a

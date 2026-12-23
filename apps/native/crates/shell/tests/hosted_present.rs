@@ -1400,6 +1400,22 @@ mod macos {
         assert!(probe::place(&gpui));
         assert!(!slot.wrapper().isHidden(), "control must reappear after overlay closes");
 
+        // A frame that replays the whole workspace keeps what is on screen,
+        // and only that.
+        let away = NativeControlSlot::new(&gpui, Retained::into_super(Retained::into_super(
+            NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO),
+        )));
+        away.stage(rect(100., 400., 80., 24.), clip);
+        gpui_macos::native_control::keep_shown(&gpui);
+        probe::painted(&gpui);
+        probe::place(&gpui);
+        gpui_macos::native_control::keep_shown(&gpui);
+        probe::painted(&gpui);
+        probe::place(&gpui);
+        assert!(!slot.wrapper().isHidden(), "a replayed frame keeps its controls");
+        assert!(away.wrapper().isHidden());
+        drop(away);
+
         drop(slot);
         probe::forget(&gpui);
         window.close();
