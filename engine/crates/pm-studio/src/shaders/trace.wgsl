@@ -369,6 +369,14 @@ fn inv_neutral_trace(y0: vec3f) -> vec3f {
   return c1 + vec3f(x - m1);
 }
 
+// The floor's shade is a share of a finished colour, and the film holds light.
+// The curve between them bends upward, so noise in one pixel's shade would come
+// out as a lighter shadow. Keep the shade as plain light, up to FLOOR_MOST times
+// the backdrop, and let finish_floor() in oidn-pack.wgsl bend the clean result.
+// The other films resolve the floor themselves or have rays enough.
+const FLOOR_MOST = 4.;
+fn floor_apart() -> bool { return mode() == 3u && P.backdrop.w >= 0.5 && !native_guides(); }
+
 // Older WebGPU hosts keep the original 16-byte emission allocation. Rust
 // additionally keeps RGB second moments/edge flags and a 1024-entry film CDF.
 fn film_data() -> bool { return arrayLength(&ebuf) >= 2u*P.dims.x*P.dims.y+256u; }
@@ -4095,6 +4103,24 @@ fn ensure_valid_reflection(ng: vec3f, v: vec3f, n: vec3f) -> vec3f {
   return select(ng, safe_normalize(fixed), dot(fixed, fixed) > 1e-12);
 }
 
+// Cycles' own form of the same limit, for fabric: a strand has few sides, so
+// much of it turns away from the eye well before its edge. The tilt from the
+// real face shrinks in its own plane until the mirror ray clears that face:
+// with t the tilt, a*cos(2t) + b*sin(2t) = limit. This never jumps.
+fn strand_normal(ng: vec3f, v: vec3f, n: vec3f) -> vec3f {
+  let a = dot(ng, v);
+  if (a <= 1e-6) { return select(n, ng, dot(n, v) <= 0.); }
+  let limit = min(.01, .9 * a);
+  if (dot(n, v) > 0. && 2. * dot(n, v) * dot(n, ng) - a >= limit) { return n; }
+  let across = n - ng * dot(n, ng);
+  if (dot(across, across) <= 1e-12) { return ng; }
+  let tangent = normalize(across);
+  let b = dot(tangent, v);
+  let root = sqrt(max(0., b * b + (a - limit) * (a + limit)));
+  let slope = select((a - limit) / max(root - b, 1e-8), (root + b) / (a + limit), b >= 0.);
+  return normalize(ng + slope * tangent);
+}
+
 struct Surface { p: vec3f, n: vec3f, ng: vec3f, uv: vec2f, m: Material, object: u32 }
 
 fn smooth_normal(h: Hit) -> vec3f {
@@ -4403,7 +4429,11 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   // makes every reflective BSDF return zero. Fall back to the real face normal
   // only for that invalid frame; retain authored smooth/bump normals elsewhere.
   let facing = select(-1., 1., dot(ng, -rd) >= 0.);
-  if (dot(n, -rd) * facing <= 0.) { n = ng; }
+  if (cap_on(2048u) && m.layers.x > 0. && !is_imported) {
+    // Settled before the sheen's strength is worked out below: that depends
+    // steeply on this angle, and the wrong one gives strands silver outlines.
+    n = strand_normal(ng, -rd * facing, n);
+  } else if (dot(n, -rd) * facing <= 0.) { n = ng; }
   if (spec_on(134217728u) && dot(coat_normal, -rd) * facing <= 0.) { coat_normal = ng; }
   m.spec.x = max(m.spec.x, 0.002);
   if(!is_imported){spec_color.w=m.spec.x;}
@@ -6382,12 +6412,16 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       let measured = vec4f(caustic_sum * gain, seen * gain, luck_sum * gain * gain, noise);
       ebuf[w*h+idx] = select(mix(ebuf[w*h+idx], measured, blend), measured, prev_steps <= 0.0);
     }
-    let cur_ebuf = vec4f(em * inv_n * P.env_zenith.w, select(coverage, 1., P.backdrop.w >= 0.5));
+    let cur_ebuf = vec4f(em * inv_n * P.env_zenith.w, select(coverage, 1., P.backdrop.w >= 0.5 && !floor_apart()));
     var cur_accum: vec4f;
     if (separate_receiver()) {
       let cur_recv = vec4f(receiver * inv_n, 0., 0.);
       ebuf[w*h+idx] = select(mix(ebuf[w*h+idx], cur_recv, blend), cur_recv, prev_steps <= 0.0);
       cur_accum = vec4f(clamp(scene_lin, vec3f(0.), vec3f(60000.)), coverage);
+    } else if (floor_apart()) {
+      let open = min(max(shade, 0.), FLOOR_MOST) * (1. - coverage);
+      let hdr = scene_lin + inv_neutral_trace(decode_srgb(clamp(P.backdrop.xyz, vec3f(0.), vec3f(1.)))) * open;
+      cur_accum = vec4f(min(max(hdr, vec3f(0.0)), vec3f(60000.0)), open / FLOOR_MOST);
     } else if (P.backdrop.w >= 0.5) {
       let bg_target = decode_srgb(clamp(P.backdrop.xyz * min(shade, 1.), vec3f(0.0), vec3f(1.0)));
       let hdr = scene_lin + inv_neutral_trace(bg_target) * (1.0 - coverage);

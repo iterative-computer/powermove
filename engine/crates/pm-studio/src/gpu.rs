@@ -5420,7 +5420,9 @@ impl Renderer {
     }
 
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32) {
+    /// `has_glow`: the traced film already holds the light of blurred lamps, as
+    /// adaptive tracing leaves it, so only the sharp part is taken from here.
+    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool) {
         if self.rt.is_none() { return; }
         {
             let rt = self.rt.as_mut().unwrap();
@@ -5446,7 +5448,7 @@ impl Renderer {
         let (w, h) = (self.width, self.height);
         let mut p = self.base;
         p.dims = [w, h, self.frame, samples];
-        p.counts = [self.light_count, 0, 1, 0];
+        p.counts = [self.light_count, 0, 1, u32::from(has_glow)];
         p.opts = [3, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let group = self.trace_group().clone();
