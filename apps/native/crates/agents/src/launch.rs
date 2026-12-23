@@ -1195,8 +1195,10 @@ fn codex_project(
             .map_err(|e| e.to_string())?;
         let output = reply.0.join("reply.json");
         // A turn whose servers cannot be listed runs with Powermove's tools.
-        let servers = user_servers.clone().and_then(|servers| {
-            ExecServers::new(Path::new(spec.env.get("CODEX_HOME")?), servers).ok()
+        // One without any says so too, or it would start with those of a turn
+        // that is still running.
+        let servers = spec.env.get("CODEX_HOME").and_then(|home| {
+            ExecServers::new(Path::new(home), user_servers.clone().unwrap_or_default()).ok()
         });
         let mut session = session;
         let signed_in = crate::workspace::sign_in_mark(&profile, Provider::Chatgpt);
@@ -1442,6 +1444,11 @@ mod tests {
         assert_eq!(names(), ["linear", "mine"]);
         assert!(read().contains("theirs") && read().contains("key-one"));
         let second = ExecServers::new(&home, servers(&["other"], "key-two")).unwrap();
+        assert_eq!(names(), ["linear", "other"]);
+        // A turn without servers starts with none of theirs.
+        let without = ExecServers::new(&home, Default::default()).unwrap();
+        assert_eq!(names(), ["linear"]);
+        drop(without);
         assert_eq!(names(), ["linear", "other"]);
         let mut document: toml_edit::DocumentMut = read().parse().unwrap();
         document["mcp_servers"]["added"]["command"] = toml_edit::value("theirs-too");
