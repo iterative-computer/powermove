@@ -7,7 +7,7 @@ import { user } from '../db/auth-schema';
 import { extensions, installs, publishers, userSettings } from '../db/schema';
 import { apiOf, listingQuery, onlyNewer } from './store';
 import { isReserved } from '../handles';
-import { lineageFor, toListing } from '../dto';
+import { lineagesFor, toListing } from '../dto';
 import { canViewDetail } from '../lifecycle';
 import { requireSession } from './session';
 import { enforce } from '../abuse';
@@ -136,11 +136,12 @@ export const me = new Hono<Env>()
   .get('/repos', async (c) => {
     const s = requireSession(c), db = c.var.data.db, api = apiOf(c);
     const rows = await listingQuery(db, api).where(eq(publishers.userId, s.userId));
-    const items = [];
+    const shown = [];
     for (const row of rows) {
       if (canViewDetail(row.repo, { publisherId: row.owner.id, admin: false }) === 'ok' && !await onlyNewer(db, row.repo.id, api)) {
-        items.push(toListing(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo)));
+        shown.push(row);
       }
     }
-    return c.json({ items });
+    const lineage = await lineagesFor(db, shown.map((row) => row.repo));
+    return c.json({ items: shown.map((row) => toListing(row.repo, row.extension, row.owner, row.latest, lineage.get(row.repo.id) ?? null)) });
   });

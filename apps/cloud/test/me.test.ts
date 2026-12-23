@@ -3,6 +3,7 @@ import { createApp } from '../src/app';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { seedSession } from './helpers';
+import { isReserved } from '../src/handles';
 import { installs, objectLeases, objects, publishers, releases, repos } from '../src/db/schema';
 import { eq } from 'drizzle-orm';
 const app = createApp({
@@ -13,6 +14,24 @@ const app = createApp({
 function api(data: Parameters<typeof makeEnv>[0]) {
   return createApp({ data: () => data });
 }
+test('a handle that spells powermove anywhere, hyphens aside, is reserved, with the listed names', () =>
+  withData(async (data) => {
+    for (const handle of ['powermove', 'powermove-labs', 'powermovehq', 'power-move', 'official-powermove', 'the-power-move-team', 'p-o-w-e-r-m-o-v-e', 'mypowermove2', 'admin', 'store']) {
+      expect([handle, isReserved(handle)]).toEqual([handle, true]);
+    }
+    for (const handle of ['jude-kim', 'power', 'move-power', 'powermov', 'power-tools', 'pm-tools']) {
+      expect([handle, isReserved(handle)]).toEqual([handle, false]);
+    }
+    const env = makeEnv(data), s = await seedSession(data, env);
+    const claim = (handle: string) => api(data).request('/v1/me/handle', {
+      method: 'POST', body: JSON.stringify({ handle }), headers: { ...s.headers, 'Content-Type': 'application/json' },
+    }, env);
+    for (const handle of ['powermovehq', 'official-power-move']) {
+      const refused = await claim(handle);
+      expect([handle, refused.status, await refused.json()]).toEqual([handle, 400, { error: 'handle_reserved' }]);
+    }
+    expect((await claim('power-tools')).status).toBe(200);
+  }));
 test('me, handle claim, settings and account deletion', async () =>
   withData(async (data) => {
     const env = makeEnv(data), app = api(data), s = await seedSession(data, env);

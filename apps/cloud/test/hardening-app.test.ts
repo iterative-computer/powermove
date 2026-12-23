@@ -2,9 +2,10 @@
 import { expect, setSystemTime, test } from 'bun:test';
 import { makeSignature } from 'better-auth/crypto';
 import { withData } from './db';
-import { makeEnv } from './env';
+import { type FakeEmail, makeEnv } from './env';
 import { seedSession } from './helpers';
 import { createApp } from '../src/app';
+import { limitOf, newAddressLimit } from '../src/abuse';
 import { DEVELOPMENT_ONLY, productionProblems } from '../src/production';
 
 /** What a well-configured production Worker has. */
@@ -52,7 +53,7 @@ test('11. API routes take the bearer alone: a session cookie is never a fallback
 const send = (app: ReturnType<typeof createApp>, env: CloudflareBindings, email: string, ip = '203.0.113.7') =>
   app.request('/v1/auth/email/send', { method: 'POST', headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': ip }, body: JSON.stringify({ email }) }, env);
 
-test('8. sign-in codes have a daily budget per address and a global one below the mail quota', async () =>
+test('8. sign-in codes have a daily budget per address and a global one below the mail quota, part of it kept for accounts', async () =>
   withData(async (data) => {
     const env = makeEnv(data), app = createApp({ data: () => data });
     const start = Date.parse('2026-11-26T01:00:00Z');
@@ -64,12 +65,28 @@ test('8. sign-in codes have a daily budget per address and a global one below th
         statuses.push((await send(app, env, 'budget@example.com', `203.0.113.${i + 1}`)).status);
       }
       expect(statuses).toEqual([200, 200, 200, 200, 200, 429]);
-      // The global budget: EMAIL_DAILY_LIMIT (default 150) across every address and IP.
-      const limited = { ...env, EMAIL_DAILY_LIMIT: '7' };
+      // The global budget: EMAIL_DAILY_LIMIT (default 190) across every address and IP, at most four fifths of it for
+      // addresses without an account. Here that is 12 of 15, 5 of them spent above.
+      expect([limitOf(env, 'email_send_global'), newAddressLimit(limitOf(env, 'email_send_global'))]).toEqual([190, 152]);
+      const limited = { ...env, EMAIL_DAILY_LIMIT: '15' };
+      const outbox = (env.EMAIL as FakeEmail).outbox;
       setSystemTime(new Date(start + 3 * 3_600_000));
-      const global: number[] = [];
-      for (let i = 0; i < 3; i++) global.push((await send(app, limited, `someone${i}@example.com`, `198.51.100.${i + 1}`)).status);
-      expect(global).toEqual([200, 200, 429]);
+      const fresh: Array<[number, number]> = [];
+      for (let i = 0; i < 9; i++) fresh.push([(await send(app, limited, `someone${i}@example.com`, `198.51.100.${i + 1}`)).status, outbox.length]);
+      expect(fresh).toEqual([[200, 6], [200, 7], [200, 8], [200, 9], [200, 10], [200, 11], [200, 12], [429, 12], [429, 12]]);
+      // A new address past its part is told to wait, and for how long: the rest of the day.
+      const wait = await send(app, limited, 'someone9@example.com', '198.51.100.10');
+      expect(await wait.json() as unknown).toEqual({ error: 'rate_limited' });
+      expect(Number(wait.headers.get('retry-after'))).toBeGreaterThan(3600);
+      // Accounts still get their codes from what is kept for them; past the whole, everyone is told to wait.
+      const accounts: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        await seedSession(data, env, `member${i}@example.com`);
+        accounts.push((await send(app, limited, `member${i}@example.com`, `192.0.2.${i + 1}`)).status);
+      }
+      expect(accounts).toEqual([200, 200, 200, 429]);
+      expect(outbox).toHaveLength(15);
+      expect((await send(app, limited, 'someone10@example.com', '198.51.100.11')).status).toBe(429);
     } finally { setSystemTime(); }
   }));
 

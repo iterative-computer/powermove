@@ -10,17 +10,28 @@ export type ScannedPermission = Exclude<ExtensionPermission, 'assets'>;
 export interface CapabilityFinding { path: string; line: number; capability: ScannedPermission }
 export const WAIVER_COMMENT = /powermove-secret-ok:\s*(.{3,200})/;
 const textFile = /(?:\.(?:ts|tsx|js|mjs|svelte|json|md|txt|css|html|frag|vert|glsl|wgsl|yml|yaml|toml)|(?:^|\/)\.env[^/]*)$/i;
-const hardPatterns: [ScanKind, RegExp][] = [
-  ['anthropic_key', /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g],
-  ['stripe_key', /\b(?:sk_live_|rk_live_)[A-Za-z0-9]{16,}\b/g],
-  ['openai_key', /\bsk-(?!ant-|live_)[A-Za-z0-9_-]{16,}\b/g],
-  ['aws_access_key', /\bAKIA[0-9A-Z]{16}\b/g],
-  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g],
-  ['gitlab_token', /\bglpat-[A-Za-z0-9_-]{16,}\b/g],
-  ['slack_token', /\bxox[abpr]-[A-Za-z0-9-]{16,}\b/g],
-  ['google_api_key', /\bAIza[0-9A-Za-z_-]{35}\b/g],
-  ['jwt', /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g],
-  ['pem_private_key', /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g]
+/**
+ * A JSON Web Token: three runs of base64url text joined by dots, the first holding `eyJ` at a word boundary and the
+ * last a letter, digit or `_`. Each dotted run of the text is cut at its dots once, so a line costs its length
+ * however often `eyJ` starts in it.
+ */
+const jwt = {
+  test: (text: string) => text.includes('eyJ') && (text.match(/[A-Za-z0-9_.-]+/g) ?? []).some((run) => {
+    const parts = run.split('.');
+    return parts.some((part, i) => i + 2 < parts.length && /(?:^|-)eyJ./.test(part) && parts[i + 1] !== '' && /\w/.test(parts[i + 2]!));
+  })
+};
+const hardPatterns: [ScanKind, { test(text: string): boolean }][] = [
+  ['anthropic_key', /\bsk-ant-[A-Za-z0-9_-]{16,}\b/],
+  ['stripe_key', /\b(?:sk_live_|rk_live_)[A-Za-z0-9]{16,}\b/],
+  ['openai_key', /\bsk-(?!ant-|live_)[A-Za-z0-9_-]{16,}\b/],
+  ['aws_access_key', /\bAKIA[0-9A-Z]{16}\b/],
+  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
+  ['gitlab_token', /\bglpat-[A-Za-z0-9_-]{16,}\b/],
+  ['slack_token', /\bxox[abpr]-[A-Za-z0-9-]{16,}\b/],
+  ['google_api_key', /\bAIza[0-9A-Za-z_-]{35}\b/],
+  ['jwt', jwt],
+  ['pem_private_key', /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/]
 ];
 function entropy(s: string): number {
   const counts = new Map<string, number>();
@@ -46,9 +57,10 @@ export function scanText(path: string, text: string): ScanFinding[] {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
     for (const [kind, pattern] of hardPatterns) {
-      pattern.lastIndex = 0;
       if (pattern.test(line)) findings.push({ path, line: i + 1, kind, hard: true });
     }
+    // Read once a line, however many of its strings need it.
+    let waived: { reason: string | undefined } | undefined;
     const quoted = /(["'`])([^"'`\r\n]*?)\1/g;
     for (const match of line.matchAll(quoted)) {
       const value = match[2] ?? '';
@@ -57,9 +69,9 @@ export function scanText(path: string, text: string): ScanFinding[] {
       // Credentials are single tokens. Punctuation from CSS, code or prose
       // (`;`, `:`, brackets, commas) means this is not one.
       if (/[;:(),{}<>]/.test(value)) continue;
-      if (hardPatterns.some(([, p]) => { p.lastIndex = 0; return p.test(value); })) continue;
+      if (hardPatterns.some(([, pattern]) => pattern.test(value))) continue;
       if (entropy(value) <= 4.5) continue;
-      const reason = waiver(lines, i);
+      const reason = (waived ??= { reason: waiver(lines, i) }).reason;
       findings.push(reason ? { path, line: i + 1, kind: 'high_entropy', hard: false, waived: reason } : { path, line: i + 1, kind: 'high_entropy', hard: false });
     }
   }
@@ -93,25 +105,48 @@ const operatorChars = '=<>!+-*%&|^~?';
 /** After these words a `/` starts a regular expression, not a division. */
 const beforeRegex = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
 
-/** The file's code with everything else blanked, so lines keep their numbers: Svelte and HTML carry code in `<script>` elements, and Svelte markup in `{…}` expressions. */
+/** Where `pattern` (a `g` pattern) next matches in `text` at or after `from`. */
+function find(pattern: RegExp, text: string, from: number): { start: number; end: number } | null {
+  pattern.lastIndex = from;
+  const match = pattern.exec(text);
+  return match && { start: match.index, end: pattern.lastIndex };
+}
+const scriptOpen = /<script\b/gi, scriptClose = /<\/script\s*>/gi, styleOpen = /<style\b/gi, styleClose = /<\/style\s*>/gi;
+
+/**
+ * The file's code with everything else blanked, so lines keep their numbers: Svelte and HTML carry code in `<script>` elements, and Svelte markup in `{…}` expressions.
+ * Elements are found by searching forward for a tag, then its end, then its closing tag: a search that finds none ends the walk, so
+ * tags left open cost nothing more.
+ */
 function codeOf(path: string, text: string): string {
   if (!/\.(?:svelte|html?)$/i.test(path)) return text;
   const blank = (part: string) => part.replace(/[^\n]/g, ' ');
   const markup = (part: string) => {
     if (!/\.svelte$/i.test(path)) return blank(part);
+    let unstyled = '', at = 0;
+    for (;;) {
+      const open = find(styleOpen, part, at), close = open && find(styleClose, part, open.end);
+      if (!open || !close) break;
+      unstyled += part.slice(at, open.start) + blank(part.slice(open.start, close.end));
+      at = close.end;
+    }
     let out = '', depth = 0;
-    for (const char of part.replace(/<style\b[\s\S]*?<\/style\s*>/gi, blank)) {
+    for (const char of unstyled + part.slice(at)) {
       if (char === '}' && depth > 0) depth--;
       out += depth > 0 || char === '\n' ? char : ' ';
       if (char === '{') depth++;
     }
     return out;
   };
-  let out = '', last = 0;
-  for (const match of text.matchAll(/(<script\b[^>]*>)([\s\S]*?)<\/script\s*>/gi)) {
-    const start = match.index + match[1]!.length;
-    out += markup(text.slice(last, start)) + match[2];
-    last = start + match[2]!.length;
+  let out = '', last = 0, at = 0;
+  for (;;) {
+    // An opening tag runs to its first `>`; the element's code, to the first closing tag after that.
+    const open = find(scriptOpen, text, at), tagEnd = open ? text.indexOf('>', open.end) + 1 : 0;
+    const close = tagEnd > 0 ? find(scriptClose, text, tagEnd) : null;
+    if (!close) break;
+    out += markup(text.slice(last, tagEnd)) + text.slice(tagEnd, close.start);
+    last = close.start;
+    at = close.end;
   }
   return out + markup(text.slice(last));
 }

@@ -22,3 +22,10 @@ export async function uploadTree(data:Data,env:CloudflareBindings,actor:Awaited<
 export function publishRequest(data:Data,env:CloudflareBindings,actor:Awaited<ReturnType<typeof publisher>>,slug:string,commitSha:string,options:Record<string,unknown>={},beforeCommit?:()=>Promise<void>){return createApp({data:()=>data,beforeCommit}).request(`/v1/repos/${actor.publisher.handle}/${slug}/releases`,{method:'PUT',headers:{...actor.headers,'Content-Type':'application/json'},body:JSON.stringify({version:'1.0.0',commitSha,listing:{name:'Demo',tagline:'Example',category:'tools'},waivers:[],...options})},env);}
 /** An apiVersion 4 surface extension: a TSX entry and the given source. */
 export function v4Files(slug='panel',version='1.0.0',source='export default {}\n',permissions?:ExtensionPermission[]):SnapshotInput[]{return [{path:'manifest.json',bytes:enc.encode(JSON.stringify({id:slug,name:'Panel',version,apiVersion:4,entry:'index.tsx',description:'A v4 extension',contributes:['panels'],...(permissions?{permissions}:{})}))},{path:'index.tsx',bytes:enc.encode(source)}];}
+/** A PNG's first 33 bytes as base64: the signature and an IHDR chunk (8-bit RGBA unless `header` says otherwise). No pixels follow; the Store reads only this. */
+export function iconPng(width=64,height=64,header:{depth?:number;colour?:number;interlace?:number;type?:string;length?:number}={}):string{
+  const bytes=new Uint8Array(33),view=new DataView(bytes.buffer);
+  bytes.set([137,80,78,71,13,10,26,10]);view.setUint32(8,header.length??13);bytes.set(enc.encode(header.type??'IHDR'),12);
+  view.setUint32(16,width);view.setUint32(20,height);bytes.set([header.depth??8,header.colour??6,0,0,header.interlace??0],24);
+  return btoa(String.fromCharCode(...bytes));
+}
