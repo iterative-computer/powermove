@@ -3108,7 +3108,7 @@ impl Controller {
                     } else {
                         0.
                     };
-                let fit = crate::panels::fit_scale(body_w, body_h, self.dimensions, inset);
+                self.view.margin = inset;
                 // Free View fills the whole viewer body; the shot keeps its fit.
                 let free = self
                     .builtins
@@ -3119,11 +3119,7 @@ impl Controller {
                     // The other view's picture still shows: not in this shape.
                     self.host.borrow_mut().hold_viewer_picture();
                 }
-                let scale = if free {
-                    crate::panels::cover_scale(body_w, body_h, self.dimensions)
-                } else {
-                    self.view.zoom.unwrap_or(fit).min(self.zoom_limit())
-                };
+                let scale = self.view.shown_scale(self.dimensions, self.zoom_limit());
                 if (self.view.scale.replace(scale) != scale || stage_changed || place_changed)
                     && let Some(gizmos) = &self.builtins.gizmos
                 {
@@ -6786,6 +6782,22 @@ impl crate::gizmo::Host for ControllerDelegate {
     }
     fn focus_part(&self, layer: &str, slot: Option<u64>, cx: &mut App) {
         let _ = self.0.update(cx, |v, cx| v.focus_part(layer, slot, cx));
+    }
+    fn studio_shape(&self, free: bool, cx: &mut App) {
+        if let Some(c) = self.0.upgrade()
+            && c.read(cx).view.fill.get() != free
+        {
+            c.update(cx, |v, cx| {
+                v.view.fill.set(free);
+                let scale = v.view.shown_scale(v.dimensions, v.zoom_limit());
+                let mut host = v.host.borrow_mut();
+                host.hold_viewer_picture();
+                host.viewer_transform(v.dimensions, Some(scale), v.view.shown_pan());
+                host.place_viewer();
+                // What is drawn over the picture follows with the next layout.
+                cx.notify();
+            });
+        }
     }
     fn studio_view(&self, view: Option<pm_engine_service::studio::FreeView>, cx: &mut App) {
         if let Some(c) = self.0.upgrade()

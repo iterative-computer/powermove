@@ -28,6 +28,10 @@ struct Recorder {
     studio_view: Cell<Option<pm_engine_service::studio::FreeView>>,
     /// Every look handed to the viewer: `true` for the editor view.
     studio_looks: RefCell<Vec<bool>>,
+    /// The shape the viewer was last given: `true` for the whole body.
+    studio_shape: Cell<bool>,
+    /// Views sent while the viewer had the other view's shape.
+    studio_misshapen: Cell<usize>,
     playing: Cell<bool>,
     lines: RefCell<Vec<OverlayLine>>,
     /// The marks sent with them (handles, knob, anchor rings, keyline).
@@ -274,7 +278,13 @@ impl Host for Recording {
     fn focus_part(&self, layer: &str, slot: Option<u64>, _: &mut App) {
         self.0.parts.borrow_mut().push((layer.into(), slot));
     }
+    fn studio_shape(&self, free: bool, _: &mut App) {
+        self.0.studio_shape.set(free);
+    }
     fn studio_view(&self, view: Option<pm_engine_service::studio::FreeView>, cx: &mut App) {
+        if self.0.studio_shape.get() != view.is_some() {
+            self.0.studio_misshapen.set(self.0.studio_misshapen.get() + 1);
+        }
         self.0.studio_view.set(view);
         self.0.studio_looks.borrow_mut().push(view.is_some());
         if let Some(owner) = self.0.lease.borrow().as_ref() {
@@ -3855,6 +3865,7 @@ fn the_bar_switches_camera_and_viewport_while_playing(cx: &mut TestAppContext) {
         bar_look(&s, look);
         refresh_3d(&mut s, cx);
         assert_eq!(s.recorder.studio_view.get().is_some(), free, "the picture follows {look}");
+        assert_eq!(s.recorder.studio_misshapen.get(), 0, "the shape comes before the view");
         assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.studio_free()), free);
         assert!(s.recorder.lines.borrow().is_empty(), "no handles over a playing picture");
     }

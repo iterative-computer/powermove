@@ -465,6 +465,7 @@ impl GizmoSurface {
         } else {
             None
         };
+        self.host.studio_shape(self.studio_free(), cx);
         self.host.studio_view(view, cx);
     }
     /// Writes a viewer UI key (`studioLook`, `studioTool`): not the document.

@@ -139,6 +139,8 @@ pub struct ViewPlacement {
     pub scale: Cell<f64>,
     /// The viewer body the composition fits in, points.
     pub stage: [f64; 2],
+    /// The room left around a composition that fits it, points.
+    pub margin: f32,
     /// Looking through a 3D composition's Free View: the image covers the
     /// whole viewer body, centred, whatever the zoom and pan (3d-studio.md §4).
     pub fill: Cell<bool>,
@@ -151,6 +153,7 @@ impl Default for ViewPlacement {
             pan: [0., 0.],
             scale: Cell::new(1.),
             stage: [640., 360.],
+            margin: 0.,
             fill: Cell::new(false),
             local: false,
         }
@@ -182,6 +185,17 @@ impl ViewPlacement {
     }
     pub fn written(&mut self) {
         self.local = false;
+    }
+    /// The scale a composition of `size` is shown at: the zoom, or its fit;
+    /// the editor view covers the body.
+    pub fn shown_scale(&self, size: [f64; 2], limit: f64) -> f64 {
+        let [w, h] = self.stage.map(|v| v as f32);
+        if self.fill.get() {
+            return crate::panels::cover_scale(w, h, size);
+        }
+        self.zoom
+            .unwrap_or_else(|| crate::panels::fit_scale(w, h, size, self.margin))
+            .min(limit)
     }
     /// The pan as shown: none while the editor view fills the body.
     pub fn shown_pan(&self) -> [f64; 2] {
@@ -370,6 +384,10 @@ pub trait Host: 'static {
     fn focus_part(&self, _: &str, _: Option<u64>, _: &mut App) {}
     /// The viewer's Free View for Studio 3D layers; `None` is the shot.
     fn studio_view(&self, _: Option<pm_engine_service::studio::FreeView>, _: &mut App) {}
+    /// Whether the view about to be sent (`studio_view`) fills the viewer's
+    /// body. The viewer takes that shape first, so the view is not drawn once
+    /// in the old shape and again in its own.
+    fn studio_shape(&self, _free: bool, _: &mut App) {}
     /// The engine's surface pick at normalized composition coordinates, on
     /// the frame on screen. `None` when there's no viewer frame to ask.
     fn pick_surface(

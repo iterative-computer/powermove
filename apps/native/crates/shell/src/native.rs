@@ -11589,25 +11589,8 @@ impl Host {
             || self.staged_native_panels.borrow().is_some()
             || self.native_pending.as_ref().is_some_and(|pending| pending())
     }
-    fn present(&mut self) -> gpui_macos::composition::SlotChange {
-        let geometry = self.viewer_geometry();
-        if let (Some((cover, cached, old_zoom, old_pan)), Some((_, Some(zoom), pan)), Some(r)) = (
-            &self.viewer_cover,
-            self.viewer_transform,
-            self.viewer_rect.get(),
-        ) {
-            let cached = *cached;
-            let frame = cached_zoom_frame(
-                cached.layer,
-                [r.w as f64, r.h as f64],
-                zoom / old_zoom,
-                *old_pan,
-                pan,
-            );
-            unsafe {
-                let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setFrame:frame];
-            }
-        }
+    /// Places the viewer slot and its picture's layer; whether they moved.
+    fn apply_geometry(&mut self, geometry: Option<SlotGeometry>) -> bool {
         let moved = self.last_geometry != Some(geometry);
         if moved {
             if let Some(g) = geometry {
@@ -11673,6 +11656,43 @@ impl Host {
             }
             self.last_geometry = Some(geometry);
         }
+        moved
+    }
+    /// Takes the shape set by `viewer_transform` now, ahead of the next
+    /// composition frame, so a picture asked for next is drawn in it. Not
+    /// while a zoom's cached picture shows: that has its own hand-over.
+    pub fn place_viewer(&mut self) {
+        if self.viewer_raster.is_some() || self.viewer_cover.is_some() {
+            return;
+        }
+        let geometry = self.viewer_geometry();
+        if geometry.is_some() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.apply_geometry(geometry);
+            CATransaction::commit();
+        }
+    }
+    fn present(&mut self) -> gpui_macos::composition::SlotChange {
+        let geometry = self.viewer_geometry();
+        if let (Some((cover, cached, old_zoom, old_pan)), Some((_, Some(zoom), pan)), Some(r)) = (
+            &self.viewer_cover,
+            self.viewer_transform,
+            self.viewer_rect.get(),
+        ) {
+            let cached = *cached;
+            let frame = cached_zoom_frame(
+                cached.layer,
+                [r.w as f64, r.h as f64],
+                zoom / old_zoom,
+                *old_pan,
+                pan,
+            );
+            unsafe {
+                let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setFrame:frame];
+            }
+        }
+        let moved = self.apply_geometry(geometry);
         let native_changed = self.sync_native_panels();
         let mut order = vec![
             gpui_macos::composition::AccessibilityItem::RemainingGpui,
