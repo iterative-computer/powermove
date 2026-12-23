@@ -4705,15 +4705,24 @@ fn motion_iris_sample(u: vec2f) -> vec3f {
   return vec3f(polar.x * vec2f(cos(a), sin(a)), 1.);
 }
 
-// Rotate the disk pattern per frame with a separate shift per pixel. Opposite
+// Where on the lens a pixel starts. Neighbours step evenly over it, so any few
+// of them next to each other cover it well, and averaging them leaves half the
+// grain or less that chance would. Of all such lattices, this one had the
+// least left over edges in every direction.
+fn lens_shift() -> vec2f {
+  let pixel = vec2u(cur_pixel_idx % P.dims.x, cur_pixel_idx / P.dims.x);
+  // This stride keeps successive frames about an eighth-turn apart
+  // instead of nearly swapping the two sides of the same diameter.
+  let frame = qmc_point(pcg(12301u), 37u, P.dims.z * 9u);
+  return frame + vec2f(vec2u(pixel.x * 2732672943u + pixel.y * 4099503335u, pixel.x * 3181539975u + pixel.y * 1812647999u) >> vec2u(8u)) / 16777216.;
+}
+
+// Rotate the disk pattern per frame with a shift for each pixel. Opposite
 // angles straddle a silhouette, and the first four paths cover one point
 // in each quadrant and each equal-area annulus. A final pair for dispersion
 // sits halfway between the first two axes. Keep the bounce RNG independent.
 fn motion_disk_sample() -> vec2f {
-  let key = cur_pixel_idx ^ pcg(12301u);
-  // This stride keeps successive frames about an eighth-turn apart
-  // instead of nearly swapping the two sides of the same diameter.
-  let offset = qmc_point(key, 37u, P.dims.z * 9u);
+  let offset = lens_shift();
   let pair = cur_sample_idx / 2u;
   let turn = select(0.25 * f32(pair), 0.125, pair == 2u);
   let point = fract(offset + vec2f(turn + 0.5 * f32(cur_sample_idx & 1u)));
@@ -4722,8 +4731,8 @@ fn motion_disk_sample() -> vec2f {
 }
 
 fn camera_ray(px: vec2f) -> array<vec3f, 2> {
-  // Live uses a pinhole. The temporal path keeps its original random
-  // sequence while native and progressive paths share the lens lattice.
+  // Live uses a pinhole. The temporal path spreads a pattern over
+  // neighbours while native and progressive paths share the lens lattice.
   let use_lens = spec_on(32768u) && P.cam_pos.w > 0. && mode() != 1u;
   var aperture = vec2f(0.);
   if (use_lens) {
@@ -4733,10 +4742,11 @@ fn camera_ray(px: vec2f) -> array<vec3f, 2> {
     } else if (round(P.iris.x) < 3. || P.iris.z >= 1.) {
       aperture = motion_disk_sample();
     } else {
+      u = lens_shift() + f32(cur_sample_idx) * vec2f(.75487767, .56984029);
       for (var attempt = 0u; attempt < 64u; attempt++) {
-        let point = motion_iris_sample(u);
+        let point = motion_iris_sample(fract(u));
         if (point.z > 0.) { aperture = point.xy; break; }
-        u = rnd2();
+        u += vec2f(.38196601, .27639320);
       }
     }
   }

@@ -26,8 +26,8 @@ struct Lens {
 @group(0) @binding(9) var<storage, read> emitted: array<vec4f>;
 @group(0) @binding(10) var<storage, read> traced: array<vec4f>;
 // Two planes of one entry per 8-pixel tile: the largest blur in front of the
-// focus and anywhere, and the light in it, then the same including the tiles
-// around.
+// focus and anywhere, the light in it and its `grain`, then the same including
+// the tiles around.
 @group(0) @binding(11) var<storage, read_write> tiles: array<vec4f>;
 // What a neighbour needs of a pixel: its light and how blurred it is.
 @group(0) @binding(12) var<storage, read_write> seen: array<vec2u>;
@@ -73,6 +73,9 @@ fn lens_tiles(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= n)) { return; }
   var most = vec2f(0.);
   var light = 0.;
+  var rays = 0.;
+  var count = 0.;
+  var sky = false;
   for (var i = 0u; i < TILE * TILE; i++) {
     let p = g.xy * TILE + vec2u(i % TILE, i / TILE);
     if (any(p >= L.dims.xy)) { continue; }
@@ -80,9 +83,12 @@ fn lens_tiles(@builtin(global_invocation_id) g: vec3u) {
     let c = light_at(vec2i(p));
     seen[p.y * L.dims.x + p.x] = vec2u(pack2x16float(c.xy), pack2x16float(vec2f(c.z, b)));
     light += luma(c);
+    rays += traced[p.y * L.dims.x + p.x].w;
+    count += 1.;
+    sky = sky || textureLoad(depth_in, p, 0).x <= 1e-6;
     if (b < NOTHING) { most = max(most, vec2f(-b, abs(b))); }
   }
-  tiles[g.y * n.x + g.x] = vec4f(most, light, 0.);
+  tiles[g.y * n.x + g.x] = vec4f(most, light, select(0., pow(max(rays / max(count, 1.), 1.), -.25), sky));
 }
 
 @compute @workgroup_size(8, 8)
@@ -91,18 +97,20 @@ fn lens_spread(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= n)) { return; }
   var most = vec2f(0.);
   var light = 0.;
+  grain = 0.;
   for (var i = 0; i < 9; i++) {
     let q = vec2u(clamp(vec2i(g.xy) + vec2i(i % 3 - 1, i / 3 - 1), vec2i(0), vec2i(n) - 1));
     let tile = tiles[q.y * n.x + q.x];
     most = max(most, tile.xy);
     light += tile.z;
+    grain = max(grain, tile.w);
   }
-  tiles[n.x * n.y + g.y * n.x + g.x] = vec4f(most, light, 0.);
+  tiles[n.x * n.y + g.y * n.x + g.x] = vec4f(most, light, grain);
 }
 
 // The same for a pixel, running smoothly from tile to tile. In z, how close
-// something blurred in front is, from 0 to 1.
-fn blur_around(p: vec2u) -> vec3f {
+// something blurred in front is, from 0 to 1. In w, `grain`.
+fn blur_around(p: vec2u) -> vec4f {
   let n = tile_count();
   let at = clamp((vec2f(p) + .5) / f32(TILE) - .5, vec2f(0.), vec2f(n - 1u));
   let a = vec2u(at);
@@ -111,10 +119,10 @@ fn blur_around(p: vec2u) -> vec3f {
   let base = n.x * n.y;
   let c = vec4u(base) + vec4u(a.y, a.y, b.y, b.y) * n.x + vec4u(a.x, b.x, a.x, b.x);
   let w = vec4f((1. - f.x) * (1. - f.y), f.x * (1. - f.y), (1. - f.x) * f.y, f.x * f.y);
-  var sum = vec3f(0.);
+  var sum = vec4f(0.);
   for (var i = 0u; i < 4u; i++) {
     let t = tiles[c[i]];
-    sum += w[i] * vec3f(t.xy, select(0., 1., t.x >= -FRONT));
+    sum += w[i] * vec4f(t.xy, select(0., 1., t.x >= -FRONT), t.w);
   }
   return sum;
 }
@@ -153,6 +161,7 @@ struct Mix {
   normal: vec4f,
   place: vec4f,
   weight: f32,
+  look: vec2f,     // sum and sum of squares of the surface's colours
 }
 
 fn add_light(m: ptr<function, Mix>, light: vec3f, w: f32) {
@@ -161,7 +170,10 @@ fn add_light(m: ptr<function, Mix>, light: vec3f, w: f32) {
 }
 fn add_guides(m: ptr<function, Mix>, p: vec2i, blur: f32, w: f32) {
   (*m).diffuse += w * vec4f(textureLoad(diffuse_in, p, 0).xyz, textureLoad(roughness_in, p, 0).x);
-  (*m).specular += w * vec4f(textureLoad(specular_in, p, 0).xyz, blur);
+  let specular = textureLoad(specular_in, p, 0).xyz;
+  (*m).specular += w * vec4f(specular, blur);
+  let look = luma(textureLoad(diffuse_in, p, 0).xyz + specular) + 4. * f32(textureLoad(depth_in, p, 0).x <= 0.);
+  (*m).look += w * vec2f(look, look * look);
   (*m).normal += w * textureLoad(normal_in, p, 0);
   (*m).place += w * vec4f(textureLoad(depth_in, p, 0).x, textureLoad(motion_in, p, 0).xy, textureLoad(mask_in, p, 0).x);
 }
@@ -182,12 +194,18 @@ fn part_of(m: Mix) -> Part {
   return Part(half4(vec4f(m.color * k, m.weight)), half4(m.diffuse * k), half4(m.specular * k), half4(m.normal * k), m.place * k);
 }
 
-const SHARE: f32 = .3;     // the part of a blur that is averaged over
+// How far to average a blur of this many pixels. A third of it hardly shows.
+// Against the sky, the scaler keeps hardly any history, and a small blur leaves
+// too few pixels in that to even out their grain: the fewer rays each has, the
+// further.
+var<private> grain: f32;    // near the sky, less the more rays a pixel has
+fn part_of_blur(blur: f32) -> f32 { return max(.3 * abs(blur), grain * min(.8 * abs(blur), 1.8)); }
 // At most this much of the height, which keeps the average short.
-fn widest() -> f32 { return max(f32(L.dims.y) / 180., 1.); }
+fn widest() -> f32 { return max(f32(L.dims.y) / 180., 1.8); }
 const WIDE: f32 = 1.5;     // from here on, blocks will do
 const FRONT: f32 = -1.;    // a blur that counts as in front of the focus
 const REACH: i32 = 4;       // blocks
+const EVEN: f32 = .03;     // surfaces that look this much alike are one
 const FEW: f32 = 60.;      // pixels of the 24x24 around
 
 fn blocks() -> vec2u { return (L.dims.xy + 1u) / 2u; }
@@ -214,7 +232,7 @@ fn lens_parts(@builtin(global_invocation_id) g: vec3u) {
     // Something small, bright and very blurred is met by so few of the rays
     // that each would show as a dot. What spreads this far lights many pixels:
     // let none have more than a few times its share.
-    let spread = smoothstep(1., 2., SHARE * abs(s.blur) / widest());
+    let spread = smoothstep(1., 2., part_of_blur(s.blur) / widest());
     s.light *= min(1., tile.z / max(spread * FEW * luma(s.light), 1e-9));
     if (s.blur <= FRONT) {
       add_light(&front, s.light, 1.);
@@ -232,6 +250,8 @@ fn add_part(m: ptr<function, Mix>, part: Part, light: vec4f, specular: vec4f, w:
   add_light(m, light.xyz, w);
   (*m).diffuse += w * full4(part.diffuse);
   (*m).specular += w * specular;
+  let look = luma(full4(part.diffuse).xyz + specular.xyz) + 4. * f32(part.place.x <= 0.);
+  (*m).look += w * vec2f(look, look * look);
   (*m).normal += w * full4(part.normal);
   (*m).place += w * part.place;
 }
@@ -259,15 +279,21 @@ fn lens_gather(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= L.dims.xy)) { return; }
   let p = vec2i(g.xy);
   let around = blur_around(g.xy);
+  grain = around.w;
   let own = min(blur_at(p), around.y);
   let over = (1. - around.z) * (1. - smoothstep(.5, 1., abs(own)));
   if (around.z <= 0. && abs(own) < 1.) { copy(p, over); return; }
-  let sigma = clamp(SHARE * around.y, .5, widest());
-  let own_sigma = select(clamp(SHARE * own, .4, widest()), widest(), own <= FRONT);
+  let sigma = clamp(part_of_blur(around.y), .5, widest());
+  let own_sigma = select(clamp(part_of_blur(own), .4, widest()), widest(), own <= FRONT);
   let wide = sigma > WIDE;
   var front: Mix;
   var rest: Mix;
   var share = vec2f(0.);
+  // What spreads over an empty pixel still belongs to an object: the nearest.
+  let mask = textureLoad(mask_in, p, 0);
+  let lone = L.dims.w != 0u && mask.z < .5;
+  var object = mask.z;
+  var nearest = 1e9;
   // Pixels close by, which alone can show what is in focus.
   let ring = select(2, 1, wide);
   for (var y = -ring; y <= ring; y++) {
@@ -277,9 +303,13 @@ fn lens_gather(@builtin(global_invocation_id) g: vec3u) {
       var s = seen_at(q);
       s.blur = min(s.blur, around.y);
       let d2 = f32(x * x + y * y);
+      if (lone && d2 < nearest) {
+        let owner = textureLoad(mask_in, q, 0).z;
+        if (owner > .5) { object = owner; nearest = d2; }
+      }
       if (wide) {
-        if (s.blur <= FRONT || SHARE * abs(s.blur) > WIDE * .5) { continue; }
-        let w = bell(d2, clamp(SHARE * abs(s.blur), .4, own_sigma));
+        if (s.blur <= FRONT || part_of_blur(s.blur) > WIDE * .5) { continue; }
+        let w = bell(d2, clamp(part_of_blur(s.blur), .4, own_sigma));
         add_light(&rest, s.light, w);
         add_guides(&rest, q, s.blur, w);
         continue;
@@ -288,12 +318,12 @@ fn lens_gather(@builtin(global_invocation_id) g: vec3u) {
       share.y += near_by;
       if (s.blur <= FRONT) {
         share.x += near_by;
-        let w = bell(d2, clamp(-SHARE * s.blur, .5, widest())) + 1e-4 * near_by;
+        let w = bell(d2, clamp(part_of_blur(s.blur), .5, widest())) + 1e-4 * near_by;
         add_light(&front, s.light, w);
         add_guides(&front, q, s.blur, w);
       } else {
         // Blur behind the focus ends at the outline of what is in focus.
-        let w = bell(d2, min(clamp(SHARE * abs(s.blur), .4, widest()), own_sigma)) + 1e-4 * near_by;
+        let w = bell(d2, min(clamp(part_of_blur(s.blur), .4, widest()), own_sigma)) + 1e-4 * near_by;
         add_light(&rest, s.light, w);
         add_guides(&rest, q, s.blur, w);
       }
@@ -314,13 +344,19 @@ fn lens_gather(@builtin(global_invocation_id) g: vec3u) {
       let a = full4(parts[at].light);
       let b = full4(parts[at + 1u].light);
       share += near_by * vec2f(a.w, a.w + b.w);
+      if (lone && d2 < nearest) {
+        for (var j = 0u; j < 4u; j++) {
+          let owner = textureLoad(mask_in, q * 2 + vec2i(vec2u(j & 1u, j >> 1u)), 0).z;
+          if (owner > .5) { object = owner; nearest = d2; break; }
+        }
+      }
       if (a.w > 0.) {
         let c = full4(parts[at].specular);
-        add_part(&front, parts[at], a, c, a.w * (bell(d2, clamp(-SHARE * c.w, .5, widest())) + 1e-4 * near_by));
+        add_part(&front, parts[at], a, c, a.w * (bell(d2, clamp(part_of_blur(c.w), .5, widest())) + 1e-4 * near_by));
       }
       if (b.w > 0.) {
         let c = full4(parts[at + 1u].specular);
-        let blur = SHARE * abs(c.w);
+        let blur = part_of_blur(c.w);
         var w = 1e-4 * near_by;
         if (blur > WIDE * .5) { w += bell(d2, min(clamp(blur, .4, widest()), own_sigma)); }
         add_part(&rest, parts[at + 1u], b, c, b.w * w);
@@ -328,12 +364,20 @@ fn lens_gather(@builtin(global_invocation_id) g: vec3u) {
     }
   }
   let before = share.x / max(share.y, 1e-6);
-  let mask = textureLoad(mask_in, p, 0);
   if (before <= .002 && abs(own) < 1.) { copy(p, over); return; }
   if (rest.place.x + front.place.x <= 0.) { copy(p, over); return; }
   // Shares of the two sums.
   var k = vec2f(select(0., before, front.weight > 0.), select(0., 1. - before, rest.weight > 0.));
   k /= max(vec2f(front.weight, rest.weight), vec2f(1e-9)) * max(k.x + k.y, 1e-6);
+  // A plain matte surface has grain in its light alone, and the scaler clears
+  // that best untouched. Averaged first, it would stay as soft blotches.
+  let look = k.x * front.look + k.y * rest.look;
+  let facing = (k.x * front.normal + k.y * rest.normal).xyz;
+  let rough = k.x * front.diffuse.w + k.y * rest.diffuse.w;
+  if (rough > .5 && dot(facing, facing) > .995 && look.y - look.x * look.x < pow(EVEN * max(look.x, .02), 2.)) {
+    copy(p, over);
+    return;
+  }
   // Neither depth nor motion has a middle: take those of what shows most.
   var place = rest.place / max(rest.weight, 1e-9);
   if (before > .5 || rest.weight <= 0.) { place = front.place / max(front.weight, 1e-9); }
@@ -363,12 +407,5 @@ fn lens_gather(@builtin(global_invocation_id) g: vec3u) {
   // Low, it keeps the grain of what is left as sharp reflections; high, that of
   // the surface's own colour.
   textureStore(roughness_out, p, vec4f(max(k.x * front.diffuse.w + k.y * rest.diffuse.w, .7)));
-  // What spreads over an empty pixel still belongs to its object.
-  var object = mask.z;
-  for (var i = 0; i < 24 && object < .5 && coverage > .001; i++) {
-    let far = 1 + i / 8 * (1 + i / 8);
-    let to = array<vec2i, 8>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1), vec2i(1), vec2i(-1), vec2i(1, -1), vec2i(-1, 1))[i % 8];
-    object = textureLoad(mask_in, clamp(p + far * to, vec2i(0), vec2i(L.dims.xy) - 1), 0).z;
-  }
   textureStore(mask_out, p, vec4f(select(mask.x, coverage, L.dims.w != 0u), 0., object, 0.));
 }
