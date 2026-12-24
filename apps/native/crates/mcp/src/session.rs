@@ -3441,8 +3441,7 @@ fn publish(
             fresh_interface_baseline = result?["fresh"] == true;
         }
     }
-    crate::extensions::record_publication(extensions, &declared, None, agent);
-    let record = match crate::extensions::publish(extensions, stage, &declared) {
+    let record = match crate::extensions::publish(extensions, stage, &declared, agent) {
         Ok(record) => record,
         Err(error) => {
             if let Some(services) = &interface_services {
@@ -3452,8 +3451,7 @@ fn publish(
             return Err(error);
         }
     };
-    if let Some(record) = &record {
-        crate::extensions::record_publication(extensions, &declared, record["id"].as_str(), agent);
+    if record.is_some() {
         // What an agent publishes belongs to the interface mod it builds:
         // the app turns it off with the mod (`mod-extensions.json`).
         crate::extensions::note_mod_extensions(extensions, &declared);

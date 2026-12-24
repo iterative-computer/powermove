@@ -6,7 +6,7 @@ use pm_model::canonical::{canonical_project, realize_project};
 use pm_model::json::{Map, Value, parse, to_canonical_string};
 use pm_model::shared_tree::{
     Facts, Files, Media, Sequence, Split, TreeError, assign_ids, check_format, claim_comments,
-    join, media, split, split_with,
+    join, media, proxies, split, split_with,
 };
 
 fn fixtures() -> Vec<(String, Value)> {
@@ -106,7 +106,8 @@ fn furnished() -> Value {
         ],
         "comps": {
             "main": {"id": "main", "name": "Main", "w": 100, "h": 100, "fps": 30, "dur": 2, "layers": [
-                {"id": "L2", "type": "text", "name": "Two", "collapsed": true, "solo": true, "d": {"text": "Hi"}},
+                {"id": "L2", "type": "text", "name": "Two", "collapsed": true, "solo": true, "d": {"text": "Hi"},
+                 "ext": {"mod": {"kept": 1, "file": "/Users/ada/mod.txt"}}},
                 {"id": "l2", "type": "captions", "name": "Words", "d": {
                     "cues": [{"id": "q", "start": 0, "end": 1, "text": "kept"}],
                     "nativeCaptionArchive": [{"text": "deleted words"}]}}
@@ -330,9 +331,42 @@ fn an_asset_says_what_its_bytes_are() {
     });
     let facts = Facts {
         assets: [("z".to_owned(), sequence.clone())].into(),
+        proxies: [
+            ("z".to_owned(), ("d".repeat(64), 2)),
+            // Its original isn't known, or it is no asset at all.
+            ("c".to_owned(), ("e".repeat(64), 2)),
+            ("gone".to_owned(), ("f".repeat(64), 2)),
+        ]
+        .into(),
         comment_files: [("/Users/ada/r.png".to_owned(), ("c".repeat(64), 9))].into(),
     };
-    let split = split_with(&furnished(), &facts).unwrap();
+    let mut project = furnished();
+    root(root(&mut project).get_mut("assets").unwrap()).insert(
+        "c",
+        parse(r#"{"id": "c", "name": "c.obj", "kind": "model", "ext": {"mod": {"sha256": "9999999999999999999999999999999999999999999999999999999999999999"}}}"#).unwrap(),
+    );
+    root(root(&mut project).get_mut("comps").unwrap()).insert(
+        "node_modules",
+        parse(r#"{"id": "node_modules", "name": "Third", "w": 1, "h": 1, "fps": 30, "dur": 1, "layers": []}"#).unwrap(),
+    );
+    let split = split_with(&project, &facts).unwrap();
+    // The server's test reads the same tree: `apps/cloud/test/links.test.ts`.
+    let written = Value::Object(
+        split
+            .files
+            .iter()
+            .map(|(path, bytes)| {
+                let text = std::str::from_utf8(bytes).unwrap();
+                (path.as_str().into(), Value::from(text))
+            })
+            .collect(),
+    );
+    let kept = parse(include_str!("fixtures/shared_tree.json")).unwrap();
+    same(&written, &kept, "tests/fixtures/shared_tree.json");
+    assert_eq!(
+        proxies(&split.files).unwrap(),
+        [("z".to_owned(), ("d".repeat(64), 2))].into()
+    );
     let known = media(&split.files).unwrap();
     assert_eq!(known["z"], sequence);
     assert_eq!(

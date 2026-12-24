@@ -12,6 +12,7 @@ import { close, closeInvitesFor, INVITE_DAYS, inviteById, inviteFor, receivedInv
 import { guestsOf, limited, mail, membersOf, named, record, tell, within } from '../people';
 import { requirePerson } from '../person';
 import { icons, page } from '../page';
+import { openTo } from '../sync/guests';
 import { V2Error } from '../v2-error';
 import { bodyOf } from './session';
 
@@ -65,18 +66,21 @@ export const inviteToWorkspace = async (c: Context<Env>) => {
 /** POST /v2/projects/:projectId/invites */
 export const inviteToProject = async (c: Context<Env>) => {
   const caller = callerOf(c), { projectId } = Invites.ToProject.Req.shape.params.parse(c.req.param());
-  const { to } = await bodyOf(c, Invites.ToProject.Req.shape.body);
+  const { to, extensions } = await bodyOf(c, Invites.ToProject.Req.shape.body);
   const owned = async (tx: Db, hold?: 'change') => {
     const access = await projectAccess(tx, caller, projectId, { hold });
     if (access.as !== 'owner') throw new V2Error(403, 'owners_only');
     return access;
   };
   await owned(c.var.data.db);
-  await requirePerson(c, 'invite', { projectId, to });
+  await requirePerson(c, 'invite', { projectId, to, extensions });
   await limited(c, 'invite_user', caller.userId);
   const { id, who, project } = await c.var.data.tx(async (tx) => {
     const { workspaceId } = await owned(tx, 'change');
     await requireHosting(tx, workspaceId);
+    // A yes to letting them read these, and no others.
+    const open = await openTo(tx, projectId);
+    if (open.length !== new Set(extensions).size || open.some(({ id }) => !extensions.includes(id))) throw new V2Error(409, 'changed');
     const who = await target(tx, to), guests = await guestsOf(tx, projectId);
     const there = [...await membersOf(tx, workspaceId), ...guests];
     const [account] = who.email ? await tx.select({ id: user.id }).from(user).where(and(sql`lower(${user.email}) = ${who.email}`, user.emailVerified)).limit(1) : [{ id: who.userId! }];

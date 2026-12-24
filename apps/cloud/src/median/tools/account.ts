@@ -4,17 +4,34 @@ import type { Data } from '../../db/client';
 import { account as accounts, session } from '../../db/auth-schema';
 import { aeroBlocks, publishers } from '../../db/schema';
 import { createAuth } from '../../auth';
-import { billingState, extraAdjustments, extraPauses } from '../../billing/ledger';
+import { type BillingState, billingState, extraAdjustments, extraPauses } from '../../billing/ledger';
 import { creditUnit } from '../../aero/pricing';
-import { UNKNOWN, accountOf } from '../visitor';
+import { extraStorage } from '../../billing/storage';
+import { storageLimit } from '../../billing/workspace-plan';
+import { endingOf } from '../../lapse';
+import { usage } from '../../storage';
+import { UNKNOWN, accountOf, teamsOf } from '../visitor';
 
 /* The Powermove Account: who is signed in, their plan and credits, and their sign-ins. */
 
 export function accountTools(data: Data, env: CloudflareBindings) {
+  const extraUsage = async (workspaceId: string, state: BillingState) => ({
+    ...state.extra,
+    pausedFor: (await extraPauses(data.db, workspaceId)).map(p => ({ payment: p.payment, event: p.event, reason: p.reason, at: p.at.toISOString() })),
+    adjustments: (await extraAdjustments(data.db, workspaceId)).map(a => ({ payment: a.cause, credits: a.credits, at: a.at.toISOString() })),
+  });
+  const storage = async (workspaceId: string, userId: string) => {
+    const { used, held } = await usage(data.db, workspaceId), extra = await extraStorage(data.db, env, workspaceId, userId, used), gb = (bytes: number) => Math.round(bytes / 1e7) / 100;
+    return {
+      usedGb: gb(used), heldForDeletionGb: gb(held), planGb: gb(await storageLimit(data.db, workspaceId)),
+      extra: { limitGb: gb(extra.limit), storedGb: gb(extra.stored), balance: extra.balanceCents / 100, paidUntil: extra.paidUntil, disputed: extra.disputed, waitingPayment: extra.payment && { trouble: extra.payment.trouble, amount: extra.payment.cents / 100, url: extra.payment.url } },
+      footageLeaves: env.STORAGE_REMOVAL === '1' ? await endingOf(data.db, workspaceId) : null,
+    };
+  };
   return defineConfig({
     tools: {
       accountStatus: {
-        description: 'The signed-in customer’s Powermove Account: email, handle, how they sign in, how many devices are signed in, their plan (Free or Aerolite) and its status (active, past_due, canceled), whether it cancels at period end, the period end date, this period’s plan credits (included, used, remaining), extra usage (left; usable now; paused by a refunded or disputed payment, and which), whether Aero is paused on the account for review. Call it first for any account, plan, credits or billing question.',
+        description: 'The signed-in customer’s Powermove Account. Call it first for any account, plan, credits, storage or billing question. Email, handle, sign-ins; plan, status; plan credits; extra usage (left, and which payments paused it); aeroPausedForReview; storage: what they keep and may keep, prepaid storage past the plan, and footageLeaves, when footage nobody pays for leaves the cloud (edits stay). teams: the teams they are in, with the same for those they own; pass a team’s id to other tools as workspace.',
         risk: 'low',
         input: {},
         async execute(_input, context) {
@@ -37,13 +54,14 @@ export function accountTools(data: Data, env: CloudflareBindings) {
             periodStart: state.period?.start ?? null,
             periodEnd: state.period?.end ?? null,
             credits: state.credits,
-            extraUsage: {
-              ...state.extra,
-              pausedFor: (await extraPauses(data.db, found.workspaceId)).map(p => ({ payment: p.payment, event: p.event, reason: p.reason, at: p.at.toISOString() })),
-              adjustments: (await extraAdjustments(data.db, found.workspaceId)).map(a => ({ payment: a.cause, credits: a.credits, at: a.at.toISOString() })),
-            },
+            extraUsage: await extraUsage(found.workspaceId, state),
+            storage: await storage(found.workspaceId, found.id),
             aeroPausedForReview: Boolean(blocked),
             plansForSale: state.plans,
+            teams: await Promise.all((await teamsOf(data.db, found.id)).map(async (team) => {
+              const its = await billingState(data.db, team.id, creditUnit(env));
+              return { ...team, plan: its.plan?.name ?? 'Free', status: its.status, ...(team.role === 'owner' && { cancelAtPeriodEnd: its.cancelAtPeriodEnd, periodEnd: its.period?.end ?? null, credits: its.credits, extraUsage: await extraUsage(team.id, its), storage: await storage(team.id, found.id) }) };
+            })),
           };
         },
       },

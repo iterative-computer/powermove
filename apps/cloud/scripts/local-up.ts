@@ -1,23 +1,16 @@
 import { constants } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { Pool } from 'pg';
-import { drizzle } from 'drizzle-orm/node-postgres';
-import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { composeEnv, databaseUrl } from './lib/local-env';
+import { migrate } from './lib/migrate';
 
 const cloud = resolve(import.meta.dir, '..');
 
 const docker = Bun.spawn(['docker', 'compose', 'up', '-d', '--wait'], { cwd: cloud, env: composeEnv, stdout: 'inherit', stderr: 'inherit' });
 if (await docker.exited !== 0) throw new Error('docker compose up failed');
 
-const pool = new Pool({ connectionString: databaseUrl, max: 2 });
-try {
-  await migrate(drizzle(pool), { migrationsFolder: resolve(cloud, 'drizzle') });
-  console.log('Postgres migrations applied.');
-} finally {
-  await pool.end();
-}
+await migrate(databaseUrl);
+console.log('Postgres migrations applied.');
 
 try {
   await copyFile(resolve(cloud, '.dev.vars.example'), resolve(cloud, '.dev.vars'), constants.COPYFILE_EXCL);

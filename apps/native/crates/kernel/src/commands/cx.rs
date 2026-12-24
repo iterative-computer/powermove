@@ -20,9 +20,9 @@ use super::hierarchy::Hierarchy;
 use crate::error::CommandError;
 use crate::model::{self, LayerLoc, str_of};
 
-/// A fresh id with the old app's prefix and shape (`PM.uid`: the prefix and
-/// seven base-36 characters): `L` layers, `k` keyframes, `K` masks, `C`
-/// compositions, `fx` effects.
+/// A fresh id: a prefix (`L` layers, `k` keyframes, `K` masks, `C`
+/// compositions, `fx` effects) and twelve base-36 characters, so two people
+/// editing one project apart don't make the same one. Older files have seven.
 pub fn new_id(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -44,9 +44,9 @@ pub fn new_id(prefix: &str) -> String {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut out = String::with_capacity(prefix.len() + 7);
+    let mut out = String::with_capacity(prefix.len() + 12);
     out.push_str(prefix);
-    for _ in 0..7 {
+    for _ in 0..12 {
         out.push(DIGITS[(z % 36) as usize] as char);
         z /= 36;
     }
@@ -526,11 +526,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ids_have_the_old_shape_and_do_not_repeat() {
+    fn ids_are_twelve_characters_after_the_prefix_and_do_not_repeat() {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..10_000 {
             let id = new_id("k");
-            assert_eq!(id.len(), 8);
+            assert_eq!(id.len(), 13);
             assert!(id.starts_with('k'));
             assert!(seen.insert(id));
         }

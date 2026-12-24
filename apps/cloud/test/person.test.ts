@@ -16,7 +16,7 @@ const states = async (who: Someone) => PersonKeys.List.Res.parse((await who.call
 
 test('a signature is good once, for its action and subject, from an approved Mac of the same account', () => withData(async (data) => {
   const { someone } = await cloud(data), jude = await someone('jude', { plan: 'aerolite' }), other = await someone('other', { plan: 'aerolite' });
-  const film = await jude.project('film'), path = `/v2/projects/${film}/invites`, body = { to: 'alex@example.com' }, subject = { projectId: film, to: 'alex@example.com' };
+  const film = await jude.project('film'), path = `/v2/projects/${film}/invites`, body = { to: 'alex@example.com' }, subject = { projectId: film, to: 'alex@example.com', extensions: [] };
   const refused = async (headers: Record<string, string>, sent: unknown = body) => code(await jude.call('POST', path, sent, headers));
   // The sign-in alone, which is all an agent can hold.
   expect(await refused({})).toEqual([403, 'person_required', 'missing']);
@@ -101,7 +101,7 @@ test('recovering by mail waits, every approved Mac can refuse it, and removing t
     expect(new Date(body.usableAt).getTime() - Date.now()).toBeGreaterThan(2.9 * 86400000);
     return { key, fingerprint: body.fingerprint as string };
   };
-  const invite = async (key: Mac) => jude.call('POST', `/v2/projects/${film}/invites`, { to: 'a@example.com' }, await jude.proof('invite', { projectId: film, to: 'a@example.com' }, key));
+  const invite = async (key: Mac) => jude.call('POST', `/v2/projects/${film}/invites`, { to: 'a@example.com' }, await jude.proof('invite', { projectId: film, to: 'a@example.com', extensions: [] }, key));
   const thief = await recover('Thief');
   expect(outbox.at(-1)!.subject).toBe('A Mac is asking to approve things for you');
   expect(code(await invite(thief.key))).toEqual([403, 'person_required', 'unknown_key']);

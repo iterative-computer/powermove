@@ -46,7 +46,7 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
       id: session.id, name, email: `${name}@example.com`, own: own!.id, mac: { ...key, id: keyId } as Mac, call, proof, signed,
       invite: (at: { workspaceId: string; role: 'owner' | 'member' } | { projectId: string }, to: string) => 'workspaceId' in at
         ? signed('invite', { workspaceId: at.workspaceId, to, role: at.role }, 'POST', `/v2/workspaces/${at.workspaceId}/invites`, { to, role: at.role })
-        : signed('invite', { projectId: at.projectId, to }, 'POST', `/v2/projects/${at.projectId}/invites`, { to }),
+        : signed('invite', { projectId: at.projectId, to, extensions: [] }, 'POST', `/v2/projects/${at.projectId}/invites`, { to }),
       accept: (inviteId: string) => signed('accept_invite', { inviteId }, 'POST', `/v2/invites/${inviteId}/accept`),
       project: async (name: string, workspaceId = own!.id): Promise<string> => (await call('POST', '/v2/projects', { workspaceId, documentId: `doc-${name}`, name }))[1].id,
       /** A team of theirs, on a plan of its own. */

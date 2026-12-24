@@ -5716,6 +5716,7 @@ name = "pm-acceptance"
 version = "0.1.0"
 dependencies = [
  "pm-compat-runner",
+ "pm-ext-history",
  "pm-kernel",
  "pm-mcp",
  "pm-model",
@@ -5848,6 +5849,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-cloud-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "pm-ext-history",
+ "pm-model",
+ "pm-project-history",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "pm-color"
 version = "0.1.0"
 dependencies = [
@@ -5893,6 +5910,8 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-image-io",
  "objc2-web-kit",
+ "pm-agents",
+ "pm-cloud-client",
  "pm-compat-host",
  "pm-ext-history",
  "pm-kernel",
@@ -6150,6 +6169,7 @@ dependencies = [
  "pm-eval",
  "pm-expr",
  "pm-fx-defs",
+ "pm-kernel",
  "pm-model",
  "pm-perf",
  "pm-protocol",
@@ -6180,6 +6200,7 @@ dependencies = [
  "pm-agents",
  "pm-builtins",
  "pm-captions",
+ "pm-compat-runner",
  "pm-design",
  "pm-ext-history",
  "pm-fx-defs",
@@ -6303,6 +6324,7 @@ dependencies = [
  "pm-audio",
  "pm-builtins",
  "pm-captions",
+ "pm-cloud-client",
  "pm-color",
  "pm-compat-host",
  "pm-compat-runner",

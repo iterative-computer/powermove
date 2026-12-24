@@ -92,7 +92,7 @@ test('two projects move one extension’s line: neither overwrites the other', (
   expect((await refs(s.owner, s.film)).extensions[0]).toMatchObject({ commit: both.commit, by: { user: { id: s.member.id }, as: 'member' } });
   // One extension per id, and a line's commits say nothing about who made them.
   const twin = await lineOf(source('glow', 'x')), again = await commitOf(lock({ [extensionId(2)]: { id: 'glow', tree: twin.tree } }), [other.commit]);
-  expect((await pushed(s.owner, s.other, other.commit, again, { also: twin.objects, extensions: [{ id: extensionId(2), extensionId: 'glow', from: null, to: twin.commit }] })).body.error).toEqual({ code: 'extension_exists', extensionId: 'glow', existing: glow });
+  expect((await pushed(s.owner, s.other, other.commit, again, { also: twin.objects, extensions: [{ id: extensionId(2), extensionId: 'glow', from: null, to: twin.commit }] })).body.error).toEqual({ code: 'extension_exists', extensionId: 'glow', existing: glow, newest: { commit: both.commit, tree: both.tree } });
   const signed = await commitOf(source('rig', 'x')), rig = await commitOf(lock({ [extensionId(3)]: { id: 'rig', tree: signed.tree } }), [other.commit]);
   expect((await pushed(s.owner, s.other, other.commit, rig, { also: signed.objects, extensions: [{ id: extensionId(3), extensionId: 'rig', from: null, to: signed.commit }] })).body.error).toEqual({ code: 'bad_extension', extensions: [extensionId(3)] });
 }));
@@ -108,7 +108,7 @@ test('a push that names what isn’t there says what, and takes nothing', () => 
   // Kept on a drive: written down, and still nothing anyone can fetch.
   expect((await push({ driveMedia: [{ sha256: sha, size: 4 }] })).status).toBe(200);
   const links = (who: Who, media: string[]) => who.ask('POST', `/v2/projects/${s.film}/downloads`, { media }).then((r) => r.body.media);
-  expect(await links(s.guest, [sha, 'f'.repeat(64)])).toEqual([{ sha256: sha, state: 'drive', size: 4, by: expect.objectContaining({ as: 'owner' }) }, { sha256: 'f'.repeat(64), state: 'unknown' }]);
+  expect(await links(s.guest, [sha, 'f'.repeat(64)])).toEqual([{ sha256: sha, state: 'drive', kind: 'original', size: 4, by: expect.objectContaining({ as: 'owner' }) }, { sha256: 'f'.repeat(64), state: 'unknown' }]);
   // Sent after all, it is there for everyone in the project.
   await s.owner.ask('POST', `/v2/projects/${s.film}/media`, await mediaForm([clip]));
   const two = await commitOf({ 'assets/a.json': asset, b: '' }, [one.commit]);
@@ -194,7 +194,7 @@ test('one version read by itself is all it needs, and nothing of the versions ar
     const version = (await versionOf(data.db, s.film, made.commit))!;
     expect(version.objects.sort()).toEqual(shas(made, line).filter((sha) => sha !== line.commit));
     expect(version.extensions).toMatchObject([{ id: glow, extensionId: 'glow', tree: line.tree }]);
-    expect(version.media).toEqual([{ sha256, size, state: 'stored' }]);
+    expect(version.media).toEqual([{ sha256, size, state: 'stored', kind: 'original' }]);
   }
   // Only of the project it is a version of.
   expect(await versionOf(data.db, s.other, one.commit)).toBeNull();

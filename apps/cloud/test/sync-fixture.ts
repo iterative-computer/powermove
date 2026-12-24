@@ -1,5 +1,6 @@
 import { encodeCommit, encodeLoose, encodeTree, hashObject, sha256Hex, type GitObjectType, type TreeEntry } from '@powermove/registry/git';
 import { LINE_IDENTITY, PERSON_HEADER, type PersonAction, type PersonSubject } from '@powermove/registry/wire';
+import { eq } from 'drizzle-orm';
 import { createApp } from '../src/app';
 import type { Data } from '../src/db/client';
 import { personKeys, projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
@@ -67,7 +68,14 @@ export async function studio(data: Data) {
       const { body: { id: challenge, message } } = await ask('POST', '/v2/person/challenges', { action, subject });
       return ask(method, path, body, { [PERSON_HEADER]: `${made!.id}.${challenge}.${await key.sign(message)}` });
     };
-    return { id, name, headers, request, ask, signed, send: async (project: string, objects: Obj[]) => ask('POST', `/v2/projects/${project}/objects`, await objectForm(objects)) };
+    /** Pushes, with a yes to every extension the push says a team would newly read. */
+    const push = async (project: string, body: { extensions?: { id: string; from: string | null; to: string }[]; [key: string]: unknown }) => {
+      const path = `/v2/projects/${project}/push`, answer = await ask('POST', path, body), extensions = answer.body?.error?.code === 'person_required' && answer.body.error.extensions;
+      if (!extensions) return answer;
+      const [at] = await db.select({ workspaceId: projects.workspaceId }).from(projects).where(eq(projects.id, project));
+      return signed('share_extension', { workspaceId: at!.workspaceId, extensions }, 'POST', path, body);
+    };
+    return { id, name, headers, request, ask, signed, push, keyId: made!.id, send: async (project: string, objects: Obj[]) => ask('POST', `/v2/projects/${project}/objects`, await objectForm(objects)) };
   };
   const owner = await person('owner'), member = await person('member'), guest = await person('guest'), stranger = await person('stranger');
   const [workspace] = await db.insert(workspaces).values({ name: 'Studio' }).returning();
@@ -82,7 +90,7 @@ export async function studio(data: Data) {
 export async function pushed(who: Studio['owner'], project: string, from: string | null, made: Made, more: { extensions?: { id: string; extensionId: string; from: string | null; to: string }[]; also?: Obj[]; withhold?: boolean; driveMedia?: { sha256: string; size: number }[] } = {}) {
   const { also = [], ...rest } = more, sent = await who.send(project, [...made.objects, ...also]);
   if (sent.status !== 200 || sent.body.rejected.length) throw new Error(`not sent: ${JSON.stringify(sent)}`);
-  return who.ask('POST', `/v2/projects/${project}/push`, { from, to: made.commit, ...rest });
+  return who.push(project, { from, to: made.commit, ...rest });
 }
 /** An extension's folder. */
 export const source = (extensionId: string, code: string, dependsOn?: string[]): Files => ({ 'manifest.json': JSON.stringify({ id: extensionId, name: extensionId, version: '1.0.0', apiVersion: 4, ...(dependsOn && { dependsOn }) }), 'index.js': code });

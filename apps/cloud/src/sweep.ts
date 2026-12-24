@@ -18,7 +18,7 @@ export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> 
   await db.execute(sql`update uploads u set expires_at = now() - interval '1 second' where expires_at > now()
     and not exists (select 1 from workspace_members m where m.workspace_id = u.workspace_id and m.user_id = u.user_id) and not exists (select 1 from project_guests g where g.project_id = u.project_id and g.user_id = u.user_id)`);
   const over = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where expires_at < now() order by expires_at limit 200`));
-  for (const { id, key, multipart_id } of over) await dropUpload(db, bucket, { id, key, multipartId: multipart_id });
+  for (const { id, key, multipart_id } of over) await dropUpload(data, bucket, { id, key, multipartId: multipart_id });
 
   await batches(() => db.execute(sql`delete from project_objects where leased_until < now() and ctid = any(array(select ctid from project_objects where leased_until < now() limit ${BATCH})) returning 1`));
   // A guest reads nothing their project's workspace doesn't keep.
@@ -28,7 +28,9 @@ export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> 
     ), read as (delete from project_objects po using gone, projects p where p.id = po.project_id and p.workspace_id = gone.workspace_id and po.sha = gone.sha)
     select 1 from gone`));
   await db.execute(sql`delete from project_media where leased_until < now()`);
-  await db.execute(sql`delete from workspace_media where leased_until < now() or removed_at < now() - ${held}`);
+  // What a lapse took goes only when this run has just made sure that nobody paid for it (lapse.ts).
+  await db.execute(sql`delete from workspace_media w where (leased_until < now() or removed_at < now() - ${held})
+    and not exists (select 1 from storage_removals r where r.workspace_id = w.workspace_id and r.sha256 = w.sha256 and r.done_at is not null and (r.confirmed_at is null or r.confirmed_at < now() - interval '1 hour'))`);
   await sweepBlobs(data, bucket);
 }
 
@@ -59,7 +61,7 @@ async function purgeDeleted(data: Data, bucket: R2Bucket): Promise<void> {
     where (p.deleted_at < now() - ${held} or w.deleted_at < now() - ${held}) and p.suspended_at is null and w.suspended_at is null limit 50`));
   for (const { id, workspace_id } of gone) {
     const open = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where project_id = ${id}::uuid`));
-    for (const upload of open) await dropUpload(db, bucket, { id: upload.id, key: upload.key, multipartId: upload.multipart_id });
+    for (const upload of open) await dropUpload(data, bucket, { id: upload.id, key: upload.key, multipartId: upload.multipart_id });
     await data.tx(async (tx) => {
       await tx.execute(sql`select 1 from workspaces where id = ${workspace_id}::uuid for update`);
       await tx.execute(sql`delete from projects where id = ${id}::uuid and not exists (select 1 from uploads where project_id = ${id}::uuid)`);
@@ -68,7 +70,7 @@ async function purgeDeleted(data: Data, bucket: R2Bucket): Promise<void> {
     });
   }
   const empty = sql`(select id from workspaces w where w.deleted_at < now() - ${held} and w.suspended_at is null and not exists (select 1 from projects p where p.workspace_id = w.id))`;
-  for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'guest_content', 'workspace_members', 'workspace_invites', 'workspace_activity']) await db.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${empty}`);
+  for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'guest_content', 'libraries', 'workspace_members', 'workspace_invites', 'workspace_activity']) await db.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${empty}`);
   await db.execute(sql`update workspace_objects set dropped_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and dropped_at is null`);
   await db.execute(sql`update workspace_media set removed_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and removed_at is null`);
 }

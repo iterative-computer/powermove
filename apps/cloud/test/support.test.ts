@@ -1,11 +1,12 @@
-import { expect, setSystemTime, test } from 'bun:test';
-import { and, eq } from 'drizzle-orm';
+import { expect, setSystemTime, spyOn, test } from 'bun:test';
+import { and, eq, sql } from 'drizzle-orm';
 import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
 import { withData } from './db';
 import { seedSession } from './helpers';
-import { type Stack, buyPack, stack, subscribe } from './billing-helpers';
+import { type Stack, buyPack, checkout, invoiceOf, pay, selling, stack, subscribe, team } from './billing-helpers';
+import { on } from './storage-fixture';
 import { session as sessionTable, user, verification } from '../src/db/auth-schema';
-import { aeroBlocks, moderationLog } from '../src/db/schema';
+import { aeroBlocks, moderationLog, workspaces } from '../src/db/schema';
 
 /* Support (Median): Mallo's tools route, and signing people in to the help site (the app's ticket, or the browser). */
 
@@ -24,6 +25,7 @@ async function signature(key: string, body: string): Promise<string> {
 type Visitor = { externalId?: string; verified?: boolean };
 /** A tool call exactly as Median sends it: a signed POST. */
 async function call(s: Stack, tool: string, input: Record<string, unknown> = {}, visitor: Visitor = {}, extra: { toolCallId?: string; approvedBy?: string } = {}) {
+  await s.stripe.settled();
   const body = JSON.stringify({ tool, input, toolCallId: extra.toolCallId ?? crypto.randomUUID(), context: { conversationId: 'conv_test', visitor, ...(extra.approvedBy && { approvedBy: extra.approvedBy }) } });
   const r = await s.app.request('/v1/median', { method: 'POST', headers: { 'content-type': 'application/json', 'median-signature': await signature(s.env.MEDIAN_KEY!, body) }, body }, s.env);
   expect(r.status).toBe(200);
@@ -41,7 +43,7 @@ async function supported(data: Parameters<typeof stack>[0]) {
 
 const TOOLS = {
   accountStatus: 'low', signOutEverywhere: 'medium', billingHistory: 'low', billingPortalLink: 'medium', startCheckout: 'medium',
-  resumeSubscription: 'medium', cancelSubscription: 'high', refundInvoice: 'high', aeroUsage: 'low', grantCredits: 'high', adjustExtraUsage: 'high', resumeExtraUsage: 'high', unblockAero: 'high',
+  resumeSubscription: 'medium', cancelSubscription: 'high', refundInvoice: 'high', aeroUsage: 'low', grantCredits: 'high', adjustExtraUsage: 'high', resumeExtraUsage: 'high', unblockAero: 'high', keepFootageLonger: 'high',
   myExtensions: 'low', latestVersion: 'low',
 };
 
@@ -108,8 +110,8 @@ test('account tools refuse without a verified visitor and read only that visitor
   withData(async (data) => {
     const s = await supported(data);
     try {
-      for (const tool of ['accountStatus', 'billingHistory', 'aeroUsage', 'myExtensions', 'billingPortalLink', 'startCheckout', 'signOutEverywhere', 'cancelSubscription', 'grantCredits', 'adjustExtraUsage', 'resumeExtraUsage', 'unblockAero']) {
-        const input = tool === 'grantCredits' ? { credits: 10, reason: 'goodwill' } : tool === 'adjustExtraUsage' ? { credits: 10, reason: 'test' } : tool === 'resumeExtraUsage' ? { payments: 'all' } : tool === 'cancelSubscription' ? { reason: 'other' } : {};
+      for (const tool of ['accountStatus', 'billingHistory', 'aeroUsage', 'myExtensions', 'billingPortalLink', 'startCheckout', 'signOutEverywhere', 'cancelSubscription', 'grantCredits', 'adjustExtraUsage', 'keepFootageLonger', 'resumeExtraUsage', 'unblockAero']) {
+        const input = tool === 'keepFootageLonger' ? { days: 3 } : tool === 'grantCredits' ? { credits: 10, reason: 'goodwill' } : tool === 'adjustExtraUsage' ? { credits: 10, reason: 'test' } : tool === 'resumeExtraUsage' ? { payments: 'all' } : tool === 'cancelSubscription' ? { reason: 'other' } : {};
         expect((await call(s, tool, input)).result).toEqual({ known: false });
         // An id the page claimed but nobody signed is no one.
         expect((await call(s, tool, input, { externalId: s.user.id, verified: false })).result).toEqual({ known: false });
@@ -407,3 +409,77 @@ test('browser sign-in for the help site: the page only returns to our own route,
       expect(new URL(late.headers.get('location')!).pathname).toBe('/v1/support/sign-in');
     } finally { setSystemTime(); await s.stop(); }
   }));
+
+test("a team's paused extra usage is the team's to settle, by an owner, and its payments by who pays", async () => selling(async () => withData(async (data) => {
+  const s = await supported(data);
+  try {
+    const bo = await seedSession(data, s.env, 'bo@example.com'), cy = await seedSession(data, s.env, 'cy@example.com');
+    const studio = await team(data, [[s.user, 'owner'], [bo, 'owner'], [cy, 'member']]);
+    await subscribe(s);
+    await buyPack(s);
+    const { subscription } = await pay(s, await checkout(s, studio.as(s.user)));
+    const pack = (await (await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' }, studio.as(s.user))).json() as { url: string }).url.split('/').at(-1)!;
+    await s.stripe.pay(pack);
+    const payment = s.stripe.state.sessions.get(pack)!.payment_intent as string;
+    await s.stripe.refundPayment(pack, 100);
+
+    const seen = async (userId: string) => (await call(s, 'accountStatus', {}, as(s, userId))).result;
+    const mine = await seen(s.user.id);
+    expect(mine.extraUsage).toMatchObject({ paused: false, remaining: 1000 });
+    expect(mine.teams).toMatchObject([{ id: studio.id, name: 'Studio', role: 'owner', pays: true, plan: 'Aero', credits: { included: 2000 }, extraUsage: { paused: true, pausedFor: [{ payment }] } }]);
+    expect((await seen(bo.id)).teams).toMatchObject([{ pays: false, extraUsage: { paused: true } }]);
+    expect((await seen(cy.id)).teams).toEqual([{ id: studio.id, name: 'Studio', role: 'member', pays: false, plan: 'Aero', status: 'active' }]);
+
+    // The team's, named; the person's own is not touched.
+    const settle = { workspace: studio.id, credits: -1000, cause: payment, reason: 'refunded' };
+    expect((await call(s, 'adjustExtraUsage', settle, as(s, bo.id), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, extraUsage: { remaining: 0 } });
+    expect((await call(s, 'resumeExtraUsage', { workspace: studio.id, payments: 'all' }, as(s, bo.id), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, resumed: [payment] });
+    expect((await call(s, 'grantCredits', { workspace: studio.id, credits: 50, reason: 'goodwill' }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, extraUsage: { remaining: 50 } });
+    expect((await call(s, 'aeroUsage', { workspace: studio.id }, as(s))).result).toMatchObject({ plan: 'Aero', extraUsage: { remaining: 50, paused: false } });
+    expect(await seen(s.user.id)).toMatchObject({ plan: 'Aerolite', extraUsage: { remaining: 1000 }, teams: [{ extraUsage: { remaining: 50, paused: false } }] });
+
+    // Its payments are the payer's.
+    expect((await call(s, 'billingHistory', { workspace: studio.id }, as(s))).result.invoices).toMatchObject([{ id: invoiceOf(s, subscription), amountPaid: 19.99 }]);
+    expect((await call(s, 'cancelSubscription', { workspace: studio.id, reason: 'other' }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, cancelAtPeriodEnd: true });
+    expect(await seen(s.user.id)).toMatchObject({ cancelAtPeriodEnd: false, teams: [{ cancelAtPeriodEnd: true }] });
+    for (const [tool, input] of [['billingHistory', {}], ['cancelSubscription', { reason: 'other' }], ['resumeSubscription', {}], ['refundInvoice', { invoiceId: invoiceOf(s, subscription) }]] as const)
+      expect((await call(s, tool, { workspace: studio.id, ...input }, as(s, bo.id), { approvedBy: 'Jude' })).error!.message).toContain('Another owner pays');
+    // Nobody else's, whoever approves it: a member, a stranger's id, someone's own workspace.
+    const [theirs] = await data.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.personalOf, s.user.id));
+    for (const [workspace, who] of [[studio.id, cy.id], [crypto.randomUUID(), bo.id], [theirs!.id, bo.id]] as const)
+      for (const [tool, input] of [['adjustExtraUsage', { credits: 100, reason: 'x' }], ['resumeExtraUsage', { payments: 'all' }], ['grantCredits', { credits: 1, reason: 'goodwill' }], ['aeroUsage', {}], ['billingPortalLink', {}]] as const)
+        expect((await call(s, tool, { workspace, ...input }, as(s, who), { approvedBy: 'Jude' })).error!.message).toContain('not a team workspace they own');
+  } finally { await s.stop(); }
+})));
+
+test("a team's storage: what it holds and owes, the unused part of a payment back, and more days before footage leaves", on(async (t, data) => {
+  const { s, other } = t, error = spyOn(console, 'warn').mockImplementation(() => {});
+  s.env.MEDIAN_KEY = testKey(); s.env.MEDIAN_TOOLS_URL = 'https://cloud.trypowermove.com/v1/median'; (s.env as { STORAGE_REMOVAL?: string }).STORAGE_REMOVAL = '1';
+  const team = async (who = s.user.id) => (await call(s, 'accountStatus', {}, as(s, who))).result.teams[0].storage, approved = { approvedBy: 'Jude' };
+  const tool = async (name: string, input: object, who = s.user.id, more: object = approved) => (await call(s, name, { workspace: t.id, ...input }, as(s, who), more)).result;
+  try {
+    await t.limit(100);
+    expect((await t.upload(300)).status).toBe(200);
+    await data.db.execute(sql`delete from uploads`);
+    const file = await t.footage(300), [payment] = await t.payments();
+    expect(await team()).toMatchObject({ usedGb: 300, planGb: 250, extra: { limitGb: 100, storedGb: 50, balance: 5, waitingPayment: null }, footageLeaves: null });
+    // 50 GB for 20 days came to a dollar.
+    await t.pass(20);
+    expect((await tool('billingHistory', {})).invoices.map(({ id }: { id: string }) => id)).toContain(payment!.invoiceId);
+    expect((await call(s, 'refundInvoice', { workspace: t.id, invoiceId: payment!.invoiceId }, as(s, other.id), approved)).error!.message).toContain('Another owner pays');
+    const back = await tool('refundInvoice', { invoiceId: payment!.invoiceId });
+    expect([back.ok, Math.round(back.amount * 10)]).toEqual([true, 40]);
+    expect(await tool('refundInvoice', { invoiceId: payment!.invoiceId })).toMatchObject({ ok: false, reason: 'used_up' });
+    expect(await tool('keepFootageLonger', { days: 5 })).toEqual({ known: true, ok: false, reason: 'nothing_leaving' });
+    await t.pass(1);
+    const leaves = async () => Math.round((Date.parse((await team(other.id)).footageLeaves.at) - Date.now()) / 86_400_000);
+    expect(await team()).toMatchObject({ extra: { limitGb: 0, balance: 0 }, footageLeaves: { why: 'extra' } });
+    expect(await leaves()).toBe(7);
+    // Any owner may ask, once for each yes.
+    const toolCallId = crypto.randomUUID();
+    for (const status of ['updated', 'unchanged']) expect(await tool('keepFootageLonger', { days: 10 }, other.id, { ...approved, toolCallId })).toMatchObject({ ok: true, status });
+    expect(await leaves()).toBe(17);
+    await t.pass(8);
+    expect([await leaves(), await t.fate(file)]).toEqual([9, 'stored']);
+  } finally { error.mockRestore(); }
+}));

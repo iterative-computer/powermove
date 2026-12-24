@@ -8,10 +8,13 @@
 //! folder that was live and changed since it was staged (someone may have
 //! saved in it): only an untouched one is removed when a write is undone.
 //!
+//! Several folders can change as one ([`Group`]): all of them, or none.
+//!
 //! Every writer holds the profile's history lock
 //! ([`pm_ext_history::History::lock`]) from its first read of the folder to
 //! the end of the write: Store installs, updates and uninstalls, fork
-//! updates, Restore, publishing's manifest write and the recorder.
+//! updates, Restore, agents' publications and their Undo, publishing's
+//! manifest write and the recorder.
 use crate::StoreAuthority;
 use pm_ext_history::{Author, History, Lock, ObjectId};
 use serde_json::{Value, json};
@@ -38,32 +41,39 @@ pub enum Commit {
 }
 
 /// Who a version recorded after a write is by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Who {
     Store,
     Person,
     App,
+    /// An agent, by its name ("Claude").
+    Agent(String),
 }
 impl Who {
-    fn author(self) -> Author {
+    fn author(&self) -> Author {
         match self {
             Self::Store => Author::store(),
             Self::Person => Author::person(None),
             Self::App => Author::app(),
+            Self::Agent(name) => Author::agent(name),
         }
     }
-    fn name(self) -> &'static str {
+    fn json(&self) -> Value {
         match self {
-            Self::Store => "store",
-            Self::Person => "person",
-            Self::App => "app",
+            Self::Store => json!("store"),
+            Self::Person => json!("person"),
+            Self::App => json!("app"),
+            Self::Agent(name) => json!({"agent": name}),
         }
     }
-    fn from_name(name: &str) -> Self {
-        match name {
-            "store" => Self::Store,
-            "app" => Self::App,
-            _ => Self::Person,
+    fn read(value: &Value) -> Self {
+        match value.as_str() {
+            Some("store") => Self::Store,
+            Some("app") => Self::App,
+            _ => match value["agent"].as_str() {
+                Some(name) => Self::Agent(name.to_owned()),
+                None => Self::Person,
+            },
         }
     }
 }
@@ -146,15 +156,18 @@ fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
     std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::other("a path holds a NUL"))
 }
-/// `a` and `b` trade names in one step: nobody sees either name missing.
-pub(crate) fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
-    let (a, b) = (c_path(a)?, c_path(b)?);
+fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
     // SAFETY: both are NUL-terminated paths that outlive the call.
-    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+/// `a` and `b` trade names in one step: nobody sees either name missing.
+pub(crate) fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    rename_with(a, b, libc::RENAME_SWAP)
 }
 
 /// Where a test stops a write as a crash would: nothing after it runs, not
@@ -166,16 +179,16 @@ pub(crate) mod crash {
     pub fn at(step: Option<&'static str>) {
         AT.with(|at| *at.borrow_mut() = step);
     }
-    pub(super) fn here(step: &'static str) -> bool {
+    pub(super) fn here(step: &str) -> bool {
         AT.with(|at| *at.borrow() == Some(step))
     }
 }
 #[cfg(test)]
-fn killed(step: &'static str) -> bool {
+fn killed(step: &str) -> bool {
     crash::here(step)
 }
 #[cfg(not(test))]
-fn killed(_: &'static str) -> bool {
+fn killed(_: &str) -> bool {
     false
 }
 /// Stands for a process killed mid-write (tests only).
@@ -184,23 +197,46 @@ fn was_killed(error: &pm_runtime_v8::Error) -> bool {
     cfg!(test) && matches!(error, pm_runtime_v8::Error::Host(m) if m == KILLED)
 }
 
-/// One write to `<root>/<id>` in progress, journaled.
-pub struct Write<'a> {
-    history: &'a History,
-    journal: PathBuf,
+/// One folder of a change: where each of its versions is.
+struct Place {
     root: PathBuf,
     id: String,
     staged: Option<PathBuf>,
     displaced: PathBuf,
-    commit: Commit,
     new: Option<(u64, u64)>,
     old: Option<(u64, u64)>,
     /// [`pm_ext_history::stamp`] of the staged folder as filled: a new
     /// folder that still has it holds nobody's saves.
     stamp: Option<u64>,
-    phase: &'static str,
     after: Option<After>,
 }
+/// Fills an empty folder with an extension's new files.
+pub type Fill<'f> = &'f dyn Fn(&Path) -> std::io::Result<()>;
+/// One folder a [`Group`] changes.
+pub struct Folder<'f> {
+    pub id: String,
+    /// Its new files; `None` removes it.
+    pub fill: Option<Fill<'f>>,
+    /// Where the folder it replaces goes (`None`: the archive), on the same
+    /// volume and named by nothing yet.
+    pub displaced: Option<PathBuf>,
+    pub after: Option<After>,
+}
+/// Changes to several extension folders in progress as one, journaled: once
+/// it counts all of them are in place, and until then a failure or a crash
+/// puts every one back.
+pub struct Group<'a> {
+    history: &'a History,
+    journal: PathBuf,
+    folders: Vec<Place>,
+    /// A file or folder prepared for the change, and the name it takes when
+    /// the change counts. It goes when the change doesn't.
+    keep: Option<(PathBuf, PathBuf)>,
+    commit: Commit,
+    phase: &'static str,
+}
+/// One write to `<root>/<id>` in progress: a [`Group`] of one.
+pub struct Write<'a>(Group<'a>);
 /// A file-system failure while an extension's folder changes: the details
 /// go to the log, and the person reads what it means for them.
 pub fn unchanged(error: impl std::fmt::Display) -> pm_runtime_v8::Error {
@@ -224,74 +260,169 @@ pub enum Finished {
     HistoryPending,
 }
 
+/// The profile's history lock, with whatever a crash cut off settled first
+/// (but for writes only the kernel can decide), so the folders read under it
+/// are nobody's half-done write.
+pub fn hold(history: &History) -> pm_ext_history::Result<Lock> {
+    let held = history.lock()?;
+    let _ = recover(history, &held, None, None);
+    Ok(held)
+}
+
 /// A new folder for `<root>/<id>`, staged by `fill` in an empty folder of its
 /// own, journaled before anything live changes. `None` stages nothing: the
 /// folder is removed (uninstall, delete).
 pub fn stage<'a>(
     history: &'a History,
-    _held: &Lock,
+    held: &Lock,
     root: &Path,
     id: &str,
     commit: Commit,
-    fill: Option<&dyn Fn(&Path) -> std::io::Result<()>>,
+    fill: Option<Fill<'_>>,
     after: Option<After>,
 ) -> std::io::Result<Write<'a>> {
-    fs::create_dir_all(root)?;
-    let target = root.join(id);
-    let staged = match fill {
-        Some(fill) => {
-            let staged = unique(root, id, "stage");
+    let folder = Folder {
+        id: id.to_owned(),
+        fill,
+        displaced: None,
+        after,
+    };
+    Group::new(history, held, root, commit, vec![folder], None).map(Write)
+}
+/// A new extension folder in the Library, filled by `fill`. False when its
+/// name is taken: that folder stays as it is.
+pub fn add(profile: &Path, id: &str, fill: Fill<'_>) -> std::io::Result<bool> {
+    let other = |e: pm_ext_history::Error| std::io::Error::other(e.0);
+    let history = History::new(profile);
+    let held = hold(&history).map_err(other)?;
+    let root = profile.join("extensions");
+    if fs::symlink_metadata(root.join(id)).is_ok() {
+        return Ok(false);
+    }
+    stage(&history, &held, &root, id, Commit::Swap, Some(fill), None)?
+        .complete(&held, |_| Ok(()))
+        .map(|_| true)
+        .map_err(|e| std::io::Error::other(crate::store_install::said(e, FILES_UNCHANGED)))
+}
+impl Write<'_> {
+    /// [`Group::complete`] for the one folder: `commit` is handed the folder
+    /// that was replaced (`None` for a first install).
+    pub fn complete(
+        self,
+        held: &Lock,
+        commit: impl FnOnce(Option<&Path>) -> pm_runtime_v8::Result<()>,
+    ) -> pm_runtime_v8::Result<Finished> {
+        self.0.complete(held, |replaced| commit(replaced[0]))
+    }
+}
+
+impl<'a> Group<'a> {
+    /// Stages every folder of the change under `root` and journals it before
+    /// anything live changes. The swaps themselves make it count. `keep`
+    /// belongs to the change from here on, whatever becomes of it.
+    pub fn stage(
+        history: &'a History,
+        held: &Lock,
+        root: &Path,
+        folders: Vec<Folder<'_>>,
+        keep: Option<(PathBuf, PathBuf)>,
+    ) -> std::io::Result<Self> {
+        Self::new(history, held, root, Commit::Swap, folders, keep)
+    }
+    fn new(
+        history: &'a History,
+        _held: &Lock,
+        root: &Path,
+        commit: Commit,
+        folders: Vec<Folder<'_>>,
+        keep: Option<(PathBuf, PathBuf)>,
+    ) -> std::io::Result<Self> {
+        let journal = history.root().join(JOURNAL);
+        let first = folders.first().map_or("none", |f| f.id.as_str());
+        let mut group = Self {
+            history,
+            journal: unique(&journal, first, "write").with_extension("json"),
+            folders: vec![],
+            keep,
+            commit,
+            phase: "staged",
+        };
+        let staged = (|| {
+            fs::create_dir_all(root)?;
+            for folder in folders {
+                group.add(root, folder)?;
+            }
+            fs::create_dir_all(&journal)?;
+            group.save()
+        })();
+        if let Err(error) = staged {
+            for staged in group.folders.iter().filter_map(|f| f.staged.as_ref()) {
+                let _ = fs::remove_dir_all(staged);
+            }
+            let _ = group.discard();
+            return Err(error);
+        }
+        Ok(group)
+    }
+    fn add(&mut self, root: &Path, folder: Folder<'_>) -> std::io::Result<()> {
+        let Folder {
+            id,
+            fill,
+            displaced,
+            after,
+        } = folder;
+        if self.folders.iter().any(|f| f.id == id) {
+            return Err(std::io::Error::other(format!("{id} is changed twice")));
+        }
+        let mut place = Place {
+            staged: None,
+            displaced: match displaced {
+                Some(displaced) => displaced,
+                None => archive_place(root, &id)?,
+            },
+            new: None,
+            old: identity(&root.join(&id)),
+            stamp: None,
+            root: root.to_owned(),
+            id,
+            after,
+        };
+        if let Some(fill) = fill {
+            let staged = unique(root, &place.id, "stage");
             fs::create_dir(&staged)?;
             if let Err(error) = fill(&staged) {
                 let _ = fs::remove_dir_all(&staged);
                 return Err(error);
             }
-            Some(staged)
+            place.new = identity(&staged);
+            place.stamp = Some(pm_ext_history::stamp(&staged));
+            place.staged = Some(staged);
         }
-        None => None,
-    };
-    let journal = history.root().join(JOURNAL);
-    fs::create_dir_all(&journal)?;
-    let write = Write {
-        history,
-        journal: unique(&journal, id, "write").with_extension("json"),
-        new: staged.as_deref().and_then(identity),
-        stamp: staged.as_deref().map(pm_ext_history::stamp),
-        old: identity(&target),
-        root: root.to_owned(),
-        id: id.to_owned(),
-        staged,
-        displaced: archive_place(root, id)?,
-        commit,
-        phase: "staged",
-        after,
-    };
-    if let Err(error) = write.save() {
-        if let Some(staged) = &write.staged {
-            let _ = fs::remove_dir_all(staged);
-        }
-        return Err(error);
+        self.folders.push(place);
+        Ok(())
     }
-    Ok(write)
-}
-
-impl Write<'_> {
-    fn target(&self) -> PathBuf {
-        self.root.join(&self.id)
-    }
+    /// The journal. A write of one folder keeps the shape every app version
+    /// reads (its fields at the top); an older app leaves a group alone.
     fn save(&self) -> std::io::Result<()> {
-        let ids = |v: &Option<(u64, u64)>| v.map(|(d, i)| json!([d, i]));
-        let record = json!({
-            "id": self.id, "root": self.root, "staged": self.staged,
-            "displaced": self.displaced, "new": ids(&self.new), "old": ids(&self.old),
-            "stamp": self.stamp,
+        let mut record = json!({
             "phase": self.phase, "commit": match &self.commit {
                 Commit::Swap => json!("swap"),
                 Commit::Release(release) => json!({"release": release}),
                 Commit::Removed => json!("removed"),
             },
-            "after": self.after.as_ref().map(after_json),
         });
+        match (self.folders.as_slice(), &self.keep) {
+            ([one], None) => {
+                let Value::Object(fields) = one.json() else {
+                    unreachable!("a folder is an object")
+                };
+                record.as_object_mut().expect("an object").extend(fields);
+            }
+            (folders, keep) => {
+                record["folders"] = folders.iter().map(Place::json).collect();
+                record["keep"] = json!(keep);
+            }
+        }
         let temporary = self.journal.with_extension("writing");
         fs::write(&temporary, format!("{record:#}\n"))?;
         fs::File::open(&temporary)?.sync_all()?;
@@ -299,52 +430,72 @@ impl Write<'_> {
         sync_dir(self.journal.parent().unwrap_or(&self.journal));
         Ok(())
     }
-    /// Puts the staged folder in place of the live one in one step (or the
+    /// A journal read back; `None` when it isn't one.
+    fn read(history: &'a History, journal: &Path) -> Option<Self> {
+        let record: Value = serde_json::from_slice(&fs::read(journal).ok()?).ok()?;
+        let folders = match record["folders"].as_array() {
+            Some(folders) => folders.iter().map(Place::read).collect::<Option<_>>()?,
+            None => vec![Place::read(&record)?],
+        };
+        let commit = &record["commit"];
+        Some(Self {
+            history,
+            journal: journal.to_owned(),
+            folders,
+            keep: match &record["keep"] {
+                Value::Null => None,
+                keep => Some((keep[0].as_str()?.into(), keep[1].as_str()?.into())),
+            },
+            commit: if commit == "swap" {
+                Commit::Swap
+            } else if let Some(release) = commit["release"].as_str() {
+                Commit::Release(release.to_owned())
+            } else {
+                Commit::Removed
+            },
+            phase: ["staged", "swapped", "committed", "undone"]
+                .into_iter()
+                .find(|phase| record["phase"] == *phase)?,
+        })
+    }
+    /// Puts each staged folder in place of the live one in one step (or the
     /// live one in the archive, for a removal). The folder it replaces goes
     /// to the archive with every file it had.
     fn swap(&mut self) -> pm_runtime_v8::Result<()> {
-        self.swap_inner().map_err(unchanged)?;
+        for (n, folder) in self.folders.iter().enumerate() {
+            folder.swap().map_err(unchanged)?;
+            if killed(&format!("swap {}", n + 1)) {
+                return Err(pm_runtime_v8::Error::Host(KILLED.into()));
+            }
+        }
+        self.phase = "swapped";
+        self.save().map_err(unchanged)?;
         if killed("swapped") {
             return Err(pm_runtime_v8::Error::Host(KILLED.into()));
         }
         Ok(())
     }
-    fn swap_inner(&mut self) -> std::io::Result<()> {
-        let target = self.target();
-        if self.old.is_some()
-            && let Some(archive) = self.displaced.parent()
-        {
-            fs::create_dir_all(archive)?;
-        }
-        match (&self.staged, self.old) {
-            (Some(staged), Some(_)) => {
-                exchange(staged, &target)?;
-                if killed("exchanged") {
-                    return Err(std::io::Error::other(KILLED));
-                }
-                fs::rename(staged, &self.displaced)?;
-            }
-            (Some(staged), None) => fs::rename(staged, &target)?,
-            (None, Some(_)) => fs::rename(&target, &self.displaced)?,
-            (None, None) => {}
-        }
-        sync_dir(&self.root);
-        self.phase = "swapped";
-        self.save()
-    }
     /// Swaps, then makes the change count with `commit` (one kernel write, or
     /// nothing for [`Commit::Swap`]), then finishes. `commit` is handed the
-    /// folder that was replaced (`None` for a first install), so it can also
-    /// refuse when that folder changed since it was read. A failure before
-    /// the change counts undoes the swap, so a retry starts from the folder
-    /// as it was; once it counts, the write is finished whatever follows.
+    /// folder each one replaced, in order (`None` where there was none), so
+    /// it can also refuse when one changed since it was read. A failure
+    /// before the change counts undoes every swap, so a retry starts from the
+    /// folders as they were; once it counts, the change is finished whatever
+    /// follows.
     pub fn complete(
         mut self,
         held: &Lock,
-        commit: impl FnOnce(Option<&Path>) -> pm_runtime_v8::Result<()>,
+        commit: impl FnOnce(&[Option<&Path>]) -> pm_runtime_v8::Result<()>,
     ) -> pm_runtime_v8::Result<Finished> {
-        let replaced = self.old.map(|_| self.displaced.clone());
-        if let Err(error) = self.swap().and_then(|()| commit(replaced.as_deref())) {
+        let swapped = self.swap().and_then(|()| {
+            let replaced: Vec<_> = self
+                .folders
+                .iter()
+                .map(|f| f.old.map(|_| f.displaced.as_path()))
+                .collect();
+            commit(&replaced)
+        });
+        if let Err(error) = swapped {
             if !was_killed(&error) {
                 self.undo();
             }
@@ -366,39 +517,242 @@ impl Write<'_> {
         }
         Ok(())
     }
-    /// Records the history the write ends with, then drops the journal.
-    /// The write counts whatever happens here: when its history can't be
-    /// written, the journal stays so the next launch finishes it.
-    fn finish(self, held: &Lock) -> Finished {
-        let recorded = self.after.as_ref().is_none_or(|after| {
-            !killed("history")
-                && pm_ext_history::quietly(|| {
-                    finish_after(self.history, held, &self.root, &self.id, after)
-                })
-                .is_some_and(|done| done.is_ok())
-        });
-        if !recorded {
+    /// Gives what was kept for the change its name and records the history
+    /// each folder ends with, then drops the journal. The change counts
+    /// whatever happens here: when a step can't be done, the journal stays so
+    /// the next launch finishes it.
+    fn finish(&self, held: &Lock) -> Finished {
+        let mut done = self.land().is_ok();
+        for folder in &self.folders {
+            done &= !killed("history") && folder.record(self.history, held);
+        }
+        if !done {
             return Finished::HistoryPending;
         }
         let _ = fs::remove_file(&self.journal);
         Finished::Recorded
     }
-    /// Undoes the write: the live folder is the one from before again, and
-    /// the staged one goes. A crash during the undo is undone on launch.
-    fn undo(self) {
-        if roll_back(
-            &self.root,
-            &self.id,
-            &self.staged,
-            &self.displaced,
-            self.new,
-            self.old,
-            self.stamp,
-        )
-        .is_ok()
-        {
+    fn land(&self) -> std::io::Result<()> {
+        let Some((from, to)) = &self.keep else {
+            return Ok(());
+        };
+        // Named already (a change finished on launch).
+        if fs::symlink_metadata(from).is_err() {
+            return Ok(());
+        }
+        if to.is_dir() {
+            fs::remove_dir_all(to)?;
+        }
+        fs::rename(from, to)?;
+        sync_dir(to.parent().unwrap_or(to));
+        Ok(())
+    }
+    /// What was kept for a change that doesn't count goes.
+    fn discard(&self) -> std::io::Result<()> {
+        match &self.keep {
+            Some((from, _)) if from.is_dir() => fs::remove_dir_all(from),
+            Some((from, _)) if fs::symlink_metadata(from).is_ok() => fs::remove_file(from),
+            _ => Ok(()),
+        }
+    }
+    /// Undoes the change: every live folder is the one from before again, and
+    /// the staged ones go. A crash during the undo is undone on launch.
+    fn undo(mut self) {
+        self.phase = "undone";
+        let _ = self.save();
+        if self.roll_back().is_ok() {
             let _ = fs::remove_file(&self.journal);
         }
+    }
+    /// Every folder back as it was. One that can't be doesn't keep the
+    /// others from it; what was kept may hold a folder from before, so it
+    /// goes only when they all are.
+    fn roll_back(&self) -> std::io::Result<()> {
+        let mut result = Ok(());
+        for folder in self.folders.iter().rev() {
+            if let Err(error) = folder.roll_back() {
+                result = Err(error);
+            }
+        }
+        result.and_then(|()| self.discard())
+    }
+    /// Whether the change counts. `None`: only the kernel can say, and it
+    /// isn't here.
+    fn counted(&self, kernel: Option<&dyn StoreAuthority>) -> Option<bool> {
+        match self.phase {
+            "committed" => return Some(true),
+            "undone" => return Some(false),
+            _ => {}
+        }
+        if self.commit == Commit::Swap {
+            return Some(self.folders.iter().all(Place::in_place));
+        }
+        let kernel = kernel?;
+        if self.phase == "staged" {
+            return Some(false);
+        }
+        let active = kernel
+            .state()
+            .extensions
+            .get(&self.folders.first()?.id)
+            .and_then(|entry| entry.source.get(crate::store_kernel::SLOT))
+            .map(|slot| pm_model::json::to_canonical_string(slot))
+            .and_then(|slot| serde_json::from_str::<Value>(&slot).ok())
+            .map(|slot| slot["active"].clone())
+            .unwrap_or(Value::Null);
+        Some(match &self.commit {
+            Commit::Release(release) => active["release_id"] == release.as_str(),
+            _ => active.is_null(),
+        })
+    }
+}
+
+impl Place {
+    fn target(&self) -> PathBuf {
+        self.root.join(&self.id)
+    }
+    fn json(&self) -> Value {
+        let ids = |v: &Option<(u64, u64)>| v.map(|(d, i)| json!([d, i]));
+        json!({
+            "id": self.id, "root": self.root, "staged": self.staged,
+            "displaced": self.displaced, "new": ids(&self.new), "old": ids(&self.old),
+            "stamp": self.stamp, "after": self.after.as_ref().map(after_json),
+        })
+    }
+    fn read(record: &Value) -> Option<Self> {
+        let ids = |v: &Value| Some((v[0].as_u64()?, v[1].as_u64()?));
+        let id = record["id"]
+            .as_str()
+            .filter(|id| crate::manifest::extension_id(id))?;
+        Some(Self {
+            id: id.to_owned(),
+            root: record["root"].as_str()?.into(),
+            staged: record["staged"].as_str().map(PathBuf::from),
+            displaced: record["displaced"].as_str()?.into(),
+            new: ids(&record["new"]),
+            old: ids(&record["old"]),
+            stamp: record["stamp"].as_u64(),
+            after: after_from(&record["after"]),
+        })
+    }
+    fn swap(&self) -> std::io::Result<()> {
+        let target = self.target();
+        if self.old.is_some()
+            && let Some(parent) = self.displaced.parent()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        match (&self.staged, self.old) {
+            (Some(staged), Some(_)) => {
+                exchange(staged, &target)?;
+                if killed("exchanged") {
+                    return Err(std::io::Error::other(KILLED));
+                }
+                fs::rename(staged, &self.displaced)?;
+            }
+            // Never over a folder that arrived since.
+            (Some(staged), None) => rename_with(staged, &target, libc::RENAME_EXCL)?,
+            (None, Some(_)) => fs::rename(&target, &self.displaced)?,
+            (None, None) => {}
+        }
+        sync_dir(&self.root);
+        Ok(())
+    }
+    /// Whether the folder is what the change makes of it.
+    fn in_place(&self) -> bool {
+        let now = identity(&self.target());
+        match self.new {
+            Some(_) => now == self.new,
+            None => self.old.is_none() || now != self.old,
+        }
+    }
+    /// The history the folder ends with; false when it couldn't be written.
+    fn record(&self, history: &History, held: &Lock) -> bool {
+        self.after.as_ref().is_none_or(|after| {
+            pm_ext_history::quietly(|| finish_after(history, held, &self.root, &self.id, after))
+                .is_some_and(|done| done.is_ok())
+        })
+    }
+    /// Puts the folder from before back at `<root>/<id>`, wherever the write
+    /// stopped. The new folder is removed only while it is as it was staged;
+    /// one that changed (it was live, and someone saved in it) goes to the
+    /// archive. When the folder from before is nowhere, nothing moves: both
+    /// states stay as they are, and the write is left for recovery.
+    fn roll_back(&self) -> std::io::Result<()> {
+        let (target, new, old) = (self.target(), self.new, self.old);
+        let places = [self.staged.as_deref(), Some(&*self.displaced)];
+        if new.is_some() && identity(&target) == new {
+            // Where the old folder is now: beside it (swapped, not yet moved
+            // on), displaced, or nowhere (a first install).
+            let old_at = places
+                .into_iter()
+                .flatten()
+                .find(|p| old.is_some() && identity(p) == old);
+            match old_at {
+                Some(old_at) => exchange(old_at, &target)?,
+                None if old.is_some() => {
+                    return Err(std::io::Error::other(format!(
+                        "the folder {} replaced is missing; both are kept for recovery",
+                        self.id
+                    )));
+                }
+                None => self.set_aside(&target)?,
+            }
+        } else if old.is_some() && identity(&target).is_none() && identity(&self.displaced) == old {
+            fs::rename(&self.displaced, &target)?;
+        }
+        // The new folder, wherever it ended up, goes (or to the archive).
+        for path in places.into_iter().flatten() {
+            if new.is_some() && identity(path) == new {
+                self.set_aside(path)?;
+            }
+        }
+        sync_dir(&self.root);
+        Ok(())
+    }
+    /// The new folder leaving: removed while it is exactly as staged,
+    /// otherwise kept in the archive (where it may already be).
+    fn set_aside(&self, folder: &Path) -> std::io::Result<()> {
+        if self
+            .stamp
+            .is_some_and(|stamp| pm_ext_history::stamp(folder) == stamp)
+        {
+            return fs::remove_dir_all(folder);
+        }
+        let archive = self.root.join(".archive");
+        if folder.parent() == Some(archive.as_path()) {
+            return Ok(());
+        }
+        fs::create_dir_all(&archive)?;
+        fs::rename(folder, archive_place(&self.root, &self.id)?)
+    }
+    /// Takes a write that counted the rest of the way: the new folder in
+    /// place, the old one displaced.
+    fn roll_forward(&self) -> std::io::Result<()> {
+        let target = self.target();
+        match (&self.staged, self.new) {
+            (Some(staged), new @ Some(_))
+                if identity(&target) != new && identity(staged) == new =>
+            {
+                if identity(&target).is_some() {
+                    exchange(staged, &target)?;
+                } else {
+                    fs::rename(staged, &target)?;
+                }
+            }
+            (None, None) if self.old.is_some() && identity(&target) == self.old => {
+                fs::rename(&target, &self.displaced)?;
+            }
+            _ => {}
+        }
+        if let Some(staged) = &self.staged
+            && self.old.is_some()
+            && identity(staged) == self.old
+        {
+            fs::rename(staged, &self.displaced)?;
+        }
+        sync_dir(&self.root);
+        Ok(())
     }
 }
 
@@ -411,12 +765,12 @@ fn after_json(after: &After) -> Value {
         "builtin": after.builtin.as_ref().map(id),
         "version": after.version.as_ref().map(|v| match v {
             Version::Folder { who, message, always } =>
-                json!({"folder": {"who": who.name(), "message": message, "always": always}}),
+                json!({"folder": {"who": who.json(), "message": message, "always": always}}),
             Version::Release { commit, tree, parents, from, who, message } => json!({"release": {
                 "commit": id(commit), "tree": id(tree),
                 "parents": parents.iter().map(id).collect::<Vec<_>>(),
                 "from": from.as_ref().map(id),
-                "who": who.name(), "message": message}}),
+                "who": who.json(), "message": message}}),
         }),
     })
 }
@@ -432,7 +786,7 @@ fn after_from(value: &Value) -> Option<After> {
         builtin: id(&value["builtin"]),
         version: if let Some(f) = version.get("folder") {
             Some(Version::Folder {
-                who: Who::from_name(f["who"].as_str()?),
+                who: Who::read(&f["who"]),
                 message: f["message"].as_str()?.to_owned(),
                 always: f["always"] == true,
             })
@@ -446,7 +800,7 @@ fn after_from(value: &Value) -> Option<After> {
                     .map(id)
                     .collect::<Option<_>>()?,
                 from: id(&r["from"]),
-                who: Who::from_name(r["who"].as_str()?),
+                who: Who::read(&r["who"]),
                 message: r["message"].as_str()?.to_owned(),
             })
         } else {
@@ -514,142 +868,11 @@ fn finish_after(
     }
 }
 
-/// Puts the folder from before back at `<root>/<id>`, wherever the write
-/// stopped. The new folder is removed only while it is as it was staged;
-/// one that changed (it was live, and someone saved in it) goes to the
-/// archive. When the folder from before is nowhere, nothing moves: both
-/// states stay as they are, and the write is left for recovery.
-fn roll_back(
-    root: &Path,
-    id: &str,
-    staged: &Option<PathBuf>,
-    displaced: &Path,
-    new: Option<(u64, u64)>,
-    old: Option<(u64, u64)>,
-    stamp: Option<u64>,
-) -> std::io::Result<()> {
-    let target = root.join(id);
-    let at = |path: &Path| identity(path);
-    if new.is_some() && at(&target) == new {
-        // Where the old folder is now: beside it (swapped, not yet moved
-        // to the archive), in the archive, or nowhere (a first install).
-        let old_at = [staged.as_deref(), Some(displaced)]
-            .into_iter()
-            .flatten()
-            .find(|p| old.is_some() && at(p) == old);
-        match old_at {
-            Some(old_at) => exchange(old_at, &target)?,
-            None if old.is_some() => {
-                return Err(std::io::Error::other(format!(
-                    "the folder {id} replaced is missing; both are kept for recovery"
-                )));
-            }
-            None => set_aside(root, id, &target, stamp)?,
-        }
-    } else if old.is_some() && at(&target).is_none() && at(displaced) == old {
-        fs::rename(displaced, &target)?;
-    }
-    // The new folder, wherever it ended up, goes (or to the archive).
-    for path in [staged.as_deref(), Some(displaced)].into_iter().flatten() {
-        if new.is_some() && at(path) == new {
-            set_aside(root, id, path, stamp)?;
-        }
-    }
-    sync_dir(root);
-    Ok(())
-}
-/// A new folder that is leaving: removed while it is exactly as staged,
-/// otherwise kept in the archive (where it may already be).
-fn set_aside(root: &Path, id: &str, folder: &Path, stamp: Option<u64>) -> std::io::Result<()> {
-    if stamp.is_some_and(|stamp| pm_ext_history::stamp(folder) == stamp) {
-        return fs::remove_dir_all(folder);
-    }
-    let archive = root.join(".archive");
-    if folder.parent() == Some(archive.as_path()) {
-        return Ok(());
-    }
-    fs::create_dir_all(&archive)?;
-    fs::rename(folder, archive_place(root, id)?)
-}
-/// Takes a write that counted the rest of the way: the new folder in place,
-/// the old one in the archive.
-fn roll_forward(
-    root: &Path,
-    id: &str,
-    staged: &Option<PathBuf>,
-    displaced: &Path,
-    new: Option<(u64, u64)>,
-    old: Option<(u64, u64)>,
-) -> std::io::Result<()> {
-    let target = root.join(id);
-    let at = |path: &Path| identity(path);
-    match (staged, new) {
-        (Some(staged), Some(_)) if at(&target) != new && at(staged) == new => {
-            if at(&target).is_some() {
-                exchange(staged, &target)?;
-            } else {
-                fs::rename(staged, &target)?;
-            }
-        }
-        (None, None) if old.is_some() && at(&target) == old => fs::rename(&target, displaced)?,
-        _ => {}
-    }
-    if let Some(staged) = staged
-        && old.is_some()
-        && at(staged) == old
-    {
-        fs::rename(staged, displaced)?;
-    }
-    sync_dir(root);
-    Ok(())
-}
-
-/// Whether the change a journal describes counts.
-fn counted(
-    record: &Value,
-    kernel: Option<&dyn StoreAuthority>,
-    new: Option<(u64, u64)>,
-) -> Option<bool> {
-    let root = PathBuf::from(record["root"].as_str()?);
-    let id = record["id"].as_str()?;
-    let target = root.join(id);
-    let commit = &record["commit"];
-    if record["phase"] == "committed" {
-        return Some(true);
-    }
-    if commit == "swap" {
-        let old = (|| Some((record["old"][0].as_u64()?, record["old"][1].as_u64()?)))();
-        return Some(if new.is_some() {
-            identity(&target) == new
-        } else {
-            old.is_some() && identity(&target) != old
-        });
-    }
-    // Only the kernel can say; without it, leave the journal for later.
-    let kernel = kernel?;
-    let active = kernel
-        .state()
-        .extensions
-        .get(id)
-        .and_then(|entry| entry.source.get(crate::store_kernel::SLOT))
-        .map(|slot| pm_model::json::to_canonical_string(slot))
-        .and_then(|slot| serde_json::from_str::<Value>(&slot).ok())
-        .map(|slot| slot["active"].clone())
-        .unwrap_or(Value::Null);
-    if record["phase"] == "staged" {
-        return Some(false);
-    }
-    Some(match commit.get("release").and_then(Value::as_str) {
-        Some(release) => active["release_id"] == release,
-        None => active.is_null(),
-    })
-}
-
-/// Finishes or undoes every write a crash interrupted (for `id` only, when
-/// given). Writes the kernel decides are left while no kernel is given.
-/// Returns the extensions whose writes couldn't be settled (a folder went
-/// missing, or their history couldn't be written): their journals stay, to
-/// try again. Hold the lock.
+/// Finishes or undoes every change a crash interrupted (those touching `id`
+/// only, when given). Writes the kernel decides are left while no kernel is
+/// given. Returns the extensions whose changes couldn't be settled (a folder
+/// went missing, or their history couldn't be written): their journals stay,
+/// to try again. Hold the lock.
 pub fn recover(
     history: &History,
     held: &Lock,
@@ -657,8 +880,7 @@ pub fn recover(
     only: Option<&str>,
 ) -> Vec<String> {
     let mut unsettled = Vec::new();
-    let journal = history.root().join(JOURNAL);
-    let Ok(entries) = fs::read_dir(&journal) else {
+    let Ok(entries) = fs::read_dir(history.root().join(JOURNAL)) else {
         return unsettled;
     };
     for entry in entries.flatten() {
@@ -667,47 +889,98 @@ pub fn recover(
             let _ = fs::remove_file(&path);
             continue;
         }
-        let Some(record) = fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        else {
+        let Some(group) = Group::read(history, &path) else {
             continue;
         };
-        let Some(id) = record["id"]
-            .as_str()
-            .filter(|id| crate::manifest::extension_id(id))
-        else {
-            continue;
-        };
-        if only.is_some_and(|only| only != id) {
+        if only.is_some_and(|only| group.folders.iter().all(|f| f.id != only)) {
             continue;
         }
-        let ids = |v: &Value| Some((v[0].as_u64()?, v[1].as_u64()?));
-        let (new, old) = (ids(&record["new"]), ids(&record["old"]));
-        let (Some(root), Some(displaced)) = (
-            record["root"].as_str().map(PathBuf::from),
-            record["displaced"].as_str().map(PathBuf::from),
-        ) else {
-            continue;
-        };
-        let staged = record["staged"].as_str().map(PathBuf::from);
-        let stamp = record["stamp"].as_u64();
-        let settled = match counted(&record, kernel, new) {
-            Some(true) => roll_forward(&root, id, &staged, &displaced, new, old).and_then(|()| {
-                let Some(after) = after_from(&record["after"]) else {
-                    return Ok(());
-                };
-                pm_ext_history::quietly(|| finish_after(history, held, &root, id, &after))
-                    .ok_or_else(|| std::io::Error::other("history"))?
-                    .map_err(|e| std::io::Error::other(e.0))
-            }),
-            Some(false) => roll_back(&root, id, &staged, &displaced, new, old, stamp),
+        let settled = match group.counted(kernel) {
+            Some(true) => {
+                group
+                    .folders
+                    .iter()
+                    .try_for_each(Place::roll_forward)
+                    .is_ok()
+                    && group.finish(held) == Finished::Recorded
+            }
+            Some(false) => {
+                let undone = group.roll_back().is_ok();
+                if undone {
+                    let _ = fs::remove_file(&path);
+                }
+                undone
+            }
             None => continue,
         };
-        match settled {
-            Ok(()) => drop(fs::remove_file(&path)),
-            Err(_) => unsettled.push(id.to_owned()),
+        if !settled {
+            unsettled.extend(group.folders.into_iter().map(|f| f.id));
         }
     }
     unsettled
+}
+
+/// An agent's publication, or its Undo, as one group under `root`.
+pub fn publish(
+    history: &History,
+    held: &Lock,
+    root: &Path,
+    change: pm_mcp::extensions::Change<'_>,
+) -> pm_mcp::Result<()> {
+    let who = match change.agent {
+        Some(agent) => Who::Agent(agent.to_owned()),
+        None => Who::Person,
+    };
+    let fills: Vec<_> = change
+        .folders
+        .iter()
+        .map(|folder| {
+            folder.files.as_ref().map(|files| {
+                move |staged: &Path| {
+                    pm_mcp::extensions::copy_tree(files, staged)
+                        .map_err(|e| std::io::Error::other(e.message))
+                }
+            })
+        })
+        .collect();
+    let folders = change
+        .folders
+        .iter()
+        .zip(&fills)
+        .map(|(folder, fill)| Folder {
+            id: folder.id.clone(),
+            fill: fill.as_ref().map(|fill| fill as Fill<'_>),
+            displaced: folder.displaced.clone(),
+            after: folder.message.as_ref().map(|message| After {
+                // Named by the marker in the folder it becomes, or in the
+                // one that goes.
+                key: match &folder.files {
+                    Some(files) => pm_ext_history::key(files, &folder.id),
+                    None => pm_ext_history::key(&root.join(&folder.id), &folder.id),
+                },
+                version: Some(Version::Folder {
+                    who: who.clone(),
+                    message: message.clone(),
+                    always: true,
+                }),
+                ..After::default()
+            }),
+        })
+        .collect();
+    let said = |e| pm_mcp::Error::invalid(crate::store_install::said(e, FILES_UNCHANGED));
+    let group =
+        Group::stage(history, held, root, folders, change.keep).map_err(|e| said(unchanged(e)))?;
+    let mut refused = None;
+    group
+        .complete(held, |replaced| {
+            for (folder, was) in change.folders.iter().zip(replaced) {
+                if let Err(error) = (change.unchanged)(&folder.id, *was) {
+                    refused = Some(error);
+                    return Err(pm_runtime_v8::Error::Host(FILES_UNCHANGED.into()));
+                }
+            }
+            Ok(())
+        })
+        .map(drop)
+        .map_err(|e| refused.unwrap_or_else(|| said(e)))
 }

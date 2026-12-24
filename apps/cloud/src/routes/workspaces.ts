@@ -3,10 +3,11 @@ import { and, asc, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { type WorkspaceDto, Workspaces } from '@powermove/registry/wire';
 import { callerOf, hosts, lockWorkspace, memberOf, notFound, ownerOf, type Caller } from '../access';
 import { releaseCards } from '../billing/cardholder';
-import { cancelSubscriptionsNow } from '../billing/checkout';
+import { endPlan, existingCustomer } from '../billing/checkout';
 import { workspacePlan } from '../billing/workspace-plan';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
+import { outer } from '../db/list';
 import { publishers, workspaceActivity, workspaceMembers, workspaces } from '../db/schema';
 import type { Env } from '../env';
 import { closeInvitesFor, sentInvites } from '../invites';
@@ -23,7 +24,7 @@ const idOf = (c: { req: { param(): Record<string, string> } }) => Workspaces.Get
 async function workspacesOf(db: Db, caller: Caller, only?: string): Promise<WorkspaceDto[]> {
   const rows = await db.select({
     workspace: workspaces, role: workspaceMembers.role,
-    members: sql<number>`(select count(*)::int from ${workspaceMembers} m where m.workspace_id = ${workspaces.id})`,
+    members: sql<number>`(select count(*)::int from workspace_members m where m.workspace_id = ${outer(workspaces.id)})`,
   }).from(workspaces).innerJoin(workspaceMembers, and(eq(workspaceMembers.workspaceId, workspaces.id), eq(workspaceMembers.userId, caller.userId)))
     .where(and(only ? eq(workspaces.id, only) : undefined, or(isNull(workspaces.deletedAt), and(eq(workspaceMembers.role, 'owner'), stillHeld(workspaces.deletedAt)))))
     .orderBy(desc(isNotNull(workspaces.personalOf)), asc(sql`lower(${workspaces.name})`), asc(workspaces.id));
@@ -31,7 +32,7 @@ async function workspacesOf(db: Db, caller: Caller, only?: string): Promise<Work
     const plan = await workspacePlan(db, workspace.id), personal = workspace.personalOf !== null;
     return {
       id: workspace.id, name: workspace.name, personal, role, plan, hosts: hosts(plan, personal), members, createdAt: workspace.createdAt.toISOString(),
-      suspended: workspace.suspendedAt !== null, deletedAt: workspace.deletedAt?.toISOString() ?? null, goneAt: goneAt(workspace.deletedAt),
+      suspended: workspace.suspendedAt !== null, proxiesOnly: workspace.proxiesOnly, deletedAt: workspace.deletedAt?.toISOString() ?? null, goneAt: goneAt(workspace.deletedAt),
     };
   }));
 }
@@ -89,25 +90,27 @@ export const workspaceRoutes = new Hono<Env>()
     return c.json({ workspace, people: people.map((row) => ({ ...toPerson(row.person, true), role: row.role, joinedAt: row.joinedAt.toISOString() })), invites });
   })
   .patch('/:workspaceId', async (c) => {
-    const caller = callerOf(c), id = idOf(c), { name } = await bodyOf(c, Workspaces.Rename.Req.shape.body);
+    const caller = callerOf(c), id = idOf(c), asked = await bodyOf(c, Workspaces.Change.Req.shape.body);
     await c.var.data.tx(async (tx) => {
       await ownerOf(tx, caller, id, { hold: 'change' });
-      await tx.update(workspaces).set({ name }).where(eq(workspaces.id, id));
-      await record(tx, id, caller.userId, 'workspace_renamed', { workspace: { id, name } });
+      const [before] = await tx.select().from(workspaces).where(eq(workspaces.id, id)).limit(1);
+      await tx.update(workspaces).set(asked).where(eq(workspaces.id, id));
+      const workspace = { id, name: asked.name ?? before!.name };
+      if (asked.name !== undefined) await record(tx, id, caller.userId, 'workspace_renamed', { workspace });
+      if (asked.proxiesOnly !== undefined && asked.proxiesOnly !== before!.proxiesOnly) await record(tx, id, caller.userId, asked.proxiesOnly ? 'proxies_only' : 'originals_too', { workspace });
     });
     return c.json(await workspaceDto(c.var.data.db, caller, id));
   })
   .delete('/:workspaceId', async (c) => {
     const caller = callerOf(c), id = idOf(c);
-    if ((await ownerOf(c.var.data.db, caller, id)).personal) throw own();
-    // Its plan ends with it: a Stripe failure refuses the delete (503 billing_unavailable). Restored, it needs a new one.
-    await cancelSubscriptionsNow(c.var.data, c.env, id);
     await c.var.data.tx(async (tx) => {
-      await ownerOf(tx, caller, id, { hold: 'change' });
+      if ((await ownerOf(tx, caller, id, { hold: 'change' })).personal) throw own();
       const workspace = await about(tx, id);
       await tell(tx, [...await membersOf(tx, id), ...await guestsIn(tx, id)], 'workspace_deleted', { workspace, person: await named(tx, caller.userId) }, caller.userId);
       await tx.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.id, id));
       await record(tx, id, caller.userId, 'workspace_deleted', { workspace });
+      // Its plan ends with it. Restored, it needs a new one.
+      await endPlan(c.env, await existingCustomer(tx, id));
     });
     return c.body(null, 204);
   })
