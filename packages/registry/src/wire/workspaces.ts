@@ -9,6 +9,7 @@ export const WorkspaceDto = z.object({
   id: Uuid, name: z.string(), /** The account's own: only ever them, never left or deleted. */ personal: z.boolean(), role: Role,
   plan: z.enum(['aerolite', 'aero']).nullable(), /** Whether the plan lets it take pushes and invite people. */ hosts: z.boolean(),
   members: z.number().int(), createdAt: IsoDate, suspended: z.boolean(),
+  /** Its projects take small proxies and leave the originals on people's drives. */ proxiesOnly: z.boolean(),
   /** Deleted, and when its data goes. Only its owners still see it. */
   deletedAt: IsoDate.nullable(), goneAt: IsoDate.nullable(),
 });
@@ -25,8 +26,9 @@ export const Workspaces = {
   Create: { Req: Req(Empty, Empty, z.object({ name: Name })), Res: WorkspaceDto },
   /** GET /v2/workspaces/:workspaceId. `invites` (open ones, projects' included) are for owners; others get none. */
   Get: { Req: Req(Id), Res: z.object({ workspace: WorkspaceDto, people: z.array(WorkspaceMember), invites: z.array(SentInvite) }) },
-  /** PATCH /v2/workspaces/:workspaceId, owners. */
-  Rename: { Req: Req(Id, Empty, z.object({ name: Name })), Res: WorkspaceDto },
+  /** PATCH /v2/workspaces/:workspaceId, owners. `proxiesOnly` is for what is pushed from now on: originals that are there
+      stay. */
+  Change: { Req: Req(Id, Empty, z.object({ name: Name.optional(), proxiesOnly: z.boolean().optional() }).refine((asked) => Object.values(asked).some((value) => value !== undefined))), Res: WorkspaceDto },
   /** DELETE /v2/workspaces/:workspaceId, owners: gone for everyone at once, restorable for 30 days. Its plan ends now. */
   Delete: { Req: Req(Id), Res: NoContent },
   /** POST /v2/workspaces/:workspaceId/restore, owners. */

@@ -6,7 +6,7 @@ import { decodeLoose, encodeLoose, GitCodecError, sha256Hex, type GitObjectType,
 import { SYNC_LIMITS } from '@powermove/registry/wire';
 import { Sha1 } from '@powermove/registry/sha1';
 import { Sha256 } from '@powermove/registry/sha256';
-import type { ProjectAccess } from '../access';
+import type { Place } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { admit, leaseEnd } from '../storage';
@@ -90,7 +90,7 @@ export async function* chunksOf(stream: ReadableStream<Uint8Array>): AsyncGenera
 }
 
 /** Of `shas`, what the caller must send. What needn't be sent is kept for another day. */
-export async function missingObjects(db: Db, access: ProjectAccess, shas: string[]): Promise<string[]> {
+export async function missingObjects(db: Db, access: Place, shas: string[]): Promise<string[]> {
   const missing = rowsOf<{ sha: string }>(await db.execute(sql`select distinct n.sha from jsonb_array_elements_text(${JSON.stringify(shas)}::jsonb) n(sha) where not ${readable(access, sql`n.sha`)}`)).map((row) => row.sha);
   const left = new Set(missing), kept = shas.filter((sha) => !left.has(sha));
   if (kept.length) {
@@ -110,7 +110,7 @@ export async function each<T>(items: readonly T[], work: (item: T) => Promise<vo
 
 /** Stores objects for a project's workspace, kept for a day unless a push wants them. `upload`: the one they came in, which
     counts until they do. */
-export async function storeObjects(data: Data, bucket: R2Bucket, access: ProjectAccess, userId: string, objects: ReadObject[], upload?: { id: string; size: number }): Promise<{ stored: string[]; rejected: { sha: string; code: Rejection }[] }> {
+export async function storeObjects(data: Data, bucket: R2Bucket, access: Place, userId: string, objects: ReadObject[], upload?: { id: string; size: number }): Promise<{ stored: string[]; rejected: { sha: string; code: Rejection }[] }> {
   const unique = [...new Map(objects.map((object) => [object.sha, object])).values()];
   if (!unique.length) return { stored: [], rejected: [] };
   const { db } = data, length = (object: ReadObject) => object.stored instanceof Blob ? object.stored.size : object.stored.length;

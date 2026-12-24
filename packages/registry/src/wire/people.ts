@@ -24,6 +24,7 @@ export const Detail = z.object({
   /** An invite's address or @handle, as it was typed. */
   to: z.string().optional(), role: Role.optional(), from: z.string().optional(),
   extension: z.object({ id: z.string(), tree: z.string() }).optional(), reason: z.string().optional(),
+  render: z.object({ id: Uuid }).optional(),
 });
 export type Detail = z.infer<typeof Detail>;
 

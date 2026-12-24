@@ -1,19 +1,19 @@
 /* What commits and folders reach, from what their objects name (`object_links`). A walk stops at what the asker says and
    never reads the bucket, so its cost is a query however large the project is. */
 import { sql, type SQL } from 'drizzle-orm';
-import type { ProjectAccess } from '../access';
+import type { Place } from '../access';
 import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import type { LockEntry } from './links';
 
 /** Whether the caller may read the object `sha`: a member what the workspace holds, a guest what their project gives. */
-export const readable = (access: ProjectAccess, sha: SQL): SQL => access.as === 'guest'
+export const readable = (access: Place, sha: SQL): SQL => access.as === 'guest'
   ? sql`exists (select 1 from project_objects po where po.project_id = ${access.projectId}::uuid and po.sha = ${sha})`
   : sql`exists (select 1 from workspace_objects wo where wo.workspace_id = ${access.workspaceId}::uuid and wo.sha = ${sha} and wo.dropped_at is null)`;
 
 /** Whose reading a walk is: it goes no further than what they may read, or the answer would tell them what is inside. Null
     is the server's own bookkeeping, whose answer nobody is shown. */
-export type Reader = ProjectAccess | null;
+export type Reader = Place | null;
 const opens = (reader: Reader, sha: SQL): SQL => reader ? readable(reader, sha) : sql`true`;
 
 export interface Closure { folders: string[]; files: string[] }
@@ -31,7 +31,7 @@ export async function closureOf(db: Db, reader: Reader, trees: Iterable<string>)
 }
 
 /** Of what is named, what the caller may not read, or what is not the kind of object it is named as. */
-export async function missingFrom(db: Db, access: ProjectAccess, { folders, files, commits = [] }: Closure & { commits?: string[] }): Promise<string[]> {
+export async function missingFrom(db: Db, access: Place, { folders, files, commits = [] }: Closure & { commits?: string[] }): Promise<string[]> {
   return rowsOf<{ sha: string }>(await db.execute(sql`select n.sha from (
       select value as sha, 'tree' as type from jsonb_array_elements_text(${JSON.stringify(folders)}::jsonb)
       union all select value, 'blob' from jsonb_array_elements_text(${JSON.stringify(files)}::jsonb)
@@ -48,7 +48,7 @@ export async function mediaIn(db: Db, reader: Reader, files: string[]): Promise<
 export interface CommitNode { sha: string; tree: string | null; parents: string[]; line: boolean; readable: boolean }
 /** `from` and its ancestors, down to those `stop` holds for, which are left out with everything before them. At most
     `limit` + 1. A commit that isn't stored has no tree. */
-export async function ancestry(db: Db, access: ProjectAccess, from: Iterable<string>, stop: (sha: SQL) => SQL, limit: number): Promise<CommitNode[]> {
+export async function ancestry(db: Db, access: Place, from: Iterable<string>, stop: (sha: SQL) => SQL, limit: number): Promise<CommitNode[]> {
   return rowsOf<CommitNode>(await db.execute(sql`with recursive walk(sha) as (
       select value from jsonb_array_elements_text(${JSON.stringify([...from])}::jsonb) where not ${stop(sql`value`)}
       union select p.sha from walk w join object_links l on l.sha = w.sha and ${readable(access, sql`w.sha`)} cross join lateral unnest(l.parents) p(sha) where not ${stop(sql`p.sha`)}

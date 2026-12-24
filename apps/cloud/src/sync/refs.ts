@@ -7,6 +7,7 @@ import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { locksOf, manifestsOf, readable } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
+import { takesOnlyProxies } from './proxies';
 
 export type RefState = z.infer<typeof Sync.Refs.Res>;
 type Role = Stamp['as'];
@@ -18,7 +19,7 @@ export const stampOf = (row: StampRow, known = true): Stamp => known && row.user
   ? { user: { id: row.user_id, name: row.user_name ?? '' }, as: row.role, at: row.at }
   : { user: null, as: row.role, at: known ? row.at : null };
 /** People a guest knows from the project: its guests, and whoever pushed to it. */
-const knownTo = (access: ProjectAccess, by: SQL): SQL => access.as !== 'guest' ? sql`true`
+export const knownTo = (access: ProjectAccess, by: SQL): SQL => access.as !== 'guest' ? sql`true`
   : sql`(exists (select 1 from project_guests g where g.project_id = ${access.projectId}::uuid and g.user_id = ${by}) or exists (select 1 from project_commits k where k.project_id = ${access.projectId}::uuid and k.by = ${by}))`;
 
 export interface Refs { commit: string; guestCommit: string | null }
@@ -55,7 +56,7 @@ export async function refState(db: Db, access: ProjectAccess): Promise<RefState>
     from project_versions v where v.project_id = ${access.projectId}::uuid and v.tree in ${list(held.map(({ tree }) => tree))}`)).map((row) => [`${row.id} ${row.tree}`, row]));
   const blocked = rowsOf<{ id: string; tree: string }>(await db.execute(sql`select b.id, b.tree from extension_blocks b where b.workspace_id = ${access.workspaceId}::uuid ${guest ? sql`and ${readable(access, sql`b.tree`)}` : sql``} order by b.at`));
   return {
-    as: access.as,
+    as: access.as, proxiesOnly: await takesOnlyProxies(db, access.workspaceId),
     project: pushed ? { commit: commit!, by: stampOf(pushed), waiting: ref!.commit !== commit } : null,
     extensions: extensions.map((row) => ({ id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row, row.known), waiting: row.waiting })),
     held: held.flatMap(({ id, extensionId, tree, held: hold }) => {
@@ -66,9 +67,9 @@ export async function refState(db: Db, access: ProjectAccess): Promise<RefState>
   };
 }
 
-const PAGE = 200;
+export const PAGE = 200;
 /** One page of what `rows` finds, newest first, and where the next begins. */
-function page<T extends { sha: string }, U>(rows: T[], of: (row: T) => U): { commits: U[]; next: string | null } {
+export function page<T extends { sha: string }, U>(rows: T[], of: (row: T) => U): { commits: U[]; next: string | null } {
   return { commits: rows.slice(0, PAGE).map(of), next: rows.length > PAGE ? rows[PAGE - 1]!.sha : null };
 }
 
