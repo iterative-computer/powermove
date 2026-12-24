@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { encodeCommit, encodeTree, sha256Hex } from '@powermove/registry/git';
 import { projectGuests, projects, workspaceMembers } from '../src/db/schema';
 import { runGc } from '../src/gc';
+import { versionOf } from '../src/sync/fetch';
 import { withData, withQueries } from './db';
 import type { FakeR2 } from './r2';
 import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, object, pushed, source, studio, type Files, type Made, type Studio } from './sync-fixture';
@@ -179,6 +180,24 @@ test('expired leases and cleanup never touch what was pushed; removed people rea
   await later(); await later();
   expect((await (s.env.OBJECTS as FakeR2).list()).objects).toEqual([]);
   expect((await (s.env.MEDIA as FakeR2).list()).objects).toEqual([]);
+}));
+
+test('one version read by itself is all it needs, and nothing of the versions around it', () => withData(async (data) => {
+  const s = await studio(data), glow = extensionId(1), clips = ['first', 'second'].map(bytesOf), [first, second] = await Promise.all(clips.map((clip) => sha256Hex(clip))) as [string, string];
+  const v1 = await lineOf(source('glow', 'one')), v2 = await lineOf(source('glow', 'two'), [v1.commit]);
+  const film = (clip: string, version: Made, parents: string[] = []) => commitOf({ 'assets/a.json': JSON.stringify({ kind: 'asset', sha256: clip }), ...lock({ [glow]: { id: 'glow', tree: version.tree } }) }, parents);
+  const one = await film(first, v1), two = await film(second, v2, [one.commit]);
+  expect((await s.owner.ask('POST', `/v2/projects/${s.film}/media`, await mediaForm(clips))).status).toBe(200);
+  for (const [from, made, line, base] of [[null, one, v1, null], [one.commit, two, v2, v1.commit]] as const)
+    expect((await pushed(s.owner, s.film, from, made, { also: line.objects, extensions: [{ id: glow, extensionId: 'glow', from: base, to: line.commit }], withhold: true })).status).toBe(200);
+  for (const [made, line, sha256, size] of [[one, v1, first, 5], [two, v2, second, 6]] as const) {
+    const version = (await versionOf(data.db, s.film, made.commit))!;
+    expect(version.objects.sort()).toEqual(shas(made, line).filter((sha) => sha !== line.commit));
+    expect(version.extensions).toMatchObject([{ id: glow, extensionId: 'glow', tree: line.tree }]);
+    expect(version.media).toEqual([{ sha256, size, state: 'stored' }]);
+  }
+  // Only of the project it is a version of.
+  expect(await versionOf(data.db, s.other, one.commit)).toBeNull();
 }));
 
 test('a first push of thousands of files fits: its cost grows with requests, not files', () => withQueries(async (data, queries) => {

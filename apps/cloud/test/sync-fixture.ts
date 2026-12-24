@@ -48,7 +48,7 @@ export async function mediaForm(files: Uint8Array[]): Promise<FormData> {
 
 /** A team on Aero, `owner` and `member`, with two projects; `guest` in the first, `stranger` in nothing. */
 export async function studio(data: Data) {
-  const env = makeEnv(data), app = createApp({ data: () => data }), { db } = data;
+  const env = makeEnv(data), app = createApp({ data: () => ({ ...data, end: async () => {} }) }), { db } = data;
   const person = async (name: string) => {
     const { id, headers } = await seedSession(data, env, `${name}@example.com`);
     const request = (method: string, path: string, body?: unknown, more: Record<string, string> = {}) => app.request(path, {

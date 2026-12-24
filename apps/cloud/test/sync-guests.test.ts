@@ -195,6 +195,13 @@ test('a blocked version is blocked whatever it is called, and only a person lift
   const v2 = await lineOf(source('glow', 'two'), [s.v1.commit]), back = await lineOf(source('glow', 'one'), [v2.commit]);
   const push = async (id: string, from: string | null, made: Made, objects: Made['objects']) => pushed(s.owner, s.other, null, await commitOf(lock({ [id]: { id: 'glow', tree: made.tree } })), { also: objects, extensions: [line(id, 'glow', from, made.commit)] });
   expect((await push(glow, s.v1.commit, back, [...v2.objects, ...back.objects])).body.error).toEqual({ code: 'bad_extension', extensions: [glow] });
+  expect(code(await push(rig, null, s.v1, []))).toEqual([409, 'extension_exists']);
+  // A folder that doesn't say which extension it is could come as any.
+  const plain = await lineOf({ 'index.js': 'plain' }), named = await commitOf(lock({ [rig]: { id: 'rig', tree: plain.tree } }));
+  const asRig = () => pushed(s.owner, s.other, null, named, { also: plain.objects, extensions: [line(rig, 'rig', null, plain.commit)] });
+  expect((await s.owner.ask('PUT', `/v2/workspaces/${s.workspace}/blocked/${glow}/${plain.tree}`)).status).toBe(204);
+  expect((await asRig()).body.error).toEqual({ code: 'bad_extension', extensions: [rig] });
+  expect((await s.owner.signed('unblock_extension', { workspaceId: s.workspace, id: rig, tree: plain.tree }, 'DELETE', `/v2/workspaces/${s.workspace}/blocked/${rig}/${plain.tree}`)).status).toBe(204);
   expect((await push(glow, s.v1.commit, v2, v2.objects)).status).toBe(200);
   expect(code(await s.owner.ask('DELETE', path(glow)))).toEqual([403, 'person_required']);
   expect((await s.owner.signed('unblock_extension', { workspaceId: s.workspace, id: glow, tree: s.v1.tree }, 'DELETE', path(glow))).status).toBe(204);
