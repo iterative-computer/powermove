@@ -290,7 +290,7 @@ pub fn plan(
         .ok_or_else(|| Error("Composition has no layers".into()))?;
     let mut actions = vec![];
     // Legacy sample-count commands and composition policy are one atomic edit,
-    // as on Studio's source branch. Reads of old documents keep Production's
+    // as on Studio's source branch. Reads of old documents keep Final's
     // default without rewriting their serialized camera data.
     if operation == "set_environment" && args["patch"].get("samples").is_some() {
         let samples = args["patch"]["samples"]

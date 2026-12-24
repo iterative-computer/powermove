@@ -74,15 +74,15 @@ pub struct FinalQuality {
     pub max_bounces: u32,
     pub caustics: bool,
     pub denoise: bool,
-    /// Draft uses the spatial GPU filter; Production/Final retain OIDN.
+    /// Draft uses the spatial GPU filter; Final retains OIDN.
     pub fast_denoise: bool,
     pub half_resolution_guides: bool,
     /// True when authored via the explicit `custom` quality preset (not a
-    /// built-in Draft/Preview/Production/Final/Cinema preset).
+    /// built-in Draft/Preview/Final/Cinema preset).
     pub custom: bool,
 }
 impl FinalQuality {
-    /// Explicit Final/Cinema preset: retains full adaptive path tracing.
+    /// Explicit Cinema preset: retains full adaptive path tracing.
     pub fn unhurried(&self) -> bool {
         !self.fast_denoise && !self.half_resolution_guides
     }
@@ -100,7 +100,7 @@ impl FinalQuality {
                 || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
     }
 
-    /// How many times Production's sampling an authored ceiling asks of a video
+    /// How many times Final's sampling an authored ceiling asks of a video
     /// frame, whose fixed passes do not count samples one by one.
     pub fn video_passes(&self) -> u32 {
         if self.custom { (self.max_samples / 128).clamp(1, 16) } else { 1 }
