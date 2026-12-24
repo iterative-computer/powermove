@@ -3650,12 +3650,12 @@ impl Properties {
         let status = match problem {
             _ if missing => Some("Not installed"),
             Some(Problem::Different) => Some("Different version"),
-            Some(Problem::Refused(_)) => Some("Project’s copy can’t be read"),
+            Some(Problem::Refused(_)) => Some("Can’t be read"),
             _ => None,
         };
         let drawn = (notice.as_ref())
             .filter(|_| problem != Some(Problem::Different))
-            .map(|f| f.drawn.as_str());
+            .map(|f| if f.drawn == f.family { "This Mac’s" } else { f.drawn.as_str() });
         for (id, label, value) in [("status", "Font", status), ("drawn", "Drawn In", drawn)] {
             if let Some(value) = value {
                 rows.push(json!({"id":format!("fontAxis.{id}"),"label":label,"locked":false,"disabled":true,"animation":null,
