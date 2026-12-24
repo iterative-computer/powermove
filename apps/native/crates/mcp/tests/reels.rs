@@ -5358,6 +5358,23 @@ fn captions_on_a_close_up_stay_under_the_mouth() {
     assert_eq!(r["movedCues"], json!([]), "{r}");
 }
 
+/// Captions of a close-up stay big and over its chin, whatever pixel the chin
+/// ends on: a rounding miss once left them at 58 px.
+#[test]
+fn captions_of_a_close_up_use_the_room_over_its_chin() {
+    for bottom in [0.93, 0.94, 0.95, 0.96, 0.97] {
+        let f = Fixture::new();
+        f.host.lock().unwrap().engine = Some(Arc::new(DeckSelfie([0.3, 0.2, 0.7, bottom])));
+        f.host.lock().unwrap().speech = Some(Arc::new(Captioner { asked: Mutex::new(vec![]) }));
+        let r = f.script(
+            &talk(),
+            "return await pm.captions.generate([], { fromEdit: true, style: \"pop\", size: 104, maxWords: 3 }) as unknown as Json;",
+        );
+        assert!(num(&r["fit"]["size"]) >= 75., "{bottom}: {r}");
+        assert!(num(&r["band"][0]) >= 1250., "{bottom}: {r}");
+    }
+}
+
 /// The picture under the captions, as the app reads it on real frames
 /// (app `backdrop` tests, the cinematic band): `[lo, hi, mean, spread]`.
 struct Under([f64; 4]);

@@ -1406,9 +1406,9 @@
     // footage, inside the frame's safe zone (w232: captions sat on the chin
     // or far above the face, and reels.make only noted it): below the face
     // box first, then one line between the face and an inset, a column
-    // beside the inset, or above the face; of those that clear everything,
-    // the one whose words fit at the largest size (below preferred). When
-    // none clears the faces, it clears the insets alone and says so.
+    // beside the inset, or above the face (when lower down they'd be tiny); of
+    // those that clear everything, the one whose words fit at the largest
+    // size. When none clears the faces, it clears the insets alone and says so.
     const captionsClearOf = async (layer, clips) => {
       const comp = openComp();
       const { insets, faces: allFaces } = await insetsOver(clips);
@@ -1445,7 +1445,8 @@
         const colW = (W * (b.style.maxWidth ?? 80)) / 100, cx = W / 2 + (b.style.offsetX ?? 0);
         return { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0, y1: b.y1 };
       };
-      const hit = (r, list) => list.filter((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - margin < r.y1 && r.y0 < q.y1 + margin);
+      // A band placed at an edge lands within a pixel of it (offsetY is whole).
+      const hit = (r, list) => list.filter((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - margin < r.y1 - 1 && r.y0 + 1 < q.y1 + margin);
       const inSafe = (r) => r.y0 >= lo - 1 && r.y1 <= hi + 1;
       const box = (r) => `${Math.round(r.x0)},${Math.round(r.y0)}–${Math.round(r.x1)},${Math.round(r.y1)}`;
       const now = rect({});
@@ -1462,7 +1463,7 @@
       const extra = 2 * (st0.stroke ?? 0) + (st0.box ? 2 * (st0.boxPadding ?? 0) : 0);
       const slots = [];
       if (fBot !== null) slots.push({ where: "below the face", rank: 1, y0: fBot + margin, y1: hi, anchor: "top" });
-      if (fTop !== null) slots.push({ where: "above the face", rank: 0.9, y0: lo, y1: fTop - margin, anchor: "bottom" });
+      if (fTop !== null) slots.push({ where: "above the face", rank: FIT_FLOOR, y0: lo, y1: fTop - margin, anchor: "bottom" });
       if (!faces.length && insets.length) {
         const iTop = Math.min(...insets.map((q) => q.y0)), iBot = Math.max(...insets.map((q) => q.y1));
         slots.push({ where: "above the inset", rank: 1, y0: lo, y1: iTop - margin, anchor: "bottom" }, { where: "below the inset", rank: 0.95, y0: iBot + margin, y1: hi, anchor: "top" });
@@ -1500,8 +1501,8 @@
       } };
       fill(slots, faces);
       // A close-up leaves tiny captions under the chin: they cross it, under
-      // the mouth.
-      if (faces.length && !options.some((x) => x.size >= FIT_FLOOR * st0.size)) {
+      // the mouth, rather than sit over the head.
+      if (faces.length && !options.some((x) => x.size >= 0.85 * st0.size && !x.where.startsWith("above"))) {
         const cores = faces.map(faceCore);
         fill([{ where: "over the chin, under the mouth", rank: 1, y0: Math.max(...cores.map((f) => f.y1)) + margin, y1: hi, anchor: "top" }], cores);
       }
@@ -9131,9 +9132,11 @@
         set: async (ids, patch, o) => {
           // fit: Layer ▸ Transform's Fit to Frame / Fill Frame / Centre in
           // Frame, one undo step with the rest of the patch.
-          const { start, fit, ...rest } = patch;
+          const { start, fit, index, ...rest } = patch;
+          if (index !== undefined && list(ids).length !== 1) fail("pm.layers.set: index places one layer; give each its own.");
           if (fit !== undefined && !["frame", "fit", "fill", "centre", "center", "none"].includes(fit)) fail(`pm.layers.set: fit is "frame", "fill", "centre" or "none"; got ${JSON.stringify(fit)}.`);
           const framed = fit !== undefined && fit !== "none" ? list(ids).map((target) => ({ type: "set_layer", target, patch: { fit } })) : [];
+          if (index !== undefined) framed.push({ type: "reorder_layer", target: list(ids)[0], index });
           if (framed.length && !Object.keys(rest).length && start === undefined) return void (await edit(framed));
           const p = start !== undefined ? { ...rest, from: start } : rest;
           const extra = o?.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {};

@@ -887,10 +887,27 @@ impl Automation {
                 scratch
                     .transact(label, origin, &commands)
                     .map_err(Error::kernel)?;
-                WriteBody::Ops(pm_model::ops::diff_node_ops(
-                    snapshot.root(),
-                    scratch.snapshot().root(),
-                ))
+                let planned = scratch.snapshot();
+                let mut ops =
+                    pm_model::ops::diff_node_ops(snapshot.root(), planned.root());
+                // Opening the targeted composition changes nothing in its own
+                // tree, but it does in the project.
+                let opens = commands.iter().any(|c| {
+                    matches!(
+                        c,
+                        pm_kernel::Command::Comp(pm_kernel::CompCommand::Open { .. })
+                    )
+                });
+                if opens
+                    && planned.open_comp() == snapshot.open_comp()
+                    && let Some(comp) = planned.open_comp()
+                {
+                    ops.push(pm_model::Op::Leaf(pm_model::patch::Patch::set(
+                        vec!["compId".into()],
+                        pm_model::Value::from(comp.as_str()),
+                    )));
+                }
+                WriteBody::Ops(ops)
             }
             (_, body) => body,
         };

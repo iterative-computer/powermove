@@ -5010,6 +5010,36 @@ mod tests {
         );
     }
 
+    /// `pm.layers.set` places a layer in the stack, as `add` does.
+    #[test]
+    fn set_places_a_layer_in_the_stack() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let made = session.call(
+            script::TOOL,
+            json!({"script":"for (const name of ['C', 'B', 'A']) await pm.layers.add('solid', { name, index: 0 });\nconst a = (await pm.layers.find('A'))!;\nawait pm.layers.set(a.id, { index: 1, name: 'A2' });\nreturn (await pm.layers.list()).map((l) => l.name).slice(0, 3);"}),
+        );
+        assert_eq!(result(&made)["value"], json!(["B", "A2", "C"]), "{made}");
+    }
+
+    /// A composition opened from its own handle is the one the person sees
+    /// (an agent's reel stayed behind Main, though it had opened it).
+    #[test]
+    fn a_composition_opens_from_its_own_handle() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let made = session.call(
+            script::TOOL,
+            json!({"script":"const reel = await pm.compositions.add({ name: 'Reel', width: 1080, height: 1920 });\nawait pm.compositions.with(reel, async (p) => {\n  await p.layers.add('solid', { name: 'Card' });\n  await p.compositions.open(reel);\n  await p.layers.add('solid', { name: 'Late' });\n});\nreturn { reel, open: (await pm.compositions.list()).find((c) => c.open)?.id, layers: (await pm.layers.list()).map((l) => l.name).sort() };"}),
+        );
+        assert_eq!(made["isError"], false, "{made}");
+        let value = result(&made)["value"].clone();
+        assert_eq!(value["open"], value["reel"], "{value}");
+        assert_eq!(value["layers"], json!(["Card", "Late"]), "{value}");
+        let open = f.host.lock().unwrap().view(&f.project).unwrap().snapshot.open_comp();
+        assert_eq!(open.as_deref(), value["reel"].as_str());
+    }
+
     /// A value up to the 64 KB a script returns comes back whole (w255: at
     /// 16 KB agents spent scripts paging around reads this size).
     #[test]
