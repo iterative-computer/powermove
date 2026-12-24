@@ -775,6 +775,25 @@ fn an_edited_store_extension_is_said_to_be_and_never_sent() {
 fn nothing_secret_leaves() {
     let secret = format!("const key = 'sk_live_{}';\n", "a1B2".repeat(6));
     let p = pair("quiet", &[layer("a", None)], |_| {});
+    // Nor in what the project is made of.
+    let clip = p.sam.0.path().join("clip.bin");
+    fs::write(&clip, [b"\0\x01clip", secret.as_bytes()].concat()).unwrap();
+    let was = p.one.project();
+    p.one.edit(|project| {
+        let size = fs::metadata(&clip).unwrap().len();
+        project["assets"]["clip"] =
+            json!({ "id": "clip", "name": "clip.bin", "kind": "video", "path": clip, "size": size });
+    });
+    let Pushed::Ask(asked) = p.one.try_push(&Answers::default(), None) else {
+        panic!("sent")
+    };
+    let Question::Secrets(found) = asked.question else { panic!("{:?}", asked.question) };
+    assert_eq!((&*found[0].file, found[0].latest), ("clip.bin", true));
+    p.one.edit(|project| *project = was);
+    p.one.push_as(None, |question| {
+        matches!(question, Question::Secrets(_)).then_some(Reply::LatestOnly)
+    });
+
     p.sam.extension("glow", &[("index.js", &secret)]);
     p.one.edit(|project| layers(project)[0] = layer("a", Some("glow.look")));
     let Pushed::Ask(asked) = p.one.try_push(&Answers::default(), None) else {

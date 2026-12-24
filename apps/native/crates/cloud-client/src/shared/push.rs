@@ -419,6 +419,12 @@ impl Shared<'_> {
                 found.insert(secret);
             }
         }
+        let used: BTreeSet<_> = match newest {
+            Some(newest) => named(&self.history.files(newest)?)?.into_keys().collect(),
+            None => BTreeSet::new(),
+        };
+        let files = going.files.iter().filter(|(sha256, _)| !going.stay.contains_key(*sha256));
+        found.extend(self.secrets_in_files(files, &used)?);
         // An older version's that the newest one still has is the newest's.
         if let Some(newest) = newest.filter(|_| found.iter().any(|s| s.extension.is_none())) {
             let still = secrets::in_project(&self.history.files(newest)?);
