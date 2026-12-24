@@ -403,6 +403,10 @@ fn deliver_replay(
     }
     Ok(())
 }
+/// How often a request is sent before giving up on it.
+const TRIES: u32 = 4;
+/// The same once its reply has started: about 40 seconds of reconnecting.
+const RESUMES: u32 = 9;
 
 /// Sends the core's request with the source's credential when `url` is on
 /// the credential's origin (header rule 13), streaming the answer back. A
@@ -431,7 +435,7 @@ fn deliver_live(
     let mut refreshed = false;
     let mut throttled = false;
     let mut delay = Duration::ZERO;
-    for attempt in 0..4 {
+    for attempt in 0..RESUMES {
         let get = |key: &str| {
             credentials
                 .iter()
@@ -465,7 +469,7 @@ fn deliver_live(
         if !(live.current)() {
             return Err(crate::inference::CHANGED.into());
         }
-        delay = Duration::from_millis(300 << attempt);
+        delay = Duration::from_millis(300 << attempt.min(5));
         let mut all = credentials.clone();
         all.push(("x-powermove-stream".into(), "resume-v1".into()));
         if resume {
@@ -553,7 +557,10 @@ fn deliver_live(
         if guard.complete {
             return Ok(());
         }
-        let retry = attempt < 3 && id.is_some();
+        // A reply that has started is held by Powermove for 90 seconds, so
+        // a connection that drops for longer than a moment still gets it.
+        let started = resume || (200..300).contains(&code);
+        let retry = id.is_some() && attempt + 1 < if started { RESUMES } else { TRIES };
         if let Some(words) = &guard.failure {
             if !entered && guard.refusal == Refusal::Context {
                 *failed.lock().unwrap() = Some(explain(words));
