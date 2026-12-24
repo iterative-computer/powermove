@@ -4,6 +4,7 @@ use crate::{
     media_archive::Original,
     project_io::{MediaEntry, MediaSource, MediaTable},
 };
+use pm_model::shared_tree::descriptor;
 use pm_model::{Map, Node, NodeKind, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -94,16 +95,6 @@ fn same_record(entry: &Value, original: &Original) -> bool {
     entry.get("sha256").and_then(Value::as_str) == Some(original.hash())
         && entry.get("length").and_then(Value::as_f64) == Some(original.length() as f64)
         && entry.get("mime").and_then(Value::as_str) == Some(original.mime())
-}
-/// Names and folder moves do not select a different original.
-fn descriptor(value: &Value) -> Value {
-    let mut value = value.clone();
-    if let Some(m) = value.as_object_mut() {
-        for key in ["id", "name", "folder"] {
-            m.remove(key);
-        }
-    }
-    value
 }
 fn same_capability(a: &MediaEntry, b: &MediaEntry) -> bool {
     if a.id != b.id || a.media_type != b.media_type || a.revision != b.revision {
