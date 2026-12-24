@@ -18,7 +18,7 @@ import type {
   ReadoutClock,
   Row,
 } from "./contracts";
-import { rowBindings, sectionRows } from "./contracts";
+import { away, rowBindings, sectionRows } from "./contracts";
 
 /** Worker-owned lifecycle. Only acknowledged host bindings are usable. */
 export class InspectorSession {
@@ -198,7 +198,7 @@ export class InspectorSession {
     const seq = ++this.refreshes;
     const wanted = new Map<string, Binding>();
     for (const section of next.sections) {
-      if (section.collapsed) continue;
+      if (away(section)) continue;
       for (const row of sectionRows(section)) {
         for (const binding of rowBindings(row)) {
           const duplicate = wanted.get(binding.handle);
@@ -380,7 +380,7 @@ export class InspectorSession {
   }
   row(id: string): Row | undefined {
     for (const section of this.snapshot.sections) {
-      if (!section.collapsed) {
+      if (!away(section)) {
         const row = sectionRows(section).find((row) => row.id === id);
         if (row) return row;
       }

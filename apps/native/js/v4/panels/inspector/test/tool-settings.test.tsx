@@ -10,7 +10,12 @@ import {
   type ToolState,
 } from "../../../src/builtin";
 import { useToolState } from "../../../src/hooks";
-import { HostClient, createRoot, type Json, type Transport } from "../../../src";
+import {
+  HostClient,
+  createRoot,
+  type Json,
+  type Transport,
+} from "../../../src";
 
 function compositionSnapshot() {
   const s = snapshot();
@@ -60,7 +65,10 @@ function toolFixture(initial: ToolState) {
         tool: keyof ToolState["defaults"];
         patch: Record<string, unknown>;
       };
-      commands.push({ command: request.operation.command, args: request.operation.args });
+      commands.push({
+        command: request.operation.command,
+        args: request.operation.args,
+      });
       current = {
         ...current,
         ...(args.tool === "shape" && typeof args.patch.variant === "string"
@@ -110,15 +118,17 @@ test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
       '"SF Pro Display"',
       'ComboBox "Weight" = "Semi Bold": Thin | Extra Light | Light | Regular | Medium | Semi Bold | Bold | Extra Bold | Black',
       'NumberInput "Size" = "128 pixels"',
-      'ColorWell "Color" = "#F2F2F2"',
-      'TextInput "Color Hex" = "#F2F2F2"',
-      'CheckBox "Italic" off',
+      'NumberInput "Leading" = "1.1"',
+      'NumberInput "Tracking" = "-2 pixels"',
       'RadioGroup "Alignment"',
       'RadioButton "Align Left" on',
       'RadioButton "Align Center" off',
       'RadioButton "Align Right" off',
-      'NumberInput "Tracking" = "-2 pixels"',
-      'NumberInput "Leading" = "1.1"',
+      'CheckBox "Italic" off',
+      'DisclosureTriangle "Fill" open',
+      'ColorWell "Color" = "#F2F2F2"',
+      'TextInput "Color Hex" = "#F2F2F2"',
+      'NumberInput "Color Opacity" = "100 percent"',
     ],
     [
       ["weight", 400, { weight: 400 }],
@@ -135,13 +145,17 @@ test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
     [
       'DisclosureTriangle "Shape Tool" open',
       'ComboBox "Variant" = "Rectangle": Rectangle | Rounded Rectangle | Ellipse | Polygon | Star',
-      'ColorWell "Fill" = "#4F8EF7"',
-      'TextInput "Fill Hex" = "#4F8EF7"',
-      'ColorWell "Stroke" = "#FFFFFF"',
-      'TextInput "Stroke Hex" = "#FFFFFF"',
-      'NumberInput "Stroke Width" = "0 pixels"',
       'NumberInput "Corner Radius" = "12 pixels"',
       'NumberInput "Sides" = "5"',
+      'DisclosureTriangle "Fill" open',
+      'ColorWell "Fill" = "#4F8EF7"',
+      'TextInput "Fill Hex" = "#4F8EF7"',
+      'NumberInput "Fill Opacity" = "100 percent"',
+      'DisclosureTriangle "Stroke" open',
+      'ColorWell "Stroke" = "#FFFFFF"',
+      'TextInput "Stroke Hex" = "#FFFFFF"',
+      'NumberInput "Stroke Opacity" = "100 percent"',
+      'NumberInput "Stroke Width" = "0 pixels"',
     ],
     [
       ["variant", "star", { variant: "star" }],
@@ -157,12 +171,15 @@ test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
     "pen",
     [
       'DisclosureTriangle "Pen Tool" open',
-      'ColorWell "Stroke" = "#F2F2F2"',
-      'TextInput "Stroke Hex" = "#F2F2F2"',
-      'NumberInput "Stroke Width" = "4 pixels"',
+      'CheckBox "Closed" off',
+      'DisclosureTriangle "Fill" open',
       'ColorWell "Fill" = "none"',
       'TextInput "Fill Hex" = "none"',
-      'CheckBox "Closed" off',
+      'DisclosureTriangle "Stroke" open',
+      'ColorWell "Stroke" = "#F2F2F2"',
+      'TextInput "Stroke Hex" = "#F2F2F2"',
+      'NumberInput "Stroke Opacity" = "100 percent"',
+      'NumberInput "Stroke Width" = "4 pixels"',
     ],
     [
       ["stroke", "#FF0000", { stroke: "#FF0000" }],
@@ -364,7 +381,10 @@ test("v4 SDK tools.getState, tools.setDefaults, slots.inspectorSection, and useT
   const sdk = createToolClient(host);
   const initial = await sdk.getState();
   expect(initial.tool).toBe("select");
-  const updated = await sdk.setDefaults("pen", { strokeWidth: 10, closed: true });
+  const updated = await sdk.setDefaults("pen", {
+    strokeWidth: 10,
+    closed: true,
+  });
   expect(updated.defaults.pen.strokeWidth).toBe(10);
   expect(updated.defaults.pen.closed).toBe(true);
 

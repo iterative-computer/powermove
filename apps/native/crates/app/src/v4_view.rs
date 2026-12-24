@@ -33,8 +33,28 @@ pub struct Natives {
     /// The window's latest publication: what host-listed pop-up rows
     /// (`HostRows`) are read from when a menu opens.
     pub published: Rc<RefCell<Option<Arc<pm_kernel::Published>>>>,
+    /// The bounds of the view whose colour picker is open.
+    cover: Rc<RefCell<std::rc::Weak<Cell<Option<Bounds<Pixels>>>>>>,
 }
 impl Natives {
+    /// Where an open colour picker stands over other panels: what is drawn
+    /// above GPUI (the playhead, the skimmer) leaves it clear, and the
+    /// timeline under it hears no pointer there.
+    pub fn cover(&self) -> Option<Bounds<Pixels>> {
+        self.cover.borrow().upgrade().and_then(|bounds| bounds.get())
+    }
+    fn set_cover(&self, of: &Rc<Cell<Option<Bounds<Pixels>>>>, bounds: Option<Bounds<Pixels>>, cx: &App) {
+        if of.replace(bounds) == bounds {
+            return;
+        }
+        *self.cover.borrow_mut() = Rc::downgrade(of);
+        // Those layers are placed by the playback loop, asleep while paused.
+        if let Some(controller) = self.gain_preview.borrow().as_ref().and_then(WeakEntity::upgrade)
+            && let Some(wake) = &controller.read(cx).playback_wake
+        {
+            let _ = wake.try_send(());
+        }
+    }
     fn send_gain_preview(&self, message: GainPreview, cx: &App) {
         if let Some(controller) = self
             .gain_preview
@@ -400,13 +420,22 @@ mod cull;
 #[path = "v4_glass.rs"]
 mod glass;
 
+/// What a number field makes of what was typed in it: sums (`960/2`), a
+/// change from what it held (`+=10`, `*2`), and a unit left on (`50%`).
+/// `None` leaves the text to be taken as a plain number, or refused.
+pub(crate) fn read_number(typed: &str, held: &str) -> Option<String> {
+    let sum = typed.trim().trim_end_matches(|c: char| c.is_alphabetic() || "%°×\"".contains(c));
+    let held = held.trim().parse().unwrap_or(0.);
+    pm_surface::controls::numeric_draft(sum, held).map(|n| n.to_string())
+}
+pub(crate) fn number_reader() -> gpui_macos::native_text::NumberReader {
+    Rc::new(read_number)
+}
 /// A number field's value after an arrow key: the typed text (else the
 /// field's value) one step up or down, ten with Shift, within its limits.
 pub(crate) fn arrow_step(typed: &str, facts: crate::v4_compile::NumberFacts, key: &str) -> f64 {
-    let current = typed
-        .trim()
-        .parse::<f64>()
-        .ok()
+    let current = read_number(typed, &facts.value.to_string())
+        .and_then(|n| n.parse::<f64>().ok())
         .filter(|n| n.is_finite())
         .unwrap_or(facts.value);
     let step = if facts.step > 0. { facts.step } else { 1. };
@@ -531,6 +560,12 @@ pub struct SurfaceView {
     /// the frame (scrolled out of the rendered rows, deleted, another
     /// generation) is hovered by nothing.
     hovered_groups: BTreeSet<Id>,
+    /// The hover group the keyboard is in: Tab reaches the marks that show
+    /// only on hover.
+    keyed_group: Option<Id>,
+    /// The pointer crossed a group that waits (`hover_waits`) while the panel
+    /// scrolled: the groups are found again once the scroll rests.
+    groups_crossed: bool,
     /// The hover groups the last frame painted, with their hitboxes; filled
     /// while painting, taken by the next render.
     painted_groups: Rc<RefCell<HashMap<Id, gpui::HitboxId>>>,
@@ -569,6 +604,8 @@ pub struct SurfaceView {
     /// The control the left button is down on: it shows pressed (a deeper
     /// wash than hover) until the button comes up, as a Mac button does.
     pressed: Option<Id>,
+    /// The section heading that shows its chevron.
+    heading: HeadingHover,
     scrolls: BTreeMap<Id, ScrollHandle>,
     leases: BTreeMap<Id, Option<SharedString>>,
     option_sets: BTreeMap<Id, Value>,
@@ -832,6 +869,8 @@ impl SurfaceView {
         let mut this = Self {
             panel_build: None,
             hovered_groups: BTreeSet::new(),
+            keyed_group: None,
+            groups_crossed: false,
             painted_groups: Rc::default(),
             build_painted: Cell::new(u64::MAX),
             runtime,
@@ -861,6 +900,7 @@ impl SurfaceView {
             motion: Default::default(),
             washes: Default::default(),
             pressed: None,
+            heading: HeadingHover::default(),
             ready_text: None,
             presence: HashMap::new(),
             subscriptions: BTreeMap::new(),
@@ -1582,7 +1622,7 @@ impl SurfaceView {
     /// ids, so nothing bound to the old tree may carry over.
     fn restart(&mut self, cx:&mut Context<Self>) {
         if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
-        self.colour_bounds.set(None);
+        self.natives.set_cover(&self.colour_bounds, None, cx);
         self.quote_selection = Default::default();
         self.disclosures.clear();
         self.sent_ranges.clear();
@@ -1690,7 +1730,7 @@ impl SurfaceView {
         };
         if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
             if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
-        self.colour_bounds.set(None);
+        self.natives.set_cover(&self.colour_bounds, None, cx);
             if self.scrub_busy || self.scrub_gesture.is_some() || !self.scrub_ops.is_empty() {self.scrub_ops.push_back(ScrubOp::Finish(false));self.scrub_pump(cx);}
         }
 
@@ -1791,7 +1831,8 @@ impl SurfaceView {
             }
             let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
                 .then(|| control_kind(&self.publication.panel, node))
-                .flatten();
+                .flatten()
+                .filter(|_| !crate::v4_compile::segmented_well(&surface, node));
             if let Some(kind) = kind {
                 if !self.controls.contains_key(&id) && self.cull_large() && self.in_scroller(id) {
                     // Made when its row is first built (`v4_cull`).
@@ -2365,6 +2406,8 @@ impl SurfaceView {
                 // The field is reused after a retheme. Reset the bare
                 // flag too when the enclosing custom fill disappears.
                 f.set_bare(field_bare);
+                f.set_segment(view.segment);
+                f.set_prefix(view.prefix.clone());
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
@@ -2429,6 +2472,8 @@ impl SurfaceView {
             // A composer's panel draws the surface it is written on; a
             // colour's hex stands in its row's well.
             field.set_bare(field_bare);
+            field.set_segment(view.segment);
+            field.set_prefix(view.prefix.clone());
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
                 field.set_code(pm_design::MONO_FONT);
@@ -2437,6 +2482,9 @@ impl SurfaceView {
             field.set_placeholder(&placeholder);
             field.set_unit(unit);
             field.set_stepper(stepper);
+            if kind.number() {
+                field.set_number_reader(number_reader());
+            }
             if let Some(epoch) = composer_epoch {
                 // It opens on the draft, whoever wrote it.
                 let put = meta.and_then(|m| m.get("hostValue")).and_then(Value::as_u64);
@@ -3683,7 +3731,7 @@ impl SurfaceView {
                     v.scrub_pump(cx);
                 }
                 v.colour = None;
-                v.colour_bounds.set(None);
+                v.natives.set_cover(&v.colour_bounds, None, cx);
                 let focus = v.focus.get(&id).cloned();
                 if let Some(focus) = focus {
                     let handle = v.window;
@@ -5271,14 +5319,15 @@ impl SurfaceView {
     fn hover_probe(&self, id: Id, cx: &mut Context<Self>) -> AnyElement {
         let (painted, view) = (self.painted_groups.clone(), cx.entity().downgrade());
         let rendered = self.hovered_groups.contains(&id);
+        let waits = self.hover_waits(id);
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
             move |_, hitbox, window, cx| {
                 painted.borrow_mut().insert(id, hitbox.id);
-                if hitbox.is_hovered(window) != rendered {
+                if Self::hovers(hitbox.id, window, cx) != rendered {
                     let view = view.clone();
                     cx.defer(move |cx| {
-                        let _ = view.update(cx, |_, cx| cx.notify());
+                        let _ = view.update(cx, |v, cx| v.cross_group(waits, cx));
                     });
                 }
             },
@@ -5286,6 +5335,24 @@ impl SurfaceView {
         .absolute()
         .inset_0()
         .into_any_element()
+    }
+    /// Whether the pointer hovers `group`, by the rule `on_hover` tells it: a
+    /// drag hovers nothing, or its group would never hear it left.
+    fn hovers(group: gpui::HitboxId, window: &Window, cx: &App) -> bool {
+        !cx.has_active_drag() && !window.pointer_hover_suppressed() && group.is_hovered(window)
+    }
+    /// The pointer crossed a hover group: the next draw finds the groups
+    /// under it. Properties' wells, many to a scroll step, wait for it to
+    /// rest: its steps replay the page as it was drawn.
+    fn cross_group(&mut self, waits: bool, cx: &mut Context<Self>) {
+        if waits && self.scrolling() {
+            self.groups_crossed = true;
+        } else {
+            cx.notify();
+        }
+    }
+    fn hover_waits(&self, id: Id) -> bool {
+        self.prepared.node(id).is_some_and(|n| n.hover_waits)
     }
     /// The hover group the pointer is over, by its semantic id (tests).
     #[cfg(test)]
@@ -5304,23 +5371,27 @@ impl SurfaceView {
             .map(|h| f32::from(h.offset().x).abs() + f32::from(h.offset().y).abs())
             .sum()
     }
-    /// A `hoverOnly` node shows while the hover group holding it is hovered,
-    /// a `hoverHide` one until then; every other node always.
+    /// The hover group `id` stands in.
+    fn hover_group_of(&self, id: Id) -> Option<Id> {
+        let mut at = self.prepared.node(id)?.parent;
+        while let Some(node) = at.and_then(|id| self.prepared.node(id)) {
+            if node.hover_group {
+                return Some(node.id);
+            }
+            at = node.parent;
+        }
+        None
+    }
+    /// A `hoverOnly` node shows while the hover group holding it is hovered
+    /// or has the keyboard, a `hoverHide` one until then; every other node
+    /// always.
     fn hover_shown(&self, id: Id) -> bool {
         let Some(shows) = self.prepared.node(id).and_then(|n| n.hover_shows) else {
             return true;
         };
-        let mut at = self.prepared.node(id).and_then(|n| n.parent);
-        while let Some(parent) = at {
-            let Some(node) = self.prepared.node(parent) else {
-                break;
-            };
-            if node.hover_group {
-                return self.hovered_groups.contains(&parent) == shows;
-            }
-            at = node.parent;
-        }
-        !shows
+        self.hover_group_of(id).is_some_and(|group| {
+            self.hovered_groups.contains(&group) || self.keyed_group == Some(group)
+        }) == shows
     }
     /// Draw the published search field and kit switch when no AppKit slot exists.
     fn offscreen_control(
@@ -5414,7 +5485,8 @@ impl SurfaceView {
             // A control whose node may shrink gives way (and truncates)
             // before its row pushes later controls out of the panel.
             let shrinks = node.style.flex_shrink.is_some_and(|s| s > 0.);
-            let (fill, width) = control.read_with(cx, |c, _| (c.fill, c.width()));
+            let (fill, width, overhang) =
+                control.read_with(cx, |c, _| (c.fill, c.width(), c.overhang()));
             if fill != shrinks {
                 control.update(cx, |c, _| c.fill = shrinks);
             }
@@ -5430,8 +5502,18 @@ impl SurfaceView {
                     .min_w(px(0.))
                     .h(px(t.metrics.field))
                     .rounded(px(t.metrics.inner_radius))
-                    .bg(crate::v4_compile::well(t))
+                    .when(!node.segment, |d| {
+                        d.bg(crate::v4_compile::well(t)).shadow(pm_shell::kit::well_edge(t))
+                    })
                     .overflow_hidden()
+            } else if node.segment && node.component == Some(Component::Checkbox) {
+                // A check on a cell's line, before its name.
+                div()
+                    .flex_none()
+                    .w(px(width - 2. * overhang))
+                    .h(px(t.metrics.field))
+                    .flex()
+                    .items_center()
             } else if control.read(cx).stretches() {
                 // A segmented control its panel lets grow fills its row.
                 div().w_full()
@@ -5444,6 +5526,9 @@ impl SurfaceView {
                     .flex_shrink(1.)
                     .min_w(px(0.))
                     .overflow_hidden()
+            } else if overhang > 0. {
+                // As wide as the mark that is seen: its hit area reaches past.
+                div().flex_none().w(px(width - 2. * overhang))
             } else {
                 div().flex_none()
             };
@@ -5491,6 +5576,13 @@ impl SurfaceView {
                     .ml(px(-t.space.hair))
                     .child(control.clone())
                     .into_any_element()
+            } else if overhang > 0. {
+                div()
+                    .relative()
+                    .left(px(-overhang))
+                    .w(px(width))
+                    .child(control.clone())
+                    .into_any_element()
             } else {
                 control.clone().into_any_element()
             };
@@ -5512,6 +5604,17 @@ impl SurfaceView {
         {
             let ink = pm_design::color::mix(ink_of(color), self.table.tokens.colors.text, lit);
             element = element.text_color(rgb(ink));
+        }
+        // The whole well shows that it is being typed in, not only the part
+        // its field stands in.
+        if node.cell
+            && node.children.iter().any(|child| {
+                self.fields
+                    .get(child)
+                    .is_some_and(|field| field.read(cx).is_editing())
+            })
+        {
+            element = element.shadow(pm_shell::kit::editing_edge(&self.table.tokens));
         }
         if node.hover_group
             && self.hovered_groups.contains(&id)
@@ -6282,7 +6385,7 @@ impl SurfaceView {
         // animation must not paint a wash behind a ring-only grid card.
         // A split pill's part washes through the pill its row draws.
         let own_wash = !node.selection_ring_only && node.pill != Some(pm_shell::pill::Role::Part);
-        let pressed = self.pressed == Some(id) && own_wash;
+        let pressed = self.pressed == Some(id) && own_wash && !node.still;
         let (text, translucency) = (self.table.tokens.colors.text, self.table.tokens.translucency);
         let styled = node.control_style.as_ref().filter(|cs| cs.has_override);
         if let Some(cs) = styled {
@@ -7157,7 +7260,7 @@ impl SurfaceView {
         // A selectable item (a media row is a `cell` with `aria-selected`)
         // or a control by role washes; a plain container does not.
         let wash = washes(node);
-        if wash {
+        if wash && !node.cell {
             // Pressed while the button is down on it; any release ends it.
             element = element
                 .on_mouse_down(
@@ -7184,15 +7287,22 @@ impl SurfaceView {
                     }),
                 );
         }
-        let group = node.hover_group;
+        let (group, waits) = (node.hover_group, node.hover_waits);
+        // A section heading draws no wash; its chevron shows instead.
+        let still = node.still;
         let part = node.pill == Some(pm_shell::pill::Role::Part);
-        if wash || events.hover || group {
+        if wash || events.hover || group || still {
             element = element.on_hover(cx.listener(move |v, hovered: &bool, window, cx| {
                 // The pointer crossed a group: draw again, which finds the
                 // groups under it (`hovered_groups`).
                 if group {
-                    let _ = hovered;
-                    cx.notify();
+                    v.cross_group(waits, cx);
+                }
+                if still {
+                    v.heading.cross(id, *hovered);
+                    if !v.scrolling() && v.heading.settle() {
+                        cx.notify();
+                    }
                 }
                 if wash {
                     // While the panel scrolls, the rows move under a still
@@ -7516,6 +7626,9 @@ impl SurfaceView {
                 .inset_0(),
             );
         }
+        if let Some(prefix) = &node.prefix {
+            element = element.child(prefix.element(t, window));
+        }
         match &node.kit {
             // The drawn check (no AppKit slot): the look's checkbox family,
             // `secondary` in the stock look; the mark is cut out of the box.
@@ -7668,10 +7781,13 @@ impl SurfaceView {
                     .copied()
                     .unwrap_or(*open);
                 let group: SharedString = format!("disclosure-{}", node.id).into();
+                let shown = self.heading.shows(node.id);
                 element = element.group(group.clone()).child(
                     div()
-                        .when(open && !always_show, |d| {
-                            d.opacity(0.).group_hover_style(group, |s| s.opacity(1.))
+                        .when(open && !always_show && !shown, |d| {
+                            d.opacity(0.).when(!node.still, |d| {
+                                d.group_hover_style(group, |s| s.opacity(1.))
+                            })
                         })
                         .child(pm_shell::symbol::symbol(
                             if open {
@@ -7805,7 +7921,7 @@ impl SurfaceView {
                         .as_ref()
                         .filter(|cs| cs.has_override)
                         .and_then(|cs| cs.muted_text_color.or(cs.text_color))
-                        .unwrap_or(t.colors.secondary)
+                        .unwrap_or(t.colors.text)
                 };
                 // Native slots return before decoration. This is the kit's
                 // real non-AppKit rendering, using the same published title.
@@ -7813,9 +7929,10 @@ impl SurfaceView {
                     .gap(px(t.metrics.gap))
                     .child(div().flex_1().min_w(px(0.)).truncate().child(text.clone()))
                     .child(pm_shell::symbol::symbol(
+                        // As AppKit draws it in the pop-ups beside this one.
                         "chevron.up.chevron.down",
                         t.metrics.symbol_inline,
-                        pm_shell::symbol::Weight::Regular,
+                        pm_shell::symbol::Weight::Medium,
                         chevron_color,
                         window,
                     ));
@@ -8079,6 +8196,31 @@ fn file_drop(paths: &[std::path::PathBuf], alt: bool) -> EventDetail {
 const TURN_KEY: Id = 1 << 62;
 /// Marks a split pill part's lit (brightening) value in the motion values.
 const LIT_KEY: Id = 1 << 61;
+/// The section heading whose chevron shows: the one under the pointer. It
+/// holds while the panel scrolls, whose steps replay the rows as they were
+/// drawn, and catches up once the scroll rests.
+#[derive(Default)]
+struct HeadingHover {
+    under: Option<Id>,
+    shown: Option<Id>,
+}
+impl HeadingHover {
+    fn cross(&mut self, id: Id, hovered: bool) {
+        if hovered {
+            self.under = Some(id);
+        } else if self.under == Some(id) {
+            self.under = None;
+        }
+    }
+    /// Shows the chevron of the heading under the pointer; whether that
+    /// changed.
+    fn settle(&mut self) -> bool {
+        std::mem::replace(&mut self.shown, self.under) != self.under
+    }
+    fn shows(&self, id: Id) -> bool {
+        self.shown == Some(id)
+    }
+}
 /// Marks a revealed node's spring-in value in the motion values.
 const REVEAL_KEY: Id = 1 << 60;
 const FOLDER_KEY: Id = 1 << 59;
@@ -8100,9 +8242,10 @@ fn clickable(node: &NodeView) -> bool {
 /// item, a media row, is one by its role), a container that listens to
 /// clicks to keep them from its list does not.
 fn washes(node: &NodeView) -> bool {
-    clickable(node)
+    node.cell || clickable(node)
         && (node.component.is_some() || node.control_role)
         && !node.selection_ring_only
+        && !node.still
 }
 
 /// A token colour as GPUI holds it, back to 0xRRGGBB.
@@ -8121,11 +8264,23 @@ impl Render for SurfaceView {
         // Split pills set their parts' ink again as they are built.
         self.pill_ink.borrow_mut().clear();
         let painted = std::mem::take(&mut *self.painted_groups.borrow_mut());
+        let (scrolling, before) = (self.scrolling(), std::mem::take(&mut self.hovered_groups));
         self.hovered_groups = painted
             .into_iter()
-            .filter(|(_, hitbox)| hitbox.is_hovered(window))
+            .filter(|(id, hitbox)| {
+                if scrolling && self.hover_waits(*id) {
+                    before.contains(id)
+                } else {
+                    Self::hovers(*hitbox, window, cx)
+                }
+            })
             .map(|(id, _)| id)
             .collect();
+        self.keyed_group = window
+            .last_input_was_keyboard()
+            .then(|| self.focused_node(window))
+            .flatten()
+            .and_then(|id| self.hover_group_of(id));
         if self.focus_requested.is_some() && pm_shell::typing::expecting() {
             self.typing_ready(cx);
         }
@@ -8264,13 +8419,25 @@ impl Render for SurfaceView {
             .child(Self::tracking(cx, self.origin.clone()))
             .children(self.colour.as_ref().map(|(id, picker, _)| {
                 let bounds = self.anchors.borrow().get(id).copied().unwrap_or_default();
-                let width=px(t.metrics.color_picker_width);
-                let height=px(t.metrics.color_picker_plane_height+t.metrics.control+2.*t.space.md+t.space.sm);
-                let margin=px(t.space.lg);let gap=px(t.space.sm);
-                let x=(bounds.origin.x+bounds.size.width-width).max(margin).min((viewport.width-width-margin).max(margin));
-                let below=bounds.origin.y+bounds.size.height+gap;
-                let y=if below+height<=viewport.height-margin {below}else{(bounds.origin.y-gap-height).max(margin)};
-                let recorded = self.colour_bounds.clone();
+                let width = px(t.metrics.color_picker_width);
+                let height = px(picker.read(cx).height());
+                let (margin, gap) = (px(t.space.lg), px(t.space.md));
+                let last = point(viewport.width - width - margin, viewport.height - height - margin);
+                // Beside the panel, so what it changes stays in sight: before
+                // it, else after it. With room on neither side, under the well.
+                let before = self.origin.get().x - gap - width;
+                let after = bounds.right() + px(t.metrics.inset) + gap;
+                let at = if before >= margin {
+                    point(before, bounds.origin.y - margin)
+                } else if after <= last.x {
+                    point(after, bounds.origin.y - margin)
+                } else {
+                    let below = bounds.bottom() + gap;
+                    let above = bounds.origin.y - gap - height;
+                    point(bounds.right() - width, if below <= last.y { below } else { above })
+                };
+                let (x, y) = (at.x.min(last.x).max(margin), at.y.min(last.y).max(margin));
+                let (natives, recorded) = (self.natives.clone(), self.colour_bounds.clone());
                 deferred(
                     anchored()
                         .position(point(x,y))
@@ -8281,7 +8448,7 @@ impl Render for SurfaceView {
                                 .child(
                                     canvas(
                                         |_, _, _| (),
-                                        move |bounds, _, _, _| recorded.set(Some(bounds)),
+                                        move |bounds, _, _, cx| natives.set_cover(&recorded, Some(bounds), cx),
                                     )
                                     .absolute()
                                     .inset_0(),
@@ -8331,6 +8498,16 @@ impl Tooltip {
             source: Some((view, id)),
         }
     }
+    /// A value being typed or scrubbed is not covered by its own name.
+    fn in_the_way(&self, cx: &App) -> bool {
+        self.source
+            .as_ref()
+            .and_then(|(view, _)| view.upgrade())
+            .is_some_and(|view| {
+                let view = view.read(cx);
+                view.scrub.is_some() || view.fields.values().any(|f| f.read(cx).is_editing())
+            })
+    }
     /// Its node's title now (the last one, when the node has none left).
     pub(crate) fn current_title(&mut self, cx: &App) -> SharedString {
         if let Some(title) = self.source.as_ref().and_then(|(view, id)| {
@@ -8344,6 +8521,9 @@ impl Tooltip {
 }
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.in_the_way(cx) {
+            return div().into_any_element();
+        }
         self.current_title(cx);
         let t = &self.tokens;
         // Line 1 names the thing (with its shortcut); an optional line 2,
@@ -8359,6 +8539,7 @@ impl Render for Tooltip {
             .and_then(|cs| cs.muted_text_color.or(cs.text_color))
             .unwrap_or(t.colors.secondary);
         let mut bubble = div()
+            .debug_selector(|| "v4-tooltip".into())
             .flex()
             .flex_col()
             .px(px(t.metrics.gap))
@@ -8379,7 +8560,7 @@ impl Render for Tooltip {
         if let Some(style) = &self.resolved {
             bubble = pm_shell::kit::apply_resolved_surface(bubble, style);
         }
-        bubble
+        bubble.into_any_element()
     }
 }
 /// What to announce: statuses that appeared or changed since the last frame,
@@ -9038,8 +9219,22 @@ mod tests {
         assert_eq!(super::arrow_step("9.95", facts, "shiftUp"), 10.);
         let whole = crate::v4_compile::NumberFacts { step: 1., ..facts };
         assert_eq!(super::arrow_step("3", whole, "down"), 2.);
+        // A sum typed first is worked out from what the field holds.
+        let held = crate::v4_compile::NumberFacts { value: 4., ..whole };
+        assert_eq!(super::arrow_step("*2", held, "up"), 9.);
         let unstepped = crate::v4_compile::NumberFacts { step: 0., ..facts };
         assert_eq!(super::arrow_step("3", unstepped, "up"), 4.);
+    }
+
+    #[test]
+    fn a_number_field_works_out_what_is_typed_in_it() {
+        let read = |typed: &str, held: &str| super::read_number(typed, held);
+        assert_eq!(read("960/2", "0").as_deref(), Some("480"));
+        assert_eq!(read("+=10", "5").as_deref(), Some("15"));
+        assert_eq!(read(" 50% ", "100").as_deref(), Some("50"));
+        assert_eq!(read("-12.5", "3").as_deref(), Some("-12.5"));
+        assert_eq!(read("wide", "3"), None);
+        assert_eq!(read("", "3"), None);
     }
 
     #[test]

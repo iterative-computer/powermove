@@ -470,9 +470,9 @@ impl SurfaceView {
         }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(WHEEL_REST).await;
-            let _ = this.update(cx, |v, _| {
+            let _ = this.update(cx, |v, cx| {
                 if v.cull.wheeling == Some(step) {
-                    v.end_scroll();
+                    v.end_scroll(cx);
                 }
             });
         })
@@ -517,7 +517,7 @@ impl SurfaceView {
                     let view = view.clone();
                     window.on_mouse_event(move |_: &gpui::MouseMoveEvent, phase, _, cx| {
                         if phase == gpui::DispatchPhase::Bubble {
-                            let _ = view.update(cx, |v, _| v.end_scroll());
+                            let _ = view.update(cx, |v, cx| v.end_scroll(cx));
                         }
                     });
                 },
@@ -527,8 +527,12 @@ impl SurfaceView {
         )
     }
     /// The scroll ended (its steps rested, or the pointer moved).
-    fn end_scroll(&mut self) {
+    fn end_scroll(&mut self, cx: &mut gpui::Context<Self>) {
         self.cull.wheeling = None;
+        let crossed = std::mem::take(&mut self.groups_crossed);
+        if self.heading.settle() || crossed {
+            cx.notify();
+        }
     }
     /// Whether the panel is being scrolled (its body or its own scrollers),
     /// until the steps rest or the pointer moves.

@@ -120,10 +120,10 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.chooser_mark` | Agent chooser mark size (rail, rows) | 16 | 16 | 16 | 16 |
 | `metrics.chooser_rail` | Agent chooser harness rail width | 36 | 36 | 36 | 36 |
 | `metrics.clip_radius` | Timeline clip bar corner radius | 6 | 6 | 6 | 6 |
-| `metrics.color_picker_plane_height` | Height of the colour saturation plane and vertical tracks | 256 | 256 | 256 | 256 |
-| `metrics.color_picker_plane_width` | Width of the colour saturation and brightness plane | 230 | 230 | 230 | 230 |
+| `metrics.color_picker_plane_height` | Height of the colour saturation plane and vertical tracks | 208 | 208 | 208 | 208 |
+| `metrics.color_picker_plane_width` | Width of the colour saturation and brightness plane | 224 | 224 | 224 | 224 |
 | `metrics.color_picker_track` | Width of the colour hue and opacity tracks | 14 | 14 | 14 | 14 |
-| `metrics.color_picker_width` | Width of the shared anchored colour picker | 535 | 535 | 535 | 535 |
+| `metrics.color_picker_width` | Width of the shared anchored colour picker | 520 | 520 | 520 | 520 |
 | `metrics.column_least` | Narrowest side column | 200 | 200 | 200 | 200 |
 | `metrics.column_most` | Widest side column | 760 | 760 | 760 | 760 |
 | `metrics.comp_tab_close` | Composition tab close button width | 16 | 16 | 16 | 16 |
@@ -156,7 +156,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.export_job_row` | Two-line export job row height | 44 | 44 | 44 | 44 |
 | `metrics.export_preview` | Export progress sheet's picture of the frame last encoded | 315 | 315 | 315 | 315 |
 | `metrics.fader_knob` | Mixer fader knob height | 14 | 14 | 14 | 14 |
-| `metrics.field` | Value well height inside a row | 22 | 22 | 22 | 22 |
+| `metrics.field` | Value well height inside a row | 24 | 24 | 24 | 24 |
 | `metrics.field_menu_height` | Field menu maximum height | 280 | 280 | 280 | 280 |
 | `metrics.field_menu_width` | Field menu width | 300 | 300 | 300 | 300 |
 | `metrics.form_row` | Minimum Settings row height | 40 | 40 | 40 | 40 |
@@ -177,6 +177,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.hit` | Minimum pointer target | 24 | 24 | 24 | 24 |
 | `metrics.inner_radius` | Control nested in a control (segment in a track) | 6 | 6 | 6 | 6 |
 | `metrics.inset` | Content inset inside a panel | 12 | 12 | 12 | 12 |
+| `metrics.inspector_row` | Inspector row height | 32 | 32 | 32 | 32 |
 | `metrics.keyboard_step` | Splitter arrow-key step | 10 | 10 | 10 | 10 |
 | `metrics.keyframe` | Keyframe diamond size | 9 | 9 | 9 | 9 |
 | `metrics.kind_badge` | Layer-kind badge square in the timeline and Project list | 18 | 18 | 18 | 18 |
@@ -213,6 +214,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.panel_least` | Least height of a docked panel | 88 | 88 | 88 | 88 |
 | `metrics.panel_radius` | Panel corner radius | 12 | 12 | 12 | 12 |
 | `metrics.pasteboard_opacity` | Opacity of selected layers drawn outside the frame | 0.35 | 0.35 | 0.35 | 0.35 |
+| `metrics.percent_field` | A percentage beside what it qualifies (a colour's opacity) | 48 | 48 | 48 | 48 |
 | `metrics.pill_inset` | Track-to-segment padding and segment gap | 2 | 2 | 2 | 2 |
 | `metrics.pill_radius` | Segmented track and tab-strip corner | 8 | 8 | 8 | 8 |
 | `metrics.playhead` | Playhead line width | 1 | 1 | 1 | 1 |

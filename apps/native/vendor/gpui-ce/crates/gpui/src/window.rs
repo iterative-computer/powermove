@@ -3640,7 +3640,8 @@ impl Window {
         self.pointer_hover_suppressed = suppressed;
     }
 
-    pub(crate) fn pointer_hover_suppressed(&self) -> bool {
+    /// Whether hover is suppressed for such a gesture.
+    pub fn pointer_hover_suppressed(&self) -> bool {
         self.pointer_hover_suppressed
     }
 

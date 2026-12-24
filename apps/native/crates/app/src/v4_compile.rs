@@ -1,6 +1,7 @@
 //! Publication-time compilation of accepted surfaces into immutable render facts.
 //! Runs on a worker. Render reads these facts; it never parses JSON or token paths.
 use gpui::{Styled, *};
+use pm_shell::text::FieldPrefix;
 use pm_design::{
     ControlMaterial, ControlStyleRegistry, ResolvedControlStyle, Tokens,
     look::{Host, Slot},
@@ -72,6 +73,30 @@ impl TokenTable {
 /// vanished on the panel's composite.
 pub fn well(t: &pm_design::Tokens) -> gpui::Rgba {
     pm_shell::kit::ink(t.colors.text, t.translucency.hover)
+}
+/// A flag the kit's component set on its node (`metadata.pmKit`).
+fn kit_flag(node: &Node, name: &str) -> bool {
+    node.props
+        .get("metadata")
+        .and_then(|m| m.get("pmKit"))
+        .and_then(|kit| kit.get(name))
+        == Some(&Value::Bool(true))
+}
+/// A segmented control that is a cell's value: drawn as that well, so it is
+/// as tall and as square as the wells beside it, which AppKit's capsule is not.
+pub(crate) fn segmented_well(surface: &Surface, node: &Node) -> bool {
+    Component::of(node) == Some(Component::SegmentedControl)
+        && node
+            .parent
+            .and_then(|p| surface.node(p))
+            .is_some_and(|p| p.props.get("data-pm-slot").and_then(Value::as_str) == Some("cell"))
+}
+/// `style` as a value well: its fill, its edge and its corners.
+fn walled(style: StyleRefinement, t: &pm_design::Tokens) -> StyleRefinement {
+    style
+        .bg(well(t))
+        .shadow(pm_shell::kit::well_edge(t))
+        .rounded(px(t.metrics.inner_radius))
 }
 /// Typed per-panel surface metadata shared by `v4_compile` and `v4_view`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +308,15 @@ pub struct NodeView {
     pub well: bool,
     /// A text field inside a well its row draws (a colour's hex).
     pub bare: bool,
+    /// One property's well, holding what it is edited with.
+    pub cell: bool,
+    /// A section's own heading: no wash under the pointer, which would stop
+    /// short of the action beside it. Its chevron answers instead.
+    pub still: bool,
+    /// Stands in a cell: no well of its own.
+    pub segment: bool,
+    /// What the value is (an axis letter, a glyph), inside its well.
+    pub prefix: Option<FieldPrefix>,
     /// A text field for source text (`metadata.code`): the fixed-width
     /// face, no spelling or substitutions.
     pub code: bool,
@@ -375,6 +409,10 @@ pub struct NodeView {
     /// `metadata.hoverGroup`: the host keeps whether the pointer is over
     /// this node (a row), and draws its hover itself: no publication.
     pub hover_group: bool,
+    /// `metadata.hoverGroup: "rest"`: while the panel scrolls, the group
+    /// under the pointer waits for it to rest, where a list's rows light as
+    /// they pass.
+    pub hover_waits: bool,
     /// `metadata.hoverStyle`: the group's look while hovered (its
     /// `background`), compiled as `style` is.
     pub hover_background: Option<gpui::Fill>,
@@ -962,9 +1000,24 @@ fn compile(
             }
             // Band rows (the timeline outline) share their band with native
             // track rows: selection spans the whole row, as in After Effects.
-            Some(Component::InspectorRow | Component::ListItem | Component::TreeItem) => {
+            Some(Component::InspectorRow) => {
+                sheet.flex_row().items_center().min_h(px(t.metrics.inspector_row))
+            }
+            Some(Component::ListItem | Component::TreeItem) => {
                 sheet.flex_row().items_center().min_h(px(t.metrics.row))
             }
+            // The drawn check stands on its row's middle line.
+            Some(Component::Checkbox) => sheet.flex_row().items_center(),
+            // A ruled section's chevron follows its title: the far end of
+            // the heading is the section's actions.
+            Some(Component::DisclosureButton) if kit_flag(node, "still") => sheet
+                .flex_row_reverse()
+                .justify_start()
+                .items_center()
+                .w_full()
+                .gap(px(t.space.xs))
+                .pl(px(t.metrics.inset))
+                .min_h(px(recipe.hit)),
             // A section heading starts on the row-label inset; its chevron is
             // trailing and shows on hover or while collapsed (language §9).
             Some(Component::DisclosureButton) => sheet
@@ -1026,6 +1079,12 @@ fn compile(
                 .gap(px(t.metrics.gap)),
             Some(Component::List | Component::Tree) => sheet.flex_1(),
             // Sections stand a gap apart; the heading is a row of its own.
+            // A ruled one is parted by a hairline across the panel instead.
+            Some(Component::DisclosureGroup) if kit_flag(node, "ruled") => sheet
+                .w_full()
+                .pb(px(if kit_flag(node, "inert") { 0. } else { t.space.xs }))
+                .border_t(px(t.metrics.border))
+                .border_color(rgb(t.colors.hairline)),
             Some(Component::DisclosureGroup) => sheet.w_full().mt(px(t.metrics.gap)),
             // Indeterminate: a small spinner leads the label, as AppKit's
             // spinning indicator beside "Checking…"; determinate: a bar
@@ -1071,7 +1130,13 @@ fn compile(
         .parent
         .and_then(|p| surface.node(p))
         .is_some_and(|p| p.props.get("data-pm-slot").and_then(Value::as_str) == Some("value"));
-    let slot_control = in_value_slot
+    // One property's well (`cell`): its axes, its value or its menu and its
+    // keyframe mark stand in it side by side, none with a well of its own.
+    let in_cell = node
+        .parent
+        .and_then(|p| surface.node(p))
+        .is_some_and(|p| p.props.get("data-pm-slot").and_then(Value::as_str) == Some("cell"));
+    let slot_control = (in_value_slot || in_cell)
         && matches!(
             component,
             Some(
@@ -1106,17 +1171,21 @@ fn compile(
     // In an inspector value column a segmented control is a compact,
     // field-high track filling the column (above); its segments share it
     // equally (Align: three cells, as wide as the wells beside it) and stay
-    // concentric (language §9).
+    // concentric (language §9). Standing for a cell's value it is that well,
+    // with the edge and the glyph size of the wells beside it.
     let slot_of = |id: Option<Id>| {
         id.and_then(|p| surface.node(p))
             .and_then(|p| p.props.get("data-pm-slot"))
             .and_then(Value::as_str)
-            == Some("value")
+            .is_some_and(|slot| matches!(slot, "value" | "cell"))
     };
     let compact = match component {
-        Some(Component::SegmentedControl) => in_value_slot,
+        Some(Component::SegmentedControl) => in_value_slot || in_cell,
         Some(Component::Segment) => slot_of(node.parent.and_then(|p| surface.node(p)?.parent)),
         _ => false,
+    };
+    let own_well = |id: Option<Id>| {
+        id.and_then(|c| surface.node(c)).is_some_and(|c| segmented_well(surface, c))
     };
     if compact {
         let inset = t.metrics.control_radius - t.metrics.inner_radius;
@@ -1134,11 +1203,18 @@ fn compile(
                 .gap(px(inset))
                 .rounded(px(t.metrics.inner_radius))
         };
+        if own_well(Some(node.id)) {
+            compiled.sheet = walled(compiled.sheet.border(px(0.)), t);
+        } else if own_well(node.parent) {
+            let height = px(t.metrics.field - 2. * inset);
+            compiled.sheet = compiled.sheet.px(px(0.)).min_w(px(0.)).h(height).min_h(height);
+            compiled.symbol_size = Some(t.metrics.symbol_inline);
+        }
     }
     // A host-menu trigger in the value column (Font, Fill) reads as a well.
     // Icon actions beside wells (Position's Pad) keep their hit square.
     let titled = !node.children.is_empty() || !node.text.is_empty();
-    if in_value_slot && titled && component == Some(Component::ToolbarItem) {
+    if (in_value_slot || in_cell) && titled && component == Some(Component::ToolbarItem) {
         compiled.sheet = compiled
             .sheet
             .flex_1()
@@ -1146,8 +1222,20 @@ fn compile(
             .overflow_hidden()
             .h(px(t.metrics.field))
             .min_h(px(t.metrics.field))
-            .px(px(t.metrics.gap))
-            .bg(well(t))
+            .px(px(t.metrics.gap));
+        if !in_cell {
+            compiled.sheet = walled(compiled.sheet, t);
+        }
+    } else if in_cell && component == Some(Component::ToolbarItem) {
+        // A mark at a cell's end (keyframe, link): narrower than an action
+        // of its own, so the value keeps the room.
+        compiled.sheet = compiled
+            .sheet
+            .flex_none()
+            .w(px(t.metrics.field - t.space.xs))
+            .min_w(px(t.metrics.field - t.space.xs))
+            .h(px(t.metrics.field))
+            .min_h(px(t.metrics.field))
             .rounded(px(t.metrics.inner_radius));
     }
     // A colour well is a field-high square holding its chip; alone it is
@@ -1165,19 +1253,68 @@ fn compile(
             .h(side)
             .min_h(side)
             .rounded(px(t.metrics.inner_radius));
-        if !in_colour {
-            compiled.sheet = compiled.sheet.bg(well(t));
+        if in_cell {
+            compiled.sheet.background = None;
+        } else if !in_colour {
+            compiled.sheet = walled(compiled.sheet, t);
         }
+    }
+    if in_cell && matches!(component, Some(Component::NumberField | Component::TextField | Component::PopUpButton)) {
+        compiled.sheet.background = None;
+        compiled.sheet.box_shadow = None;
+        if node.r#type != "textarea" {
+            compiled.sheet = compiled.sheet.h(px(t.metrics.field)).min_h(px(t.metrics.field));
+        }
+    }
+    // Only as wide as its box: what follows stands a gap from it.
+    if component == Some(Component::Checkbox) {
+        compiled.sheet = compiled.sheet.flex_none().min_w(px(t.metrics.symbol_panel));
     }
     // The hex beside it draws no well of its own, with or without an editor
     // (a locked layer's hex is the dimmed value with no editor).
     if in_colour && component == Some(Component::TextField) {
         compiled.sheet.background = None;
+        compiled.sheet.box_shadow = None;
+    }
+    let plain_cell = node.props.get("metadata").and_then(|m| m.get("plain")) == Some(&Value::Bool(true));
+    if in_cell && component == Some(Component::Checkbox) {
+        compiled.sheet = compiled.sheet.h(px(t.metrics.field)).min_h(px(t.metrics.field));
+    }
+    if in_cell && node.r#type == "text" {
+        compiled.sheet = compiled
+            .sheet
+            .flex_1()
+            .flex_row()
+            .items_center()
+            .h(px(t.metrics.field))
+            .min_h(px(t.metrics.field));
+    }
+    let prefix = node
+        .props
+        .get("metadata")
+        .and_then(|m| m.get("prefix"))
+        .and_then(|p| {
+            let named = |key: &str| {
+                p.get(key).and_then(Value::as_str).map(|s| SharedString::from(s.to_owned()))
+            };
+            named("text")
+                .map(FieldPrefix::Text)
+                .or_else(|| named("symbol").map(FieldPrefix::Symbol))
+        });
+    if prefix.is_some() {
+        compiled.sheet = compiled.sheet.relative().pl(px(t.metrics.field));
     }
     let in_row = node
         .parent
         .and_then(|p| surface.node(p))
         .is_some_and(|p| Component::of(p) == Some(Component::InspectorRow));
+    // A row on its panel's grid: its name stands in the first of two equal
+    // columns, its value and what trails it in the second.
+    let in_columns = in_row
+        && node
+            .parent
+            .and_then(|p| surface.node(p))
+            .is_some_and(|p| kit_flag(p, "columns"));
     let has_slot = |row: &Node, name: &str| {
         row.children.iter().any(|c| {
             surface
@@ -1203,6 +1340,42 @@ fn compile(
                 .justify_center()
                 .w(px(t.metrics.hit))
                 .mr(px(t.space.hair));
+        }
+        Some("label") if in_columns => {
+            compiled.sheet = compiled.sheet.flex_1().min_w(px(0.));
+        }
+        Some("value") if in_columns => {
+            compiled.sheet = compiled
+                .sheet
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .min_w(px(0.))
+                .gap(px(t.space.md));
+        }
+        // A place on a panel's line (`Columns`), by how much it spans.
+        Some("column") => {
+            let span = node
+                .props
+                .get("metadata")
+                .and_then(|m| m.get("span"))
+                .and_then(Value::as_f64)
+                .map_or(1., |span| span.clamp(1., 2.)) as f32;
+            compiled.sheet = compiled.sheet.flex_1();
+            compiled.sheet.flex_grow = Some(span);
+        }
+        // An icon at the end of a line of names, as tall as the names are: its
+        // own press area reaches past them, so the line keeps its height.
+        Some("names-action") => {
+            compiled.sheet = compiled
+                .sheet
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(t.typography.label));
+            compiled.sheet.align_self = Some(AlignItems::Center);
         }
         // A row's label keeps its column and gives way first in a narrow
         // panel; the value takes the rest, never less than `value_column`.
@@ -1245,13 +1418,24 @@ fn compile(
                 compiled.sheet = compiled.sheet.max_w(px(most));
             }
             if joined(Some(node.id)) {
-                compiled.sheet = compiled
-                    .sheet
-                    .h(px(t.metrics.field))
-                    .gap(px(0.))
-                    .pr(px(t.metrics.gap))
-                    .bg(well(t))
-                    .rounded(px(t.metrics.inner_radius));
+                compiled.sheet = walled(
+                    compiled.sheet.h(px(t.metrics.field)).gap(px(0.)).pr(px(t.metrics.gap)),
+                    t,
+                );
+            }
+        }
+        Some("cell") => {
+            // As tall as a multi-line editor in it; everything else is a
+            // field high, so its marks stay on the first line.
+            compiled.sheet = compiled
+                .sheet
+                .flex_row()
+                .items_start()
+                .relative()
+                .min_w(px(0.))
+                .min_h(px(t.metrics.field));
+            if !plain_cell {
+                compiled.sheet = walled(compiled.sheet, t);
             }
         }
         Some("trailing") => {
@@ -1278,12 +1462,18 @@ fn compile(
             compiled.sheet = compiled.sheet.flex_row().items_center().w_full();
         }
         Some("accessory") => {
+            // A ruled section's actions end where its wells end.
+            let ruled = node
+                .parent
+                .and_then(|p| surface.node(p)?.parent)
+                .and_then(|p| surface.node(p))
+                .is_some_and(|group| kit_flag(group, "ruled"));
             compiled.sheet = compiled
                 .sheet
                 .flex_none()
                 .flex_row()
                 .items_center()
-                .pr(px(t.metrics.gap));
+                .pr(px(if ruled { t.metrics.inset } else { t.metrics.gap }));
         }
         _ => {}
     }
@@ -1426,6 +1616,7 @@ fn compile(
         })
         .flatten();
     let meta = node.props.get("metadata");
+    let hover_waits = meta.and_then(|m| m.get("hoverGroup")).and_then(Value::as_str) == Some("rest");
     let drag_item = meta
         .and_then(|m| m.get("item"))
         .and_then(Value::as_str)
@@ -1475,9 +1666,14 @@ fn compile(
                 Some(Component::PopUpButton | Component::SegmentedControl)
             ),
         bare,
+        cell: slot == Some("cell") && !plain_cell,
+        still: kit_flag(node, "still"),
+        segment: in_cell,
+        prefix,
         code: meta.and_then(|m| m.get("code")) == Some(&Value::Bool(true)),
         sheet_body: slot == Some("body"),
-        hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)),
+        hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)) || hover_waits,
+        hover_waits,
         hover_background: meta
             .and_then(|m| m.get("hoverStyle"))
             .and_then(Value::as_object)
@@ -1691,6 +1887,8 @@ fn compile(
             .then(|| node.props.get("unit").and_then(Value::as_str))
             .flatten()
             .filter(|u| !u.is_empty())
+            // Spoken only: the value's mark says what it is (`quietUnit`).
+            .filter(|_| node.props.get("metadata").and_then(|m| m.get("quietUnit")) != Some(&Value::Bool(true)))
             // Split wells (Position X | Y) keep their values whole: the pair's
             // units give way when any value and unit would not fit (the row names it).
             .filter(|u| {
@@ -2214,7 +2412,7 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "background" | "backgroundColor" => {
                 // A well is the ink's wash, whatever panel it stands on.
                 if raw.get("token").and_then(Value::as_str) == Some("colors.field") {
-                    e = e.bg(well(&table.tokens));
+                    e = e.bg(well(&table.tokens)).shadow(pm_shell::kit::well_edge(&table.tokens));
                 } else if let Some(color) = table.color(raw) {
                     e = e.bg(rgb(color));
                 }

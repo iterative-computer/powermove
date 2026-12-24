@@ -123,9 +123,12 @@ test("Parts tree renders grouped controls, selects and edits through the inspect
     await f.session.settled();
     await p.flush();
     const axes = (name: string, unit = "") => [
-      `Button "Keyframe, ${name}" = "not animated"`,
       `"${name}"`,
-      ...["X", "Y", "Z"].map((a) => `NumberInput "${name} ${a}" = "0${unit}"`),
+      ...["X", "Y", "Z"].flatMap((a) => [
+        `Group "${name}" (${name} ${a})`,
+        `NumberInput "${name} ${a}" = "0${unit}"`,
+        `Button "Keyframe, ${name}" = "not animated"`,
+      ]),
     ];
     expect(partsOf().slice(8)).toEqual([
       '"Wrapper"',
@@ -137,9 +140,8 @@ test("Parts tree renders grouped controls, selects and edits through the inspect
       '"Reset"',
       ...axes("Position"),
       ...axes("Rotation", " degrees"),
-      'Button "Keyframe, Scale" = "not animated"',
-      '"Scale"',
       'NumberInput "Scale" = "100 percent"',
+      'Button "Keyframe, Scale" = "not animated"',
     ]);
     for (const row of transforms) {
       if (row.control.kind !== "number")

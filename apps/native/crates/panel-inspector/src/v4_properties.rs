@@ -178,6 +178,20 @@ impl V4Adapter {
         let bindings = self.entry(model, handle)?.bindings.clone();
         model.set_many(caller, &bindings, values, time)
     }
+    /// Each layer's own next value (see [`Inspector::set_each`]).
+    pub fn set_each(
+        &self,
+        model: &mut Inspector,
+        caller: Caller,
+        handle: &str,
+        next: impl Fn(&Value) -> Value,
+        time: f64,
+    ) -> Result<Request, InspectorError> {
+        let [binding] = self.entry(model, handle)?.bindings.as_slice() else {
+            return Err(InspectorError::InvalidInput);
+        };
+        model.set_each(caller, &binding.clone(), next, time)
+    }
     /// Native gesture steps replace the previous preview. Reuse the original
     /// values even after the panel has published a preview back to the model.
     pub fn scrub_position(

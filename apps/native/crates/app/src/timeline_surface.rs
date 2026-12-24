@@ -149,6 +149,11 @@ pub trait Delegate: 'static {
     /// A ruler scrub starts (`true`) or ends: during it the app publishes
     /// only what follows the time frame by frame.
     fn scrubbing(&self, _on: bool, _cx: &mut App) {}
+    /// Whether something of another panel stands over the timeline at `at`
+    /// (window points): the pointer there is not the timeline's.
+    fn covered(&self, _at: Point<Pixels>, _cx: &App) -> bool {
+        false
+    }
     /// Whether skimming is on (View ▸ Skimming).
     fn skimming(&self, _cx: &App) -> bool {
         false
@@ -8822,7 +8827,10 @@ impl Render for TimelineSurface {
                                         s.pointer = None;
                                         s.set_skimmer(None, cx);
                                         s.set_hover_layer(None, cx);
-                                    } else if s.bounds.contains(&e.position) && !s.over_bar(e.position, cx) {
+                                    } else if s.bounds.contains(&e.position)
+                                        && !s.delegate.covered(e.position, cx)
+                                        && !s.over_bar(e.position, cx)
+                                    {
                                         s.hover(e.position, cx);
                                     } else {
                                         if s.tool.get() == EditTool::Split { s.pointer = None; cx.notify(); }

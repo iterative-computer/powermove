@@ -29,6 +29,55 @@ fn layer_rect(rect: Rect, height: f64) -> NSRect {
     )
 }
 
+/// What the playback loop draws above GPUI, in one layer so that an open
+/// colour picker (GPUI's own drawing) is never crossed by it.
+pub struct Overlay {
+    layer: Retained<CALayer>,
+    cut: Option<(Rect, NSRect)>,
+}
+impl Overlay {
+    pub fn new(parent: &AnyObject) -> Self {
+        let layer = CALayer::new();
+        unsafe {
+            let _: () = objc2::msg_send![parent, addSublayer: &*layer];
+        }
+        Self { layer, cut: None }
+    }
+    pub fn layer(&self) -> &AnyObject {
+        &self.layer
+    }
+    /// Leaves `cover` (window points, corners of `radius`) clear.
+    pub fn uncover(&mut self, cover: Option<Rect>, radius: f32, window: NSRect) {
+        let cut = cover.map(|cover| (cover, window));
+        if self.cut == cut {
+            return;
+        }
+        self.cut = cut;
+        let Some((cover, window)) = cut else {
+            unsafe { self.layer.setMask(None) };
+            return;
+        };
+        let hole = layer_rect(cover, window.size.height);
+        // As round as the hole allows: a rounded path panics on more.
+        let radius = f64::from(radius).min(hole.size.width / 2.).min(hole.size.height / 2.);
+        let (mask, path) = (CAShapeLayer::new(), CGMutablePath::new());
+        unsafe {
+            self.layer.setFrame(window);
+            mask.setFrame(self.layer.bounds());
+            CGMutablePath::add_rect(Some(&path), std::ptr::null(), self.layer.bounds());
+            CGMutablePath::add_rounded_rect(Some(&path), std::ptr::null(), hole, radius, radius);
+            mask.setFillRule(objc2_quartz_core::kCAFillRuleEvenOdd);
+            mask.setPath(Some(&path));
+            self.layer.setMask(Some(&mask));
+        }
+    }
+}
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.layer.removeFromSuperlayer();
+    }
+}
+
 pub struct Playhead {
     tracks: Retained<CALayer>,
     easing: Retained<CALayer>,
@@ -562,6 +611,22 @@ mod tests {
     /// Paused/playing parity (looks slice 5): the playing head's CALayer
     /// frames, flipped back to the timeline's top-down space, are exactly
     /// the paused head's pin and line, stock and under a look's playhead.
+    #[test]
+    fn what_is_drawn_above_gpui_leaves_an_open_picker_clear() {
+        let parent = CALayer::new();
+        let mut over = Overlay::new(&parent);
+        let window = NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 600.));
+        let picker = gpui::Bounds::new(
+            gpui::point(gpui::px(100.), gpui::px(200.)),
+            gpui::size(gpui::px(300.), gpui::px(100.)),
+        );
+        over.uncover(Some(picker), 12., window);
+        assert!(over.layer.mask().is_some());
+        assert_eq!(over.layer.frame(), window);
+        over.uncover(None, 12., window);
+        assert!(over.layer.mask().is_none());
+    }
+
     #[test]
     fn the_playing_head_places_the_paused_geometry() {
         let stock = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());

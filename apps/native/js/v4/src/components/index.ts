@@ -43,20 +43,60 @@ function kit(
     style: { ...style, ...props.style },
   });
 }
+/** A line of a panel's grid: two equal columns a gap apart, from one edge of
+ * the panel to the other. */
+export function Columns({ style, ...props }: SurfaceProps) {
+  return h("div", {
+    ...props,
+    style: { ...columnLine, alignItems: "start", ...style },
+  });
+}
+/** A place on that line; with nothing in it, room left empty. Three share
+ * the line in thirds. */
+export function Column({
+  span = 1,
+  ...props
+}: SurfaceProps & { span?: 1 | 2 }) {
+  return h("div", {
+    ...props,
+    "data-pm-slot": "column",
+    metadata: { ...props.metadata, span },
+    style: {
+      display: "flex",
+      minWidth: 0,
+      ...(props.children
+        ? { paddingTop: token("space.xs"), paddingBottom: token("space.xs") }
+        : {}),
+      ...props.style,
+    },
+  });
+}
+const columnLine: Style = {
+  display: "flex",
+  flexDirection: "row",
+  columnGap: token("space.md"),
+  paddingLeft: token("metrics.inset"),
+  paddingRight: token("metrics.inset"),
+};
 export function InspectorRow(
   props: Common & {
     leading?: ComponentChildren;
     trailing?: ComponentChildren;
     labelStyle?: Style;
+    /** On the panel's grid: the name in its first column, the value and
+     * what trails it in the second. */
+    columns?: boolean;
   },
 ) {
   const id = useId();
-  const { label, children, leading, trailing, labelStyle, ...rest } = props;
+  const { label, children, leading, trailing, labelStyle, columns, ...rest } =
+    props;
   return kit(
     "inspector-row",
     "div",
     {
       ...rest,
+      ...(columns ? { metadata: kitMetadata(props, { columns }) } : {}),
       role: "group",
       label,
       children: [
@@ -86,19 +126,35 @@ export function InspectorRow(
           "div",
           { "data-pm-slot": "value" },
           h(Label.Provider, { value: id }, children),
+          columns ? trailing : null,
         ),
-        trailing ? h("div", { "data-pm-slot": "trailing" }, trailing) : null,
+        trailing && !columns
+          ? h("div", { "data-pm-slot": "trailing" }, trailing)
+          : null,
       ],
     },
     {
       display: "flex",
       flexDirection: "row",
+      ...(columns ? { columnGap: token("space.md") } : {}),
       alignItems: "center",
-      height: token("metrics.row"),
+      height: token("metrics.inspector_row"),
       paddingLeft: token("metrics.inset"),
       paddingRight: token("metrics.inset"),
     },
   );
+}
+/** One property's well. What it is edited with stands in it side by side:
+ * its axes (parted by a cut), its menu, its marks. None draws its own well.
+ * `plain`: a check or a track of segments, which needs none, with its marks
+ * where a well's would stand. */
+export function Cell({ plain, ...props }: SurfaceProps & { plain?: boolean }) {
+  return h("div", {
+    ...props,
+    "data-pm-slot": "cell",
+    ...(plain ? { metadata: { ...props.metadata, plain } } : {}),
+    style: { flexGrow: 1, ...props.style },
+  });
 }
 function field(
   kind: string,
@@ -123,10 +179,24 @@ export interface NumberFieldProps extends Bound<number> {
   speed?: number;
   precision?: number;
   unit?: string;
+  /** The unit is spoken and not drawn: the value's mark says what it is. */
+  quietUnit?: boolean;
+  /** What the value is, in the well's leading square: an axis letter or a
+   * glyph. Dragging it scrubs the value. */
+  prefix?: { text: string } | { symbol: string };
 }
-export function NumberField(props: NumberFieldProps) {
+export function NumberField({ prefix, quietUnit, ...props }: NumberFieldProps) {
   return field("number-field", "number", "input", {
     ...props,
+    ...(prefix || quietUnit
+      ? {
+          metadata: {
+            ...props.metadata,
+            ...(prefix ? { prefix } : {}),
+            ...(quietUnit ? { quietUnit } : {}),
+          },
+        }
+      : {}),
     style: {
       fontVariantNumeric: "tabular-nums",
       textAlign: "left",
@@ -376,6 +446,12 @@ export function DisclosureGroup(
     onChange: (open: boolean) => void;
     /** Keep the chevron visible while expanded. */
     alwaysShowChevron?: boolean;
+    /** The heading's own ink. */
+    headingStyle?: Style;
+    /** Parted from what is above by a hairline across the panel, not a gap. */
+    ruled?: boolean;
+    /** Nothing in it to open yet: its title is only a title. */
+    inert?: boolean;
     /** The section's own action, at the trailing edge of its heading row
      * (Refresh Fonts, Add Mask). */
     accessory?: ComponentChildren;
@@ -391,64 +467,100 @@ export function DisclosureGroup(
     accessory,
     leading,
     alwaysShowChevron,
+    headingStyle,
+    ruled,
+    inert,
     ...rest
   } = props;
   const id = useId();
   // A section heading is a label, a step under its panel's title, on a row
   // of its own.
-  const button = kit(
-    "disclosure-button",
-    "button",
-    {
-      label: props.label,
-      disabled: props.disabled,
-      "aria-expanded": open,
-      "aria-controls": id,
-      ...(alwaysShowChevron
-        ? { metadata: kitMetadata({}, { alwaysShowChevron }) }
-        : {}),
-      onClick: () => {
-        if (!props.disabled) onChange(!open);
-      },
-      children: props.label,
-    },
-    {
-      ...target,
-      color: token("colors.text"),
-      fontSize: token("typography.label"),
-      fontWeight: token("typography.semibold_weight"),
-      height: token("metrics.row"),
-      minHeight: token("metrics.row"),
-      ...(accessory || leading ? { flexGrow: 1 } : {}),
-      // The title follows what leads it by a gap, not a second inset.
-      ...(leading ? { paddingLeft: token("metrics.gap") } : {}),
-    },
-  );
+  const height = token(ruled ? "metrics.inspector_row" : "metrics.row");
+  const title = {
+    color: token("colors.text"),
+    fontSize: token("typography.label"),
+    fontWeight: token("typography.semibold_weight"),
+  };
+  const button = inert
+    ? h(
+        "text",
+        {
+          style: {
+            ...title,
+            flexGrow: 1,
+            paddingLeft: token("metrics.inset"),
+            ...headingStyle,
+          },
+        },
+        props.label,
+      )
+    : kit(
+        "disclosure-button",
+        "button",
+        {
+          label: props.label,
+          disabled: props.disabled,
+          "aria-expanded": open,
+          "aria-controls": id,
+          ...(alwaysShowChevron || ruled
+            ? {
+                metadata: kitMetadata(
+                  {},
+                  {
+                    ...(alwaysShowChevron ? { alwaysShowChevron } : {}),
+                    ...(ruled ? { still: true } : {}),
+                  },
+                ),
+              }
+            : {}),
+          onClick: () => {
+            if (!props.disabled) onChange(!open);
+          },
+          children: props.label,
+        },
+        {
+          ...target,
+          ...title,
+          height,
+          minHeight: height,
+          ...(accessory || leading ? { flexGrow: 1 } : {}),
+          // The title follows what leads it by a gap, not a second inset.
+          ...(leading ? { paddingLeft: token("metrics.gap") } : {}),
+          ...headingStyle,
+        },
+      );
   return kit("disclosure-group", "div", {
     ...rest,
+    ...(ruled
+      ? { metadata: kitMetadata(props, { ruled, inert: !!inert || !open }) }
+      : {}),
     role: "group",
     children: [
-      accessory || leading
-        ? h("div", { "data-pm-slot": "heading" }, [
-            leading
-              ? h(
-                  "div",
-                  {
-                    style: {
-                      display: "flex",
-                      flexDirection: "row",
-                      alignItems: "center",
-                      paddingLeft: token("metrics.inset"),
+      accessory || leading || inert
+        ? h(
+            "div",
+            { "data-pm-slot": "heading", style: { minHeight: height } },
+            [
+              leading
+                ? h(
+                    "div",
+                    {
+                      style: {
+                        display: "flex",
+                        flexDirection: "row",
+                        alignItems: "center",
+                        paddingLeft: token("metrics.inset"),
+                      },
                     },
-                  },
-                  leading,
-                )
-              : null,
-            button,
-            accessory
-              ? h("div", { "data-pm-slot": "accessory" }, accessory)
-              : null,
-          ])
+                    leading,
+                  )
+                : null,
+              button,
+              accessory
+                ? h("div", { "data-pm-slot": "accessory" }, accessory)
+                : null,
+            ],
+          )
         : button,
       open ? h("div", { id }, children) : null,
     ],

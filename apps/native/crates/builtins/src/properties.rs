@@ -9,6 +9,7 @@ use pm_panel_inspector::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod colour;
 mod vector;
 mod smart_groups;
 #[cfg(test)]
@@ -470,8 +471,18 @@ impl Properties {
                     // The swatch and its hex beside it, both editable (v1).
                     (FieldType::Color, Value::String(_)) => {
                         let hex = self.lease(model, &format!("{id}#hex"), field.binding.clone())?;
-                        json!({"kind":"colour","binding":lease,"value":value,"mixed":state.mixed,
-                            "hexBinding":hex,"hex":value})
+                        let mut control = json!({"kind":"colour","binding":lease,"value":value,
+                            "mixed":state.mixed,"hexBinding":hex,"hex":value});
+                        // What the picture is drawn with can be seen through;
+                        // a label cannot.
+                        if matches!(id, "content.color" | "content.strokeColor") {
+                            let (rgb, alpha) = colour::split(value.as_str().unwrap_or_default());
+                            control["hex"] = json!(rgb);
+                            control["opacityBinding"] =
+                                self.lease(model, &format!("{id}#opacity"), field.binding.clone())?;
+                            control["opacity"] = json!(alpha);
+                        }
+                        control
                     }
                     (FieldType::Font, Value::String(_)) => {
                         json!({"kind":"font","binding":lease,"value":value,"options":[],"mixed":state.mixed})
@@ -488,9 +499,9 @@ impl Properties {
                     (FieldType::Choice, _) => {
                         let options = match id {
                             "content.shape" => {
-                                json!(["rect", "ellipse", "polygon", "star", "line"])
+                                titled(&["rect", "ellipse", "polygon", "star", "line"])
                             }
-                            "content.fit" => json!(["cover", "contain", "stretch"]),
+                            "content.fit" => titled(&["cover", "contain", "stretch"]),
                             "content.weight" => {
                                 let mut options = vec![
                                     json!({"v":100,"label":"Thin"}),
@@ -558,8 +569,8 @@ impl Properties {
                                 ]
                                 .map(|(v, label)| json!({"v": v, "label": label}))
                             ),
-                            // The registry/spec owns choice labels and order.
-                            // DESIGN-TODO(opus): supply blend menu descriptors.
+                            // The kernel's modes, in its order.
+                            "layer.blend" => titled(&pm_kernel::commands::layers::BLEND_MODES),
                             _ => continue,
                         };
                         let mut choice = json!({"kind":"choice","binding":lease,"value":value,"options":options,"mixed":state.mixed});
@@ -596,6 +607,10 @@ impl Properties {
                     )?
                 {
                     row["expression"] = expression;
+                }
+                if id == "layer.blend" && matches!(kind, "camera" | "light" | "null") {
+                    // Nothing it draws to blend.
+                    continue;
                 }
                 if id.starts_with("layer.") {
                     layer_rows.push(row);
@@ -2914,10 +2929,10 @@ impl Properties {
                 let value = super::data::wire(&state.value);
                 let control = match (key, &value) {
                     ("shape", Value::String(_)) => {
-                        json!({"kind":"choice","binding":lease,"value":value,"options":["rect","ellipse"],"mixed":state.mixed})
+                        json!({"kind":"choice","binding":lease,"value":value,"options":titled(&["rect","ellipse"]),"mixed":state.mixed})
                     }
                     ("mode", Value::String(_)) => {
-                        json!({"kind":"choice","binding":lease,"value":value,"options":["add","subtract"],"mixed":state.mixed})
+                        json!({"kind":"choice","binding":lease,"value":value,"options":titled(&["add","subtract"]),"mixed":state.mixed})
                     }
                     (_, Value::Bool(_)) => {
                         json!({"kind":"toggle","binding":lease,"value":value,"mixed":state.mixed})
@@ -3793,6 +3808,44 @@ impl Properties {
                 },
             ));
         }
+        // A colour's hex and opacity are two halves of one value: writing one
+        // keeps the other, on every selected layer.
+        if let Some((address, _)) = self.handles.iter().find(|(_, h)| *h == handle) {
+            if address.ends_with("#opacity") {
+                let percent = value.as_f64().ok_or("Expected a number")?;
+                return self
+                    .adapter
+                    .set_each(
+                        model,
+                        caller,
+                        handle,
+                        |old| match old.as_str().and_then(|old| colour::with_opacity(old, percent)) {
+                            Some(next) => next.as_str().into(),
+                            None => old.clone(),
+                        },
+                        time,
+                    )
+                    .map_err(|e| e.to_string());
+            }
+            if address.ends_with("#hex")
+                && let Some(typed) = value.as_str().and_then(colour::typed)
+            {
+                return self
+                    .adapter
+                    .set_each(
+                        model,
+                        caller,
+                        handle,
+                        |old| {
+                            colour::keeping_opacity(&typed, old.as_str().unwrap_or_default())
+                                .as_str()
+                                .into()
+                        },
+                        time,
+                    )
+                    .map_err(|e| e.to_string());
+            }
+        }
         // A variation axis may not be stored yet: set_axis creates it first.
         if let Some((id, _)) = self
             .handles
@@ -4402,6 +4455,41 @@ impl Properties {
                 },
             )));
         }
+        if intent["type"] == "flip" {
+            // The picture mirrored about its anchor: only that axis's scale
+            // changes, whether or not the two are locked together.
+            let (path, label) = match intent["axis"].as_str() {
+                Some("horizontal") => ("scale.x", "Flip Horizontal"),
+                Some("vertical") => ("scale.y", "Flip Vertical"),
+                _ => return Err("Unknown flip".into()),
+            };
+            let mut commands: Vec<pm_kernel::Command> = vec![];
+            for layer in model.selected_layers().to_vec() {
+                if !model.editable(&layer) {
+                    continue;
+                }
+                let binding = Binding::Property(PropertyId::new(&layer, path));
+                let Ok(state) = model.binding_state(&binding, time) else {
+                    continue;
+                };
+                let Some(scale) = state.value.as_f64() else {
+                    continue;
+                };
+                let set = pm_kernel::commands::properties::SetProperty::new(&layer, path, pm_model::Value::Number(-scale), time);
+                commands.push(pm_kernel::PropertyCommand::Set(set).into());
+            }
+            if commands.is_empty() {
+                return Err("Locked layers can’t be edited.".into());
+            }
+            return Ok(Some(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(label.into()),
+                    expected_revision: Some(model.revision()),
+                    body: pm_kernel::WriteBody::Commands(commands),
+                },
+            )));
+        }
         if intent["type"] == "distribute" {
             use pm_kernel::commands::transform::{Spread, TransformCommand};
             let spread = match intent["axis"].as_str() {
@@ -4908,6 +4996,22 @@ fn font_facts(family: &str) -> pm_panel_inspector::content::FontFacts {
             .collect(),
         faces: vec![],
     }
+}
+/// The model's names for a choice, as its menu says them.
+fn titled(names: &[&str]) -> Value {
+    json!(
+        names
+            .iter()
+            .map(|name| {
+                let label = match *name {
+                    "rect" => "Rectangle".into(),
+                    "softlight" => "Soft Light".into(),
+                    _ => name[..1].to_uppercase() + &name[1..],
+                };
+                json!({"v": name, "label": label})
+            })
+            .collect::<Vec<_>>()
+    )
 }
 /// The registered axes by name (OpenType); custom axes keep their tag.
 fn axis_label(tag: &str) -> String {

@@ -4007,7 +4007,7 @@ impl EngineProxy for Broker {
             "tokens.row" => Ok(json!(
                 pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default())
                     .metrics
-                    .row
+                    .inspector_row
             )),
             "host.enqueue" => {
                 entry

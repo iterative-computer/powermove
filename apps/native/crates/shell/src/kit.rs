@@ -55,6 +55,34 @@ pub fn dismiss_menu_on_press(
 pub fn ink(rgb: u32, alpha: f32) -> Rgba {
     rgba((rgb << 8) | (alpha.clamp(0., 1.) * 255.).round() as u32)
 }
+/// A value well's edge: a hairline inside it, and light along its top on a
+/// dark panel, so it reads as set into the panel. All inside the well: a
+/// panel is translucent, and an outer shadow would show through the fill.
+pub fn well_edge(t: &Tokens) -> Vec<BoxShadow> {
+    let line = |color: Rgba, y: f32, spread: f32| BoxShadow {
+        color: color.into(),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(0.),
+        spread_radius: px(spread),
+        inset: true,
+    };
+    let edge = line(ink(t.colors.text, t.translucency.hover / 2.), 0., t.metrics.border);
+    if t.scheme == pm_design::Scheme::Dark {
+        vec![line(ink(t.colors.text, t.translucency.hover / 2.), t.metrics.border, 0.), edge]
+    } else {
+        vec![edge]
+    }
+}
+/// The edge of the well that is being typed in.
+pub fn editing_edge(t: &Tokens) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: ink(t.colors.focus, 1.).into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(t.metrics.border),
+        inset: true,
+    }]
+}
 /// A selection box: the opposite of the app's ground (white on dark, black on
 /// light), with a hairline of that ground around it so it reads on anything.
 pub fn selection_box(window: &mut Window, area: Bounds<Pixels>, t: &Tokens) {

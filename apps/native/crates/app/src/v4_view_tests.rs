@@ -2499,6 +2499,86 @@ fn a_shown_tooltip_follows_its_nodes_title(cx: &mut TestAppContext) {
     let shown = vcx.update(|_, cx| tip.update(cx, |t, cx| t.current_title(cx)));
     assert_eq!(shown.as_ref(), "Collapse Layer");
 }
+/// A value known by its mark alone says its name under the pointer, over the
+/// mark and over the value.
+#[gpui::test]
+fn a_marked_value_says_its_name_under_the_pointer(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":200,"height":200}}), &[]);
+    ops.extend(node_ops(
+        2,
+        1,
+        "div",
+        json!({"id":"place","title":"Anchor Point X","data-pm-slot":"column","style":{"width":90}}),
+        &[],
+    ));
+    ops.extend(node_ops(
+        3,
+        2,
+        "input",
+        json!({"data-pm-component":"number-field","control":"number","value":12,
+            "label":"Anchor Point X","metadata":{"prefix":{"symbol":"scope"}}}),
+        &["change"],
+    ));
+    let (_view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    let place = bounds(&mut vcx, "place");
+    for x in [px(8.), px(60.)] {
+        vcx.simulate_mouse_move(point(px(190.), px(190.)), None, Modifiers::none());
+        vcx.run_until_parked();
+        let at = point(place.origin.x + x, place.center().y);
+        vcx.simulate_mouse_move(at, None, Modifiers::none());
+        vcx.executor().advance_clock(std::time::Duration::from_millis(600));
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("v4-tooltip").is_some(), "at {x:?}");
+    }
+}
+/// A mark that shows only on hover is there for the keyboard too: it shows
+/// while the keyboard is in its row, so Tab goes from the value to the mark.
+#[gpui::test]
+fn tab_reaches_a_mark_that_shows_on_hover(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":200,"height":200}}), &[]);
+    for row in 0..2u64 {
+        let id = 10 * (row + 1);
+        ops.extend(node_ops(
+            id,
+            1,
+            "div",
+            json!({"id": format!("row-{row}"), "metadata": {"hoverGroup": "rest"},
+                "style": {"width": 180, "height": 24}}),
+            &[],
+        ));
+        for (at, name, hover) in [(1, "value", false), (2, "mark", true)] {
+            ops.extend(node_ops(
+                id + at,
+                id,
+                "div",
+                json!({"id": format!("{name}-{row}"), "tabIndex": 0,
+                    "metadata": {"hoverOnly": hover}, "style": {"width": 40, "height": 24}}),
+                &["click"],
+            ));
+        }
+    }
+    let (_view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    vcx.simulate_mouse_move(point(px(190.), px(190.)), None, Modifiers::none());
+    vcx.run_until_parked();
+    let shown = |vcx: &mut VisualTestContext| {
+        ["mark-0", "mark-1"].map(|id| vcx.debug_bounds(id).is_some())
+    };
+    assert_eq!(shown(&mut vcx), [false, false]);
+    for expected in [[true, false], [true, false], [false, true], [false, true]] {
+        vcx.simulate_keystrokes("tab");
+        vcx.update(|window, cx| window.focus_next(cx));
+        vcx.run_until_parked();
+        assert_eq!(shown(&mut vcx), expected);
+    }
+}
 /// A section heading pressed closes its group in the next frame, before the
 /// panel's script has answered; the publication that agrees takes over, and
 /// expanding shows the open chevron at once while the content follows.
@@ -3652,8 +3732,9 @@ fn overlap_inspector_point_children_fit_between_adjacent_rows(cx: &mut TestAppCo
         );
     }
     assert!(x.bottom() <= y.top(), "{x:?} overlaps {y:?}");
-    assert_eq!(x.size.width, y.size.width, "coordinate wells: {x:?}, {y:?}");
+    // Both wells are as wide.
     assert_eq!(x.left(), y.left(), "coordinate wells: {x:?}, {y:?}");
+    assert_eq!(x.size.width, y.size.width, "coordinate wells: {x:?}, {y:?}");
     assert!(start.bottom() <= end.top(), "{start:?} overlaps {end:?}");
 }
 

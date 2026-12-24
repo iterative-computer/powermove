@@ -6401,6 +6401,12 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
             }
         });
     }
+    fn covered(&self, at: gpui::Point<gpui::Pixels>, cx: &App) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|c| c.read(cx).builtins.natives.cover())
+            .is_some_and(|cover| cover.contains(&at))
+    }
     fn skimmer_shown(&self, cx: &App) -> bool {
         self.0
             .upgrade()

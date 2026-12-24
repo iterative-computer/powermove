@@ -945,6 +945,26 @@ fn a_chosen_font_and_a_chosen_colour_reach_the_layer_through_their_rows() {
     model.sync(kernel.published("synthetic").unwrap());
     let text = pm_model::json::to_canonical_string(&model.layer("a").unwrap().to_owned());
     assert!(text.contains("#FF5A36"), "{text}");
+    // Its opacity is the other half of the same value: each field keeps what
+    // the other says.
+    let opacity = colour["control"]["opacityBinding"]["handle"]
+        .as_str()
+        .unwrap();
+    assert_eq!(colour["control"]["opacity"], 100.);
+    for (handle, value, stored) in [
+        (opacity, pm_model::Value::Number(50.), "#FF5A3680"),
+        (hex, "34c759".into(), "#34C75980"),
+        (opacity, pm_model::Value::Number(100.), "#34C759\""),
+    ] {
+        let request = presenter
+            .write(&mut model, Caller::native(), handle, value, 0.)
+            .unwrap();
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)));
+        model.sync(kernel.published("synthetic").unwrap());
+        let text = pm_model::json::to_canonical_string(&model.layer("a").unwrap().to_owned());
+        assert!(text.contains(stored), "{stored}: {text}");
+    }
 }
 
 #[test]
@@ -2636,29 +2656,47 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
     select_layer(&kernel, "a");
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
-    let publication = panels.take_publications().pop().unwrap();
-    let handle = publication
-        .surface
-        .nodes()
-        .values()
-        .find(|n| n.props.get("id").and_then(Value::as_str) == Some("value:opacity:0"))
-        .unwrap()
-        .props["binding"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    finish(panels.realms.lock().unwrap().get("inspector").unwrap().eval("__pmBuiltin.command('panel.inspector',{type:'collapse',section:'transform',collapsed:true})").unwrap());
-    let before = kernel.published("synthetic").unwrap().revision();
-    let ticket = panels.write("inspector", &handle, json!(77.)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(result) = ticket.try_take() {
-            assert!(result.is_err());
-            break;
+    let act = |panels: &mut Builtins, intent: Value| {
+        let script = format!("__pmBuiltin.command('panel.inspector',{intent})");
+        finish(panels.realms.lock().unwrap().get("inspector").unwrap().eval(&script).unwrap());
+    };
+    let handle = |panels: &mut Builtins, field: &dyn Fn(&str) -> bool| {
+        panels
+            .take_publications()
+            .pop()
+            .unwrap()
+            .surface
+            .nodes()
+            .values()
+            .find(|n| n.props.get("id").and_then(Value::as_str).is_some_and(field))
+            .unwrap()
+            .props["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let write = |panels: &mut Builtins, handle: &str| {
+        let ticket = panels.write("inspector", handle, json!(77.)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                return result.is_ok();
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
         }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
-    }
+    };
+    let collapse = |section: &str| json!({"type":"collapse","section":section,"collapsed":true});
+    // Opacity is Transform's in the model and stands in Appearance, which folds
+    // by itself: it can still be edited.
+    let opacity = handle(&mut panels, &|id| id == "value:opacity:0");
+    act(&mut panels, collapse("transform"));
+    assert!(write(&mut panels, &opacity));
+    act(&mut panels, json!({"type":"section-action","section":"masks","action":"mask"}));
+    let feather = handle(&mut panels, &|id| id.starts_with("value:m.") && id.contains(".feather"));
+    act(&mut panels, collapse("masks"));
+    let before = kernel.published("synthetic").unwrap().revision();
+    assert!(!write(&mut panels, &feather));
     assert_eq!(kernel.published("synthetic").unwrap().revision(), before);
 }
 
