@@ -110,7 +110,14 @@ export type Control =
       rows?: HostRows;
     } & Field<Json>)
   | ({ kind: "toggle" } & Field<boolean>)
-  | ({ kind: "colour"; hexBinding?: Binding; hex?: string } & Field<string>)
+  | ({
+      kind: "colour";
+      hexBinding?: Binding;
+      hex?: string;
+      /** In percent; a colour that cannot be seen through has none. */
+      opacityBinding?: Binding;
+      opacity?: number;
+    } & Field<string>)
   | ({ kind: "fill"; description: string } & Field<Json>)
   | { kind: "gradient"; start: string; end: string }
   | ({ kind: "segmented"; options: SegmentOption[] } & Field<string>)
@@ -375,8 +382,10 @@ export function rowBindings(row: Row): Binding[] {
   const fields = "axes" in row.control ? row.control.axes : [row.control];
   return [
     ...fields.map((field) => field.binding),
-    ...(row.control.kind === "colour" && row.control.hexBinding
-      ? [row.control.hexBinding]
+    ...(row.control.kind === "colour"
+      ? [row.control.hexBinding, row.control.opacityBinding].filter(
+          (binding) => !!binding,
+        )
       : []),
     ...(row.expression ? [row.expression.binding] : []),
   ];

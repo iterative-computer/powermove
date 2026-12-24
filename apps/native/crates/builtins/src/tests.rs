@@ -945,6 +945,26 @@ fn a_chosen_font_and_a_chosen_colour_reach_the_layer_through_their_rows() {
     model.sync(kernel.published("synthetic").unwrap());
     let text = pm_model::json::to_canonical_string(&model.layer("a").unwrap().to_owned());
     assert!(text.contains("#FF5A36"), "{text}");
+    // Its opacity is the other half of the same value: each field keeps what
+    // the other says.
+    let opacity = colour["control"]["opacityBinding"]["handle"]
+        .as_str()
+        .unwrap();
+    assert_eq!(colour["control"]["opacity"], 100.);
+    for (handle, value, stored) in [
+        (opacity, pm_model::Value::Number(50.), "#FF5A3680"),
+        (hex, "34c759".into(), "#34C75980"),
+        (opacity, pm_model::Value::Number(100.), "#34C759\""),
+    ] {
+        let request = presenter
+            .write(&mut model, Caller::native(), handle, value, 0.)
+            .unwrap();
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)));
+        model.sync(kernel.published("synthetic").unwrap());
+        let text = pm_model::json::to_canonical_string(&model.layer("a").unwrap().to_owned());
+        assert!(text.contains(stored), "{stored}: {text}");
+    }
 }
 
 #[test]
@@ -2667,7 +2687,7 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
         }
     };
     let collapse = |section: &str| json!({"type":"collapse","section":section,"collapsed":true});
-    // Opacity is Transform's in the model and stands in Blending, which folds
+    // Opacity is Transform's in the model and stands in Appearance, which folds
     // by itself: it can still be edited.
     let opacity = handle(&mut panels, &|id| id == "value:opacity:0");
     act(&mut panels, collapse("transform"));

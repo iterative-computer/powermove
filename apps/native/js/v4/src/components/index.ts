@@ -43,29 +43,30 @@ function kit(
     style: { ...style, ...props.style },
   });
 }
-/** A panel's three equal columns a gap apart. In a panel too narrow for
- * them a line breaks, and what is left on each takes its width. */
-export function Columns({ children, style, ...props }: SurfaceProps) {
+/** What acts on a line, in the rail at the panel's trailing edge: under the
+ * headings' own actions, and kept when a line has none, so wells all end on
+ * one edge. */
+const rail = (children?: ComponentChildren) =>
+  h("div", { "data-pm-slot": "rail" }, children);
+/** A line of a panel's grid: two equal columns a gap apart, then its rail. */
+export function Columns({
+  children,
+  action,
+  style,
+  ...props
+}: SurfaceProps & { action?: ComponentChildren }) {
   return h("div", {
     ...props,
-    style: {
-      display: "flex",
-      flexDirection: "row",
-      flexWrap: "wrap",
-      alignItems: "start",
-      columnGap: token("space.md"),
-      paddingLeft: token("metrics.inset"),
-      paddingRight: token("metrics.inset"),
-      ...style,
-    },
-    children,
+    style: { ...columnLine, alignItems: "start", ...style },
+    children: [children, rail(action)],
   });
 }
-/** A place across `span` of the three; with nothing in it, their rest. */
+/** A place on that line; with nothing in it, room left empty. Three share
+ * the line in thirds. */
 export function Column({
   span = 1,
   ...props
-}: SurfaceProps & { span?: 1 | 2 | 3 }) {
+}: SurfaceProps & { span?: 1 | 2 }) {
   return h("div", {
     ...props,
     "data-pm-slot": "column",
@@ -80,19 +81,20 @@ export function Column({
     },
   });
 }
-/** A named value's row on the same three: its name, then two for the value. */
-const columnGrid: Style = {
-  display: "grid",
-  gridTemplateColumns: 3,
+const columnLine: Style = {
+  display: "flex",
+  flexDirection: "row",
   columnGap: token("space.md"),
+  paddingLeft: token("metrics.inset"),
+  paddingRight: token("metrics.inset"),
 };
 export function InspectorRow(
   props: Common & {
     leading?: ComponentChildren;
     trailing?: ComponentChildren;
     labelStyle?: Style;
-    /** On the panel's grid (`columns`): the name in the first of three equal
-     * columns, the value and what trails it in the other two. */
+    /** On the panel's grid: the name in its first column, the value in the
+     * second and what trails it in the rail. */
     columns?: boolean;
   },
 ) {
@@ -134,17 +136,18 @@ export function InspectorRow(
           "div",
           { "data-pm-slot": "value" },
           h(Label.Provider, { value: id }, children),
-          columns && trailing
+        ),
+        columns
+          ? rail(trailing)
+          : trailing
             ? h("div", { "data-pm-slot": "trailing" }, trailing)
             : null,
-        ),
-        trailing && !columns
-          ? h("div", { "data-pm-slot": "trailing" }, trailing)
-          : null,
       ],
     },
     {
-      ...(columns ? columnGrid : { display: "flex", flexDirection: "row" }),
+      display: "flex",
+      flexDirection: "row",
+      ...(columns ? { columnGap: token("space.md") } : {}),
       alignItems: "center",
       height: token("metrics.inspector_row"),
       paddingLeft: token("metrics.inset"),

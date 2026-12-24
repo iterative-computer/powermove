@@ -336,8 +336,8 @@ const ROLES: &[(&str, &str)] = &[
     ("metrics.column_least", "Narrowest side column"),
     ("metrics.column_most", "Widest side column"),
     (
-        "metrics.panel_column",
-        "Least width of one of a panel's three columns",
+        "metrics.percent_field",
+        "A percentage beside what it qualifies (a colour's opacity)",
     ),
     ("metrics.band_least", "Least height of the timeline's dock"),
     (

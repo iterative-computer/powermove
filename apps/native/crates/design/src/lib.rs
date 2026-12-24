@@ -304,9 +304,8 @@ pub struct Metrics {
     /// A side column's narrowest and widest (the original app's 200–760 pt).
     pub column_least: f32,
     pub column_most: f32,
-    /// The least a panel's column of three narrows to before its line
-    /// breaks: a four-figure value between its mark and its keyframe.
-    pub panel_column: f32,
+    /// A percentage beside what it qualifies: a colour's opacity in its well.
+    pub percent_field: f32,
     /// The timeline's dock is at least this tall and leaves this much above it.
     pub band_least: f32,
     pub band_room: f32,
@@ -1100,7 +1099,7 @@ impl Tokens {
                 panel_least: 88.,
                 column_least: 200.,
                 column_most: 760.,
-                panel_column: 78.,
+                percent_field: 48.,
                 band_least: 120.,
                 band_room: 160.,
                 edge_strip: 96.,

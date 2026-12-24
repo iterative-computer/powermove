@@ -82,6 +82,15 @@ fn kit_flag(node: &Node, name: &str) -> bool {
         .and_then(|kit| kit.get(name))
         == Some(&Value::Bool(true))
 }
+/// A segmented control that is a cell's value: drawn as that well, so it is
+/// as tall and as square as the wells beside it, which AppKit's capsule is not.
+pub(crate) fn segmented_well(surface: &Surface, node: &Node) -> bool {
+    Component::of(node) == Some(Component::SegmentedControl)
+        && node
+            .parent
+            .and_then(|p| surface.node(p))
+            .is_some_and(|p| p.props.get("data-pm-slot").and_then(Value::as_str) == Some("cell"))
+}
 /// `style` as a value well: its fill, its edge and its corners.
 fn walled(style: StyleRefinement, t: &pm_design::Tokens) -> StyleRefinement {
     style
@@ -1162,7 +1171,8 @@ fn compile(
     // In an inspector value column a segmented control is a compact,
     // field-high track filling the column (above); its segments share it
     // equally (Align: three cells, as wide as the wells beside it) and stay
-    // concentric (language §9).
+    // concentric (language §9). Standing for a cell's value it is that well,
+    // with the edge and the glyph size of the wells beside it.
     let slot_of = |id: Option<Id>| {
         id.and_then(|p| surface.node(p))
             .and_then(|p| p.props.get("data-pm-slot"))
@@ -1173,6 +1183,9 @@ fn compile(
         Some(Component::SegmentedControl) => in_value_slot || in_cell,
         Some(Component::Segment) => slot_of(node.parent.and_then(|p| surface.node(p)?.parent)),
         _ => false,
+    };
+    let own_well = |id: Option<Id>| {
+        id.and_then(|c| surface.node(c)).is_some_and(|c| segmented_well(surface, c))
     };
     if compact {
         let inset = t.metrics.control_radius - t.metrics.inner_radius;
@@ -1190,6 +1203,13 @@ fn compile(
                 .gap(px(inset))
                 .rounded(px(t.metrics.inner_radius))
         };
+        if own_well(Some(node.id)) {
+            compiled.sheet = walled(compiled.sheet.border(px(0.)), t);
+        } else if own_well(node.parent) {
+            let height = px(t.metrics.field - 2. * inset);
+            compiled.sheet = compiled.sheet.px(px(0.)).min_w(px(0.)).h(height).min_h(height);
+            compiled.symbol_size = Some(t.metrics.symbol_inline);
+        }
     }
     // A host-menu trigger in the value column (Font, Fill) reads as a well.
     // Icon actions beside wells (Position's Pad) keep their hit square.
@@ -1288,8 +1308,8 @@ fn compile(
         .parent
         .and_then(|p| surface.node(p))
         .is_some_and(|p| Component::of(p) == Some(Component::InspectorRow));
-    // A row on its panel's grid of three equal columns: its name stands in
-    // the first and its value takes the other two.
+    // A row on its panel's grid: its name stands in the first of two equal
+    // columns, its value in the second and what trails it in the rail.
     let in_columns = in_row
         && node
             .parent
@@ -1321,31 +1341,46 @@ fn compile(
                 .w(px(t.metrics.hit))
                 .mr(px(t.space.hair));
         }
-        Some("label") if in_columns => compiled.sheet = compiled.sheet.min_w(px(0.)),
+        Some("label") if in_columns => {
+            compiled.sheet = compiled.sheet.flex_1().min_w(px(0.));
+        }
         Some("value") if in_columns => {
             compiled.sheet = compiled
                 .sheet
-                .col_span(2)
+                .flex_1()
                 .flex()
                 .flex_row()
                 .items_center()
                 .min_w(px(0.))
                 .gap(px(t.space.md));
         }
-        // One or more of a panel's three columns (`Columns`): shares its
-        // line by what it spans, and moves to the next below that width.
+        // A place on a panel's line (`Columns`), by how much it spans.
         Some("column") => {
             let span = node
                 .props
                 .get("metadata")
                 .and_then(|m| m.get("span"))
                 .and_then(Value::as_f64)
-                .map_or(1., |span| span.clamp(1., 3.)) as f32;
-            let style = &mut compiled.sheet;
-            style.flex_grow = Some(span);
-            style.flex_shrink = Some(1.);
-            style.flex_basis =
-                Some(px(span * t.metrics.panel_column + (span - 1.) * t.space.md).into());
+                .map_or(1., |span| span.clamp(1., 2.)) as f32;
+            compiled.sheet = compiled.sheet.flex_1();
+            compiled.sheet.flex_grow = Some(span);
+        }
+        // Icons stand closer to the wells than wells to each other: an icon
+        // has room of its own around it.
+        Some("rail") => {
+            compiled.sheet = compiled
+                .sheet
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .w(px(t.metrics.hit))
+                .ml(px(t.space.xs - t.space.md));
+            if !node.children.is_empty() {
+                compiled.sheet =
+                    compiled.sheet.h(px(t.metrics.field + 2. * t.space.xs));
+            }
         }
         // A row's label keeps its column and gives way first in a narrow
         // panel; the value takes the rest, never less than `value_column`.

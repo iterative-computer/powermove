@@ -41,6 +41,7 @@ import type {
   VectorAction,
   VectorAnimator,
 } from "./contracts";
+import { keepingOpacity, split, withOpacity } from "./colour";
 import { CommentsList, commenting } from "./comments";
 import {
   arrange,
@@ -49,7 +50,9 @@ import {
   prefixOf,
   type Line,
   type Part,
+  type Power,
   type Prefix,
+  type Rail,
   type Slot,
 } from "./layout";
 import { InspectorSession } from "./session";
@@ -92,12 +95,35 @@ const problem = {
   fontSize: token("typography.minimum"),
 };
 const column = { display: "flex", flexDirection: "column" };
+/** What the wells under it are called. */
+const nameStyle = {
+  color: token("colors.secondary"),
+  fontSize: token("typography.label"),
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+};
 /** A named property on the panel's grid. */
 const InspectorRow = (props: Parameters<typeof KitRow>[0]) => (
   <KitRow columns {...props} />
 );
 /** An icon in a heading or at a well's end. */
 const glyph = { symbolSize: token("metrics.symbol_inline") };
+/** A colour's opacity, at the end of its well. */
+const percentField = { flexGrow: 0, width: token("metrics.percent_field") };
+/** Parts two values in one well. */
+const cut = {
+  width: token("metrics.border"),
+  height: token("metrics.field"),
+  flexShrink: 0,
+  background: token("colors.separator"),
+};
+/** One of the icons that share a well equally. */
+const share = {
+  ...glyph,
+  flexGrow: 1,
+  color: token("colors.secondary"),
+};
 const horizontal = {
   display: "flex",
   flexDirection: "row",
@@ -236,40 +262,47 @@ function Action(props: {
     />
   );
 }
-/** The six ways to line a layer up, in Transform's heading. */
-function AlignActions({ session }: { session: InspectorSession }) {
+const alignments = {
+  x: alignmentButtons.slice(0, 3),
+  y: alignmentButtons.slice(3),
+};
+/** The ways to line a layer up across or down, one well of three. The arrow
+ * keys go through them. */
+function AlignActions({
+  way,
+  session,
+}: {
+  way: "x" | "y";
+  session: InspectorSession;
+}) {
   const [focused, setFocused] = useState(0);
   const [focusRequest, setFocusRequest] = useState<string>();
   const target = session.inspect().target;
-  if (target.kind !== "layers" || target.first.audio || target.first.studio)
-    return null;
+  if (target.kind !== "layers") return null;
+  const buttons = alignments[way];
   return (
-    <div
-      role="group"
-      label="Align"
+    <ActionWell
+      label={way === "x" ? "Align Across" : "Align Down"}
       focusRequest={focusRequest}
-      style={horizontal}
       preventDefault={{ keydown: ["ArrowLeft", "ArrowRight"] }}
       onKeyDown={(event) => {
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
         event.stopPropagation();
         const next =
-          (focused +
-            (event.key === "ArrowLeft" ? -1 : 1) +
-            alignmentButtons.length) %
-          alignmentButtons.length;
+          (focused + (event.key === "ArrowLeft" ? -1 : 1) + buttons.length) %
+          buttons.length;
         setFocused(next);
-        setFocusRequest(`align:${alignmentButtons[next].id}`);
+        setFocusRequest(`align:${buttons[next].id}`);
       }}
     >
-      {alignmentButtons.map((button, index) => (
+      {buttons.map((button, index) => (
         <Action
           key={button.id}
           id={`align:${button.id}`}
           label={button.label}
           tooltip={`${button.label}\nAnchor points · ${target.count === 1 ? "To composition" : "To selection"}`}
           symbol={button.symbol}
-          style={{ ...glyph, color: token("colors.secondary") }}
+          style={share}
           disabled={target.first.locked && target.count === 1}
           tabIndex={focused === index ? 0 : -1}
           onActivate={() =>
@@ -277,14 +310,14 @@ function AlignActions({ session }: { session: InspectorSession }) {
           }
         />
       ))}
-    </div>
+    </ActionWell>
   );
 }
-/** Evenly spaced anchors, the outermost staying put: beside the count of
- * three or more selected layers. */
+/** Evenly spaced anchors, the outermost staying put: for three or more
+ * selected layers. */
 function DistributeActions({ session }: { session: InspectorSession }) {
   return (
-    <div role="group" label="Distribute" style={horizontal}>
+    <ActionWell label="Distribute">
       {distributeButtons.map((button) => (
         <Action
           key={button.id}
@@ -292,13 +325,13 @@ function DistributeActions({ session }: { session: InspectorSession }) {
           label={button.label}
           tooltip={`${button.label}\nEvenly space anchor points`}
           symbol={button.symbol}
-          style={{ ...glyph, color: token("colors.secondary") }}
+          style={share}
           onActivate={() =>
             session.send({ type: "distribute", axis: button.id })
           }
         />
       ))}
-    </div>
+    </ActionWell>
   );
 }
 function Field({
@@ -469,6 +502,26 @@ function Field({
               style={{ fontVariantNumeric: "tabular-nums" }}
             />
           ) : null}
+          {control.opacityBinding && control.opacity !== undefined ? (
+            <>
+              {/* On the colour's side, so the opacity keeps its place. */}
+              <KeyframeMark row={row} session={session} />
+              <div style={cut} />
+              <NumberField
+                id={`opacity:${row.id}`}
+                label={`${row.label} Opacity`}
+                binding={control.opacityBinding.handle}
+                value={control.opacity}
+                disabled={disabled(control.opacityBinding)}
+                unit="%"
+                step={1}
+                precision={0}
+                min={0}
+                max={100}
+                style={percentField}
+              />
+            </>
+          ) : null}
         </>
       );
     case "fill":
@@ -584,6 +637,10 @@ function KeyframeMark({
 const inWell = (row: Row) =>
   !["toggle", "status", "segmented", "gradient"].includes(row.control.kind);
 
+/** A colour with its opacity after it. */
+const seenThrough = ({ control }: Row) =>
+  control.kind === "colour" && !!control.opacityBinding;
+
 /** What acts on the value from its well's end: the focus pick, then the
  * keyframe mark. A menu's well shows the mark only once it is animated, so
  * its chevrons never move; keying one starts from its own menu. */
@@ -620,7 +677,7 @@ function RowMarks({
           }
         />
       ) : null}
-      {menu && row.animation === "static" ? null : (
+      {(menu && row.animation === "static") || seenThrough(row) ? null : (
         <KeyframeMark
           row={row}
           axis={axis}
@@ -682,34 +739,31 @@ function Well({
   );
 }
 /** Several small actions sharing one well. */
-function ActionWell({
-  label,
-  children,
-}: {
-  label: string;
-  children?: ComponentChildren;
-}) {
+function ActionWell(props: SurfaceProps & { label: string }) {
   return (
     <div
       role="group"
-      label={label}
-      style={{ ...horizontal, ...well, height: token("metrics.field") }}
-    >
-      {children}
-    </div>
+      {...props}
+      style={{
+        ...horizontal,
+        ...well,
+        flexGrow: 1,
+        height: token("metrics.field"),
+      }}
+    />
   );
 }
-/** Scale's lock and its two flips, under Rotation. */
-function ScaleActions({
-  row,
+/** What acts on a whole line, beside it. */
+function RailAction({
+  rail,
   session,
 }: {
-  row: Row;
+  rail: Rail;
   session: InspectorSession;
 }) {
-  const disabled = !!row.locked || !!row.disabled;
-  return (
-    <ActionWell label="Scale">
+  if ("link" in rail) {
+    const row = rail.link;
+    return (
       <Action
         id={`link:${row.id}`}
         // One glyph (the system has no slashed link: it drew nothing); its
@@ -720,26 +774,65 @@ function ScaleActions({
         value={row.linked ? "linked" : "not linked"}
         style={{
           ...glyph,
-          flexGrow: 1,
           color: token(row.linked ? "colors.text" : "colors.faint"),
         }}
-        disabled={disabled}
+        disabled={!!row.locked || !!row.disabled}
         onActivate={() =>
           session.send({ type: "row-action", row: row.id, action: "link" })
         }
       />
-      {(["horizontal", "vertical"] as const).map((axis) => (
-        <Action
-          key={axis}
-          id={`flip:${axis}`}
-          symbol={`flip.${axis}`}
-          label={axis === "horizontal" ? "Flip Horizontal" : "Flip Vertical"}
-          style={{ ...glyph, flexGrow: 1, color: token("colors.secondary") }}
-          disabled={disabled}
-          onActivate={() => session.send({ type: "flip", axis })}
-        />
-      ))}
-    </ActionWell>
+    );
+  }
+  if ("corners" in rail) {
+    const row = rail.corners;
+    const each = row.control.kind === "toggle" && row.control.value;
+    return (
+      <Action
+        id={`value:${row.id}`}
+        symbol="corners.each"
+        label={row.label}
+        tooltip={each ? "One Radius for All Corners" : "Set Each Corner"}
+        value={each ? "on" : "off"}
+        active={each}
+        style={{
+          ...glyph,
+          color: token(each ? "colors.text" : "colors.secondary"),
+        }}
+        disabled={!!row.locked || !!row.disabled}
+        onActivate={() =>
+          session.send({ type: "set-value", row: row.id, value: !each })
+        }
+      />
+    );
+  }
+  return <PowerAction power={rail.off} name="Stroke" session={session} />;
+}
+/** Adds what a section is about, or takes it away. */
+function PowerAction({
+  power,
+  name,
+  session,
+}: {
+  power: Power;
+  name: string;
+  session: InspectorSession;
+}) {
+  return (
+    <Action
+      id={`power:${power.row.id}`}
+      label={`${power.on ? "Remove" : "Add"} ${name}`}
+      value={power.on ? "on" : "off"}
+      symbol={power.on ? "minus" : "plus"}
+      style={glyph}
+      disabled={!!power.row.locked}
+      onActivate={() =>
+        session.send({
+          type: "set-value",
+          row: power.row.id,
+          value: power.set,
+        })
+      }
+    />
   );
 }
 function requestRowMenu(
@@ -836,44 +929,43 @@ function SlotView({
   key?: string;
 }) {
   const { span } = slot;
-  if ("scale" in slot)
+  if ("align" in slot)
     return (
-      <Column span={span} style={{ flexDirection: "column" }}>
-        <ScaleActions row={slot.scale} session={session} />
+      <Column span={span}>
+        <AlignActions way={slot.align} session={session} />
       </Column>
     );
-  if ("corners" in slot) {
-    const { control } = slot.corners;
-    const each = control.kind === "toggle" && control.value;
+  if ("distribute" in slot)
     return (
-      <Column id={`row:${slot.corners.id}`} span={span}>
-        <Cell plain>
-          <SegmentedControl
-            id={`value:${slot.corners.id}`}
-            label={slot.corners.label}
-            disabled={!!slot.corners.locked}
-            value={each ? "each" : "all"}
-            options={[
-              { id: "all", label: "All Corners", symbol: "corners.all" },
-              { id: "each", label: "Each Corner", symbol: "corners.each" },
-            ]}
-            onChange={(value) =>
-              session.send({
-                type: "set-value",
-                row: slot.corners.id,
-                value: value === "each",
-              })
-            }
-          />
-        </Cell>
+      <Column span={span}>
+        <DistributeActions session={session} />
       </Column>
     );
-  }
+  if ("flips" in slot)
+    return (
+      <Column span={span}>
+        <ActionWell label="Flip">
+          {(["horizontal", "vertical"] as const).map((axis) => (
+            <Action
+              key={axis}
+              id={`flip:${axis}`}
+              symbol={`flip.${axis}`}
+              label={
+                axis === "horizontal" ? "Flip Horizontal" : "Flip Vertical"
+              }
+              style={share}
+              disabled={!!slot.flips.locked || !!slot.flips.disabled}
+              onActivate={() => session.send({ type: "flip", axis })}
+            />
+          ))}
+        </ActionWell>
+      </Column>
+    );
   if ("action" in slot) {
     const { id, label, value, disabled } = slot.action;
     const target = session.inspect().target;
     return (
-      <Column span={span} style={{ flexDirection: "column" }}>
+      <Column span={span}>
         <ActionWell label={label}>
           <Action
             id={`vector:${id}`}
@@ -924,13 +1016,28 @@ function SlotView({
     </Column>
   );
 }
-/** One line of the panel's grid. */
+/** What stands under it is called, over each place or once for the line. */
+function Names({ names }: { names: string[] }) {
+  return (
+    <Columns>
+      {names.map((name, index) => (
+        <Column
+          key={String(index)}
+          style={{ paddingBottom: token("space.hair") }}
+        >
+          <text style={nameStyle}>{name}</text>
+        </Column>
+      ))}
+    </Columns>
+  );
+}
+/** One line of the panel's grid, under its names. */
 function GridLine({
-  slots,
+  line: { names, slots, rail },
   session,
   partTransform,
 }: {
-  slots: Slot[];
+  line: Extract<Line, { slots: Slot[] }>;
   session: InspectorSession;
   partTransform?: boolean;
   key?: string;
@@ -938,10 +1045,12 @@ function GridLine({
   const rows = new Set(
     slots.flatMap((slot) => ("row" in slot ? [slot.row] : [])),
   );
-  const rest = 3 - slots.reduce((sum, { span = 1 }) => sum + span, 0);
   return (
     <>
-      <Columns>
+      {names ? <Names names={names} /> : null}
+      <Columns
+        action={rail ? <RailAction rail={rail} session={session} /> : null}
+      >
         {slots.map((slot, index) => (
           <SlotView
             key={String(index)}
@@ -950,7 +1059,7 @@ function GridLine({
             partTransform={partTransform}
           />
         ))}
-        {rest === 1 || rest === 2 ? <Column span={rest} /> : null}
+        {slots.length === 1 && slots[0].span !== 2 ? <Column /> : null}
       </Columns>
       {[...rows].map((row) => (
         <RowDetail key={row.id} row={row} session={session} />
@@ -961,11 +1070,8 @@ function GridLine({
 const lineKey = (line: Line) => {
   if ("labelled" in line) return line.labelled.id;
   const [slot] = line.slots;
-  return "row" in slot
-    ? slot.row.id
-    : "action" in slot
-      ? slot.action.id
-      : "group";
+  if ("row" in slot) return `${slot.row.id}:${slot.axis ?? ""}`;
+  return "action" in slot ? slot.action.id : Object.keys(slot)[0];
 };
 function Lines({
   lines,
@@ -979,7 +1085,7 @@ function Lines({
     <>
       {lines.map((line) =>
         "slots" in line ? (
-          <GridLine key={lineKey(line)} slots={line.slots} session={session} />
+          <GridLine key={lineKey(line)} line={line} session={session} />
         ) : (
           <Property key={lineKey(line)} row={line.labelled} session={session} />
         ),
@@ -1004,30 +1110,21 @@ function Property({
 }) {
   const disabled = !!row.locked || !!row.disabled;
   const axes = axesOf(row);
-  // Three axes take the grid's three columns, under their name.
-  if (axes.length > 2)
+  // Several axes take the whole line, under their name.
+  if (axes.length > 1)
     return (
-      <>
-        <text
-          style={{
-            color: token("colors.secondary"),
-            fontSize: token("typography.label"),
-            paddingLeft: token("metrics.inset"),
-            paddingTop: token("space.xs"),
-          }}
-        >
-          {row.label}
-        </text>
-        <GridLine
-          slots={axes.map((_, axis) => ({ row, axis }))}
-          session={session}
-          partTransform={partTransform}
-        />
-      </>
+      <GridLine
+        line={{
+          names: [row.label],
+          slots: axes.map((_, axis) => ({ row, axis })),
+        }}
+        session={session}
+        partTransform={partTransform}
+      />
     );
   // A switch says its own name, after its box.
   if (row.control.kind === "toggle" && !trailingAction && !row.removable)
-    return <GridLine slots={[{ row, span: 3 }]} session={session} />;
+    return <GridLine line={{ slots: [{ row, span: 2 }] }} session={session} />;
   const vectorLabel =
     !!row.pathNavigation ||
     !!row.stepper ||
@@ -1075,9 +1172,7 @@ function Property({
                   paddingLeft: token("metrics.gap"),
                   paddingRight: token("metrics.gap"),
                 }
-              : vectorLabel
-                ? { paddingRight: token("space.xs") }
-                : undefined
+              : undefined
         }
         trailing={
           trailingAction ? (
@@ -1157,15 +1252,7 @@ function Property({
             <KeyframeMark row={row} session={session} />
           </div>
         ) : (
-          (axes.length === 2 ? [0, 1] : [undefined]).map((axis) => (
-            <Well
-              key={String(axis ?? "")}
-              row={row}
-              axis={axis}
-              session={session}
-              partTransform={partTransform}
-            />
-          ))
+          <Well row={row} session={session} partTransform={partTransform} />
         )}
       </InspectorRow>
       <RowDetail row={row} session={session} />
@@ -2695,7 +2782,7 @@ function ToolCell({
 }: {
   id: string;
   label: string;
-  span?: 1 | 2 | 3;
+  span?: 1 | 2;
   plain?: boolean;
   children?: ComponentChildren;
 }) {
@@ -2720,7 +2807,7 @@ function ToolDefaultsSection({
   session: InspectorSession;
 }) {
   const kind = activeToolKind(toolState.tool);
-  const [collapsed, setCollapsed] = useState(false);
+  const [folded, setFolded] = useState<Record<string, boolean>>({});
   if (!kind) return null;
   const { text, shape, pen } = toolState.defaults;
   const commit = <K extends "text" | "shape" | "pen">(
@@ -2765,15 +2852,15 @@ function ToolDefaultsSection({
     label: string,
     value: string,
     set: (value: string) => void,
-    span: 2 | 3,
   ) => {
     const commitColour = (event: SurfaceEvent) => {
       if (typeof event.value === "string" && event.value.trim())
         set(event.value.trim());
     };
     const binding = `tool:${key.replace(".", ":")}`;
+    const seen = split(value);
     return (
-      <ToolCell id={`tool.${key}`} label={label} span={span}>
+      <ToolCell id={`tool.${key}`} label={label} span={2}>
         <ColourWell
           id={`value:tool.${key}`}
           label={label}
@@ -2785,10 +2872,34 @@ function ToolDefaultsSection({
           id={`hex:tool.${key}`}
           label={`${label} Hex`}
           binding={`${binding}:hex`}
-          value={value}
+          value={seen?.hex ?? value}
           style={{ fontVariantNumeric: "tabular-nums" }}
-          onChange={commitColour}
+          onChange={(event) => {
+            if (typeof event.value === "string" && event.value.trim())
+              set(keepingOpacity(event.value.trim(), value));
+          }}
         />
+        {seen ? (
+          <>
+            <div style={cut} />
+            <NumberField
+              id={`opacity:tool.${key}`}
+              label={`${label} Opacity`}
+              binding={`${binding}:opacity`}
+              value={seen.opacity}
+              unit="%"
+              step={1}
+              precision={0}
+              min={0}
+              max={100}
+              style={percentField}
+              onChange={(event) => {
+                const next = Number(event.value);
+                if (Number.isFinite(next)) set(withOpacity(value, next));
+              }}
+            />
+          </>
+        ) : null}
       </ToolCell>
     );
   };
@@ -2798,7 +2909,7 @@ function ToolDefaultsSection({
     value: boolean,
     set: (value: boolean) => void,
   ) => (
-    <ToolCell id={`tool.${key}`} label={label} span={3} plain>
+    <ToolCell id={`tool.${key}`} label={label} plain>
       <Checkbox
         id={`value:tool.${key}`}
         label={label}
@@ -2824,9 +2935,8 @@ function ToolDefaultsSection({
     value: Json,
     options: { v: Json; label: string }[],
     set: (value: Json) => void,
-    span: 2 | 3,
   ) => (
-    <ToolCell id={`tool.${key}`} label={label} span={span}>
+    <ToolCell id={`tool.${key}`} label={label}>
       <PopUpButton
         id={`value:tool.${key}`}
         label={label}
@@ -2843,129 +2953,164 @@ function ToolDefaultsSection({
         ...FONT_WEIGHT_OPTIONS,
         { v: text.weight, label: String(text.weight) },
       ].sort((a, b) => a.v - b.v);
+  const named = (names: string[], field: ComponentChildren) => (
+    <>
+      <Names names={names} />
+      <Columns>{field}</Columns>
+    </>
+  );
   const settings =
     kind === "text" ? (
       <>
-        <ToolCell id="tool.text.font" label="Font" span={3}>
-          <Action
-            id="value:tool.text.font"
-            label="Font"
-            style={menuWell}
-            menu
-            children={menuValue(text.font)}
-            onActivate={(event) =>
-              session.nativeRequest({
-                type: "font-menu",
-                row: "tool.text.font",
-                anchor: event.currentTarget,
-                current: text.font,
-              })
-            }
-          />
-        </ToolCell>
-        {choice(
-          "text.weight",
-          "Weight",
-          text.weight,
-          weights,
-          (value) => {
+        <Columns>
+          <ToolCell id="tool.text.font" label="Font" span={2}>
+            <Action
+              id="value:tool.text.font"
+              label="Font"
+              style={menuWell}
+              menu
+              children={menuValue(text.font)}
+              onActivate={(event) =>
+                session.nativeRequest({
+                  type: "font-menu",
+                  row: "tool.text.font",
+                  anchor: event.currentTarget,
+                  current: text.font,
+                })
+              }
+            />
+          </ToolCell>
+        </Columns>
+        <Columns>
+          {choice("text.weight", "Weight", text.weight, weights, (value) => {
             const weight = Number(value);
             if (Number.isFinite(weight) && weight > 0)
               commit("text", { weight });
-          },
-          2,
+          })}
+          {number(
+            "text.size",
+            "Size",
+            text.size,
+            { symbol: "textformat.size" },
+            (size) => commit("text", { size }),
+            { min: 1, step: 1, precision: 1, unit: "px" },
+          )}
+        </Columns>
+        {named(
+          ["Line Height", "Letter Spacing"],
+          <>
+            {number(
+              "text.leading",
+              "Leading",
+              text.leading,
+              { symbol: "text.leading" },
+              (leading) => commit("text", { leading }),
+              { min: 0.1, step: 0.05, precision: 2 },
+            )}
+            {number(
+              "text.tracking",
+              "Tracking",
+              text.tracking,
+              { symbol: "text.tracking" },
+              (tracking) => commit("text", { tracking }),
+              { step: 0.5, precision: 2, unit: "px" },
+            )}
+          </>,
         )}
-        {number(
-          "text.size",
-          "Size",
-          text.size,
-          { symbol: "textformat.size" },
-          (size) => commit("text", { size }),
-          { min: 1, step: 1, precision: 1, unit: "px" },
-        )}
-        {number(
-          "text.leading",
-          "Leading",
-          text.leading,
-          { symbol: "text.leading" },
-          (leading) => commit("text", { leading }),
-          { min: 0.1, step: 0.05, precision: 2 },
-        )}
-        {number(
-          "text.tracking",
-          "Tracking",
-          text.tracking,
-          { symbol: "text.tracking" },
-          (tracking) => commit("text", { tracking }),
-          { step: 0.5, precision: 2, unit: "px" },
-        )}
-        <ToolCell id="tool.text.align" label="Alignment" plain>
-          <SegmentedControl
-            id="value:tool.text.align"
-            label="Alignment"
-            value={text.align}
-            options={TEXT_ALIGN_OPTIONS}
-            onChange={(align) => {
-              if (align === "left" || align === "center" || align === "right")
-                commit("text", { align });
-            }}
-          />
-        </ToolCell>
-        {colour(
-          "text.color",
-          "Color",
-          text.color,
-          (color) => commit("text", { color }),
-          3,
-        )}
-        {toggle("text.italic", "Italic", text.italic, (italic) =>
-          commit("text", { italic }),
+        {named(
+          ["Alignment"],
+          <>
+            <ToolCell id="tool.text.align" label="Alignment" plain>
+              <SegmentedControl
+                id="value:tool.text.align"
+                label="Alignment"
+                value={text.align}
+                options={TEXT_ALIGN_OPTIONS}
+                onChange={(align) => {
+                  if (
+                    align === "left" ||
+                    align === "center" ||
+                    align === "right"
+                  )
+                    commit("text", { align });
+                }}
+              />
+            </ToolCell>
+            {toggle("text.italic", "Italic", text.italic, (italic) =>
+              commit("text", { italic }),
+            )}
+          </>,
         )}
       </>
     ) : kind === "shape" ? (
       <>
-        {choice(
-          "shape.variant",
-          "Variant",
-          shape.variant,
-          SHAPE_VARIANT_OPTIONS,
-          (variant) => {
-            if (typeof variant === "string" && variant)
-              commit("shape", {
-                variant: variant as ToolState["defaults"]["shape"]["variant"],
-              });
-          },
-          3,
-        )}
-        {number(
-          "shape.cornerRadius",
-          "Corner Radius",
-          shape.cornerRadius,
-          { symbol: "corner.top.left" },
-          (cornerRadius) => commit("shape", { cornerRadius }),
-          { min: 0, step: 1, precision: 1, unit: "px" },
-        )}
-        {number(
-          "shape.sides",
-          "Sides",
-          shape.sides,
-          { symbol: "hexagon" },
-          (sides) => commit("shape", { sides }),
-          { min: 3, max: 1000, step: 1, precision: 0 },
+        <Columns>
+          {choice(
+            "shape.variant",
+            "Variant",
+            shape.variant,
+            SHAPE_VARIANT_OPTIONS,
+            (variant) => {
+              if (typeof variant === "string" && variant)
+                commit("shape", {
+                  variant: variant as ToolState["defaults"]["shape"]["variant"],
+                });
+            },
+          )}
+          <Column />
+        </Columns>
+        {named(
+          ["Corner Radius", "Sides"],
+          <>
+            {number(
+              "shape.cornerRadius",
+              "Corner Radius",
+              shape.cornerRadius,
+              { symbol: "corner.top.left" },
+              (cornerRadius) => commit("shape", { cornerRadius }),
+              { min: 0, step: 1, precision: 1, unit: "px" },
+            )}
+            {number(
+              "shape.sides",
+              "Sides",
+              shape.sides,
+              { symbol: "hexagon" },
+              (sides) => commit("shape", { sides }),
+              { min: 3, max: 1000, step: 1, precision: 0 },
+            )}
+          </>,
         )}
       </>
     ) : (
-      <>
+      <Columns>
         {toggle("pen.closed", "Closed", pen.closed, (closed) =>
           commit("pen", { closed }),
         )}
-      </>
+        <Column />
+      </Columns>
     );
   const paint = (id: string, title: string, field: ComponentChildren) => (
-    <DisclosureGroup id={id} label={title} inert ruled open onChange={() => {}}>
-      <Columns>{field}</Columns>
+    <DisclosureGroup
+      id={id}
+      label={title}
+      ruled
+      open={!folded[id]}
+      onChange={(open) => setFolded((was) => ({ ...was, [id]: !open }))}
+    >
+      {field}
     </DisclosureGroup>
   );
+  const fill = (
+    key: string,
+    label: string,
+    value: string,
+    set: (value: string) => void,
+  ) =>
+    paint(
+      "section:tool-fill",
+      "Fill",
+      <Columns>{colour(key, label, value, set)}</Columns>,
+    );
   const line = (
     tool: "shape" | "pen",
     { stroke, strokeWidth }: { stroke: string; strokeWidth: number },
@@ -2974,20 +3119,24 @@ function ToolDefaultsSection({
       "section:tool-stroke",
       "Stroke",
       <>
-        {number(
-          `${tool}.strokeWidth`,
-          "Stroke Width",
-          strokeWidth,
-          { symbol: "stroke.width" },
-          (strokeWidth) => commit(tool, { strokeWidth }),
-          { min: 0, step: 0.5, precision: 2, unit: "px" },
-        )}
-        {colour(
-          `${tool}.stroke`,
-          "Stroke",
-          stroke,
-          (stroke) => commit(tool, { stroke }),
-          2,
+        <Columns>
+          {colour(`${tool}.stroke`, "Stroke", stroke, (stroke) =>
+            commit(tool, { stroke }),
+          )}
+        </Columns>
+        {named(
+          ["Weight"],
+          <>
+            {number(
+              `${tool}.strokeWidth`,
+              "Stroke Width",
+              strokeWidth,
+              { symbol: "stroke.width" },
+              (strokeWidth) => commit(tool, { strokeWidth }),
+              { min: 0, step: 0.5, precision: 2, unit: "px" },
+            )}
+            <Column />
+          </>,
         )}
       </>,
     );
@@ -3003,26 +3152,26 @@ function ToolDefaultsSection({
               : "Pen Tool"
         }
         ruled
-        open={!collapsed}
-        onChange={(open) => setCollapsed(!open)}
+        open={!folded.tool}
+        onChange={(open) => setFolded((was) => ({ ...was, tool: !open }))}
       >
-        <Columns>{settings}</Columns>
+        {settings}
       </DisclosureGroup>
-      {kind === "pen" ? line("pen", pen) : null}
       {kind === "text"
-        ? null
-        : paint(
-            "section:tool-fill",
+        ? fill("text.color", "Color", text.color, (color) =>
+            commit("text", { color }),
+          )
+        : fill(
+            `${kind}.fill`,
             "Fill",
-            colour(
-              `${kind}.fill`,
-              "Fill",
-              kind === "shape" ? shape.fill : pen.fill,
-              (fill) => commit(kind, { fill }),
-              3,
-            ),
+            kind === "shape" ? shape.fill : pen.fill,
+            (fill) => commit(kind, { fill }),
           )}
-      {kind === "shape" ? line("shape", shape) : null}
+      {kind === "shape"
+        ? line("shape", shape)
+        : kind === "pen"
+          ? line("pen", pen)
+          : null}
     </>
   );
 }
@@ -3238,6 +3387,9 @@ export function InspectorPanel({
   const parts = compose(
     snapshot.sections,
     target.kind === "layers" ? target.first.type : "",
+    target.kind === "layers" && !target.first.audio && !target.first.studio
+      ? target.count
+      : 0,
   );
   const sectionIds = new Set(parts.flatMap(({ section }) => section?.id ?? []));
   // An extension's rows stand after the last part of the section they name.
@@ -3410,14 +3562,6 @@ export function InspectorPanel({
                     symbolSize: token("metrics.symbol_inline"),
                   }}
                 />
-              ) : null}
-              {target.count > 2 &&
-              !target.first.audio &&
-              !target.first.studio ? (
-                <>
-                  <div style={{ flexGrow: 1 }} />
-                  <DistributeActions session={session} />
-                </>
               ) : null}
             </div>
             {target.count === 1 && target.first.error ? (
@@ -3597,20 +3741,10 @@ export function InspectorPanel({
                       }}
                     />
                   ) : part.power ? (
-                    <Action
-                      id={`value:${part.power.row.id}`}
-                      label={`${part.power.on ? "Remove" : "Add"} ${part.title}`}
-                      value={part.power.on ? "on" : "off"}
-                      symbol={part.power.on ? "minus" : "plus"}
-                      style={glyph}
-                      disabled={!!part.power.row.locked}
-                      onActivate={() =>
-                        session.send({
-                          type: "set-value",
-                          row: part.power!.row.id,
-                          value: part.power!.set,
-                        })
-                      }
+                    <PowerAction
+                      power={part.power}
+                      name={part.title}
+                      session={session}
                     />
                   ) : part.eye ? (
                     <Eye row={part.eye} name="Layer" session={session} />
@@ -3622,8 +3756,6 @@ export function InspectorPanel({
                         sectionAction(section, action, part.actions.length > 1),
                       )}
                     </div>
-                  ) : part.align ? (
-                    <AlignActions session={session} />
                   ) : undefined
                 }
               >

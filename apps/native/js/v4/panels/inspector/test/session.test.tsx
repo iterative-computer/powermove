@@ -137,7 +137,7 @@ test("rebind disposes original identity before registration, collapse and retire
       channels: ["replacement-channel"],
     },
   ]);
-  // Opacity stands in Blending, which folds by itself.
+  // Opacity stands in Appearance, which folds by itself.
   f.model.value.sections[0].collapsed = true;
   f.publish();
   await f.session.settled();

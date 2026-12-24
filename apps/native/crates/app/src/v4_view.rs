@@ -1798,7 +1798,8 @@ impl SurfaceView {
             }
             let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
                 .then(|| control_kind(&self.publication.panel, node))
-                .flatten();
+                .flatten()
+                .filter(|_| !crate::v4_compile::segmented_well(&surface, node));
             if let Some(kind) = kind {
                 if !self.controls.contains_key(&id) && self.cull_large() && self.in_scroller(id) {
                     // Made when its row is first built (`v4_cull`).

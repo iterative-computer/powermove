@@ -309,6 +309,26 @@ impl Inspector {
         let commands = self.session_commands(&mut session, values, false)?;
         self.transaction(caller, commands)
     }
+    /// Gives every selected layer its own next value, made from the one it
+    /// has: a colour's opacity changes without copying its colour over.
+    pub fn set_each(
+        &mut self,
+        caller: Caller,
+        binding: &Binding,
+        next: impl Fn(&Value) -> Value,
+        time: f64,
+    ) -> Result<Request, InspectorError> {
+        let session = self.capture(std::slice::from_ref(binding), time)?;
+        let mut commands = Vec::new();
+        for target in session.targets.get(binding).cloned().unwrap_or_default() {
+            if target.layer_id().is_some_and(|id| !self.editable(id)) {
+                continue;
+            }
+            let value = next(&session.initial[&target]);
+            commands.extend(self.value_commands(&target, value, time)?);
+        }
+        self.transaction(caller, commands)
+    }
     pub fn begin_edit(
         &mut self,
         caller: Caller,

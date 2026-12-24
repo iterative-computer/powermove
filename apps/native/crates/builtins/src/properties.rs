@@ -9,6 +9,7 @@ use pm_panel_inspector::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod colour;
 mod vector;
 mod smart_groups;
 #[cfg(test)]
@@ -470,8 +471,18 @@ impl Properties {
                     // The swatch and its hex beside it, both editable (v1).
                     (FieldType::Color, Value::String(_)) => {
                         let hex = self.lease(model, &format!("{id}#hex"), field.binding.clone())?;
-                        json!({"kind":"colour","binding":lease,"value":value,"mixed":state.mixed,
-                            "hexBinding":hex,"hex":value})
+                        let mut control = json!({"kind":"colour","binding":lease,"value":value,
+                            "mixed":state.mixed,"hexBinding":hex,"hex":value});
+                        // What the picture is drawn with can be seen through;
+                        // a label cannot.
+                        if matches!(id, "content.color" | "content.strokeColor") {
+                            let (rgb, alpha) = colour::split(value.as_str().unwrap_or_default());
+                            control["hex"] = json!(rgb);
+                            control["opacityBinding"] =
+                                self.lease(model, &format!("{id}#opacity"), field.binding.clone())?;
+                            control["opacity"] = json!(alpha);
+                        }
+                        control
                     }
                     (FieldType::Font, Value::String(_)) => {
                         json!({"kind":"font","binding":lease,"value":value,"options":[],"mixed":state.mixed})
@@ -3796,6 +3807,44 @@ impl Properties {
                     )]),
                 },
             ));
+        }
+        // A colour's hex and opacity are two halves of one value: writing one
+        // keeps the other, on every selected layer.
+        if let Some((address, _)) = self.handles.iter().find(|(_, h)| *h == handle) {
+            if address.ends_with("#opacity") {
+                let percent = value.as_f64().ok_or("Expected a number")?;
+                return self
+                    .adapter
+                    .set_each(
+                        model,
+                        caller,
+                        handle,
+                        |old| match old.as_str().and_then(|old| colour::with_opacity(old, percent)) {
+                            Some(next) => next.as_str().into(),
+                            None => old.clone(),
+                        },
+                        time,
+                    )
+                    .map_err(|e| e.to_string());
+            }
+            if address.ends_with("#hex")
+                && let Some(typed) = value.as_str().and_then(colour::typed)
+            {
+                return self
+                    .adapter
+                    .set_each(
+                        model,
+                        caller,
+                        handle,
+                        |old| {
+                            colour::keeping_opacity(&typed, old.as_str().unwrap_or_default())
+                                .as_str()
+                                .into()
+                        },
+                        time,
+                    )
+                    .map_err(|e| e.to_string());
+            }
         }
         // A variation axis may not be stored yet: set_axis creates it first.
         if let Some((id, _)) = self

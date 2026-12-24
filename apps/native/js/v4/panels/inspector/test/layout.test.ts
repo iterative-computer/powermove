@@ -17,27 +17,27 @@ const toggle = (id: string, label: string, value = false): Row => ({
   label,
   control: { kind: "toggle", value, binding: binding(id) },
 });
-/** What stands where: "position.1", "scale:lock", "=name" with its label. */
+/** What stands where: "position.1", "|link" in the rail, "=name" beside its
+ * label. */
 const read = (lines: Line[]) =>
   lines.map((line) =>
     "labelled" in line
       ? `=${line.labelled.id}`
-      : line.slots.map((slot) =>
-          "row" in slot
-            ? `${slot.row.id}${slot.axis ? `.${slot.axis}` : ""}`
-            : "scale" in slot
-              ? "scale:lock"
-              : "corners" in slot
-                ? "corners"
-                : "action",
-        ),
+      : [
+          ...line.slots.map((slot) =>
+            "row" in slot
+              ? `${slot.row.id}${slot.axis ? `.${slot.axis}` : ""}`
+              : "align" in slot
+                ? `align.${slot.align}`
+                : Object.keys(slot)[0],
+          ),
+          ...(line.rail ? [`|${Object.keys(line.rail)[0]}`] : []),
+        ],
   );
-const width = (lines: Line[]) =>
-  lines.flatMap((line) =>
-    "slots" in line
-      ? [line.slots.reduce((sum, slot) => sum + (slot.span ?? 1), 0)]
-      : [],
-  );
+const names = (lines: Line[]) =>
+  lines.map((line) => ("names" in line ? line.names?.join(" · ") : undefined));
+const find = (parts: Part[], title: string) =>
+  parts.find((part) => part.title === title)!;
 const section = (id: string, title: string, rows: Row[]): Section => ({
   id,
   title,
@@ -46,22 +46,45 @@ const section = (id: string, title: string, rows: Row[]): Section => ({
 });
 const titles = (parts: Part[]) => parts.map(({ title }) => title);
 
-test("a layer's place stands on the grid: where, how large, about what", () => {
-  const lines = arrange([
-    axes("position", "X", "Y"),
-    { ...axes("scale", "X", "Y"), linked: true },
-    ...rows("rotation", "skew"),
-    axes("anchor", "X", "Y"),
+const transform = section("transform", "Transform", [
+  axes("position", "X", "Y"),
+  { ...axes("scale", "X", "Y"), linked: true },
+  ...rows("rotation", "skew", "opacity"),
+  axes("anchor", "X", "Y"),
+]);
+
+test("a layer's place and its size each stand under their names", () => {
+  const parts = compose([transform], "text", 1);
+  const [place, size] = parts;
+  expect(place.title).toBe("Position");
+  expect(read(place.lines)).toEqual([
+    ["align.x", "align.y"],
+    ["position", "position.1"],
+    ["rotation", "flips"],
+    ["anchor", "anchor.1"],
   ]);
-  expect(read(lines)).toEqual([
-    ["position", "position.1", "rotation"],
-    ["scale", "scale.1", "scale:lock"],
-    ["anchor", "anchor.1", "skew"],
+  expect(names(place.lines)).toEqual([
+    "Alignment",
+    "Position",
+    "Rotation",
+    "Anchor Point",
   ]);
-  expect(width(lines)).toEqual([3, 3, 3]);
+  expect(size.title).toBe("Layout");
+  expect(read(size.lines)).toEqual([["scale", "scale.1", "|link"], ["skew"]]);
+  expect(names(size.lines)).toEqual(["Scale", "Skew"]);
 });
 
-test("no line is wider than the grid, and no value is lost or drawn twice", () => {
+test("three layers can be spread out, and what is in no frame lines up with nothing", () => {
+  const first = (count: number) =>
+    read(compose([transform], "text", count)[0].lines).slice(0, 2);
+  expect(first(3)).toEqual([["align.x", "align.y"], ["distribute"]]);
+  expect(first(0)).toEqual([
+    ["position", "position.1"],
+    ["rotation", "flips"],
+  ]);
+});
+
+test("a line holds two values, or one's three axes, and none is lost or drawn twice", () => {
   const given = [
     axes("position", "X", "Y", "Z"),
     axes("scale", "X", "Y", "Z"),
@@ -72,18 +95,30 @@ test("no line is wider than the grid, and no value is lost or drawn twice", () =
     toggle("a", "On"),
     toggle("b", "A long name for a switch"),
   ];
-  const lines = arrange(given);
-  expect(Math.max(...width(lines))).toBeLessThanOrEqual(3);
-  const drawn = lines.flatMap((line) =>
-    "labelled" in line
-      ? [line.labelled.id]
-      : line.slots.flatMap((slot) =>
-          "row" in slot ? [`${slot.row.id}.${slot.axis ?? 0}`] : [],
-        ),
-  );
-  expect(new Set(drawn).size).toBe(drawn.length);
-  for (const { id } of given)
-    expect(drawn.some((name) => name.startsWith(id))).toBe(true);
+  for (const lines of [
+    arrange(given),
+    compose([section("transform", "Transform", given)]).flatMap(
+      ({ lines }) => lines,
+    ),
+  ]) {
+    for (const line of lines)
+      if ("slots" in line) {
+        const values = new Set(
+          line.slots.map((slot) => ("row" in slot ? slot.row.id : "")),
+        );
+        expect(line.slots.length).toBeLessThanOrEqual(values.size > 1 ? 2 : 3);
+      }
+    const drawn = lines.flatMap((line) =>
+      "labelled" in line
+        ? [line.labelled.id]
+        : line.slots.flatMap((slot) =>
+            "row" in slot ? [`${slot.row.id}.${slot.axis ?? 0}`] : [],
+          ),
+    );
+    expect(new Set(drawn).size).toBe(drawn.length);
+    for (const { id } of given)
+      expect(drawn.some((name) => name.startsWith(id))).toBe(true);
+  }
 });
 
 test("a value the grid has no place for keeps its name", () => {
@@ -100,8 +135,9 @@ test("every mask is laid out alike, whatever its id", () => {
       ),
     );
   expect(mask("a.b")).toEqual([
-    ["m.a.b.x", "m.a.b.y", "m.a.b.rotation"],
-    ["m.a.b.w", "m.a.b.h", "m.a.b.feather"],
+    ["m.a.b.x", "m.a.b.y"],
+    ["m.a.b.w", "m.a.b.h"],
+    ["m.a.b.rotation", "m.a.b.feather"],
   ]);
   expect(mask("c").flat()).toEqual(
     mask("a.b")
@@ -118,8 +154,8 @@ test("each axis says what it is by its mark", () => {
     { text: "H" },
   ]);
   expect([0, 1].map((i) => prefixOf(anchor, i))).toEqual([
-    { symbol: "scope" },
-    { symbol: "scope" },
+    { text: "X" },
+    { text: "Y" },
   ]);
   expect(prefixOf(rows("trim")[0], 0)).toBeUndefined();
 });
@@ -150,17 +186,30 @@ test("sections say what they do to the picture, in one order", () => {
     ],
     "shape",
   );
-  expect(titles(parts).slice(0, 2)).toEqual(["Transform", "Blending"]);
-  expect(titles(parts).at(-1)).toBe("Layer");
-  expect(titles(parts)).toContain("Fill");
-  expect(titles(parts)).toContain("Stroke");
-  expect(parts[1].eye?.id).toBe("layer.visible");
+  expect(titles(parts)).toEqual([
+    "Position",
+    "Layout",
+    "Appearance",
+    "Shape",
+    "Fill",
+    "Stroke",
+    "Layer",
+  ]);
+  expect(find(parts, "Appearance").eye?.id).toBe("layer.visible");
+  // A shape's size and its corners stand with what they say about it.
+  expect(read(find(parts, "Layout").lines)).toEqual([
+    ["content.w", "content.h"],
+  ]);
+  expect(read(find(parts, "Appearance").lines)).toEqual([
+    ["opacity"],
+    ["content.radius"],
+  ]);
   // Only the first part of a model's section carries it.
   const carried = parts.flatMap(({ section }) => section?.id ?? []);
   expect(new Set(carried).size).toBe(carried.length);
 });
 
-test("a stroke of no width is off, and turns on from its heading", () => {
+test("a stroke of no width turns on from its heading, and off from its line", () => {
   const stroke = (value: number) => {
     const row = numberRow("content.stroke", "Stroke");
     if (row.control.kind === "number") row.control.axes[0].value = value;
@@ -170,8 +219,8 @@ test("a stroke of no width is off, and turns on from its heading", () => {
     ).find(({ title }) => title === "Stroke")!;
   };
   expect(stroke(0)).toMatchObject({ power: { on: false, set: 2 }, lines: [] });
-  expect(stroke(4)).toMatchObject({ power: { on: true, set: 0 } });
-  expect(stroke(4).lines).not.toEqual([]);
+  expect(stroke(4).power).toBeUndefined();
+  expect(stroke(4).lines).toMatchObject([{ rail: { off: { set: 0 } } }]);
 });
 
 test("a switch named as its section is the section's power", () => {
@@ -187,6 +236,6 @@ test("a switch named as its section is the section's power", () => {
 
 test("a sound has no place in the frame", () => {
   const sound = section("transform", "Transform", rows("opacity"));
-  expect(titles(compose([sound], "audio"))).toEqual(["Blending"]);
-  expect(titles(compose([sound], "text"))).toEqual(["Transform", "Blending"]);
+  expect(titles(compose([sound], "audio"))).toEqual(["Appearance"]);
+  expect(titles(compose([sound], "text"))).toEqual(["Position", "Appearance"]);
 });

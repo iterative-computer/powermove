@@ -863,9 +863,6 @@ pub(crate) struct SegmentedControlState {
     flat_active: Cell<bool>,
     flat_view: RefCell<Option<Retained<PMFlatSegmentedView>>>,
     hidden_stock_subviews: RefCell<Vec<usize>>,
-    /// The width around the segments of a control that shares its frame
-    /// between them.
-    shared: Cell<Option<f64>>,
 }
 
 define_class!(
@@ -904,7 +901,6 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), setFrameSize: new_size];
             }
-            self.share(new_size.width);
             if self.ivars().flat_active.get()
                 && let Some(flat) = self.ivars().flat_view.borrow().as_ref()
             {
@@ -1008,7 +1004,6 @@ impl SegmentedControl {
                     flat_active: Cell::new(false),
                     flat_view: RefCell::new(None),
                     hidden_stock_subviews: RefCell::new(Vec::new()),
-                    shared: Cell::new(None),
                 })),
                 initWithFrame: NSRect::ZERO
             ]
@@ -1223,32 +1218,6 @@ impl SegmentedControl {
             NSPoint::new(rect.origin.x, y),
             Some(self),
         );
-    }
-
-    /// Every segment takes an equal share of the control's frame. AppKit's
-    /// own equal distribution never goes below the width a segment's title or
-    /// image asks for, so a control in a narrow column would draw past it.
-    fn share_frame(&self) {
-        const PROBE: f64 = 24.;
-        let count = self.segmentCount();
-        for i in 0..count {
-            self.setWidth_forSegment(PROBE, i);
-        }
-        let around = self.fittingSize().width - PROBE * count as f64;
-        self.ivars().shared.set(Some(around.max(0.)));
-        self.share(self.frame().size.width);
-    }
-    fn share(&self, width: f64) {
-        let Some(around) = self.ivars().shared.get() else {
-            return;
-        };
-        let count = self.segmentCount();
-        let each = ((width - around) / count.max(1) as f64).max(0.);
-        for i in 0..count {
-            if (self.widthForSegment(i) - each).abs() > 0.01 {
-                self.setWidth_forSegment(each, i);
-            }
-        }
     }
 
     pub(crate) fn set_segment_image(&self, index: isize, image: &NSImage, title: &str) {
@@ -3018,8 +2987,10 @@ impl NativeControl {
         let Control::Segmented(v) = &self.control else {
             return;
         };
+        for i in 0..v.segmentCount() {
+            v.setWidth_forSegment(0., i);
+        }
         v.setSegmentDistribution(NSSegmentDistribution::FillEqually);
-        v.share_frame();
         self.stretch = true;
     }
     /// Whether this control or its field editor has the keyboard.

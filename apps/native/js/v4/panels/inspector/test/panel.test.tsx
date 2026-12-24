@@ -44,6 +44,12 @@ const align = (to: string, state = "") =>
     (edge) =>
       `Button "Align ${edge}"${state} (Align ${edge}\nAnchor points · To ${to})`,
   );
+const aligns = (to: string) => [
+  'Group "Align Across"',
+  ...align(to).slice(0, 3),
+  'Group "Align Down"',
+  ...align(to).slice(3),
+];
 const distribute = (state = "") =>
   ["Horizontally", "Vertically"].map(
     (way) =>
@@ -58,17 +64,20 @@ test("one text layer: who it is, how to align it, then its values", () => {
     'Heading "Headline, text layer"',
     '"Headline"',
     '"· Text"',
-    'Group "Transform"',
-    'Group "Align"',
-    ...align("composition"),
-    'DisclosureTriangle "Blending" open',
+    'DisclosureTriangle "Position" open',
+    '"Alignment"',
+    ...aligns("composition"),
+    'DisclosureTriangle "Appearance" open',
+    '"Opacity"',
     'NumberInput "Opacity" = "100 percent"',
     'Button "Keyframe, Opacity" = "not animated"',
   ]);
   expect(usual.tabStops).toEqual([
     "Add Effect",
+    "Position",
     "Align Left",
-    "Blending",
+    "Align Top",
+    "Appearance",
     "Opacity",
     "Keyframe, Opacity",
   ]);
@@ -113,6 +122,7 @@ test("with no layer selected it shows the composition", async () => {
   expect(composition.lines).toEqual([
     'Group "Properties"',
     'DisclosureTriangle "Composition" open',
+    '"Dimensions"',
     'NumberInput "Width" = "100 percent"',
     'Button "Keyframe, Width" = "not animated"',
     'NumberInput "Frame Rate" = "100 percent"',
@@ -140,9 +150,10 @@ test("several layers say how many, align to each other and can be spread out", a
       `+ Heading "${count} layers selected"`,
       `+ "${count} Layers" (Headline)`,
       '+ "· Mixed"',
+      ...changed(align("selection")),
+      '+ "Distribute"',
       '+ Group "Distribute"',
       ...distribute().map((line) => `+ ${line}`),
-      ...changed(align("selection")),
     ]);
     expect(many.props("value:opacity:0")).toMatchObject({ mixed: true });
   }
@@ -161,7 +172,7 @@ test("a locked layer shows its values and changes nothing", async () => {
     '~ NumberInput "Opacity" = "100 percent" disabled',
     '~ Button "Keyframe, Opacity" = "not animated" disabled',
   ]);
-  expect(locked.tabStops).toEqual(["Blending"]);
+  expect(locked.tabStops).toEqual(["Position", "Appearance"]);
 });
 
 test("an audio layer has nothing to align and takes no effects", async () => {
@@ -179,7 +190,8 @@ test("an audio layer has nothing to align and takes no effects", async () => {
     'Heading "Headline, audio layer"',
     '"Headline"',
     '"· Audio"',
-    'DisclosureTriangle "Blending" open',
+    'DisclosureTriangle "Appearance" open',
+    '"Opacity"',
     'NumberInput "Opacity" = "100 percent"',
     'Button "Keyframe, Opacity" = "not animated"',
   ]);
@@ -220,9 +232,13 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
     ['+ Status "Enter a number."'],
   ],
   [
-    "Transform closed: what blends the layer has its own section",
+    "Position closed: what blends the layer has its own section",
     (value) => (value.sections[0].collapsed = true),
-    [],
+    [
+      '- "Alignment"',
+      ...aligns("composition").map((line) => `- ${line.split(" (")[0]}`),
+      '~ DisclosureTriangle "Position" closed',
+    ],
   ],
   ["playback leaves the fields as they are", (v) => (v.playing = true), []],
 ])("%s", async (_, change, expected) => {
@@ -414,12 +430,14 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
     );
     expect(focus).toEqual([
       "inspector:add-effect",
-      "Transform",
+      "Position",
       "align:left",
+      "align:top",
       "value:position:X",
       "key:position",
       "value:position:Y",
       "key:position:1",
+      "Layout",
       "value:scale:0",
       "key:scale",
       "link:scale",
@@ -1046,11 +1064,12 @@ test("a mask is headed as an effect is: its switch, its name, its removal", asyn
       },
     ];
   });
-  expect(lines.slice(-8)).toEqual([
+  expect(lines.slice(-9)).toEqual([
     'Group "Mask 1"',
     'Button "Keyframe, Enabled" = "not animated"',
     'Button "Hide Mask 1" = "on"',
     'Button "Remove Mask 1" (Remove Mask)',
+    '"Size"',
     'NumberInput "Width" = "100 percent"',
     'Button "Keyframe, Width" = "not animated"',
     'NumberInput "Height" = "100 percent"',
@@ -1058,13 +1077,14 @@ test("a mask is headed as an effect is: its switch, its name, its removal", asyn
   ]);
 });
 
-test("the Corners switch turns each corner's radius on", async () => {
+test("the corners button turns each corner's radius on", async () => {
   const s = snapshot();
   s.sections.push({
     ...s.sections[0],
     id: "content",
     title: "Shape",
     rows: [
+      numberRow("content.radius", "Radius"),
       {
         ...numberRow("content.independentCorners", "Independent Corners"),
         control: { kind: "toggle", value: false, binding: binding("corners") },
@@ -1077,7 +1097,7 @@ test("the Corners switch turns each corner's radius on", async () => {
   try {
     await p.render(<InspectorPanel session={f.session} />);
     expect(p.result.diagnostics).toEqual([]);
-    await p.drive(p.named("Each Corner").id, "click");
+    await p.drive(p.named("Independent Corners").id, "click");
     expect(f.model.intents).toContainEqual({
       type: "set-value",
       row: "content.independentCorners",

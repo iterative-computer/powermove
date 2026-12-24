@@ -210,11 +210,11 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.nav_row` | A source-list row's pitch in Home and utility sidebars | 32 | 32 | 32 | 32 |
 | `metrics.palette_height` | Command palette maximum height | 360 | 360 | 360 | 360 |
 | `metrics.palette_width` | Command palette width | 520 | 520 | 520 | 520 |
-| `metrics.panel_column` | Least width of one of a panel's three columns | 78 | 78 | 78 | 78 |
 | `metrics.panel_drag_threshold` | Travel before a panel header or tab drags | 5 | 5 | 5 | 5 |
 | `metrics.panel_least` | Least height of a docked panel | 88 | 88 | 88 | 88 |
 | `metrics.panel_radius` | Panel corner radius | 12 | 12 | 12 | 12 |
 | `metrics.pasteboard_opacity` | Opacity of selected layers drawn outside the frame | 0.35 | 0.35 | 0.35 | 0.35 |
+| `metrics.percent_field` | A percentage beside what it qualifies (a colour's opacity) | 48 | 48 | 48 | 48 |
 | `metrics.pill_inset` | Track-to-segment padding and segment gap | 2 | 2 | 2 | 2 |
 | `metrics.pill_radius` | Segmented track and tab-strip corner | 8 | 8 | 8 | 8 |
 | `metrics.playhead` | Playhead line width | 1 | 1 | 1 | 1 |
