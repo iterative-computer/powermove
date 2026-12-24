@@ -1,7 +1,7 @@
 /* Whose card a workspace pays with: `stripe_customers.user_id`, one of its owners. Checkout and the Portal show the
    cards of the workspace's Stripe customer, so only that person opens them, and a card is taken off the customer before
    anyone else can. It comes off when its person stops being an owner, for any reason: `releaseCards` finds whoever did
-   (the hourly sweep calls it too), and an account that is deleted releases its cards first. The plan and the ledger stay
+   (the scheduled sweep calls it too), and an account that is deleted releases its cards first. The plan and the ledger stay
    the workspace's; the next payment then needs a card from an owner who is still there. */
 import { and, asc, eq, ne, sql, type SQL } from 'drizzle-orm';
 import type Stripe from 'stripe';
