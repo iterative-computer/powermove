@@ -8,6 +8,7 @@ import { recordPaid, recordUnpaid, takeBack } from './storage';
 import { planForPrice, type Plan } from './plans';
 import { idOf, invoiceSubscriptionId, stripeClient, subscriptionPeriod } from './stripe';
 import type { Emit } from '../telemetry';
+import { putBack } from '../lapse';
 
 /* Trust: a workspace owns a Stripe customer only through the `stripe_customers` row the Worker wrote when it created
    that customer. client_reference_id, metadata and lookup keys are never trusted for ownership or plans. A plan is
@@ -39,7 +40,10 @@ export async function processEvent(data: Data, env: CloudflareBindings, event: S
     return { processed: true, workspaceId: workspaceId ?? null };
   });
   if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
-  if (result.workspaceId) await reconcile(data, env, result.workspaceId);
+  if (result.workspaceId) {
+    await reconcile(data, env, result.workspaceId);
+    await putBack(data, result.workspaceId);
+  }
   return result.processed;
 }
 
@@ -226,7 +230,7 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
 async function storagePaid(env: CloudflareBindings, db: Db, invoice: Stripe.Invoice): Promise<Apply | null> {
   const customerId = idOf(invoice.customer), owner = await ownerOf(db, customerId);
   if (owner?.gone ?? await ofClosedAccount(env, db, customerId)) { await refundInvoice(stripeClient(env), invoice.id!); return owner && (async (tx) => { await recordPaid(tx, invoice); }); }
-  return async (tx) => { if (!await recordPaid(tx, invoice)) throw new Error('a payment for storage we did not ask for'); };
+  return async (tx) => { if (!await recordPaid(tx, invoice)) throw new Error('a payment for storage we did not ask for'); return owner?.workspaceId; };
 }
 
 async function unreverse(tx: Db, invoice: Stripe.Invoice) {

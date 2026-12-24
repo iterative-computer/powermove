@@ -17,6 +17,8 @@ pm-recorder = { path = "../recorder" }
 pm-kernel = { path = "../kernel" }
 pm-mcp = { path = "../mcp" }
 pm-ext-history = { path = "../ext-history" }
+pm-cloud-client = { path = "../cloud-client" }
+pm-agents = { path = "../agents" }
 pm-scene3d = { path = "../scene3d" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
 pm-store-host = { path = "../store-host" }

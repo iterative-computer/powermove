@@ -1,0 +1,202 @@
+//! What a push sends of a history and a pull adds to it.
+use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, MAIN, ObjectId, ProjectHistory, Result, Version, storage};
+use pm_ext_history::repo::Repo;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// The lists of what a version uses, which their owners compare.
+const LOCKS: [&str; 2] = ["extensions.lock", "fonts.lock"];
+
+/// A version the cloud doesn't have.
+#[derive(Clone, Debug)]
+pub struct Unsent {
+    pub version: Version,
+    pub parents: Vec<ObjectId>,
+    /// What it changed: the files as it has them.
+    pub files: Files,
+}
+
+/// The newest of the versions `one` was sent in place of.
+fn squashed(one: ObjectId) -> String {
+    format!("refs/local/squashed/{one}")
+}
+/// `log` with the versions each one was sent in place of after it.
+pub(crate) fn with_squashed(repo: &Repo, log: Vec<Version>, limit: usize) -> Result<Vec<Version>> {
+    let mut out: Vec<Version> = vec![];
+    for version in log {
+        let whole = repo.named(&squashed(version.id))?;
+        let parent = version.parent;
+        out.push(version);
+        for old in repo.log(whole, limit)? {
+            if Some(old.id) == parent {
+                break;
+            }
+            out.push(old);
+        }
+    }
+    out.truncate(limit);
+    Ok(out)
+}
+
+impl ProjectHistory {
+    /// The versions the cloud doesn't have, each after those it follows.
+    pub fn unsent_versions(&self) -> Result<Vec<Version>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        repo.since_in_order(self.head()?, self.cloud_head()?)?
+            .into_iter()
+            .map(|id| Ok(repo.version(id)?))
+            .collect()
+    }
+    /// The versions the cloud doesn't have, as [`ProjectHistory::unsent_versions`],
+    /// each with its parents and the files none of them has.
+    pub fn unsent_changes(&self) -> Result<Vec<Unsent>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        let mut known: HashMap<ObjectId, HashSet<(String, ObjectId)>> = HashMap::new();
+        let mut out = vec![];
+        for id in repo.since_in_order(self.head()?, self.cloud_head()?)? {
+            let parents = repo.parents(id)?;
+            for id in parents.iter().chain([&id]) {
+                if !known.contains_key(id) {
+                    known.insert(*id, repo.entries(*id)?.into_iter().collect());
+                }
+            }
+            let mut files = Files::new();
+            for entry in &known[&id] {
+                if !parents.iter().any(|parent| known[parent].contains(entry)) {
+                    files.insert(entry.0.clone(), repo.blob(entry.1)?);
+                }
+            }
+            known.retain(|kept, _| *kept == id);
+            out.push(Unsent {
+                version: repo.version(id)?,
+                parents,
+                files,
+            });
+        }
+        Ok(out)
+    }
+    /// Whether everything the cloud's newest version has is in this Mac's.
+    pub fn has_cloud(&self) -> Result<bool> {
+        match (self.head()?, self.cloud_head()?) {
+            (Some(head), Some(cloud)) => Ok(self.existing()?.contains(head, cloud)?),
+            (None, Some(_)) => Ok(false),
+            (_, None) => Ok(true),
+        }
+    }
+    /// Makes one version of all the cloud doesn't have, holding the newest
+    /// one's files: what is sent when an older one must not leave this Mac.
+    /// Those stay here, and [`ProjectHistory::log`] still lists them.
+    /// Refused while the cloud has something this Mac hasn't pulled.
+    pub fn send_latest_only(&self, author: &Author, message: &str) -> Result<ObjectId> {
+        let _held = self.lock()?;
+        if self.pull_waiting() {
+            return Err(Error::PullUnfinished);
+        }
+        let repo = self.existing()?;
+        let head = repo
+            .named(MAIN)?
+            .ok_or_else(|| storage("nothing to send"))?;
+        let cloud = self.cloud_head()?;
+        if let Some(cloud) = cloud
+            && !repo.contains(head, cloud)?
+        {
+            return Err(Error::Moved);
+        }
+        if repo.since(Some(head), cloud)?.len() < 2 {
+            return Ok(head);
+        }
+        let tree = repo.version(head)?.tree;
+        let one = repo.commit(tree, cloud.as_slice(), author, message)?;
+        repo.flush(tree, Some(head), one)?;
+        let kept = squashed(one);
+        match repo.named(&kept)? {
+            Some(old) if old == head => {}
+            old => repo.point(&kept, head, old)?,
+        }
+        repo.point(MAIN, one, Some(head))?;
+        Ok(one)
+    }
+
+    /// What the versions the cloud doesn't have hold, for a push.
+    pub fn unsent_objects(&self) -> Result<Vec<ObjectId>> {
+        match (self.repo()?, self.head()?) {
+            (Some(repo), Some(head)) => Ok(repo.new_objects(head, self.cloud_head()?)?),
+            _ => Ok(vec![]),
+        }
+    }
+    /// An object as the cloud takes it: a loose Git object.
+    pub fn object(&self, id: ObjectId) -> Result<Vec<u8>> {
+        Ok(self.existing()?.loose(id)?)
+    }
+    /// Those of `ids` that aren't here.
+    pub fn lacks(&self, ids: &[ObjectId]) -> Result<Vec<ObjectId>> {
+        Ok(match self.repo()? {
+            Some(repo) => ids.iter().copied().filter(|id| !repo.has(*id)).collect(),
+            None => ids.to_vec(),
+        })
+    }
+    /// Keeps objects a pull fetched. Nothing names them until
+    /// [`ProjectHistory::received`] has found them whole.
+    pub fn receive(&self, frames: &[u8]) -> Result<()> {
+        let _held = self.lock()?;
+        Repo::open_or_create(&self.dir.join("history"))?.receive(frames)?;
+        Ok(())
+    }
+    /// Checks that `commit` and all it follows are here and whole, and that
+    /// its files can be read.
+    pub fn received(&self, commit: ObjectId) -> Result<()> {
+        let repo = self.existing()?;
+        repo.check(commit, self.cloud_head()?)?;
+        repo.files(commit, LIMITS)?;
+        Ok(())
+    }
+    /// The newest of `cloud` and the versions before it that holds the project
+    /// as `version` does. Its extensions and fonts are looked at apart.
+    pub fn same_files(&self, version: ObjectId, cloud: ObjectId) -> Result<Option<ObjectId>> {
+        let repo = self.existing()?;
+        let project = |id| -> Result<BTreeSet<(String, ObjectId)>> {
+            let files = repo.entries(id)?.into_iter();
+            Ok(files.filter(|(path, _)| !LOCKS.contains(&path.as_str())).collect())
+        };
+        let wanted = project(version)?;
+        for id in repo.since_in_order(Some(cloud), None)?.into_iter().rev() {
+            if project(id)? == wanted {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+    /// Has this Mac's versions go on from `shared`, a version others read
+    /// that holds the project as the newest one here does. Those so far stay
+    /// on this Mac, as when it was shared from here.
+    pub fn follow_shared(&self, shared: ObjectId) -> Result<()> {
+        let _held = self.lock()?;
+        if self.pull_waiting() {
+            return Err(Error::PullUnfinished);
+        }
+        let repo = self.existing()?;
+        let head = repo
+            .named(MAIN)?
+            .ok_or_else(|| storage("nothing to connect"))?;
+        if repo.contains(head, shared)? {
+            return Ok(());
+        }
+        if self.same_files(head, shared)? != Some(shared) {
+            return Err(Error::Moved);
+        }
+        let before = repo.named(BEFORE_SHARE)?;
+        if before != Some(head) {
+            repo.point(BEFORE_SHARE, head, before)?;
+        }
+        repo.point(MAIN, shared, Some(head))?;
+        Ok(())
+    }
+    /// What stays on this Mac for a project whose own such values are `now`:
+    /// those, then what earlier versions said of media.
+    pub fn with_local(&self, now: &pm_model::Value) -> Result<pm_model::Value> {
+        Ok(crate::with_earlier(now, &self.local()?))
+    }
+}
