@@ -1443,7 +1443,7 @@ mod tests {
                 {"type":"text","name":"A","d":{"text":"Hi","font":"One",
                     "weight":{"v":400,"kf":[{"t":0,"v":300},{"t":1,"v":700}],"expr":null},
                     "styles":[{"from":0,"to":1,"p":{"font":"Two","italic":true}}]}},
-                {"type":"shape","name":"B","fx":[{"type":"x:y","p":{"labelFont":"Three, serif","fontSize":4}}]}
+                {"type":"shape","name":"B","d":{},"fx":[{"type":"x:y","p":{"labelFont":"Three, serif","fontSize":4}}]}
             ]}"##).unwrap()),
             1,
         );
