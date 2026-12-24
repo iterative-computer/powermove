@@ -371,6 +371,33 @@ pub enum SyncRefusal {
     InUse { media: Vec<Sha256> },
     /// This workspace takes only proxies.
     ProxiesOnly { files: Vec<RefusedFile> },
+    /// A push that would go through once a person lets the team read these.
+    PersonRequired { extensions: Vec<NewToTeam> },
+}
+/// An extension a push is the first to bring to a team, written `<id> <at>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewToTeam {
+    pub id: ExtensionCloudId,
+    /// Its line's newest commit, or its tree when the project only holds it.
+    pub at: Sha1,
+}
+impl std::fmt::Display for NewToTeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.id, self.at)
+    }
+}
+impl<'de> Deserialize<'de> for NewToTeam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let read = |(id, at): (&str, &str)| {
+            Some(Self {
+                id: ExtensionCloudId::new(id)?,
+                at: serde_json::from_value(at.into()).ok()?,
+            })
+        };
+        (text.split_once(' ').and_then(read))
+            .ok_or_else(|| serde::de::Error::custom("not an extension and its version"))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct RefusedFile {
@@ -396,4 +423,27 @@ pub struct Newest {
 pub struct GuestChange {
     pub id: ExtensionCloudId,
     pub tree: Sha1,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_push_says_what_a_team_would_newly_read() {
+        const NEW: &str = "ext_0b7d9ad2-58a5-4b9c-8f1a-0123456789ab 4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let read = |extensions: serde_json::Value| {
+            let error = serde_json::json!({ "code": "person_required", "extensions": extensions });
+            serde_json::from_value::<SyncRefusal>(error).ok()
+        };
+        let Some(SyncRefusal::PersonRequired { extensions }) = read([NEW].as_slice().into()) else {
+            panic!("it names them");
+        };
+        assert_eq!(extensions[0].to_string(), NEW);
+        // What isn't an extension at a version is never signed for.
+        for bad in [&NEW[..40], &NEW[4..], &format!("{NEW}0"), &NEW.to_uppercase()] {
+            assert_eq!(read([bad].as_slice().into()), None);
+        }
+        assert_eq!(read(serde_json::Value::Null), None);
+    }
 }

@@ -11,7 +11,7 @@ use crate::{
     wire::{
         ExtensionCloudId, Sha1, Uuid,
         people::{CodeApproves, Mac, MacState, WorkspaceRole},
-        sync::{ExposedExtension, ExtensionTree, LineMove},
+        sync::{ExposedExtension, ExtensionTree, LineMove, NewToTeam},
     },
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -97,11 +97,11 @@ pub enum Action {
         workspace: Uuid,
         version: ExtensionTree,
     },
-    /// Starts lines in a team's library, whose members can then read them.
+    /// Brings extensions to a team, whose members can then read them.
     ShareExtensions {
         workspace: Uuid,
-        /// Those of the push that start a line.
-        lines: Vec<LineMove>,
+        /// Those the push was refused for (`SyncRefusal::PersonRequired`).
+        extensions: Vec<NewToTeam>,
     },
     StartHistoryAgain {
         project: Uuid,
@@ -163,10 +163,12 @@ impl Action {
             Self::UnblockExtension { workspace, version } => {
                 json!({ "workspaceId": workspace, "id": version.id, "tree": version.tree })
             }
-            Self::ShareExtensions { workspace, lines } => {
-                let line = |x: &LineMove| format!("{} {}", x.id, x.to);
-                let lines: Vec<String> = lines.iter().map(line).collect();
-                json!({ "workspaceId": workspace, "extensions": lines })
+            Self::ShareExtensions {
+                workspace,
+                extensions,
+            } => {
+                let extensions: Vec<String> = extensions.iter().map(|x| x.to_string()).collect();
+                json!({ "workspaceId": workspace, "extensions": extensions })
             }
             Self::StartHistoryAgain {
                 project,

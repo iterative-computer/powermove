@@ -293,9 +293,9 @@ impl Cloud {
         self.delete(&sync(project, &format!("uploads/{upload}")))
     }
     /// Moves the project and every line it touches together, or nothing. One
-    /// that already landed answers the same again. Starting a line in a
-    /// team's library is refused with `person_required`, once everything else
-    /// about the push is right: ask for
+    /// that already landed answers the same again. One that brings extensions
+    /// to a team is refused with `SyncRefusal::PersonRequired`, once
+    /// everything else about it is right: ask for
     /// [`crate::person::Action::ShareExtensions`] and send it again.
     pub fn push(&self, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
         let request = Request {
