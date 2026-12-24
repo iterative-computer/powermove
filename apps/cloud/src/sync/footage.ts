@@ -10,11 +10,13 @@ import { record } from '../people';
 import { HOLD_DAYS } from '../storage';
 import { syncError } from '../v2-error';
 import { pushLock } from './push';
+import { isOpen } from './renders';
 
-/** What the newest version of any project names, and the one its guests are still on. A project that was deleted may be
+/** What the newest version of any project names, the one its guests are still on, and any someone was asked to render. A project that was deleted may be
     restored, so it counts. */
 async function inUse(db: Db, workspaceId: string): Promise<Set<string>> {
-  const heads = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from project_refs r join projects p on p.id = r.project_id join object_links l on l.sha in (r.commit, r.guest_commit) where p.workspace_id = ${workspaceId}::uuid`));
+  const heads = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from projects p join object_links l on l.sha in (select unnest(array[f.commit, f.guest_commit]) from project_refs f where f.project_id = p.id
+    union select r.commit from render_requests r where r.project_id = p.id and ${isOpen}) where p.workspace_id = ${workspaceId}::uuid`));
   return new Set(await mediaIn(db, null, (await closureOf(db, null, heads.map(({ tree }) => tree))).files));
 }
 

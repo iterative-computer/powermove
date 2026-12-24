@@ -19,7 +19,7 @@ export const stampOf = (row: StampRow, known = true): Stamp => known && row.user
   ? { user: { id: row.user_id, name: row.user_name ?? '' }, as: row.role, at: row.at }
   : { user: null, as: row.role, at: known ? row.at : null };
 /** People a guest knows from the project: its guests, and whoever pushed to it. */
-const knownTo = (access: ProjectAccess, by: SQL): SQL => access.as !== 'guest' ? sql`true`
+export const knownTo = (access: ProjectAccess, by: SQL): SQL => access.as !== 'guest' ? sql`true`
   : sql`(exists (select 1 from project_guests g where g.project_id = ${access.projectId}::uuid and g.user_id = ${by}) or exists (select 1 from project_commits k where k.project_id = ${access.projectId}::uuid and k.by = ${by}))`;
 
 export interface Refs { commit: string; guestCommit: string | null }

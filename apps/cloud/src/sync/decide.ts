@@ -80,6 +80,8 @@ export async function restart(data: Data, caller: Caller, projectId: string, ask
       await new Move(tx, access, caller.userId, { ...asked, driveMedia: [], giveMedia: [], withhold: true }, true).run();
       const [{ tree }] = rowsOf<{ tree: string }>(await tx.execute(sql`select tree from object_links where sha = ${asked.to}`)) as [{ tree: string }];
       await tx.execute(sql`delete from project_media where project_id = ${projectId}::uuid and leased_until is null and sha256 not in ${list(await mediaIn(tx, access, (await closureOf(tx, access, [tree])).files))}`);
+      // Videos of the old history go with it, and nobody is still asked to make one.
+      await tx.execute(sql`delete from render_requests where project_id = ${projectId}::uuid`);
       await dropUnreached(tx, workspaceId);
       await record(tx, workspaceId, caller.userId, 'history_started_again', { project: await about(tx, projectId) });
     }

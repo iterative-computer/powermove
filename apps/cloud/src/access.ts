@@ -12,8 +12,9 @@ import { projectGuests, projects, workspaceMembers, workspaces } from './db/sche
 import type { Env } from './env';
 import { V2Error } from './v2-error';
 
-/** Who is asking. A signed-in person for now; anything else that may read a project (a render job) is a kind of its
-    own, never a person's sign-in handed over. */
+/** Who is asking. A signed-in person for now; anything else that may read a project is a kind of its own, never a person's
+    sign-in handed over. A machine that renders is to be one: `{ kind: 'render', requestId }`, let into the project of the
+    request it took and no other, to read that version (`versionOf`) with the request's extensions and to finish it. */
 export type Caller = { kind: 'person'; userId: string };
 export type Role = 'owner' | 'member';
 export interface Member { workspaceId: string; role: Role; /** The person's own workspace, which only ever has them. */ personal: boolean }
