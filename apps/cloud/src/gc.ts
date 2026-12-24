@@ -3,6 +3,7 @@ import type { Data } from './db/client';
 import { abuseCounters, desktopAuth, notices, objectLeases, objects, personChallenges, personKeys } from './db/schema';
 import { hasReference } from './objects/references';
 import { dataFor } from './db/client';
+import { releaseCards } from './billing/cardholder';
 import { sweepHolds } from './billing/ledger';
 import { sweepStorage } from './sweep';
 import { productionProblems } from './production';
@@ -66,6 +67,7 @@ export async function sweepClaimed(data: Data, env: CloudflareBindings, shas: st
 
 export async function runGc(data: Data, env: CloudflareBindings): Promise<void> {
   await sweepHolds(data.db);
+  await releaseCards(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
   await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);

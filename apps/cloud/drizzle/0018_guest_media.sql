@@ -1,0 +1,1 @@
+ALTER TABLE "project_media" ADD COLUMN "guests" boolean DEFAULT false NOT NULL;

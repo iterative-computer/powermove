@@ -14,7 +14,8 @@ import { requireSession } from './session';
 import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
 import { mail, named, tell } from '../people';
-import { cancelSubscriptionsNow } from '../billing/checkout';
+import { releaseCards } from '../billing/cardholder';
+import { cancelSubscriptionsNow, forgetBilling } from '../billing/checkout';
 import { ownWorkspace } from '../access';
 
 /** Refuses to close an account that is the only owner of a team: it is handed over or deleted first. */
@@ -134,14 +135,18 @@ export const me = new Hono<Env>()
   .delete('/', async (c) => {
     const s = requireSession(c);
     await leavesNoTeam(c.var.data.db, s.userId);
-    // Aerolite ends with the account: a Stripe failure refuses the delete (503 billing_unavailable).
-    await cancelSubscriptionsNow(c.var.data, c.env, await ownWorkspace(c.var.data.db, s.userId));
+    // Its own workspace's plan ends with the account, and its card comes off any team's, whose plan stays: a Stripe
+    // failure refuses the delete (503 billing_unavailable).
+    const own = await ownWorkspace(c.var.data.db, s.userId);
+    await cancelSubscriptionsNow(c.var.data, c.env, own);
+    await releaseCards(c.var.data, c.env, s.userId);
     const guests = await c.var.data.tx(async (tx) => {
       // Asked again with the teams held: another owner may have left meanwhile.
       await tx.execute(sql`select 1 from workspaces where id in (select workspace_id from workspace_members where user_id = ${s.userId}) order by id for update`);
       await leavesNoTeam(tx, s.userId);
       const guests = await tellGuests(tx, s.userId);
-      // The account's own workspace goes with it.
+      // The account's own workspace goes with it, and what it was billed; a team's stays the team's.
+      await forgetBilling(tx, own);
       await tx.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.personalOf, s.userId));
       await tx.update(publishers).set({ userId: null, tombstonedAt: new Date() }).where(
         eq(publishers.userId, s.userId),

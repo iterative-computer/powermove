@@ -15,7 +15,7 @@ test('live FX requests keep every image through admission, SDK translation, rela
     try {
       await subscribe(s);
       expect(await (await s.request('/v2/aero/models')).json()).toMatchObject({ fxHistory: true });
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: 'already-spent',
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: 'already-spent',
         credits: 0, costNanoUsd: 730 * CREDIT_NANO_USD, model: 'openai/gpt-6-luna', ...await periodOf(data, s.user.id) });
       s.ai.queue.push({ usage: { input_tokens: 180_000, output_tokens: 10, total_tokens: 180_010 } });
       const messages = Array.from({ length: 2000 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'clip' }));

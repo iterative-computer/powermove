@@ -24,7 +24,7 @@ export async function pgliteData(queries?: string[]): Promise<Data> {
 }
 export async function withData<T>(fn: (data: Data) => Promise<T>): Promise<T> {
   const data = process.env.TEST_DATABASE_URL ? localData(process.env.TEST_DATABASE_URL) : await pgliteData();
-  try { if (process.env.TEST_DATABASE_URL) await data.authDb().execute(sql`truncate table "user", workspaces, "session", "account", verification, publishers, repos, refs, extensions, releases, release_objects, objects, object_leases, installs, user_settings, desktop_auth, featured, abuse_counters, moderation_log, reports, admins, stripe_customers, subscriptions, credit_ledger, stripe_events cascade`); return await fn(data); }
+  try { if (process.env.TEST_DATABASE_URL) await data.authDb().execute(sql`truncate table "user", workspaces, "session", "account", verification, publishers, repos, refs, extensions, releases, release_objects, objects, object_leases, installs, user_settings, desktop_auth, featured, abuse_counters, moderation_log, reports, admins, stripe_customers, subscriptions, credit_ledger, stripe_events, media_blobs cascade`); return await fn(data); }
   finally { if (process.env.TEST_DATABASE_URL) await data.end(); else await (data as Data & {close():Promise<void>}).close(); }
 }
 /** A pglite database that records every statement it is sent in `queries`. */
