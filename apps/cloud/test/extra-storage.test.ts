@@ -1,11 +1,18 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { rowsOf } from '../src/db/list';
-import { creditLedger, storageAccounts } from '../src/db/schema';
+import { creditLedger, storageAccounts, workspaces } from '../src/db/schema';
 import { storageBalance } from '../src/billing/storage';
 import { runGc } from '../src/gc';
-import { answer, pay, portal, state } from './billing-helpers';
+import type { Data } from '../src/db/client';
+import { answer, cards, pay, portal, signer, state, unheard, type Person, type Stack } from './billing-helpers';
 import { GB, on } from './storage-fixture';
+
+/** Another person's yes to so many GB. */
+const signedLimit = async (data: Data, s: Stack, who: Person, workspaceId: string, as: (who: Person) => Record<string, string>, gb: number) => {
+  const sign = await signer(s, data, who), bytes = String(gb * GB), cents = String(gb * 3);
+  expect((await s.request('/v2/billing/storage', { json: { limitBytes: gb * GB } }, { ...as(who), ...await sign('raise_storage_limit', { workspaceId, bytes, cents }) })).status).toBe(200);
+};
 
 test('nothing past the plan is stored, or paid for, until its cardholder says how much, and signs for it', on(async ({ s, other, upload, limit, storage, as, id, payments }) => {
   expect((await upload(250)).status).toBe(200);
@@ -186,4 +193,64 @@ test('the card goes with its holder: nothing more is charged to it, and what is 
   expect([account!.limitBy, (await s.request('/v2/billing/portal', { method: 'POST' }, as(other))).status]).toEqual([s.user.id, 200]);
   // The next cardholder agreed to nothing yet.
   expect(await answer(await upload(1, other))).toEqual([413, 'storage_full']);
+}));
+
+test('a payment is only for who agreed to it, and for as much: the next cardholder never pays it, nor the same one after agreeing to less', on(async ({ s, id, other, customer, subscription, upload, limit, payments, days, as }, data) => {
+  await limit(1000, 3000); await upload(250);
+  const stops = async () => { s.stripe.failRequests(/POST \/v1\/invoiceitems/); expect((await upload(900)).status).toBe(500); s.stripe.failRequests(null); await days(1 / 24); };
+  await stops();
+  expect((await payments()).map(({ state, cents }) => [state, cents])).toEqual([['starting', 3000]]);
+  expect((await limit(10, 30)).status).toBe(200);
+  expect((await upload(1)).status).toBe(200);
+  expect((await payments()).map(({ state, cents }) => [state, cents])).toEqual([['void', 3000], ['paid', 500]]);
+  await limit(1000, 3000); await stops();
+  await data.db.execute(sql`update workspace_members set role = 'member' where user_id = ${s.user.id} and workspace_id = ${id}::uuid`);
+  expect((await s.request('/v2/billing/portal', { method: 'POST' }, as(other))).status).toBe(200);
+  // Their own card, and their own yes to a little.
+  const card = { id: 'pm_other', object: 'payment_method', type: 'card', customer };
+  s.stripe.state.paymentMethods.set(card.id, card); s.stripe.state.subscriptions.get(subscription)!.default_payment_method = card.id;
+  await signedLimit(data, s, other, id, as, 400);
+  expect((await upload(300, other)).status).toBe(200);
+  expect(cards(s, customer)).toBe(1);
+  expect((await payments()).map(({ state, cents, userId }) => [state, cents, userId === other.id])).toEqual([['void', 3000, false], ['paid', 500, false], ['void', 2500, false], ['paid', 500, true]]);
+  // Nothing of the ones that died can be paid at Stripe either.
+  expect([...s.stripe.state.invoices.values()].filter((invoice) => invoice.metadata?.storage_payment && invoice.status === 'open')).toEqual([]);
+}));
+
+test('a refund we heard of before the payment itself takes back what it was, tax and all', on(async ({ s, id, customer, upload, limit, payments }, data) => {
+  s.stripe.state.tax = 10; s.stripe.setCard(customer, 'declines');
+  await limit(100); await upload(300);
+  const [open] = await payments();
+  await unheard(s, () => s.stripe.payInvoice(open!.invoiceId!));
+  await s.stripe.refund(open!.invoiceId!, 275);
+  await s.stripe.redeliver(s.stripe.state.events.find(({ type, data }) => type === 'invoice.paid' && data.object.id === open!.invoiceId)!.id);
+  expect(Math.round(await storageBalance(data.db, id) / 1e7)).toBe(250);
+}));
+
+test('an old payment sent again gives nothing back once its workspace is deleted; one nobody had anything of is', on(async ({ s, id, customer, upload, limit, payments, days }, data) => {
+  await limit(100); await upload(300);
+  const [used] = await payments();
+  await days(90); s.stripe.setCard(customer, 'declines'); await upload(1);
+  const open = (await payments()).at(-1)!, refunded = (invoice: string) => s.stripe.state.charges.get(s.stripe.state.invoices.get(invoice)!.charge)!.amount_refunded, paid = (invoice: string) => s.stripe.state.events.find(({ type, data }) => type === 'invoice.paid' && data.object.id === invoice)!.id;
+  await unheard(s, () => s.stripe.payInvoice(open.invoiceId!));
+  await data.db.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.id, id));
+  for (const invoice of [used!.invoiceId!, open.invoiceId!, open.invoiceId!]) expect(await s.stripe.redeliver(paid(invoice))).toBe(200);
+  await s.stripe.settled();
+  expect([refunded(used!.invoiceId!), refunded(open.invoiceId!)]).toEqual([0, open.cents]);
+}));
+
+test('what was taken out comes back only within what was agreed to', on(async (t, data) => {
+  await t.limit(100);
+  const held = await t.footage(100), restore = () => t.s.request(`/v2/workspaces/${t.id}/storage/restore`, { json: { media: [held] } });
+  await t.footage(250);
+  expect((await t.s.request(`/v2/workspaces/${t.id}/storage/remove`, { json: { media: [held] } })).status).toBe(200);
+  expect((await t.upload(100)).status).toBe(200);
+  expect(await answer(await restore())).toEqual([413, 'storage_full']);
+  expect(await t.fate(held)).toBe('removed');
+  await data.db.execute(sql`delete from uploads`);
+  expect(await (await restore()).json()).toEqual({ restored: [held] } as never);
+  // Without a plan nothing new is let in, but what is there can be put back for as long as it is.
+  await t.s.request(`/v2/workspaces/${t.id}/storage/remove`, { json: { media: [held] } });
+  await t.s.stripe.end(t.subscription);
+  expect((await restore()).status).toBe(200);
 }));

@@ -30,15 +30,15 @@ export function priceFor(env: CloudflareBindings, plan: Plan): string {
 const CHECKOUT_SETTINGS_SINCE = new Date('2026-11-28T04:28:00Z');
 
 /** A Checkout for `planId`: refused with `has_plan` while a plan is live; one open Checkout per workspace, handed
-    back again to whoever opened it, instead of a second (two paid Checkouts would be two subscriptions). */
+    back again to whoever opened it for the same plan, instead of a second (two paid Checkouts would be two subscriptions). */
 export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Payer, planId: PlanId, fallbackOrigin: string): Promise<string> {
   const { workspaceId, userId } = payer, stripe = stripeClient(env), price = priceFor(env, planById(planId));
   return asCardholder(data, env, payer, { starting: true }, async (tx, customer) => {
-    const [open] = await tx.select({ sessionId: checkoutSessions.sessionId, userId: checkoutSessions.userId, url: checkoutSessions.url, createdAt: checkoutSessions.createdAt, fresh: sql<boolean>`${checkoutSessions.expiresAt} > now() + interval '5 minutes'` })
+    const [open] = await tx.select({ sessionId: checkoutSessions.sessionId, userId: checkoutSessions.userId, plan: checkoutSessions.plan, url: checkoutSessions.url, createdAt: checkoutSessions.createdAt, fresh: sql<boolean>`${checkoutSessions.expiresAt} > now() + interval '5 minutes'` })
       .from(checkoutSessions).where(eq(checkoutSessions.workspaceId, workspaceId)).limit(1);
-    // One made before Checkout's current settings (promotion codes, 2026-11-28), or by whoever held the card before, is
-    // replaced, not reused.
-    if (open?.fresh && open.userId === userId && open.createdAt >= CHECKOUT_SETTINGS_SINCE) return open.url;
+    // One for another plan, made before Checkout's current settings (promotion codes, 2026-11-28), or by whoever held the
+    // card before, is replaced, not reused.
+    if (open?.fresh && open.plan === planId && open.userId === userId && open.createdAt >= CHECKOUT_SETTINGS_SINCE) return open.url;
     // The one it replaces can't be paid any more, or was paid just now: then that is the plan.
     if (open && await closeCheckout(stripe, open.sessionId)) throw new V2Error(409, 'has_plan');
     const session = await stripe.checkout.sessions.create({
@@ -55,8 +55,8 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Pa
     }, { idempotencyKey: `checkout:${workspaceId}:${crypto.randomUUID()}` });
     if (!session.url) throw new V2Error(502, 'billing_unavailable');
     const expiresAt = new Date((session.expires_at ?? Math.floor(Date.now() / 1000) + 86_400) * 1000);
-    await tx.insert(checkoutSessions).values({ workspaceId, userId, sessionId: session.id, url: session.url, expiresAt })
-      .onConflictDoUpdate({ target: checkoutSessions.workspaceId, set: { userId, sessionId: session.id, url: session.url, expiresAt, createdAt: new Date() } });
+    await tx.insert(checkoutSessions).values({ workspaceId, userId, sessionId: session.id, plan: planId, url: session.url, expiresAt })
+      .onConflictDoUpdate({ target: checkoutSessions.workspaceId, set: { userId, sessionId: session.id, plan: planId, url: session.url, expiresAt, createdAt: new Date() } });
     return session.url;
   }, async (tx) => {
     const status = publicStatus((await currentSubscription(tx, workspaceId))?.status ?? '');

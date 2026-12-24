@@ -21,14 +21,14 @@ use std::{
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static HOSTS: Mutex<Vec<Weak<ExtensionHost>>> = Mutex::new(vec![]);
+static HOSTS: Mutex<Vec<(Weak<ExtensionHost>, u64)>> = Mutex::new(vec![]);
 const PANEL: u64 = 1;
 const EXPORT: &str = "export:";
 
-pub(crate) fn watch(host: &Arc<ExtensionHost>) {
+pub(crate) fn watch(host: &Arc<ExtensionHost>, doc_id: u64) {
     if ACTIVE.load(Ordering::Acquire) {
         host.pages_shown_without_a_window();
-        HOSTS.lock().unwrap().push(Arc::downgrade(host));
+        HOSTS.lock().unwrap().push((Arc::downgrade(host), doc_id));
     }
 }
 
@@ -121,6 +121,7 @@ struct Faces {
 }
 struct Owner {
     host: Weak<ExtensionHost>,
+    doc_id: u64,
     pages: BTreeMap<String, Page>,
     stores: StoreDataStores,
     wanted: BTreeSet<(String, u16, bool)>,
@@ -130,10 +131,11 @@ struct Owner {
     resolved: mpsc::Receiver<Faces>,
 }
 impl Owner {
-    fn new(host: Weak<ExtensionHost>) -> Self {
+    fn new((host, doc_id): (Weak<ExtensionHost>, u64)) -> Self {
         let (fonts, resolved) = mpsc::channel();
         Self {
             host,
+            doc_id,
             pages: BTreeMap::new(),
             stores: StoreDataStores::default(),
             wanted: BTreeSet::new(),
@@ -200,7 +202,7 @@ impl Owner {
                 .take(256)
                 .collect();
             if !wanted.is_empty() {
-                let tx = self.fonts.clone();
+                let (tx, doc_id) = (self.fonts.clone(), self.doc_id);
                 std::thread::spawn(move || {
                     let keys = wanted
                         .iter()
@@ -208,7 +210,7 @@ impl Owner {
                         .collect();
                     let _ = tx.send(Faces {
                         keys,
-                        faces: crate::text_host::page_faces(&wanted),
+                        faces: crate::text_host::page_faces(Some(doc_id), &wanted),
                     });
                 });
             }

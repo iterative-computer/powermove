@@ -16,6 +16,8 @@
 #[cfg(all(target_os = "macos", feature = "system"))]
 mod coretext;
 #[cfg(all(target_os = "macos", feature = "system"))]
+pub(crate) use coretext::accepts;
+#[cfg(all(target_os = "macos", feature = "system"))]
 pub use coretext::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
 
 use crate::font::{FontDesc, WebDescriptors};

@@ -357,6 +357,30 @@ pub fn findings(host: &Automation, id: &str, p: Value, stride: Option<usize>) ->
     }
     let mut issues = vec![];
     let mut unusable = HashSet::new();
+    if let Some(app) = host.coedit_host()
+        && let (Some(fonts), Some(published)) =
+            (app.kernel.project_fonts(), app.kernel.published(project))
+    {
+        use pm_kernel::project_fonts::Problem;
+        let snapshot = &published.snapshot;
+        let report = (fonts.0.look(snapshot.doc_id, &snapshot.document)).unwrap_or_default();
+        for font in report.fonts.iter().filter(|f| f.problem != Problem::Different) {
+            for l in layers {
+                let name = l["name"].as_str().unwrap_or("");
+                if font.layers.iter().any(|layer| layer == name) {
+                    issues.push(issue(
+                        "missing-font",
+                        "warning",
+                        l,
+                        format!(
+                            "“{name}” uses {}, which is neither in the project nor on this Mac, so it is drawn in {}.",
+                            font.family, font.drawn
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     let registry = host.media_registry.as_deref();
     let asset_name = |asset: &str| {
         p["assets"][asset]["name"]

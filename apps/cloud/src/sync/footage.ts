@@ -8,7 +8,9 @@ import { list, rowsOf } from '../db/list';
 import { closureOf, mediaIn } from '../objects/closure';
 import { projects } from '../db/schema';
 import { guestsOf, membersOf, named, record, tell } from '../people';
-import { HOLD_DAYS } from '../storage';
+import { admit, HOLD_DAYS } from '../storage';
+import { lockStorage } from '../billing/storage';
+import { storageLimit } from '../billing/workspace-plan';
 import { syncError, V2Error } from '../v2-error';
 import { pushLock } from './lines';
 import { isOpen } from './renders';
@@ -75,7 +77,12 @@ export async function restoreMedia(data: Data, caller: Caller, workspaceId: stri
     await ownerOf(tx, caller, workspaceId, { hold: true });
     const named = sql`exists (select 1 from project_media m join projects p on p.id = m.project_id where p.workspace_id = ${workspaceId}::uuid and m.sha256 = w.sha256 and m.state = 'removed')
       and not exists (select 1 from storage_removals r where r.workspace_id = w.workspace_id and r.sha256 = w.sha256 and r.done_at is not null)`;
-    const back = rowsOf<{ sha256: string }>(await tx.execute(sql`update workspace_media w set removed_at = null where w.workspace_id = ${workspaceId}::uuid and w.removed_at is not null and w.sha256 in ${list(media)} and ${named} returning w.sha256`)).map(({ sha256 }) => sha256);
+    const these = sql`w.workspace_id = ${workspaceId}::uuid and w.removed_at is not null and w.sha256 in ${list(media)} and ${named}`;
+    // Room for it, as for anything that comes in. Once there is no plan nothing does, but what is there can be put back.
+    await lockStorage(tx, workspaceId);
+    const [{ size }] = rowsOf<{ size: string }>(await tx.execute(sql`select coalesce(sum(w.size), 0) as size from workspace_media w where ${these}`)) as [{ size: string }];
+    if (await storageLimit(tx, workspaceId)) await admit(tx, { projectId: null, workspaceId, as: 'owner' }, caller.userId, { bytes: 0, back: Number(size) });
+    const back = rowsOf<{ sha256: string }>(await tx.execute(sql`update workspace_media w set removed_at = null where ${these} returning w.sha256`)).map(({ sha256 }) => sha256);
     await tx.execute(sql`update project_media m set state = 'stored' from projects p where p.id = m.project_id and p.workspace_id = ${workspaceId}::uuid and m.state = 'removed' and m.sha256 in ${list(back)}`);
     if (back.length) await record(tx, workspaceId, caller.userId, 'media_restored', {});
     return { restored: back };

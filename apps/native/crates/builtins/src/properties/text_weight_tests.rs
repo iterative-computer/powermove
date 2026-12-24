@@ -47,7 +47,7 @@ fn weight_menu_and_numeric_axis_share_the_rendered_value() {
     let mut model = Inspector::new(select(vec!["title".into()]), Default::default());
     let mut props = Properties::default();
     // Use the installed family when available, and equivalent axes on other Macs.
-    if !font_facts("Geist Width").readable {
+    if !font_facts("Geist Width", None).readable {
         props.fonts.insert(
             "Geist Width".into(),
             FontFacts {

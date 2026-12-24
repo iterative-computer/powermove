@@ -2,7 +2,7 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { withData } from './db';
-import { billing, buyPack, priceId, stack, subscribe, type Stack } from './billing-helpers';
+import { billing, buyPack, priceId, stack, subscribe, unheard, type Stack } from './billing-helpers';
 import { user } from '../src/db/auth-schema';
 import { checkoutSessions, stripeCustomers, stripeEvents, subscriptions, workspaces } from '../src/db/schema';
 import { forgetBilling } from '../src/billing/checkout';
@@ -174,8 +174,6 @@ for (const [what, pattern] of [['the cancel', /DELETE \/v1\/subscriptions/], ['t
   }));
 }
 
-/** What Stripe sends doesn't arrive while this runs. */
-const unheard = async (s: Stack, run: () => Promise<unknown>) => { const secret = s.env.STRIPE_WEBHOOK_SECRET; s.env.STRIPE_WEBHOOK_SECRET = 'whsec_other'; try { await run(); } finally { s.env.STRIPE_WEBHOOK_SECRET = secret; } };
 const charges = (s: Stack) => [...s.stripe.state.charges.values()];
 
 test('extra usage paid for just as its account is deleted is given back, however often Stripe fails', async () => withData(async (data) => {

@@ -430,6 +430,7 @@ fn run(
         match message {
             Message::Forget => {
                 objc2::rc::autoreleasepool(|_| renderer.release_project_memory());
+                renderer.set_text_fonts(None);
                 configure(&mut renderer, budget);
                 (document, fonts) = (None, None);
             }

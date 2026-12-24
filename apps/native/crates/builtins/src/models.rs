@@ -323,6 +323,7 @@ impl Backend {
         self.sync()?;
         let time = self.time();
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
+        self.native.properties.project_fonts = self.kernel.project_fonts().cloned();
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();

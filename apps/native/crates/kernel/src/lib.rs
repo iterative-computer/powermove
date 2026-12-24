@@ -87,6 +87,7 @@ pub mod project_io;
 pub mod project_merge;
 pub mod queries;
 pub mod selection;
+pub mod project_fonts;
 pub mod text_host;
 pub mod tx;
 
