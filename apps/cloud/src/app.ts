@@ -84,8 +84,8 @@ export function createApp(deps: {
         const result = await createAuth(c.var.data, c.env).api.getSession({ headers: new Headers({ authorization }) });
         c.set('session', result?.session ?? null);
       } catch (error) {
-        if ((error as { status?: string })?.status !== 'UNAUTHORIZED' &&
-          (c.req.path.startsWith('/v2/aero/') || c.req.path === '/v2/billing' || c.req.path === '/v1/me')) {
+        // A session that couldn't be checked is not one that ended: a 401 here would sign the app out.
+        if ((error as { status?: string })?.status !== 'UNAUTHORIZED') {
           return c.json({ error: { code: 'session_unavailable' } }, 503);
         }
       }
