@@ -9,7 +9,7 @@ import { Sha256 } from '@powermove/registry/sha256';
 import type { Place } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
-import { admit, leaseEnd } from '../storage';
+import { admit, coming, leaseEnd } from '../storage';
 import { readable } from './closure';
 import { linksOf, UnsafeName, type Links } from './links';
 
@@ -116,10 +116,10 @@ export async function storeObjects(data: Data, bucket: R2Bucket, access: Place, 
   const { db } = data, length = (object: ReadObject) => object.stored instanceof Blob ? object.stored.size : object.stored.length;
   // Refused before anything is written when it can't fit; asked again, for certain, when it is recorded.
   const added = async (tx: Db, some: ReadObject[]) => {
-    const held = new Set(rowsOf<{ sha: string }>(await tx.execute(sql`select sha from workspace_objects where workspace_id = ${access.workspaceId}::uuid and sha in ${list(some.map((o) => o.sha))}`)).map((row) => row.sha));
-    return some.filter((object) => !held.has(object.sha)).reduce((sum, object) => sum + length(object), 0);
+    const held = new Map(rowsOf<{ sha: string; dropped: boolean }>(await tx.execute(sql`select sha, dropped_at is not null as dropped from workspace_objects where workspace_id = ${access.workspaceId}::uuid and sha in ${list(some.map((o) => o.sha))}`)).map((row) => [row.sha, row.dropped]));
+    return coming(some, ({ sha }) => held.get(sha), length);
   };
-  await data.tx(async (tx) => admit(tx, access, userId, await added(tx, unique) - (upload?.size ?? 0)));
+  await data.tx(async (tx) => { const { bytes, back } = await added(tx, unique); await admit(tx, access, userId, { bytes: bytes - (upload?.size ?? 0), back }); });
   // The row comes before the bytes, so cleanup knows of everything in the bucket. A referenced object has its bytes.
   const known = new Map(rowsOf<{ sha: string; type: string; size: number; sha256: string; gc_state: string; kept: boolean }>(await db.execute(sql`
     insert into objects (sha, type, size, sha256) select r.sha, r.type, r.size, r.sha256 from ${rows(unique.map(({ sha, type, size, sha256 }) => ({ sha, type, size, sha256 })), 'sha text, type text, size int, sha256 text')} order by r.sha

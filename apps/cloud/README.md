@@ -37,7 +37,8 @@ them on the desktop.
   by presence and GC), the streaming multipart parser.
 - `src/db/` Drizzle schema (`schema.ts`, `auth-schema.ts`) and `client.ts`
   (the `Data` type: HTTP reads plus a WebSocket pool for transactions).
-- `drizzle/` generated migrations, applied in order. Never hand-edit.
+- `drizzle/` generated migrations, applied in order by `bun run db:migrate` (`scripts/lib/migrate.ts`), never by
+  drizzle-kit: they run while requests do, and the ones on big tables are cut by hand into pieces it knows.
 - `test/` bun:test suites on PGlite plus an in-memory R2 fake; the billing and
   Aero suites run the fake Stripe and the AI simulator in process.
 - `scripts/fake-stripe.ts`, `scripts/ai-simulator.ts` the local Stripe and the
@@ -64,7 +65,7 @@ serially because PGlite has one connection, so the "two racing first
 publishes" invariant is exercised through a test hook rather than real
 concurrency. `test/races.test.ts` (owners, invites and signatures used at the
 same moment) runs only with `TEST_DATABASE_URL`, migrated first with
-`DATABASE_URL=… bunx drizzle-kit migrate`.
+`DATABASE_URL=… bun run db:migrate`.
 
 `worker-configuration.d.ts` is generated and git-ignored. The bundle aliases
 Better Auth's unused Kysely fallback to `src/kysely-unavailable.ts` so the
@@ -144,15 +145,15 @@ webhooks to :8787), `bun run dev:ai` (simulator on :4010) and `bun run
 dev:local`; `.dev.vars.example` has the matching values. `bun run
 stripe:setup` creates the two products ("Powermove Aerolite", "Powermove
 Aero") and monthly prices, and the one-time extra usage pack (1,000 credits
-for $5; Checkout lets a person take 1 to 20), by lookup key, once, against whatever
+for $5; Checkout lets a person take 1 to 20) and $5 of extra storage, by lookup key, once, against whatever
 `STRIPE_SECRET_KEY` (and `STRIPE_API_BASE`, loopback only) name; it refuses a
 live key without `--live`.
 
 Billing secrets in production are Worker secrets: `STRIPE_SECRET_KEY`,
 `STRIPE_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`. The Worker takes
 a plan only by its exact price id, `STRIPE_PRICE_AEROLITE` (and
-`STRIPE_PRICE_AERO`), and extra usage only by `STRIPE_PRICE_EXTRA_USAGE`
-(without it extra usage isn't sold), never by lookup key or metadata; `local:billing` passes the
+`STRIPE_PRICE_AERO`), and extra usage only by `STRIPE_PRICE_EXTRA_USAGE`,
+storage past Aero's by `STRIPE_PRICE_STORAGE` (without its id either isn't sold), never by lookup key or metadata; `local:billing` passes the
 ids `stripe:setup` prints. `STRIPE_API_BASE` and `AERO_*_BASE_URL` are honoured
 only on loopback hosts.
 
@@ -276,7 +277,7 @@ while any development setting is present or a required one is missing
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `DATABASE_URL`.
 2. **Vars set** (wrangler.jsonc or `--var`): `ENVIRONMENT=production`,
    `TURNSTILE_ENABLED=1`, a live `TURNSTILE_SITE_KEY`, `STRIPE_PRICE_AEROLITE`
-   (and `STRIPE_PRICE_AERO`) and `STRIPE_PRICE_EXTRA_USAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
+   (and `STRIPE_PRICE_AERO`), `STRIPE_PRICE_EXTRA_USAGE` and `STRIPE_PRICE_STORAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
    sending `checkout.session.async_payment_succeeded`, `AERO_GLOBAL_DAILY_USD` (250 in `wrangler.jsonc`, fallback 50) and `EMAIL_DAILY_LIMIT`
    (default 190, under the 200-message mail quota; addresses without an account take at most four fifths of it).
    `POSTHOG_KEY` is the desktop app's public PostHog project key
@@ -289,22 +290,26 @@ while any development setting is present or a required one is missing
    must show none of them.
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
-   sweeps expired Aero holds into full-hold spends, and takes off the cards of people who are no longer owners).
+   sweeps expired Aero holds into full-hold spends, takes off the cards of people who are no longer owners, and charges
+   and renews prepaid storage).
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
    **Stripe Tax on** with the registrations in place; the **Customer Portal**
    limited to Aerolite (no switching to other prices, cancellation at period
    end); a webhook endpoint `https://cloud.trypowermove.com/v2/stripe/webhook`
    subscribed to `checkout.session.completed`, `checkout.session.expired`,
    `customer.subscription.created|updated|deleted`, `invoice.paid`,
-   `invoice.payment_failed`, `invoice.voided`, `invoice.marked_uncollectible`,
-   `charge.refunded` and `charge.dispute.created` (the last four reverse a
-   period's credits); its signing secret is `STRIPE_WEBHOOK_SECRET`.
+   `invoice.payment_failed`, `invoice.payment_action_required`, `invoice.voided`, `invoice.marked_uncollectible`,
+   `charge.refunded`, `charge.dispute.created` and `charge.dispute.closed` (a void, a refund
+   or a dispute reverses a period's credits); its signing secret is `STRIPE_WEBHOOK_SECRET`.
 6. **Spend alerts**: provider budget alerts on the OpenAI and Anthropic accounts
    (hard limits where offered) at or under `AERO_GLOBAL_DAILY_USD` × 30; alerts
    on the logs `aero global daily ceiling reached`, `aero spend over its hold`
    (an account blocked for review in `aero_blocks`), `billing: duplicate
-   subscription` and `email ceiling reached`; a Stripe alert on disputes.
-7. **Migrations** applied to the production database before the Worker deploy.
+   subscription` (`… left for the next sweep` on one: Stripe refused to undo it, and the cron tries again),
+   `billing: a payment of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
+   `scripts/lost-payments.ts` lists, reading only, money that was taken for a plan nobody has. A restricted Stripe key
+   must also be allowed to read customers and Checkout Sessions, and to write refunds, invoices and invoice items.
+7. **Migrations** applied to the production database (`bun run db:migrate`) before the Worker deploy.
 8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and
    `MEDIAN_TOOLS_URL` a var. Right after the deploy run `MEDIAN_KEY=… bun run median:check`: it re-syncs Mallo's
    tools with Median (otherwise the manifest Median holds drifts from the code) and checks that anonymous and
@@ -359,26 +364,16 @@ and recovery requirements before opening the store to users.
 The source was merged without squashing. No desktop release tag or app build
 was triggered. Provisioning the backend does not publish a desktop update.
 
-The app release workflow deploys the matching backend before publishing the app:
-cloud tests → database migrations → Wrangler deploy → Worker and Store health
-checks → built-ins → app release. GitHub Actions secrets are configured:
-`CLOUDFLARE_API_TOKEN` is the dedicated `powermove-github-release` account token
-(Individual Workers Editor for `powermove-cloud`, Workers Routes Write and
-Zone Read for `trypowermove.com` only); `CLOUD_DATABASE_URL` is the **direct**
-Neon production connection. A backend-only Wrangler deployment using this
-exact token succeeded, followed by successful live health and Store checks. Missing credentials or failed
-cloud steps stop publication. Ordinary pushes/merges do not run this workflow.
-Manual backend-only deployments remain available via `bun run deploy`.
-Migrations and API changes must stay compatible with already-installed clients;
-backend deployment and database migrations are not automatically rolled back
-if a later release step fails. Releases share one concurrency group to avoid
-simultaneous production migrations/deployments.
+No workflow migrates or deploys the backend. By hand, one person at a time, before the app release that needs it: tests,
+`bun run db:migrate` on the direct Neon connection, `bun run deploy`, then the Worker and Store health checks. Migrations and
+API changes must stay compatible with already-installed clients and with the Worker that is still serving; nothing rolls
+them back.
 
 Remaining setup reference (skip resources already listed above):
 
 1. **Neon.** Project with branches `production` and `dev` (provisioned). Apply the
-   migrations in `drizzle/*.sql` in order to each (`bunx drizzle-kit migrate`
-   with `DATABASE_URL` set, or `psql -f`). CI may create a branch per run.
+   migrations to each (`bun run db:migrate` with `DATABASE_URL` set to the direct
+   connection). CI may create a branch per run.
 2. **R2.** Buckets `powermove-objects`, `powermove-tars`, `powermove-icons`, `powermove-media`
    (names in `wrangler.jsonc`). No public access; the Worker serves them.
 3. **OAuth app.** Google, redirect URI

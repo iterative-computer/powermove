@@ -8,6 +8,7 @@ import { notFound, projectAccess, requireHosting, type Caller, type ProjectAcces
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import type { LockedExtension, LockedRelease } from '../db/schema';
+import { keepMedia, takeMedia } from '../media/store';
 import { closureOf, mediaIn } from '../objects/closure';
 import { named, record, tell, within, type NoticeKind } from '../people';
 import { syncError, V2Error } from '../v2-error';
@@ -51,6 +52,9 @@ async function requests(db: Db, access: ProjectAccess, userId: string, id?: stri
 async function toRequests(db: Db, access: ProjectAccess, found: Row[]): Promise<RenderRequest[]> {
   const versions = found.flatMap((row) => row.extensions.flatMap((one) => isRelease(one) ? [] : [one])), trees = list(new Set(versions.map(({ tree }) => tree)));
   const blocked = new Set(versions.length ? rowsOf<{ tree: string }>(await db.execute(sql`select tree from extension_blocks where workspace_id = ${access.workspaceId}::uuid and tree in ${trees}`)).map(({ tree }) => tree) : []);
+  // A guest is told of the extensions they may read, and of no others.
+  const told = access.as !== 'guest' || !versions.length ? null : new Set(rowsOf<{ id: string; tree: string }>(await db.execute(sql`select r.id, r.tree from ${rows(versions.map(({ id, tree }) => ({ id, tree })), 'id text, tree text')}
+    join project_extensions pe on pe.project_id = ${access.projectId}::uuid and pe.id = r.id and pe.guests where ${guestsRead(sql`pe.project_id`, sql`r.tree`)}`)).map(({ id, tree }) => `${id} ${tree}`));
   // Whose change a version carries now, and carried when it was asked for: accepted since, it still runs as it was sent.
   const now = versions.length ? await marks(db, access.projectId, versions) : new Map<string, NonNullable<LockedExtension['guest']>>();
   const guests = list(new Set([...versions.flatMap(({ guest }) => guest?.id ?? []), ...[...now.values()].flatMap(({ id }) => id ?? [])]));
@@ -59,7 +63,7 @@ async function toRequests(db: Db, access: ProjectAccess, found: Row[]): Promise<
   const person = (id: string | null, name: string | null, known: boolean) => id !== null && known ? { id, name: name ?? '' } : null;
   return found.map((row) => ({
     id: row.id, projectId: row.project_id, commit: row.commit, comp: row.comp, settings: row.settings,
-    extensions: row.extensions.map((one) => {
+    extensions: row.extensions.filter((one) => isRelease(one) || !told || told.has(`${one.id} ${one.tree}`)).map((one) => {
       if (isRelease(one)) return one;
       const guest = one.guest ?? now.get(`${one.id} ${one.tree}`);
       return { id: one.id, extensionId: one.extensionId, tree: one.tree, guest: guest ? stamp(guest) : null, blocked: blocked.has(one.tree) };
@@ -204,12 +208,11 @@ export const failRender = (data: Data, caller: Caller, projectId: string, id: st
     guests' once they may read the version it shows. */
 export const finishRender = (data: Data, caller: Caller, projectId: string, id: string, sha256: string) => step(data, caller, projectId, id, 'asked_of', ['accepted'], (row) => row.state === 'done' && row.video === sha256, 'render_finished', async (tx, access, row) => {
   const { workspaceId, as } = access, { userId } = caller;
-  if (as !== 'guest') await tx.execute(sql`insert into project_media (project_id, sha256, size, state, kind, by, role) select ${projectId}::uuid, w.sha256, w.size, 'stored', 'render', ${userId}, ${as} from workspace_media w
-    where w.workspace_id = ${workspaceId}::uuid and w.removed_at is null and w.sha256 = ${sha256} on conflict (project_id, sha256) do update set state = 'stored', size = excluded.size where project_media.state = 'removed'`);
+  if (as !== 'guest') await takeMedia(tx, access, userId, [sha256], 'removed', 'render');
   const there = rowsOf(await tx.execute(sql`update project_media m set leased_until = null, kind = case kind when 'other' then 'render' else kind end, guests = guests or ${guestsRead(sql`m.project_id`, sql`${row.commit}`)}
     where project_id = ${projectId}::uuid and sha256 = ${sha256} and state = 'stored' ${as === 'guest' ? sql`and guests` : sql``} returning 1`));
   if (!there.length) throw syncError({ code: 'objects_missing', objects: [], media: [sha256] });
-  await tx.execute(sql`update workspace_media set leased_until = null where workspace_id = ${workspaceId}::uuid and sha256 = ${sha256}`);
+  await keepMedia(tx, workspaceId, [sha256]);
   await record(tx, workspaceId, userId, 'render_finished', { project: await about(tx, projectId), render: { id } });
   return sql`state = 'done', ended_at = now(), video = ${sha256}`;
 });

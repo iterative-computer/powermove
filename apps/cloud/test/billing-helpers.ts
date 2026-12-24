@@ -6,7 +6,10 @@ import { FAKE_SECRET_KEY, FAKE_WEBHOOK_SECRET, startFakeStripe, type FakeStripe 
 import { startAiSimulator, type Simulator } from '../scripts/ai-simulator';
 import { FakeCalls } from './calls';
 import { desc, eq } from 'drizzle-orm';
-import { subscriptions } from '../src/db/schema';
+import { planById } from '../src/billing/plans';
+import { personKeys, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { PERSON_HEADER, type PersonAction, type PersonSubject } from '@powermove/registry/wire';
+import { mac } from './people-helpers';
 
 export interface Stack {
   app: ReturnType<typeof createApp>;
@@ -36,7 +39,7 @@ export async function stack(data: Data, email = 'jude@example.com', options: { c
     STRIPE_SECRET_KEY: FAKE_SECRET_KEY, STRIPE_WEBHOOK_SECRET: FAKE_WEBHOOK_SECRET, STRIPE_API_BASE: stripe.url,
     // The exact price ids, as production configures them (the Worker never resolves a plan by lookup key).
     STRIPE_PRICE_AEROLITE: priceId(stripe, 'powermove_aerolite_monthly'), STRIPE_PRICE_AERO: priceId(stripe, 'powermove_aero_monthly'),
-    STRIPE_PRICE_EXTRA_USAGE: priceId(stripe, 'powermove_extra_usage_1000'),
+    STRIPE_PRICE_EXTRA_USAGE: priceId(stripe, 'powermove_extra_usage_1000'), STRIPE_PRICE_STORAGE: priceId(stripe, 'powermove_storage_500'),
     OPENAI_API_KEY: 'simulator', ANTHROPIC_API_KEY: 'simulator',
     AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`, AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`,
     ELEVENLABS_API_KEY: 'simulator-elevenlabs', ELEVENLABS_BASE_URL: `${ai.url}/elevenlabs`,
@@ -45,7 +48,9 @@ export async function stack(data: Data, email = 'jude@example.com', options: { c
   const user = await seedSession(data, env, email);
   const request = async (path: string, init: RequestInit & { json?: unknown } = {}, headers: Record<string, string> = user.headers): Promise<Response> => {
     const { json, ...rest } = init;
-    return app.request(path, { ...rest, ...(json !== undefined && { method: rest.method ?? 'POST', body: JSON.stringify(json) }), headers: { 'content-type': 'application/json', ...headers, ...(rest.headers as Record<string, string>) } }, env);
+    const response = await app.request(path, { ...rest, ...(json !== undefined && { method: rest.method ?? 'POST', body: JSON.stringify(json) }), headers: { 'content-type': 'application/json', ...headers, ...(rest.headers as Record<string, string>) } }, env);
+    await stripe.settled();
+    return response;
   };
   return { app, env, stripe, ai, calls, user, request, stop: async () => { await stripe.stop(); await ai.stop(); } };
 }
@@ -159,4 +164,50 @@ export function fxReduce(stream: Array<Record<string, any> | '[DONE]'>) {
 export async function periodOf(data: Data, userId: string) {
   const [sub] = await data.db.select().from(subscriptions).where(eq(subscriptions.userId, userId)).orderBy(desc(subscriptions.currentPeriodStart)).limit(1);
   return { periodStart: sub!.currentPeriodStart, periodEnd: sub!.currentPeriodEnd };
+}
+
+/** Aero as it will be once it is sold. */
+export async function selling(run: () => Promise<void>) {
+  const aero = planById('aero');
+  aero.forSale = true;
+  try { await run(); } finally { aero.forSale = false; }
+}
+
+export type Person = Awaited<ReturnType<typeof seedSession>>;
+export const later = () => new Promise(resolve => setTimeout(resolve, 1100)); // Stripe's times are whole seconds
+/** A team with these people, and requests as each of them that name it. */
+export async function team(data: Data, people: [Person, 'owner' | 'member'][]) {
+  const [row] = await data.db.insert(workspaces).values({ name: 'Studio' }).returning();
+  await data.db.insert(workspaceMembers).values(people.map(([person, role], i) => ({ workspaceId: row!.id, userId: person.id, role, createdAt: new Date(Date.now() + i) })));
+  return { id: row!.id, as: (person: Person) => ({ ...person.headers, 'X-Powermove-Workspace': row!.id }) };
+}
+export const answer = async (r: Response) => [r.status, (await r.json() as any).error?.code];
+export const checkout = (s: Stack, headers: Record<string, string>, plan = 'aero') => s.request('/v2/billing/checkout', { json: { plan } }, headers);
+export const portal = (s: Stack, headers: Record<string, string>) => s.request('/v2/billing/portal', { method: 'POST' }, headers);
+export const state = async (s: Stack, headers: Record<string, string>) => (await s.request('/v2/billing', {}, headers)).json() as any;
+export const chat = (s: Stack, headers: Record<string, string>, content = 'hi') => s.request('/v2/aero/chat/completions', { json: { model: 'openai/gpt-6-luna', stream: true, messages: [{ role: 'user', content }] } }, headers);
+export async function pay(s: Stack, r: Response) {
+  if (r.status !== 200) throw new Error(`${r.status} ${await r.text()}`);
+  const session = ((await r.json()) as { url: string }).url.split('/').at(-1)!;
+  await s.stripe.pay(session);
+  const { subscription, customer } = s.stripe.state.sessions.get(session)!;
+  return { session, subscription: subscription as string, customer: customer as string };
+}
+export const cards = (s: Stack, customer: string) => [...s.stripe.state.paymentMethods.values()].filter(card => card.customer === customer).length;
+export const invoiceOf = (s: Stack, subscription: string) => [...s.stripe.state.invoices.values()].filter(invoice => invoice.parent?.subscription_details.subscription === subscription).at(-1)!.id as string;
+
+/** `data` whose next transaction starts only once `act` is done: what someone does between a look and what follows it. */
+export function meanwhile(data: Data) {
+  let next: (() => Promise<unknown>) | null = null;
+  return { before: (act: () => Promise<unknown>) => { next = act; }, data: { ...data, tx: async (fn) => { const act = next; next = null; await act?.(); return data.tx(fn); } } as Data };
+}
+
+/** A Mac of this person's that signs what only a person may do: the header a request for `action` on `subject` needs. */
+export async function signer(s: Stack, data: Data, person: Person) {
+  const key = await mac();
+  const [made] = await data.db.insert(personKeys).values({ userId: person.id, name: 'Mac', publicKey: key.publicKey, usableAt: new Date(Date.now() - 1000) }).returning();
+  return async (action: PersonAction, subject: PersonSubject): Promise<Record<string, string>> => {
+    const asked = await (await s.request('/v2/person/challenges', { json: { action, subject } }, person.headers)).json() as { id: string; message: string };
+    return { [PERSON_HEADER]: `${made!.id}.${asked.id}.${await key.sign(asked.message)}` };
+  };
 }

@@ -4,6 +4,7 @@ import type { ReceivedInvite, SentInvite } from '@powermove/registry/wire';
 import type { Caller } from './access';
 import type { Db } from './db/client';
 import { user } from './db/auth-schema';
+import { outer } from './db/list';
 import { projectInvites, projects, publishers, workspaceInvites, workspaces } from './db/schema';
 import { personColumns, toPerson } from './people';
 
@@ -14,11 +15,11 @@ type Table = (typeof TABLES)[InviteKind];
 /** An invite still to be answered. */
 const open = (table: Table) => and(eq(table.state, 'open'), gt(table.expiresAt, sql`now()`));
 /** An invite is the caller's by their account or their address, and only once that address is verified. */
-const addressedTo = (table: Table, userId: string) => sql`exists (select 1 from ${user} u where u.id = ${userId} and u.email_verified and (u.id = ${table.userId} or lower(u.email) = ${table.email}))`;
+const addressedTo = (table: Table, userId: string) => sql`exists (select 1 from "user" u where u.id = ${userId} and u.email_verified and (u.id = ${outer(table.userId)} or lower(u.email) = ${outer(table.email)}))`;
 
 /** The open invites to a workspace and to its projects, or to one project. */
 export async function sentInvites(db: Db, of: { workspaceId: string } | { projectId: string }): Promise<SentInvite[]> {
-  const handle = (table: Table) => sql<string | null>`(select '@' || p.handle from ${publishers} p where p.user_id = ${table.userId})`;
+  const handle = (table: Table) => sql<string | null>`(select '@' || p.handle from publishers p where p.user_id = ${outer(table.userId)})`;
   const toWorkspace = 'workspaceId' in of ? await db.select({ invite: workspaceInvites, handle: handle(workspaceInvites), by: personColumns }).from(workspaceInvites)
     .innerJoin(user, eq(user.id, workspaceInvites.invitedBy)).leftJoin(publishers, eq(publishers.userId, user.id))
     .where(and(eq(workspaceInvites.workspaceId, of.workspaceId), open(workspaceInvites))).orderBy(asc(workspaceInvites.createdAt)) : [];

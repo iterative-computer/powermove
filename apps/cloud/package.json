@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "dev:local": "wrangler dev --port 8787 --test-scheduled",
+    "db:migrate": "bun scripts/migrate.ts",
     "local:up": "bun scripts/local-up.ts",
     "local:seed": "bun scripts/local-seed.ts",
     "local:samples": "bun scripts/local-samples.ts",
