@@ -45,6 +45,7 @@ mod effect_lab;
 mod error_log;
 mod export_coordinator;
 mod render_queue;
+mod render_request;
 mod expression_sheet;
 mod extension_authoring;
 mod extension_history;
@@ -442,8 +443,9 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
     let eval_host = args.iter().any(|a| a == "--listen");
+    let drawing = args.first().is_some_and(|a| a == render_request::FLAG);
     #[cfg(target_os = "macos")]
-    if mcp_mode || eval_host {
+    if mcp_mode || eval_host || drawing {
         enter_mcp_helper(&args)?;
     }
     // First, before anything is opened: a development build never starts
@@ -512,7 +514,8 @@ fn main() -> Result<()> {
         .first()
         .is_some_and(|a| a == "--engine-job" || a == "--smoke" || a == "--gate-p1-smoke")
         || mcp_mode
-        || eval_host;
+        || eval_host
+        || drawing;
     if !headless {
         platform::route_sigterm();
     } else if mcp_mode || eval_host {
@@ -540,7 +543,7 @@ fn main() -> Result<()> {
     let mut lane_flags: Vec<&'static str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--powermove-mcp" || args[i] == "--listen" {
+        if args[i] == "--powermove-mcp" || args[i] == "--listen" || (drawing && i == 0) {
             // Same app executable and newline-delimited stdio contract.
         } else if args[i] == "--exports" && eval_host {
             i += 1;
@@ -581,6 +584,11 @@ fn main() -> Result<()> {
             || profile.is_some()
             || std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some(),
     )?;
+    if drawing {
+        let profile = profile.context("Supply --profile with the request’s folder")?;
+        anyhow::ensure!(profile.is_absolute(), "Use an absolute folder");
+        return render_request::host(profile);
+    }
     if eval_host {
         anyhow::ensure!(!mcp_mode, "Choose one MCP host mode");
         let profile = profile.context("Supply --profile with an isolated eval profile")?;

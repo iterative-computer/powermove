@@ -7,8 +7,8 @@ use super::{
     ask::{Conflicts, Extension, OldFile, Question, Reply},
     lines::{HELD, Outgoing, author},
     lock::Lock,
-    media::{Named, Places, named},
-    secrets,
+    media::{Kind, Named, Places, named},
+    secrets, small,
 };
 use crate::{
     Error, Result,
@@ -78,6 +78,9 @@ struct Going {
     /// them.
     trees: BTreeMap<Extension, String>,
     files: BTreeMap<Sha256, Named>,
+    /// Those of `files` that stay on the person's drive. True for one that
+    /// has no small copy either.
+    stay: BTreeMap<Sha256, bool>,
 }
 impl Going {
     /// The extension the cloud means: one whose line starts here, or one only
@@ -157,13 +160,16 @@ impl Shared<'_> {
         if self.joins(&link, &refs, &uses, push)? {
             return Ok(Round::Again);
         }
+        self.make_small()?;
         if refs.project.is_none() {
-            // The others never see what came before it was shared.
+            // The others never see what came before it was shared, nor what
+            // was saved since a first push that didn't get there.
             self.history.start_shared(&self.author(), "Shared")?;
+            self.history.send_latest_only(&self.author(), "Shared")?;
         }
         let going = self.going(&link, &refs, &uses)?;
         if going.versions.is_empty() && going.lines.is_empty() {
-            return Ok(Round::Done(Pushed::Nothing));
+            return self.still_withheld(&link, &refs, push);
         }
         if self.ask_first(&going, push, &refs, &uses)? {
             self.history.send_latest_only(&self.author(), "Saved")?;
@@ -245,6 +251,7 @@ impl Shared<'_> {
             lines: vec![],
             trees,
             files: BTreeMap::new(),
+            stay: BTreeMap::new(),
         })
     }
     fn going(&self, link: &Link, refs: &Refs, uses: &Uses) -> Result<Going> {
@@ -278,6 +285,7 @@ impl Shared<'_> {
         for (unsent, _) in &versions {
             files.extend(named(&unsent.files)?);
         }
+        let stay = self.staying(refs, &versions, &files)?;
         let newest = versions.last().map(|(unsent, _)| unsent.version.id);
         let to = newest.or(refs.project.as_ref().map(|project| project.commit.0));
         let mut going = Going {
@@ -286,6 +294,7 @@ impl Shared<'_> {
             lines,
             trees,
             files,
+            stay,
         };
         // Only what the cloud doesn't have is anybody's to say yes to.
         let lacking = self.lacking(
@@ -347,7 +356,11 @@ impl Shared<'_> {
         if older {
             let used = named(&newest_files)?;
             let old: Vec<_> = (going.files.iter())
-                .filter(|(sha256, _)| !used.contains_key(*sha256) && !self.stays(sha256))
+                .filter(|(sha256, file)| {
+                    file.kind != Kind::Small
+                        && !used.contains_key(*sha256)
+                        && !going.stay.contains_key(*sha256)
+                })
                 .map(|(sha256, file)| OldFile {
                     sha256: sha256.clone(),
                     name: file.name.clone(),
@@ -358,6 +371,23 @@ impl Shared<'_> {
                 && push.answers.reply(Question::OldFiles(old))? == Reply::LatestOnly
             {
                 return Ok(true);
+            }
+        }
+        if refs.proxies_only {
+            let told = self.told()?;
+            let mut without = small::without(&newest_files)?;
+            without.retain(|sha256, _| {
+                going.files.contains_key(sha256) && !told.contains(sha256.as_str())
+            });
+            if !without.is_empty() {
+                let hashes = without.keys().map(|sha256| sha256.to_string()).collect();
+                let files = without.into_iter().map(|(sha256, file)| OldFile {
+                    sha256,
+                    name: file.name,
+                    size: file.size.unwrap_or(0),
+                });
+                push.answers.reply(Question::NoSmallCopy(files.collect()))?;
+                self.tell(hashes)?;
             }
         }
         let open = self.mac.open().map_err(Error::Here)?;
@@ -410,9 +440,23 @@ impl Shared<'_> {
             _ => Err(question.ask().into()),
         }
     }
-    /// The files the person keeps on their own drive.
-    fn stays(&self, sha256: &Sha256) -> bool {
-        self.on_drive().is_ok_and(|kept| kept.contains(sha256))
+    /// Those of `files` that stay on the person's own drive: what they keep
+    /// there, and the originals where the workspace takes only small copies.
+    fn staying(
+        &self,
+        refs: &Refs,
+        versions: &[(Unsent, Lock)],
+        files: &BTreeMap<Sha256, Named>,
+    ) -> Result<BTreeMap<Sha256, bool>> {
+        let kept = self.on_drive()?;
+        let mut copied = BTreeSet::new();
+        for (unsent, _) in versions {
+            copied.extend(small::copied(&unsent.files)?);
+        }
+        let stays = files.iter().filter(|(sha256, file)| {
+            kept.contains(*sha256) || refs.proxies_only && file.kind == Kind::Footage
+        });
+        Ok(stays.map(|(sha256, _)| (sha256.clone(), !copied.contains(sha256))).collect())
     }
     /// Which files of the project are sent to nobody: others see them
     /// missing and relink them.
@@ -561,11 +605,10 @@ impl Shared<'_> {
 
     fn send(&self, link: &Link, going: &Going) -> Result<()> {
         let (project, transfer) = (&link.project, self.transfer);
-        let kept = self.on_drive()?;
         let open = self.mac.open().map_err(Error::Here)?;
         let places = Places::look(self.profile, &self.history, &open.project)?;
         let files: Vec<_> = (going.files.iter())
-            .filter(|(sha256, _)| !kept.contains(*sha256))
+            .filter(|(sha256, _)| !going.stay.contains_key(*sha256))
             .map(|(sha256, file)| places.outgoing(sha256, file))
             .collect::<Result<_>>()?;
         send_files(self.cloud, project, &files, transfer)?;
@@ -598,17 +641,18 @@ impl Shared<'_> {
         going: &Going,
         push: Push<'_>,
     ) -> Step<Round> {
-        let kept = self.on_drive()?;
-        let drive = (going.files.iter()).filter(|(sha256, _)| kept.contains(*sha256));
+        let drive = going.stay.iter().filter_map(|(sha256, without)| {
+            Some((sha256, going.files.get(sha256)?, *without))
+        });
         let mut request = sync::Push {
             from: refs.project.as_ref().map(|project| project.commit),
             to: Sha1(going.to),
             extensions: going.lines.iter().map(|line| line.moves.clone()).collect(),
             drive_media: drive
-                .map(|(sha256, file)| DriveMedia {
+                .map(|(sha256, file, no_proxy)| DriveMedia {
                     sha256: sha256.clone(),
                     size: file.size.unwrap_or(0),
-                    no_proxy: false,
+                    no_proxy,
                 })
                 .collect(),
             // One kept on the drive before, which the person now shares.
@@ -700,6 +744,25 @@ impl Shared<'_> {
             apart: self.link_joined(push.answers).unwrap_or_default(),
         })))
     }
+    /// With nothing left to send, a push is for what an earlier one withheld
+    /// from the guests.
+    fn still_withheld(&self, link: &Link, refs: &Refs, push: Push<'_>) -> Step<Round> {
+        let nothing = Ok(Round::Done(Pushed::Nothing));
+        if refs.role.is_guest() {
+            return nothing;
+        }
+        let exposure = self.transfer.ask(|_| self.cloud.exposure(&link.project))?;
+        if exposure.guests.is_empty() || exposure.extensions.is_empty() {
+            return nothing;
+        }
+        let question = Question::GuestsRead(vec![exposure.clone()]);
+        match push.answers.reply(question.clone())? {
+            Reply::Withhold => return nothing,
+            Reply::Yes if self.person.is_some() => self.expose(&exposure)?,
+            _ => return Err(question.ask().into()),
+        }
+        Ok(Round::Done(Pushed::Done(Sent::default())))
+    }
     /// Lets the guests named in `exposure` read what it names. The person
     /// signs for exactly that.
     pub fn expose(&self, exposure: &Exposure) -> Result<()> {
@@ -722,6 +785,7 @@ impl Shared<'_> {
             lines: vec![],
             trees: BTreeMap::new(),
             files: BTreeMap::new(),
+            stay: going.stay.clone(),
         };
         for (unsent, lock) in &going.versions {
             all.files.extend(named(&unsent.files)?);
@@ -782,6 +846,7 @@ impl Shared<'_> {
         let lock = Lock::of(&uses.lock)?;
         self.change_registry(|registry| {
             let mut all = registry.uses(self.id()).cloned().unwrap_or_default();
+            all.retain(|_, name| !lock.entries.values().any(|entry| entry.id.as_str() == name));
             all.extend(lock.entries.iter().map(|(id, e)| (id.to_string(), e.id.to_string())));
             all.extend(lock.store().into_iter().map(|x| (format!("store:{}", x.repo), x.id)));
             registry.set_uses(self.id(), all)

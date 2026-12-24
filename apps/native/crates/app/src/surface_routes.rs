@@ -621,7 +621,7 @@ impl Controller {
                 }
                 Outbound::HideHome => v.hide_home(cx),
                 Outbound::Share(id) => v.share_sheet(&id, cx),
-                Outbound::OpenShared(id) => v.open_shared(id, cx),
+                Outbound::OpenShared(id) => v.open_from_cloud(&id, cx),
                 // Home's line about newer work in the original app.
                 Outbound::Command("bringInRecentWork") => {
                     let window = v.host.borrow().window.clone();
@@ -931,12 +931,27 @@ impl Controller {
         cx.defer(move |cx| crate::collab::share_sheet::open(&id, at, cx));
     }
     /// Opens a shared project this Mac doesn't have.
-    pub(crate) fn open_shared(&mut self, _id: String, _cx: &mut Context<Self>) {
-        crate::collab::invite_sheet::refused(
-            "This project isn’t on this Mac yet.",
-            "Its files can’t be fetched here.",
-            &self.host.borrow().window,
-        );
+    pub(crate) fn open_from_cloud(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Ok(id) = crate::collab::id(id) else {
+            return;
+        };
+        let (window, this) = (self.at().window, cx.entity().downgrade());
+        let profile = self.profile.clone();
+        cx.defer(move |cx| {
+            let found = move |cloud: &pm_cloud_client::Cloud| {
+                Ok((cloud.project(&id)?, crate::document_paths::save_folder(&profile)))
+            };
+            crate::collab::run(cx, found, move |found, cx| match found {
+                Ok((project, folder)) => {
+                    let _ = this.update(cx, |v, cx| v.open_shared(project, folder, cx));
+                }
+                Err(error) => crate::collab::invite_sheet::refused(
+                    "This project can’t be opened.",
+                    &crate::collab::why(&error),
+                    &window,
+                ),
+            });
+        });
     }
     /// Where this window's cloud sheets go.
     pub(crate) fn at(&self) -> crate::collab::person::At {

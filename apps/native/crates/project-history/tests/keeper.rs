@@ -333,7 +333,7 @@ fn a_save_keeps_the_lists_of_extensions_and_fonts() {
     let list = b"{\"extensions\":{}}\n".to_vec();
     files.insert("extensions.lock".into(), list.clone());
     let you = pm_project_history::Author::person(None);
-    history.commit(files, &you, SAVED, None).unwrap();
+    history.commit(history.head().unwrap(), files, &you, SAVED).unwrap();
     rename(app.kernel(), &s, "Next", Caller::native());
     save(app.kernel(), &s);
     let log = app.log("p");
@@ -368,7 +368,7 @@ fn a_save_keeps_what_a_pull_said_about_media_that_is_not_here() {
     let pulled = shared_tree::split_with(&now, &facts).unwrap().files;
     let history = history(dir.path(), "p");
     let you = pm_project_history::Author::person(None);
-    history.commit(pulled.clone(), &you, SAVED, None).unwrap();
+    history.commit(history.head().unwrap(), pulled.clone(), &you, SAVED).unwrap();
 
     rename(app.kernel(), &s, "Next", Caller::native());
     save(app.kernel(), &s);
@@ -447,7 +447,7 @@ fn a_shared_project_keeps_a_small_copy_until_its_original_is_replaced() {
     let asset = "assets/a.json".to_owned();
     files.insert(asset.clone(), made.files[&asset].clone());
     let you = pm_project_history::Author::person(None);
-    history.commit(files, &you, SAVED, None).unwrap();
+    history.commit(history.head().unwrap(), files, &you, SAVED).unwrap();
 
     let proxies = |app: &App| {
         let newest = app.log("p")[0].id;

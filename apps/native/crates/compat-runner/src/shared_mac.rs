@@ -24,7 +24,7 @@ use pm_project_history::{Keeper, ProjectHistory, SavedFile};
 use pm_text::project_fonts::FontsLock;
 use std::{
     os::unix::fs::MetadataExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -50,6 +50,12 @@ pub trait Window: Send + Sync {
     fn take_fonts(&self, project: u64, lock: &FontsLock);
     /// Extension folders, or which of them projects load, changed.
     fn extensions_changed(&self);
+    /// [`Mac::small_copy`].
+    fn small_copy(&self, source: &Path, going: &dyn Fn(f64) -> bool) -> Said<Option<PathBuf>>;
+    /// [`Mac::take_small`].
+    fn take_small(&self, copies: Vec<(String, PathBuf)>);
+    /// Files the project names are on this Mac since.
+    fn files_arrived(&self);
 }
 
 pub struct OpenProject {
@@ -85,6 +91,19 @@ impl OpenProject {
             inode: stat.ino(),
         })
     }
+    fn written(&self) -> Said<()> {
+        let closed = || "The project was closed.".to_owned();
+        let save = self.kernel.prepare_save(self.session.clone(), None);
+        let save = save.wait().ok_or_else(closed)?.map_err(|e| e.to_string())?;
+        let saved = self.kernel.finish_save(save.run());
+        match saved.wait().ok_or_else(closed)?.map_err(|e| e.to_string())? {
+            ShellReply::Saved {
+                recovery_copy: None,
+                ..
+            } => Ok(()),
+            _ => Err("The project couldn’t be saved.".into()),
+        }
+    }
     /// Waits until the last save is a version.
     fn versioned(&self) -> Said<()> {
         if self.keeper.settle(VERSION) {
@@ -118,8 +137,8 @@ impl Mac for OpenProject {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let call = pm_kernel::Call::Restore {
-            project,
+        let call = pm_kernel::Call::TakeShared {
+            project: pm_kernel::project_io::canonical_with_vectors(project),
             label: label.to_owned(),
             expected_revision: at.1,
             expected_document: at.0,
@@ -140,24 +159,17 @@ impl Mac for OpenProject {
         if !matches!(destination, Some(SessionDestination::File(_))) {
             return Err("Save the project as a file first.".into());
         }
-        if published.dirty {
-            let closed = || "The project was closed.".to_owned();
-            let save = self.kernel.prepare_save(self.session.clone(), None);
-            let save = save.wait().ok_or_else(closed)?.map_err(|e| e.to_string())?;
-            let saved = self.kernel.finish_save(save.run());
-            match saved.wait().ok_or_else(closed)?.map_err(|e| e.to_string())? {
-                ShellReply::Saved {
-                    recovery_copy: None,
-                    ..
-                } => {}
-                _ => return Err("The project couldn’t be saved.".into()),
-            }
+        if published.needs_save {
+            self.written()?;
         }
         // The pull being finished makes this save's version itself.
         if !self.history()?.pull_waiting() {
             self.versioned()?;
         }
         self.file()
+    }
+    fn write(&self) -> Said<()> {
+        self.written()
     }
     fn save_again(&self) -> Said<()> {
         self.keeper.again(&self.project).map_err(|e| e.to_string())?;
@@ -210,6 +222,19 @@ impl Mac for OpenProject {
     }
     fn extensions_changed(&self) {
         self.window.extensions_changed();
+    }
+    fn small_copy(&self, source: &Path, going: &dyn Fn(f64) -> bool) -> Said<Option<PathBuf>> {
+        self.window.small_copy(source, going)
+    }
+    fn take_small(&self, copies: Vec<(String, PathBuf)>) {
+        self.window.take_small(copies);
+    }
+    fn files_arrived(&self) -> Said<()> {
+        let request = Request::new(Caller::native(), pm_kernel::Call::FindOriginals);
+        let found = self.kernel.call_blocking(&self.session.project, request);
+        found.map_err(|e| e.to_string())?;
+        self.window.files_arrived();
+        Ok(())
     }
 }
 

@@ -8,6 +8,7 @@ use super::{
     lines::{HELD, author},
     lock::{EXTENSIONS, FONTS, FromStore, Lock, canonical},
     media::{self, Kind, Named, Places, named},
+    small,
 };
 use crate::{
     Error, Result,
@@ -494,26 +495,35 @@ impl Shared<'_> {
         // person's own disk and the disk is away.
         let wanted: Vec<(Sha256, Named)> = (now.into_iter())
             .filter(|(sha256, file)| {
-                !before.contains_key(sha256)
-                    || !places.persons(sha256, &downloaded) && places.outgoing(sha256, file).is_err()
+                file.kind != Kind::Small
+                    && (!before.contains_key(sha256)
+                        || !places.persons(sha256, &downloaded)
+                            && places.outgoing(sha256, file).is_err())
             })
             .collect();
-        let ask: Vec<Wanted> = (wanted.iter())
-            .map(|(sha256, file)| Wanted {
-                sha256: sha256.clone(),
-                name: file.name.clone(),
-                size: file.size,
-            })
-            .collect();
-        let incoming = media::incoming(self.profile);
-        let here = |sha256: &Sha256| places.whole(sha256);
-        let got =
-            fetch_files(self.cloud, &link.project, &ask, &incoming, &here, self.transfer)?;
         // Said before they are there, so no clean-up takes one in between.
         media::keep(&self.history, wanted.iter().map(|(sha256, _)| sha256))?;
         let mut not_ours = self.history.not_ours()?;
         not_ours.extend(wanted.iter().map(|(sha256, _)| sha256.to_string()));
-        let (mut at, mut not_here) = (BTreeMap::new(), vec![]);
+        // Where a small copy came, the whole file is on its way, and nobody
+        // waits for it.
+        let lacks: BTreeSet<_> = wanted.iter().map(|(sha256, _)| sha256.clone()).collect();
+        let small = self.bring_small(link, files, &places, &lacks, &mut not_ours)?;
+        let (later, wanted): (Vec<_>, Vec<_>) =
+            wanted.into_iter().partition(|(sha256, _)| small.contains_key(sha256));
+        let mut at: BTreeMap<Sha256, PathBuf> = (later.into_iter())
+            .map(|(sha256, file)| {
+                let to = media::footage(self.profile, &sha256, &file.name);
+                (sha256, to)
+            })
+            .collect();
+        let ask: Vec<Wanted> =
+            wanted.iter().map(|(sha256, file)| small::wanted(sha256, file)).collect();
+        let incoming = media::incoming(self.profile);
+        let here = |sha256: &Sha256| places.whole(sha256);
+        let got =
+            fetch_files(self.cloud, &link.project, &ask, &incoming, &here, self.transfer)?;
+        let mut not_here = vec![];
         for ((sha256, file), got) in wanted.into_iter().zip(got) {
             let Fetched::Here(path) = got else {
                 not_here.push(NotHere {
@@ -526,20 +536,12 @@ impl Shared<'_> {
             let to = match file.kind {
                 Kind::Font => media::font(self.profile, &sha256),
                 _ if path.starts_with(&incoming) => {
-                    let extension = Path::new(&file.name).extension().and_then(|e| e.to_str());
-                    media::object(self.profile, &sha256, extension)
+                    media::footage(self.profile, &sha256, &file.name)
                 }
                 _ => path.clone(),
             };
             if to != path {
-                let full = |e: std::io::Error| {
-                    eprintln!("[cloud] a download can't be put in place: {e}");
-                    crate::FileError {
-                        name: file.name.clone(),
-                        problem: crate::Problem::Disk,
-                    }
-                };
-                media::put(&path, &to).map_err(|e| Error::File(full(e)))?;
+                small::place(&path, &to, &file.name)?;
                 if path.starts_with(&incoming) {
                     let _ = std::fs::remove_file(&path);
                 }

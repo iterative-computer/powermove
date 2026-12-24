@@ -17,7 +17,9 @@ pub mod lock;
 pub mod media;
 mod pull;
 mod push;
+pub mod render;
 mod secrets;
+mod small;
 mod start;
 mod together;
 
@@ -109,9 +111,13 @@ pub trait Mac {
     /// Saves what isn't, and waits until the file is a version in the
     /// project's history (while a pull is being finished: only saves).
     fn save(&self) -> std::result::Result<SavedFile, String>;
-    /// Has the file it is saved in read again as a version: a project just
-    /// shared names the originals it links to, which it didn't before, and a
-    /// pull's save has what was edited meanwhile.
+    /// Writes the file as the app holds the project, also when nothing was
+    /// changed: opening it may have upgraded what an older file says.
+    fn write(&self) -> std::result::Result<(), String>;
+    /// Has the file it is saved in read again as a version, in place of the
+    /// newest while only this Mac has that: a project just shared names the
+    /// originals it links to, which it didn't before, and the small copies
+    /// made of them since; and a pull's save has what was edited meanwhile.
     fn save_again(&self) -> std::result::Result<(), String>;
     /// `before`: the newest version's `extensions.lock`.
     fn uses(&self, before: &serde_json::Value) -> std::result::Result<Uses, String>;
@@ -125,6 +131,19 @@ pub trait Mac {
     fn take(&self, take: &Take<'_>) -> std::result::Result<Taken, String>;
     /// Folders or the registry changed: what is loaded is looked at again.
     fn extensions_changed(&self);
+    /// Makes the small copy of the video `source`, or finds the one made
+    /// before; `None` when it gets none. `going` is told how far it is, 0 to
+    /// 1, and says when to stop.
+    fn small_copy(
+        &self,
+        source: &Path,
+        going: &dyn Fn(f64) -> bool,
+    ) -> std::result::Result<Option<PathBuf>, String>;
+    /// The small copies of the open project's footage that came, by asset:
+    /// played where the original isn't here.
+    fn take_small(&self, copies: Vec<(String, PathBuf)>);
+    /// Originals the project names are where it says they are now.
+    fn files_arrived(&self) -> std::result::Result<(), String>;
 }
 
 /// Who is signed in.
@@ -273,8 +292,11 @@ impl<'a> Shared<'a> {
             changed = true;
         }
         if changed {
-            let message = "Extensions and fonts";
-            self.history.commit(files, &self.author(), message, None)?;
+            match self.history.commit(Some(head), files, &self.author(), "Extensions and fonts") {
+                // Another save got in between.
+                Err(pm_project_history::Error::Moved) => return self.save(refs),
+                made => _ = made?,
+            }
         }
         let trees = (uses.loaded.iter())
             .map(|found| (found.cloud_id.clone(), found.tree.to_string()))

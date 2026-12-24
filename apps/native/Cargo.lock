@@ -5860,6 +5860,7 @@ dependencies = [
  "pm-kernel",
  "pm-model",
  "pm-project-history",
+ "pm-protocol",
  "pm-services",
  "pm-text",
  "ring",

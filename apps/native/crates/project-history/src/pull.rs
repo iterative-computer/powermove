@@ -126,9 +126,15 @@ impl Stage<'_> {
             Some(past) => repo.contains(of, past),
             None => Ok(true),
         };
-        if !forward(to, self.from)?
-            || !forward(to, Some(cloud))?
-            || !forward(cloud, history.cloud_head()?)?
+        // The cloud's history was started again: nothing of the old one leads
+        // to it, and what this Mac had goes on from it.
+        let last = history.cloud_head()?;
+        let again = match last {
+            Some(last) => history.merge_base(last, cloud)?.is_none(),
+            None => false,
+        };
+        if !forward(to, Some(cloud))?
+            || !again && (!forward(to, self.from)? || !forward(cloud, last)?)
         {
             return Err(storage("a pull must move the history forward"));
         }

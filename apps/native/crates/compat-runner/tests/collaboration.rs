@@ -15,7 +15,7 @@ use pm_cloud_client::{
         Account, Answers, Arrived, Pull, Pulled, Push, Pushed, Question, Reply, Sent,
         State, receive,
     },
-    transfer::Transfer,
+    transfer::{Fetched, Transfer},
     wire::{ExtensionCloudId, ExtensionId, Sha256, Uuid, people::Project, sync::Download},
 };
 use pm_compat_runner::{
@@ -132,12 +132,14 @@ struct Folders {
     project: String,
     /// The app quits at the pull step this many from now; 0: it doesn't.
     quits: Arc<AtomicUsize>,
+    /// The small copies that came, by asset.
+    small: Arc<Mutex<BTreeMap<String, PathBuf>>>,
 }
 impl Folders {
     fn step(&self) {
         let left = |n: usize| n.checked_sub(1);
         if self.quits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, left) == Ok(1) {
-            panic!("the app quits here");
+            std::panic::resume_unwind(Box::new("the app quits here"));
         }
     }
 }
@@ -167,6 +169,30 @@ impl Window for Folders {
     fn extensions_changed(&self) {
         self.step();
     }
+    /// The start of a film stands in for its small copy; nothing else gets
+    /// one.
+    fn small_copy(
+        &self,
+        source: &Path,
+        going: &dyn Fn(f64) -> bool,
+    ) -> Result<Option<PathBuf>, String> {
+        let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+        assert!(going(0.5));
+        if !bytes.starts_with(b"film") {
+            return Ok(None);
+        }
+        let copy = self.profile.join(format!("small-{}.mov", hash(&bytes)));
+        fs::write(&copy, &bytes[..6]).map_err(|e| e.to_string())?;
+        Ok(Some(copy))
+    }
+    fn take_small(&self, copies: Vec<(String, PathBuf)>) {
+        self.small.lock().unwrap().extend(copies);
+    }
+    fn files_arrived(&self) {}
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))
 }
 
 /// One of someone's Macs, with a project open.
@@ -175,6 +201,7 @@ struct Desk {
     here: Here,
     key: Arc<Pretend>,
     quits: Arc<AtomicUsize>,
+    small: Arc<Mutex<BTreeMap<String, PathBuf>>>,
     _app: Arc<App>,
     _dir: Arc<tempfile::TempDir>,
 }
@@ -268,10 +295,12 @@ impl MacAt {
         let published = kernel.published(&session.project).unwrap();
         let project = published.file_project.clone().unwrap();
         let quits = Arc::<AtomicUsize>::default();
+        let small = Arc::<Mutex<BTreeMap<String, PathBuf>>>::default();
         let window = Arc::new(Folders {
             profile: profile.clone(),
             project: project.clone(),
             quits: quits.clone(),
+            small: small.clone(),
         });
         Desk {
             here: Here {
@@ -290,6 +319,7 @@ impl MacAt {
             },
             key: self.3.clone(),
             quits,
+            small,
             profile,
             _app: app,
             _dir: self.0.clone(),
@@ -338,7 +368,7 @@ impl Desk {
         let mut project = self.project();
         change(&mut project);
         let at = mac.kernel.published(&mac.session.project).unwrap();
-        let call = pm_kernel::Call::Restore {
+        let call = pm_kernel::Call::TakeShared {
             project: pm_model::json::parse_bytes(project.to_string().as_bytes()).unwrap(),
             label: "Edit".into(),
             expected_revision: at.snapshot.revision,
@@ -360,7 +390,7 @@ impl Desk {
         self.here.shared(By::Person, |shared| shared.push(push)).unwrap()
     }
     /// Pushes, answering yes to whatever `yes` says is fine to agree to.
-    fn push_as(&self, workspace: Option<&Uuid>, yes: impl Fn(&Question) -> Option<Reply>) -> Sent {
+    fn push_as(&self, workspace: Option<&Uuid>, mut yes: impl FnMut(&Question) -> Option<Reply>) -> Sent {
         let mut answers = Answers::default();
         for _ in 0..8 {
             match self.try_push(&answers, workspace) {
@@ -431,6 +461,11 @@ impl Desk {
             };
             let yes = guest.person(&theirs).yes(&accept, "join").unwrap();
             theirs.accept_invite(&invite.id, yes).unwrap();
+        }
+        // What the project uses is theirs to read once a member says so.
+        let shown = cloud.exposure(&project).unwrap();
+        if !shown.extensions.is_empty() {
+            self.here.shared(By::Person, |shared| shared.expose(&shown)).unwrap();
         }
     }
 }
@@ -656,8 +691,7 @@ fn what_an_extension_needs_comes_with_it_and_nothing_else_can_be_reached() {
     assert!(theirs.refs(&show).unwrap().extensions.iter().all(|line| line.id != diary.id));
     // Knowing the names gives nothing, by either project.
     let wanted = [diary.commit, refs.project.as_ref().unwrap().commit];
-    let hash = <sha2::Sha256 as sha2::Digest>::digest(b"Sam's own clip");
-    let clip = [Sha256::new(format!("{hash:x}")).unwrap()];
+    let clip = [Sha256::new(hash(b"Sam's own clip")).unwrap()];
     let sent = p.sam.cloud().downloads(&private, &clip).unwrap();
     assert!(matches!(sent[..], [Download::Stored { .. }]), "{sent:?}");
     for project in [&private, &show] {
@@ -665,7 +699,9 @@ fn what_an_extension_needs_comes_with_it_and_nothing_else_can_be_reached() {
             assert!(theirs.list_objects(project, &[object], &[]).is_err());
             assert!(theirs.fetch_objects(project, &[object], 1 << 20, &mut |_| true).is_err());
         }
-        assert!(theirs.extension_history(project, &diary.id, None).is_err());
+        let history = theirs.extension_history(project, &diary.id, None);
+        assert!(history.is_ok_and(|page| page.commits.is_empty()) || *project == private);
+        assert!(theirs.extension_history(&private, &diary.id, None).is_err());
         let found = theirs.downloads(project, &clip);
         assert!(!matches!(found.as_deref(), Ok([Download::Stored { .. }])), "{found:?}");
     }
@@ -769,6 +805,164 @@ fn a_file_goes_whole_or_not_at_all() {
     }
 }
 
+/// Footage plays from a small copy until all of it is here, or for good where
+/// the originals stay with whoever has them.
+#[test]
+fn small_copies_come_first() {
+    use pm_model::shared_tree;
+    let p = pair("rushes", &[layer("a", None)], |_| {});
+    let shot = |id: &str, bytes: &str| {
+        let path = p.sam.0.path().join(format!("{id}.mov"));
+        fs::write(&path, bytes).unwrap();
+        json!({ "id": id, "name": format!("{id}.mov"), "kind": "video", "sourcePath": path, "size": bytes.len() })
+    };
+    // One the app retained, as its importer does, and one linked to.
+    let retained = p.sam.profile().join("media/retained");
+    fs::create_dir_all(&retained).unwrap();
+    let kept = "film two, kept by the app";
+    fs::write(retained.join(hash(kept.as_bytes())), kept).unwrap();
+    p.one.edit(|project| {
+        project["assets"]["linked"] = shot("linked", "film one, all of it");
+        project["assets"]["kept"] =
+            json!({ "id": "kept", "name": "kept.mov", "kind": "video", "originalVersion": "v1" });
+        project["nativeMediaVersions"] = json!({
+            "version": 1, "baselines": {}, "owners": {},
+            "originals": { "v1": { "sha256": hash(kept.as_bytes()), "length": kept.len(), "mime": "video/quicktime" } },
+        });
+    });
+    assert_eq!(p.one.push().versions, 1);
+    assert_eq!(p.two.pull().files, []);
+    let linked = || {
+        let path = p.two.project()["assets"]["linked"]["sourcePath"].as_str().unwrap().to_owned();
+        assert!(Path::new(&path).starts_with(p.ada.profile()), "{path}");
+        fs::read_to_string(path).ok()
+    };
+    let retained = || {
+        let mac = &p.two.here.mac;
+        let known = mac.kernel.published(&mac.session.project).unwrap().media.get("v1").is_some();
+        assert_eq!(known, p.ada.profile().join("media/retained").join(hash(kept.as_bytes())).is_file());
+        known
+    };
+    assert_eq!((linked(), retained()), (None, false));
+    let rest = || p.two.here.shared(By::Person, |shared| shared.fetch_rest()).unwrap();
+    assert_eq!(rest(), []);
+    assert_eq!((linked().as_deref(), retained()), (Some("film one, all of it"), true));
+    let small = |id: &str| fs::read_to_string(&p.two.small.lock().unwrap()[id]).unwrap();
+    assert_eq!((small("linked"), small("kept")), ("film o".into(), "film t".into()));
+    // Ada's version still says so.
+    p.two.edit(|project| project["name"] = json!("Ada's"));
+    p.two.push();
+    p.one.pull();
+    let history = p.one.history();
+    let files = history.files(history.head().unwrap().unwrap()).unwrap();
+    assert_eq!(shared_tree::proxies(&files).unwrap().len(), 2);
+
+    // From now on the originals stay where they are.
+    let (sam, workspace) = (p.sam.cloud(), &p.sam.1.workspace);
+    assert!(sam.set_proxies_only(workspace, true).unwrap().proxies_only);
+    p.one.edit(|project| {
+        project["assets"]["third"] = shot("third", "film three");
+        project["assets"]["odd"] = shot("odd", "nothing plays this");
+    });
+    let mut asked = 0;
+    p.one.push_as(None, |question| match question {
+        Question::NoSmallCopy(files) => {
+            assert_eq!(files.iter().map(|file| &*file.name).collect::<Vec<_>>(), ["odd.mov"]);
+            asked += 1;
+            Some(Reply::Yes)
+        }
+        _ => None,
+    });
+    assert_eq!(asked, 1);
+    let missing = p.two.pull().files;
+    assert_eq!(missing.iter().map(|file| &*file.name).collect::<Vec<_>>(), ["odd.mov"]);
+    let missing = rest();
+    assert!(matches!(&missing[..], [file] if file.name == "third.mov" && matches!(file.why, Fetched::Drive(_))), "{missing:?}");
+    assert_eq!(small("third"), "film t");
+}
+
+/// Someone else's Mac draws exactly what was on the asker's screen, and
+/// nothing of its owner's own is touched by it.
+#[test]
+fn a_render_asked_for_is_drawn_from_what_was_asked() {
+    use pm_cloud_client::{shared::render::{Asking, Renderer}, wire::renders::{RenderState, Running}};
+    let glow = |mac: &MacAt| mac.extension("glow", &[("index.js", "// Sam's")]);
+    let p = pair("reel", &[layer("a", Some("glow.look"))], glow);
+    let clip = p.sam.0.path().join("clip.mov");
+    fs::write(&clip, "a clip").unwrap();
+    p.one.edit(|project| {
+        project["assets"]["clip"] =
+            json!({ "id": "clip", "name": "clip.mov", "kind": "video", "sourcePath": clip, "size": 6 });
+    });
+    p.one.push_as(None, yes_to_guests);
+    p.two.pull();
+    p.two.change_extension("glow", "index.js", "// Ada's");
+
+    let settings = serde_json::from_value(json!({
+        "format": { "kind": "hevc", "tenBit": true, "container": "mp4" }, "alpha": "none", "quality": "high",
+        "size": { "width": 320, "height": 180 }, "frameRate": { "num": 30, "den": 1 },
+        "range": { "start": 0, "end": 705_600_000 }, "audio": true, "motionBlur": true,
+        "color": { "kind": "rec709Broadcast" }, "precision": "float16", "dither": true,
+        "draftFromProxies": false, "delivery": { "hideCaptions": false, "withoutDolbyVision": false },
+    }))
+    .unwrap();
+    let ask = |desk: &Desk, id: &Uuid, to: &MacAt| {
+        let to = &to.1.account.id;
+        desk.here.shared(By::Person, |shared| shared.ask_render(id, to, "main", &settings)).unwrap()
+    };
+    let id = |n: u8| Uuid::new(format!("00000000-0000-4000-8000-00000000000{n}")).unwrap();
+    // Sam doesn't have what is on Ada's screen yet.
+    assert!(matches!(ask(&p.two, &id(1), &p.sam), Asking::PushFirst));
+    p.two.push();
+    let Asking::Asked(asked) = ask(&p.two, &id(1), &p.sam) else { panic!() };
+    // The answer got lost: the same request.
+    let Asking::Asked(again) = ask(&p.two, &id(1), &p.sam) else { panic!() };
+    assert_eq!((again.id, asked.state), (asked.id, RenderState::Asked));
+
+    let (cloud, link, transfer) = (p.sam.cloud(), p.one.link(), Transfer::default());
+    let project = cloud.project(&link).unwrap();
+    let profile = p.sam.profile();
+    let renderer = Renderer { cloud: &cloud, profile: &profile, transfer: &transfer, project: &project };
+    let shown = renderer.read(&id(1)).unwrap();
+    assert!(matches!(&shown.request.extensions[..], [Running::Version { guest: Some(_), .. }]), "{shown:?}");
+    let folder = p.sam.0.path().join("render");
+    assert!(renderer.set_out(&shown.request, &folder).is_err(), "nobody said yes");
+    let accepted = renderer.accept(&p.sam.person(&cloud), &shown).unwrap();
+    let out = renderer.set_out(&accepted, &folder).unwrap();
+    assert!(out.missing.is_empty() && out.store.is_empty(), "{out:?}");
+    let split = |project: &str| {
+        let project = pm_model::json::parse_bytes(project.as_bytes()).unwrap();
+        pm_model::shared_tree::split(&project).unwrap().files
+    };
+    let drawn: Value = serde_json::from_slice(&fs::read(&out.file).unwrap()).unwrap();
+    let drawn = &drawn["proj"];
+    assert_eq!(split(&drawn.to_string()), split(&p.two.project().to_string()));
+    let from = Path::new(drawn["assets"]["clip"]["sourcePath"].as_str().unwrap());
+    assert!(from.starts_with(&folder) && fs::read_to_string(from).unwrap() == "a clip", "{from:?}");
+    // Ada's change draws it, with nothing of Sam's in reach; Sam's own stays.
+    let document = project.document_id.as_str();
+    let glow = &uses::installed(&project_roots(&folder, document))["glow"];
+    assert_eq!(fs::read_to_string(glow.directory.join("index.js")).unwrap(), "// Ada's");
+    let held = Registry::read(&folder).unwrap();
+    assert!(held.outside(document).iter().any(|x| x.id == "glow" && x.sandboxed));
+    assert_eq!(p.one.extension("glow", "index.js"), "// Sam's");
+
+    let video = folder.join("Reel.mp4");
+    fs::write(&video, "the finished video").unwrap();
+    renderer.finish(&accepted, &video).unwrap();
+    let theirs = p.ada.cloud();
+    let done = theirs.render(&link, &id(1)).unwrap().request;
+    assert_eq!(done.state, RenderState::Done);
+    let found = theirs.downloads(&link, &[done.video.unwrap().sha256]).unwrap();
+    assert!(matches!(found[..], [Download::Stored { size: 18, .. }]), "{found:?}");
+
+    // Sam asks Ada, who would rather not.
+    p.one.pull();
+    assert!(matches!(ask(&p.one, &id(2), &p.ada), Asking::Asked(_)));
+    theirs.decline_render(&link, &id(2)).unwrap();
+    assert_eq!(cloud.render(&link, &id(2)).unwrap().request.state, RenderState::Declined);
+}
+
 /// Frames in a folder, read from there: the folder stays, the frames travel.
 #[test]
 fn an_image_sequence_travels_frame_by_frame() {
@@ -786,7 +980,7 @@ fn an_image_sequence_travels_frame_by_frame() {
     let shot = Sequence { prefix, suffix, padding: 3, first: 1, last: 4, rate: [24, 1], frames: vec![] };
     let local = shot.to_local(shots.to_str().unwrap());
     // One the app retained, as its importer does, and one linked to.
-    let hash = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&local));
+    let hash = hash(&local);
     let retained = p.sam.profile().join("media/retained");
     fs::create_dir_all(&retained).unwrap();
     fs::write(retained.join(&hash), &local).unwrap();
@@ -811,13 +1005,15 @@ fn an_image_sequence_travels_frame_by_frame() {
     let folder = |desk: &Desk, id: &str| {
         let project = desk.project();
         let file = match project["assets"][id]["sourcePath"].as_str() {
-            Some(path) => path.into(),
+            Some(path) => PathBuf::from(path),
             None => {
                 let record = &project["nativeMediaVersions"]["originals"]["v1"];
                 desk.profile.join("media/retained").join(record["sha256"].as_str().unwrap())
             }
         };
-        let (folder, read) = Sequence::from_local(&fs::read(file).unwrap()).unwrap();
+        let bytes = fs::read(&file).unwrap();
+        let (folder, read) = Sequence::from_local(&bytes)
+            .unwrap_or_else(|| panic!("{id} at {file:?}: {}", String::from_utf8_lossy(&bytes)));
         assert_eq!(read, shot);
         PathBuf::from(folder)
     };
@@ -873,9 +1069,18 @@ fn only_a_person_signs() {
         answers: &answers,
         workspace: None,
     };
-    assert!(p.one.here.shared(By::Person, |shared| shared.push(push)).is_err());
+    let sent = p.one.here.shared(By::Person, |shared| shared.push(push)).unwrap();
+    assert!(matches!(&sent, Pushed::Done(sent) if sent.withheld.len() == 1), "{sent:?}");
+    assert!(p.two.state().waiting);
+    assert_eq!(p.two.state().behind.count(), 0);
+    // The next push asks again, though it has nothing else to send.
+    let Pushed::Ask(asked) = p.one.try_push(&Answers::default(), None) else {
+        panic!("not asked")
+    };
+    answers.replies.insert(asked.id, Reply::Yes);
     p.one.key.refuses.store(false, Ordering::Relaxed);
     assert!(matches!(p.one.try_push(&answers, None), Pushed::Done(_)));
+    assert!(matches!(p.one.try_push(&answers, None), Pushed::Nothing));
     p.two.pull();
     assert_eq!(p.two.extension("glow", "index.js"), "// one");
 }
@@ -1072,8 +1277,6 @@ fn a_pull_that_stops_anywhere_is_finished_at_the_next_start() {
         mac.extension("glow", &[("index.js", "// 0")]);
         mac.extension("rig", &[("index.js", "// 0")]);
     });
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
     let mut finished = false;
     for at in 1..12 {
         let text = format!("// {at}");
@@ -1104,7 +1307,6 @@ fn a_pull_that_stops_anywhere_is_finished_at_the_next_start() {
             break;
         }
     }
-    std::panic::set_hook(hook);
     assert!(finished, "a pull has fewer steps than that");
 }
 

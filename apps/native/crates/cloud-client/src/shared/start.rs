@@ -150,6 +150,7 @@ impl Shared<'_> {
     /// business but this Mac's.
     fn connect(&self, project: &Project) -> Result<()> {
         self.history.update_sidecar(|sidecar| link_to(sidecar, project))?;
+        self.mac.write().map_err(Error::Here)?;
         self.mac.save_again().map_err(Error::Here)?;
         Ok(())
     }
@@ -296,7 +297,7 @@ impl Shared<'_> {
         };
         self.start_line(loaded, &copy.key)?;
         self.fill(&copy, HELD, &self.author())?;
-        self.uses_too(&copy)
+        self.use_instead(&copy)
     }
     /// Makes an extension of another library, or this project's copy of one,
     /// an extension this project alone has.
@@ -314,7 +315,7 @@ impl Shared<'_> {
         };
         self.start_line(loaded, &copy.key)?;
         self.fill(&copy, HELD, &self.author())?;
-        self.uses_too(&copy)?;
+        self.use_instead(&copy)?;
         self.change_registry(|registry| {
             registry.end_copy(self.id(), &loaded.cloud_id);
             if before != Some(false) {
@@ -402,7 +403,7 @@ impl Shared<'_> {
         };
         self.fetch_line(link, &copy.key, newest.commit.0)?;
         self.fill(&copy, link.workspace.as_str(), &self.author())?;
-        self.uses_too(&copy)
+        self.use_instead(&copy)
     }
     fn fill(&self, copy: &Loaded, line: &str, by: &Author) -> Result<()> {
         let taken = self.take_line(copy, line, copy.tree, by, &Choices::default());
@@ -412,9 +413,11 @@ impl Shared<'_> {
             _ => Err(Error::Here("The extension’s folder has other files in it.".into())),
         }
     }
-    fn uses_too(&self, loaded: &Loaded) -> Result<()> {
+    fn use_instead(&self, loaded: &Loaded) -> Result<()> {
         self.change_registry(|registry| {
             let mut uses = registry.uses(self.id()).cloned().unwrap_or_default();
+            // In place of any other of its name: a project loads one.
+            uses.retain(|_, id| *id != loaded.id);
             uses.insert(loaded.cloud_id.clone(), loaded.id.clone());
             registry.set_uses(self.id(), uses)
         })

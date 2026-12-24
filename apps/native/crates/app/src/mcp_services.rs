@@ -3,6 +3,7 @@
 use crate::mcp::Tools;
 use crate::raster_overrides::OverrideWindows;
 use anyhow::{Context, Result as AnyResult};
+use pm_cloud_client::wire::renders::RenderFailure;
 use pm_engine_service::jobs::{ExportHandle, ExportRequest, JobSession};
 use pm_kernel::media_archive::Archive;
 use pm_kernel::{KernelHandle, Published};
@@ -1173,6 +1174,32 @@ impl EngineJobs {
             overrides.pin(&mut session, published, look && current);
         }
         ExportHandle::start_scheduled(&self.executable, session, self.activity.clone())
+    }
+
+    /// Renders composition `comp` as someone else asked for it
+    /// ([`crate::render_request`]): with everything it uses, or not at all.
+    /// Also what it most likely was, should it fail.
+    pub(crate) fn request(
+        &self,
+        published: &Arc<Published>,
+        comp: &str,
+        settings: ExportSettings,
+        destination: PathBuf,
+    ) -> std::result::Result<(ExportHandle, RenderFailure), (RenderFailure, anyhow::Error)> {
+        let resources = (self.resources(published, true, &never))
+            .map_err(|error| (RenderFailure::ExtensionFailed, error))?;
+        let likely = match resources.unavailable.is_empty() {
+            true => RenderFailure::Failed,
+            false => RenderFailure::ExtensionFailed,
+        };
+        let failed = |error: anyhow::Error| (RenderFailure::Failed, error);
+        let mut targeted = (**published).clone();
+        targeted.snapshot = pm_mcp::automation::composition_snapshot(&published.snapshot, comp)
+            .map_err(|error| failed(error.into()))?;
+        let targeted = Arc::new(targeted);
+        self.start(&targeted, settings, destination, true, false, false, false, None, None, resources)
+            .map(|handle| (handle, likely))
+            .map_err(failed)
     }
 
     #[allow(clippy::too_many_arguments)]

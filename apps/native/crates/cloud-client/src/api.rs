@@ -5,7 +5,7 @@ use crate::{
     Body, Error, Moved, Reply, Request, Result, Transport,
     http::refusal,
     person::Proof,
-    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, sync::*},
+    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, renders::*, sync::*},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -339,6 +339,55 @@ impl Cloud {
         };
         Ok(self.ask(request, watch)?.body)
     }
+    // ── Renders ─────────────────────────────────────────────────────────────
+
+    /// The newest 200 this account may see.
+    pub fn renders(&self, project: &Uuid) -> Result<Vec<RenderRequest>> {
+        self.get::<Items<_>>(&sync(project, "renders")).map(|r| r.items)
+    }
+    /// The same `id` again answers with the request that is there.
+    pub fn ask_render(&self, project: &Uuid, ask: &AskRender) -> Result<RenderRequest> {
+        self.post(&sync(project, "renders"), json!(ask))
+    }
+    pub fn render(&self, project: &Uuid, id: &Uuid) -> Result<RenderDetail> {
+        self.get(&sync(project, &format!("renders/{id}")))
+    }
+    /// `yes`: [`crate::person::Action::AcceptRender`]. `drive`: the files of
+    /// this account's own that will appear, each one of
+    /// [`RenderDetail::absent`].
+    pub fn accept_render(
+        &self,
+        project: &Uuid,
+        id: &Uuid,
+        drive: &[Sha256],
+        yes: Proof,
+    ) -> Result<RenderRequest> {
+        let path = sync(project, &format!("renders/{id}/accept"));
+        self.json("POST", &path, json!({ "drive": drive }), Some(yes))
+    }
+    pub fn decline_render(&self, project: &Uuid, id: &Uuid) -> Result<RenderRequest> {
+        self.post(&sync(project, &format!("renders/{id}/decline")), json!({}))
+    }
+    /// For whoever asked.
+    pub fn cancel_render(&self, project: &Uuid, id: &Uuid) -> Result<RenderRequest> {
+        self.post(&sync(project, &format!("renders/{id}/cancel")), json!({}))
+    }
+    /// `media`: the version's files that stood in the way.
+    pub fn fail_render(
+        &self,
+        project: &Uuid,
+        id: &Uuid,
+        reason: RenderFailure,
+        media: &[Sha256],
+    ) -> Result<RenderRequest> {
+        let body = json!({ "reason": reason, "media": media });
+        self.post(&sync(project, &format!("renders/{id}/fail")), body)
+    }
+    /// Once `video` was sent as any file of the project's is.
+    pub fn finish_render(&self, project: &Uuid, id: &Uuid, video: &Sha256) -> Result<RenderRequest> {
+        self.post(&sync(project, &format!("renders/{id}/finish")), json!({ "sha256": video }))
+    }
+
     /// Where to get each file, at most [`DOWNLOADS`].
     pub fn downloads(&self, project: &Uuid, media: &[Sha256]) -> Result<Vec<Download>> {
         #[derive(Deserialize)]

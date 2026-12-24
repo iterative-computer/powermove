@@ -36,6 +36,8 @@ pub struct Named {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Footage,
+    /// A small copy of footage.
+    Small,
     Font,
     Comment,
 }
@@ -48,10 +50,14 @@ pub fn named(files: &Files) -> Result<BTreeMap<Sha256, Named>> {
         out.entry(sha256).or_insert(Named { name, size, kind });
         Ok(())
     };
+    let mut small = shared_tree::proxies(files).map_err(here)?;
     for (id, media) in shared_tree::media(files).map_err(here)? {
         let asset = value(files, &format!("assets/{}.json", shared_tree::encode_name(&JsString::from(&id))));
         let name = asset.as_ref().and_then(|a| a.get("name")?.as_str().map(str::to_owned));
         let name = name.unwrap_or_else(|| "Untitled".into());
+        if let Some((sha256, length)) = small.remove(&id) {
+            add(&sha256, name.clone(), Some(length), Kind::Small)?;
+        }
         match media {
             Media::Bytes { sha256, length } => add(&sha256, name, Some(length), Kind::Footage)?,
             Media::Sequence(sequence) => {
@@ -76,7 +82,7 @@ pub fn named(files: &Files) -> Result<BTreeMap<Sha256, Named>> {
     Ok(out)
 }
 /// The originals the project's versions of its media name.
-fn originals(files: &Files) -> BTreeMap<String, u64> {
+pub(super) fn originals(files: &Files) -> BTreeMap<String, u64> {
     let versions = value(files, "media-versions.json");
     let records = versions.as_ref().and_then(|v| v.get("originals")?.as_object());
     (records.into_iter().flat_map(|records| records.values()))
@@ -142,7 +148,10 @@ impl<'a> Places<'a> {
             profile,
             embedded: HashMap::new(),
             in_file: BTreeMap::new(),
-            linked: history.pending_media().linked().into_iter().collect(),
+            linked: (history.small_copies().into_values().flatten())
+                .map(|copy| (copy.sha256, copy.path))
+                .chain(history.pending_media().linked())
+                .collect(),
             not_ours: history.not_ours().map_err(here)?,
         };
         if let Some(saved) = history.sidecar().map_err(here)?.file
@@ -170,7 +179,7 @@ impl<'a> Places<'a> {
         Ok(out)
     }
     /// Where `sha256` is, and its size.
-    fn find(&self, sha256: &Sha256) -> Option<(Source, u64)> {
+    pub fn find(&self, sha256: &Sha256) -> Option<(Source, u64)> {
         let hash = sha256.as_str();
         if self.not_ours.contains(hash) {
             return None;
@@ -251,6 +260,10 @@ pub(super) fn object(profile: &Path, sha256: &Sha256, extension: Option<&str>) -
     let extension = extension.filter(plain).unwrap_or("media").to_ascii_lowercase();
     profile.join("media-cache/objects").join(format!("{sha256}.{extension}"))
 }
+/// Its place, by the name the person knows it by.
+pub(super) fn footage(profile: &Path, sha256: &Sha256, name: &str) -> PathBuf {
+    object(profile, sha256, Path::new(name).extension().and_then(|e| e.to_str()))
+}
 /// Puts a downloaded file in its place, once: a clone where the disk can, so
 /// two places cost the bytes once.
 pub(super) fn put(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -315,7 +328,10 @@ pub(super) fn point(
     let versions = originals(files);
     for (hash, path) in versions.keys().filter_map(|hash| Some((hash, at(hash)?))) {
         let sha256 = Sha256::new(hash).ok_or_else(unreadable)?;
-        put(&path, &retained(profile, &sha256)).map_err(disk)?;
+        // One still on its way is put there when it comes.
+        if path.is_file() {
+            put(&path, &retained(profile, &sha256)).map_err(disk)?;
+        }
     }
     for (asset, media) in shared_tree::media(files).map_err(here)? {
         let sha256 = match media {

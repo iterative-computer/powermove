@@ -6,24 +6,31 @@ use crate::session::Controller;
 use gpui::{App, AppContext as _, Context, Global, WeakEntity};
 use pm_cloud_client::{
     Error,
-    person::Key,
+    person::{Key, Person},
     shared::{
-        Answers, Arrived, Asked, Found, Pull, Pulled, Push, Pushed, Sent, Settled, Shared, State,
+        Answers, Arrived, Asked, Found, NotHere, Pull, Pulled, Push, Pushed, Sent, Settled, Shared, State,
+        render::{Asking, Renderer},
     },
     transfer::{Progress, Transfer},
-    wire::{ExtensionCloudId, Uuid, people::Project, sync::Exposure},
+    wire::{
+        ExtensionCloudId, Uuid,
+        people::Project,
+        renders::{RenderDetail, RenderRequest, RenderState},
+        sync::Exposure,
+    },
 };
 use pm_compat_runner::shared_mac::{By, Here, OpenProject, Window};
 use pm_kernel::Snapshot;
 use pm_model::Document;
 use pm_project_history::ProjectHistory;
+use pm_protocol::priority::ExportSettings;
 use pm_text::project_fonts::FontsLock;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -65,6 +72,17 @@ pub enum Ask {
     AddToMine(ExtensionCloudId, bool, Answers),
     /// Lets guests read what a push withheld from them.
     Expose(Exposure),
+    /// Asks someone in the project to render a composition as it is here.
+    Render(Box<AskedRender>),
+}
+#[derive(Clone, Debug)]
+pub struct AskedRender {
+    /// Made once per request, and the same when it is tried again.
+    pub id: Uuid,
+    /// Their account.
+    pub to: String,
+    pub comp: String,
+    pub settings: ExportSettings,
 }
 /// What came of it.
 #[derive(Clone, Debug)]
@@ -74,6 +92,9 @@ pub enum Done {
     /// Both sides have everything.
     UpToDate,
     PullFirst,
+    /// What is on screen isn't shared yet, so nobody could render it.
+    PushFirst,
+    Asked(Box<RenderRequest>),
     Found(Vec<Found>),
     Reconnected,
     Settled,
@@ -93,6 +114,16 @@ pub struct Status {
     pub last: Option<(Ask, Result<Done, Error>)>,
     /// The last look failed in a way that passes by itself.
     pub offline: bool,
+    /// The whole files of footage that so far plays from small copies are
+    /// brought here beside everything else.
+    pub rest: Option<Transfer>,
+    /// Those of them nobody could give, as last asked.
+    pub not_here: Vec<NotHere>,
+    /// All that can be had is here, until the next push or pull.
+    rested: bool,
+    /// One thing at a time reads and writes the project's downloads.
+    downloads: Arc<Mutex<()>>,
+    followed: bool,
     looking: bool,
     looked: Option<Instant>,
 }
@@ -117,8 +148,18 @@ struct Sharing {
     receiving: BTreeMap<String, Project>,
     /// Whether the person plays or exports: transfers go slow meanwhile.
     busy: Arc<AtomicBool>,
+    /// By the request's id.
+    renders: BTreeMap<String, Render>,
 }
 impl Global for Sharing {}
+/// Someone else's render, made here.
+pub struct Render {
+    /// In thousandths. Sending the video follows, in `transfer`.
+    pub drawn: Arc<AtomicU32>,
+    pub transfer: Transfer,
+    /// How it ended.
+    pub ended: Option<Result<RenderRequest, Error>>,
+}
 
 pub fn init(cx: &mut App) {
     if cx.has_global::<Sharing>() {
@@ -129,13 +170,18 @@ pub fn init(cx: &mut App) {
         keys: BTreeMap::new(),
         receiving: BTreeMap::new(),
         busy: Arc::default(),
+        renders: BTreeMap::new(),
     });
     serve_agents(cx);
     crate::cloud::on_change(cx, |who, cx| {
         if who.is_none() {
             // Nobody signed in: nothing of the account's stays on screen.
+            for (_, render) in std::mem::take(&mut cx.global_mut::<Sharing>().renders) {
+                render.transfer.cancel();
+            }
             for (_, status) in std::mem::take(&mut cx.global_mut::<Sharing>().projects) {
-                if let Some((_, transfer)) = status.running {
+                let running = status.running.map(|(_, transfer)| transfer);
+                for transfer in running.iter().chain(&status.rest) {
                     transfer.cancel();
                 }
             }
@@ -180,14 +226,19 @@ fn new_key(_: &Path, _: &str) -> Arc<dyn Key> {
 }
 
 /// What only this window knows of its project.
-struct Editor(crate::project_extensions::Inventory);
+struct Editor {
+    extensions: crate::project_extensions::Inventory,
+    media: Arc<crate::pro_media::ProMedia>,
+    /// The session's project.
+    project: String,
+}
 impl Window for Editor {
     fn extensions(
         &self,
         project: &Snapshot,
         before: &serde_json::Value,
     ) -> Result<pm_mcp::extension_lock::ExtensionLock, String> {
-        self.0.lock(project, before).map_err(|e| e.to_string())
+        self.extensions.lock(project, before).map_err(|e| e.to_string())
     }
     fn fonts(&self, project: u64, document: &Document) -> Option<FontsLock> {
         let locked = crate::text_host::project_fonts()?.lock(project, document);
@@ -201,6 +252,19 @@ impl Window for Editor {
     fn extensions_changed(&self) {
         pm_compat_runner::host::rescan_all();
     }
+    fn small_copy(
+        &self,
+        source: &Path,
+        going: &dyn Fn(f64) -> bool,
+    ) -> Result<Option<PathBuf>, String> {
+        self.media.small_copy(source, going)
+    }
+    fn take_small(&self, copies: Vec<(String, PathBuf)>) {
+        self.media.take_small(self.project.clone(), copies);
+    }
+    fn files_arrived(&self) {
+        self.media.originals_arrived();
+    }
 }
 
 impl Controller {
@@ -210,7 +274,11 @@ impl Controller {
         let account = crate::cloud::shared_account(cx)?;
         let (session, published) = (self.session.clone()?, self.published.clone()?);
         let project = published.file_project.clone()?;
-        let inventory = crate::project_extensions::Inventory::new(self, &published.snapshot);
+        let window = Editor {
+            extensions: crate::project_extensions::Inventory::new(self, &published.snapshot),
+            media: self.pro_media.clone(),
+            project: session.project.clone(),
+        };
         Some(Here {
             cloud: crate::cloud::shared_projects(cx)?,
             key: key(&self.profile, &account.id, cx),
@@ -221,7 +289,7 @@ impl Controller {
                 profile: self.profile.clone(),
                 project,
                 keeper: crate::mcp_services::keeper()?,
-                window: Arc::new(Editor(inventory)),
+                window: Arc::new(window),
             },
             transfer: Transfer::new(cx.global::<Sharing>().busy.clone()),
         })
@@ -243,8 +311,15 @@ impl Controller {
         };
         let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
         shown.running = Some((ask.clone(), here.transfer.clone()));
+        // It goes on after this.
+        if let Some(rest) = &shown.rest {
+            rest.cancel();
+        }
+        shown.rested = false;
+        let downloads = shown.downloads.clone();
         cx.notify();
         let work = cx.background_spawn(async move {
+            let _one = downloads.lock();
             let done = here.shared(By::Person, |shared| run(shared, &ask));
             let state = here.shared(By::Person, |shared| shared.check());
             (ask, done, state)
@@ -263,12 +338,68 @@ impl Controller {
                 // Not once the window went on to another project.
                 if known.is_some() && this.sharing_name().as_deref() == Some(&*name) {
                     this.shared_done(ask, done, cx);
+                    this.bring_rest(cx);
                 }
                 cx.notify();
             });
         })
         .detach();
-        // What the window shows of it, and whether it should go slow.
+        self.follow_sharing(cx);
+        true
+    }
+    /// Brings the whole files the open project so far plays small copies of.
+    fn bring_rest(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.sharing_name() else {
+            return;
+        };
+        let now = status(&name, cx).is_some_and(|status| {
+            status.running.is_none() && status.rest.is_none() && !status.rested
+        });
+        let Some(here) = now.then(|| self.sharing(cx)).flatten() else {
+            return;
+        };
+        let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
+        shown.rest = Some(here.transfer.clone());
+        let downloads = shown.downloads.clone();
+        let work = cx.background_spawn(async move {
+            let _one = downloads.lock();
+            here.shared(By::Person, |shared| shared.fetch_rest())
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let done = work.await;
+            // An ask that cut it short may have ended before it did.
+            let again = matches!(done, Err(Error::Stopped));
+            cx.update(|cx| {
+                if let Some(status) = cx.global_mut::<Sharing>().projects.get_mut(&name) {
+                    status.rest = None;
+                    // One that failed is tried again at the next look.
+                    match done {
+                        Ok(not_here) => (status.not_here, status.rested) = (not_here, true),
+                        Err(Error::Stopped) => {}
+                        Err(error) => eprintln!("[cloud] footage isn't here yet: {error}"),
+                    }
+                }
+            });
+            let _ = this.update(cx, |this, cx| {
+                if again && this.sharing_name().as_deref() == Some(&*name) {
+                    this.bring_rest(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        self.follow_sharing(cx);
+    }
+    /// Has the window show what moves, and it go slow while the person plays
+    /// or exports.
+    fn follow_sharing(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.sharing_name() else {
+            return;
+        };
+        let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
+        if std::mem::replace(&mut shown.followed, true) {
+            return;
+        }
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -281,16 +412,20 @@ impl Controller {
                         || this.playing();
                     cx.global::<Sharing>().busy.store(busy, Ordering::Relaxed);
                     cx.notify();
-                    (this.sharing_name().and_then(|name| status(&name, cx)))
-                        .is_some_and(|status| status.running.is_some())
+                    status(&name, cx)
+                        .is_some_and(|status| status.running.is_some() || status.rest.is_some())
                 });
                 if !matches!(runs, Ok(true)) {
+                    cx.update(|cx| {
+                        if let Some(status) = cx.global_mut::<Sharing>().projects.get_mut(&name) {
+                            status.followed = false;
+                        }
+                    });
                     return;
                 }
             }
         })
         .detach();
-        true
     }
     /// Opens a shared project of the account's in this window: the file this
     /// Mac has of it, or a new one in `folder`, which then fills.
@@ -373,7 +508,12 @@ impl Controller {
                     }
                 }
             });
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |this, cx| {
+                if this.sharing_name().as_deref() == Some(&*name) {
+                    this.bring_rest(cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -426,7 +566,73 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             shared.expose(exposure)?;
             Done::Settled
         }
+        Ask::Render(asked) => {
+            match shared.ask_render(&asked.id, &asked.to, &asked.comp, &asked.settings)? {
+                Asking::Asked(request) => Done::Asked(request),
+                Asking::PushFirst => Done::PushFirst,
+            }
+        }
     })
+}
+
+/// The render asked for as `id`, once [`render`] started it.
+pub fn rendering<'a>(id: &Uuid, cx: &'a App) -> Option<&'a Render> {
+    cx.try_global::<Sharing>()?.renders.get(id.as_str())
+}
+/// Says yes to a render of `project` someone asked this account for, which
+/// the person signs, and makes it. Of one already said yes to, what a quit or
+/// a lost connection left undone.
+pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut App) {
+    let Some(cloud) = crate::cloud::shared_projects(cx) else {
+        return;
+    };
+    let Some(account) = crate::cloud::shared_account(cx) else {
+        return;
+    };
+    let id = shown.request.id.to_string();
+    if rendering(&shown.request.id, cx).is_some_and(|render| render.ended.is_none()) {
+        return;
+    }
+    let key = key(&profile, &account.id, cx);
+    let sharing = cx.global_mut::<Sharing>();
+    let (drawn, transfer) = (Arc::<AtomicU32>::default(), Transfer::new(sharing.busy.clone()));
+    let render = Render {
+        drawn: drawn.clone(),
+        transfer: transfer.clone(),
+        ended: None,
+    };
+    sharing.renders.insert(id.clone(), render);
+    let work = cx.background_spawn(async move {
+        let renderer = Renderer {
+            cloud: &cloud,
+            profile: &profile,
+            transfer: &transfer,
+            project: &project,
+        };
+        let person = Person {
+            cloud: &cloud,
+            account: &account.id,
+            key: &*key,
+        };
+        let accepted = match shown.request.state {
+            RenderState::Accepted => shown.request,
+            _ => renderer.accept(&person, &shown)?,
+        };
+        crate::render_request::deliver(&renderer, &accepted, &|share| {
+            drawn.store((share * 1000.) as u32, Ordering::Relaxed);
+            !transfer.cancelled()
+        })
+    });
+    cx.spawn(async move |cx| {
+        let ended = work.await;
+        cx.update(|cx| {
+            if let Some(render) = cx.global_mut::<Sharing>().renders.get_mut(&id) {
+                render.ended = Some(ended);
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 /// The same for agents (`pm_mcp::sharing`), called on their workers.

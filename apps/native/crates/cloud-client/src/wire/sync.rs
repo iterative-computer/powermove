@@ -395,6 +395,17 @@ pub enum SyncRefusal {
     ProxiesOnly { files: Vec<RefusedFile> },
     /// A push that would go through once a person lets the team read these.
     PersonRequired { extensions: Vec<NewToTeam> },
+    /// A render that can't be asked for. `version`: they can't read the
+    /// project's version itself.
+    RenderRefused { version: bool, extensions: Vec<Trouble> },
+}
+/// An extension that stands in the way of a render: not known here, blocked,
+/// or not the other person's to read.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Trouble {
+    /// An [`ExtensionCloudId`], or `store:<repo>`.
+    pub id: String,
+    pub why: String,
 }
 /// An extension a push is the first to bring to a team, written `<id> <at>`.
 #[derive(Clone, Debug, PartialEq, Eq)]

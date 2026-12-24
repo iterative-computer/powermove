@@ -262,7 +262,12 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         // Before this history was kept, or a save this thread never got to.
         Seen::Opened { .. } => (Author::person(None), SAVED),
     };
-    let made = history.commit(files, &author, message, Some(file))?;
+    let made = match history.make(head, files, &author, message, Some(file), look == Look::Again) {
+        // A pull or a push made one since `head` was read: what that one says
+        // and the file can't is kept, by reading both again.
+        Err(Error::Moved) => return record(profile, seen, look),
+        made => made?,
+    };
     if head.is_none() && seen.copy_of.is_some() {
         history.update_sidecar(|s| s.copy_of.clone_from(&seen.copy_of))?;
     }
@@ -337,6 +342,7 @@ fn read(
         };
         keep_sequences(history, project, &seen.version.path, embedded, &mut facts);
         own(history, &facts)?;
+        crate::small::name(history, project, &mut facts);
     }
     let mut split = shared_tree::split_with(project, &facts).map_err(storage)?;
     if let Some(head) = head

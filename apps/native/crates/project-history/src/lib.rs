@@ -8,6 +8,7 @@
 //! sidecar.json     what belongs to this Mac: the file the newest version was
 //!                  read from, its workspace and cloud project
 //! local.json       values that never leave this Mac, such as paths
+//! small.json       the small copies of its footage made here for the others
 //! pending-media/   verified copies of originals no push has confirmed yet
 //! pull.json, pull/ a pull being finished ([`pull`])
 //! ```
@@ -39,6 +40,7 @@ mod media;
 pub mod pull;
 mod restore;
 mod share;
+mod small;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +49,7 @@ pub use keeper::Keeper;
 pub use media::{PendingMedia, Pinned};
 pub use restore::{Inexact, Restore};
 pub use share::Unsent;
+pub use small::{SmallCopy, known_as};
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";
@@ -260,18 +263,33 @@ impl ProjectHistory {
         Ok(true)
     }
 
-    /// Makes `files` the newest version, read from `file`. Files the newest
-    /// version already holds make none; the file is noted all the same.
+    /// Makes `files`, which came from version `on`, the newest version. The
+    /// files `on` already holds make none. [`Error::Moved`] when another
+    /// became the newest meanwhile: what it says would be lost.
     ///
-    /// The version is on the disk before anything names it, and the file is
-    /// noted last: a crash in between leaves a file that doesn't match, whose
-    /// next commit finds its version already made.
+    /// The version is on the disk before anything names it.
     pub fn commit(
         &self,
+        on: Option<ObjectId>,
+        files: Files,
+        author: &Author,
+        message: &str,
+    ) -> Result<Committed> {
+        self.make(on, files, author, message, None, false)
+    }
+    /// [`ProjectHistory::commit`] of what was read from `file`, which is noted
+    /// last, whether or not it made a version: a crash in between leaves a
+    /// file that doesn't match, whose next commit finds its version already
+    /// made. `instead`: the files say more of what `on` holds, so they take
+    /// its place while only this Mac has it.
+    pub(crate) fn make(
+        &self,
+        on: Option<ObjectId>,
         files: Files,
         author: &Author,
         message: &str,
         file: Option<SavedFile>,
+        instead: bool,
     ) -> Result<Committed> {
         let _held = self.lock()?;
         if self.pull_waiting() {
@@ -279,11 +297,24 @@ impl ProjectHistory {
         }
         let repo = Repo::open_or_create(&self.dir.join("history"))?;
         let head = repo.named(MAIN)?;
+        if head != on {
+            return Err(Error::Moved);
+        }
         let tree = repo.store(&plain(files))?;
         let done = match head {
             Some(head) if repo.version(head)?.tree == tree => Committed::Already(head),
             _ => {
-                let commit = repo.commit(tree, head.as_slice(), author, message)?;
+                let old = match head {
+                    Some(head) if instead && self.replaceable(&repo, head)? => Some(head),
+                    _ => None,
+                };
+                let commit = match old {
+                    Some(old) => {
+                        let said = repo.version(old)?.message;
+                        repo.commit(tree, &repo.parents(old)?, author, &said)?
+                    }
+                    None => repo.commit(tree, head.as_slice(), author, message)?,
+                };
                 repo.flush(tree, head, commit)?;
                 fault(Fault::BeforeNamed);
                 repo.point(MAIN, commit, head)?;
@@ -299,6 +330,17 @@ impl ProjectHistory {
             }
         }
         Ok(done)
+    }
+    /// Whether nothing but `main` names `head`, a plain version of this Mac's.
+    fn replaceable(&self, repo: &Repo, head: ObjectId) -> Result<bool> {
+        let sent = match repo.named(CLOUD)? {
+            Some(cloud) => repo.contains(cloud, head)?,
+            None => false,
+        };
+        Ok(!sent
+            && repo.parents(head)?.len() < 2
+            && repo.named(BEFORE_SHARE)? != Some(head)
+            && repo.named(&share::squashed(head))?.is_none())
     }
     /// Stores the merge of two versions kept here, `parents` being this
     /// Mac's and the cloud's, or only the cloud's when its history was started

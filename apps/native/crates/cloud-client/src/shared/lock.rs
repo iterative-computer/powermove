@@ -34,6 +34,7 @@ pub struct FromStore {
     pub id: String,
     pub version: Option<String>,
     pub publisher: Option<String>,
+    pub release: Option<String>,
     /// It was edited on the Mac that saved this: this one gets the Store's.
     pub edited: bool,
 }
@@ -85,6 +86,7 @@ impl Lock {
                     id: text(&said["id"])?,
                     version: text(&said["version"]),
                     publisher: text(&said["publisher"]),
+                    release: text(&said["release"]),
                     edited: said["edited"] == true,
                 })
             })

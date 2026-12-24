@@ -39,6 +39,8 @@ const STRETCH: u64 = 8 << 20;
 pub enum Phase {
     #[default]
     Preparing,
+    /// Making small copies of footage.
+    Copying,
     Sending,
     Fetching,
     Finishing,
@@ -112,6 +114,9 @@ impl Transfer {
     pub fn cancel(&self) {
         self.change(|s| s.cancelled = true);
     }
+    pub fn cancelled(&self) -> bool {
+        self.state().cancelled
+    }
     pub(crate) fn phase(&self, phase: Phase) {
         self.change(|s| s.progress.phase = phase);
     }
@@ -178,10 +183,10 @@ impl Transfer {
             }
         }
     }
-    fn show(&self, files: Vec<FileProgress>) {
+    pub(crate) fn show(&self, files: Vec<FileProgress>) {
         self.change(|s| s.progress.files = files);
     }
-    fn set_done(&self, file: usize, done: u64) {
+    pub(crate) fn set_done(&self, file: usize, done: u64) {
         self.change(|s| s.progress.files[file].done = done);
     }
     /// [`Transfer::ask`] for bytes of `file`, counted as they move.

@@ -63,6 +63,10 @@ pub enum Question {
     /// Files only older versions use, which would be sent with them:
     /// [`Reply::Yes`] or [`Reply::LatestOnly`].
     OldFiles(Vec<OldFile>),
+    /// The workspace takes only small copies, and there is none of these:
+    /// they stay on this Mac, and the others see them missing.
+    /// [`Reply::Yes`].
+    NoSmallCopy(Vec<OldFile>),
     /// Data this version of the app doesn't know and won't send: the others
     /// won't have it. [`Reply::Yes`].
     StaysHere(Vec<String>),
@@ -152,6 +156,7 @@ impl Question {
         match self {
             Self::Secrets(found) => json!({ "kind": "secrets", "found": found }),
             Self::OldFiles(files) => json!({ "kind": "oldFiles", "files": files }),
+            Self::NoSmallCopy(files) => json!({ "kind": "noSmallCopy", "files": files }),
             Self::StaysHere(fields) => json!({ "kind": "staysHere", "fields": fields }),
             Self::Joins {
                 workspace,
