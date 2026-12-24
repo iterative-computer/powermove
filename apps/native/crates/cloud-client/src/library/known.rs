@@ -4,7 +4,7 @@
 use crate::{
     Error, Result,
     person::{Key, NoKey, base64url},
-    wire::{ExtensionCloudId, Sha1, Uuid, library::StoreItem},
+    wire::{ExtensionCloudId, ExtensionId, Sha1, Uuid, library::StoreItem},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -14,7 +14,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// One account's Library as this Mac last left it. Written after the thing it
@@ -35,8 +35,39 @@ pub(super) struct Known {
     pub accepted: BTreeSet<Uuid>,
     /// The Store extensions installed here when the list was last the same.
     pub store: Vec<StoreItem>,
+    /// What a sync removed here, until it is back or forgotten.
+    pub removed: BTreeMap<ExtensionId, Removed>,
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// When a removal on another Mac reached this one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Removed {
+    /// What it is called.
+    pub name: String,
+    /// In milliseconds.
+    pub at: i64,
+    /// Installed from the Store, which has it still.
+    pub store: bool,
+}
+/// How long a removal is told of.
+const TOLD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+impl Known {
+    /// Notes that a sync removed `id` here, called `name`.
+    pub fn gone(&mut self, id: &ExtensionId, name: String, store: bool) {
+        self.removed.insert(id.clone(), Removed { name, at: now().as_millis() as i64, store });
+    }
+    /// Forgets the removals of what is here again, and old ones. Whether
+    /// there were any.
+    pub fn forget(&mut self, here: impl Fn(&ExtensionId) -> bool) -> bool {
+        let (count, since) = (self.removed.len(), now().saturating_sub(TOLD).as_millis() as i64);
+        self.removed.retain(|id, gone| gone.at >= since && !here(id));
+        self.removed.len() != count
+    }
+}
+pub(super) fn now() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
 /// This Mac, for one account's Library.
@@ -88,7 +119,7 @@ impl ThisMac {
     /// joined.
     pub(crate) fn signs(&self, method: &str, path: &str, body: &[u8]) -> Option<(&'static str, String)> {
         let mac = self.known().ok()?.mac?;
-        let time = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
+        let time = now().as_millis();
         let body: String = Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
         let message = ["powermove-mac", "1", mac.as_str(), &self.account, &time.to_string(), method, path, &body].join("\n");
         let signature = self.key.sign(message.as_bytes(), "").ok()?;

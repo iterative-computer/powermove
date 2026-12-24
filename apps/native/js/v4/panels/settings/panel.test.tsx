@@ -638,7 +638,8 @@ test("an extension of a shared project says whose it is and what can be done the
     action: "workspaces.add-to-mine",
     actionLabel: "Add to My Library…",
   } as unknown as Row;
-  const f = fixture({ extensions: [{ ...extension(), source: "From Studio", project: [row] }] });
+  const own = { ...row, id: "workspaces.library.kept.fixture-0", group: "Library", label: "Kept Together with Studio’s", actionLabel: "Keep Separate…" };
+  const f = fixture({ extensions: [{ ...extension(), source: "From Studio", project: [own, row] }] });
   f.model.show("extensions");
   f.model.viewExtension("fixture-0");
   await Promise.resolve();
@@ -646,6 +647,9 @@ test("an extension of a shared project says whose it is and what can be done the
   const { root } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
   find(root, "In This Project");
+  // Its own card for what the person's Library says of it.
+  find(root, "Library");
+  find(root, "Keep Separate…");
   await event(root, find(root, "Add to My Library…").id, "click");
   await Promise.resolve();
   expect(f.actions).toEqual([{ type: "row", id: row.id, action: "workspaces.add-to-mine" }]);

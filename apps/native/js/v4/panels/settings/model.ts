@@ -95,7 +95,8 @@ export interface Extension {
   binding?: string;
   /** Its versions, newest first, once its page has asked for them. */
   history?: readonly ExtensionVersion[];
-  /** What the open shared project has to say about it, and to do. */
+  /** What the open shared project and the person's Library on their other
+   * Macs have to say about it, and to do. */
   project?: readonly Row[];
 }
 /** One version in an extension's History. */

@@ -1,7 +1,7 @@
 //! One round of a sync. Each extension goes by itself: one that waits for an
 //! answer, or that the cloud won't take, keeps no other back.
 use super::{
-    Answers, Kept, Question, Step, Stop, Synced, Syncing, known::Known, own_folders,
+    Answers, Kept, Question, Step, Stop, Synced, Syncing, known::{Known, now}, own_folders,
     store::plan,
 };
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
         library::{Library, LibraryLine, LibraryPush, Mover, RemovedLine, StoreItem, StoreMove},
-        sync::{LineMove, SyncRefusal},
+        sync::{ExtensionTree, LineMove, SyncRefusal},
     },
 };
 use pm_ext_history::{
@@ -23,9 +23,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
+/// The name in the manifest of the extension `id` in `folder`, else its id.
+fn called(folder: &Path, id: &ExtensionId) -> String {
+    let manifest = fs::read(folder.join("manifest.json")).ok();
+    let manifest: Option<serde_json::Value> = manifest.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let name = manifest.as_ref().and_then(|manifest| manifest["name"].as_str()).map_or("", str::trim);
+    if name.is_empty() { id.to_string() } else { name.to_owned() }
+}
 /// An extension of the Library with files of its own on this Mac.
 struct Mine {
     id: ExtensionCloudId,
@@ -252,9 +259,11 @@ impl Syncing<'_> {
                     out.later = true;
                     return Ok(Came::Waits);
                 }
+                let name = called(&here.folder, &here.name);
                 self.folders.remove(here.name.as_str()).map_err(Error::Here)?;
                 self.folders.changed();
                 out.removed.insert(line.extension_id.clone());
+                known.gone(&line.extension_id, name, false);
                 known.present.remove(&line.id);
                 self.mac.keep(known)?;
                 return Ok(Came::Here);
@@ -316,7 +325,7 @@ impl Syncing<'_> {
         }
         if known.present.contains(&line.id) && self.had(&key, line.commit.0)? {
             let deleted = self.history().head(&key)?.is_some_and(|head| head.tree == no_files());
-            let now = seconds();
+            let now = now().as_secs();
             let since = *known.missing.entry(line.id.clone()).or_insert(now);
             // Someone may be putting other files in its place.
             if deleted || now.saturating_sub(since) >= self.still.as_secs() {
@@ -389,7 +398,7 @@ impl Syncing<'_> {
         for here in mine {
             let library = out.library.clone().ok_or(Error::Unexpected)?;
             let line = library.extensions.iter().find(|line| line.id == here.id);
-            let sending = match self.outgoing(here, line, workspace, out) {
+            let (sending, tree) = match self.outgoing(here, line, workspace, out) {
                 Ok(Some(sending)) => sending,
                 Ok(None) => continue,
                 Err(Error::Here(why)) if why == LINE_SAVED => {
@@ -436,7 +445,7 @@ impl Syncing<'_> {
                 {
                     let why = match refusal.sync.as_deref() {
                         Some(SyncRefusal::GuestChange { .. }) => Kept::GuestChange,
-                        Some(SyncRefusal::BadExtension { .. }) => Kept::Blocked,
+                        Some(SyncRefusal::BadExtension { .. }) => Kept::Blocked(ExtensionTree::new(&here.id, tree)),
                         _ => Kept::Because(Error::Refused(refusal).to_string()),
                     };
                     out.kept.insert(here.name.clone(), why);
@@ -454,14 +463,14 @@ impl Syncing<'_> {
         Ok(())
     }
     /// The move that gives the line this folder's files, if it needs one and
-    /// they may leave.
+    /// they may leave, and its files' tree.
     fn outgoing(
         &self,
         here: &Mine,
         line: Option<&LibraryLine>,
         workspace: &str,
         out: &mut Synced,
-    ) -> Result<Option<LineMove>> {
+    ) -> Result<Option<(LineMove, Sha1)>> {
         let history = self.history();
         let files = read_folder(&here.folder)?;
         let tree = tree_of(&files)?;
@@ -473,7 +482,7 @@ impl Syncing<'_> {
             return Ok(None);
         }
         if registry::Registry::read(self.profile)?.is_blocked(&here.folder) {
-            out.kept.insert(here.name.clone(), Kept::Blocked);
+            out.kept.insert(here.name.clone(), Kept::Blocked(ExtensionTree::new(&here.id, Sha1(tree))));
             return Ok(None);
         }
         let secrets = in_extension(&here.name, &files, true);
@@ -497,12 +506,13 @@ impl Syncing<'_> {
                 *made.last().ok_or(Error::Unexpected)?
             }
         };
-        Ok(Some(LineMove {
+        let sending = LineMove {
             id: here.id.clone(),
             extension_id: here.name.clone(),
             from,
             to: Sha1(to),
-        }))
+        };
+        Ok(Some((sending, Sha1(tree))))
     }
     /// Uploads what a move needs.
     fn start(&self, here: &Mine, line: Option<&LibraryLine>, sending: &LineMove) -> Result<()> {
@@ -537,6 +547,7 @@ impl Syncing<'_> {
             .collect();
         let plan = plan(&known.store, &here.values().cloned().collect::<Vec<_>>(), &theirs);
         let mut now = here.clone();
+        let folders = own_folders(self.profile);
         for (name, item) in &here {
             if !plan.remove.contains(&item.repo_id) {
                 continue;
@@ -545,9 +556,11 @@ impl Syncing<'_> {
                 out.later = true;
                 return Ok(());
             }
+            let title = folders.get(name.as_str()).map_or_else(|| name.to_string(), |folder| called(folder, name));
             self.folders.remove(name.as_str()).map_err(Error::Here)?;
             self.folders.changed();
             out.removed.insert(name.clone());
+            known.gone(name, title, true);
             now.remove(name);
         }
         if let Some(mut items) = plan.list {
@@ -599,7 +612,4 @@ fn still<'f>(folder: &Path, files: impl Iterator<Item = &'f String>, long: Durat
         // A time to come is a clock that was set back.
         written.is_ok_and(|at| at.elapsed().map_or(true, |past| past >= long))
     })
-}
-fn seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
 }

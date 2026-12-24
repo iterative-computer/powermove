@@ -1049,7 +1049,7 @@ impl StoreWindow {
         });
         cx.notify();
     }
-    fn open_owner(&mut self, coordinate: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_owner(&mut self, coordinate: &str, cx: &mut Context<Self>) {
         if let Some(listing) = self
             .known_listings()
             .into_iter()
