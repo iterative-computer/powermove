@@ -180,6 +180,9 @@ fn catmull_rom(t: f32) -> vec4f {
   );
 }
 
+// Turned by this much, in radians, a surface keeps half its history.
+const TURN = 0.006;
+
 @compute @workgroup_size(8, 8)
 fn reproject(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= T.dims.x || g.y >= T.dims.y) { return; }
@@ -231,6 +234,12 @@ fn reproject(@builtin(global_invocation_id) g: vec3u) {
   }
   let v = point - T.prev_pos.xyz;
   let z = dot(v, T.prev_fwd.xyz);
+  // What a surface reflects or lets through slides over it as it is seen from
+  // another side, and history would trail behind. The further it has turned
+  // since the last frame, the less of that frame still holds.
+  let seen_from = select(normalize(v), T.prev_fwd.xyz, ortho);
+  let turned = length(direction - seen_from) + length(normal - normal_before);
+  most = min(most, (T.k.y - 1.0) / (1.0 + turned / TURN));
   if (z <= 1e-4) {
     store(i, cur, 0.0, normal, distance);
     return;

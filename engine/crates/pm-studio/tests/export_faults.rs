@@ -316,3 +316,46 @@ fn colour_splitting_droplets() {
     // further through clear glass, so drops are a little darker in a still.
     check("droplets", scene, Faults { drift: 0.3, tile: 2., route: 9., strays: 700, flicker: 1. });
 }
+
+#[test]
+fn stored_floor_light_is_the_same_light() {
+    let red = || (sheet(v3(-4., 0., -2.), v3(4., 2.6, -2.)), Material::dielectric(v3(0.6, 0.03, 0.05), 0.4));
+    let matte = studio(vec![(ball(-1.6, 0., 1.5), Material { sheen: 0.5, ..Material::dielectric(Vec3::splat(0.5), 0.6) }), red()]);
+    // The floor must neither lose nor count twice the light that these gather.
+    let shiny = studio(vec![(ball(-1.6, 0., 1.5), chrome()), (ball(1.7, 0.6, 1.1), glass()), red()]);
+    let split = studio(vec![(ball(-1.2, 0., 1.6), Material { dispersion: 1., ..glass() }), (ball(2., 0., 1.2), chrome())]);
+    for (name, scene) in [("matte", matte), ("shiny", shiny), ("splitting", split)] {
+        let Some(mut r) = renderer() else { return };
+        r.set_precomputed_caustics(true);
+        r.set_scene(&scene, &scene.prepare());
+        r.store_floor_light = false;
+        let traced = render(&mut r, MANY, 9);
+        let loose = [1, 2].map(|seed| render(&mut r, 1, seed));
+        r.store_floor_light = true;
+        let stored = render(&mut r, MANY, 9);
+        let held = [1, 2].map(|seed| render(&mut r, 1, seed));
+        keep(&format!("floor {name} traced"), &traced);
+        keep(&format!("floor {name} stored"), &stored);
+        keep(&format!("floor {name} one"), &held[0]);
+        keep(&format!("floor {name} loose"), &loose[0]);
+        assert!(stored != traced, "{name}: the floor's light was not stored");
+        let drift = stored.iter().zip(&traced).map(|(a, b)| mean(*a) - mean(*b)).sum::<f32>() / (W * H) as f32;
+        let tile = worst_tile(&stored, &traced);
+        let strays = |shots: &[Picture; 2]| {
+            (1..H - 1).flat_map(|y| (1..W - 1).map(move |x| (x, y)))
+                .filter(|&(x, y)| stands_out(&traced, x, y) < 8.)
+                .map(|(x, y)| shots.iter().filter(|s| stands_out(s, x, y) > 24.).count()).sum::<usize>()
+        };
+        let (few, many) = (strays(&held), strays(&loose));
+        // The strip in front of the objects is all floor.
+        let wander = |[a, b]: &[Picture; 2]| (W * 210..W * H).map(|i| (mean(a[i]) - mean(b[i])).abs()).sum::<f32>() / (W * (H - 210)) as f32;
+        let (held, loose) = (wander(&held), wander(&loose));
+        println!("stored floor, {name}: drift {drift:+.2}  tile {tile:+.2}  strays {few}, traced {many}  wanders {held:.2}, traced {loose:.2}");
+        assert!(drift.abs() < 0.3, "{name}: the stored floor is off by {drift:.2} levels");
+        assert!(tile.abs() < 2.5, "{name}: part of the stored floor is off by {tile:.2} levels");
+        // The lamp's small red glint inside splitting glass is speckled where it
+        // was smeared, and no further from the truth: about 30 of these.
+        assert!(few <= many + 40, "{name}: {few} stray pixels, {many} when traced");
+        assert!(held < 0.7 * loose, "{name}: a still floor wanders by {held:.2} levels, {loose:.2} when traced");
+    }
+}
