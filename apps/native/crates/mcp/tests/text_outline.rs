@@ -36,7 +36,12 @@ fn text_outlines_are_written_through_scripts() {
     assert_eq!(out["ok"], true, "{out}");
     let doc = host.lock().unwrap().read_document(&id).unwrap();
     let content = |name: &str| {
-        let layer = &doc["layers"][out["value"][name].as_str().unwrap()];
+        let layer = doc["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == out["value"][name])
+            .unwrap();
         assert_eq!(layer["type"], "text", "{name}: {layer}");
         layer["d"].clone()
     };
@@ -51,7 +56,7 @@ fn text_outlines_are_written_through_scripts() {
     assert_eq!(of("later").0, json!(4));
     assert_eq!(value(content("later")["color"].clone()), json!("#FFFFFF00"));
     let keyed = content("keyed")["stroke"].clone();
-    assert_eq!(keyed["k"].as_array().map(Vec::len), Some(2), "{keyed}");
+    assert_eq!(keyed["kf"].as_array().map(Vec::len), Some(2), "{keyed}");
     let plain = content("plain");
     assert!(
         plain.get("stroke").is_none() && plain.get("strokeColor").is_none(),

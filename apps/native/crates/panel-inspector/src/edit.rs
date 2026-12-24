@@ -244,18 +244,9 @@ impl Inspector {
     ) -> Result<Value, InspectorError> {
         match binding {
             Binding::Property(id) => self.evaluate(id, time),
-            Binding::Content { layer, field } => {
+            Binding::Content { .. } => {
                 match self.evaluate(&self.bound_property(binding).expect("content"), time) {
-                    // Text saved without an outline still offers one.
-                    Err(InspectorError::MissingProperty(_)) => Ok(["stroke", "strokeColor"]
-                        .contains(&field.as_str())
-                        .then(|| pm_kernel::commands::layers::content_default(field))
-                        .flatten()
-                        .filter(|_| {
-                            self.layer_node(layer)
-                                .is_ok_and(|l| crate::view::node_text(l, "type") == "text")
-                        })
-                        .unwrap_or(Value::Null)),
+                    Err(InspectorError::MissingProperty(_)) => Ok(Value::Null),
                     result => result,
                 }
             }
