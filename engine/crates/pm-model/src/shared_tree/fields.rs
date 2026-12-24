@@ -513,6 +513,8 @@ static CONTENT: Record = Record {
         ("importNotes", Open),
         // Footage and sound.
         ("asset", Share),
+        // What older projects call it.
+        ("assetId", Share),
         ("fit", Share),
         ("trim", Prop),
         ("speed", Prop),

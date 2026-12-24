@@ -2,7 +2,7 @@
 //! render a version of it.
 use super::{
     ExtensionCloudId, ExtensionId, Sha1, Sha256, Time, Uuid,
-    sync::{Stamp, Who},
+    sync::{Guests, Stamp, Who},
 };
 use pm_protocol::priority::{DeliveryOptions, ExportSettings};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,10 +17,9 @@ pub enum Running {
         id: ExtensionCloudId,
         extension_id: ExtensionId,
         tree: Sha1,
-        /// It carries this guest's change, which no member had accepted, or
-        /// has not now: it runs in the sandbox.
+        /// As in [`super::sync::HeldExtension`].
         #[serde(default, skip_serializing)]
-        guest: Option<Stamp>,
+        guests: Guests,
         #[serde(default, skip_serializing)]
         blocked: bool,
     },

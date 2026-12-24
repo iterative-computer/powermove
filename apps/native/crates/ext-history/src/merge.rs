@@ -392,7 +392,7 @@ fn lines(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
 
 /// Where `b` differs from `a`, as (lines of `a`, lines of `b`) pairs in order,
 /// by Myers' shortest edit script. `None` past [`MAX_EDITS`].
-fn hunks(a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<(Range<usize>, Range<usize>)>> {
+pub(crate) fn hunks(a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<(Range<usize>, Range<usize>)>> {
     let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let suf = a[pre..]
         .iter()

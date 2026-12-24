@@ -34,7 +34,8 @@ fn stock_toolbar() -> Vec<Value> {
     [("title","builtin:title","Home and projects"), ("gap-before-tools","flexibleSpace",""),
      ("tools","builtin:tools","Tools"), ("add","builtin:add","Add"),
      ("gap-after-tools","flexibleSpace",""), ("tasks","builtin:tasks","Tasks"),
-     ("task-spacing","space",""), ("sync","builtin:sync","Shared Project"), ("agent","builtin:agent","Agent"),
+     ("task-spacing","space",""), ("sync","builtin:sync","Shared Project"),
+     ("sync-spacing","space",""), ("agent","builtin:agent","Agent"),
      ("export","builtin:export","Export"), ("panel-spacing","space",""),
      ("panelLibrary","builtin:panelLibrary","Panel Library"), ("settings","builtin:settings","Settings")]
         .into_iter().map(|(id,kind,label)| json!({"id":id,"kind":kind,"label":label})).collect()

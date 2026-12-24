@@ -8,7 +8,7 @@
 use crate::wire::{
     ExtensionCloudId, ExtensionId, Sha1, Sha256,
     library::LibraryReaders,
-    sync::{Exposure, Reader, Stamp},
+    sync::{Exposure, Guests, Reader},
 };
 use pm_ext_history::Clash;
 use pm_kernel::project_merge::Conflict;
@@ -97,7 +97,7 @@ pub enum Question {
     /// Settled apart from the push (`Shared::add_guest_change`).
     GuestChange {
         extension: Extension,
-        by: Option<Stamp>,
+        by: Guests,
         guests: Vec<Reader>,
     },
     /// Both sides changed the same thing. [`Answers::project`],
@@ -197,7 +197,7 @@ impl Question {
             } => json!({
                 "kind": "guestChange",
                 "extension": extension,
-                "by": by.as_ref().and_then(|by| by.user.as_ref()).map(|who| &who.name),
+                "by": by.named().iter().map(|by| by.user.as_ref().map(|who| &who.name)).collect::<Vec<_>>(),
                 "guests": people(guests),
             }),
             Self::Conflicts(conflicts) => conflicts.show(),
