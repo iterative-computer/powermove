@@ -36,6 +36,8 @@ export const PersonAction = z.enum([
   /** { workspaceId, extensions }: each extension that joins a team's library as "<id> <its line's newest commit>" */
   'share_extension',
   'raise_storage_limit',
+  /** { workspaceId, plan, cents }: moving up to a plan now, for exactly this much, tax included */
+  'change_plan',
   /** { projectId, from, to, extensions }: the project's newest commit and its new first one, each extension as
       "<id> <its line's newest commit> <its new first commit>" */
   'start_history_again',

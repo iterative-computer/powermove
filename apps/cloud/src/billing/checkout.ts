@@ -20,7 +20,7 @@ export async function existingCustomer(db: Db, workspaceId: string): Promise<str
 }
 
 /** The plan's price: the exact configured price id, never a lookup. */
-function priceFor(env: CloudflareBindings, plan: Plan): string {
+export function priceFor(env: CloudflareBindings, plan: Plan): string {
   const configured = env[plan.envPrice];
   if (!configured) throw new V2Error(503, 'billing_unavailable');
   return configured;

@@ -169,7 +169,8 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
     case 'invoice.voided':
     case 'invoice.marked_uncollectible': {
       const invoice = event.data.object;
-      if (!invoice.id) return null;
+      // A move to another plan that was never paid: nothing had changed, and the plan it was on is still paid.
+      if (!invoice.id || invoice.billing_reason === 'subscription_update' && !(invoice.amount_paid > 0)) return null;
       return async (tx) => reverse(tx, env, invoice, event, pending);
     }
     case 'charge.refunded':
@@ -352,7 +353,9 @@ async function upsertSubscription(tx: Db, env: CloudflareBindings, sub: Stripe.S
   }
   await tx.insert(subscriptions).values(values).onConflictDoUpdate({
     target: subscriptions.id,
-    set: { ...values, id: undefined, workspaceId: undefined, userId: undefined, createdAt: undefined },
+    // What it moves down to is known only here, and ends with the period. Nothing else clears it: an event made just
+    // before the move can come after it.
+    set: { ...values, id: undefined, workspaceId: undefined, userId: undefined, createdAt: undefined, nextPlan: sql`case when ${subscriptions.currentPeriodStart} = excluded.current_period_start then ${subscriptions.nextPlan} end` },
     // Newer wins; on the same Stripe second a paid state is never overwritten by a failed one.
     setWhere: sql`${subscriptions.stripeUpdatedAt} < excluded.stripe_updated_at or (${subscriptions.stripeUpdatedAt} = excluded.stripe_updated_at and not (${subscriptions.status} in ('active', 'trialing') and excluded.status in ('past_due', 'unpaid')))`,
   });

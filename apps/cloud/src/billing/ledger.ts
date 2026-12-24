@@ -80,6 +80,8 @@ export interface BillingState {
   plan: { id: string; name: string; priceCents: number; interval: 'month' } | null;
   status: Status | null;
   cancelAtPeriodEnd: boolean;
+  /** The plan it moves down to when its period ends. */
+  nextPlan: string | null;
   credits: Credits;
   period: { start: string; end: string } | null;
   daily: Array<{ date: string; credits: number }>;
@@ -103,7 +105,7 @@ export async function billingState(db: Db, workspaceId: string, unit: number | n
   const extraLeft = unit === null ? 0 : Math.max(0, Math.floor((await extraBalance(db, workspaceId, unit)).remainingNano / unit));
   const paused = await extraPaused(db, workspaceId);
   if (!sub || !status || status === 'canceled' || !isPlanId(sub.plan)) {
-    return { plan: null, status: status === 'canceled' ? 'canceled' : null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [], plans, extra: { remaining: extraLeft, usable: false, paused }, usage: { inference: 0, transcription: 0 } };
+    return { plan: null, status: status === 'canceled' ? 'canceled' : null, cancelAtPeriodEnd: false, nextPlan: null, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [], plans, extra: { remaining: extraLeft, usable: false, paused }, usage: { inference: 0, transcription: 0 } };
   }
   const plan = planById(sub.plan);
   const period = { start: sub.currentPeriodStart, end: sub.currentPeriodEnd };
@@ -135,6 +137,7 @@ export async function billingState(db: Db, workspaceId: string, unit: number | n
     plan: { id: plan.id, name: plan.name, priceCents: plan.priceCents, interval: 'month' },
     status,
     cancelAtPeriodEnd: sub.cancelAtPeriodEnd,
+    nextPlan: sub.cancelAtPeriodEnd ? null : sub.nextPlan,
     credits,
     period: { start: period.start.toISOString(), end: period.end.toISOString() },
     daily,
