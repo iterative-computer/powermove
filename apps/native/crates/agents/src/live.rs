@@ -40,6 +40,14 @@ pub fn written(run: &str, call: &str, json: Option<&str>) {
     }
 }
 
+/// The label of a script whose arguments so far are `json`, once it is
+/// written, when it comes first.
+pub fn label(json: &str) -> Option<String> {
+    let rest = json.trim_start().strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix("\"label\"")?.trim_start().strip_prefix(':')?;
+    serde_json::Deserializer::from_str(rest).into_iter::<String>().next()?.ok()
+}
+
 /// Reads the script call out of a model response's event stream. Only a
 /// response's first tool call counts: the ones after it run after it.
 #[derive(Default)]
@@ -112,6 +120,13 @@ mod tests {
         }
         stream.broken(&written);
         heard.into_inner()
+    }
+
+    #[test]
+    fn a_label_is_read_once_it_is_whole() {
+        assert_eq!(label(r#"{"label": "Build \"it"#), None);
+        assert_eq!(label(r#"{"label": "Build \"it\"", "scr"#).as_deref(), Some("Build \"it\""));
+        assert_eq!(label(r#"{"script":"a","label":"Late"#), None);
     }
 
     #[test]

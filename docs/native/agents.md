@@ -313,6 +313,34 @@ latest run. It no longer starts from zero on every message.
   provider separates never run together, and the answer's end closes the live
   text row (`panel-agentpanel/src/activity.rs`).
 
+## Scripts run while they are written (2026-12-24)
+
+A long `run_script` takes the model 15 to 40 seconds to write. The person
+watches it being built meanwhile: every top-level statement runs as soon as it
+is whole.
+
+- **Hearing it.** `pm_agents::live` passes on a script call's JSON as the
+  provider streams it: Claude Code's `input_json_delta`, and the tool deltas of
+  Aero's own model stream. Codex sends a call only once it is whole, so its
+  scripts run as before. Only a message's first call is heard (later ones wait
+  for it), and never a sub-agent's or an outside client's.
+- **Running it.** `pm_mcp::live::Slot` reads the arguments so far and starts one
+  ordinary script (`call_live_script`) whose text still grows
+  (`pm_runtime_v8::Live`). A statement runs once nothing written after it could
+  belong to it and everything up to it type-checks; a name declared further on
+  only holds it back. All parts share one scope.
+- **What waits.** Edits to the project and quick reads of it run
+  (`live::runs_early`). The first call of any other kind waits for the real
+  call: files, exports, renders, transcription, the interface, the Store.
+  `keepPartial` and `types` calls and one-line scripts never start early.
+- **The real call** with the same text adopts the run: the whole script is
+  checked, the rest runs, and result, frames, time limit and Undo step are what
+  they always are.
+- **Otherwise nothing happened.** If the final script differs, fails its check,
+  is stopped, or another call comes first, what ran is undone before anything
+  else runs. When the person edited meanwhile their edits stay
+  (`HistoryCall::UndoSince`), and the rollback is a step of its own above them.
+
 ## Perception: pm.watch (2026-12-16)
 
 `pm.watch(of, { start, end, fps, width, sound })` watches a span the way a

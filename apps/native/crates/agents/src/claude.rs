@@ -36,6 +36,8 @@ struct Tool {
     input: String,
     /// Its script starts while it is written: nothing it waits for runs.
     live: bool,
+    /// Its row carries its label already.
+    named: bool,
 }
 /// The tool a run's scripts go through.
 const SCRIPT: &str = "mcp__powermove__run_script";
@@ -576,6 +578,7 @@ impl Client {
                             Tool {
                                 id,
                                 live: first && name == SCRIPT,
+                                named: name != SCRIPT,
                                 name,
                                 input: String::new(),
                             },
@@ -607,6 +610,13 @@ impl Client {
                             }
                             t.input.push_str(json);
                             t.input.truncate(t.input.floor_char_boundary(65536));
+                            // Its row says what it does while it is written.
+                            if !t.named && let Some(label) = crate::live::label(&t.input) {
+                                t.named = true;
+                                let detail = crate::trace::detail(&t.name, &json!({ "label": label }));
+                                e.trace(&self.run, json!({"kind":"tool-start","itemId":t.id,
+                                    "toolName":t.name.to_lowercase(),"label":crate::trace::label(&t.name),"detail":detail}));
+                            }
                         }
                     }
                     _ => {}
@@ -735,6 +745,27 @@ mod steering_tests {
             Authority::new(Access::Editor, crate::ApprovalMode::Auto, false).unwrap(),
             0,
         )
+    }
+    /// A script's row carries its label from the moment it is written.
+    #[test]
+    fn a_script_is_named_while_it_is_written() {
+        let mut c = client();
+        let mut rows = |event: Value| {
+            let e = c.receive(json!({"type":"stream_event","event":event}));
+            let traces = e.events.into_iter().filter_map(|e| match e {
+                Event::Trace { value, .. } => value["detail"].as_str().map(str::to_owned),
+                _ => None,
+            });
+            traces.collect::<Vec<_>>()
+        };
+        let piece = |text: &str| json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":text}});
+        rows(json!({"type":"message_start"}));
+        rows(json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":"a","name":SCRIPT}}));
+        assert!(rows(piece("{\"label\":\"Type ")).is_empty());
+        assert_eq!(rows(piece("build\",\"script\":\"")), ["Type build"]);
+        assert!(rows(piece("await pm")).is_empty());
     }
     /// Only a script nothing runs before is handed on as it is written.
     #[test]
