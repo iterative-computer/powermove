@@ -16,8 +16,9 @@ use pm_project_history::{Error, ObjectId, ProjectHistory, SAVED, Session};
 const PAGE: usize = 120;
 const NOT_RESTORED: &str = "The project wasn’t restored.";
 
-/// What the versions of a project say, newest first.
-fn entries(sessions: &[Session]) -> Vec<Entry> {
+/// What the versions of a project say, newest first. `behind`: the project was
+/// saved since the newest.
+fn entries(sessions: &[Session], behind: bool) -> Vec<Entry> {
     let entry = |(n, session): (usize, &Session)| {
         let version = session.newest();
         let what = version.message.lines().next().unwrap_or_default().trim();
@@ -30,7 +31,7 @@ fn entries(sessions: &[Session]) -> Vec<Entry> {
                 _ if what.starts_with(pm_kernel::project_files::RESTORE) => "Restored an earlier version".into(),
                 _ => what.to_owned(),
             },
-            now: n == 0,
+            now: n == 0 && !behind,
         }
     };
     sessions.iter().enumerate().map(entry).collect()
@@ -269,6 +270,7 @@ fn loaded(history: &ProjectHistory, inventory: &Inventory, published: &Published
     inventory.lock(&published.snapshot, &before).map_err(|e| e.to_string())
 }
 fn project_listed(sessions: &[Session], older: bool, stuck: Option<Error>) -> Listed {
+    let entries = entries(sessions, stuck.is_some());
     let text = match (stuck, sessions.is_empty()) {
         (Some(why), _) => trouble(&why),
         (None, true) => "Every save of this project becomes a version you can go back to. There are none yet.".into(),
@@ -277,7 +279,7 @@ fn project_listed(sessions: &[Session], older: bool, stuck: Option<Error>) -> Li
     Listed {
         title: "Project History".into(),
         text,
-        entries: entries(sessions),
+        entries,
         older,
         back: "Restore…",
         ..Default::default()
@@ -313,7 +315,22 @@ mod tests {
     }
     #[test]
     fn the_list_says_that_saves_dont_reach_it() {
-        assert!(project_listed(&[], false, Some(Error::Storage)).text.contains("can’t be saved"));
-        assert!(!project_listed(&[], false, None).text.contains("can’t be saved"));
+        let id = ObjectId::from_hex("1".repeat(40).as_bytes()).unwrap();
+        let version = pm_project_history::Version {
+            id,
+            tree: id,
+            parent: None,
+            author: "Kit".into(),
+            local: true,
+            time: 0,
+            message: SAVED.into(),
+        };
+        let sessions = [Session { versions: vec![version] }];
+        let stuck = project_listed(&sessions, false, Some(Error::Storage));
+        assert!(stuck.text.contains("can’t be saved"));
+        // The project has moved on from it, so it can be gone back to.
+        assert!(!stuck.entries[0].now);
+        let right = project_listed(&sessions, false, None);
+        assert!(!right.text.contains("can’t be saved") && right.entries[0].now);
     }
 }
