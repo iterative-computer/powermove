@@ -8,7 +8,7 @@
 //! save. A clash leaves the fork as it is, and that shipped version isn't
 //! tried again. `.forked-from/` is kept current for the agent's rebase tool.
 use pm_compat_runner::ext_write::{self, After, Commit, Version, Who};
-use pm_ext_history::{Author, File, Files, History, ObjectId};
+use pm_ext_history::{Author, Choices, File, Files, History, ObjectId, Sides};
 use pm_mcp::extensions::{FORK_BASE, extension_id};
 use serde_json::{Map, Value, json};
 use std::{
@@ -321,10 +321,16 @@ fn merge(
             .collect()
     };
     let mut clashes = Vec::new();
-    let mut merged = match pm_ext_history::merge_files(&rest(base), &rest(ours), &rest(shipped)) {
+    let mut merged = match pm_ext_history::merge_files(
+        &rest(base),
+        &rest(ours),
+        &rest(shipped),
+        Sides::Release,
+        &Choices::new(),
+    ) {
         Ok(merged) => merged,
         Err(files) => {
-            clashes = files;
+            clashes = files.into_iter().map(|clash| clash.path).collect();
             Files::new()
         }
     };

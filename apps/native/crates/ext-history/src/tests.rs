@@ -26,7 +26,7 @@ fn extension(root: &Path, id: &str, body: &str) -> PathBuf {
 }
 
 /// Every file under `dir` with its bytes, mode and modification time.
-fn fingerprint(dir: &Path) -> BTreeMap<String, (Vec<u8>, u32, SystemTime)> {
+pub(super) fn fingerprint(dir: &Path) -> BTreeMap<String, (Vec<u8>, u32, SystemTime)> {
     fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, (Vec<u8>, u32, SystemTime)>) {
         for entry in fs::read_dir(dir).unwrap().flatten() {
             let name = entry.file_name().into_string().unwrap();
@@ -430,7 +430,7 @@ fn checkout(history: &History, key: &str, tree: ObjectId, root: &Path, id: &str)
     history.write_tree(key, tree, &folder).unwrap();
     folder
 }
-fn parents_of(history: &History, key: &str, id: ObjectId) -> Vec<ObjectId> {
+pub(super) fn parents_of(history: &History, key: &str, id: ObjectId) -> Vec<ObjectId> {
     let repo = history.open(key).unwrap().unwrap();
     let commit = repo.find_commit(id).unwrap();
     commit.parent_ids().map(|p| p.detach()).collect()
@@ -743,8 +743,8 @@ fn an_update_merges_edits_made_here_with_the_new_release() {
 
     let base = mac.merge_base(key, ours, theirs).unwrap();
     assert_eq!(base, Some(first));
-    let merge = mac.merge(key, base, ours, theirs).unwrap();
-    assert!(merge.conflicts.is_empty(), "{merge:?}");
+    let merge = mac.merge(key, base, ours, theirs, Sides::Release, &Choices::new()).unwrap();
+    assert!(merge.clashes.is_empty(), "{merge:?}");
     let tree = merge.tree.unwrap();
     assert_eq!(
         mac.files(key, tree).unwrap()["index.tsx"].data,
@@ -784,13 +784,15 @@ fn three_way(
     let history = History::new(profile.path());
     let folder = profile.path().join("tool");
     let [b, o, t] = [base, ours, theirs].map(|f| history.store("local~tool", &folder, f).unwrap());
-    let merge = history.merge("local~tool", Some(b), o, t).unwrap();
+    let merge = history
+        .merge("local~tool", Some(b), o, t, Sides::Release, &Choices::new())
+        .unwrap();
     match merge.tree {
         Some(tree) => {
-            assert!(merge.conflicts.is_empty());
+            assert!(merge.clashes.is_empty());
             Ok(history.files("local~tool", tree).unwrap())
         }
-        None => Err(merge.conflicts),
+        None => Err(merge.clashes.into_iter().map(|clash| clash.path).collect()),
     }
 }
 

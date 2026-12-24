@@ -2,12 +2,15 @@
 //! files by path, text files line by line. Anything both sides changed in
 //! ways that can't be combined is a clash, never a guess.
 //!
-//! manifest.json is the one file read for what it says: the fields a
-//! release owns are never a side's edit, and when its lines clash its keys
-//! merge one by one.
+//! manifest.json is the one file read for what it says: when its lines clash
+//! its keys merge one by one, and against a release the fields it owns are
+//! never a side's edit.
 use crate::{File, Files};
 use serde_json::{Map, Value};
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 /// The manifest at the top of every extension.
 const MANIFEST: &str = "manifest.json";
@@ -20,12 +23,70 @@ const RELEASE_OWNED: [&str; 2] = ["version", "forkedFrom"];
 /// line (bounds the work and memory of the line diff).
 const MAX_EDITS: usize = 2_000;
 
-/// `ours` and `theirs` merged against `base`, or the paths that clash.
+/// Whose changes `theirs` are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sides {
+    /// A release's: the manifest fields a release owns are always its own.
+    Release,
+    /// Someone's edits: every field is as much theirs as ours.
+    People,
+}
+/// A path both sides changed in ways that can't be combined, with what each
+/// has there (`None`: nothing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clash {
+    /// The same for the same path and the same three versions of it: a
+    /// choice made for one never settles a file that changed since.
+    pub id: String,
+    pub path: String,
+    pub base: Option<File>,
+    pub ours: Option<File>,
+    pub theirs: Option<File>,
+}
+impl Clash {
+    fn new(path: &str, base: &Files, ours: &Files, theirs: &Files) -> Self {
+        let hash = |data: &[u8]| {
+            gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::object::Kind::Blob, data)
+                .map_or_else(|_| String::new(), |id| id.to_string())
+        };
+        let [base, ours, theirs] = [base, ours, theirs].map(|files| files.get(path).cloned());
+        let mut key = path.to_owned();
+        for file in [&base, &ours, &theirs] {
+            key.push('\0');
+            if let Some(file) = file {
+                key.push(if file.executable { 'x' } else { '-' });
+                key.push_str(&hash(&file.data));
+            }
+        }
+        Self {
+            id: hash(key.as_bytes()),
+            path: path.to_owned(),
+            base,
+            ours,
+            theirs,
+        }
+    }
+}
+/// How a clash is settled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Ours,
+    Theirs,
+    /// What the path holds instead; `None`: nothing.
+    File(Option<File>),
+}
+/// Choices by [`Clash::id`]. One for a clash there isn't is ignored.
+pub type Choices = BTreeMap<String, Choice>;
+
+/// `ours` and `theirs` merged against `base`, or what clashes and no choice
+/// settles.
 pub fn files(
     base: &Files,
     ours: &Files,
     theirs: &Files,
-) -> std::result::Result<Files, Vec<String>> {
+    sides: Sides,
+    choices: &Choices,
+) -> std::result::Result<Files, Vec<Clash>> {
     let paths: BTreeSet<&String> = base
         .keys()
         .chain(ours.keys())
@@ -34,8 +95,8 @@ pub fn files(
     let mut out = Files::new();
     let mut clashes = BTreeSet::new();
     // Our manifest with the release's own fields as the base has them.
-    let release_owned = match (base.get(MANIFEST), ours.get(MANIFEST)) {
-        (Some(b), Some(o)) => as_base(b, o),
+    let release_owned = match (sides, base.get(MANIFEST), ours.get(MANIFEST)) {
+        (Sides::Release, Some(b), Some(o)) => as_base(b, o),
         _ => None,
     };
     for path in paths {
@@ -49,7 +110,11 @@ pub fn files(
             // Both changed it. Deleted on one side, or added on both sides
             // differently (nothing to merge against), clashes.
             (Some(b), Some(o), Some(t)) => file(b, o, t)
-                .or_else(|| (path == MANIFEST).then(|| manifest_keys(b, o, t)).flatten())
+                .or_else(|| {
+                    (path == MANIFEST)
+                        .then(|| manifest_keys(b, o, t, sides))
+                        .flatten()
+                })
                 .map(Some),
             _ => None,
         };
@@ -63,22 +128,54 @@ pub fn files(
             }
         }
     }
-    // A file on one side where the other made a folder of the same name.
-    for path in out.keys() {
+    clashes.extend(collisions(out.keys()));
+    // A choice can make two paths collide that didn't before: each round
+    // settles what it can of what clashes now.
+    let mut settled = BTreeSet::new();
+    loop {
+        let before = settled.len();
+        for path in clashes.difference(&settled).cloned().collect::<Vec<_>>() {
+            let clash = Clash::new(&path, base, ours, theirs);
+            let chosen = match choices.get(&clash.id) {
+                Some(Choice::Ours) => clash.ours,
+                Some(Choice::Theirs) => clash.theirs,
+                Some(Choice::File(file)) => file.clone(),
+                None => continue,
+            };
+            out.remove(&path);
+            out.extend(chosen.map(|file| (path.clone(), file)));
+            settled.insert(path);
+        }
+        let left: BTreeSet<String> = clashes.difference(&settled).cloned().collect();
+        let colliding = collisions(out.keys().filter(|path| !left.contains(*path)));
+        if settled.len() == before {
+            let open = left.union(&colliding);
+            let open: Vec<_> = open
+                .map(|path| Clash::new(path, base, ours, theirs))
+                .collect();
+            return if open.is_empty() { Ok(out) } else { Err(open) };
+        }
+        clashes.extend(colliding);
+    }
+}
+
+/// Paths that can't all be on this Mac's disk: a file where there is also a
+/// folder of that name, and two names it takes for one (`Note.ts` here,
+/// `note.ts` there).
+fn collisions<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+    let paths: BTreeSet<&str> = paths.map(String::as_str).collect();
+    let mut found: BTreeSet<String> = crate::case_clashes(paths.iter().copied())
+        .into_iter()
+        .collect();
+    for path in &paths {
         for (at, _) in path.match_indices('/') {
-            if out.contains_key(&path[..at]) {
-                clashes.insert(path[..at].to_owned());
-                clashes.insert(path.clone());
+            if paths.contains(&path[..at]) {
+                found.insert(path[..at].to_owned());
+                found.insert((*path).to_owned());
             }
         }
     }
-    // Two names this Mac takes for one (`Note.ts` here, `note.ts` there).
-    clashes.extend(crate::case_clashes(out.keys().map(String::as_str)));
-    if clashes.is_empty() {
-        Ok(out)
-    } else {
-        Err(clashes.into_iter().collect())
-    }
+    found
 }
 
 /// One file both sides changed: the executable bit and the contents each
@@ -208,7 +305,7 @@ fn value_end(text: &[u8], start: usize) -> Option<usize> {
 /// A manifest both sides changed on the same lines, merged key by key: a
 /// key both changed differently clashes; the release's own fields are the
 /// new release's. Written out whole, in our order of keys.
-fn manifest_keys(base: &File, ours: &File, theirs: &File) -> Option<File> {
+fn manifest_keys(base: &File, ours: &File, theirs: &File, sides: Sides) -> Option<File> {
     let (b, o, t) = (object(base)?, object(ours)?, object(theirs)?);
     let executable = if ours.executable == theirs.executable || base.executable == theirs.executable {
         ours.executable
@@ -221,7 +318,8 @@ fn manifest_keys(base: &File, ours: &File, theirs: &File) -> Option<File> {
     let keys: BTreeSet<&String> = b.keys().chain(o.keys()).chain(t.keys()).collect();
     for key in keys {
         let (bv, ov, tv) = (b.get(key), o.get(key), t.get(key));
-        let value = if RELEASE_OWNED.contains(&key.as_str()) || ov == tv || ov == bv {
+        let owned = sides == Sides::Release && RELEASE_OWNED.contains(&key.as_str());
+        let value = if owned || ov == tv || ov == bv {
             tv
         } else if tv == bv {
             ov
@@ -454,8 +552,9 @@ mod tests {
                 },
             )])
         };
-        files(&one(base), &one(ours), &one(theirs))
+        files(&one(base), &one(ours), &one(theirs), Sides::Release, &Choices::new())
             .map(|merged| String::from_utf8(merged[MANIFEST].data.clone()).unwrap())
+            .map_err(|clashes| clashes.into_iter().map(|clash| clash.path).collect())
     }
 
     /// Hand run 2: a folder whose manifest names another version than the
