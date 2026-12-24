@@ -301,7 +301,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       const url = new URL(request.url);
       const path = url.pathname;
       const method = request.method;
-      const form = method === 'POST' ? parseForm(await request.text()) : {};
+      const form = method !== 'GET' ? parseForm(await request.text()) : {};
       let match: RegExpMatchArray | null;
 
       // Hosted pages (what the browser sees).
@@ -388,7 +388,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (!sub) return error(404, 'no such subscription');
         // Stripe refuses to cancel an ended subscription.
         if (sub.status === 'canceled') return error(400, 'subscription already canceled');
-        Object.assign(sub, { status: 'canceled', canceled_at: now(), ended_at: now() });
+        Object.assign(sub, { status: 'canceled', canceled_at: now(), ended_at: now(), cancellation_details: { comment: form.cancellation_details?.comment ?? url.searchParams.get('cancellation_details[comment]') } });
         await emit('customer.subscription.deleted', sub);
         return Response.json(sub);
       }
@@ -419,10 +419,19 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
           .map(invoice => ({ id: id('inpay'), object: 'invoice_payment', invoice: invoice.id, status: 'paid', is_default: true, payment: { type: 'payment_intent', payment_intent: invoice.payment_intent } }));
         return Response.json(list(data, path));
       }
+      if ((match = path.match(/^\/v1\/invoices\/(in_\w+)\/void$/)) && method === 'POST') {
+        const invoice = state.invoices.get(match[1]!);
+        if (invoice?.status !== 'open' && invoice?.status !== 'uncollectible') return error(400, 'only an open invoice can be voided');
+        await closeInvoice(invoice.id, 'void');
+        return Response.json(invoice);
+      }
+      if (path === '/v1/disputes' && method === 'GET') return Response.json(list([...new Map(state.events.map(event => event.data.object).filter(object => object.object === 'dispute' && object.payment_intent === url.searchParams.get('payment_intent')).map(object => [object.id, object])).values()], path));
+      if (path === '/v1/refunds' && method === 'GET') return Response.json(list([...state.charges.values()].filter(charge => charge.payment_intent === url.searchParams.get('payment_intent') && charge.amount_refunded).map(charge => ({ id: `re_${charge.id}`, object: 'refund', amount: charge.amount_refunded, status: 'succeeded' })), path));
       if (path === '/v1/refunds' && method === 'POST') {
         const charge = [...state.charges.values()].find(entry => entry.payment_intent === form.payment_intent || entry.id === form.charge);
         if (!charge) return error(400, 'no such payment');
         if (charge.refunded) return error(400, 'already refunded', 'charge_already_refunded');
+        if (charge.disputed) return error(400, 'disputed', 'charge_disputed');
         await refundCharge(charge);
         return Response.json({ id: id('re'), object: 'refund', amount: charge.amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'succeeded' });
       }
