@@ -1380,6 +1380,31 @@ pub fn install_from(
     .map_err(refusal)?;
     commit(Some(origin), kernel, profile, namespace, request, &verified)
 }
+/// Installs exactly `release` of `extension`, which someone else has: nobody
+/// was asked here, so it is granted nothing.
+pub fn install_release(
+    source: &Source,
+    kernel: &dyn StoreAuthority,
+    profile: &Path,
+    namespace: &str,
+    repo: &str,
+    extension: &str,
+    release: &str,
+) -> Result<Installed> {
+    if !uuid(release) {
+        return Err(Error::Invalid("Store release id"));
+    }
+    let version = text(&release_record(source.origin, release)?, "version");
+    let request = Request {
+        release,
+        repo,
+        extension,
+        version: &version,
+        declared: None,
+        approved: &[],
+    };
+    install_from(source, kernel, profile, namespace, &request)
+}
 /// Release ids are UUIDs; nothing else is ever put in a Store path.
 fn uuid(id: &str) -> bool {
     id.len() == 36

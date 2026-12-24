@@ -21,7 +21,7 @@ pub(crate) enum Codes<'a> {
 pub(crate) fn encoder_format(recipe: &ProxyRecipe) -> &'static str {
     match recipe.codec() {
         "prores_4444" => "ayuv64le",
-        "hevc_10" => "p010le",
+        "hevc_10" | "hevc_small" => "p010le",
         _ => "p216le",
     }
 }

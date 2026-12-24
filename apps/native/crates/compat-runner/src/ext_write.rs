@@ -215,6 +215,8 @@ pub type Fill<'f> = &'f dyn Fn(&Path) -> std::io::Result<()>;
 /// One folder a [`Group`] changes.
 pub struct Folder<'f> {
     pub id: String,
+    /// The folder it is in, when that isn't the group's.
+    pub root: Option<PathBuf>,
     /// Its new files; `None` removes it.
     pub fill: Option<Fill<'f>>,
     /// Where the folder it replaces goes (`None`: the archive), on the same
@@ -283,6 +285,7 @@ pub fn stage<'a>(
 ) -> std::io::Result<Write<'a>> {
     let folder = Folder {
         id: id.to_owned(),
+        root: None,
         fill,
         displaced: None,
         after,
@@ -367,10 +370,12 @@ impl<'a> Group<'a> {
     fn add(&mut self, root: &Path, folder: Folder<'_>) -> std::io::Result<()> {
         let Folder {
             id,
+            root: own,
             fill,
             displaced,
             after,
         } = folder;
+        let root = own.as_deref().unwrap_or(root);
         if self.folders.iter().any(|f| f.id == id) {
             return Err(std::io::Error::other(format!("{id} is changed twice")));
         }
@@ -949,14 +954,16 @@ pub fn publish(
         .zip(&fills)
         .map(|(folder, fill)| Folder {
             id: folder.id.clone(),
+            root: folder.root.clone(),
             fill: fill.as_ref().map(|fill| fill as Fill<'_>),
             displaced: folder.displaced.clone(),
             after: folder.message.as_ref().map(|message| After {
-                // Named by the marker in the folder it becomes, or in the
-                // one that goes.
-                key: match &folder.files {
-                    Some(files) => pm_ext_history::key(files, &folder.id),
-                    None => pm_ext_history::key(&root.join(&folder.id), &folder.id),
+                // Named by where it is, for one outside the Library; else by
+                // the marker in the folder it becomes, or in the one that goes.
+                key: match (&folder.root, &folder.files) {
+                    (Some(root), _) => pm_ext_history::key(&root.join(&folder.id), &folder.id),
+                    (None, Some(files)) => pm_ext_history::key(files, &folder.id),
+                    (None, None) => pm_ext_history::key(&root.join(&folder.id), &folder.id),
                 },
                 version: Some(Version::Folder {
                     who: who.clone(),

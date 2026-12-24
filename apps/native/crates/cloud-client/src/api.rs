@@ -5,11 +5,11 @@ use crate::{
     Body, Error, Moved, Reply, Request, Result, Transport,
     http::refusal,
     person::Proof,
-    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, sync::*},
+    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, renders::*, sync::*},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{cmp::Ordering, sync::Arc, time::Duration};
 
 /// Longer than a phone's connection takes for a request of this size…
 const SMALL: Duration = Duration::from_secs(30);
@@ -339,6 +339,55 @@ impl Cloud {
         };
         Ok(self.ask(request, watch)?.body)
     }
+    // ── Renders ─────────────────────────────────────────────────────────────
+
+    /// The newest 200 this account may see.
+    pub fn renders(&self, project: &Uuid) -> Result<Vec<RenderRequest>> {
+        self.get::<Items<_>>(&sync(project, "renders")).map(|r| r.items)
+    }
+    /// The same `id` again answers with the request that is there.
+    pub fn ask_render(&self, project: &Uuid, ask: &AskRender) -> Result<RenderRequest> {
+        self.post(&sync(project, "renders"), json!(ask))
+    }
+    pub fn render(&self, project: &Uuid, id: &Uuid) -> Result<RenderDetail> {
+        self.get(&sync(project, &format!("renders/{id}")))
+    }
+    /// `yes`: [`crate::person::Action::AcceptRender`]. `drive`: the files of
+    /// this account's own that will appear, each one of
+    /// [`RenderDetail::absent`].
+    pub fn accept_render(
+        &self,
+        project: &Uuid,
+        id: &Uuid,
+        drive: &[Sha256],
+        yes: Proof,
+    ) -> Result<RenderRequest> {
+        let path = sync(project, &format!("renders/{id}/accept"));
+        self.json("POST", &path, json!({ "drive": drive }), Some(yes))
+    }
+    pub fn decline_render(&self, project: &Uuid, id: &Uuid) -> Result<RenderRequest> {
+        self.post(&sync(project, &format!("renders/{id}/decline")), json!({}))
+    }
+    /// For whoever asked.
+    pub fn cancel_render(&self, project: &Uuid, id: &Uuid) -> Result<RenderRequest> {
+        self.post(&sync(project, &format!("renders/{id}/cancel")), json!({}))
+    }
+    /// `media`: the version's files that stood in the way.
+    pub fn fail_render(
+        &self,
+        project: &Uuid,
+        id: &Uuid,
+        reason: RenderFailure,
+        media: &[Sha256],
+    ) -> Result<RenderRequest> {
+        let body = json!({ "reason": reason, "media": media });
+        self.post(&sync(project, &format!("renders/{id}/fail")), body)
+    }
+    /// Once `video` was sent as any file of the project's is.
+    pub fn finish_render(&self, project: &Uuid, id: &Uuid, video: &Sha256) -> Result<RenderRequest> {
+        self.post(&sync(project, &format!("renders/{id}/finish")), json!({ "sha256": video }))
+    }
+
     /// Where to get each file, at most [`DOWNLOADS`].
     pub fn downloads(&self, project: &Uuid, media: &[Sha256]) -> Result<Vec<Download>> {
         #[derive(Deserialize)]
@@ -371,10 +420,12 @@ impl Cloud {
         let reply = self.ask(request, watch)?;
         // The whole file is only the stretch asked for when it starts there.
         let whole = reply.status == 200 && offset == 0;
-        if (reply.status == 206 || whole) && reply.body.len() as u64 == length {
-            Ok(reply.body)
-        } else {
-            Err(Error::Unexpected)
+        match (reply.body.len() as u64).cmp(&length) {
+            _ if reply.status != 206 && !whole => Err(Error::Unexpected),
+            Ordering::Equal => Ok(reply.body),
+            // The connection ended early.
+            Ordering::Less => Err(Error::Offline),
+            Ordering::Greater => Err(Error::Unexpected),
         }
     }
 
@@ -444,6 +495,26 @@ impl Cloud {
         });
         self.billing(workspace, "plan", body, yes)
     }
+    /// The workspace's plan and what is on sale, as the billing routes say it.
+    pub fn billing_now(&self, workspace: &Uuid) -> Result<Value> {
+        let request = Request {
+            headers: vec![paying(workspace)],
+            ..request("GET", "/v2/billing".into())
+        };
+        read(&self.ask(request, &mut |_| true)?)
+    }
+    /// Where to pay for `plan`, or, with none, to change how it is paid.
+    pub fn billing_page(&self, workspace: &Uuid, plan: Option<&str>) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Page {
+            url: String,
+        }
+        let (what, body) = match plan {
+            Some(plan) => ("checkout", json!({ "plan": plan })),
+            None => ("portal", json!({})),
+        };
+        self.billing::<Page>(workspace, what, body, None).map(|p| p.url)
+    }
     fn billing<T: DeserializeOwned>(
         &self,
         workspace: &Uuid,
@@ -451,7 +522,7 @@ impl Cloud {
         body: Value,
         yes: Option<Proof>,
     ) -> Result<T> {
-        let mut headers = vec![("X-Powermove-Workspace", workspace.to_string())];
+        let mut headers = vec![paying(workspace)];
         headers.extend(yes.map(Proof::header));
         let request = Request {
             body: json_body(&body),
@@ -465,6 +536,12 @@ impl Cloud {
 
     pub fn storage(&self, workspace: &Uuid) -> Result<Storage> {
         self.get(&format!("/v2/workspaces/{workspace}/storage"))
+    }
+    /// Takes a finished project's footage out of the cloud, every file no
+    /// other project stores: the edit and its history stay. An owner's.
+    /// [`Cloud::restore_media`] puts it back until `freed_at`.
+    pub fn finish_project(&self, project: &Uuid) -> Result<RemovedMedia> {
+        self.post(&sync(project, "finish"), json!({}))
     }
     /// Files only old versions use, biggest first, for owners.
     pub fn old_media(&self, workspace: &Uuid) -> Result<Vec<OldMedia>> {
@@ -647,6 +724,9 @@ fn read<T: DeserializeOwned>(reply: &Reply) -> Result<T> {
         eprintln!("[cloud] an answer that can't be read: {e}");
         Error::Unexpected
     })
+}
+fn paying(workspace: &Uuid) -> (&'static str, String) {
+    ("X-Powermove-Workspace", workspace.to_string())
 }
 fn sync(project: &Uuid, what: &str) -> String {
     format!("/v2/projects/{project}/{what}")

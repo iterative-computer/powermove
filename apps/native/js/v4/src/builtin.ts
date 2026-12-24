@@ -161,6 +161,7 @@ export type ToolbarTarget =
   | "tools"
   | "add"
   | "tasks"
+  | "sync"
   | "agent"
   | "export"
   | "panelLibrary";

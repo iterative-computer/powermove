@@ -36,6 +36,11 @@ pub trait ExtensionHost: Send + Sync {
     /// Folders the app loads extensions from, later ones winning. The last is
     /// the writable user folder that publication promotes into.
     fn roots(&self) -> Vec<PathBuf>;
+    /// Folders `project` loads extensions from besides those, later ones
+    /// winning: its team's and its own copies. One changed there stays there.
+    fn project_roots(&self, _project: &str) -> Vec<PathBuf> {
+        vec![]
+    }
     /// App-owned change history; agent processes never get this path.
     fn history(&self) -> PathBuf;
     /// The shipped built-in extension sources, read-only.
@@ -62,7 +67,7 @@ pub trait ExtensionHost: Send + Sync {
     /// to the end of its write, with anything a crash cut off settled first.
     /// Not re-entrant.
     fn hold(&self) -> Result<Lock>;
-    /// Changes folders of the writable root as one: all of them or none,
+    /// Changes extension folders as one: all of them or none,
     /// whatever cuts it off.
     fn replace(&self, held: &Lock, change: Change<'_>) -> Result<()>;
 }
@@ -82,6 +87,8 @@ pub struct Change<'a> {
 /// One extension of a [`Change`].
 pub struct Replaced {
     pub id: String,
+    /// The folder it is in; `None`: the writable root.
+    pub root: Option<PathBuf>,
     /// The folder its new files are copied from; `None` removes it.
     pub files: Option<PathBuf>,
     /// Where the folder it had goes; `None`: the archive.
@@ -386,16 +393,38 @@ pub fn is_interface_manifest(manifest: &Value) -> bool {
 /// A run's private copy of the user's extensions and the hashes it started from.
 #[derive(Clone, Debug)]
 pub struct Stage {
-    pub roots: Vec<PathBuf>,
+    pub roots: Roots,
     pub staging: PathBuf,
     pub history: PathBuf,
     pub project: String,
     pub run: String,
     pub baseline: BTreeMap<String, String>,
 }
-impl Stage {
-    fn live(&self) -> &Path {
-        self.roots.last().expect("a writable extension folder")
+/// Where the extensions a run works on live.
+#[derive(Clone, Debug)]
+pub struct Roots {
+    /// Everything the run's project loads from, later ones winning.
+    all: Vec<PathBuf>,
+    /// The writable user folder: where a new extension goes.
+    live: PathBuf,
+    /// Those of `all` that only this project loads.
+    project: Vec<PathBuf>,
+}
+impl Roots {
+    fn of(host: &dyn ExtensionHost, project: &str) -> Result<Self> {
+        let mut all = host.roots();
+        let live = all
+            .last()
+            .cloned()
+            .ok_or_else(|| invalid("No user extension folder."))?;
+        let project = host.project_roots(project);
+        all.extend(project.iter().cloned());
+        Ok(Self { all, live, project })
+    }
+    /// The project's own folder that `id` loads from, if it does.
+    fn outside(&self, id: &str) -> Option<PathBuf> {
+        let holds = |root: &&PathBuf| root.join(id).is_dir();
+        self.project.iter().rev().find(holds).cloned()
     }
 }
 /// A same-named staged package takes precedence only when it is a draft.
@@ -462,19 +491,16 @@ pub fn prepare(
     project: &str,
     run: &str,
 ) -> Result<Stage> {
-    let roots = host.roots();
-    let live = roots
-        .last()
-        .ok_or_else(|| invalid("No user extension folder."))?;
     let history = history_for(host, project);
     let held = host.hold()?;
-    recover_left(host, &held, &history, live)?;
-    fs::create_dir_all(live)?;
+    let roots = Roots::of(host, project)?;
+    recover_left(host, &held, &history, &roots.live)?;
+    fs::create_dir_all(&roots.live)?;
     if staging.exists() {
         fs::remove_dir_all(staging)?;
     }
     fs::create_dir_all(staging)?;
-    for (id, dir) in folders(&roots) {
+    for (id, dir) in folders(&roots.all) {
         copy_tree(&dir, &staging.join(id))?;
     }
     Ok(Stage {
@@ -498,13 +524,10 @@ pub fn resume(
     run: &str,
     baseline: BTreeMap<String, String>,
 ) -> Result<Stage> {
-    let roots = host.roots();
-    let live = roots
-        .last()
-        .ok_or_else(|| invalid("No user extension folder."))?;
     let history = history_for(host, project);
     let held = host.hold()?;
-    recover_left(host, &held, &history, live)?;
+    let roots = Roots::of(host, project)?;
+    recover_left(host, &held, &history, &roots.live)?;
     if !staging.is_dir() {
         return Err(invalid("The saved extension stage is missing."));
     }
@@ -522,7 +545,7 @@ pub fn resume(
 /// follow their installed trees again; every other draft stays.
 pub fn refresh(host: &dyn ExtensionHost, stage: &mut Stage, ids: &[String]) -> Result<()> {
     let _held = host.hold()?;
-    let installed = folders(&stage.roots);
+    let installed = folders(&stage.roots.all);
     for id in ids.iter().filter(|id| extension_id(id)) {
         let staged = stage.staging.join(id);
         if staged.exists() {
@@ -679,8 +702,9 @@ fn promote(
     if actual.is_empty() {
         return Ok(None);
     }
-    let live = stage.live();
-    let current = hashes(&stage.roots)?;
+    // As the project loads them now: a pull may have brought a copy since.
+    let roots = Roots::of(host, &stage.project)?;
+    let current = hashes(&roots.all)?;
     let conflicts: Vec<&str> = actual
         .iter()
         .filter(|id| current.get(*id) != stage.baseline.get(*id))
@@ -705,7 +729,12 @@ fn promote(
                 action(id)
             )));
         }
-        if action(id) == "removed" && !live.join(id).exists() {
+        if action(id) == "removed" && roots.outside(id).is_some() {
+            return Err(invalid(format!(
+                "{id} is shared with this project and cannot be removed here. Turn it off in the project instead. Nothing was applied."
+            )));
+        }
+        if action(id) == "removed" && !roots.live.join(id).exists() {
             return Err(invalid(format!(
                 "{id} comes from the shipped app's extension folder and cannot be removed here. Disable it in Settings › Extensions instead. Nothing was applied."
             )));
@@ -739,7 +768,7 @@ fn promote(
     pm_ext_history::quietly(|| {
         host.versions().record_extensions(
             &held,
-            &stage.roots,
+            &roots.all,
             &edits,
             &pm_ext_history::Author::person(None),
             false,
@@ -757,6 +786,7 @@ fn promote(
         .iter()
         .map(|id| Replaced {
             id: id.clone(),
+            root: roots.outside(id),
             files: staged.contains_key(id).then(|| copy.join(id)),
             displaced: Some(before.join(id)),
             message: declared
@@ -822,6 +852,7 @@ fn recover_left(
             if before.exists() || moved_in {
                 folders.push(Replaced {
                     id: id.to_owned(),
+                    root: None,
                     files: before.exists().then_some(before),
                     displaced: None,
                     message: None,
@@ -1012,13 +1043,10 @@ pub fn restore(
     {
         return Err(invalid("Invalid extension change-set id."));
     }
-    let roots = host.roots();
-    let live = roots
-        .last()
-        .ok_or_else(|| invalid("No user extension folder."))?;
     let history = history_for(host, project);
     let held = host.hold()?;
-    recover_left(host, &held, &history, live)?;
+    let roots = Roots::of(host, project)?;
+    recover_left(host, &held, &history, &roots.live)?;
     let directory = history.join(change_set);
     let mut record: Value = serde_json::from_slice(&fs::read(directory.join(RECORD))?)
         .map_err(|_| invalid("Invalid extension change set."))?;
@@ -1026,7 +1054,7 @@ pub fn restore(
         return Err(invalid("This extension change was already undone."));
     }
     let newer = || invalid("Newer extension changes exist. Restore newer change sets first.");
-    let current = hashes(&roots)?;
+    let current = hashes(&roots.all)?;
     if root_hash(&current) != record["afterRootHash"].as_str().unwrap_or_default() {
         return Err(newer());
     }
@@ -1043,6 +1071,7 @@ pub fn restore(
             let files = before.join(id);
             Ok(Replaced {
                 id: id.to_owned(),
+                root: roots.outside(id),
                 files: files.exists().then_some(files),
                 displaced: Some(redo.join(id)),
                 message: Some(format!(
@@ -1241,14 +1270,15 @@ fn changed(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>) -> Vec<
 
 /// Three-way rebase of a user fork onto the shipped built-in, in the stage.
 /// The live fork is never touched; `conflicts` are left for the agent.
-pub fn rebase(host: &dyn ExtensionHost, fork_id: &str, staging: &Path) -> Result<Value> {
+pub fn rebase(host: &dyn ExtensionHost, fork_id: &str, stage: &Stage) -> Result<Value> {
+    let staging = &stage.staging;
     if !extension_id(fork_id) {
         return Err(invalid("Invalid extension id."));
     }
     let builtins = host
         .builtins()
         .ok_or_else(|| Error::unavailable(crate::catalog::backing("stage_fork_rebase")))?;
-    let roots = host.roots();
+    let roots = Roots::of(host, &stage.project)?.all;
     let folders = folders(&roots);
     let Some(user_dir) = folders.get(fork_id) else {
         if builtins.join(fork_id).exists() {

@@ -1271,7 +1271,7 @@ impl Controller {
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,
             "studioRender": status.as_ref().and_then(|s| s.studio_render),
             "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
-            "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
+            "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"workspaces":crate::collab::settings::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
                 "waiting":(!waiting.is_empty()).then(|| pm_services::surfaces::store::waiting_text(waiting))})),
@@ -3888,6 +3888,8 @@ impl Controller {
             // Settings › Account shows the plan and credits as they are now:
             // an Aero turn since the last read spent some.
             cx.defer(crate::cloud::refresh_billing);
+            // And Settings › Workspaces who is in one and what it has.
+            cx.defer(crate::collab::settings::refresh_if_old);
             // Settings is a window of its own, one for the app (PM-375): an
             // open one comes forward on the page asked for; one another
             // editor hosts closes, and this editor's opens in its place.
@@ -4677,6 +4679,16 @@ impl Controller {
                 }
                 "media.settings" => {
                     self.media_settings(&request.input, cx);
+                    Ok(Value::Null)
+                }
+                "workspaces.settings" => {
+                    let at = crate::collab::person::At {
+                        window: self.settings_window(cx),
+                        tokens: self.host.borrow().tokens.clone(),
+                    };
+                    let input = request.input.clone();
+                    // What it does tells every window: after this one's update.
+                    cx.defer(move |cx| crate::collab::settings::act(&input, at, cx));
                     Ok(Value::Null)
                 }
                 "project.notes" => {
@@ -5691,12 +5703,19 @@ impl Controller {
                     || op == "ext.shell.exec" =>
                 {
                     let profile = self.profile.clone();
-                    let panel = request.panel.clone();
+                    // An extension that isn't the Library's of its id keeps
+                    // values of its own.
+                    let own = (self.extensions.host.as_ref())
+                        .and_then(|host| host.storage_name(&request.panel));
                     let operation = request.operation.clone();
                     let input = request.input.clone();
                     // A Store extension's fetch keeps v1–3's network rules.
-                    let public = op == "ext.net.fetch" && runtime.is_confined(&panel);
-                    let owner = crate::ext_capabilities::StorageOwner::of(&self.kernel, &panel);
+                    let public = op == "ext.net.fetch" && runtime.is_confined(&request.panel);
+                    let owner = match own {
+                        Some(_) => None,
+                        None => crate::ext_capabilities::StorageOwner::of(&self.kernel, &request.panel),
+                    };
+                    let panel = own.unwrap_or_else(|| request.panel.clone());
                     let runtime = runtime.clone();
                     cx.spawn(async move |_, cx| {
                         let reply = cx

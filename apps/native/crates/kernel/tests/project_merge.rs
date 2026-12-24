@@ -3,7 +3,7 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use pm_kernel::commands::comments::{CommentAuthor, NewComment};
 use pm_kernel::commands::comps::{CompCommand, NewComp, PrecomposeMode};
@@ -1007,12 +1007,8 @@ fn nothing_lost(base: &Files, [side, other]: [&Files; 2], merged: &Files) {
     }
 }
 
-fn random(
-    seeds: std::ops::Range<u64>,
-    start: &DocumentStore,
-    most: usize,
-) -> (usize, usize, Duration) {
-    let (mut clean, mut asked, mut slowest) = (0, 0, Duration::ZERO);
+fn random(seeds: std::ops::Range<u64>, start: &DocumentStore, most: usize) -> (usize, usize) {
+    let (mut clean, mut asked) = (0, 0);
     let from = value(start);
     for seed in seeds {
         let mut dice = Dice(seed);
@@ -1033,7 +1029,7 @@ fn random(
         };
         let started = Instant::now();
         case.with(&BTreeMap::new());
-        slowest = slowest.max(started.elapsed());
+        println!("seed {seed} merged in {:?}", started.elapsed());
         let result = std::panic::catch_unwind(|| {
             let (merged, _) = case.check();
             let (ours, theirs) = (case.all(Choice::Ours), case.all(Choice::Theirs));
@@ -1062,14 +1058,14 @@ fn random(
             Err(_) => panic!("seed {seed}"),
         }
     }
-    (clean, asked, slowest)
+    (clean, asked)
 }
 
 macro_rules! random_edits {
     ($($name:ident: $seeds:expr, $most:expr;)*) => {$(
         #[test]
         fn $name() {
-            let (clean, asked, _) = random($seeds, &base(), $most);
+            let (clean, asked) = random($seeds, &base(), $most);
             assert!(clean > 0 && asked > 0, "{clean} without a question, {asked} with");
         }
     )*};
@@ -1102,9 +1098,9 @@ fn real_projects_edited_on_both_sides() {
                 let mut project = value(&store);
                 pm_model::shared_tree::assign_ids(&mut project);
                 let store = DocumentStore::new_untitled(project);
-                let (clean, asked, slowest) = random(0..3, &store, 6);
+                let (clean, asked) = random(0..3, &store, 6);
                 println!(
-                    "{}: {clean} without a question, {asked} with; the slowest merge took {slowest:?}",
+                    "{}: {clean} without a question, {asked} with",
                     path.display()
                 );
             });

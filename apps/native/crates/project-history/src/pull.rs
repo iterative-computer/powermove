@@ -18,7 +18,8 @@
 //! A step may be run again after a crash in it, or after it was done, so each
 //! must come out the same when it finds its work done already.
 use crate::{
-    Error, Fault, ProjectHistory, Result, SavedFile, all, fault, storage, write_whole,
+    CLOUD, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, share::squashed, storage,
+    write_whole,
 };
 use pm_ext_history::{Lock, ObjectId};
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,10 @@ impl Pull {
     /// Why the last try failed (`None`: it was cut short, or never tried).
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
+    }
+    /// It isn't tried again by itself.
+    pub fn stuck(&self) -> bool {
+        self.tries >= TRIES
     }
 }
 
@@ -121,9 +126,15 @@ impl Stage<'_> {
             Some(past) => repo.contains(of, past),
             None => Ok(true),
         };
-        if !forward(to, self.from)?
-            || !forward(to, Some(cloud))?
-            || !forward(cloud, history.cloud_head()?)?
+        // The cloud's history was started again: nothing of the old one leads
+        // to it, and what this Mac had goes on from it.
+        let last = history.cloud_head()?;
+        let again = match last {
+            Some(last) => history.merge_base(last, cloud)?.is_none(),
+            None => false,
+        };
+        if !forward(to, Some(cloud))?
+            || !again && (!forward(to, self.from)? || !forward(cloud, last)?)
         {
             return Err(storage("a pull must move the history forward"));
         }
@@ -218,7 +229,18 @@ impl ProjectHistory {
         fault(Fault::BeforeRefs);
         let _held = self.lock()?;
         let repo = self.existing()?;
-        self.move_cloud(&repo, pull.cloud)?;
+        if !self.move_cloud(&repo, pull.cloud)?
+            && let Some(old) = repo.named(CLOUD)?
+            && !repo.contains(pull.to, old)?
+        {
+            // The cloud's history was started again. What this Mac had stays
+            // here, and the log still lists it.
+            if let Some(from) = pull.from {
+                let kept = squashed(pull.cloud);
+                repo.point(&kept, from, repo.named(&kept)?)?;
+            }
+            repo.point(CLOUD, pull.cloud, Some(old))?;
+        }
         fault(Fault::BetweenRefs);
         // Moved already when a crash came after this.
         if self.head()? != Some(pull.to) {

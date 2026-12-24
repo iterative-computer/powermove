@@ -333,7 +333,7 @@ fn a_save_keeps_the_lists_of_extensions_and_fonts() {
     let list = b"{\"extensions\":{}}\n".to_vec();
     files.insert("extensions.lock".into(), list.clone());
     let you = pm_project_history::Author::person(None);
-    history.commit(files, &you, SAVED, None).unwrap();
+    history.commit(history.head().unwrap(), files, &you, SAVED).unwrap();
     rename(app.kernel(), &s, "Next", Caller::native());
     save(app.kernel(), &s);
     let log = app.log("p");
@@ -368,7 +368,7 @@ fn a_save_keeps_what_a_pull_said_about_media_that_is_not_here() {
     let pulled = shared_tree::split_with(&now, &facts).unwrap().files;
     let history = history(dir.path(), "p");
     let you = pm_project_history::Author::person(None);
-    history.commit(pulled.clone(), &you, SAVED, None).unwrap();
+    history.commit(history.head().unwrap(), pulled.clone(), &you, SAVED).unwrap();
 
     rename(app.kernel(), &s, "Next", Caller::native());
     save(app.kernel(), &s);
@@ -410,6 +410,57 @@ fn a_shared_project_keeps_the_originals_its_versions_name() {
     std::fs::write(&clip, "other").unwrap();
     let kept = history.pending_media().path(&sha256).unwrap();
     assert_eq!(std::fs::read(kept).unwrap(), b"frames");
+}
+
+/// The document doesn't hold what small copy an asset has, so a save takes it
+/// from the version before.
+#[test]
+fn a_shared_project_keeps_a_small_copy_until_its_original_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mov");
+    std::fs::write(&clip, "frames").unwrap();
+    let with = PROJECT.replace(
+        r#""assets":{}"#,
+        &format!(
+            r#""assets":{{"a":{{"id":"a","name":"clip","kind":"video","size":6,"sourcePath":{:?}}}}}"#,
+            clip.to_str().unwrap()
+        ),
+    );
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    app.log("p");
+    let history = history(dir.path(), "p");
+    history
+        .update_sidecar(|s| s.cloud_project = Some("cloud".into()))
+        .unwrap();
+    rename(app.kernel(), &s, "Shared", Caller::native());
+    save(app.kernel(), &s);
+    let mut files = history.files(app.log("p")[0].id).unwrap();
+    let small = ("d".repeat(64), 2);
+    let facts = shared_tree::Facts {
+        assets: shared_tree::media(&files).unwrap(),
+        proxies: [("a".to_owned(), small.clone())].into(),
+        ..Default::default()
+    };
+    let made = shared_tree::split_with(&parse(&with).unwrap(), &facts).unwrap();
+    let asset = "assets/a.json".to_owned();
+    files.insert(asset.clone(), made.files[&asset].clone());
+    let you = pm_project_history::Author::person(None);
+    history.commit(history.head().unwrap(), files, &you, SAVED).unwrap();
+
+    let proxies = |app: &App| {
+        let newest = app.log("p")[0].id;
+        shared_tree::proxies(&history.files(newest).unwrap()).unwrap()
+    };
+    rename(app.kernel(), &s, "Next", Caller::native());
+    save(app.kernel(), &s);
+    assert_eq!(proxies(&app), [("a".to_owned(), small)].into());
+
+    std::fs::write(&clip, "other frames").unwrap();
+    rename(app.kernel(), &s, "Replaced", Caller::native());
+    save(app.kernel(), &s);
+    assert!(proxies(&app).is_empty());
 }
 
 /// Not a test on its own: saves until it is killed.

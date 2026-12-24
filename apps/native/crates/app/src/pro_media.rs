@@ -592,6 +592,8 @@ pub enum Event {
     Changed,
     /// Renditions or identities changed: the catalog changes.
     Renditions,
+    /// Originals the project names are on this Mac since.
+    Originals,
 }
 
 /// Bytes per storage class, for Settings › Media › Storage.
@@ -2375,6 +2377,90 @@ impl ProMedia {
             let _ = inner.events.try_send(Event::Renditions);
             Ok(())
         })
+    }
+
+    /// The small copy of the video `source` a shared project sends ahead of
+    /// it, made now, on this thread, or found from before. `None` for what
+    /// isn't video. It waits while the person plays or exports.
+    pub(crate) fn small_copy(
+        &self,
+        source: &Path,
+        going: &dyn Fn(f64) -> bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if picture(source).is_none() {
+            return Ok(None);
+        }
+        let inner = &self.inner;
+        let (ffmpeg, ffprobe) = ffmpeg().ok_or("FFmpeg is not available")?;
+        let stop = AtomicBool::new(false);
+        let content = inner.content_of(source, &stop).map_err(|e| e.to_string())?;
+        let hash = match content.strip_prefix("b3:").or_else(|| content.strip_prefix("seq:")) {
+            Some(hash) => hash.to_owned(),
+            None => hash_file(source, &stop).map_err(|e| e.to_string())?,
+        };
+        let storage = inner.storage(&inner.preferences())?;
+        let folder = &storage.settings().locations[&StorageClass::Proxies].directory;
+        let store = pm_proxy::ProxyStore::open(folder.join("store")).map_err(|e| e.to_string())?;
+        let share = Mutex::new(0.);
+        let on_progress = |now: f64| {
+            *share.lock().unwrap() = now;
+            if !going(now) {
+                stop.store(true, Ordering::Release);
+            }
+        };
+        let pause = || {
+            // Asked while it waits too, so a stop is heard then.
+            let now = *share.lock().unwrap();
+            on_progress(now);
+            inner.interactive.load(Ordering::Acquire) && !stop.load(Ordering::Acquire)
+        };
+        let generated = pm_proxy::generate(pm_proxy::GenerationRequest {
+            source,
+            source_hash: &hash,
+            format: ProxyFormat::Small,
+            size: ProxySize::Small,
+            ffmpeg: &ffmpeg,
+            ffprobe: &ffprobe,
+            store: &store,
+            control: pm_proxy::GenerationControl {
+                cancel: &stop,
+                pause: &pause,
+                on_pause: &|_| {},
+                on_progress: &on_progress,
+            },
+        });
+        Ok(Some(generated.map_err(|e| reason(&e))?.stored.path))
+    }
+
+    /// Plays `copies` (asset, file) of `project`'s footage where the original
+    /// isn't here: small copies that came with a shared project. The original
+    /// that comes later is another content, without them.
+    pub(crate) fn take_small(&self, project: String, copies: Vec<(String, PathBuf)>) {
+        self.inner.io(move |inner| {
+            {
+                let mut state = inner.state.lock().unwrap();
+                let state = &mut *state;
+                for (asset, path) in copies {
+                    let content = format!("small:{}", path.display());
+                    let file = File {
+                        path: path.clone(),
+                        attached: true,
+                        sequence: 0,
+                        recipe: 0,
+                    };
+                    state.index.put(&content, Rendition::Proxy, file);
+                    state.present.insert(path);
+                    let assets = state.index.assets.entry(project.clone()).or_default();
+                    assets.insert(asset, content);
+                }
+            }
+            inner.save();
+            let _ = inner.events.try_send(Event::Renditions);
+        });
+    }
+    /// Originals open projects name are on this Mac since.
+    pub(crate) fn originals_arrived(&self) {
+        let _ = self.inner.events.try_send(Event::Originals);
     }
 
     /// Clear… on the file thread: see `Inner::clear`. `pinned` are the open

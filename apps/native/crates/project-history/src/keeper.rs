@@ -16,12 +16,13 @@ use crate::{
     Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
     SAVED_OUTSIDE, SavedFile, new_project_id, place, storage, usable_id,
 };
+use pm_ext_history::{History, registry::Registry};
 use pm_kernel::Origin;
-use pm_kernel::project_files::{ProjectFileSeen, ProjectFiles, Seen};
-use pm_model::shared_tree::{self, Facts, Media};
+use pm_kernel::project_files::{Finds, ProjectFileSeen, ProjectFiles, Seen};
+use pm_model::shared_tree::{self, Facts, Media, Sequence};
 use pm_model::{Value, asset_order, container};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -46,10 +47,21 @@ struct Queue {
 }
 #[derive(Default)]
 struct Waiting {
-    files: VecDeque<ProjectFileSeen>,
+    files: VecDeque<(ProjectFileSeen, Look)>,
+    /// The file each project was last seen in, for [`Keeper::again`].
+    last: HashMap<String, ProjectFileSeen>,
+    /// What each project just saved as another file was, until it is seen.
+    saved_as: HashMap<String, String>,
     /// One is being made into a version.
     busy: bool,
     closed: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Only at bytes no version was read from.
+    New,
+    /// At the same bytes too: what is said of them changed.
+    Again,
 }
 impl Queue {
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
@@ -72,6 +84,19 @@ impl Keeper {
             profile: profile.to_owned(),
             queue,
         })
+    }
+    /// Reads the file `project` was last seen in once more, though its bytes
+    /// are the newest version's: once shared, a version also names the
+    /// originals the project links to. [`Self::settle`] waits for it.
+    pub fn again(&self, project: &str) -> Result<()> {
+        let mut waiting = self.queue.waiting();
+        let file = waiting.last.get(project).cloned().ok_or(Error::Moved)?;
+        if waiting.closed {
+            return Err(Error::Storage);
+        }
+        waiting.files.push_back((file, Look::Again));
+        self.queue.changed.notify_all();
+        Ok(())
     }
     /// Waits until every file seen so far is a version, at most `within`.
     /// Whether they all are: one that isn't becomes a version when its
@@ -106,17 +131,31 @@ impl ProjectFiles for Keeper {
             Ok(Placed::Itself) | Err(_) => id.to_owned(),
         }
     }
+    fn finds(&self, path: &Path, id: &str) -> Finds {
+        let project = self.identify(path, id);
+        let history = ProjectHistory::open(&self.profile, &project);
+        match history.and_then(|history| Ok((history.sidecar()?, history.not_ours()?))) {
+            Ok((sidecar, not)) if sidecar.cloud_project.is_some() => Finds::OriginalsBut(not),
+            _ => Finds::All,
+        }
+    }
     fn new_id(&self) -> String {
         new_project_id()
+    }
+    fn saved_as(&self, from: &str, to: &str) {
+        self.queue.waiting().saved_as.insert(to.to_owned(), from.to_owned());
     }
     fn seen(&self, file: ProjectFileSeen) {
         let mut waiting = self.queue.waiting();
         if waiting.closed {
             return;
         }
+        waiting.last.insert(file.project.clone(), file.clone());
         match waiting.files.back_mut() {
-            Some(last) if last.project == file.project && last.why == file.why => *last = file,
-            _ => waiting.files.push_back(file),
+            Some((last, Look::New)) if last.project == file.project && last.why == file.why => {
+                *last = file;
+            }
+            _ => waiting.files.push_back((file, Look::New)),
         }
         self.queue.changed.notify_all();
     }
@@ -131,7 +170,7 @@ fn run(profile: &Path, queue: &Queue) {
     }
     loop {
         let mut waiting = queue.waiting();
-        let file = loop {
+        let (file, look) = loop {
             if let Some(file) = waiting.files.pop_front() {
                 break file;
             }
@@ -144,14 +183,25 @@ fn run(profile: &Path, queue: &Queue) {
                 .unwrap_or_else(|e| e.into_inner());
         };
         waiting.busy = true;
+        let from = waiting.saved_as.remove(&file.project).or_else(|| file.copy_of.clone());
         drop(waiting);
-        let made = pm_ext_history::quietly(|| record(profile, &file));
+        if let Some(from) = from {
+            // First, as the open project looks for its extensions meanwhile.
+            let history = History::new(profile);
+            let copied = history.lock().and_then(|held| {
+                Registry::change(profile, &held, |r| r.project_copied(&from, &file.project))
+            });
+            if let Err(e) = copied {
+                storage(e);
+            }
+        }
+        let made = pm_ext_history::quietly(|| record(profile, &file, look));
         let mut waiting = queue.waiting();
         waiting.busy = false;
         // The pull's own save, or one made meanwhile: its version comes after
         // the pull's. Closing, the next open makes it instead.
         if matches!(made, Some(Err(Error::PullUnfinished))) && !waiting.closed {
-            waiting.files.push_front(file);
+            waiting.files.push_front((file, look));
             let woken = queue.changed.wait_timeout(waiting, WAIT_FOR_PULL);
             drop(woken.unwrap_or_else(|e| e.into_inner()));
         }
@@ -160,7 +210,7 @@ fn run(profile: &Path, queue: &Queue) {
 }
 
 /// Makes the file a version of its project, unless it is one already.
-pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen) -> Result<Committed> {
+pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Result<Committed> {
     if !usable_id(&seen.project) {
         return Err(Error::BadId);
     }
@@ -183,7 +233,13 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen) -> Result<Committed
             }
         })?;
     }
-    if let Some(head) = head
+    if head.is_none() && known.cloud_project.is_some() {
+        // Only the place for one: what it is comes with the pull.
+        history.update_sidecar(|s| s.file = Some(file))?;
+        return Err(Error::Arriving);
+    }
+    if look == Look::New
+        && let Some(head) = head
         && known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256)
     {
         return Ok(Committed::Already(head));
@@ -206,7 +262,12 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen) -> Result<Committed
         // Before this history was kept, or a save this thread never got to.
         Seen::Opened { .. } => (Author::person(None), SAVED),
     };
-    let made = history.commit(files, &author, message, Some(file))?;
+    let made = match history.make(head, files, &author, message, Some(file), look == Look::Again) {
+        // A pull or a push made one since `head` was read: what that one says
+        // and the file can't is kept, by reading both again.
+        Err(Error::Moved) => return record(profile, seen, look),
+        made => made?,
+    };
     if head.is_none() && seen.copy_of.is_some() {
         history.update_sidecar(|s| s.copy_of.clone_from(&seen.copy_of))?;
     }
@@ -272,6 +333,16 @@ fn read(
     let shared = history.sidecar()?.cloud_project.is_some();
     if shared {
         keep_linked(history, project, &seen.version.path, &mut facts);
+        let embedded = |version: &str| {
+            use std::os::unix::fs::FileExt;
+            let item = read.media.iter().find(|item| item.id.as_str() == Some(version))?;
+            let mut bytes = vec![0; usize::try_from(item.length).ok().filter(|n| *n <= SMALL)?];
+            file.read_exact_at(&mut bytes, item.offset).ok()?;
+            Some(bytes)
+        };
+        keep_sequences(history, project, &seen.version.path, embedded, &mut facts);
+        own(history, &facts)?;
+        crate::small::name(history, project, &mut facts);
     }
     let mut split = shared_tree::split_with(project, &facts).map_err(storage)?;
     if let Some(head) = head
@@ -340,12 +411,93 @@ fn keep_linked(history: &ProjectHistory, project: &Value, file: &Path, facts: &m
         }
         if let Some(source) = linked(asset, file)
             && !in_the_cloud_only(&source)
-            && let Ok(Some((sha256, length))) = history.pending_media().pin_new(&source)
+            && let Ok(Some(pinned)) = history.pending_media().pin_new(&[source])
+            && let Some((sha256, length)) = pinned.into_iter().next()
         {
             let media = Media::Bytes { sha256, length };
             facts.assets.insert(id.to_owned(), media);
         }
     }
+}
+/// The most a file that names a sequence's folder may be.
+const SMALL: usize = 64 << 10;
+/// Keeps every frame of the image sequences the project reads in place, whose
+/// originals are only small files that say where. One with a frame that can't
+/// be kept is named without its bytes, as other media is.
+fn keep_sequences(
+    history: &ProjectHistory,
+    project: &Value,
+    file: &Path,
+    embedded: impl Fn(&str) -> Option<Vec<u8>>,
+    facts: &mut Facts,
+) {
+    let retained = |version: &str| {
+        let sha256 = original(project, version)?.get("sha256")?.as_str()?;
+        std::fs::read(history.dir().ancestors().nth(2)?.join("media/retained").join(sha256)).ok()
+    };
+    let assets = project.get("assets").and_then(Value::as_object);
+    for (id, asset) in assets.into_iter().flat_map(|a| a.iter()) {
+        let (Some(id), Some(_)) = (id.as_str(), asset.get("imageSequence")) else {
+            continue;
+        };
+        let bytes = match shared_tree::version_of(project, id) {
+            Some(version) => embedded(version).or_else(|| retained(version)),
+            None => linked(asset, file)
+                .filter(|path| path.metadata().is_ok_and(|m| m.len() <= SMALL as u64))
+                .and_then(|path| std::fs::read(path).ok()),
+        };
+        let Some((folder, mut sequence)) = bytes.as_deref().and_then(Sequence::from_local) else {
+            continue;
+        };
+        let frames = frames(Path::new(&folder), &sequence);
+        if frames.is_empty() || frames.iter().any(|(_, path)| in_the_cloud_only(path)) {
+            continue;
+        }
+        let (numbers, paths): (Vec<_>, Vec<_>) = frames.into_iter().unzip();
+        if let Ok(Some(pinned)) = history.pending_media().pin_new(&paths) {
+            sequence.frames = (numbers.into_iter().zip(pinned))
+                .map(|(number, (sha256, length))| (number, sha256, length))
+                .collect();
+            facts.assets.insert(id.to_owned(), Media::Sequence(sequence));
+        }
+    }
+}
+fn original<'a>(project: &'a Value, version: &str) -> Option<&'a Value> {
+    project.get("nativeMediaVersions")?.get("originals")?.get(version)
+}
+/// The files of `sequence` in `folder`, by number: one listing, whatever the
+/// numbers span.
+fn frames(folder: &Path, sequence: &Sequence) -> BTreeMap<i64, PathBuf> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    files
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            let digits = name.strip_prefix(&sequence.prefix)?.strip_suffix(&sequence.suffix)?;
+            let number: i64 = digits.parse().ok()?;
+            let one = (sequence.first..=sequence.last).contains(&number)
+                && sequence.file_name(number) == name
+                && file.path().is_file();
+            one.then(|| (number, file.path()))
+        })
+        .collect()
+}
+/// A file the project has, or links to, is the person's to share: nothing is
+/// put there because someone named it.
+fn own(history: &ProjectHistory, facts: &Facts) -> Result<()> {
+    let mut not = history.not_ours()?;
+    let before = not.len();
+    for media in facts.assets.values() {
+        match media {
+            Media::Bytes { sha256, .. } => _ = not.remove(sha256),
+            Media::Sequence(sequence) => {
+                sequence.frames.iter().for_each(|(_, sha256, _)| _ = not.remove(sha256));
+            }
+        }
+    }
+    if not.len() < before {
+        history.set_not_ours(&not)?;
+    }
+    Ok(())
 }
 /// Media an earlier unsent version names that this save left out of the
 /// file: the app keeps what it imported, which is where it is taken from.
@@ -356,10 +508,12 @@ fn keep_left_out(
     let Some(profile) = history.dir().ancestors().nth(2) else {
         return Ok(());
     };
-    let pending = history.pending_media();
+    let (pending, not) = (history.pending_media(), history.not_ours()?);
     for sha256 in pending.unsent()? {
         let kept = profile.join("media/retained").join(&sha256);
-        if !embedded.contains(sha256.as_str()) && pending.path(&sha256).is_none() && kept.is_file()
+        if !not.contains(&sha256)
+            && !embedded.contains(sha256.as_str())
+            && pending.path(&sha256).is_none() && kept.is_file()
         {
             pending.pin(&sha256, &kept)?;
         }

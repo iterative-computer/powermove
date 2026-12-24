@@ -1,0 +1,218 @@
+//! What a notice says, and what can be done about it. Its names are other
+//! people's words: shown, never acted on.
+use pm_cloud_client::wire::people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole};
+
+/// Where a notice's button goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Go {
+    /// Settings › Approved Macs.
+    Macs,
+    Account,
+}
+fn quoted(named: &Option<Named>) -> String {
+    named.as_ref().map_or_else(|| "a project".into(), |n| format!("“{}”", n.name))
+}
+fn plain(named: &Option<Named>, or: &str) -> String {
+    named.as_ref().map_or_else(|| or.to_owned(), |n| n.name.clone())
+}
+fn role(role: Option<WorkspaceRole>) -> &'static str {
+    match role {
+        Some(WorkspaceRole::Owner) => "an owner",
+        _ => "a member",
+    }
+}
+/// `None` for a kind this version doesn't know.
+pub fn text(kind: &str, detail: &Detail) -> Option<String> {
+    let person = plain(&detail.person, "Someone");
+    let workspace = plain(&detail.workspace, "a workspace");
+    let project = quoted(&detail.project);
+    let mac = plain(&detail.mac, "A Mac");
+    let extension = detail.extension.as_ref().map_or("an extension", |e| e.id.as_str());
+    Some(match kind {
+        "guest_joined" => format!("{person} joined {project} as a guest."),
+        "member_joined" => format!("{person} joined {workspace} as {}.", role(detail.role)),
+        "guest_left" => format!("{person} left {project}."),
+        "member_left" => format!("{person} left {workspace}."),
+        "removed_from_workspace" => {
+            format!("You’re not in {workspace} any more. What’s on this Mac stays here.")
+        }
+        "removed_from_project" => {
+            let project = detail.project.as_ref().map_or("A project".into(), |_| project);
+            format!("{project} isn’t shared with you any more. What’s on this Mac stays here.")
+        }
+        "role_changed" => format!("{person} is now {} of {workspace}.", role(detail.role)),
+        "project_deleted" => format!("{person} deleted {project}. Copies on people’s Macs stay."),
+        "project_restored" => format!("{person} restored {project}."),
+        "workspace_deleted" => format!("{person} deleted {workspace}. Copies on people’s Macs stay."),
+        "workspace_restored" => format!("{person} restored {workspace}."),
+        "owner_closed_account" => {
+            format!("{person} closed their account, so {project} isn’t in the cloud any more.")
+        }
+        "suspended" => format!("{} was suspended. Contact support to find out why.", about(detail)),
+        "unsuspended" => format!("{} works again.", about(detail)),
+        "guest_change_accepted" => format!("Your change to an extension in {project} was added."),
+        "extension_blocked" => format!("An owner blocked a version of {extension}. It won’t run here."),
+        "mac_asking" => format!("{mac} asks to approve things for your account."),
+        "mac_recovering" => format!(
+            "{mac} is being let in by email. If that isn’t you, refuse it now."
+        ),
+        "mac_approved" => format!("{mac} can now approve things for your account."),
+        "mac_removed" => format!("{mac} can’t approve things for your account any more."),
+        "signed_in" => match &detail.from {
+            Some(from) => format!("New sign-in to your account: {from}."),
+            None => "New sign-in to your account.".into(),
+        },
+        _ => return None,
+    })
+}
+fn about(detail: &Detail) -> String {
+    match (&detail.project, &detail.workspace) {
+        (Some(_), _) => quoted(&detail.project),
+        (_, workspace) => plain(workspace, "A workspace"),
+    }
+}
+pub fn go(kind: &str) -> Option<(&'static str, Go)> {
+    match kind {
+        "mac_asking" | "mac_recovering" => Some(("Review…", Go::Macs)),
+        "signed_in" => Some(("Account…", Go::Account)),
+        _ => None,
+    }
+}
+/// A line of a workspace's activity. `None` for an action this version
+/// doesn't know.
+pub fn activity(line: &Activity) -> Option<String> {
+    let detail = &line.detail;
+    let actor = line.actor.as_ref().map_or("Someone", |a| a.name.as_str());
+    let person = plain(&detail.person, "someone");
+    let workspace = plain(&detail.workspace, "the workspace");
+    let project = quoted(&detail.project);
+    let to = detail.to.as_deref().unwrap_or("someone");
+    let extension = detail.extension.as_ref().map_or("an extension", |e| e.id.as_str());
+    let did = match line.action.as_str() {
+        "workspace_created" => format!("made {workspace}"),
+        "workspace_renamed" => match &detail.from {
+            Some(from) => format!("renamed {from} to {workspace}"),
+            None => format!("renamed the workspace to {workspace}"),
+        },
+        "workspace_deleted" => format!("deleted {workspace}"),
+        "workspace_restored" => format!("restored {workspace}"),
+        "member_invited" => format!("invited {to} as {}", role(detail.role)),
+        "member_joined" => format!("joined as {}", role(detail.role)),
+        "member_left" => "left".into(),
+        "member_removed" => format!("removed {person}"),
+        "role_changed" => format!("made {person} {}", role(detail.role)),
+        "invite_cancelled" => format!("cancelled the invite to {to}"),
+        "invite_declined" => "declined an invite".into(),
+        "project_created" => format!("shared {project}"),
+        "project_renamed" => match &detail.from {
+            Some(from) => format!("renamed “{from}” to {project}"),
+            None => format!("renamed {project}"),
+        },
+        "project_deleted" => format!("stopped sharing {project}"),
+        "project_restored" => format!("restored {project}"),
+        "guest_invited" => format!("invited {to} to {project}"),
+        "guest_joined" => format!("joined {project} as a guest"),
+        "guest_left" => format!("left {project}"),
+        "guest_removed" => format!("removed {person} from {project}"),
+        "guest_change_accepted" => format!("added a guest’s change to {extension}"),
+        "guests_may_read" => format!("let guests of {project} read {extension}"),
+        "extension_blocked" => format!("blocked a version of {extension}"),
+        "extension_unblocked" => format!("unblocked a version of {extension}"),
+        "extension_updated" => format!("updated {extension}"),
+        "history_started_again" => format!("started the history of {project} again"),
+        "media_removed" => "removed clips only old versions used".into(),
+        "media_restored" => "put clips of old versions back".into(),
+        "suspended" => return Some(format!("Powermove suspended {}", about(detail))),
+        "unsuspended" => return Some(format!("Powermove let {} work again", about(detail))),
+        _ => return None,
+    };
+    Some(format!("{actor} {did}"))
+}
+/// Those this version knows, newest first as they came.
+pub fn known(notices: &[Notice]) -> Vec<(&Notice, String)> {
+    notices.iter().filter_map(|n| Some((n, text(&n.kind, &n.detail)?))).collect()
+}
+/// Who someone is, by what the cloud checked: the names people type
+/// themselves come after it.
+pub fn verified(person: &pm_cloud_client::wire::people::Person) -> String {
+    match (&person.email, &person.handle) {
+        (Some(email), _) => email.clone(),
+        (None, Some(handle)) => format!("@{handle}"),
+        (None, None) => person.name.clone(),
+    }
+}
+/// One line for an invite.
+pub fn invite(invite: &ReceivedInvite) -> String {
+    let what = match &invite.project {
+        Some(project) => format!("“{}”", project.name),
+        None => invite.workspace.name.clone(),
+    };
+    format!("{} ({}) invited you to {what}.", invite.from.name, verified(&invite.from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn detail(value: serde_json::Value) -> Detail {
+        serde_json::from_value(value).unwrap()
+    }
+    #[test]
+    fn every_kind_the_server_sends_reads_as_a_sentence() {
+        let kinds = [
+            "guest_joined", "member_joined", "guest_left", "member_left", "removed_from_workspace",
+            "removed_from_project", "role_changed", "project_deleted", "project_restored",
+            "workspace_deleted", "workspace_restored", "owner_closed_account", "suspended",
+            "unsuspended", "guest_change_accepted", "extension_blocked", "mac_asking",
+            "mac_approved", "mac_recovering", "mac_removed", "signed_in",
+        ];
+        for kind in kinds {
+            // With nothing known of it, and with everything.
+            for of in [detail(json!({})), detail(json!({
+                "workspace": {"id": "w", "name": "Studio"}, "project": {"id": "p", "name": "Launch Film"},
+                "person": {"id": "u", "name": "Sam"}, "mac": {"id": "m", "name": "Sam’s Mac"},
+                "role": "owner", "from": "Safari on a Mac",
+            }))] {
+                let said = text(kind, &of).unwrap_or_else(|| panic!("{kind}"));
+                assert!(said.ends_with('.') && said.chars().next().is_some_and(|c| !c.is_lowercase()), "{said}");
+            }
+        }
+        assert_eq!(text("something_new", &Detail::default()), None);
+    }
+    #[test]
+    fn every_action_the_server_keeps_reads_as_a_line() {
+        let actions = [
+            "workspace_created", "workspace_renamed", "workspace_deleted", "workspace_restored",
+            "member_invited", "member_joined", "member_left", "member_removed", "role_changed",
+            "invite_cancelled", "invite_declined", "project_created", "project_renamed",
+            "project_deleted", "project_restored", "guest_invited", "guest_joined", "guest_left",
+            "guest_removed", "guest_change_accepted", "guests_may_read", "extension_blocked",
+            "extension_unblocked", "extension_updated", "history_started_again", "media_removed",
+            "media_restored", "suspended", "unsuspended",
+        ];
+        let line = |action: &str, actor: serde_json::Value| -> Activity {
+            serde_json::from_value(json!({"id": "00000000-0000-4000-8000-000000000001", "action": action,
+                "actor": actor, "detail": {}, "createdAt": "2026-12-24T10:00:00.000Z"}))
+            .unwrap()
+        };
+        let ana = json!({"id": "u", "name": "Ana Reyes", "handle": null, "email": null});
+        for action in actions {
+            let said = activity(&line(action, ana.clone())).unwrap_or_else(|| panic!("{action}"));
+            assert!(said.starts_with("Ana Reyes ") || said.starts_with("Powermove "), "{said}");
+            // Someone who closed their account since.
+            assert!(activity(&line(action, serde_json::Value::Null)).is_some());
+        }
+        assert_eq!(activity(&line("something_new", ana)), None);
+    }
+    #[test]
+    fn an_invite_names_the_address_the_cloud_checked() {
+        let sent: ReceivedInvite = serde_json::from_value(json!({
+            "id": "00000000-0000-4000-8000-000000000001",
+            "from": {"id": "u", "name": "Ana Reyes", "handle": "ana", "email": "ana@studio.example"},
+            "workspace": {"id": "w", "name": "Studio"}, "project": {"id": "p", "name": "Launch Film"},
+            "role": null, "createdAt": "2026-12-24T10:00:00.000Z", "expiresAt": "2027-01-07T10:00:00.000Z",
+        }))
+        .unwrap();
+        assert_eq!(invite(&sent), "Ana Reyes (ana@studio.example) invited you to “Launch Film”.");
+    }
+}

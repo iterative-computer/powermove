@@ -3,11 +3,12 @@ use pm_runtime_v8::{Error, Result};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Mutex};
 
-pub(crate) const TOOLBAR_TARGETS: [&str; 7] = [
+pub(crate) const TOOLBAR_TARGETS: [&str; 8] = [
     "title",
     "tools",
     "add",
     "tasks",
+    "sync",
     "agent",
     "export",
     "panelLibrary",

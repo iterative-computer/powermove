@@ -11,6 +11,7 @@ use crate::project_io::FileVersion;
 use crate::session::Destination;
 use crate::{Kernel, KernelFailure};
 use pm_model::Value;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,10 +21,29 @@ pub trait ProjectFiles: Send + Sync {
     /// The project the file at `path`, whose contents say `id`, is:
     /// another one when it is a copy.
     fn identify(&self, path: &Path, id: &str) -> String;
+    /// Which of this Mac's files that project may be given because its
+    /// records name them.
+    fn finds(&self, _path: &Path, _id: &str) -> Finds {
+        Finds::default()
+    }
     /// A project that saves to a new file is a new project: its id.
     fn new_id(&self) -> String;
+    /// `from` was saved to another file, as the project `to`. Called before
+    /// that file is [seen](Self::seen).
+    fn saved_as(&self, _from: &str, _to: &str) {}
     /// A project file as it is now.
     fn seen(&self, file: ProjectFileSeen);
+}
+
+/// The records of a shared project are other people's too, and naming a file
+/// mustn't be a way to be given it, to have the next push send it to them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Finds {
+    /// Whatever they name, by any of its names.
+    #[default]
+    All,
+    /// Only originals, by their SHA-256, except these.
+    OriginalsBut(BTreeSet<String>),
 }
 
 /// A project file that was opened or saved.
@@ -177,6 +197,7 @@ impl Kernel {
         if let (Some(was), Some(id)) = (was, self.document_id(session))
             && was.id != id
         {
+            files.0.saved_as(was.project.as_deref().unwrap_or(&was.id), &id);
             self.takes_follow(&was.id, &id);
         }
         let (Some(version), Some(id)) = (self.own_file(session), self.document_id(session)) else {

@@ -3,7 +3,10 @@
 //! they enter through a recorded adoption of the bytes already on this Mac.
 use crate::{
     KernelStoreAdapter, KernelStoreDispatch, StoreAuthority, StoreCompatRunner, StoreRuntimeHost,
-    compile::ModuleGraph, discovery::Discovered, store_method_policy, store_runtime::StoreViews,
+    compile::ModuleGraph,
+    discovery::Discovered,
+    store_method_policy,
+    store_runtime::{StoreViews, sandboxed_method_policy},
 };
 use pm_compat_host::{AdmittedDomBatch, RemoteDomPanel};
 use pm_kernel::tx::Writer;
@@ -100,17 +103,25 @@ pub(crate) fn adopt_folder(
         .filter(|id| !id.is_empty())
         .unwrap_or(bundle)
         .to_owned();
-    let from_project = crate::discovery::project_origin(&found.directory).is_some();
+    // What may hold a guest's change is refused everything it asks for, so
+    // it runs without and nobody is asked.
+    let decision = if kernel.sandboxed() {
+        Decision::Deny
+    } else {
+        Decision::Allow
+    };
+    let undecided = decision == Decision::Allow
+        && crate::discovery::project_origin(&found.directory).is_some();
     let permissions: BTreeMap<_, _> = manifest
         .permissions
         .iter()
-        .filter(|p| **p != Permission::FullAccess && !from_project)
+        .filter(|p| **p != Permission::FullAccess && !undecided)
         .map(|permission| {
             (
                 *permission,
                 PermissionDecision {
                     publisher: LEGACY_PUBLISHER.into(),
-                    decision: Decision::Allow,
+                    decision,
                     release: None,
                 },
             )
@@ -273,6 +284,13 @@ impl StoreGate {
         {
             return Err(refused(Refused::Off));
         }
+        // Files a guest may have changed read nothing of this Mac's: its
+        // settings, or the project with where its files are.
+        if self.authority.sandboxed()
+            && ["host.publications", "host.enqueue/"].iter().any(|own| op.starts_with(own))
+        {
+            return Err(refused(Refused::FullAccess));
+        }
         let requirement = match v4::requirement(op) {
             Some(Requirement::Permission(permission)) => Refused::Needs(permission),
             Some(Requirement::None) => Refused::Changed,
@@ -358,14 +376,22 @@ impl StoreExtension {
             .and_then(|manifest| manifest["name"].as_str())
             .unwrap_or_default();
         let manifest = &crate::store_runtime::running_manifest(admitted.effective(), name)?;
-        let dispatch =
-            Arc::new(KernelStoreDispatch::new(owner, session.clone())?.for_project(project));
+        let mut dispatch = KernelStoreDispatch::new(owner, session.clone())?.for_project(project);
+        if kernel.sandboxed() && marker["local"] == true {
+            dispatch = dispatch.with_ids_as_written();
+        }
+        let dispatch = Arc::new(dispatch);
+        let policy = if kernel.sandboxed() {
+            sandboxed_method_policy()
+        } else {
+            store_method_policy()
+        };
         let host = Arc::new(
             StoreRuntimeHost::new(
                 kernel,
                 project.to_owned(),
                 session.clone(),
-                store_method_policy().map_err(|e| Error::Host(format!("{e:?}")))?,
+                policy.map_err(|e| Error::Host(format!("{e:?}")))?,
                 dispatch,
             )
             .with_views(views),

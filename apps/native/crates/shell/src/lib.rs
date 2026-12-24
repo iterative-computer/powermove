@@ -118,7 +118,7 @@ pub use native::{
 pub use native::{
     AgentStatus, viewer_preference, set_viewer_preference, motion_reduced, reduce_interface_motion, set_reduce_interface_motion, apply_tabs_mode, editor_window_tabbing, front_window_id,
     live_window_ids, opens_in_place, project_menu_entries,
-    ADD, Command, ExportActivity, FlowchartRow, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
+    ADD, Command, ExportActivity, FlowchartRow, SyncStatus, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
     check_view3d, document_subtitle, flush_typing, history_titles, popover_frame, request_close, resize_from_top,
     send_menu_command, system_accent, viewer_slot, viewer_window, window_backdrop, settings_family_chrome,
     zoom_limit,

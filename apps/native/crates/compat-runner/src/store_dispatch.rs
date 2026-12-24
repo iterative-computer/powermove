@@ -13,6 +13,7 @@ use std::sync::Mutex;
 pub struct KernelStoreDispatch {
     owner: Writer,
     project: Option<String>,
+    as_written: bool,
     session: StoreSession,
     failures: Mutex<Vec<String>>,
 }
@@ -26,12 +27,19 @@ impl KernelStoreDispatch {
         Ok(Self {
             owner,
             project: None,
+            as_written: false,
             session,
             failures: Mutex::new(Vec::new()),
         })
     }
     pub(crate) fn for_project(mut self, project: &str) -> Self {
         self.project = Some(project.to_owned());
+        self
+    }
+    /// For a local extension's files run in the sandbox: the project's layers
+    /// name its effects, transitions and layer types as it wrote them.
+    pub(crate) fn with_ids_as_written(mut self) -> Self {
+        self.as_written = true;
         self
     }
     pub fn failures(&self) -> Vec<String> {
@@ -126,8 +134,9 @@ impl KernelStoreDispatch {
                 value.clone()
             }
         };
-        let id = self.qualify(definition["id"].as_str().unwrap());
-        definition["id"] = json!(id);
+        if !(self.as_written && ["effects", "transitions", "layerTypes"].contains(&registry)) {
+            definition["id"] = json!(self.qualify(definition["id"].as_str().unwrap()));
+        }
         Ok(definition)
     }
     fn check(&self, session: &StoreSession) -> Result<()> {

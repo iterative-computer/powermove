@@ -370,6 +370,7 @@ pub(crate) fn ends_preview(call: &Call) -> bool {
         | Call::Edit(_)
         | Call::Gesture(_)
         | Call::Restore { .. }
+        | Call::TakeShared { .. }
         | Call::Transact { .. }
         | Call::TransactWithSelection { .. } => true,
         Call::Workspace(w) => !matches!(w, pm_kernel::WorkspaceCall::Get),

@@ -43,10 +43,16 @@ fn setup() -> Setup {
     let history = ProjectHistory::open(profile.path(), "p1").unwrap();
     Setup { profile, history }
 }
+/// A version read from `file`.
+fn noted(history: &ProjectHistory, text: &str, message: &str, file: SavedFile) -> Result<Committed> {
+    history.make(history.head()?, project(text), &me(), message, Some(file), false)
+}
 impl Setup {
+    fn commit(&self, files: Files, author: &Author, message: &str) -> Result<Committed> {
+        self.history.commit(self.history.head()?, files, author, message)
+    }
     fn save(&self, text: &str) -> ObjectId {
-        self.history
-            .commit(project(text), &me(), SAVED, None)
+        self.commit(project(text), &me(), SAVED)
             .unwrap()
             .id()
     }
@@ -65,10 +71,7 @@ fn versions_come_back_exactly_and_the_same_files_make_no_version() {
     let one = s.save("one");
     let two = s.save("two");
     let file = saved(&s.write("a.pmv", "two"));
-    let again = s
-        .history
-        .commit(project("two"), &me(), SAVED, Some(file.clone()))
-        .unwrap();
+    let again = noted(&s.history, "two", SAVED, file.clone()).unwrap();
     assert_eq!(again, Committed::Already(two));
     assert_eq!(s.history.sidecar().unwrap().file, Some(file));
     assert_eq!(s.history.files(one).unwrap(), project("one"));
@@ -89,14 +92,18 @@ fn versions_come_back_exactly_and_the_same_files_make_no_version() {
 #[test]
 fn a_lock_a_kill_left_behind_stops_no_later_version() {
     let s = setup();
-    let first = s.history.commit(project("one"), &me(), SAVED, None);
+    let first = s.commit(project("one"), &me(), SAVED);
     let first = first.unwrap().id();
     let lock = s.history.dir().join("history/refs/heads/main.lock");
     fs::write(&lock, "").unwrap();
-    let second = s.history.commit(project("two"), &me(), SAVED, None);
+    let second = s.commit(project("two"), &me(), SAVED);
     assert_ne!(second.unwrap().id(), first);
     assert_eq!(s.history.log(9).unwrap().len(), 2);
     assert!(!lock.exists());
+    // One made from the version before it would take back what it says.
+    let late = s.history.commit(Some(first), project("late"), &me(), SAVED);
+    assert_eq!(late.unwrap_err(), Error::Moved);
+    assert_eq!(s.history.log(9).unwrap().len(), 2);
 }
 
 #[test]
@@ -109,7 +116,7 @@ fn a_large_first_version_is_one_file_and_later_ones_only_what_changed() {
             format!("{{\"n\":{n}}}").into_bytes(),
         );
     }
-    let commit = |files: &Files| s.history.commit(files.clone(), &me(), SAVED, None);
+    let commit = |files: &Files| s.commit(files.clone(), &me(), SAVED);
     let first = commit(&files).unwrap().id();
     let objects = s.history.dir().join("history/objects");
     let count = |folder: &Path| {
@@ -165,17 +172,12 @@ fn a_crash_while_committing_leaves_a_history_the_next_commit_completes() {
         let one = s.save("one");
         let file = saved(&s.write("a.pmv", "two"));
         crash(at, || {
-            let _ = s
-                .history
-                .commit(project("two"), &me(), SAVED, Some(file.clone()));
+            let _ = noted(&s.history, "two", SAVED, file.clone());
         });
         let named = s.history.head().unwrap().unwrap();
         assert_eq!(named == one, at == Fault::BeforeNamed);
         assert_ne!(s.history.sidecar().unwrap().file, Some(file.clone()));
-        let done = s
-            .history
-            .commit(project("two"), &me(), SAVED_OUTSIDE, Some(file.clone()))
-            .unwrap();
+        let done = noted(&s.history, "two", SAVED_OUTSIDE, file.clone()).unwrap();
         assert_eq!(done.id() == named, at == Fault::BeforeNoted);
         assert_eq!(s.history.sidecar().unwrap().file, Some(file));
         assert_eq!(s.history.log(9).unwrap().len(), 2);
@@ -188,11 +190,9 @@ fn saves_close_together_read_as_one_entry() {
     for n in 0..5 {
         s.save(&format!("{n}"));
     }
-    s.history
-        .commit(project("agent"), &Author::agent("Claude"), SAVED, None)
+    s.commit(project("agent"), &Author::agent("Claude"), SAVED)
         .unwrap();
-    s.history
-        .commit(project("back"), &me(), "Restored a version", None)
+    s.commit(project("back"), &me(), "Restored a version")
         .unwrap();
     s.save("after");
     let sizes: Vec<_> = s
@@ -231,9 +231,7 @@ fn a_copy_gets_its_own_id_and_the_original_keeps_its() {
     let profile = s.profile.path();
     let original = s.write("film.pmv", "one");
     assert_eq!(place(profile, &original, "p1").unwrap(), Placed::Itself);
-    s.history
-        .commit(project("one"), &me(), SAVED, Some(saved(&original)))
-        .unwrap();
+    noted(&s.history, "one", SAVED, saved(&original)).unwrap();
     let copy = profile.join("film copy.pmv");
     fs::copy(&original, &copy).unwrap();
     let Placed::Copy(id) = place(profile, &copy, "p1").unwrap() else {
@@ -242,9 +240,7 @@ fn a_copy_gets_its_own_id_and_the_original_keeps_its() {
     assert_eq!(place(profile, &original, "p1").unwrap(), Placed::Itself);
     // The same id every time it opens, even before it is saved with it.
     let history = ProjectHistory::open(profile, &id).unwrap();
-    history
-        .commit(project("one"), &me(), SAVED, Some(saved(&copy)))
-        .unwrap();
+    noted(&history, "one", SAVED, saved(&copy)).unwrap();
     history
         .update_sidecar(|s| s.copy_of = Some("p1".into()))
         .unwrap();
@@ -312,9 +308,7 @@ fn originals_are_kept_only_for_shared_projects_until_they_are_sent() {
         );
         files
     };
-    let with = s
-        .history
-        .commit(names(&hash), &me(), SAVED, None)
+    let with = s.commit(names(&hash), &me(), SAVED)
         .unwrap()
         .id();
     let without = s.save("clip gone");
@@ -331,13 +325,13 @@ fn originals_are_kept_only_for_shared_projects_until_they_are_sent() {
     // One no version has named yet: hashed as it is kept, and once.
     let other = s.write("other.mov", "other");
     let hash = media::hash(&other).unwrap();
-    let kept = media.pin_new(&other).unwrap();
-    assert_eq!(kept, Some((hash.clone(), 5)));
+    let kept = media.pin_new(std::slice::from_ref(&other)).unwrap();
+    assert_eq!(kept, Some(vec![(hash.clone(), 5)]));
     fs::remove_file(media.path(&hash).unwrap()).unwrap();
-    assert_eq!(media.pin_new(&other).unwrap(), kept);
+    assert_eq!(media.pin_new(std::slice::from_ref(&other)).unwrap(), kept);
     assert!(media.path(&hash).is_some());
     fs::write(&other, "OTHER").unwrap();
-    assert_ne!(media.pin_new(&other).unwrap(), kept, "changed since");
+    assert_ne!(media.pin_new(std::slice::from_ref(&other)).unwrap(), kept, "changed since");
 
     // Media inside the project file.
     let file = s.write("p.pmv", "headBYTEStail");
@@ -511,8 +505,7 @@ fn a_crash_at_any_step_after_ready_finishes_the_pull() {
             assert!(ran.is_err());
             // Nothing else moves the history meanwhile.
             assert_eq!(
-                p.s.history
-                    .commit(project("x"), &me(), SAVED, None)
+                p.s.commit(project("x"), &me(), SAVED)
                     .unwrap_err(),
                 Error::PullUnfinished
             );
@@ -590,7 +583,7 @@ fn a_journal_that_cannot_be_read_can_still_be_set_aside() {
 
 /// Every object of `of` that `to` lacks, as a pull fetches them.
 fn fetch(of: &ProjectHistory, to: &ProjectHistory) {
-    for id in to.lacks(&of.unsent_objects().unwrap()).unwrap() {
+    for id in to.lacks(&of.unsent_objects(of.head().unwrap().unwrap()).unwrap()).unwrap() {
         let loose = of.object(id).unwrap();
         let mut frame = id.as_bytes().to_vec();
         frame.extend((loose.len() as u32).to_be_bytes());
@@ -624,8 +617,10 @@ fn versions_go_from_one_mac_to_another_whole_or_not_at_all() {
     assert!(half.receive(&frame).is_err());
     // Only what is new goes the next time.
     s.history.set_cloud_head(second).unwrap();
-    s.save("three");
-    assert_eq!(s.history.unsent_objects().unwrap().len(), 3, "a file, its folder, a version");
+    let third = s.save("three");
+    s.save("saved while the third is sent");
+    let sent = s.history.unsent_objects(third).unwrap();
+    assert_eq!(sent.len(), 3, "a file, its folder, a version");
 }
 #[test]
 fn only_the_newest_version_can_be_sent_and_the_rest_stay_listed() {
@@ -637,7 +632,7 @@ fn only_the_newest_version_can_be_sent_and_the_rest_stay_listed() {
     let sent = s.history.send_latest_only(&me(), "Saved").unwrap();
     let ids = |v: Vec<Version>| v.into_iter().map(|v| v.id).collect::<Vec<_>>();
     assert_eq!(ids(s.history.unsent_versions().unwrap()), [sent]);
-    let objects = s.history.unsent_objects().unwrap();
+    let objects = s.history.unsent_objects(sent).unwrap();
     assert!(!objects.contains(&s.history.version(secret).unwrap().tree));
     assert_eq!(s.history.files(sent).unwrap(), project("no key"));
     assert_eq!(ids(s.history.log(9).unwrap()), [sent, clean, secret, cloud]);

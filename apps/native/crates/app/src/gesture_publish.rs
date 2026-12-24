@@ -197,7 +197,7 @@ mod tests {
     ) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let storage = pm_compat_runner::adapter::storage_of(kernel);
+            let storage = pm_compat_runner::adapter::storage_of(kernel, &Default::default());
             if storage.as_object().unwrap().iter().any(|(key, value)| {
                 key.ends_with(".dragProbe") && value.as_u64().is_some_and(|value| value >= turn)
                     || value["dragProbe"].as_u64().is_some_and(|value| value >= turn)

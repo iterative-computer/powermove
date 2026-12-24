@@ -89,6 +89,20 @@ fn deep_source_recipe_uses_4444_without_discarding_depth_fact() {
     assert_eq!(recipe.height % 2, 0);
 }
 
+#[test]
+fn a_small_copy_fits_its_box_either_way_up_and_never_grows() {
+    let small = |w, h, depth, alpha| {
+        let recipe = ProxyRecipe::new(ProxyFormat::Small, ProxySize::Small, w, h, depth, alpha);
+        let recipe = recipe.unwrap();
+        (recipe.width, recipe.height, recipe.codec())
+    };
+    assert_eq!(small(3840, 2160, 12, false), (1280, 720, "hevc_small"));
+    assert_eq!(small(2160, 3840, 8, false), (720, 1280, "hevc_small"));
+    assert_eq!(small(4096, 1716, 10, false), (1280, 536, "hevc_small"));
+    assert_eq!(small(640, 360, 8, false), (640, 360, "hevc_small"));
+    assert_eq!(small(1920, 1080, 8, true), (1280, 720, "prores_4444"));
+}
+
 #[cfg(all(target_os = "macos", feature = "generation"))]
 #[test]
 fn synthetic_video_with_pcm_audio_generates_validated_prores_proxy() {
@@ -172,6 +186,7 @@ fn synthetic_video_with_pcm_audio_generates_validated_prores_proxy() {
         (ProxyFormat::ProResLt, ProxySize::Half),
         (ProxyFormat::Hevc10, ProxySize::Half),
         (ProxyFormat::ProResHq, ProxySize::Full),
+        (ProxyFormat::Small, ProxySize::Small),
     ] {
         let request = || GenerationRequest {
             source: &source,

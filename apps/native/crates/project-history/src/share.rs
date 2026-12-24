@@ -6,6 +6,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// The lists of what a version uses, which their owners compare.
 const LOCKS: [&str; 2] = ["extensions.lock", "fonts.lock"];
 
+/// The sidecar's member for [`ProjectHistory::not_ours`].
+const NOT_OURS: &str = "notOurs";
+
 /// A version the cloud doesn't have.
 #[derive(Clone, Debug)]
 pub struct Unsent {
@@ -16,7 +19,7 @@ pub struct Unsent {
 }
 
 /// The newest of the versions `one` was sent in place of.
-fn squashed(one: ObjectId) -> String {
+pub(crate) fn squashed(one: ObjectId) -> String {
     format!("refs/local/squashed/{one}")
 }
 /// `log` with the versions each one was sent in place of after it.
@@ -119,13 +122,22 @@ impl ProjectHistory {
         repo.point(MAIN, one, Some(head))?;
         Ok(one)
     }
+    /// Makes the version the shared history starts again from: the files of
+    /// `from`, with nothing before it. It is to be sent; this Mac goes on
+    /// from it by pulling it, as the others do.
+    pub fn restart_from(&self, from: ObjectId, author: &Author, message: &str) -> Result<ObjectId> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        let tree = repo.version(from)?.tree;
+        let one = repo.commit(tree, &[], author, message)?;
+        repo.flush(tree, Some(from), one)?;
+        Ok(one)
+    }
 
-    /// What the versions the cloud doesn't have hold, for a push.
-    pub fn unsent_objects(&self) -> Result<Vec<ObjectId>> {
-        match (self.repo()?, self.head()?) {
-            (Some(repo), Some(head)) => Ok(repo.new_objects(head, self.cloud_head()?)?),
-            _ => Ok(vec![]),
-        }
+    /// What the versions up to `to` that the cloud doesn't have hold, for a
+    /// push. A save made while it goes on waits for the next one.
+    pub fn unsent_objects(&self, to: ObjectId) -> Result<Vec<ObjectId>> {
+        Ok(self.existing()?.new_objects(to, self.cloud_head()?)?)
     }
     /// An object as the cloud takes it: a loose Git object.
     pub fn object(&self, id: ObjectId) -> Result<Vec<u8>> {
@@ -192,6 +204,24 @@ impl ProjectHistory {
             repo.point(BEFORE_SHARE, head, before)?;
         }
         repo.point(MAIN, shared, Some(head))?;
+        Ok(())
+    }
+    /// Files the project names that the cloud didn't give as this project's,
+    /// by SHA-256. This Mac may have one for another reason: it is never
+    /// used here, or the next push would hand it to whoever named it.
+    pub fn not_ours(&self) -> Result<BTreeSet<String>> {
+        let sidecar = self.sidecar()?;
+        let list = sidecar.other.get(NOT_OURS).and_then(serde_json::Value::as_array);
+        Ok(list.into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_owned())).collect())
+    }
+    pub fn set_not_ours(&self, files: &BTreeSet<String>) -> Result<()> {
+        self.update_sidecar(|sidecar| {
+            if files.is_empty() {
+                sidecar.other.remove(NOT_OURS);
+            } else {
+                sidecar.other.insert(NOT_OURS.into(), serde_json::json!(files));
+            }
+        })?;
         Ok(())
     }
     /// What stays on this Mac for a project whose own such values are `now`:

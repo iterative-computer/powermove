@@ -9956,6 +9956,12 @@
         },
         project: (o) => run("export_project", o ?? {}),
       },
+      sharing: {
+        status: () => run("project_history", { op: "status" }),
+        versions: (o) => run("project_history", { op: "versions", ...(o ?? {}) }),
+        pull: (o) => run("pull_project", o ?? {}),
+        push: () => run("push_project", {}),
+      },
       commands: {
         list: async (query) => {
           const r = call("list_commands", query ? { query } : {});

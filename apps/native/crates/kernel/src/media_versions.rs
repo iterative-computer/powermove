@@ -2,6 +2,7 @@
 //! inside the attached native archive, or already verified embedded media.
 use crate::{
     media_archive::Original,
+    project_files::Finds,
     project_io::{MediaEntry, MediaSource, MediaTable},
 };
 use pm_model::shared_tree::descriptor;
@@ -90,6 +91,38 @@ fn validate_record(id: &str, record: &Value) -> Result<(), String> {
         return Err(invalid("Invalid retained original record"));
     }
     Ok(())
+}
+/// The versions of `root`'s media with those of `theirs`, whose word counts
+/// where both name one. `None` when `theirs` names none.
+pub(crate) fn joined(root: &Node, theirs: &Value) -> Result<Option<Value>, String> {
+    let Some(new) = theirs.get(FIELD) else {
+        return Ok(None);
+    };
+    let mut both = manifest(root)?;
+    let assets = [root.get("assets").map(Node::to_value), theirs.get("assets").cloned()];
+    for (id, record) in new.get("originals").and_then(Value::as_object).into_iter().flatten() {
+        let id = id.as_str().ok_or("Invalid retained original ID")?;
+        validate_record(id, record)?;
+        if assets.iter().flatten().any(|assets| assets.get(id).is_some()) {
+            return Err(invalid(
+                "A retained original ID conflicts with a project asset",
+            ));
+        }
+    }
+    let members = both.as_object_mut().expect("a manifest");
+    for part in ["originals", "baselines", "owners"] {
+        let Some(new) = new.get(part).and_then(Value::as_object) else {
+            continue;
+        };
+        if members.get(part).and_then(Value::as_object).is_none() {
+            members.insert(part, Value::Object(Map::new()));
+        }
+        let here = members.get_mut(part).and_then(Value::as_object_mut).expect("an object");
+        for (id, value) in new {
+            here.insert(id.clone(), value.clone());
+        }
+    }
+    Ok(Some(both))
 }
 fn same_record(entry: &Value, original: &Original) -> bool {
     entry.get("sha256").and_then(Value::as_str) == Some(original.hash())
@@ -542,6 +575,7 @@ pub(crate) fn hydrate_archive(
     root: &Node,
     media: &mut MediaTable,
     archive: &crate::media_archive::Archive,
+    finds: &Finds,
 ) {
     hydrate_embedded(root, media, None);
     let Some(manifest) = root.get(FIELD).map(Node::to_value) else {
@@ -559,6 +593,12 @@ pub(crate) fn hydrate_archive(
             || media
                 .get(id)
                 .is_some_and(|entry| matches_record(entry, record))
+        {
+            continue;
+        }
+        if let (Finds::OriginalsBut(not), Some(sha256)) =
+            (finds, record.get("sha256").and_then(Value::as_str))
+            && not.contains(sha256)
         {
             continue;
         }

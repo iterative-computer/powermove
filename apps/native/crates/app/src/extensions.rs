@@ -2404,6 +2404,13 @@ impl Controller {
                 self.message = "extension.setEnabled takes [id, on].".into();
                 return true;
             };
+            // One this project loads for itself is on or off here alone.
+            if let Some(host) = &self.extensions.host
+                && host.switches_its_own(id)
+            {
+                host.set_enabled(id, on);
+                return true;
+            }
             let state = self.kernel.state();
             if !state.extensions.contains_key(id) {
                 self.message = format!("No installed extension {id}.");

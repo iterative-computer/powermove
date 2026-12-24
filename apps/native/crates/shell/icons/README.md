@@ -44,6 +44,8 @@ bars, knockouts by mask, no thinner strokes or outlines.
   (Pierre has no keyboard or command glyph).
 - `photo.svg`, `drive.svg`, `blocks.svg`: Settings' Media, Storage and Extensions tiles in the filled style
   (Pierre's image, server and extensions glyphs are outlines).
+- `check.svg`, `cloud-off.svg`: a shared project that is up to date, and one the cloud can't be reached for, in Pierre's 1.5 px line.
+- `bell.svg`, `team.svg`: Home's Notices, and a team (Pierre has neither); the team is `account.svg`'s person twice.
 - `prompt.svg`, `window.svg`: the tiles of Settings › Agents' apps that carry no mark of their own (a
   command-line tool, an app).
 - `pen.svg`: the Pen tool's nib (filled, with its slit and point); Pierre's pencil means

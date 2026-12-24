@@ -1,0 +1,359 @@
+//! The extensions a project uses, between the folders here and the
+//! workspace's lines. A version a project holds in place of its line's is on
+//! no line of the workspace's; here it follows one called [`HELD`], so that
+//! what two people do to it merges as on any other.
+use super::{
+    Loaded, Link, Shared, Step, Take, Taken, Uses,
+    ask::Extension,
+    lock::{Hold, Lock},
+};
+use crate::{
+    Result,
+    transfer::fetch_objects,
+    wire::{
+        ExtensionCloudId, ExtensionId, Sha1,
+        sync::{HeldExtension, LineMove, Refs, Stamp},
+    },
+};
+use pm_ext_history::{
+    Author, Choices, Clash, LineChange, ObjectId,
+    registry::{self, Place},
+};
+use pm_project_history::Unsent;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+/// The line of the versions a project holds.
+pub(super) const HELD: &str = "held";
+
+/// What a push adds to one line.
+pub(super) struct Outgoing {
+    pub extension: Extension,
+    pub key: String,
+    pub moves: LineMove,
+    /// Oldest first; the last is `moves.to`.
+    pub commits: Vec<ObjectId>,
+}
+
+/// Whoever moved a ref, as a version here says it. Someone this account
+/// isn't to know has no name.
+pub(super) fn author(by: &Stamp) -> Author {
+    Author::person(Some(by.user.as_ref().map_or("A member", |who| &who.name)))
+}
+
+impl Shared<'_> {
+    /// Remembers what the workspace blocked, for whatever loads extensions.
+    pub(super) fn note_blocked(&self, refs: &Refs) -> Result<()> {
+        let mut blocked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // What the answer covers: an extension it names no version of has
+        // none blocked any more.
+        for id in (refs.extensions.iter().map(|x| &x.id)).chain(refs.held.iter().map(|x| &x.id)) {
+            blocked.entry(id.to_string()).or_default();
+        }
+        for version in &refs.blocked {
+            blocked.entry(version.id.to_string()).or_default().insert(version.tree.to_string());
+        }
+        self.change_registry(|registry| {
+            registry.note_blocked(blocked);
+            Ok(())
+        })
+    }
+    /// Marks the versions this project holds in place of a line's: a member's
+    /// own copy for it, and whatever a guest changed or brought.
+    pub(super) fn note_holds(
+        &self,
+        now: &mut Lock,
+        before: &Lock,
+        uses: &Uses,
+        refs: &Refs,
+        link: Option<&Link>,
+    ) -> Result<()> {
+        let (registry, history) = (self.registry()?, self.extensions());
+        for (id, entry) in &mut now.entries {
+            let Some(loaded) = uses.loaded.iter().find(|x| x.cloud_id == id.as_str()) else {
+                // Not on this Mac: it stays as others said.
+                continue;
+            };
+            let own = matches!(
+                registry.find(&loaded.folder).map(|found| found.place),
+                Some(Place::Project { .. })
+            );
+            if !own && !refs.role.is_guest() {
+                entry.set_hold(None);
+                continue;
+            }
+            if let Some(earlier) = before.entries.get(id)
+                && (earlier.hold.is_some() || earlier.tree == entry.tree)
+            {
+                entry.set_hold(earlier.hold);
+                continue;
+            }
+            let base = |commit: Option<ObjectId>| Some(Hold { base: commit.map(Sha1) });
+            let hold = if refs.role.is_guest() {
+                let workspace = link.map_or("", |link| link.workspace.as_str());
+                let line = if link.is_some() { history.line(&loaded.key, workspace)? } else { None };
+                match line {
+                    Some(_) if history.line_has(&loaded.key, workspace, entry.tree.0)? => None,
+                    Some(line) => {
+                        let head = history.head(&loaded.key)?.map(|head| head.id);
+                        base(match head {
+                            Some(head) => history.merge_base(&loaded.key, head, line)?,
+                            None => None,
+                        })
+                    }
+                    None => base(None),
+                }
+            } else {
+                let copy = registry.copy(self.id(), id.as_str());
+                let from = copy.and_then(|copy| copy.held.as_deref());
+                base(from.and_then(|hex| ObjectId::from_hex(hex.as_bytes()).ok()))
+            };
+            entry.set_hold(hold);
+        }
+        Ok(())
+    }
+    /// Brings what history `key` lacks of the workspace's line up to `commit`
+    /// here. Nothing takes it in yet.
+    pub(super) fn fetch_line(&self, link: &Link, key: &str, commit: ObjectId) -> Result<()> {
+        let (history, workspace) = (self.extensions(), link.workspace.as_str());
+        let have = history.line(key, workspace)?;
+        if have == Some(commit) {
+            return Ok(());
+        }
+        let frames = self.fetch_frames(link, key, commit, have.as_slice())?;
+        let held = history.lock()?;
+        let without = history.without_files(key, &frames)?;
+        if !history.import_line(&held, key, workspace, &frames, commit, &without)?
+            && let Some(have) = have
+            && !history.contains(key, have, commit)?
+        {
+            history.line_restarted(&held, key, workspace, &frames, commit)?;
+        }
+        Ok(())
+    }
+    /// Brings a version held in this project here, as the newest of `line`.
+    pub(super) fn fetch_held(
+        &self,
+        link: &Link,
+        key: &str,
+        line: &str,
+        version: &HeldExtension,
+    ) -> Result<()> {
+        let history = self.extensions();
+        let tree = version.tree.0;
+        let frames = match history.lacks(key, &[tree])?[..] {
+            [] => vec![],
+            _ => self.fetch_frames(link, key, tree, &[])?,
+        };
+        let held = history.lock()?;
+        let base = version.base.map(|base| base.0);
+        history.follow_tree(&held, key, line, &frames, tree, base)?;
+        Ok(())
+    }
+    fn fetch_frames(
+        &self,
+        link: &Link,
+        key: &str,
+        want: ObjectId,
+        have: &[ObjectId],
+    ) -> Result<Vec<u8>> {
+        let history = self.extensions();
+        let mut frames = vec![];
+        fetch_objects(
+            self.cloud,
+            &link.project,
+            &[want],
+            have,
+            &|ids| Ok(history.lacks(key, ids)?),
+            &mut |more| {
+                frames.extend_from_slice(more);
+                Ok(())
+            },
+            self.transfer,
+        )?;
+        Ok(frames)
+    }
+    /// Takes what is new on a line into `loaded`'s folder. The project's lock
+    /// changes for it only if the folder has more than the line does.
+    pub(super) fn take_line(
+        &self,
+        loaded: &Loaded,
+        line: &str,
+        newest: ObjectId,
+        by: &Author,
+        choices: &Choices,
+    ) -> Step<Option<Vec<Clash>>> {
+        let root = loaded.folder.parent().unwrap_or(&loaded.folder);
+        let taken = self.mac.take(&Take {
+            root,
+            id: &loaded.id,
+            key: &loaded.key,
+            line,
+            choices,
+            by,
+            message: "Pulled",
+        });
+        match taken.map_err(crate::Error::Here)? {
+            Taken::Nothing => return Ok(None),
+            Taken::Clashed(clashes) => return Ok(Some(clashes)),
+            Taken::Taken => {}
+        }
+        let tree = self.extensions().head(&loaded.key)?.map(|head| head.tree);
+        if tree == Some(newest) {
+            self.settled(&loaded.cloud_id, newest)?;
+        }
+        self.mac.extensions_changed();
+        Ok(None)
+    }
+    /// The folder of `cloud_id` holds what everyone has: this Mac says
+    /// nothing new of it.
+    pub(super) fn settled(&self, cloud_id: &str, tree: ObjectId) -> Result<()> {
+        self.change_registry(|registry| {
+            let mut trees = registry.trees(self.id()).cloned().unwrap_or_default();
+            trees.insert(cloud_id.to_owned(), tree.to_string());
+            registry.set_trees(self.id(), trees)
+        })
+    }
+
+    /// What this push adds to the lines: every change of an extension's files
+    /// across the versions it sends, ending with the folder's now. Only a
+    /// member's, and only of extensions the project doesn't hold.
+    pub(super) fn outgoing_lines(
+        &self,
+        workspace: &str,
+        refs: &Refs,
+        uses: &Uses,
+        versions: &[(Unsent, Lock)],
+    ) -> Result<Vec<Outgoing>> {
+        let now = Lock::of(&uses.lock)?;
+        let (history, mut out) = (self.extensions(), vec![]);
+        if refs.role.is_guest() {
+            return Ok(out);
+        }
+        for (id, entry) in now.entries.iter().filter(|(_, entry)| entry.hold.is_none()) {
+            let Some(loaded) = uses.loaded.iter().find(|x| x.cloud_id == id.as_str()) else {
+                continue;
+            };
+            let line = refs.extensions.iter().find(|line| line.id == *id);
+            // One this project hasn't used yet isn't in its refs.
+            let known = history.line(&loaded.key, workspace)?.map(Sha1);
+            let from = line.map(|line| line.commit).or(known);
+            let mut trees = match from {
+                Some(_) => changes(id, versions, &self.locks_before(versions)?),
+                // A new line has no past.
+                None => vec![],
+            };
+            let there = line.is_some_and(|line| line.tree.0 == loaded.tree);
+            if trees.last() != Some(&loaded.tree) && !(trees.is_empty() && there) {
+                trees.push(loaded.tree);
+            }
+            if trees.is_empty() {
+                continue;
+            }
+            let mut with = vec![];
+            for tree in trees {
+                with.push(LineChange {
+                    tree,
+                    merged: history.merged_by(&loaded.key, workspace, tree)?,
+                });
+            }
+            let held = history.lock()?;
+            let commits =
+                history.line_commits(&held, &loaded.key, workspace, &loaded.folder, &with)?;
+            let Some(&to) = commits.last() else {
+                continue;
+            };
+            out.push(Outgoing {
+                extension: Extension {
+                    cloud_id: id.clone(),
+                    id: entry.id.clone(),
+                    tree: Sha1(loaded.tree),
+                },
+                key: loaded.key.clone(),
+                moves: LineMove {
+                    id: id.clone(),
+                    extension_id: entry.id.clone(),
+                    from,
+                    to: Sha1(to),
+                },
+                commits,
+            });
+        }
+        Ok(out)
+    }
+    /// The locks of the versions the first outgoing ones came after.
+    fn locks_before(&self, versions: &[(Unsent, Lock)]) -> Result<BTreeMap<ObjectId, Lock>> {
+        let ours: BTreeSet<_> = versions.iter().map(|(v, _)| v.version.id).collect();
+        let before = versions.iter().flat_map(|(v, _)| &v.parents).filter(|id| !ours.contains(*id));
+        before.map(|id| Ok((*id, self.lock_of(Some(*id))?))).collect()
+    }
+    /// Where the library's extension is on this Mac, or will be: the person's
+    /// own folder of it, or the workspace's shelf.
+    pub(super) fn library(&self, id: &ExtensionCloudId, name: &ExtensionId) -> Result<Loaded> {
+        let folder = (self.registry()?.library_folder(id.as_str())).unwrap_or_else(|| {
+            self.profile.join(registry::TEAM).join(id.as_str()).join(name.as_str())
+        });
+        self.at(id, name, folder)
+    }
+    /// Where this project's own copy is, or will be.
+    pub(super) fn own_copy(&self, id: &ExtensionCloudId, name: &ExtensionId) -> Result<Loaded> {
+        let folder = self.profile.join(registry::PROJECT).join(self.id());
+        self.at(id, name, folder.join(id.as_str()).join(name.as_str()))
+    }
+    pub(super) fn at(&self, id: &ExtensionCloudId, name: &ExtensionId, folder: PathBuf) -> Result<Loaded> {
+        let key = pm_ext_history::key(&folder, name.as_str());
+        let tree = match self.extensions().head(&key)? {
+            Some(head) => head.tree,
+            None => pm_ext_history::no_files(),
+        };
+        Ok(Loaded {
+            cloud_id: id.to_string(),
+            id: name.to_string(),
+            folder,
+            key,
+            tree,
+        })
+    }
+    /// The extension folder and history a cloud id has here, whether the
+    /// project loads it now or not.
+    pub(super) fn key_of(&self, id: &ExtensionCloudId, uses: &Uses) -> Result<Option<String>> {
+        if let Some(loaded) = uses.loaded.iter().find(|x| x.cloud_id == id.as_str()) {
+            return Ok(Some(loaded.key.clone()));
+        }
+        let registry = self.registry()?;
+        let outside = registry.outside(self.id());
+        let folder = (outside.into_iter().find(|x| x.cloud_id == id.as_str()).map(|x| x.folder))
+            .or_else(|| registry.library_folder(id.as_str()));
+        Ok(folder.and_then(|folder| registry.find(&folder)).map(|found| found.key))
+    }
+}
+/// The files `id` went through: one for each version that has others than
+/// every version it follows.
+fn changes(
+    id: &ExtensionCloudId,
+    versions: &[(Unsent, Lock)],
+    before: &BTreeMap<ObjectId, Lock>,
+) -> Vec<ObjectId> {
+    let of = |lock: &Lock| {
+        let entry = lock.entries.get(id).filter(|entry| entry.hold.is_none());
+        entry.map(|entry| entry.tree.0)
+    };
+    let mut known: BTreeMap<ObjectId, Option<ObjectId>> =
+        before.iter().map(|(id, lock)| (*id, of(lock))).collect();
+    let mut out = vec![];
+    for (sent, lock) in versions {
+        let tree = of(lock);
+        known.insert(sent.version.id, tree);
+        if let Some(tree) = tree
+            && !sent.parents.iter().any(|parent| known.get(parent) == Some(&Some(tree)))
+            // Used again, or for the first time, as the line has it.
+            && (sent.parents.is_empty()
+                || sent.parents.iter().any(|parent| known.get(parent).is_some_and(Option::is_some)))
+        {
+            out.push(tree);
+        }
+    }
+    out
+}

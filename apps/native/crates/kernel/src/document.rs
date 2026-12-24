@@ -2401,6 +2401,18 @@ impl DocumentStore {
     pub(crate) fn publish_memory(&mut self, next: Value) -> Result<(), TransactionError> {
         self.publish_metadata(next, crate::memory_metadata::FIELDS)
     }
+    /// The originals `project`'s versions of media are join those here. They
+    /// stay when the step that brought the project is undone.
+    pub(crate) fn take_versions(&mut self, project: &Value) -> Result<(), TransactionError> {
+        let root = self.root().ok_or(TransactionError::NoDocument)?;
+        let both = crate::media_versions::joined(root, project).map_err(TransactionError::Invalid)?;
+        let Some(both) = both else {
+            return Ok(());
+        };
+        let field = crate::media_versions::FIELD;
+        let next = Value::Object([(field.into(), both)].into_iter().collect());
+        self.publish_metadata(next, &[field])
+    }
     fn publish_metadata(&mut self, next: Value, fields: &[&str]) -> Result<(), TransactionError> {
         let root = self.root().ok_or(TransactionError::NoDocument)?;
         let ops = crate::memory_metadata::patches_for(root, &next, fields);
@@ -2434,9 +2446,13 @@ impl DocumentStore {
             crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
         }
     }
-    pub(crate) fn hydrate_originals(&mut self, archive: &crate::media_archive::Archive) {
+    pub(crate) fn hydrate_originals(
+        &mut self,
+        archive: &crate::media_archive::Archive,
+        finds: &crate::project_files::Finds,
+    ) {
         if let Some(root) = self.root().cloned() {
-            crate::media_versions::hydrate_archive(&root, &mut self.file.media, archive);
+            crate::media_versions::hydrate_archive(&root, &mut self.file.media, archive, finds);
         }
     }
 

@@ -1,0 +1,165 @@
+//! The versions a project holds in place of its library's: a guest's change
+//! that a member adds or undoes, and an earlier version somebody went back
+//! to. Each is a change of the project like any other: the next push sends
+//! it.
+use super::{
+    Answers, Asked, Loaded, Shared, Step, Stop,
+    ask::{Conflicts, Extension, Question, Reply},
+    lines::author,
+};
+use crate::{
+    Error, Result,
+    person::Action,
+    wire::{
+        ExtensionCloudId, ExtensionId,
+        sync::{ExtensionTree, HeldExtension, Refs},
+    },
+};
+use pm_ext_history::Choices;
+
+/// What became of a version the project held.
+#[derive(Clone, Debug)]
+pub enum Settled {
+    Done,
+    Ask(Asked),
+}
+impl Settled {
+    pub(super) fn of(step: Step<()>) -> Result<Self> {
+        match step {
+            Ok(()) => Ok(Self::Done),
+            Err(Stop::Ask(asked)) => Ok(Self::Ask(*asked)),
+            Err(Stop::Failed(error)) => Err(error),
+        }
+    }
+}
+
+impl Shared<'_> {
+    /// Adds a guest's change to the library: the person says yes to exactly
+    /// the version shown, it merges with what the library has by now, and
+    /// the project uses the library's again.
+    pub fn add_guest_change(&self, id: &ExtensionCloudId, answers: &Answers) -> Result<Settled> {
+        Settled::of(self.adding(id, answers))
+    }
+    fn adding(&self, id: &ExtensionCloudId, answers: &Answers) -> Step<()> {
+        let link = self.linked()?;
+        let refs = self.refs(&link)?;
+        let held = held(&refs, id)?;
+        if held.guest.is_some() {
+            let readers = self.transfer.ask(|_| self.cloud.exposure(&link.project))?.guests;
+            let guests: Vec<_> = readers.iter().map(|reader| reader.id.clone()).collect();
+            let question = Question::GuestChange {
+                extension: extension(held),
+                by: held.guest.clone(),
+                guests: readers,
+            };
+            if self.person.is_none() || answers.reply(question.clone())? != Reply::Yes {
+                return Err(question.ask().into());
+            }
+            let version = ExtensionTree::new(&held.id, held.tree);
+            let action = Action::AcceptGuestChange {
+                project: link.project.clone(),
+                version: version.clone(),
+                guests: guests.clone(),
+            };
+            let yes = self.signed(&action, "add a guest’s change to your library")?;
+            self.cloud.accept_change(&link.project, &version, &guests, yes)?;
+        }
+        let library = self.library_with_line(&refs, &link, &held.id, &held.extension_id)?;
+        // From where it was made, onto what the library has.
+        let line = format!("add-{}", held.tree);
+        self.fetch_held(&link, &library.key, &line, held)?;
+        let by = author(held.guest.as_ref().unwrap_or(&held.by));
+        let clashes =
+            self.take_line(&library, &line, held.tree.0, &by, &answers.extensions)?;
+        if let Some(clashes) = clashes {
+            let conflicts = Conflicts {
+                extensions: vec![(extension(held), clashes)],
+                ..Conflicts::default()
+            };
+            return Err(Question::Conflicts(conflicts).ask().into());
+        }
+        self.let_go(&held.id, &held.extension_id)?;
+        Ok(())
+    }
+    /// The project uses the library's newest version again. What the held
+    /// one had stays in its history.
+    pub fn use_newest(&self, id: &ExtensionCloudId) -> Result<Settled> {
+        Settled::of(self.letting_go(id))
+    }
+    fn letting_go(&self, id: &ExtensionCloudId) -> Step<()> {
+        let link = self.link()?;
+        let refs = match &link {
+            Some(link) => self.refs(link)?,
+            None => Refs::none(),
+        };
+        if refs.role.is_guest() {
+            return Err(Error::Here("Only a member can undo this.".into()).into());
+        }
+        // One held here since the last push is known to this Mac alone.
+        let here = self.registry()?.copy(self.id(), id.as_str()).map(|copy| copy.id.clone());
+        let name = match here.and_then(ExtensionId::new) {
+            Some(name) => name,
+            None => held(&refs, id)?.extension_id.clone(),
+        };
+        if let Some(link) = &link
+            && refs.extensions.iter().any(|line| line.id == *id)
+        {
+            self.library_with_line(&refs, link, id, &name)?;
+        } else if !self.library(id, &name)?.folder.is_dir() {
+            return Err(Error::Here("The library doesn’t have this extension.".into()).into());
+        }
+        Ok(self.let_go(id, &name)?)
+    }
+    /// The member's folder of the library's extension, with what its line
+    /// has. One a guest brought has no line yet, and starts empty.
+    fn library_with_line(
+        &self,
+        refs: &Refs,
+        link: &super::Link,
+        id: &ExtensionCloudId,
+        name: &ExtensionId,
+    ) -> Step<Loaded> {
+        let library = self.library(id, name)?;
+        if !(self.registry()?.library_roots().iter()).any(|root| library.folder.starts_with(root)) {
+            let workspace = link.workspace.as_str();
+            self.change_registry(|registry| {
+                registry.put_team(id.as_str(), name.as_str(), workspace)
+            })?;
+        }
+        if let Some(line) = refs.extensions.iter().find(|line| line.id == *id) {
+            self.fetch_line(link, &library.key, line.commit.0)?;
+            let (workspace, by) = (link.workspace.as_str(), author(&line.by));
+            let clashes =
+                self.take_line(&library, workspace, line.tree.0, &by, &Choices::default())?;
+            if clashes.is_some() {
+                return Err(Error::Here("Pull first, then try again.".into()).into());
+            }
+        }
+        Ok(library)
+    }
+    /// This project stops loading its own copy.
+    fn let_go(&self, id: &ExtensionCloudId, name: &ExtensionId) -> Result<()> {
+        self.change_registry(|registry| {
+            registry.end_copy(self.id(), id.as_str());
+            // `None`: not shared, so it loads the Library's by itself.
+            let Some(mut uses) = registry.uses(self.id()).cloned() else {
+                return Ok(());
+            };
+            uses.insert(id.to_string(), name.to_string());
+            registry.set_uses(self.id(), uses)
+        })?;
+        self.mac.extensions_changed();
+        Ok(())
+    }
+}
+fn held<'a>(refs: &'a Refs, id: &ExtensionCloudId) -> Result<&'a HeldExtension> {
+    (refs.held.iter().find(|held| held.id == *id))
+        .ok_or_else(|| Error::Here("This project uses the library’s version already.".into()))
+}
+fn extension(held: &HeldExtension) -> Extension {
+    Extension {
+        cloud_id: held.id.clone(),
+        id: held.extension_id.clone(),
+        tree: held.tree,
+    }
+}

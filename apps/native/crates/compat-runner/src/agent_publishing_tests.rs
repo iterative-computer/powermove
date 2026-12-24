@@ -34,6 +34,9 @@ impl ExtensionHost for Host {
     fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
     }
+    fn project_roots(&self, project: &str) -> Vec<PathBuf> {
+        pm_ext_history::registry::project_roots(&self.profile, project)
+    }
     fn history(&self) -> PathBuf {
         self.history.clone()
     }
@@ -327,7 +330,7 @@ fn forks_copy_a_pristine_base_and_rebases_merge_upstream_changes() {
     fs::write(builtin.join("manifest.json"), manifest("1.1.0")).unwrap();
     fs::write(builtin.join("index.tsx"), "a\nb\nc\nD\ne\n").unwrap();
     let stage = f.stage("run-2");
-    let rebased = rebase(&f.host, "timeline-fork", &stage.staging).unwrap();
+    let rebased = rebase(&f.host, "timeline-fork", &stage).unwrap();
     assert_eq!(rebased["conflicts"], json!([]));
     assert_eq!(
         rebased["mergedFiles"],
@@ -359,14 +362,14 @@ fn forks_copy_a_pristine_base_and_rebases_merge_upstream_changes() {
 
     fs::write(builtin.join("index.tsx"), "a\nX\nc\nd\ne\n").unwrap();
     let stage = f.stage("run-3");
-    let rebased = rebase(&f.host, "timeline-fork", &stage.staging).unwrap();
+    let rebased = rebase(&f.host, "timeline-fork", &stage).unwrap();
     assert_eq!(rebased["conflicts"], json!(["index.tsx"]));
     assert_eq!(
         fs::read_to_string(stage.staging.join("timeline-fork/index.tsx")).unwrap(),
         "a\nB\nc\nd\ne\n"
     );
     assert_eq!(
-        rebase(&f.host, "timeline", &stage.staging)
+        rebase(&f.host, "timeline", &stage)
             .unwrap_err()
             .message,
         "Only user extensions can be rebased: timeline"
@@ -571,6 +574,7 @@ fn a_save_during_a_publication_wins_and_the_whole_run_is_undone() {
         folders: ["a-one", "b-two"]
             .map(|id| Replaced {
                 id: id.into(),
+                root: None,
                 files: Some(files.join(id)),
                 displaced: None,
                 message: None,
@@ -723,4 +727,74 @@ fn a_fork_starts_as_powermoves_version_and_a_removal_is_recorded() {
             .is_empty()
     );
     assert_eq!(head.trailer("Action"), Some("removed"));
+}
+
+/// An agent in a shared project edits the copy that project loads; yours of
+/// the same id, and every other project, stay as they are.
+#[test]
+fn an_agent_in_a_shared_project_edits_the_copy_it_loads() {
+    use pm_ext_history::registry::Registry;
+    const STUDIO: &str = "ext_00000000-0000-4000-8000-000000000001";
+    let f = Fixture::new();
+    extension(&f.live(), "glow", "mine");
+    let profile = f.dir.path();
+    let held = f.host.hold().unwrap();
+    let shelf = Registry::change(profile, &held, |r| {
+        r.set_uses("project-a", [(STUDIO.to_owned(), "glow".to_owned())].into())?;
+        r.put_team(STUDIO, "glow", "w1")
+    })
+    .unwrap();
+    drop(held);
+    extension(shelf.parent().unwrap(), "glow", "studio");
+    let read = |folder: &Path| fs::read_to_string(folder.join("index.tsx")).unwrap();
+    let publishes = |stage: &Stage, body: &str| {
+        fs::write(stage.staging.join("glow/index.tsx"), body).unwrap();
+        publish(&f.host, stage, &[change("glow", "updated")], "Claude")
+    };
+
+    let stage = f.stage("run-1");
+    assert_eq!(read(&stage.staging.join("glow")), "studio");
+    publishes(&stage, "studio, by the agent").unwrap();
+    assert_eq!(read(&shelf), "studio, by the agent");
+    assert_eq!(read(&f.live().join("glow")), "mine");
+    // Recorded as the team's extension, not as yours.
+    let head = |folder: &Path| {
+        f.host.versions().head(&pm_ext_history::key(folder, "glow")).unwrap()
+    };
+    assert!(head(&shelf).unwrap().message.contains("synthetic"));
+    assert!(head(&f.live().join("glow")).is_none());
+
+    restore(&f.host, "project-a", "run-1", None).unwrap();
+    assert_eq!(read(&shelf), "studio");
+    assert_eq!(read(&f.live().join("glow")), "mine");
+
+    let stage = f.stage("run-2");
+    fs::remove_dir_all(stage.staging.join("glow")).unwrap();
+    let removed = publish(&f.host, &stage, &[change("glow", "removed")], "Claude").unwrap_err();
+    assert!(removed.message.contains("shared with this project"), "{}", removed.message);
+    assert_eq!(read(&shelf), "studio");
+
+    // Cut off with the folder already moved, it goes back where it was.
+    let stage = f.stage("run-3");
+    let mut cut = false;
+    for step in ["swap 1", "swapped"] {
+        crash::at(Some(step));
+        cut |= publishes(&stage, "half").is_err_and(|e| e.message.contains(KILLED));
+        crash::at(None);
+        drop(f.host.hold().unwrap());
+        if read(&shelf) == "half" {
+            break;
+        }
+        assert_eq!(read(&shelf), "studio");
+    }
+    assert!(cut);
+    assert_eq!(read(&f.live().join("glow")), "mine");
+    assert_eq!(journals(&f), 0);
+
+    let elsewhere = prepare(&f.host, &profile.join("other"), "project-b", "run-4").unwrap();
+    assert_eq!(read(&elsewhere.staging.join("glow")), "mine");
+    let new = f.stage("run-5");
+    extension(&new.staging, "sparkle", "new");
+    publish(&f.host, &new, &[change("sparkle", "created")], "Claude").unwrap();
+    assert!(f.live().join("sparkle").is_dir());
 }

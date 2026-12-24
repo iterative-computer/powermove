@@ -620,6 +620,8 @@ impl Controller {
                     }
                 }
                 Outbound::HideHome => v.hide_home(cx),
+                Outbound::Share(id) => v.share_sheet(&id, cx),
+                Outbound::OpenShared(id) => v.open_from_cloud(&id, cx),
                 // Home's line about newer work in the original app.
                 Outbound::Command("bringInRecentWork") => {
                     let window = v.host.borrow().window.clone();
@@ -917,7 +919,44 @@ impl Controller {
                 v.pump(cx);
             });
         }
+        cx.defer(crate::collab::refresh_if_old);
         cx.notify();
+    }
+    /// Who has a shared project, by its id in the cloud.
+    pub(crate) fn share_sheet(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Ok(id) = crate::collab::id(id) else {
+            return;
+        };
+        let at = self.at();
+        cx.defer(move |cx| crate::collab::share_sheet::open(&id, at, cx));
+    }
+    /// Opens a shared project this Mac doesn't have.
+    pub(crate) fn open_from_cloud(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Ok(id) = crate::collab::id(id) else {
+            return;
+        };
+        let (window, this) = (self.at().window, cx.entity().downgrade());
+        let profile = self.profile.clone();
+        cx.defer(move |cx| {
+            let found = move |cloud: &pm_cloud_client::Cloud| {
+                Ok((cloud.project(&id)?, crate::document_paths::save_folder(&profile)))
+            };
+            crate::collab::run(cx, found, move |found, cx| match found {
+                Ok((project, folder)) => {
+                    let _ = this.update(cx, |v, cx| v.open_shared(project, folder, cx));
+                }
+                Err(error) => crate::collab::invite_sheet::refused(
+                    "This project can’t be opened.",
+                    &crate::collab::why(&error),
+                    &window,
+                ),
+            });
+        });
+    }
+    /// Where this window's cloud sheets go.
+    pub(crate) fn at(&self) -> crate::collab::person::At {
+        let host = self.host.borrow();
+        crate::collab::person::At { window: host.window.clone(), tokens: host.tokens.clone() }
     }
     /// Back to the project behind Home; a window without one keeps Home.
     pub(crate) fn hide_home(&mut self, cx: &mut Context<Self>) {

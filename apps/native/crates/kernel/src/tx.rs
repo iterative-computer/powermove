@@ -167,6 +167,18 @@ pub enum Call {
         expected_revision: u64,
         expected_document: u64,
     },
+    /// [`Call::Restore`] of what people who share the project made of it: it
+    /// brings the originals its versions of media are, which a restore
+    /// leaves as they are here.
+    TakeShared {
+        project: Value,
+        label: String,
+        expected_revision: u64,
+        expected_document: u64,
+    },
+    /// Looks again for the originals of the document's media versions that
+    /// weren't on this Mac. Changes nothing else.
+    FindOriginals,
     /// A short native edit (UI, MCP, agents): one step, or folded.
     Transact {
         label: Option<String>,
@@ -1011,6 +1023,7 @@ impl Project {
                 | Call::Workspace(_)
                 | Call::Memory(_)
                 | Call::ReconcileMissingDefinitions { .. }
+                | Call::FindOriginals
                 | Call::History(HistoryCall::Mark | HistoryCall::TurnBefore { .. })
         );
         let before_revision = self.revision();
@@ -1049,22 +1062,18 @@ impl Project {
                 expected_revision,
                 expected_document,
             } => {
-                let reply = if self.entry.is_some()
-                    || expected_document != self.store.doc_id()
-                    || expected_revision != self.revision()
-                {
-                    Reply::Throw(KernelError::Guard(
-                        "Project changed or an edit is open; all work was preserved".into(),
-                    ))
-                } else {
-                    match self.store.restore_project(project, &label, caller.origin) {
-                        Ok(commit) => Reply::Applied {
-                            revision: self.revision(),
-                            changed: commit.is_some(),
-                        },
-                        Err(error) => Reply::Throw(error.into()),
-                    }
-                };
+                let expected = (expected_document, expected_revision);
+                let reply = self.replace(project, &label, expected, caller.origin, false);
+                Handled::reply(self.ack(txid, None, None, reply))
+            }
+            Call::TakeShared {
+                project,
+                label,
+                expected_revision,
+                expected_document,
+            } => {
+                let expected = (expected_document, expected_revision);
+                let reply = self.replace(project, &label, expected, caller.origin, true);
                 Handled::reply(self.ack(txid, None, None, reply))
             }
             Call::History(h) => self.history(caller, txid, h),
@@ -1124,6 +1133,14 @@ impl Project {
             Call::OpenComposition { comp_id, document } => {
                 let ack = self.open_composition(caller, txid, comp_id, document);
                 Handled::reply(ack)
+            }
+            // The kernel looks once this returns.
+            Call::FindOriginals => {
+                let reply = Reply::Applied {
+                    revision: self.revision(),
+                    changed: false,
+                };
+                Handled::reply(self.ack(txid, None, None, reply))
             }
             Call::ReconcileMissingDefinitions {
                 effects,
@@ -2741,6 +2758,32 @@ impl Project {
         Ok(())
     }
 
+    /// The whole document for another, in one step. `shared`: with the
+    /// originals its versions of media are.
+    fn replace(
+        &mut self,
+        project: Value,
+        label: &str,
+        expected: (u64, u64),
+        origin: Origin,
+        shared: bool,
+    ) -> Reply {
+        if self.entry.is_some() || expected != (self.store.doc_id(), self.revision()) {
+            return Reply::Throw(KernelError::Guard(
+                "Project changed or an edit is open; all work was preserved".into(),
+            ));
+        }
+        if shared && let Err(error) = self.store.take_versions(&project) {
+            return Reply::Throw(error.into());
+        }
+        match self.store.restore_project(project, label, origin) {
+            Ok(commit) => Reply::Applied {
+                revision: self.revision(),
+                changed: commit.is_some(),
+            },
+            Err(error) => Reply::Throw(error.into()),
+        }
+    }
 
     fn workspace_call(&mut self, txid: Option<TxId>, call: WorkspaceCall) -> Ack {
         match call {

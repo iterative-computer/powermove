@@ -7,6 +7,7 @@ const BUILTINS: &[&str] = &[
     "tools",
     "add",
     "tasks",
+    "sync",
     "agent",
     "export",
     "panelLibrary",

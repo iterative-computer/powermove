@@ -259,12 +259,16 @@ pub struct Published {
     pub workspace: Value,
     pub ui_state: crate::state::UiState,
     pub dirty: bool,
+    /// A save would write something: that, or the project's metadata.
+    pub needs_save: bool,
     /// Independent note publication sequence; does not change composition revision.
     pub metadata_revision: u64,
     pub saving: bool,
     pub session: Option<crate::session::SessionMetadata>,
     pub media: crate::project_io::MediaTable,
     pub path: Option<std::path::PathBuf>,
+    /// [`Kernel::file_project`].
+    pub file_project: Option<String>,
     /// Set when an internal error stopped this project
     /// ([`Kernel::quarantine`]): this publication is the last one before
     /// the error, and the project takes no edits or saves until reopened.
@@ -1158,11 +1162,13 @@ fn publish_timed(
         workspace: p.workspace().clone(),
         ui_state: kernel.state().ui.get(project).cloned().unwrap_or_default(),
         dirty: store.is_dirty(),
+        needs_save: store.needs_save(),
         metadata_revision: store.metadata_revision(),
         saving: store.is_saving(),
         session: kernel.session_metadata(project),
         media: store.media().clone(),
         path: store.path().map(std::path::Path::to_path_buf),
+        file_project: kernel.file_project(project).map(str::to_owned),
         fault: None,
     };
     published.publication_work = publication_started.elapsed();
@@ -2165,11 +2171,13 @@ pub fn detached_publication(project: &str, stored: Value) -> Published {
         workspace: Value::Null,
         ui_state: Default::default(),
         dirty: false,
+        needs_save: false,
         metadata_revision: store.metadata_revision(),
         saving: false,
         session: None,
         media: store.media().clone(),
         path: None,
+        file_project: None,
         fault: None,
     }
 }

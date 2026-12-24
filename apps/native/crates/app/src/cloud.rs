@@ -833,6 +833,7 @@ impl CloudHost for Http {
             pm_telemetry::identify(id);
         }
         let account = Account {
+            id: me["user"]["id"].as_str().unwrap_or_default().to_owned(),
             email: me["user"]["email"].as_str().unwrap_or_default().to_owned(),
             handle: me["publisher"]["handle"].as_str().map(str::to_owned),
             image: me["user"]["image"].as_str().map(str::to_owned),
@@ -1305,6 +1306,16 @@ pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
     );
     Some(pm_cloud_client::Cloud::new(std::sync::Arc::new(transport)))
 }
+/// The account shared projects belong to; `None` signed out, or while it
+/// isn't known yet.
+pub fn shared_account(cx: &App) -> Option<pm_cloud_client::shared::Account> {
+    let cloud = cx.try_global::<Cloud>()?;
+    let account = cloud.account.as_ref().filter(|a| cloud.signed_in && !a.id.is_empty())?;
+    Some(pm_cloud_client::shared::Account {
+        id: account.id.clone(),
+        name: account.identity(),
+    })
+}
 /// Settings › Account reads this through the built-in facts.
 pub fn fact(cx: &App) -> Value {
     let Some(cloud) = cx.try_global::<Cloud>() else {
@@ -1513,7 +1524,13 @@ mod review {
     /// `GET /v2/billing` for a review state, shaped as the contract says.
     fn billing(state: &str) -> Value {
         // As the backend: Aerolite is the one plan offered (Aero isn't yet).
-        let plans = json!([{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]);
+        let mut plans = json!([{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]);
+        // The review's workspaces are of the day Aero is, or there'd be none.
+        if std::env::var_os("PM_NATIVE_REVIEW_CLOUD").is_some()
+            && let Some(plans) = plans.as_array_mut()
+        {
+            plans.push(json!({"id":"aero","name":"Aero","priceCents":1999,"credits":2500}));
+        }
         let extra = *EXTRA.lock().unwrap();
         if state == "free" {
             return json!({"plan":null,"status":null,"cancelAtPeriodEnd":false,
@@ -1660,6 +1677,12 @@ pub fn identity(cx: &App) -> Option<String> {
     } else {
         account.email.clone()
     })
+}
+/// The signed-in account's id, once the registry said it.
+pub fn account_id(cx: &App) -> Option<String> {
+    let cloud = cx.try_global::<Cloud>()?;
+    let account = cloud.account.as_ref().filter(|_| cloud.signed_in)?;
+    Some(account.id.clone()).filter(|id| !id.is_empty())
 }
 pub(crate) fn store_identity(cx: &App) -> Option<String> {
     let cloud = cx.try_global::<Cloud>()?;
@@ -2058,7 +2081,7 @@ pub fn cancel_checkout(cx: &mut App) {
 /// The Stripe page a billing call may open: Checkout or the Portal on
 /// Stripe's own hosts over https, or a local stack's page in a build that
 /// may use one. Kept canonical; nothing else is ever opened.
-fn billing_url(raw: &str) -> Option<String> {
+pub(crate) fn billing_url(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
     // Stripe's own Checkout links carry a `#…` fragment the page needs, so a
     // fragment is allowed on Stripe's hosts only.
@@ -2153,6 +2176,7 @@ fn follow_activation(cx: &mut App) {
     cx.spawn(async move |cx| {
         while rx.recv().await.is_ok() {
             cx.update(|cx| {
+                crate::sharing::look_at_all(cx);
                 let Some(cloud) = cx.try_global::<Cloud>() else {
                     return;
                 };
@@ -2285,6 +2309,7 @@ fn an_install_counts_unless_the_person_said_no() {
     std::fs::create_dir_all(profile.path().join("cloud")).unwrap();
     let write = |remember: bool| {
         let account = Account {
+            id: "person".into(),
             email: "person@example.com".into(),
             handle: None,
             image: None,

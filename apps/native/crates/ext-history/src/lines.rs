@@ -34,7 +34,7 @@ pub struct LineChange {
 const LINE_NAME: &str = "Powermove";
 const LINE_EMAIL: &str = "library@users.trypowermove.com";
 const LINE_MESSAGE: &str = "Version";
-fn line_commit(
+pub(crate) fn line_commit(
     repo: &gix::Repository,
     tree: ObjectId,
     parents: &[ObjectId],
@@ -84,7 +84,7 @@ fn name(space: &str, workspace: &str) -> Result<String> {
     Ok(format!("refs/{space}/ws/{workspace}/main"))
 }
 /// The line's newest commit this Mac has seen.
-fn seen(workspace: &str) -> Result<String> {
+pub(crate) fn seen(workspace: &str) -> Result<String> {
     name("remotes", workspace)
 }
 /// The newest commit this Mac offered to the line, taken or not.
@@ -462,7 +462,7 @@ impl History {
         }
         Ok(out)
     }
-    fn kept(&self, key: &str) -> Result<repo::Repo> {
+    pub(crate) fn kept(&self, key: &str) -> Result<repo::Repo> {
         repo::Repo::open(&self.dir(key))?.ok_or_else(|| fail("no history"))
     }
 }

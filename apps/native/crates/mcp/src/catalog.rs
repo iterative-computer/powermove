@@ -303,6 +303,8 @@ pub fn catalog() -> &'static Value {
             Value::String("panel_build".into()),
             Value::String("export_project".into()),
         ]);
+        value["app"].as_array_mut().unwrap().extend(crate::sharing::TOOLS.map(Value::from));
+        value["inspection"].as_array_mut().unwrap().push("project_history".into());
         value
     })
 }
@@ -592,6 +594,9 @@ pub const IMPLEMENTED: &[&str] = &[
     "manage_project",
     "save_project",
     "export_project",
+    "project_history",
+    "pull_project",
+    "push_project",
     "get_project_state",
     "get_timeline",
     "select_layers",
@@ -678,6 +683,9 @@ pub fn backing(name: &str) -> &'static str {
         }
         "open_panel" | "get_panel_state" | "interact_panel" => {
             "macOS shell/remote-DOM panel host, fresh semantic refs and stable element IDs"
+        }
+        "project_history" | "pull_project" | "push_project" => {
+            "the app's project history and the signed-in account's cloud"
         }
         "store_search" | "store_extension" | "store_source" => {
             "native Store same-origin bounded HTTP transport (search/detail/release/tree/file)"

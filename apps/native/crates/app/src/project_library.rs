@@ -12,6 +12,7 @@ use crate::{
         form::Format,
         kernel::KernelLibraryPort,
         model::*,
+        places::{Place, absent},
     },
     sheets::OpenSheet,
 };
@@ -48,6 +49,14 @@ use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc}
 /// never show it again across sessions.
 const HOME_AEROLITE_OFFER_DISMISSED: &str = "homeAeroliteOfferDismissed";
 
+/// Profile setting key: the workspace Home lists.
+const HOME_PLACE: &str = "projectsWorkspace";
+const WITH_ME: &str = "Shared with You";
+enum PlaceChoice {
+    Go(Place),
+    NewTeam,
+    Settings,
+}
 /// The account row's menu: label and command (None, a separator). A
 /// command with a menu-bar key shows it (Account Settings…, ⌘,).
 const ACCOUNT_MENU: [Option<(&str, &str)>; 4] = [
@@ -61,6 +70,8 @@ const ACCOUNT_MENU: [Option<(&str, &str)>; 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Menu {
     Sort,
+    /// The workspaces, at the top of the sidebar.
+    Places,
     Account,
     /// A card's "more" button: the actions of `menu_row`, as its
     /// right-click menu lists them.
@@ -79,6 +90,10 @@ pub enum Outbound {
     },
     /// The project is open: show it (this window) or bring its window forward.
     FocusProject(String),
+    /// A project only the cloud has: bring it to this Mac and open it.
+    OpenShared(String),
+    /// Who has access to a shared project, by its id in the cloud.
+    Share(String),
     /// Escape, or the project this window shows was opened again.
     HideHome,
     /// A menu command this window runs (Open…, New Project, Store, sign-in).
@@ -189,6 +204,10 @@ pub struct ProjectLibrary {
     notice: Option<String>,
     /// The files the project being created is made from.
     from_media: Option<crate::new_from_media::Media>,
+    /// The workspace whose projects are listed, while signed in.
+    place: Place,
+    /// Notices are shown in place of the projects.
+    notices: bool,
     /// v1's Home settings (`projectsSection`, `projectsSort`, `projectsView`)
     /// are written through the kernel, the only writer.
     kernel: KernelHandle,
@@ -253,8 +272,12 @@ impl ProjectLibrary {
             .settings
             .get(HOME_AEROLITE_OFFER_DISMISSED)
             == Some(&pm_model::Value::Bool(true));
+        let place = Place::from_key(&setting(HOME_PLACE));
+        controller.query.scope = crate::collab::scope(&place, cx);
         Self {
             slot_owner: None,
+            place,
+            notices: false,
             controller,
             delete_toast: None,
             sink,
@@ -416,6 +439,9 @@ impl ProjectLibrary {
                 .detach();
             }
             HostEffect::Reveal(path) => crate::platform::reveal(&path),
+            HostEffect::OpenShared(id) => self.open_shared(id, cx),
+            HostEffect::RestoreShared(id) => self.restore_shared(id, cx),
+            HostEffect::Share(id) => (self.sink)(Outbound::Share(id), cx),
             HostEffect::OpenEditor {
                 reply,
                 name,
@@ -615,9 +641,95 @@ impl ProjectLibrary {
         }
         let mut query = self.controller.query.clone();
         query.section = section;
+        self.notices = false;
         self.persist("projectsSection", section.key());
         let _ = self.controller.set_query(query);
         self.pump(cx);
+    }
+    /// Lists `place`'s projects. Nothing else in the app follows it.
+    pub(crate) fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.persist(HOME_PLACE, place.key());
+        self.place = place;
+        self.notices = false;
+        self.follow_place(cx);
+        cx.notify();
+    }
+    /// What the cloud says of the workspaces, or who is signed in, changed.
+    pub(crate) fn workspaces_changed(&mut self, cx: &mut Context<Self>) {
+        self.follow_place(cx);
+        self.notices &= self.controller.query.scope.is_some();
+        cx.notify();
+    }
+    fn follow_place(&mut self, cx: &mut Context<Self>) {
+        let scope = crate::collab::scope(&self.place, cx);
+        if scope == self.controller.query.scope {
+            return;
+        }
+        let mut query = self.controller.query.clone();
+        query.scope = scope;
+        let _ = self.controller.set_query(query);
+        self.pump(cx);
+    }
+    /// The workspace menu's rows and what each does (None, a separator).
+    fn places(&self, cx: &App) -> Vec<Option<(String, PlaceChoice)>> {
+        let Some(scope) = self.controller.query.scope.as_ref() else {
+            return vec![];
+        };
+        let mut teams: Vec<_> = scope.teams.iter().collect();
+        teams.sort_by_key(|(_, name)| name.to_lowercase());
+        let go = |label: String, place: Place| Some((label, PlaceChoice::Go(place)));
+        let mut rows = vec![go(crate::collab::own_name(cx), Place::Own)];
+        rows.extend(teams.into_iter().map(|(id, name)| go(name.clone(), Place::Team(id.clone()))));
+        rows.extend([None, go(WITH_ME.into(), Place::WithMe), None]);
+        if crate::collab::can_make_team(cx) {
+            rows.push(Some(("New Team…".into(), PlaceChoice::NewTeam)));
+        }
+        rows.push(Some(("Workspace Settings…".into(), PlaceChoice::Settings)));
+        rows
+    }
+    fn place_name(&self, cx: &App) -> Option<String> {
+        let scope = self.controller.query.scope.as_ref()?;
+        Some(match &scope.place {
+            Place::Own => crate::collab::own_name(cx),
+            Place::Team(id) => scope.teams.get(id).cloned().unwrap_or_default(),
+            Place::WithMe => WITH_ME.into(),
+        })
+    }
+    fn restore_shared(&mut self, id: String, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        // The answer may come at once, inside this view's update.
+        cx.defer(move |cx| {
+            let restore = move |cloud: &pm_cloud_client::Cloud| {
+                cloud.restore_project(&crate::collab::id(&id)?)
+            };
+            crate::collab::run(cx, restore, move |answer, cx| {
+                let _ = this.update(cx, |v, cx| match answer {
+                    Ok(_) => v.say(None, cx),
+                    Err(error) => v.say(Some(crate::collab::why(&error)), cx),
+                });
+                crate::collab::refresh(cx);
+            });
+        });
+    }
+    fn open_shared(&mut self, id: String, cx: &mut Context<Self>) {
+        (self.sink)(Outbound::OpenShared(id), cx);
+    }
+    fn new_team(&mut self, cx: &mut Context<Self>) {
+        let Some(window) = self.parent() else {
+            return;
+        };
+        let (tokens, this) = (self.tokens.clone(), cx.entity().downgrade());
+        // The sheet's answers arrive outside this view's update.
+        cx.defer(move |cx| {
+            crate::collab::team_sheet::open(&window, &tokens, cx, move |place, cx| {
+                let _ = this.update(cx, |v, cx| v.set_place(place, cx));
+            });
+        });
+    }
+    pub(crate) fn show_notices(&mut self, cx: &mut Context<Self>) {
+        self.notices = true;
+        crate::collab::read_notices(cx);
+        cx.notify();
     }
     fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
         let mut query = self.controller.query.clone();
@@ -859,6 +971,8 @@ fn fit_title(title: &str, titles: &[String], fits: usize) -> String {
         chars[chars.len() - end..].iter().collect::<String>()
     )
 }
+mod notices;
+
 #[cfg(test)]
 mod number_tests {
     use super::{Row, numbers};
@@ -873,6 +987,8 @@ mod number_tests {
             file: None,
             edited: false,
             open: false,
+            kept: Default::default(),
+            whereabouts: Default::default(),
         }
     }
     /// Acceptance run 20: four cards read "Run6 — Native". Each alike name
@@ -953,6 +1069,37 @@ impl ProjectLibrary {
     ) -> Stateful<Div> {
         kit.nav_row(id, symbol, label, count, selected)
             .debug_selector(|| id.into())
+    }
+    /// The sidebar's first row while signed in: whose projects are listed,
+    /// and the menu that changes it.
+    fn place_row(&self, kit: &Kit, name: String) -> Stateful<Div> {
+        let t = &kit.t;
+        let open = self.menu == Some(Menu::Places);
+        kit.wash(
+            div()
+                .id("home-workspace")
+                .debug_selector(|| "home-workspace".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(t.metrics.nav_row - t.metrics.list_gap))
+                .mb(px(t.space.md))
+                .px(px(t.space.md))
+                .gap(px(t.space.sm))
+                .rounded(px(t.space.md))
+                .role(Role::Button)
+                .tab_index(0)
+                .aria_label(format!("Workspace: {name}"))
+                .when(open, |d| d.bg(ink(t.colors.text, t.translucency.selected)))
+                .text_size(px(t.text_size.base))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(16.))
+                .text_color(rgb(t.colors.text))
+                .child(div().min_w_0().truncate().child(name))
+                .child(kit.symbol("composer.chevron", 12., Weight::Regular, t.colors.muted)),
+            kit::key("home-workspace"),
+            t.space.md,
+        )
     }
     /// The sidebar's foot on Free, above the account: Aerolite and the plan the
     /// backend offers, its button straight to Checkout; once dismissed, never
@@ -1074,12 +1221,23 @@ impl ProjectLibrary {
         };
         let place = match menu {
             Menu::Account => crate::v4_native::Place::Above(control),
-            Menu::Sort | Menu::Row => crate::v4_native::Place::Below(control),
+            Menu::Sort | Menu::Places | Menu::Row => crate::v4_native::Place::Below(control),
         };
         let options: Vec<Value> = match menu {
             Menu::Sort => [Sort::Recent, Sort::Name]
                 .into_iter()
                 .map(|sort| json!({"label": sort.label(), "checked": sort == self.controller.query.sort}))
+                .collect(),
+            Menu::Places => self
+                .places(cx)
+                .into_iter()
+                .map(|row| match row {
+                    Some((label, PlaceChoice::Go(place))) => {
+                        json!({"label": label, "checked": self.stands_in(&place)})
+                    }
+                    Some((label, _)) => json!({"label": label}),
+                    None => json!({"separator": true}),
+                })
                 .collect(),
             Menu::Account => ACCOUNT_MENU
                 .iter()
@@ -1138,9 +1296,25 @@ impl ProjectLibrary {
             .filter(|action| !(here && matches!(action, MenuAction::Open)))
             .collect()
     }
+    fn stands_in(&self, place: &Place) -> bool {
+        self.controller.query.scope.as_ref().is_some_and(|s| s.place == *place)
+    }
     /// Runs the item at `index` of `menu`.
     fn choose(&mut self, menu: Menu, index: usize, cx: &mut Context<Self>) {
         match menu {
+            Menu::Places => match self.places(cx).into_iter().nth(index).flatten() {
+                Some((_, PlaceChoice::Go(place))) => self.set_place(place, cx),
+                Some((_, PlaceChoice::NewTeam)) => self.new_team(cx),
+                Some((_, PlaceChoice::Settings)) => {
+                    // The page stands where Home does.
+                    let place = self.controller.query.scope.as_ref().map(|s| s.place.clone());
+                    cx.defer(move |cx| {
+                        crate::collab::settings::stand_on(&place.unwrap_or_default(), cx)
+                    });
+                    (self.sink)(Outbound::Command("workspaceSettings"), cx)
+                }
+                None => {}
+            },
             Menu::Sort => {
                 if let Some(sort) = [Sort::Recent, Sort::Name].get(index) {
                     self.set_sort(*sort, cx);
@@ -1199,6 +1373,10 @@ impl ProjectLibrary {
     /// one. Until it arrives the card shows its placeholder, then the image
     /// fades in.
     fn thumbnail(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        // Only the cloud has it: there is nothing here to draw.
+        if absent(&row.id).is_some() {
+            return None;
+        }
         if let Some(source) = row.summary.as_ref().and_then(|s| s.thumbnail.as_deref()) {
             if let Some((length, Some(image))) = self.thumbs.get(&row.id)
                 && *length == source.len()
@@ -1794,7 +1972,11 @@ impl ProjectLibrary {
                                 d.child("No Preview")
                             } else {
                                 d.opacity(0.5).child(kit.symbol(
-                                    "photo",
+                                    if absent(&row.id).is_some() {
+                                        "icloud.and.arrow.down"
+                                    } else {
+                                        "photo"
+                                    },
                                     t.metrics.symbol_toolbar,
                                     Weight::Regular,
                                     c.secondary,
@@ -2039,13 +2221,18 @@ impl Render for ProjectLibrary {
             .pb(px(m.dock_gap))
             .role(Role::Group)
             .aria_label("Home")
+            .children(self.place_name(cx).map(|name| {
+                self.place_row(&kit, name)
+                    .child(anchor(Menu::Places))
+                    .on_click(cx.listener(|v, _, window, cx| v.open_menu(Menu::Places, window, cx)))
+            }))
             .child(
                 self.nav_row(
                     &kit,
                     "home-recents",
                     ("clock.fill", "Recents".into()),
                     None,
-                    section != Section::Deleted,
+                    section != Section::Deleted && !self.notices,
                 )
                 .on_click(cx.listener(|v, _, _, cx| v.set_section(Section::Recents, cx))),
             )
@@ -2055,7 +2242,7 @@ impl Render for ProjectLibrary {
                     "home-trash",
                     ("trash", "Trash".into()),
                     None,
-                    section == Section::Deleted,
+                    section == Section::Deleted && !self.notices,
                 )
                 .on_click(cx.listener(|v, _, _, cx| v.set_section(Section::Deleted, cx))),
             )
@@ -2070,6 +2257,17 @@ impl Render for ProjectLibrary {
                 )
                 .on_click(cx.listener(|v, _, _, cx| (v.sink)(Outbound::Command("store"), cx))),
             )
+            .children(crate::collab::lists(cx).filter(|_| identity.is_some()).map(|lists| {
+                let waiting = lists.unread as usize + lists.invites.len();
+                self.nav_row(
+                    &kit,
+                    "home-notices",
+                    ("bell.fill", "Notices".into()),
+                    (waiting > 0).then_some(waiting),
+                    self.notices,
+                )
+                .on_click(cx.listener(|v, _, _, cx| v.show_notices(cx)))
+            }))
             .child(div().flex_1())
             .children(self.aero_offer(&kit, &account, window, cx))
             .child(match identity {
@@ -2116,6 +2314,10 @@ impl Render for ProjectLibrary {
             .or_else(|| self.notice.clone());
         // Newer work in the original app: one quiet line, never in the way.
         let recent = opening.is_none() && crate::recent_work::newer();
+        // An invite too, until it is answered.
+        let invite = (opening.is_none() && !recent)
+            .then(|| self.invite_line(&kit, cx))
+            .flatten();
         if self.new_project.is_none() && pm_shell::text::available(window) {
             let push = |identifier: &'static str, label: &'static str, symbol: &'static str, cx: &mut Context<Self>| {
                 let tokens = t.clone();
@@ -2158,6 +2360,7 @@ impl Render for ProjectLibrary {
             self.new_project = Some(new_project);
         }
         let sheet = (f32::from(window.viewport_size().width) - m.sidebar - m.dock_gap).max(0.);
+        let notices = self.notices;
         let search_width = SEARCH_MAX.min(sheet - SEARCH_ROOM).max(CARD_LEAST);
         let search = self
             .search
@@ -2188,12 +2391,15 @@ impl Render for ProjectLibrary {
                             .id("home-heading")
                             .flex_none()
                             .role(Role::Heading)
-                            .aria_label(format!("{}, {count}", section.title()))
+                            .aria_label(match notices {
+                                true => "Notices".to_owned(),
+                                false => format!("{}, {count}", section.title()),
+                            })
                             .text_role(&t, Text::Headline)
-                            .child(section.title()),
+                            .child(if notices { "Notices" } else { section.title() }),
                     ),
                 )
-                .child(search)
+                .children((!notices).then_some(search))
                 .child(
                     side()
                         .justify_end()
@@ -2301,6 +2507,7 @@ impl Render for ProjectLibrary {
                     .aria_label(name.clone())
                     .child(name)
             }))
+            .children(invite)
             .children(recent.then(|| {
                 div()
                     .id("home-recent-work")
@@ -2412,7 +2619,7 @@ impl Render for ProjectLibrary {
             .px(px(INSET))
             .pb(px(t.space.md))
             .child(title_row)
-            .child(controls_row)
+            .children((!notices).then_some(controls_row))
             .children(header_slots);
         // Body: cards or rows; an empty section says so with v1's copy.
         let width = (sheet - 2. * INSET).max(0.);
@@ -2442,6 +2649,7 @@ impl Render for ProjectLibrary {
                 .pb(px(m.toolbar * 2.))
         };
         let body: AnyElement = match self.controller.content() {
+            _ if notices => self.notices_body(&kit, now, cx),
             // Loading: the grid's own shape, breathing, so nothing jumps when
             // the projects arrive.
             Content::Loading => div()

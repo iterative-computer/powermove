@@ -449,6 +449,9 @@ pub enum ProxyFormat {
     Hevc10,
     /// Optimized media: ProRes 422 HQ (4444 for alpha or deeper sources).
     ProResHq,
+    /// The copy a shared project sends beside an original: HEVC at a few
+    /// megabits a second, sound compressed too (4444 for alpha).
+    Small,
 }
 
 /// Proxy sizes (appendix D). Automatic never goes below 540p.
@@ -462,6 +465,8 @@ pub enum ProxySize {
     Quarter,
     P1080,
     P720,
+    /// 1280×720, or that on its side ([`ProxyFormat::Small`]).
+    Small,
 }
 
 /// What a job does.
