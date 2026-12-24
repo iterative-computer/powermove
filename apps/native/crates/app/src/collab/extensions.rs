@@ -107,7 +107,7 @@ fn button(mut row: Value, action: &str, label: &str, target: &str) -> Value {
 /// is.
 pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Value {
     let guest = state.is_some_and(|state| state.role.is_guest());
-    let blocked = |id: &str| state.is_some_and(|state| state.blocked.iter().any(|x| x.as_str() == id));
+    let blocked = |id: &str| state.is_some_and(|state| state.blocked.iter().any(|x| x.id.as_str() == id));
     let changes = state.map_or(&[][..], |state| &state.guests_changes);
     let whose = workspace.unwrap_or("The workspace");
     let mut rows = vec![];
@@ -396,7 +396,8 @@ mod tests {
         let shown = fact(&[used(true, true)], Some(&state), Some("Studio"));
         assert_eq!(shown["rows"][0]["action"], "workspaces.use-newest");
         assert!(shown["rows"][1]["detail"].as_str().unwrap().contains("uses Studio’s"));
-        state.blocked = vec![ExtensionId::new("soft-glow").unwrap()];
+        let (cloud_id, id, tree, _) = self::state(Role::Member, true).guests_changes.remove(0);
+        state.blocked = vec![Extension { cloud_id, id, tree }];
         let shown = fact(&[used(true, false)], Some(&state), Some("Studio"));
         assert_eq!((shown["rows"][0]["label"].as_str(), &shown["rows"][0]["action"]), (Some("Blocked"), &Value::Null));
     }

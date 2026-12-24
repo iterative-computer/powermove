@@ -1,6 +1,6 @@
 use super::*;
 use crate::host::{ExtensionHost, HostConfig};
-use pm_ext_history::{History, registry::tree_of};
+use pm_ext_history::{History, registry::{Blocks, tree_of}};
 use pm_kernel::{KernelActor, KernelConfig, OpenSource};
 use std::{
     fs,
@@ -279,7 +279,8 @@ fn a_blocked_version_never_runs_wherever_it_is() {
     until("it draws", || draws(&host).as_deref() == Some("mine"));
     let tree = tree_of(&pm_ext_history::read_folder(&app.library("glow")).unwrap()).unwrap();
     app.change(|r| {
-        r.set_blocked([(cloud_id, [tree.to_string()].into())].into());
+        let blocked = Blocks { versions: [tree.to_string()].into(), ..Blocks::default() };
+        r.note_blocked([(cloud_id, blocked)].into());
         Ok(())
     });
     until("it stops", || draws(&host).is_none());
