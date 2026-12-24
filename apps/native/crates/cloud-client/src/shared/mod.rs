@@ -27,7 +27,9 @@ pub use ask::{
     Answers, Asked, Conflicts, Extension, Joining, OldFile, Question, Reply, Secret, Side, font_clash,
 };
 pub use check::{Behind, State};
-pub use guest::Settled;
+pub use guest::{GuestChange, Settled};
+pub(crate) use lines::fetch_line;
+pub(crate) use secrets::in_extension;
 pub use media::kept_files;
 pub use pull::{Arrived, NotHere, Pull, Pulled};
 pub use push::{Push, Pushed, Sent};

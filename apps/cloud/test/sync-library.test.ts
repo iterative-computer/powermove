@@ -394,12 +394,12 @@ test('a guest’s change in a team’s project is still theirs in a member’s o
   for (const made of [theirs, part]) expect((await desk.push({ extensions: [move(glow, 'glow', v1, made)] })).body.error).toEqual({ code: 'guest_change', extensions: [{ id: glow, tree: made.tree }] });
   // Held in a project of their own it is a guest's, and whose isn't told. Their yes there is enough for their Library.
   const home = await commitOf(lock({ [glow]: { id: 'glow', tree: part.tree, held: { base: v1.commit } } }));
-  expect((await pushed(s.member, me.home, null, home, { also: part.objects })).body.held).toMatchObject([{ id: glow, guest: { user: null } }]);
+  expect((await pushed(s.member, me.home, null, home, { also: part.objects })).body.held).toMatchObject([{ id: glow, guests: [{ user: null }] }]);
   const yes = { id: glow, tree: part.tree, guests: [] };
   expect((await s.member.signed('accept_guest_change', { projectId: me.home, ...yes }, 'POST', `/v2/projects/${me.home}/accept`, yes)).status).toBe(200);
   expect((await desk.push({ extensions: [move(glow, 'glow', v1, part)] })).status).toBe(200);
   // It settled nothing for the team.
-  expect((await s.owner.ask('GET', `/v2/projects/${s.film}/refs`)).body.held).toMatchObject([{ guest: { user: { id: s.guest.id } } }]);
+  expect((await s.owner.ask('GET', `/v2/projects/${s.film}/refs`)).body.held).toMatchObject([{ guests: [{ user: { id: s.guest.id } }] }]);
 }));
 
 test('an extension taken out of the Library comes back at the version it had', () => withData(async (data) => {
@@ -408,4 +408,16 @@ test('an extension taken out of the Library comes back at the version it had', (
   await desk.push({ extensions: [move(glow, 'glow', null, v1)] });
   expect((await desk.push({ removed: [{ id: glow, from: v1.commit }] })).body.extensions).toMatchObject([{ removed: true }]);
   for (let i = 0; i < 2; i++) expect((await desk.push(same)).body.extensions).toMatchObject([{ commit: v1.commit, removed: false }]);
+}));
+
+test('a Library takes nothing made from a version its person blocked', () => withData(async (data) => {
+  const s = await studio(data), me = await own(data, s.owner), desk = await me.joined(), v1 = await lineOf(source('glow', '1')), v2 = await lineOf(source('glow', '2'), [v1.commit]), v3 = await lineOf(source('glow', '3'), [v2.commit]), at = `/v2/workspaces/${me.id}/blocked/${glow}`;
+  await me.send([...v1.objects, ...v2.objects, ...v3.objects]);
+  await desk.push({ extensions: [move(glow, 'glow', null, v1)] });
+  await desk.push({ extensions: [move(glow, 'glow', v1, v2)] });
+  await s.owner.ask('PUT', `${at}/${v2.tree}`);
+  expect(await me.state()).toMatchObject({ blocked: [{ id: glow, tree: v2.tree, derived: false }], cleared: [] });
+  expect(code(await desk.push({ extensions: [move(glow, 'glow', v2, v3)] }))).toEqual([422, 'bad_extension']);
+  await s.owner.signed('unblock_extension', { workspaceId: me.id, id: glow, tree: v3.tree }, 'DELETE', `${at}/${v3.tree}`);
+  expect((await desk.push({ extensions: [move(glow, 'glow', v2, v3)] })).body).toMatchObject({ extensions: [{ commit: v3.commit }], cleared: [{ id: glow, tree: v3.tree }] });
 }));

@@ -46,6 +46,9 @@ use std::{
     },
 };
 
+#[path = "collaboration/library.rs"]
+mod library;
+
 /// The server, for as long as this lives.
 struct World {
     server: Child,
@@ -209,13 +212,22 @@ struct App {
 }
 /// A Mac: its profile outlives the projects opened on it.
 #[derive(Clone)]
-struct MacAt(Arc<tempfile::TempDir>, Who, &'static str, Arc<Pretend>, Arc<Mutex<Weak<App>>>);
+struct MacAt(
+    Arc<tempfile::TempDir>,
+    Who,
+    &'static str,
+    Arc<Pretend>,
+    Arc<Mutex<Weak<App>>>,
+    Arc<library::Own>,
+);
 impl MacAt {
-    fn new(world: &World, who: &Who) -> Self {
+    /// One that nobody approved yet.
+    fn blank(world: &World, who: &Who) -> Self {
         let mac = Self(
             Arc::new(tempfile::tempdir().unwrap()),
             who.clone(),
             world.origin,
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         );
@@ -227,6 +239,10 @@ impl MacAt {
             Ok(())
         })
         .unwrap();
+        mac
+    }
+    fn new(world: &World, who: &Who) -> Self {
+        let mac = Self::blank(world, who);
         // It may approve things once the code mailed to them is typed here.
         let cloud = mac.cloud();
         let person = mac.person(&cloud);
@@ -241,7 +257,8 @@ impl MacAt {
     }
     fn cloud(&self) -> Cloud {
         let account = Arc::new(SignedIn(self.2, self.1.token.clone()));
-        Cloud::new(Arc::new(AccountTransport::new(self.2, account, "99.0.0")))
+        let calls = AccountTransport::new(self.2, account, "99.0.0");
+        Cloud::new(Arc::new(library::Line(calls, self.5.clone()))).from_mac(self.this_mac())
     }
     fn person<'a>(&'a self, cloud: &'a Cloud) -> Person<'a> {
         Person {
@@ -694,8 +711,8 @@ fn what_an_extension_needs_comes_with_it_and_nothing_else_can_be_reached() {
     assert!(matches!(sent[..], [Download::Stored { .. }]), "{sent:?}");
     for project in [&private, &show] {
         for object in wanted {
-            assert!(theirs.list_objects(project, &[object], &[]).is_err());
-            assert!(theirs.fetch_objects(project, &[object], 1 << 20, &mut |_| true).is_err());
+            assert!(theirs.list_objects(project.into(), &[object], &[]).is_err());
+            assert!(theirs.fetch_objects(project.into(), &[object], 1 << 20, &mut |_| true).is_err());
         }
         let history = theirs.extension_history(project, &diary.id, None);
         assert!(history.is_ok_and(|page| page.commits.is_empty()) || *project == private);
@@ -1165,7 +1182,7 @@ fn a_teams_copy_moves_with_the_persons_own_only_when_they_say_so() {
     // Apart again, each stays as it is and goes on alone.
     let links = sam.cloud().library().unwrap().links;
     let [link] = &links[..] else { panic!("{links:?}") };
-    one.here.shared(By::Person, |shared| shared.keep_separate(&link.id)).unwrap();
+    sam.own().with(By::Person, |library| library.keep_separate(&link.id)).unwrap();
     two.change_extension("glow", "index.js", "// the team's\n");
     two.push();
     one.pull();

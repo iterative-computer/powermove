@@ -56,9 +56,10 @@ function Req<P extends z.ZodType, B extends z.ZodType = typeof Empty, Q extends 
 export const Stamp = z.object({ user: z.object({ id: z.string(), name: z.string() }).nullable(), as: Role, at: IsoDate.nullable() });
 export type Stamp = z.infer<typeof Stamp>;
 
-/** An extension version this project holds in place of its library's. `guest` is set while it carries a change of a
-    guest's that no member accepted: it runs in the sandbox on every Mac but that guest's own. */
-export const HeldExtension = z.object({ id: ExtensionCloudId, extensionId: z.string(), tree: Sha1, base: Sha1.nullable(), by: Stamp, guest: Stamp.nullable() });
+/** An extension version this project holds in place of its library's. `guests`: everyone whose change is in it that no
+    member accepted, most often nobody. With any it runs in the sandbox, on every Mac but that of a guest who is the only
+    one named: `user` null is someone else. */
+export const HeldExtension = z.object({ id: ExtensionCloudId, extensionId: z.string(), tree: Sha1, base: Sha1.nullable(), by: Stamp, guests: z.array(Stamp) });
 export type HeldExtension = z.infer<typeof HeldExtension>;
 
 /** The newest version of an extension the project uses, as far as the caller may read it. `waiting`: a newer one exists
@@ -66,8 +67,16 @@ export type HeldExtension = z.infer<typeof HeldExtension>;
 export const ExtensionLine = z.object({ id: ExtensionCloudId, extensionId: z.string(), commit: Sha1, tree: Sha1, by: Stamp, waiting: z.boolean() });
 export type ExtensionLine = z.infer<typeof ExtensionLine>;
 
-/** A version an owner blocked: never loaded, wherever its tree is named from. */
-export const BlockedVersion = z.object({ id: ExtensionCloudId, tree: Sha1 });
+/** A version that is never loaded, wherever its tree is named from: an owner blocked it, or it was made from one they
+    blocked (`derived`), by an edit, a merge or a new version. That ends at a version the workspace had before without it,
+    so an older one can be put back, and at one an owner cleared since (`Storage.Block`).
+
+    Every version the cloud knows is judged here, so a Mac needs one more step only for files the cloud never had: they are
+    blocked if the last version before them that the cloud has is, unless they, or one saved on this Mac since, are in
+    `cleared`. */
+export const BlockedVersion = z.object({ id: ExtensionCloudId, tree: Sha1, derived: z.boolean() });
+/** A version an owner let go of, though one before it is or was blocked. */
+export const ClearedVersion = BlockedVersion.omit({ derived: true });
 
 /** What a project's guests would be able to read for the first time. `guests` are all who would: people invited and not in
     it yet too (`invited`), whose `id` is `invite:<their invite's id>`. An extension is named once for its newest version
@@ -90,6 +99,7 @@ const RefState = z.object({
   extensions: z.array(ExtensionLine),
   held: z.array(HeldExtension),
   blocked: z.array(BlockedVersion),
+  cleared: z.array(ClearedVersion),
 });
 
 /** `render`: a finished video (renders.ts). `other`: fonts, comments' files. */
@@ -258,7 +268,8 @@ export const Storage = {
   /** POST /storage/restore. Puts back what is still held. */
   Restore: { Req: Req(Workspace, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.missing) })), Res: z.object({ restored: z.array(Sha256) }) },
   /** PUT and DELETE /blocked/:id/:tree. An owner blocks an extension version for the whole workspace, under whatever id
-      it comes, or with a signature lifts that. 204. */
+      it comes, or with a signature (`unblock_extension`) clears it. What is made from a cleared version may run too. One
+      that was only made from a blocked version is cleared the same way, also before it is pushed. 204. */
   Block: { Req: Req(Workspace.extend({ id: ExtensionCloudId, tree: Sha1 })), Res: z.void() },
 } as const;
 
@@ -282,8 +293,9 @@ export const SyncError = z.discriminatedUnion('code', [
   z.object({ code: z.literal('guest_change'), extensions: z.array(z.object({ id: ExtensionCloudId, tree: Sha1 })) }),
   /** 409. The library already has another extension with this id, at `newest`: use it (`existing`) or merge into it. */
   z.object({ code: z.literal('extension_exists'), extensionId: z.string(), existing: ExtensionCloudId, newest: z.object({ commit: Sha1, tree: Sha1 }) }),
-  /** 422. A lock names an extension the library has no line for, a line commit isn't one (`LINE_IDENTITY`), or a line would
-      start under an id that isn't this library's own. */
+  /** 422. A lock names an extension the library has no line for, a line commit isn't one (`LINE_IDENTITY`), or it would
+      start under an id another workspace made: whoever brings an extension from elsewhere, a guest too, gives it a new one. A
+      line move to a blocked version is refused with this too. */
   z.object({ code: z.literal('bad_extension'), extensions: z.array(ExtensionCloudId) }),
   /** 402 (`plan_required`: the workspace's plan includes no storage; `payment_needed`: the card didn't pay for it past the
       plan, or a payment is disputed) or 413 (`storage_full`, `guest_storage_full`). */

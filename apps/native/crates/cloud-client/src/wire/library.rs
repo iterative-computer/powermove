@@ -110,6 +110,12 @@ pub struct Library {
     pub links: Vec<LibraryLink>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Joined {
+    pub mac_id: Uuid,
+    pub library: Library,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct LibraryVersion {
     pub commit: Sha1,
     pub tree: Sha1,
@@ -138,11 +144,4 @@ pub struct LibraryPush {
     /// Projects whose guests this reaches, as the person was shown.
     pub told: Vec<Uuid>,
     pub withhold: bool,
-}
-/// `LibraryError`: the refusals that say more than their code.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum LibraryRefusal {
-    LibraryMoved { library: Box<Library> },
-    NewReaders { readers: Vec<LibraryReaders> },
 }

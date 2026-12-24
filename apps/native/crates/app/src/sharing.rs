@@ -8,7 +8,8 @@ use pm_cloud_client::{
     Error,
     person::{Key, Person},
     shared::{
-        Answers, Arrived, Asked, Found, NotHere, Pull, Pulled, Push, Pushed, Sent, Settled, Shared, State,
+        Answers, Arrived, Asked, Found, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Sent, Settled,
+        Shared, State,
         render::{Asking, Renderer},
     },
     transfer::{Progress, Transfer},
@@ -60,6 +61,8 @@ pub enum Ask {
     /// The shared projects this file belongs to.
     Find,
     Reconnect(Found),
+    /// Reads the guests' changes nobody added or undid.
+    ReadGuestChanges,
     /// Settles a guest's change to an extension: theirs is added...
     AddGuestChange(ExtensionCloudId, Answers),
     /// ...or left, for the newest the others have.
@@ -97,6 +100,7 @@ pub enum Done {
     Asked(Box<RenderRequest>),
     Found(Vec<Found>),
     Reconnected,
+    GuestChanges(Vec<GuestChange>),
     Settled,
     /// Asked of the person; ask again with the answers.
     Question(Asked),
@@ -212,7 +216,7 @@ pub fn status<'a>(project: &str, cx: &'a App) -> Option<&'a Status> {
 }
 /// The person's key at this Mac, for `account`. Debug builds and tests only
 /// pretend: they never show a prompt or make a key.
-fn key(profile: &Path, account: &str, cx: &mut App) -> Arc<dyn Key> {
+pub(crate) fn key(profile: &Path, account: &str, cx: &mut App) -> Arc<dyn Key> {
     let keys = &mut cx.global_mut::<Sharing>().keys;
     keys.entry(account.to_owned()).or_insert_with(|| new_key(profile, account)).clone()
 }
@@ -223,6 +227,15 @@ fn new_key(profile: &Path, account: &str) -> Arc<dyn Key> {
 #[cfg(debug_assertions)]
 fn new_key(_: &Path, _: &str) -> Arc<dyn Key> {
     Arc::<pm_cloud_client::person::Pretend>::default()
+}
+/// The key this Mac signs the account's Library with, asking nobody.
+#[cfg(not(debug_assertions))]
+pub(crate) fn library_key(profile: &Path, account: &str) -> Arc<dyn Key> {
+    Arc::new(pm_cloud_client::person::Enclave::quiet(profile, account))
+}
+#[cfg(debug_assertions)]
+pub(crate) fn library_key(profile: &Path, account: &str) -> Arc<dyn Key> {
+    new_key(profile, account)
 }
 
 /// What only this window knows of its project.
@@ -407,7 +420,7 @@ impl Controller {
                         || this.playing();
                     cx.global::<Sharing>().busy.store(busy, Ordering::Relaxed);
                     cx.notify();
-                    status(&name, cx)
+                    self::status(&name, cx)
                         .is_some_and(|status| status.running.is_some() || status.rest.is_some())
                 });
                 if !matches!(runs, Ok(true)) {
@@ -551,6 +564,7 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             shared.reconnect(found)?;
             Done::Reconnected
         }
+        Ask::ReadGuestChanges => Done::GuestChanges(shared.guest_changes()?),
         Ask::AddGuestChange(id, answers) => settled(shared.add_guest_change(id, answers)?),
         Ask::UseNewest(id) => settled(shared.use_newest(id)?),
         Ask::AddToMine(id, together, answers) => {
@@ -633,10 +647,16 @@ pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut 
 /// The same for agents (`pm_mcp::sharing`), called on their workers.
 pub(crate) struct ForAgents;
 static WANTED: OnceLock<async_channel::Sender<Wanted>> = OnceLock::new();
-/// An agent's call waiting for its project's window to say what is open.
-struct Wanted {
-    project: String,
-    here: std::sync::mpsc::SyncSender<Option<Here>>,
+/// An agent's call waiting to hear what is open and who is signed in.
+enum Wanted {
+    Project(String, std::sync::mpsc::SyncSender<Option<Here>>),
+    Library(std::sync::mpsc::SyncSender<Option<pm_compat_runner::library_mac::OwnLibrary>>),
+}
+/// Asks the main thread, for a worker.
+fn wanted<T>(of: impl FnOnce(std::sync::mpsc::SyncSender<Option<T>>) -> Wanted) -> Option<T> {
+    let (here, answer) = std::sync::mpsc::sync_channel(1);
+    WANTED.get()?.send_blocking(of(here)).ok()?;
+    answer.recv_timeout(Duration::from_secs(30)).ok()?
 }
 impl pm_mcp::sharing::Sharing for ForAgents {
     fn call(
@@ -645,13 +665,13 @@ impl pm_mcp::sharing::Sharing for ForAgents {
         tool: &str,
         args: &serde_json::Value,
     ) -> pm_mcp::Result<serde_json::Value> {
-        let (here, answer) = std::sync::mpsc::sync_channel(1);
-        let wanted = Wanted {
-            project: project.to_owned(),
-            here,
-        };
-        let here = (WANTED.get().and_then(|to| to.send_blocking(wanted).ok()))
-            .and_then(|()| answer.recv_timeout(Duration::from_secs(30)).ok()?)
+        if tool == "library_sync" {
+            let library = wanted(Wanted::Library).ok_or_else(|| {
+                pm_mcp::Error::invalid("Keeping the Library on all Macs needs a signed-in account.")
+            })?;
+            return crate::library_sync::for_agent(library, args);
+        }
+        let here = wanted(|here| Wanted::Project(project.to_owned(), here))
             .ok_or_else(|| {
                 pm_mcp::Error::invalid(
                     "Sharing needs a project saved as a file, open in a window, and a signed-in account.",
@@ -674,15 +694,20 @@ fn serve_agents(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         while let Ok(call) = wanted.recv().await {
-            cx.update(|cx| {
-                let here = crate::entry::editors(cx).into_iter().find_map(|editor| {
-                    editor.update(cx, |c, cx| {
-                        (c.sharing_name().as_deref() == Some(call.project.as_str()))
-                            .then(|| c.sharing(cx))
-                            .flatten()
-                    })
-                });
-                let _ = call.here.send(here);
+            cx.update(|cx| match call {
+                Wanted::Library(to) => {
+                    let _ = to.send(crate::library_sync::here(cx));
+                }
+                Wanted::Project(project, to) => {
+                    let here = crate::entry::editors(cx).into_iter().find_map(|editor| {
+                        editor.update(cx, |c, cx| {
+                            (c.sharing_name().as_deref() == Some(project.as_str()))
+                                .then(|| c.sharing(cx))
+                                .flatten()
+                        })
+                    });
+                    let _ = to.send(here);
+                }
             });
         }
     })

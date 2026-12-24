@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import { sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
-import { projectGuests } from '../src/db/schema';
+import { rowsOf } from '../src/db/list';
+import { projectGuests, projects, subscriptions } from '../src/db/schema';
 import { runGc } from '../src/gc';
 import type { Data } from '../src/db/client';
 import { withData } from './db';
@@ -82,12 +83,12 @@ test('a guest’s change is held in the project, and stays theirs whoever pushes
   expect((await pushed(s.guest, s.film, s.film1.commit, unheld, { also: theirs.objects })).body.error).toEqual({ code: 'guest_extension', extensions: [glow] });
   expect((await pushed(s.guest, s.film, s.film1.commit, unheld, { also: v2.objects, extensions: [line(glow, 'glow', s.v1.commit, v2.commit)] })).body.error).toEqual({ code: 'guest_extension', extensions: [glow] });
   const held = await holding(theirs.tree, s.v1.commit, s.film1);
-  expect((await pushed(s.guest, s.film, s.film1.commit, held, { also: theirs.objects })).body.held).toMatchObject([{ id: glow, extensionId: 'glow', tree: theirs.tree, base: s.v1.commit, by: { as: 'guest' }, guest: { user: { id: s.guest.id } } }]);
+  expect((await pushed(s.guest, s.film, s.film1.commit, held, { also: theirs.objects })).body.held).toMatchObject([{ id: glow, extensionId: 'glow', tree: theirs.tree, base: s.v1.commit, by: { as: 'guest' }, guests: [{ user: { id: s.guest.id } }] }]);
   expect((await refs(s.member, s.film)).extensions[0]).toMatchObject({ commit: s.v1.commit });
 
   // A member who works on in it, or puts it in the library, or in another extension, only passes it on.
   const edited = await commitOf(source('glow', 'guest and member')), more = await holding(edited.tree, s.v1.commit, held);
-  expect((await pushed(s.member, s.film, held.commit, more, { also: edited.objects })).body.held[0]).toMatchObject({ tree: edited.tree, by: { user: { id: s.member.id }, as: 'member' }, guest: { user: { id: s.guest.id }, as: 'guest' } });
+  expect((await pushed(s.member, s.film, held.commit, more, { also: edited.objects })).body.held[0]).toMatchObject({ tree: edited.tree, by: { user: { id: s.member.id }, as: 'member' }, guests: [{ user: { id: s.guest.id }, as: 'guest' }] });
   const added = await commitOf({ a: '1', ...lock({ [glow]: { id: 'glow', tree: edited.tree } }) }, [more.commit]), v2b = await lineOf(source('glow', 'guest and member'), [s.v1.commit]);
   expect((await pushed(s.member, s.film, more.commit, added, { also: v2b.objects, extensions: [line(glow, 'glow', s.v1.commit, v2b.commit)] })).body.error).toEqual({ code: 'guest_change', extensions: [{ id: glow, tree: edited.tree }] });
   const copied = await lineOf({ ...source('fire', 'x'), 'glow.js': 'guest' }), fires = await commitOf(lock({ [fire]: { id: 'fire', tree: copied.tree } }));
@@ -96,7 +97,7 @@ test('a guest’s change is held in the project, and stays theirs whoever pushes
   const undone = await commitOf({ a: '1', ...lock({ [glow]: { id: 'glow', tree: s.v1.tree } }) }, [more.commit]);
   expect((await pushed(s.member, s.film, more.commit, undone)).body.held).toEqual([]);
   const restored = await holding(theirs.tree, s.v1.commit, undone);
-  expect((await pushed(s.owner, s.film, undone.commit, restored)).body.held[0].guest).toMatchObject({ user: { id: s.guest.id } });
+  expect((await pushed(s.owner, s.film, undone.commit, restored)).body.held[0].guests).toMatchObject([{ user: { id: s.guest.id } }]);
 
   // A yes is a member's own, for the version and the people they saw.
   const path = `/v2/projects/${s.film}/accept`, who = [s.guest.id];
@@ -104,13 +105,13 @@ test('a guest’s change is held in the project, and stays theirs whoever pushes
   expect(code(await accept(s.guest, s.film, glow, theirs.tree, who))).toEqual([403, 'members_only']);
   expect(code(await accept(s.member, s.film, glow, edited.tree, who))).toEqual([409, 'changed']);
   expect(code(await accept(s.member, s.film, glow, theirs.tree, []))).toEqual([409, 'changed']);
-  expect((await accept(s.member, s.film, glow, theirs.tree, who)).body.held[0]).toMatchObject({ tree: theirs.tree, guest: null });
+  expect((await accept(s.member, s.film, glow, theirs.tree, who)).body.held[0]).toMatchObject({ tree: theirs.tree, guests: [] });
   expect((await s.guest.ask('GET', '/v2/notices')).body.items.map((n: any) => n.kind)).toContain('guest_change_accepted');
   const library = await commitOf({ a: '1', ...lock({ [glow]: { id: 'glow', tree: theirs.tree } }) }, [restored.commit]);
   expect((await pushed(s.member, s.film, restored.commit, library, { also: v2.objects, extensions: [line(glow, 'glow', s.v1.commit, v2.commit)] })).body).toMatchObject({ held: [], extensions: [{ commit: v2.commit }] });
   // What was accepted is that version: the member's later edit of it was not.
   const later = await holding(edited.tree, s.v1.commit, library);
-  expect((await pushed(s.member, s.film, library.commit, later)).body.held[0].guest).not.toBeNull();
+  expect((await pushed(s.member, s.film, library.commit, later)).body.held[0].guests).toHaveLength(1);
 }));
 
 test('a guest can’t name their way into the library', () => withData(async (data) => {
@@ -124,7 +125,7 @@ test('a guest can’t name their way into the library', () => withData(async (da
   expect((await push({ [glow]: { ...kept, held: { base: secret.commit } } })).body.error).toEqual({ code: 'bad_extension', extensions: [glow] });
   const own = await commitOf(source('mine', 'x', ['secret']));
   // One of their own may say it needs it. That is not a question anyone answers.
-  expect((await push({ [glow]: kept, [rig]: { id: 'mine', tree: own.tree, held: { base: null } } }, own.objects)).body).toMatchObject({ extensions: [{ id: glow }], held: [{ id: rig, guest: { as: 'guest' } }] });
+  expect((await push({ [glow]: kept, [rig]: { id: 'mine', tree: own.tree, held: { base: null } } }, own.objects)).body).toMatchObject({ extensions: [{ id: glow }], held: [{ id: rig, guests: [{ as: 'guest' }] }] });
   expect((await refs(s.member, s.film)).extensions.map((e: any) => e.id)).toEqual([glow]);
   expect(await reads(s.guest, s.film, secret.tree)).toBe(false);
 }));
@@ -190,7 +191,7 @@ test('a blocked version is blocked whatever it is called, and only a person lift
   const s = await shared(data), path = (id: string) => `/v2/workspaces/${s.workspace}/blocked/${id}/${s.v1.tree}`;
   expect(code(await s.member.ask('PUT', path(glow)))).toEqual([403, 'owners_only']);
   expect((await s.owner.ask('PUT', path(glow))).status).toBe(204);
-  for (const who of [s.owner, s.guest]) expect((await refs(who, s.film)).blocked).toEqual([{ id: glow, tree: s.v1.tree }]);
+  for (const who of [s.owner, s.guest]) expect((await refs(who, s.film)).blocked).toEqual([{ id: glow, tree: s.v1.tree, derived: false }]);
   // On no line again: not on its own, by going back, nor under another id.
   const v2 = await lineOf(source('glow', 'two'), [s.v1.commit]), back = await lineOf(source('glow', 'one'), [v2.commit]);
   const push = async (id: string, from: string | null, made: Made, objects: Made['objects']) => pushed(s.owner, s.other, null, await commitOf(lock({ [id]: { id: 'glow', tree: made.tree } })), { also: objects, extensions: [line(id, 'glow', from, made.commit)] });
@@ -202,10 +203,12 @@ test('a blocked version is blocked whatever it is called, and only a person lift
   expect((await s.owner.ask('PUT', `/v2/workspaces/${s.workspace}/blocked/${glow}/${plain.tree}`)).status).toBe(204);
   expect((await asRig()).body.error).toEqual({ code: 'bad_extension', extensions: [rig] });
   expect((await s.owner.signed('unblock_extension', { workspaceId: s.workspace, id: rig, tree: plain.tree }, 'DELETE', `/v2/workspaces/${s.workspace}/blocked/${rig}/${plain.tree}`)).status).toBe(204);
-  expect((await push(glow, s.v1.commit, v2, v2.objects)).status).toBe(200);
+  // Nor does what is made from it, until it is let go.
+  expect((await push(glow, s.v1.commit, v2, v2.objects)).body.error).toEqual({ code: 'bad_extension', extensions: [glow] });
   expect(code(await s.owner.ask('DELETE', path(glow)))).toEqual([403, 'person_required']);
   expect((await s.owner.signed('unblock_extension', { workspaceId: s.workspace, id: glow, tree: s.v1.tree }, 'DELETE', path(glow))).status).toBe(204);
   expect((await refs(s.owner, s.film)).blocked).toEqual([]);
+  expect((await push(glow, s.v1.commit, v2, v2.objects)).status).toBe(200);
 }));
 
 test('a guest who left takes their reading with them, and their change stays marked', () => withData(async (data) => {
@@ -213,6 +216,104 @@ test('a guest who left takes their reading with them, and their change stays mar
   await pushed(s.guest, s.film, s.film1.commit, held, { also: theirs.objects });
   await data.db.delete(projectGuests);
   await data.db.execute(sql`delete from "user" where id = ${s.guest.id}`);
-  expect((await refs(s.member, s.film)).held).toMatchObject([{ tree: theirs.tree, guest: { user: null, as: 'guest' } }]);
+  expect((await refs(s.member, s.film)).held).toMatchObject([{ tree: theirs.tree, guests: [{ user: null, as: 'guest' }] }]);
   expect((await refs(s.member, s.film)).project).toMatchObject({ by: { user: null, as: 'guest' } });
+}));
+
+test('a version names every guest whose change is in it, and a yes to it names them all', () => withData(async (data) => {
+  const s = await shared(data), second = s.stranger;
+  await data.db.insert(projectGuests).values({ projectId: s.film, userId: second.id });
+  const files = source('glow', 'one'), a = await commitOf({ ...files, 'a.js': 'theirs' }), b = await commitOf({ ...files, 'a.js': 'theirs, edited', 'b.js': 'more' }), c = await commitOf({ ...files, 'a.js': 'theirs, edited', 'b.js': 'more', 'c.js': 'a member’s' });
+  const first = await holding(a.tree, s.v1.commit, s.film1), then = await holding(b.tree, s.v1.commit, first), last = await holding(c.tree, s.v1.commit, then);
+  const names = (answer: { body: any }) => answer.body.held.flatMap((one: any) => one.guests.map(({ user }: any) => user?.id ?? null)).sort(), both = [s.guest.id, second.id].sort();
+  expect(names(await pushed(s.guest, s.film, s.film1.commit, first, { also: a.objects }))).toEqual([s.guest.id]);
+  // The other guest works on in it, and then a member: nobody's part is lost.
+  expect(names(await pushed(second, s.film, first.commit, then, { also: b.objects }))).toEqual(both);
+  expect(names(await pushed(s.member, s.film, then.commit, last, { also: c.objects }))).toEqual(both);
+  for (const who of [s.guest, second, s.owner]) expect(names({ body: await refs(who, s.film) })).toEqual(both);
+  // By its files alone it is the same in another project. What only one of them brought is only theirs.
+  const elsewhere = async (made: Made, from: Made | null) => {
+    const next = await commitOf(lock({ [glow]: { id: 'glow', tree: made.tree, held: { base: s.v1.commit } } }), from ? [from.commit] : []);
+    return { next, names: names(await pushed(s.member, s.other, from?.commit ?? null, next, { also: made.objects })) };
+  };
+  const one = await elsewhere(await commitOf({ ...files, 'a.js': 'theirs', 'd.js': 'x' }), null);
+  expect(one.names).toEqual([s.guest.id]);
+  const undone = await commitOf(lock({ [glow]: { id: 'glow', tree: s.v1.tree } }), [one.next.commit]);
+  expect((await pushed(s.member, s.other, one.next.commit, undone)).status).toBe(200);
+  expect((await elsewhere(await commitOf({ ...files, 'a.js': 'theirs, edited', 'd.js': 'y' }), undone)).names).toEqual(both);
+
+  // One of them closes their account: someone else's change is still in it.
+  const readers = [s.guest.id, second.id];
+  expect((await accept(s.member, s.film, glow, c.tree, readers)).body.held).toMatchObject([{ tree: c.tree, guests: [] }]);
+  for (const who of [s.guest, second]) expect((await who.ask('GET', '/v2/notices')).body.items.filter((n: any) => n.kind === 'guest_change_accepted')).toHaveLength(1);
+  const [said] = (await s.owner.ask('GET', `/v2/workspaces/${s.workspace}/activity`)).body.items.filter((n: any) => n.action === 'guest_change_accepted');
+  expect(said.detail.guests.map((n: any) => n.id).sort()).toEqual(both);
+  await data.db.execute(sql`delete from "user" where id = ${second.id}`);
+  expect((await refs(s.owner, s.other)).held[0].guests.map(({ user }: any) => user?.id ?? null).sort()).toEqual([s.guest.id, null].sort());
+}));
+
+test('what is made from a blocked version is blocked with it, until an owner clears it', () => withData(async (data) => {
+  const s = await shared(data), at = (tree: string) => `/v2/workspaces/${s.workspace}/blocked/${glow}/${tree}`, files = source('glow', 'one');
+  const block = (tree: string) => s.owner.ask('PUT', at(tree)), clear = (tree: string, who = s.owner) => who.signed('unblock_extension', { workspaceId: s.workspace, id: glow, tree }, 'DELETE', at(tree));
+  const v2 = await lineOf({ ...files, 'bad.js': 'bad' }, [s.v1.commit]), film2 = await commitOf({ a: '2', ...lock({ [glow]: { id: 'glow', tree: v2.tree } }) }, [s.film1.commit]);
+  expect((await pushed(s.member, s.film, s.film1.commit, film2, { also: v2.objects, extensions: [line(glow, 'glow', s.v1.commit, v2.commit)] })).status).toBe(200);
+  expect((await block(v2.tree)).status).toBe(204);
+  const direct = { id: glow, tree: v2.tree, derived: false }, derived = (tree: string) => ({ id: glow, tree, derived: true }), lists = async (who = s.member) => { const { blocked, cleared } = await refs(who, s.film); return { blocked, cleared }; };
+  expect(await lists()).toEqual({ blocked: [direct], cleared: [] });
+
+  // An edit on top can be held, so that nobody's work is lost. It doesn't run, nor does the next, and no line takes one.
+  const edit = await lineOf({ ...files, 'bad.js': 'bad', 'mine.js': '1' }, [v2.commit]), more = await lineOf({ ...files, 'bad.js': 'bad ', 'mine.js': '2' }, [v2.commit]);
+  const held = await holding(edit.tree, v2.commit, film2), again = await holding(more.tree, v2.commit, held);
+  expect((await pushed(s.member, s.film, film2.commit, held, { also: edit.objects })).body.blocked).toEqual([direct, derived(edit.tree)]);
+  expect((await pushed(s.guest, s.film, held.commit, again, { also: more.objects.filter(({ sha }) => sha !== more.commit) })).body.blocked.map((one: any) => one.tree).sort()).toEqual([v2.tree, edit.tree, more.tree].sort());
+  const other = await commitOf(lock({ [glow]: { id: 'glow', tree: edit.tree } })), asLine = () => pushed(s.member, s.other, null, other, { extensions: [line(glow, 'glow', v2.commit, edit.commit)] });
+  expect((await asLine()).body.error).toEqual({ code: 'bad_extension', extensions: [glow] });
+  // An owner lets that one go, and with it what comes from it. The blocked one stays.
+  expect(code(await clear(edit.tree, s.member))).toEqual([403, 'owners_only']);
+  expect((await clear(edit.tree)).status).toBe(204);
+  expect(await lists()).toEqual({ blocked: [direct], cleared: [{ id: glow, tree: edit.tree }] });
+  expect((await asLine()).status).toBe(200);
+  // A block from after that yes is news to it.
+  expect((await block(s.v1.tree)).status).toBe(204);
+  expect((await lists()).cleared).toEqual([]);
+  expect((await lists()).blocked.map((one: any) => one.tree).sort()).toEqual([s.v1.tree, v2.tree, edit.tree, more.tree].sort());
+  expect((await clear(s.v1.tree)).status).toBe(204);
+  expect((await lists()).blocked).toEqual([direct]);
+}));
+
+test('an older version comes back past a blocked one, and a fix can be cleared before it is sent', () => withData(async (data) => {
+  const s = await shared(data), at = (tree: string) => `/v2/workspaces/${s.workspace}/blocked/${glow}/${tree}`, files = source('glow', 'one');
+  const v2 = await lineOf({ ...files, 'bad.js': 'bad' }, [s.v1.commit]), fix = await lineOf({ ...files, 'bad.js': 'good' }, [v2.commit]);
+  let last: Made | null = null;
+  const push = async (from: Made, to: Made) => { const next: Made = await commitOf({ [to.commit]: 'x', ...lock({ [glow]: { id: 'glow', tree: to.tree } }) }, last ? [last.commit] : []), answer = await pushed(s.member, s.other, last?.commit ?? null, next, { also: to.objects, extensions: [line(glow, 'glow', from.commit, to.commit)] }); if (answer.status === 200) last = next; return answer; };
+  expect((await push(s.v1, v2)).status).toBe(200);
+  await s.owner.ask('PUT', at(v2.tree));
+  expect(code(await push(v2, fix))).toEqual([422, 'bad_extension']);
+  expect((await s.owner.signed('unblock_extension', { workspaceId: s.workspace, id: glow, tree: fix.tree }, 'DELETE', at(fix.tree))).status).toBe(204);
+  expect((await refs(s.member, s.other)).cleared).toEqual([{ id: glow, tree: fix.tree }]);
+  expect((await push(v2, fix)).status).toBe(200);
+  // Put back as it was, and worked on from there, it has nothing of the blocked one.
+  const back = await lineOf(files, [fix.commit]), on = await lineOf({ ...files, 'new.js': '1' }, [back.commit]);
+  expect((await push(fix, back)).status).toBe(200);
+  expect((await push(back, on)).body.blocked).toEqual([{ id: glow, tree: v2.tree, derived: false }]);
+}));
+
+test('an extension’s id is the workspace’s that made it', () => withData(async (data) => {
+  const s = await shared(data), [own] = rowsOf<{ id: string }>(await data.db.execute(sql`select id from workspaces where personal_of = ${s.stranger.id}`));
+  await data.db.insert(subscriptions).values({ id: 'theirs', userId: s.stranger.id, workspaceId: own!.id, stripeCustomerId: 'theirs', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: new Date(Date.now() - 1000), currentPeriodEnd: new Date(Date.now() + 86_400_000), stripeUpdatedAt: new Date() });
+  const [home] = await data.db.insert(projects).values({ documentId: 'home', name: 'home', workspaceId: own!.id, createdBy: s.stranger.id }).returning();
+  const mine = await commitOf(source('mine', 'held')), kept = await commitOf({ a: '2', ...lock({ [glow]: { id: 'glow', tree: s.v1.tree }, [rig]: { id: 'mine', tree: mine.tree, held: { base: null } } }) }, [s.film1.commit]);
+  expect((await pushed(s.member, s.film, s.film1.commit, kept, { also: mine.objects, withhold: true })).status).toBe(200);
+  // Someone who isn't in it can't start one of its ids in theirs: not one on a line, nor one only held.
+  const v = await lineOf(source('other', '1'));
+  for (const id of [glow, rig]) {
+    expect((await pushed(s.stranger, home!.id, null, await commitOf(lock({ [id]: { id: 'other', tree: v.tree } })), { also: v.objects, extensions: [line(id, 'other', null, v.commit)] })).body.error).toEqual({ code: 'bad_extension', extensions: [id] });
+    expect((await pushed(s.stranger, home!.id, null, await commitOf(lock({ [id]: { id: 'other', tree: v.tree, held: { base: null } } })), { also: v.objects })).body.error).toEqual({ code: 'bad_extension', extensions: [id] });
+  }
+  expect((await pushed(s.stranger, home!.id, null, await commitOf(lock({ [fire]: { id: 'other', tree: v.tree } })), { also: v.objects, extensions: [line(fire, 'other', null, v.commit)] })).status).toBe(200);
+  // Nor does a guest bring one under the id it has at home.
+  await data.db.insert(projectGuests).values({ projectId: s.other, userId: s.stranger.id });
+  const bring = async (id: string) => pushed(s.stranger, s.other, null, await commitOf(lock({ [id]: { id: 'other', tree: v.tree, held: { base: null } } })), { also: v.objects.filter(({ sha }) => sha !== v.commit) });
+  expect((await bring(fire)).body.error).toEqual({ code: 'bad_extension', extensions: [fire] });
+  expect((await bring(extensionId(4))).status).toBe(200);
 }));
