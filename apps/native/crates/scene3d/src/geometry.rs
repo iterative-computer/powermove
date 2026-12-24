@@ -829,7 +829,7 @@ fn points(points: impl Iterator<Item = Vec3>) -> Result<Bounds> {
 /// Bounds of a stored or evaluated model, with the controls of its code.
 pub fn object_bounds(object: &Value, assets: &dyn AssetGeometry, records: &Value, time: f64) -> Result<Bounds> {
     if crate::code::of(object).is_some() {
-        return crate::code::bounds(object, time, 5.);
+        return crate::code::bounds(object, time, object["code"]["duration"].as_f64().unwrap_or(5.));
     }
     local_bounds(&object["source"], assets, records, time)
 }

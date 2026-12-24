@@ -514,12 +514,7 @@ impl StudioService {
         if self.previous.as_ref().is_none_or(|(r,k)| *r != request || *k != prepared.key) || self.previous_tier != Some(tier) {
             // Querying another view must not let its GPU state masquerade as
             // the previous view's progressive accumulation on the next render.
-            self.previous = None;
-            self.last_instant_export = None;
-            self.last_preview_camera = None;
-            self.last_trace_size = None;
-            self.held_frame = None;
-            self.previous_tier = None;
+            self.forget_frame();
         }
         let Some(hit) = self.renderer.as_mut().unwrap().pick_surface(x,y) else { return Ok(None) };
         let layer = prepared.layers.get(hit.layer as usize).ok_or("Surface pick returned an unknown layer")?.clone();
@@ -1371,6 +1366,33 @@ impl StudioService {
     }
 
     fn render_oriented(
+        &mut self,
+        source: &dyn SceneSource,
+        request: SceneRequest,
+        tier: Tier,
+        flip_y: bool,
+        combined_layers: Option<&[&str]>,
+    ) -> Result<RenderedScene, String> {
+        let rendered = self.render_prepared(source, request, tier, flip_y, combined_layers);
+        if rendered.is_err() {
+            // A frame given up partway may have left its own scene on the
+            // GPU. The next one must not take it for the last one finished.
+            self.forget_frame();
+        }
+        rendered
+    }
+
+    /// Nothing drawn before is a starting point for the next frame.
+    fn forget_frame(&mut self) {
+        self.previous = None;
+        self.last_instant_export = None;
+        self.last_preview_camera = None;
+        self.last_trace_size = None;
+        self.held_frame = None;
+        self.previous_tier = None;
+    }
+
+    fn render_prepared(
         &mut self,
         source: &dyn SceneSource,
         request: SceneRequest,

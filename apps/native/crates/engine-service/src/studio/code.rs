@@ -34,18 +34,20 @@ pub(super) fn apply(
 ) -> Result<Option<Fill>, String> {
     let mut fill = None;
     let objects = r.scene["objects"].as_array().ok_or("Missing Studio objects")?;
-    let mut written: Vec<(&Value, Vec<String>)> = objects
+    let written = objects
         .iter()
         .filter_map(|o| pm_scene3d::code::of(o).map(|c| (o, pm_code3d::layers(c))))
         .collect();
-    // A model made from another one comes after it.
-    written.sort_by_key(|(_, layers)| !layers.is_empty());
-    for (object, layers) in written {
+    for (object, layers, looped) in in_order(written) {
         let id = object["id"].as_str().ok_or("Studio object has no ID")?;
         let Some(at) = instances.iter().position(|i| i.layer == id) else { continue };
         let own = instances.remove(at);
         let checkpoint = (instances.len(), materials.len(), scene.materials.len());
+        let shown = own.primary_visible && val(&object["p"]["visible"]) != false;
         let result = (|| {
+            if looped {
+                return Err("This model is made from itself, through layer(…)".into());
+            }
             let mut shapes = BTreeMap::new();
             for name in layers {
                 let Some(other) = objects.iter().find(|o| o["id"] == *name || o["name"] == *name) else { continue };
@@ -103,7 +105,7 @@ pub(super) fn apply(
             for instance in &instances[checkpoint.0..] {
                 instance.world.validate()?;
             }
-            if own.primary_visible && !built.volumes.is_empty() {
+            if shown && !built.volumes.is_empty() {
                 let made = volumes(&built, &own.world);
                 if scene.world.volumes.len() + made.len() > 32 {
                     return Err("One 3D scene holds at most 32 volumes".into());
@@ -122,7 +124,7 @@ pub(super) fn apply(
                 scene.world.volume_noise.append(&mut world.volume_noise);
                 scene.world.volume_grids.append(&mut world.volume_grids);
             }
-            if own.primary_visible && let Some(sky) = &built.sky {
+            if shown && let Some(sky) = &built.sky {
                 scene.world.sky = None;
                 scene.world.hdri = Some(panorama(sky)?);
                 fill = Fill::of(sky);
@@ -137,6 +139,20 @@ pub(super) fn apply(
         }
     }
     Ok(fill)
+}
+
+type Written<'a> = (&'a Value, Vec<String>);
+/// Models written as code, each after the ones it is made from however the
+/// layers are stacked, and whether it is made from itself.
+fn in_order(mut left: Vec<Written<'_>>) -> Vec<(&Value, Vec<String>, bool)> {
+    let mut out = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let waits = |(_, layers): &Written<'_>| left.iter().any(|(o, _)| layers.iter().any(|n| o["id"] == **n || o["name"] == **n));
+        let ready = left.iter().position(|w| !waits(w));
+        let (object, layers) = left.remove(ready.unwrap_or(0));
+        out.push((object, layers, ready.is_none()));
+    }
+    out
 }
 
 /// Light added under a painted sky with no lamps. A sky is painted to look
@@ -397,13 +413,19 @@ fn shape_of(instances: &[MeshInstance], from: &str, own: &Transform) -> Result<G
         let m = pm_scene3d::render::gltf::math::multiply(&inverse, &i.world.0.map(f64::from)).map(|v| v as f32);
         let m = [m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14]];
         let mesh = &i.mesh;
-        out.append(&Geo {
+        let mut shape = Geo {
             positions: mesh.positions.iter().map(|p| pm_code3d::place(&m, p.to_array())).collect(),
             normals: mesh.normals.iter().map(|n| pm_code3d::turn(&m, n.to_array())).collect(),
             uvs: (0..mesh.positions.len()).map(|k| mesh.uvs.get(k).copied().unwrap_or_default()).collect(),
             triangles: mesh.indices.clone(),
             item: vec![],
-        });
+        };
+        // A model file may leave its normals out.
+        if shape.normals.len() != shape.positions.len() {
+            shape.normals = vec![[0.; 3]; shape.positions.len()];
+            shape.smooth();
+        }
+        out.append(&shape);
     }
     if out.triangles.is_empty() {
         return Err(format!("{from} has no shape to use here"));

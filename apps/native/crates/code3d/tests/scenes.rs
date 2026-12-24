@@ -363,3 +363,43 @@ fn the_sun_fades_over_several_texels() {
         assert!(pair[0] / pair[1] < 8., "{light:?}");
     }
 }
+
+#[test]
+fn an_empty_list_says_so() {
+    for (code, says) in [
+        ("a = []\ncopies(box(1), i => [a[i], 0, 0], {n: 3})", "empty"),
+        ("box(min())", "min needs"),
+        ("box(max())", "max needs"),
+    ] {
+        assert!(fails(code).contains(says), "{code}: {}", fails(code));
+    }
+}
+
+#[test]
+fn a_list_cannot_grow_until_the_memory_is_gone() {
+    for grow in ["a = [...a, ...a]", "a = a.concat(a)"] {
+        let e = fails(&format!("a = [1, 2]\nfor (let i = 0; i < 40; i++) {{ {grow} }}\nbox(1)"));
+        assert!(e.contains("at most") || e.contains("Too much work"), "{grow}: {e}");
+    }
+    // Ordinary lists are far from either limit.
+    at("a = []\nfor (let i = 0; i < 5000; i++) { a.push([i, 0, 0]) }\ncopies(box(1), i => a[i], {n: 5000})", 0.);
+}
+
+#[test]
+fn a_scene_says_when_it_depends_on_how_long_its_layer_is() {
+    assert!(!at("box(1)", 0.).lasts);
+    let s = at("box(dur, 1, 1)", 0.);
+    assert!(s.lasts && !s.moves);
+}
+
+#[test]
+fn a_sim_chosen_by_the_time_keeps_its_own_steps() {
+    // The same place in the code is one sim early on and another later.
+    let code = "far = t > 1 ? 100 : 1
+        s = sim(3, i => [far, 0, 0], p => p + [far, 0, 0], {dt: .5})
+        copies(box(1), i => s(i), {n: 3})";
+    let fresh = |t| at(&format!("{code}\n// {t}"), t);
+    for t in [1., 1.5, 0.5, 2.] {
+        assert!(same(&at(code, t), &fresh(t)), "at {t}");
+    }
+}

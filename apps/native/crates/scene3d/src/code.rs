@@ -116,16 +116,17 @@ struct Kept {
     scene: Arc<Scene>,
 }
 static BUILT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-fn same(a: &Inputs, b: &Inputs, timed: bool) -> bool {
+fn same(a: &Inputs, b: &Inputs, scene: &Scene) -> bool {
     a.knobs == b.knobs
         && a.track_key == b.track_key
-        && (!timed || a.time == b.time && a.duration == b.duration)
+        && (!scene.moves || a.time == b.time)
+        && (!scene.lasts || a.duration == b.duration)
         && a.layers.len() == b.layers.len()
         && a.layers.iter().zip(&b.layers).all(|((a, x), (b, y))| a == b && (Arc::ptr_eq(x, y) || x == y))
 }
 /// Build the scene, or take the one the last frames already built.
 pub fn build(code: &str, inputs: Inputs) -> Result<Arc<Scene>> {
-    let find = |kept: &[Kept]| kept.iter().position(|k| k.code == code && same(&k.inputs, &inputs, k.scene.moves));
+    let find = |kept: &[Kept]| kept.iter().position(|k| k.code == code && same(&k.inputs, &inputs, &k.scene));
     if let Ok(mut kept) = BUILT.lock()
         && let Some(at) = find(&kept)
     {
