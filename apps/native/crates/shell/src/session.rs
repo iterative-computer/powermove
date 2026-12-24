@@ -255,7 +255,7 @@ impl Session {
                 w.frame.iter().all(|v| v.is_finite()),
                 "Invalid window frame"
             );
-            anyhow::ensure!(!w.workspace.is_empty(), "Missing workspace");
+            anyhow::ensure!(!w.workspace.is_empty(), "Missing layout");
         }
         Ok(s)
     }

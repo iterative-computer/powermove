@@ -726,7 +726,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Item::role("Zoom", "performZoom:", ""),
                 sep(),
                 Item::command("Panels", "panels", ""),
-                Item::command("Workspace", "workspaces", ""),
+                Item::command("Layout", "workspaces", ""),
                 Item::command("Panel Library", "panelLibrary", ""),
                 Item::command("Maximize Panel", "maximizePanel", "`"),
                 Item::command("Restore Panel", "restorePanel", ""),

@@ -68,7 +68,7 @@ pub(crate) const EDITORS: [Editor; 5] = [
         strengths: &[
             "Track timeline",
             "Classic panels",
-            "Workspace tabs",
+            "Layout tabs",
             "Effect Controls",
             "Ripple edits",
             "Keyboard shortcuts",
