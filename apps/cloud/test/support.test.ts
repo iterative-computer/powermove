@@ -24,6 +24,7 @@ async function signature(key: string, body: string): Promise<string> {
 type Visitor = { externalId?: string; verified?: boolean };
 /** A tool call exactly as Median sends it: a signed POST. */
 async function call(s: Stack, tool: string, input: Record<string, unknown> = {}, visitor: Visitor = {}, extra: { toolCallId?: string; approvedBy?: string } = {}) {
+  await s.stripe.settled();
   const body = JSON.stringify({ tool, input, toolCallId: extra.toolCallId ?? crypto.randomUUID(), context: { conversationId: 'conv_test', visitor, ...(extra.approvedBy && { approvedBy: extra.approvedBy }) } });
   const r = await s.app.request('/v1/median', { method: 'POST', headers: { 'content-type': 'application/json', 'median-signature': await signature(s.env.MEDIAN_KEY!, body) }, body }, s.env);
   expect(r.status).toBe(200);
