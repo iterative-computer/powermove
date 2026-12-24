@@ -33,8 +33,36 @@ pub struct Natives {
     /// The window's latest publication: what host-listed pop-up rows
     /// (`HostRows`) are read from when a menu opens.
     pub published: Rc<RefCell<Option<Arc<pm_kernel::Published>>>>,
+    /// The bounds of the view whose colour picker is open.
+    cover: Rc<RefCell<std::rc::Weak<Cell<Option<Bounds<Pixels>>>>>>,
 }
 impl Natives {
+    /// Where an open colour picker stands over other panels: what is drawn
+    /// above GPUI (the playhead, the skimmer) leaves it clear, and the
+    /// timeline under it hears no pointer there.
+    pub fn cover(&self) -> Option<Bounds<Pixels>> {
+        self.cover.borrow().upgrade().and_then(|bounds| bounds.get())
+    }
+    fn set_cover(&self, of: &Rc<Cell<Option<Bounds<Pixels>>>>, bounds: Option<Bounds<Pixels>>, cx: &App) {
+        if of.replace(bounds) == bounds {
+            return;
+        }
+        *self.cover.borrow_mut() = Rc::downgrade(of);
+        // Those layers are placed by the playback loop, asleep while paused.
+        if let Some(controller) = self.gain_preview.borrow().as_ref().and_then(WeakEntity::upgrade)
+            && let Some(wake) = &controller.read(cx).playback_wake
+        {
+            let _ = wake.try_send(());
+        }
+    }
+    /// The open project's own colours, for a colour picker's foot.
+    pub fn palette(&self) -> Vec<crate::colour_model::Color> {
+        self.published
+            .borrow()
+            .as_deref()
+            .map(crate::colour_picker::project_colours)
+            .unwrap_or_default()
+    }
     fn send_gain_preview(&self, message: GainPreview, cx: &App) {
         if let Some(controller) = self
             .gain_preview
@@ -400,13 +428,22 @@ mod cull;
 #[path = "v4_glass.rs"]
 mod glass;
 
+/// What a number field makes of what was typed in it: sums (`960/2`), a
+/// change from what it held (`+=10`, `*2`), and a unit left on (`50%`).
+/// `None` leaves the text to be taken as a plain number, or refused.
+pub(crate) fn read_number(typed: &str, held: &str) -> Option<String> {
+    let sum = typed.trim().trim_end_matches(|c: char| c.is_alphabetic() || "%°×\"".contains(c));
+    let held = held.trim().parse().unwrap_or(0.);
+    pm_surface::controls::numeric_draft(sum, held).map(|n| n.to_string())
+}
+pub(crate) fn number_reader() -> gpui_macos::native_text::NumberReader {
+    Rc::new(read_number)
+}
 /// A number field's value after an arrow key: the typed text (else the
 /// field's value) one step up or down, ten with Shift, within its limits.
 pub(crate) fn arrow_step(typed: &str, facts: crate::v4_compile::NumberFacts, key: &str) -> f64 {
-    let current = typed
-        .trim()
-        .parse::<f64>()
-        .ok()
+    let current = read_number(typed, "")
+        .and_then(|n| n.parse::<f64>().ok())
         .filter(|n| n.is_finite())
         .unwrap_or(facts.value);
     let step = if facts.step > 0. { facts.step } else { 1. };
@@ -1589,7 +1626,7 @@ impl SurfaceView {
     /// ids, so nothing bound to the old tree may carry over.
     fn restart(&mut self, cx:&mut Context<Self>) {
         if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
-        self.colour_bounds.set(None);
+        self.natives.set_cover(&self.colour_bounds, None, cx);
         self.quote_selection = Default::default();
         self.disclosures.clear();
         self.sent_ranges.clear();
@@ -1697,7 +1734,7 @@ impl SurfaceView {
         };
         if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
             if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
-        self.colour_bounds.set(None);
+        self.natives.set_cover(&self.colour_bounds, None, cx);
             if self.scrub_busy || self.scrub_gesture.is_some() || !self.scrub_ops.is_empty() {self.scrub_ops.push_back(ScrubOp::Finish(false));self.scrub_pump(cx);}
         }
 
@@ -2449,6 +2486,9 @@ impl SurfaceView {
             field.set_placeholder(&placeholder);
             field.set_unit(unit);
             field.set_stepper(stepper);
+            if kind.number() {
+                field.set_number_reader(number_reader());
+            }
             if let Some(epoch) = composer_epoch {
                 // It opens on the draft, whoever wrote it.
                 let put = meta.and_then(|m| m.get("hostValue")).and_then(Value::as_u64);
@@ -3659,7 +3699,9 @@ impl SurfaceView {
             .unwrap_or(Color([0.5, 0.5, 0.5, 1.]));
         let tokens = self.table.tokens.clone();
         let source = self.natives.sample_color.borrow().clone();
-        let picker = cx.new(|cx| Picker::new(color, tokens, window, source, cx));
+        let palette = self.natives.palette();
+        let picker =
+            cx.new(|cx| Picker::new(color, tokens, window, source, cx).with_palette(palette));
         let bound_edit = Cell::new(false);
         let subscription = cx.subscribe(&picker, move |v, _, edit, cx| match edit {
             Edit::Begin if binding.is_some() => {
@@ -3695,7 +3737,7 @@ impl SurfaceView {
                     v.scrub_pump(cx);
                 }
                 v.colour = None;
-                v.colour_bounds.set(None);
+                v.natives.set_cover(&v.colour_bounds, None, cx);
                 let focus = v.focus.get(&id).cloned();
                 if let Some(focus) = focus {
                     let handle = v.window;
@@ -8369,13 +8411,25 @@ impl Render for SurfaceView {
             .child(Self::tracking(cx, self.origin.clone()))
             .children(self.colour.as_ref().map(|(id, picker, _)| {
                 let bounds = self.anchors.borrow().get(id).copied().unwrap_or_default();
-                let width=px(t.metrics.color_picker_width);
-                let height=px(t.metrics.color_picker_plane_height+t.metrics.control+2.*t.space.md+t.space.sm);
-                let margin=px(t.space.lg);let gap=px(t.space.sm);
-                let x=(bounds.origin.x+bounds.size.width-width).max(margin).min((viewport.width-width-margin).max(margin));
-                let below=bounds.origin.y+bounds.size.height+gap;
-                let y=if below+height<=viewport.height-margin {below}else{(bounds.origin.y-gap-height).max(margin)};
-                let recorded = self.colour_bounds.clone();
+                let width = px(t.metrics.color_picker_width);
+                let height = px(picker.read(cx).height());
+                let (margin, gap) = (px(t.space.lg), px(t.space.md));
+                let last = point(viewport.width - width - margin, viewport.height - height - margin);
+                // Beside the panel, so what it changes stays in sight: before
+                // it, else after it. With room on neither side, under the well.
+                let before = self.origin.get().x - gap - width;
+                let after = bounds.right() + px(t.metrics.inset) + gap;
+                let at = if before >= margin {
+                    point(before, bounds.origin.y - margin)
+                } else if after <= last.x {
+                    point(after, bounds.origin.y - margin)
+                } else {
+                    let below = bounds.bottom() + gap;
+                    let above = bounds.origin.y - gap - height;
+                    point(bounds.right() - width, if below <= last.y { below } else { above })
+                };
+                let (x, y) = (at.x.min(last.x).max(margin), at.y.min(last.y).max(margin));
+                let (natives, recorded) = (self.natives.clone(), self.colour_bounds.clone());
                 deferred(
                     anchored()
                         .position(point(x,y))
@@ -8386,7 +8440,7 @@ impl Render for SurfaceView {
                                 .child(
                                     canvas(
                                         |_, _, _| (),
-                                        move |bounds, _, _, _| recorded.set(Some(bounds)),
+                                        move |bounds, _, _, cx| natives.set_cover(&recorded, Some(bounds), cx),
                                     )
                                     .absolute()
                                     .inset_0(),
@@ -9158,6 +9212,17 @@ mod tests {
         assert_eq!(super::arrow_step("3", whole, "down"), 2.);
         let unstepped = crate::v4_compile::NumberFacts { step: 0., ..facts };
         assert_eq!(super::arrow_step("3", unstepped, "up"), 4.);
+    }
+
+    #[test]
+    fn a_number_field_works_out_what_is_typed_in_it() {
+        let read = |typed: &str, held: &str| super::read_number(typed, held);
+        assert_eq!(read("960/2", "0").as_deref(), Some("480"));
+        assert_eq!(read("+=10", "5").as_deref(), Some("15"));
+        assert_eq!(read(" 50% ", "100").as_deref(), Some("50"));
+        assert_eq!(read("-12.5", "3").as_deref(), Some("-12.5"));
+        assert_eq!(read("wide", "3"), None);
+        assert_eq!(read("", "3"), None);
     }
 
     #[test]

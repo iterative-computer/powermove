@@ -1309,7 +1309,7 @@ fn compile(
         .and_then(|p| surface.node(p))
         .is_some_and(|p| Component::of(p) == Some(Component::InspectorRow));
     // A row on its panel's grid: its name stands in the first of two equal
-    // columns, its value in the second and what trails it in the rail.
+    // columns, its value and what trails it in the second.
     let in_columns = in_row
         && node
             .parent
@@ -1365,22 +1365,17 @@ fn compile(
             compiled.sheet = compiled.sheet.flex_1();
             compiled.sheet.flex_grow = Some(span);
         }
-        // Icons stand closer to the wells than wells to each other: an icon
-        // has room of its own around it.
-        Some("rail") => {
+        // An icon at the end of a line of names, as tall as the names are: its
+        // own press area reaches past them, so the line keeps its height.
+        Some("names-action") => {
             compiled.sheet = compiled
                 .sheet
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_center()
-                .w(px(t.metrics.hit))
-                .ml(px(t.space.xs - t.space.md));
-            if !node.children.is_empty() {
-                compiled.sheet =
-                    compiled.sheet.h(px(t.metrics.field + 2. * t.space.xs));
-            }
+                .h(px(t.typography.label));
+            compiled.sheet.align_self = Some(AlignItems::Center);
         }
         // A row's label keeps its column and gives way first in a narrow
         // panel; the value takes the rest, never less than `value_column`.

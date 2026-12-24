@@ -48,7 +48,7 @@ impl TextKind {
     fn dense(self) -> bool {
         matches!(self, Self::DenseText | Self::DenseNumber)
     }
-    fn number(self) -> bool {
+    pub fn number(self) -> bool {
         matches!(self, Self::DenseNumber | Self::FormNumber)
     }
     fn form(self) -> bool {
@@ -103,6 +103,8 @@ impl Editor {
         }
     }
 }
+/// See `NativeTextSlot::set_number_reader`.
+pub type NumberReader = Rc<dyn Fn(&str, &str) -> Option<String>>;
 struct State {
     kind: TextKind,
     editor: Editor,
@@ -115,6 +117,9 @@ struct State {
     /// inspector (Option-Tab still types a tab).
     tab_inserts: Cell<bool>,
     host_navigation: Cell<bool>,
+    /// Reads what was typed in a number field, given the number it held:
+    /// `960/2` or `+=10`. Without one, only a plain number is taken.
+    number_reader: RefCell<Option<NumberReader>>,
     focus_pending: Cell<bool>,
     selection_pending: Cell<Option<(usize, usize)>>,
     /// A composer takes the keyboard only when the person asked for it: a
@@ -168,8 +173,17 @@ impl State {
         if !self.editing.replace(false) {
             return;
         }
-        let value = self.editor.value();
+        let mut value = self.editor.value();
         // Validate only the committed value. Intermediate IME/number strings stay untouched.
+        if self.kind.number()
+            && !cancel
+            && let Some(reader) = self.number_reader.borrow().clone()
+            && let Some(read) = reader(&value, &self.original.borrow())
+            && read != value
+        {
+            self.editor.set(&read);
+            value = read;
+        }
         if cancel || (self.kind.number() && !valid_number(&value)) {
             self.editor.set(&self.original.borrow());
             self.forget_typing();
@@ -753,6 +767,11 @@ pub struct NativeTextSlot {
     _delegate: Retained<TextDelegate>,
 }
 impl NativeTextSlot {
+    /// How a number field reads what was typed when it is committed: the
+    /// text and the number the field held, to the number it means.
+    pub fn set_number_reader(&self, reader: NumberReader) {
+        *self.state.number_reader.borrow_mut() = Some(reader);
+    }
     /// A form number field gets a stepper at its trailing edge (Frame Rate):
     /// a click is a step, as Up or Down in the field.
     pub fn set_stepper(&self, on: bool) {
@@ -1029,6 +1048,7 @@ impl NativeTextSlot {
             editing: Cell::new(false),
             tab_inserts: Cell::new(false),
             host_navigation: Cell::new(false),
+            number_reader: RefCell::new(None),
             focus_pending: Cell::new(false),
             selection_pending: Cell::new(None),
             armed: Cell::new(false),

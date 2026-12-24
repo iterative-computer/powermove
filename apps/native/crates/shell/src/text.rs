@@ -390,6 +390,10 @@ impl TextField {
     }
     /// Dialog-owned navigation; normal text slots retain their existing policy.
     pub fn set_label(&self, label: &str) {self.slot.set_label(label);}
+    /// How a number field reads what was typed (`960/2`), when it commits.
+    pub fn set_number_reader(&self, reader: gpui_macos::native_text::NumberReader) {
+        self.slot.set_number_reader(reader);
+    }
     pub fn set_host_navigation(&self, enabled: bool) {self.slot.set_host_navigation(enabled);}
     pub fn value(&self) -> &str {
         &self.value

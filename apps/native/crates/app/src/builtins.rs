@@ -6402,6 +6402,12 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
             }
         });
     }
+    fn covered(&self, at: gpui::Point<gpui::Pixels>, cx: &App) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|c| c.read(cx).builtins.natives.cover())
+            .is_some_and(|cover| cover.contains(&at))
+    }
     fn skimmer_shown(&self, cx: &App) -> bool {
         self.0
             .upgrade()
@@ -6636,6 +6642,9 @@ impl crate::gizmo::Host for ControllerDelegate {
             let layer = layer.to_owned();
             timeline.update(cx, |t, cx| t.scroll_to_layer(layer, cx));
         }
+    }
+    fn palette(&self, cx: &App) -> Vec<crate::colour_model::Color> {
+        self.0.upgrade().map(|c| c.read(cx).builtins.natives.palette()).unwrap_or_default()
     }
     fn sample_color(&self, cx: &App) -> Option<crate::colour_picker::SampleSource> {
         self.0.upgrade()?.read(cx).builtins.natives.sample_color.borrow().clone()

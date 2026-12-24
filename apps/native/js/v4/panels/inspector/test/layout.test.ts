@@ -17,7 +17,8 @@ const toggle = (id: string, label: string, value = false): Row => ({
   label,
   control: { kind: "toggle", value, binding: binding(id) },
 });
-/** What stands where: "position.1", "|link" in the rail, "=name" beside its
+/** What stands where: "position.1", "|link" at the end of
+ * its names, "=name" beside its
  * label. */
 const read = (lines: Line[]) =>
   lines.map((line) =>
@@ -31,7 +32,7 @@ const read = (lines: Line[]) =>
                 ? `align.${slot.align}`
                 : Object.keys(slot)[0],
           ),
-          ...(line.rail ? [`|${Object.keys(line.rail)[0]}`] : []),
+          ...(line.action ? [`|${Object.keys(line.action)[0]}`] : []),
         ],
   );
 const names = (lines: Line[]) =>
@@ -64,8 +65,9 @@ test("a layer's place and its size each stand under their names", () => {
     ["anchor", "anchor.1"],
   ]);
   expect(names(place.lines)).toEqual([
-    "Alignment",
-    "Position",
+    // The heading has said it.
+    undefined,
+    undefined,
     "Rotation",
     "Anchor Point",
   ]);
@@ -209,7 +211,7 @@ test("sections say what they do to the picture, in one order", () => {
   expect(new Set(carried).size).toBe(carried.length);
 });
 
-test("a stroke of no width turns on from its heading, and off from its line", () => {
+test("a stroke of no width turns on from its heading, and off again", () => {
   const stroke = (value: number) => {
     const row = numberRow("content.stroke", "Stroke");
     if (row.control.kind === "number") row.control.axes[0].value = value;
@@ -219,8 +221,8 @@ test("a stroke of no width turns on from its heading, and off from its line", ()
     ).find(({ title }) => title === "Stroke")!;
   };
   expect(stroke(0)).toMatchObject({ power: { on: false, set: 2 }, lines: [] });
-  expect(stroke(4).power).toBeUndefined();
-  expect(stroke(4).lines).toMatchObject([{ rail: { off: { set: 0 } } }]);
+  expect(stroke(4)).toMatchObject({ power: { on: true, set: 0 } });
+  expect(read(stroke(4).lines)).toEqual([["content.stroke"]]);
 });
 
 test("a switch named as its section is the section's power", () => {

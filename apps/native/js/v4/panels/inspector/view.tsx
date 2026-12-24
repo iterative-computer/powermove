@@ -52,7 +52,7 @@ import {
   type Part,
   type Power,
   type Prefix,
-  type Rail,
+  type LineAction,
   type Slot,
 } from "./layout";
 import { InspectorSession } from "./session";
@@ -753,16 +753,16 @@ function ActionWell(props: SurfaceProps & { label: string }) {
     />
   );
 }
-/** What acts on a whole line, beside it. */
-function RailAction({
-  rail,
+/** What acts on a whole line, at the end of its names. */
+function NamesAction({
+  action,
   session,
 }: {
-  rail: Rail;
+  action: LineAction;
   session: InspectorSession;
 }) {
-  if ("link" in rail) {
-    const row = rail.link;
+  if ("link" in action) {
+    const row = action.link;
     return (
       <Action
         id={`link:${row.id}`}
@@ -783,29 +783,26 @@ function RailAction({
       />
     );
   }
-  if ("corners" in rail) {
-    const row = rail.corners;
-    const each = row.control.kind === "toggle" && row.control.value;
-    return (
-      <Action
-        id={`value:${row.id}`}
-        symbol="corners.each"
-        label={row.label}
-        tooltip={each ? "One Radius for All Corners" : "Set Each Corner"}
-        value={each ? "on" : "off"}
-        active={each}
-        style={{
-          ...glyph,
-          color: token(each ? "colors.text" : "colors.secondary"),
-        }}
-        disabled={!!row.locked || !!row.disabled}
-        onActivate={() =>
-          session.send({ type: "set-value", row: row.id, value: !each })
-        }
-      />
-    );
-  }
-  return <PowerAction power={rail.off} name="Stroke" session={session} />;
+  const row = action.corners;
+  const each = row.control.kind === "toggle" && row.control.value;
+  return (
+    <Action
+      id={`value:${row.id}`}
+      symbol="corners.each"
+      label={row.label}
+      tooltip={each ? "One Radius for All Corners" : "Set Each Corner"}
+      value={each ? "on" : "off"}
+      active={each}
+      style={{
+        ...glyph,
+        color: token(each ? "colors.text" : "colors.secondary"),
+      }}
+      disabled={!!row.locked || !!row.disabled}
+      onActivate={() =>
+        session.send({ type: "set-value", row: row.id, value: !each })
+      }
+    />
+  );
 }
 /** Adds what a section is about, or takes it away. */
 function PowerAction({
@@ -1016,8 +1013,15 @@ function SlotView({
     </Column>
   );
 }
-/** What stands under it is called, over each place or once for the line. */
-function Names({ names }: { names: string[] }) {
+/** What stands under it is called, over each place or once for the line, and
+ * what acts on all of it. */
+function Names({
+  names,
+  children,
+}: {
+  names: string[];
+  children?: ComponentChildren;
+}) {
   return (
     <Columns>
       {names.map((name, index) => (
@@ -1025,7 +1029,10 @@ function Names({ names }: { names: string[] }) {
           key={String(index)}
           style={{ paddingBottom: token("space.hair") }}
         >
-          <text style={nameStyle}>{name}</text>
+          <text style={{ ...nameStyle, flexGrow: 1 }}>{name}</text>
+          {children && index === names.length - 1 ? (
+            <div data-pm-slot="names-action">{children}</div>
+          ) : null}
         </Column>
       ))}
     </Columns>
@@ -1033,7 +1040,7 @@ function Names({ names }: { names: string[] }) {
 }
 /** One line of the panel's grid, under its names. */
 function GridLine({
-  line: { names, slots, rail },
+  line: { names, slots, action },
   session,
   partTransform,
 }: {
@@ -1047,10 +1054,12 @@ function GridLine({
   );
   return (
     <>
-      {names ? <Names names={names} /> : null}
-      <Columns
-        action={rail ? <RailAction rail={rail} session={session} /> : null}
-      >
+      {names ? (
+        <Names names={names}>
+          {action ? <NamesAction action={action} session={session} /> : null}
+        </Names>
+      ) : null}
+      <Columns>
         {slots.map((slot, index) => (
           <SlotView
             key={String(index)}

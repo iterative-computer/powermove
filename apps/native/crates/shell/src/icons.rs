@@ -130,6 +130,17 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "minus" => g(pierre!("Minus")),
         "xmark" => g(pierre!("X")),
         "ellipsis" => g(pierre!("Ellipsis")),
+        "eyedropper" => g(drawn!("eyedropper")),
+        // A value's own Copy, beside other glyphs of this set.
+        // It alone fills its whole grid: drawn as large as they read.
+        "value.copy" => Some(Glyph {
+            svg: pierre!("Copy"),
+            turns: 0,
+            mirror: false,
+            size: 0.8,
+            color: None,
+            full_color: false,
+        }),
         "magnifyingglass" => g(pierre!("Search")),
         "gearshape" => g(pierre!("GearFill")),
         "sparkles" => g(pierre!("Sparkles")),
@@ -450,6 +461,8 @@ mod tests {
         "minus",
         "xmark",
         "ellipsis",
+        "eyedropper",
+        "value.copy",
         "magnifyingglass",
         "gearshape",
         "sparkles",

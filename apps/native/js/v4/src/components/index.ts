@@ -43,22 +43,12 @@ function kit(
     style: { ...style, ...props.style },
   });
 }
-/** What acts on a line, in the rail at the panel's trailing edge: under the
- * headings' own actions, and kept when a line has none, so wells all end on
- * one edge. */
-const rail = (children?: ComponentChildren) =>
-  h("div", { "data-pm-slot": "rail" }, children);
-/** A line of a panel's grid: two equal columns a gap apart, then its rail. */
-export function Columns({
-  children,
-  action,
-  style,
-  ...props
-}: SurfaceProps & { action?: ComponentChildren }) {
+/** A line of a panel's grid: two equal columns a gap apart, from one edge of
+ * the panel to the other. */
+export function Columns({ style, ...props }: SurfaceProps) {
   return h("div", {
     ...props,
     style: { ...columnLine, alignItems: "start", ...style },
-    children: [children, rail(action)],
   });
 }
 /** A place on that line; with nothing in it, room left empty. Three share
@@ -93,8 +83,8 @@ export function InspectorRow(
     leading?: ComponentChildren;
     trailing?: ComponentChildren;
     labelStyle?: Style;
-    /** On the panel's grid: the name in its first column, the value in the
-     * second and what trails it in the rail. */
+    /** On the panel's grid: the name in its first column, the value and
+     * what trails it in the second. */
     columns?: boolean;
   },
 ) {
@@ -136,12 +126,11 @@ export function InspectorRow(
           "div",
           { "data-pm-slot": "value" },
           h(Label.Provider, { value: id }, children),
+          columns ? trailing : null,
         ),
-        columns
-          ? rail(trailing)
-          : trailing
-            ? h("div", { "data-pm-slot": "trailing" }, trailing)
-            : null,
+        trailing && !columns
+          ? h("div", { "data-pm-slot": "trailing" }, trailing)
+          : null,
       ],
     },
     {

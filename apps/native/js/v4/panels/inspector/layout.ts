@@ -14,12 +14,11 @@ export type Slot = { span?: 1 | 2 } & (
   | { distribute: true }
   | { action: VectorAction }
 );
-/** What acts on a whole line, in the rail at the panel's trailing edge. */
-export type Rail =
+/** What acts on a whole line, at the end of its names. */
+export type LineAction =
   | { link: Row }
   /** One radius for the shape, or one for each corner. */
-  | { corners: Row }
-  | { off: Power };
+  | { corners: Row };
 /** What turns a part on and off, and the value that switches it. */
 export interface Power {
   row: Row;
@@ -29,7 +28,7 @@ export interface Power {
 /** A line of the grid under its names, one to a place (one alone names the
  * line), or a property beside its name. */
 export type Line =
-  | { names?: string[]; slots: Slot[]; rail?: Rail }
+  | { names?: string[]; slots: Slot[]; action?: LineAction }
   | { labelled: Row };
 
 /** What the panel draws as one section. The model's sections say what can be
@@ -87,6 +86,7 @@ const marks: Record<string, Prefix> = {
   width: { text: "W" },
   height: { text: "H" },
   duration: { symbol: "clock.fill" },
+  fps: { symbol: "speed" },
 };
 /** A mask's rows are `m.<mask>.<field>`: every mask is laid out alike. */
 const role = (id: string) => id.replace(/^m\..+\.([^.]+)$/, "mask.$1");
@@ -185,9 +185,12 @@ class Rows {
 const lines = (...all: Slot[][]): Line[] =>
   all.filter((slots) => slots.length > 0).map((slots) => ({ slots }));
 
-/** Where a layer is, and which way it faces. */
-function placed(rows: Rows, scale?: Row): Line[] {
-  const position = rows.line("position", "Position");
+/** Where a layer is, and which way it faces. Under a heading that says
+ * Position, the first line needs no name. */
+function placed(rows: Rows, scale?: Row, headed?: boolean): Line[] {
+  const position = rows
+    .line("position", "Position")
+    .map((line) => ("slots" in line && headed ? { slots: line.slots } : line));
   const rotation = rows.line("rotation", "Rotation");
   const [turned] = rotation;
   // A flip is a turn to whoever asks for one, so it stands by Rotation.
@@ -213,7 +216,7 @@ function sized(rows: Rows, scale?: Row, flips?: boolean): Line[] {
         {
           names: ["Scale"],
           slots: axesOf(scale).map((_, axis): Slot => ({ row: scale, axis })),
-          ...(scale.linked !== undefined ? { rail: { link: scale } } : {}),
+          ...(scale.linked !== undefined ? { action: { link: scale } } : {}),
         },
       ]
     : [];
@@ -240,6 +243,7 @@ export function arrange(from: Row[]): Line[] {
     ...rows.halves("Size", "mask.w", "mask.h"),
     ...rows.pair(["mask.rotation", "Rotation"], ["mask.feather", "Feather"]),
     ...rows.halves("Dimensions", "width", "height"),
+    ...rows.pair(["duration"], ["fps"]),
     ...rows.rest(),
   ];
 }
@@ -293,7 +297,7 @@ function content(section: Section, type: string, merged: Section[]) {
         ["content.smoothing", "Smoothing"],
       );
   if (each && corners[0] && "slots" in corners[0])
-    corners[0].rail = { corners: each };
+    corners[0].action = { corners: each };
   else if (each) corners.push({ slots: [{ row: each, span: 2 }] });
   const sound = () => [
     ...rows.pair(["content.audioGain", "Volume"], ["content.gain", "Volume"]),
@@ -339,18 +343,10 @@ function content(section: Section, type: string, merged: Section[]) {
   if (stroke) {
     const on = numeric(stroke) !== 0 || !still(stroke);
     const weight: Line = { names: ["Weight"], slots: [{ row: stroke }] };
-    const off: Rail = { off: { row: stroke, on: true, set: 0 } };
     parts.push(
-      part(
-        "stroke",
-        "Stroke",
-        !on
-          ? []
-          : ink.length
-            ? [{ slots: ink, rail: off }, weight]
-            : [{ ...weight, rail: off }],
-        on ? {} : { power: { row: stroke, on, set: 2 } },
-      ),
+      part("stroke", "Stroke", on ? [...lines(ink), weight] : [], {
+        power: { row: stroke, on, set: on ? 0 : 2 },
+      }),
     );
   } else if (ink.length) parts.push(part("stroke", "Stroke", lines(ink)));
   if (heard.length || mute)
@@ -387,11 +383,11 @@ export function compose(sections: Section[], type = "", align = 0): Part[] {
     const opacity = rows.take("opacity");
     const scale = rows.take("scale");
     const turns = rows.has("rotation");
-    const where = placed(rows, scale);
+    const where = placed(rows, scale, true);
     const large = [...(inside?.size ?? []), ...sized(rows, scale, !turns)];
     const lined: Line[] = align
       ? [
-          { names: ["Alignment"], slots: [{ align: "x" }, { align: "y" }] },
+          { slots: [{ align: "x" }, { align: "y" }] },
           ...(align > 2
             ? [{ names: ["Distribute"], slots: [{ distribute: true } as Slot] }]
             : []),
