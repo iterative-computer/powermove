@@ -104,7 +104,7 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: pm-studio-render <input.pmm> -o <out.png> [--size 960x800] [--spp 48] [--bounces 6] [--az -34] [--el 21] [--focal 75] [--exposure 1.15] [--instant] [--preview] [--warm] [--orbit-frames N] [--lighting studio|hero|catalog] [--detail x,y,zoom] [--photon-budget complete|preview|lean] [--progressive-caustics] [--no-caustics] [--no-oidn]"
+            "usage: pm-studio-render <input.pmm> -o <out.png> [--size 960x800] [--spp 48] [--bounces 6] [--az -34] [--el 21] [--focal 75] [--exposure 1.15] [--instant] [--preview] [--warm] [--orbit-frames N] [--lighting studio|hero|catalog] [--detail x,y,zoom] [--photon-budget complete|preview|lean] [--progressive-caustics] [--no-caustics] [--no-oidn] [--sharp-edges]"
         );
         std::process::exit(1);
     }
@@ -288,6 +288,11 @@ fn main() -> Result<(), String> {
 
     let ext = bb_max - bb_min;
     let radius = (ext.len() * 0.5).max(30.0) as f32;
+    if !args.iter().any(|a| a == "--sharp-edges") {
+        for obj in &mut objects {
+            catch_light(&mut obj.mesh, radius as f64 * EDGE);
+        }
+    }
     let target = v3(0.0, (ext.y * 0.48) as f32, 0.0);
 
     // Exact projected bounding-vertex camera fitting so the product fills ~84% of the frame.
@@ -594,6 +599,39 @@ fn main() -> Result<(), String> {
         total_ms
     );
     Ok(())
+}
+
+/// How wide the highlight along a sharp edge is, against the model's radius.
+const EDGE: f64 = 0.006;
+
+fn catch_light(mesh: &mut StudioMesh, width: f64) {
+    let wide = |list: &[Vec3]| -> Vec<V3> {
+        list.iter()
+            .map(|v| V3::new(v.x as f64, v.y as f64, v.z as f64))
+            .collect()
+    };
+    let slim = |list: Vec<V3>| -> Vec<Vec3> {
+        list.iter()
+            .map(|v| v3(v.x as f32, v.y as f32, v.z as f32))
+            .collect()
+    };
+    let positions = wide(&mesh.positions);
+    // A thin part keeps most of its faces flat.
+    let (low, high) = positions.iter().fold(
+        (V3::splat(f64::INFINITY), V3::splat(f64::NEG_INFINITY)),
+        |(l, h), &p| (l.min(p), h.max(p)),
+    );
+    let size = high - low;
+    let width = width.min(size.x.min(size.y).min(size.z) * 0.1);
+    if width <= 0.0 {
+        return;
+    }
+    let soft =
+        pm_modeling::round::soften_edges(&positions, &wide(&mesh.normals), &mesh.indices, width);
+    mesh.uvs = vec![[0.0; 2]; soft.positions.len()];
+    mesh.positions = slim(soft.positions);
+    mesh.normals = slim(soft.normals);
+    mesh.indices = soft.triangles;
 }
 
 /// A denoiser on its way from the thread that prepared it.

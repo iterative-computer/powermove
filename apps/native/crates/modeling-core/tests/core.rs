@@ -72,7 +72,7 @@ fn foam_and_glaze_have_distinct_highlights_unless_overridden() {
     let glaze = Material::preset("ceramic");
     let foam = Material::preset("crema");
     assert!(foam.roughness > 0.4 && foam.roughness > Material::preset("espresso").roughness);
-    assert!(glaze.clearcoat_roughness > 0.1 && glaze.clearcoat > 0.);
+    assert!(glaze.clearcoat_roughness < 0.1 && glaze.clearcoat > 0.5);
     let scene = eval_dsl("M{crema #123456 0 .07} C(5,1):crema", false).unwrap();
     let custom = &scene.materials[scene.parts[0].material_idx];
     assert_eq!(custom.preview_rgb, [18, 52, 86]);

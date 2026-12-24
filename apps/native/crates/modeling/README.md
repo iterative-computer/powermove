@@ -36,6 +36,8 @@ target/release/pm-studio-render product.pmm -o orbit.png --preview --warm --orbi
 - The orbit benchmark reports per-frame averages and writes the last frame. With `--warm`, `traceMs` excludes the warm-up. Instant rendering includes denoising in this measurement. `totalMs` includes setup, warm-up, every frame and PNG output.
 - `--detail x,y,zoom` aims the camera at a point measured from the upper left of the original frame in fractions of its width and height. Use the same aspect ratio to retain the framing. This traces new rays for details that a magnified PNG cannot resolve.
 - Default studio lighting puts the bright rim to the side of the camera. Try `--lighting catalog` for highly reflective products. `--lighting hero` restores the original wide rear strip.
+- Sharp outer edges get a thin highlight, as the slightly rounded edges of real parts do. Only the shading changes, not the model or its outline. `--sharp-edges` turns it off.
+- `ceramic` and `porcelain` have a clear glaze with crisp reflections. Raise the coat roughness for a satin finish, for example `M matte ceramic ccr.25`.
 - The modeling presets for steel, ceramic, porcelain and crema affect both Studio and GLB output. Specify material parameters in the model for exact repeatability. Circular holes default to 32 sides for small patterns. Dense patterns reduce that count to control mesh size. Set the segment count explicitly to preserve existing topology, for example `HG(13,7,10,10,2,12)`.
 
 The `pm-forge --preview` option produces a mesh inspection image. Use `pm-studio-render` to judge lighting, materials and contact shadows.
