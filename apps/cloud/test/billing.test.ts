@@ -24,7 +24,7 @@ test('a new account is Free: no plan, no credits, and the plans it can buy', asy
     const s = await stack(data);
     try {
       expect(await billing(s)).toEqual({
-        plan: null, status: null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [],
+        plan: null, status: null, cancelAtPeriodEnd: false, nextPlan: null, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [],
         plans: [{ id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000 }],
         extra: { remaining: 0, usable: false, paused: false },
         usage: { inference: 0, transcription: 0 },

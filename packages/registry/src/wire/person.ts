@@ -36,7 +36,10 @@ export const PersonAction = z.enum([
   /** { workspaceId, extensions }: each extension new to a team as "<id> <its line's newest commit>", or "<id> <tree>" for
       one only held in a project; the `extensions` of the push's `person_required` */
   'share_extension',
+  /** { workspaceId, bytes, cents }: storing up to so much past the plan, for up to so much a month before tax */
   'raise_storage_limit',
+  /** { workspaceId, plan, cents }: moving up to a plan now, for exactly this much, tax included */
+  'change_plan',
   /** { projectId, from, to, extensions }: the project's newest commit and its new first one, each extension as
       "<id> <its line's newest commit> <its new first commit>" */
   'start_history_again',

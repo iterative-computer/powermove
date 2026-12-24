@@ -1,0 +1,454 @@
+//! Push and pull of a shared project: `wire/sync.ts`, whose comments say how
+//! the calls go together.
+use super::{ExtensionCloudId, ExtensionId, Sha1, Sha256, Time, Uuid, billing::ExtraStorage, name, people::Role};
+use serde::{Deserialize, Serialize};
+
+/// `SYNC_LIMITS`: hashes one Missing, ObjectFrames or Downloads may name…
+pub const MISSING: usize = 5000;
+pub const FRAMES: usize = 500;
+pub const DOWNLOADS: usize = 500;
+/// …the parts and bytes of one Objects or Media request, what its objects
+/// may come to once inflated, and the largest object it takes: larger ones
+/// go through an upload, up to `LARGE_OBJECT_BYTES`.
+pub const OBJECTS: usize = 500;
+pub const REQUEST_BYTES: usize = 24 << 20;
+pub const INFLATED_BYTES: usize = 64 << 20;
+pub const OBJECT_BYTES: usize = 1 << 20;
+pub const LARGE_OBJECT_BYTES: usize = 32 << 20;
+/// The largest file of a Media request.
+pub const MEDIA_BYTES: u64 = 8 << 20;
+/// Extension lines one push may move.
+pub const LINES: usize = 200;
+/// Commits one ObjectList may want, and may say it has.
+pub const WANTS: usize = 500;
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Who {
+    pub id: String,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+}
+/// Who moved a ref, from the server's record: never a Git author or a word
+/// in a lock. `user` is `None` for someone this account isn't to know ("a
+/// member"), and then `at` is too.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Stamp {
+    pub user: Option<Who>,
+    #[serde(rename = "as")]
+    pub role: Role,
+    pub at: Option<Time>,
+}
+/// An extension version this project holds in place of its library's.
+/// `guest` is set while it carries a change of a guest's that no member
+/// accepted: it runs in the sandbox on every Mac but that guest's own.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldExtension {
+    pub id: ExtensionCloudId,
+    pub extension_id: ExtensionId,
+    pub tree: Sha1,
+    pub base: Option<Sha1>,
+    pub by: Stamp,
+    pub guest: Option<Stamp>,
+}
+/// The newest version of an extension the project uses, as far as the
+/// account may read it. `waiting`: a newer one exists that needs a member's
+/// yes before this project's guests can read it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionLine {
+    pub id: ExtensionCloudId,
+    pub extension_id: ExtensionId,
+    pub commit: Sha1,
+    pub tree: Sha1,
+    pub by: Stamp,
+    pub waiting: bool,
+}
+/// A version an owner blocked: never loaded, wherever its tree is named from.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct BlockedVersion {
+    pub id: ExtensionCloudId,
+    pub tree: Sha1,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposedExtension {
+    pub id: ExtensionCloudId,
+    pub extension_id: ExtensionId,
+    pub tree: Sha1,
+}
+/// Someone who would read what an [`Exposure`] names: a guest, or someone
+/// `invited` who isn't in the project yet.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Reader {
+    /// The account's id, or `invite:<the invite's id>`.
+    pub id: String,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+    pub invited: bool,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenExtension {
+    pub id: ExtensionCloudId,
+    pub extension_id: ExtensionId,
+}
+/// What a project's guests would be able to read for the first time: an
+/// extension's newest version, and the one held here where that is another.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Exposure {
+    pub project_id: Uuid,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+    pub guests: Vec<Reader>,
+    pub extensions: Vec<ExposedExtension>,
+    /// Those they may read already, as whoever is invited next will.
+    pub open: Vec<OpenExtension>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ProjectRef {
+    pub commit: Sha1,
+    pub by: Stamp,
+    pub waiting: bool,
+}
+/// Where the project and everything it uses stand.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Refs {
+    #[serde(rename = "as")]
+    pub role: Role,
+    /// The workspace takes proxies in place of originals.
+    #[serde(rename = "proxiesOnly")]
+    pub proxies_only: bool,
+    /// `None` until the first push. For a guest, the newest version they may
+    /// read.
+    pub project: Option<ProjectRef>,
+    pub extensions: Vec<ExtensionLine>,
+    pub held: Vec<HeldExtension>,
+    pub blocked: Vec<BlockedVersion>,
+}
+impl Refs {
+    /// Those of a project that isn't shared yet, to its owner.
+    pub fn none() -> Self {
+        Self {
+            role: Role::Owner,
+            proxies_only: false,
+            project: None,
+            extensions: vec![],
+            held: vec![],
+            blocked: vec![],
+        }
+    }
+}
+/// Moves one extension's line. `from` is what this Mac last saw: `None`
+/// starts the line.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineMove {
+    pub id: ExtensionCloudId,
+    pub extension_id: ExtensionId,
+    pub from: Option<Sha1>,
+    pub to: Sha1,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ProjectVersion {
+    pub commit: Sha1,
+    pub by: Stamp,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ExtensionVersion {
+    pub commit: Sha1,
+    pub tree: Sha1,
+    pub by: Stamp,
+}
+/// Newest first; `next` asks for the page after.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Page<T> {
+    pub commits: Vec<T>,
+    pub next: Option<Sha1>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Missing {
+    pub objects: Vec<Sha1>,
+    pub media: Vec<Sha256>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RejectedObject {
+    pub sha: Sha1,
+    pub code: String,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct StoredObjects {
+    pub stored: Vec<Sha1>,
+    pub rejected: Vec<RejectedObject>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RejectedMedia {
+    pub sha256: Sha256,
+    pub code: String,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct StoredMedia {
+    pub stored: Vec<Sha256>,
+    pub rejected: Vec<RejectedMedia>,
+}
+/// What an upload is of. An object's bytes are the loose object.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum UploadOf {
+    Media { sha: Sha256, size: u64 },
+    Object { sha: Sha1, size: u64 },
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase", rename_all_fields = "camelCase")]
+pub enum Upload {
+    /// Send the parts not in `parts`, counted from 1: `part_bytes` each, the
+    /// last one the rest.
+    Open {
+        id: Uuid,
+        part_bytes: u64,
+        part_count: u32,
+        parts: Vec<u32>,
+        expires_at: Time,
+    },
+    /// Every part is there: ask it to finish.
+    Checking { id: Uuid, checked: u64, size: u64 },
+    Stored,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Finish {
+    /// Ask again at once.
+    Checking { checked: u64, size: u64 },
+    Stored,
+}
+/// A file a push names that stays on someone's drive. `no_proxy`: the person
+/// was told that it gets none in a workspace that takes only those.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveMedia {
+    pub sha256: Sha256,
+    pub size: u64,
+    pub no_proxy: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Push {
+    pub from: Option<Sha1>,
+    pub to: Sha1,
+    pub extensions: Vec<LineMove>,
+    pub drive_media: Vec<DriveMedia>,
+    /// Files the project knows only as kept on a drive, given to it from what
+    /// the workspace has.
+    pub give_media: Vec<Sha256>,
+    /// Send now and let guests wait for what would be new to them.
+    pub withhold: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct ListedObject {
+    pub sha: Sha1,
+    pub size: u64,
+}
+/// What a project's versions call a file. A finished video is a `Render`;
+/// fonts and comments' files are `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Original,
+    Proxy,
+    Render,
+    Other,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase", rename_all_fields = "camelCase")]
+pub enum Download {
+    /// `url` is a path on the cloud's own origin that needs no sign-in, for a
+    /// few minutes.
+    Stored {
+        sha256: Sha256,
+        kind: MediaKind,
+        size: u64,
+        url: String,
+        expires_at: Time,
+    },
+    /// Kept on someone's drive.
+    Drive {
+        sha256: Sha256,
+        kind: MediaKind,
+        size: u64,
+        by: Stamp,
+    },
+    /// Taken out of the cloud.
+    Removed {
+        sha256: Sha256,
+        kind: MediaKind,
+        size: u64,
+    },
+    /// Never given to this project, whatever this Mac holds under that hash.
+    Unknown { sha256: Sha256 },
+}
+impl Download {
+    pub fn sha256(&self) -> &Sha256 {
+        match self {
+            Self::Stored { sha256, .. }
+            | Self::Drive { sha256, .. }
+            | Self::Removed { sha256, .. }
+            | Self::Unknown { sha256 } => sha256,
+        }
+    }
+}
+/// What a yes to guests reading an extension names.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ExtensionTree {
+    pub id: ExtensionCloudId,
+    pub tree: Sha1,
+}
+/// An owner's "start the history again". Every line named has a `from`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Restart {
+    pub from: Sha1,
+    pub to: Sha1,
+    pub extensions: Vec<LineMove>,
+}
+
+/// What a workspace holds, in bytes, everything once.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Storage {
+    pub used: u64,
+    pub limit: u64,
+    pub held: u64,
+    pub uploading: u64,
+    /// An owner's to see.
+    pub extra: Option<ExtraStorage>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct OldMediaProject {
+    pub id: Uuid,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+}
+/// A file only old versions use, or a finished video.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct OldMedia {
+    pub sha256: Sha256,
+    pub size: u64,
+    pub kind: MediaKind,
+    pub projects: Vec<OldMediaProject>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedMedia {
+    pub removed: Vec<Sha256>,
+    pub bytes: u64,
+    pub freed_at: Time,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotForward {
+    Parents,
+    /// The history was started again: this Mac takes the new one first.
+    Restarted,
+}
+/// `SyncError`: the refusals that say more than their code.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum SyncRefusal {
+    /// Someone else moved a ref: pull, then push.
+    Moved { refs: Refs },
+    NotForward { reason: NotForward, commits: Vec<Sha1> },
+    ObjectsMissing { objects: Vec<Sha1>, media: Vec<Sha256> },
+    /// Guests would read new source.
+    NeedsYes { exposures: Vec<Exposure> },
+    GuestExtension { extensions: Vec<ExtensionCloudId> },
+    /// Carries a guest's change nobody accepted.
+    GuestChange { extensions: Vec<GuestChange> },
+    /// The library already has another extension with this id.
+    ExtensionExists { extension_id: ExtensionId, existing: ExtensionCloudId, newest: Newest },
+    BadExtension { extensions: Vec<ExtensionCloudId> },
+    PlanRequired { used: u64, limit: u64, needed: u64 },
+    /// The card didn't pay for storage past the plan, or a payment is
+    /// disputed.
+    PaymentNeeded { used: u64, limit: u64, needed: u64 },
+    StorageFull { used: u64, limit: u64, needed: u64 },
+    GuestStorageFull { used: u64, limit: u64, needed: u64 },
+    PartsMissing { parts: Vec<u32> },
+    InUse { media: Vec<Sha256> },
+    /// This workspace takes only proxies.
+    ProxiesOnly { files: Vec<RefusedFile> },
+    /// A push that would go through once a person lets the team read these.
+    PersonRequired { extensions: Vec<NewToTeam> },
+}
+/// An extension a push is the first to bring to a team, written `<id> <at>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewToTeam {
+    pub id: ExtensionCloudId,
+    /// Its line's newest commit, or its tree when the project only holds it.
+    pub at: Sha1,
+}
+impl std::fmt::Display for NewToTeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.id, self.at)
+    }
+}
+impl<'de> Deserialize<'de> for NewToTeam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let read = |(id, at): (&str, &str)| {
+            Some(Self {
+                id: ExtensionCloudId::new(id)?,
+                at: serde_json::from_value(at.into()).ok()?,
+            })
+        };
+        (text.split_once(' ').and_then(read))
+            .ok_or_else(|| serde::de::Error::custom("not an extension and its version"))
+    }
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RefusedFile {
+    pub sha256: Sha256,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+    pub why: RefusedWhy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusedWhy {
+    /// It is an original, which would be stored.
+    Original,
+    NoProxy,
+}
+/// Where a line is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct Newest {
+    pub commit: Sha1,
+    pub tree: Sha1,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct GuestChange {
+    pub id: ExtensionCloudId,
+    pub tree: Sha1,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_push_says_what_a_team_would_newly_read() {
+        const NEW: &str = "ext_0b7d9ad2-58a5-4b9c-8f1a-0123456789ab 4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let read = |extensions: serde_json::Value| {
+            let error = serde_json::json!({ "code": "person_required", "extensions": extensions });
+            serde_json::from_value::<SyncRefusal>(error).ok()
+        };
+        let Some(SyncRefusal::PersonRequired { extensions }) = read([NEW].as_slice().into()) else {
+            panic!("it names them");
+        };
+        assert_eq!(extensions[0].to_string(), NEW);
+        // What isn't an extension at a version is never signed for.
+        for bad in [&NEW[..40], &NEW[4..], &format!("{NEW}0"), &NEW.to_uppercase()] {
+            assert_eq!(read([bad].as_slice().into()), None);
+        }
+        assert_eq!(read(serde_json::Value::Null), None);
+    }
+}

@@ -47,6 +47,8 @@ pm-media = { path = "../../../../engine/crates/pm-media" }
 roxmltree = "0.21"
 
 [dev-dependencies]
+# Tests fail when a panel writes a field `pm_model::shared_tree` doesn't know.
+pm-kernel = { path = "../kernel", features = ["field-audit"] }
 pm-store-host = { path = "../store-host" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

@@ -1,0 +1,464 @@
+//! The yes only a person can give. An agent can hold the account's sign-in,
+//! so what lets someone in, shares code or spends money also needs a
+//! signature the cloud asks for by name (`wire/person.ts`), from a key in
+//! this Mac's Secure Enclave that signs only after Touch ID or the Mac's
+//! password.
+//!
+//! The key is a [`Key`]: the real one is [`Enclave`], and everything that
+//! isn't a shipped app uses `Pretend`, so no test asks a person anything.
+use crate::{
+    Cloud, Error,
+    wire::{
+        ExtensionCloudId, Sha1, Uuid,
+        people::{CodeApproves, Mac, MacState, WorkspaceRole},
+        sync::{ExposedExtension, ExtensionTree, LineMove, NewToTeam},
+    },
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+#[cfg(target_os = "macos")]
+mod enclave;
+#[cfg(target_os = "macos")]
+pub use enclave::Enclave;
+#[cfg(debug_assertions)]
+mod pretend;
+#[cfg(debug_assertions)]
+pub use pretend::Pretend;
+
+/// Why a key didn't sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoKey {
+    /// The person said no, or didn't pass.
+    Refused,
+    /// This Mac can't keep one.
+    Unavailable,
+    /// The one kept here is from another Mac, or damaged. It is gone now:
+    /// asking again makes a new one, which has to be approved.
+    Gone,
+}
+/// One account's key on this Mac.
+pub trait Key: Send + Sync {
+    /// Its public half as an uncompressed point, made the first time. Asks
+    /// the person nothing.
+    fn public(&self) -> Result<[u8; 65], NoKey>;
+    /// Whether there is one yet.
+    fn exists(&self) -> bool;
+    /// Asks for Touch ID or the Mac's password, saying `reason` ("Powermove
+    /// is trying to `reason`"), and signs the SHA-256 of `message` with ECDSA:
+    /// `r` and `s`. Blocks until the person answers.
+    fn sign(&self, message: &[u8], reason: &str) -> Result<[u8; 64], NoKey>;
+}
+
+/// What is being agreed to. Each names exactly what the cloud checks it for,
+/// so a yes covers what was shown and nothing newer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    InviteToWorkspace {
+        workspace: Uuid,
+        /// As the call has it.
+        to: String,
+        role: WorkspaceRole,
+    },
+    InviteToProject {
+        project: Uuid,
+        to: String,
+        /// Those the person will read, as shown (`Exposure::open`).
+        extensions: Vec<ExtensionCloudId>,
+    },
+    AcceptInvite {
+        invite: Uuid,
+    },
+    MakeOwner {
+        workspace: Uuid,
+        user: String,
+    },
+    ApproveMac {
+        key: Uuid,
+        fingerprint: String,
+    },
+    RemoveMac {
+        key: Uuid,
+        fingerprint: String,
+    },
+    AcceptGuestChange {
+        project: Uuid,
+        version: ExtensionTree,
+        /// The readers of the project's `Exposure`, as shown.
+        guests: Vec<String>,
+    },
+    WidenGuestReading {
+        project: Uuid,
+        guests: Vec<String>,
+        extensions: Vec<ExtensionTree>,
+    },
+    UnblockExtension {
+        workspace: Uuid,
+        version: ExtensionTree,
+    },
+    /// Brings extensions to a team, whose members can then read them.
+    ShareExtensions {
+        workspace: Uuid,
+        /// Those the push was refused for (`SyncRefusal::PersonRequired`).
+        extensions: Vec<NewToTeam>,
+    },
+    /// The person's own copy of an extension and a team's change together
+    /// from then on.
+    KeepTogether {
+        own: ExtensionCloudId,
+        workspace: Uuid,
+        team: ExtensionCloudId,
+        /// Whom a change then reaches, as shown (`wire::library::shown`).
+        readers: Vec<String>,
+    },
+    KeepSeparate {
+        own: ExtensionCloudId,
+        workspace: Uuid,
+        team: ExtensionCloudId,
+    },
+    /// Storing up to `bytes` past the plan, for up to `cents` a month before
+    /// tax.
+    RaiseStorageLimit {
+        workspace: Uuid,
+        bytes: u64,
+        cents: u64,
+    },
+    /// Moving up to `plan` now, for exactly `cents`, tax included.
+    ChangePlan {
+        workspace: Uuid,
+        plan: String,
+        cents: u64,
+    },
+    StartHistoryAgain {
+        project: Uuid,
+        /// The newest version of the old history.
+        from: Sha1,
+        /// The first version of the new history.
+        to: Sha1,
+        /// The same for each extension's line that starts again.
+        lines: Vec<LineMove>,
+    },
+}
+impl Action {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::InviteToWorkspace { .. } | Self::InviteToProject { .. } => "invite",
+            Self::AcceptInvite { .. } => "accept_invite",
+            Self::MakeOwner { .. } => "make_owner",
+            Self::ApproveMac { .. } => "approve_mac",
+            Self::RemoveMac { .. } => "remove_mac",
+            Self::AcceptGuestChange { .. } => "accept_guest_change",
+            Self::WidenGuestReading { .. } => "widen_guest_reading",
+            Self::UnblockExtension { .. } => "unblock_extension",
+            Self::ShareExtensions { .. } => "share_extension",
+            Self::KeepTogether { .. } => "keep_together",
+            Self::KeepSeparate { .. } => "keep_separate",
+            Self::RaiseStorageLimit { .. } => "raise_storage_limit",
+            Self::ChangePlan { .. } => "change_plan",
+            Self::StartHistoryAgain { .. } => "start_history_again",
+        }
+    }
+    fn subject(&self) -> Value {
+        match self {
+            Self::InviteToWorkspace { workspace, to, role } => {
+                json!({ "workspaceId": workspace, "to": invited(to), "role": role })
+            }
+            Self::InviteToProject {
+                project,
+                to,
+                extensions,
+            } => json!({ "projectId": project, "to": invited(to), "extensions": extensions }),
+            Self::AcceptInvite { invite } => json!({ "inviteId": invite }),
+            Self::MakeOwner { workspace, user } => {
+                json!({ "workspaceId": workspace, "userId": user })
+            }
+            Self::ApproveMac { key, fingerprint } | Self::RemoveMac { key, fingerprint } => {
+                json!({ "keyId": key, "fingerprint": fingerprint })
+            }
+            Self::AcceptGuestChange {
+                project,
+                version: ExtensionTree { id, tree },
+                guests,
+            } => json!({ "projectId": project, "id": id, "tree": tree, "guests": guests }),
+            Self::WidenGuestReading {
+                project,
+                guests,
+                extensions,
+            } => {
+                let extensions: Vec<String> = (extensions.iter())
+                    .map(|version| format!("{} {}", version.id, version.tree))
+                    .collect();
+                json!({ "projectId": project, "guests": guests, "extensions": extensions })
+            }
+            Self::UnblockExtension { workspace, version } => {
+                json!({ "workspaceId": workspace, "id": version.id, "tree": version.tree })
+            }
+            Self::ShareExtensions {
+                workspace,
+                extensions,
+            } => {
+                let extensions: Vec<String> = extensions.iter().map(|x| x.to_string()).collect();
+                json!({ "workspaceId": workspace, "extensions": extensions })
+            }
+            Self::KeepTogether {
+                own,
+                workspace,
+                team,
+                readers,
+            } => json!({ "id": own, "workspaceId": workspace, "teamId": team, "readers": readers }),
+            Self::KeepSeparate {
+                own,
+                workspace,
+                team,
+            } => json!({ "id": own, "workspaceId": workspace, "teamId": team }),
+            Self::RaiseStorageLimit {
+                workspace,
+                bytes,
+                cents,
+            } => json!({ "workspaceId": workspace, "bytes": bytes.to_string(), "cents": cents.to_string() }),
+            Self::ChangePlan {
+                workspace,
+                plan,
+                cents,
+            } => json!({ "workspaceId": workspace, "plan": plan, "cents": cents.to_string() }),
+            Self::StartHistoryAgain {
+                project,
+                from,
+                to,
+                lines,
+            } => {
+                // Every line that starts again has a newest commit.
+                let line = |x: &LineMove| Some(format!("{} {} {}", x.id, x.from?, x.to));
+                let lines: Vec<String> = lines.iter().filter_map(line).collect();
+                json!({ "projectId": project, "from": from, "to": to, "extensions": lines })
+            }
+        }
+    }
+}
+/// An address or @handle as the cloud reads it.
+fn invited(to: &str) -> String {
+    to.trim().to_lowercase()
+}
+impl From<&ExposedExtension> for ExtensionTree {
+    fn from(shown: &ExposedExtension) -> Self {
+        Self {
+            id: shown.id.clone(),
+            tree: shown.tree,
+        }
+    }
+}
+impl ExtensionTree {
+    pub fn new(id: &ExtensionCloudId, tree: Sha1) -> Self {
+        Self {
+            id: id.clone(),
+            tree,
+        }
+    }
+}
+
+/// A person's signed yes to one action, good for one request in the next
+/// five minutes. Only [`Person::yes`] makes one.
+#[derive(Debug)]
+pub struct Proof(String);
+impl Proof {
+    pub(crate) fn header(self) -> (&'static str, String) {
+        ("X-Powermove-Person", self.0)
+    }
+}
+
+/// Why there is no yes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoYes {
+    Key(NoKey),
+    /// This Mac can't approve things for the account yet. `mac` is what the
+    /// cloud knows of it (`None`: nothing, [`Person::add`] it), `code` what
+    /// an emailed code would do.
+    NotApproved {
+        mac: Option<Mac>,
+        code: CodeApproves,
+    },
+    /// The cloud asked to have something else signed than what was shown.
+    Different,
+    Cloud(Error),
+}
+impl From<Error> for NoYes {
+    fn from(error: Error) -> Self {
+        Self::Cloud(error)
+    }
+}
+impl From<NoKey> for NoYes {
+    fn from(why: NoKey) -> Self {
+        Self::Key(why)
+    }
+}
+impl std::fmt::Display for NoYes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Key(NoKey::Refused) => "Nothing was approved.",
+            Self::Key(NoKey::Unavailable) => "This Mac can’t approve things for your account.",
+            Self::Key(NoKey::Gone) => "This Mac has to be approved again.",
+            Self::NotApproved { .. } => "This Mac can’t approve things for your account yet.",
+            Self::Different => "The cloud asked for something else than what you saw. Nothing was approved.",
+            Self::Cloud(error) => return error.fmt(f),
+        })
+    }
+}
+impl std::error::Error for NoYes {}
+
+/// The account's person at this Mac.
+#[derive(Clone, Copy)]
+pub struct Person<'a> {
+    pub cloud: &'a Cloud,
+    /// The account's id.
+    pub account: &'a str,
+    pub key: &'a dyn Key,
+}
+impl Person<'_> {
+    /// What the cloud knows of this Mac.
+    pub fn mac(&self) -> Result<(Option<Mac>, CodeApproves), NoYes> {
+        let macs = self.cloud.macs()?;
+        if !self.key.exists() {
+            return Ok((None, macs.code_approves));
+        }
+        let mine = fingerprint(&self.key.public()?);
+        let mac = macs.items.into_iter().find(|mac| mac.fingerprint == mine);
+        Ok((mac, macs.code_approves))
+    }
+    /// Has the cloud know of this Mac, called `name`. It can't approve
+    /// anything until an approved Mac or an emailed code lets it.
+    pub fn add(&self, name: &str) -> Result<Mac, NoYes> {
+        Ok(self.cloud.add_mac(name, &self.key.public()?)?)
+    }
+    /// Asks the person to agree to `action`. `reason` goes on with "Powermove
+    /// is trying to …".
+    pub fn yes(&self, action: &Action, reason: &str) -> Result<Proof, NoYes> {
+        let mac = match self.mac()? {
+            (Some(mac), _) if mac.state == MacState::Approved => mac,
+            (mac, code) => return Err(NoYes::NotApproved { mac, code }),
+        };
+        let subject = action.subject();
+        let asked = self.cloud.challenge(action.name(), &subject)?;
+        let message = message(&asked.id, self.account, action.name(), &subject);
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        if asked.message != message || !asked.id.bytes().all(plain) {
+            return Err(NoYes::Different);
+        }
+        let signature = self.key.sign(message.as_bytes(), reason)?;
+        Ok(Proof(format!("{}.{}.{}", mac.id, asked.id, base64url(&signature))))
+    }
+}
+
+/// What is signed, as the cloud writes it: the subject's keys in order, its
+/// lists as sets.
+fn message(id: &str, account: &str, action: &str, subject: &Value) -> String {
+    let order = |a: &str, b: &str| a.encode_utf16().cmp(b.encode_utf16());
+    let mut members: Vec<_> = subject.as_object().into_iter().flatten().collect();
+    members.sort_by(|(a, _), (b, _)| order(a, b));
+    let sorted: Vec<String> = (members.into_iter())
+        .map(|(key, value)| {
+            let mut value = value.clone();
+            if let Some(items) = value.as_array_mut() {
+                items.sort_by(|a, b| order(a.as_str().unwrap_or(""), b.as_str().unwrap_or("")));
+                items.dedup();
+            }
+            // One member at a time: a map of this crate's JSON has an order
+            // of its own.
+            let one = Value::Object(Map::from_iter([(key.clone(), value)])).to_string();
+            one[1..one.len() - 1].to_owned()
+        })
+        .collect();
+    let subject = format!("{{{}}}", sorted.join(","));
+    ["powermove-person", "1", id, account, action, &subject].join("\n")
+}
+/// What a person compares on two Macs.
+pub fn fingerprint(public: &[u8; 65]) -> String {
+    Sha256::digest(public)[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+pub(crate) fn base64url(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subject_is_written_as_the_cloud_writes_it() {
+        let action = Action::WidenGuestReading {
+            project: Uuid::new("0b7d9ad2-58a5-4b9c-8f1a-0123456789ab").unwrap(),
+            guests: vec!["b".into(), "a".into(), "b".into()],
+            extensions: vec![ExtensionTree {
+                id: ExtensionCloudId::new("ext_0b7d9ad2-58a5-4b9c-8f1a-0123456789ab").unwrap(),
+                tree: serde_json::from_str("\"4b825dc642cb6eb9a060e54bf8d69288fbee4904\"").unwrap(),
+            }],
+        };
+        assert_eq!(
+            message("id", "me", action.name(), &action.subject()),
+            "powermove-person\n1\nid\nme\nwiden_guest_reading\n{\"extensions\":[\"ext_0b7d9ad2-58a5-4b9c-8f1a-0123456789ab 4b825dc642cb6eb9a060e54bf8d69288fbee4904\"],\"guests\":[\"a\",\"b\"],\"projectId\":\"0b7d9ad2-58a5-4b9c-8f1a-0123456789ab\"}"
+        );
+    }
+
+    /// Knows one approved Mac, and asks `lie` instead of what it was asked.
+    struct Server {
+        public: [u8; 65],
+        lie: Option<&'static str>,
+    }
+    impl crate::Transport for Server {
+        fn send(
+            &self,
+            request: crate::Request,
+            _: &mut dyn FnMut(crate::Moved) -> bool,
+        ) -> Result<crate::Reply, crate::Failed> {
+            let answer = if request.path == "/v2/person/keys" {
+                json!({ "codeApproves": "now", "items": [{
+                    "id": MAC, "name": "Mac", "fingerprint": fingerprint(&self.public),
+                    "state": "approved", "createdAt": "2026-01-01T00:00:00.000Z",
+                    "usableAt": null, "lastUsedAt": null, "recovered": false,
+                }] })
+            } else {
+                let asked: Value = serde_json::from_slice(&request.body.bytes).unwrap();
+                let action = self.lie.unwrap_or(asked["action"].as_str().unwrap());
+                let subject = &asked["subject"];
+                json!({
+                    "id": "asked", "message": message("asked", "me", action, subject),
+                    "expiresAt": "2026-01-01T00:05:00.000Z",
+                })
+            };
+            Ok(crate::Reply {
+                status: 200,
+                retry_after: None,
+                body: answer.to_string().into(),
+            })
+        }
+    }
+    const MAC: &str = "0b7d9ad2-58a5-4b9c-8f1a-0123456789ab";
+
+    #[test]
+    fn a_yes_signs_what_was_shown_and_nothing_else() {
+        use std::sync::atomic::Ordering;
+        let key = Pretend::default();
+        let public = key.public().unwrap();
+        let action = Action::AcceptInvite { invite: Uuid::new(MAC).unwrap() };
+        let ask = |lie| {
+            let cloud = Cloud::new(std::sync::Arc::new(Server { public, lie }));
+            let person = Person { cloud: &cloud, account: "me", key: &key };
+            person.yes(&action, "accept the invite")
+        };
+        let (name, proof) = ask(None).unwrap().header();
+        assert_eq!(name, "X-Powermove-Person");
+        let signature = proof.strip_prefix(&format!("{MAC}.asked.")).unwrap();
+        let signed = message("asked", "me", "accept_invite", &action.subject());
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_FIXED,
+            public,
+        )
+        .verify(signed.as_bytes(), &URL_SAFE_NO_PAD.decode(signature).unwrap())
+        .unwrap();
+        // The person isn't even asked to sign something they weren't shown.
+        assert_eq!(ask(Some("make_owner")).unwrap_err(), NoYes::Different);
+        assert_eq!(key.asked.load(Ordering::Relaxed), 1);
+        key.refuses.store(true, Ordering::Relaxed);
+        assert_eq!(ask(None).unwrap_err(), NoYes::Key(NoKey::Refused));
+    }
+}

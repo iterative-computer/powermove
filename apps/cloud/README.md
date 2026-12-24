@@ -145,15 +145,15 @@ webhooks to :8787), `bun run dev:ai` (simulator on :4010) and `bun run
 dev:local`; `.dev.vars.example` has the matching values. `bun run
 stripe:setup` creates the two products ("Powermove Aerolite", "Powermove
 Aero") and monthly prices, and the one-time extra usage pack (1,000 credits
-for $5; Checkout lets a person take 1 to 20), by lookup key, once, against whatever
+for $5; Checkout lets a person take 1 to 20) and $5 of extra storage, by lookup key, once, against whatever
 `STRIPE_SECRET_KEY` (and `STRIPE_API_BASE`, loopback only) name; it refuses a
 live key without `--live`.
 
 Billing secrets in production are Worker secrets: `STRIPE_SECRET_KEY`,
 `STRIPE_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`. The Worker takes
 a plan only by its exact price id, `STRIPE_PRICE_AEROLITE` (and
-`STRIPE_PRICE_AERO`), and extra usage only by `STRIPE_PRICE_EXTRA_USAGE`
-(without it extra usage isn't sold), never by lookup key or metadata; `local:billing` passes the
+`STRIPE_PRICE_AERO`), and extra usage only by `STRIPE_PRICE_EXTRA_USAGE`,
+storage past Aero's by `STRIPE_PRICE_STORAGE` (without its id either isn't sold), never by lookup key or metadata; `local:billing` passes the
 ids `stripe:setup` prints. `STRIPE_API_BASE` and `AERO_*_BASE_URL` are honoured
 only on loopback hosts.
 
@@ -277,7 +277,7 @@ while any development setting is present or a required one is missing
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `DATABASE_URL`.
 2. **Vars set** (wrangler.jsonc or `--var`): `ENVIRONMENT=production`,
    `TURNSTILE_ENABLED=1`, a live `TURNSTILE_SITE_KEY`, `STRIPE_PRICE_AEROLITE`
-   (and `STRIPE_PRICE_AERO`) and `STRIPE_PRICE_EXTRA_USAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
+   (and `STRIPE_PRICE_AERO`), `STRIPE_PRICE_EXTRA_USAGE` and `STRIPE_PRICE_STORAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
    sending `checkout.session.async_payment_succeeded`, `AERO_GLOBAL_DAILY_USD` (250 in `wrangler.jsonc`, fallback 50) and `EMAIL_DAILY_LIMIT`
    (default 190, under the 200-message mail quota; addresses without an account take at most four fifths of it).
    `POSTHOG_KEY` is the desktop app's public PostHog project key
@@ -290,16 +290,17 @@ while any development setting is present or a required one is missing
    must show none of them.
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
-   sweeps expired Aero holds into full-hold spends, and takes off the cards of people who are no longer owners).
+   sweeps expired Aero holds into full-hold spends, takes off the cards of people who are no longer owners, and charges
+   and renews prepaid storage). `STORAGE_REMOVAL` stays unset: see “Footage nobody pays for” below.
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
    **Stripe Tax on** with the registrations in place; the **Customer Portal**
    limited to Aerolite (no switching to other prices, cancellation at period
    end); a webhook endpoint `https://cloud.trypowermove.com/v2/stripe/webhook`
    subscribed to `checkout.session.completed`, `checkout.session.expired`,
    `customer.subscription.created|updated|deleted`, `invoice.paid`,
-   `invoice.payment_failed`, `invoice.voided`, `invoice.marked_uncollectible`,
-   `charge.refunded` and `charge.dispute.created` (the last four reverse a
-   period's credits); its signing secret is `STRIPE_WEBHOOK_SECRET`.
+   `invoice.payment_failed`, `invoice.payment_action_required`, `invoice.voided`, `invoice.marked_uncollectible`,
+   `charge.refunded`, `charge.dispute.created` and `charge.dispute.closed` (a void, a refund
+   or a dispute reverses a period's credits); its signing secret is `STRIPE_WEBHOOK_SECRET`.
 6. **Spend alerts**: provider budget alerts on the OpenAI and Anthropic accounts
    (hard limits where offered) at or under `AERO_GLOBAL_DAILY_USD` × 30; alerts
    on the logs `aero global daily ceiling reached`, `aero spend over its hold`
@@ -307,7 +308,7 @@ while any development setting is present or a required one is missing
    subscription` (`… left for the next sweep` on one: Stripe refused to undo it, and the cron tries again),
    `billing: a payment of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
    `scripts/lost-payments.ts` lists, reading only, money that was taken for a plan nobody has. A restricted Stripe key
-   must also be allowed to read customers and Checkout Sessions, and to write refunds.
+   must also be allowed to read customers and Checkout Sessions, and to write refunds, invoices and invoice items.
 7. **Migrations** applied to the production database (`bun run db:migrate`) before the Worker deploy.
 8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and
    `MEDIAN_TOOLS_URL` a var. Right after the deploy run `MEDIAN_KEY=… bun run median:check`: it re-syncs Mallo's
@@ -448,6 +449,13 @@ token-minting route later); do not commit it anywhere.
 
 ## Operations
 
+- **Footage nobody pays for** (`src/lapse.ts`). When a plan ends, or gets smaller than what is stored, footage stays 30 days
+  (7 if the payment is disputed), and extra storage until what was paid for it is used up. Everyone in the project is
+  reminded, then just enough of it is taken out, held for two more days, and deleted. Paying before that brings it all
+  back. The edit, its history and extensions stay. It happens only with `STORAGE_REMOVAL=1`; without it nothing is
+  taken, nobody is reminded, and the cron logs `storage: would be removed` for what it would take. Read those logs for a
+  while before setting it. Each step is logged: `storage: to be removed` a day ahead, `storage: removed`, and
+  `storage: Stripe says it is paid for` when our records and Stripe's differ (nothing is taken then, and someone should look).
 - **GC** runs on the cron (`0 */6 * * *`): claim unreferenced, unleased
   objects idle for 24 h → recheck → mark `deleting` → delete the R2 key →
   delete the row. It also expires leases and `desktop_auth` rows.

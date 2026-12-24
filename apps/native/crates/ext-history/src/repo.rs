@@ -117,6 +117,127 @@ impl Repo {
         all.retain(|id| !known.contains(id));
         Ok(all)
     }
+    /// [`Repo::since`], each version after those it descends from.
+    pub fn since_in_order(
+        &self,
+        head: Option<ObjectId>,
+        known: Option<ObjectId>,
+    ) -> Result<Vec<ObjectId>> {
+        let new: HashSet<_> = self.since(head, known)?.into_iter().collect();
+        let (mut out, mut done) = (vec![], HashSet::new());
+        let mut next: Vec<_> = head.into_iter().map(|id| (id, false)).collect();
+        while let Some((id, parents_done)) = next.pop() {
+            if parents_done {
+                out.push(id);
+            } else if new.contains(&id) && done.insert(id) {
+                next.push((id, true));
+                next.extend(self.parents(id)?.into_iter().map(|p| (p, false)));
+            }
+        }
+        Ok(out)
+    }
+    /// What the versions from `head` back to `known` hold that `known`'s own
+    /// files don't: files, then folders, then versions.
+    pub fn new_objects(&self, head: ObjectId, known: Option<ObjectId>) -> Result<Vec<ObjectId>> {
+        let mut seen = HashSet::new();
+        if let Some(known) = known {
+            added(&self.0, tree_of(&self.0, known)?, None, &mut vec![], &mut seen)?;
+        }
+        let mut out = vec![];
+        let commits = self.since_in_order(Some(head), known)?;
+        for &commit in &commits {
+            added(&self.0, tree_of(&self.0, commit)?, None, &mut out, &mut seen)?;
+        }
+        out.extend(commits);
+        Ok(out)
+    }
+    /// What `trees` hold: files, then folders, each once.
+    pub fn objects_in(&self, trees: &[ObjectId]) -> Result<Vec<ObjectId>> {
+        let (mut out, mut seen) = (vec![], HashSet::new());
+        for &tree in trees {
+            added(&self.0, tree, None, &mut out, &mut seen)?;
+        }
+        Ok(out)
+    }
+    /// An object as a loose one (zlib of `type size\0body`), checked against
+    /// its id.
+    pub fn loose(&self, id: ObjectId) -> Result<Vec<u8>> {
+        if !sound(&self.0, id) {
+            return Err(fail("damaged object"));
+        }
+        let object = self.0.find_object(id).map_err(fail)?;
+        let mut loose = gix::zlib::stream::deflate::Write::new(
+            Vec::new(),
+            gix::zlib::Compression::BEST_SPEED,
+        );
+        let size = object.data.len() as u64;
+        loose.write_all(&gix::objs::encode::loose_header(object.kind, size))?;
+        loose.write_all(&object.data)?;
+        loose.flush()?;
+        Ok(loose.into_inner())
+    }
+    /// Keeps objects as they were fetched (`frames` as for
+    /// [`History::import`]), each checked against its id. Nothing names them
+    /// yet: before anything does, [`Repo::check`] what they belong to.
+    pub fn receive(&self, frames: &[u8]) -> Result<Vec<ObjectId>> {
+        let objects = parse_frames(frames)?;
+        for (&id, (kind, body)) in &objects {
+            if !self.0.has_object(id) || !sound(&self.0, id) {
+                remove_loose(&self.0, id)?;
+                gix::prelude::Write::write_buf(&self.0, *kind, body).map_err(fail)?;
+            }
+        }
+        Ok(objects.into_keys().collect())
+    }
+    /// Whether everything from `head` back to `known` is here and whole:
+    /// every version, every parent and every file.
+    pub fn check(&self, head: ObjectId, known: Option<ObjectId>) -> Result<()> {
+        let old = ancestors(&self.0, known)?;
+        let (mut seen, mut done) = (HashSet::new(), HashSet::new());
+        let mut next = vec![head];
+        while let Some(id) = next.pop() {
+            if old.contains(&id) || !done.insert(id) {
+                continue;
+            }
+            if !sound(&self.0, id) {
+                return Err(damaged());
+            }
+            let object = self.0.find_object(id).map_err(fail)?;
+            let commit = gix::objs::CommitRef::from_bytes(&object.data, gix::hash::Kind::Sha1)
+                .map_err(|_| damaged())?;
+            next.extend(commit.parents());
+            self.check_tree(commit.tree(), 0, &mut seen)?;
+        }
+        Ok(())
+    }
+    fn check_tree(
+        &self,
+        id: ObjectId,
+        depth: usize,
+        seen: &mut HashSet<ObjectId>,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(too_large());
+        }
+        if !seen.insert(id) {
+            return Ok(());
+        }
+        if !sound(&self.0, id) {
+            return Err(damaged());
+        }
+        let object = self.0.find_object(id).map_err(fail)?;
+        let tree = gix::objs::TreeRef::from_bytes(&object.data, gix::hash::Kind::Sha1)
+            .map_err(|_| damaged())?;
+        for entry in tree.entries {
+            let id = entry.oid.to_owned();
+            match entry.mode.kind() {
+                EntryKind::Tree => self.check_tree(id, depth + 1, seen)?,
+                EntryKind::Blob if !seen.insert(id) || sound(&self.0, id) => {}
+                _ => return Err(damaged()),
+            }
+        }
+        Ok(())
+    }
     /// Whether `id` is kept here.
     pub fn has(&self, id: ObjectId) -> bool {
         self.0.has_object(id)
@@ -154,6 +275,16 @@ impl Repo {
         fs::File::open(self.0.git_dir().join("objects"))?.sync_all()?;
         Ok(())
     }
+}
+
+/// What a loose object comes to once inflated, as its header says.
+pub fn loose_size(loose: &[u8]) -> Result<u64> {
+    let mut head = [0; 64];
+    let (_, _, n) = gix::zlib::Inflate::default()
+        .once(loose, &mut head)
+        .map_err(|_| damaged())?;
+    let (_, size, _) = gix::objs::decode::loose_header(&head[..n]).map_err(|_| damaged())?;
+    Ok(size)
 }
 
 /// The objects under `tree` that aren't at the same place in `known`.
