@@ -279,7 +279,10 @@ while any development setting is present or a required one is missing
    (hard limits where offered) at or under `AERO_GLOBAL_DAILY_USD` × 30; alerts
    on the logs `aero global daily ceiling reached`, `aero spend over its hold`
    (an account blocked for review in `aero_blocks`), `billing: duplicate
-   subscription` and `email ceiling reached`; a Stripe alert on disputes.
+   subscription` (`… left for the next sweep` on one: Stripe refused to undo it, and the cron tries again),
+   `billing: a paid plan of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
+   `scripts/lost-payments.ts` lists, reading only, money that was taken for a plan nobody has. A restricted Stripe key
+   must also be allowed to read customers and Checkout Sessions, and to write refunds.
 7. **Migrations** applied to the production database before the Worker deploy.
 8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and
    `MEDIAN_TOOLS_URL` a var. Right after the deploy run `MEDIAN_KEY=… bun run median:check`: it re-syncs Mallo's

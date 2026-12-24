@@ -48,6 +48,8 @@ export interface FakeStripe {
   emit(type: string, object: Obj): Promise<void>;
   /** REST calls whose `METHOD /path` matches answer 500 (Stripe down), until called with null. */
   failRequests(pattern: RegExp | null): void;
+  /** Runs once, just before the next REST call that matches is answered: what someone does at that moment. */
+  before(pattern: RegExp, act: () => Promise<unknown>): void;
   /** Every REST call made, as `METHOD /path`. */
   calls: string[];
   /** Sends an already-delivered event again (a Stripe retry). */
@@ -110,6 +112,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   const deliveries: FakeStripe['deliveries'] = [];
   const calls: string[] = [];
   let failing: RegExp | null = null;
+  let next: { pattern: RegExp; act: () => Promise<unknown> } | null = null;
   let base = '';
 
   function createProduct(name: string, metadata: Obj = {}) {
@@ -289,7 +292,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   }
 
   const list = (data: Obj[], url: string) => ({ object: 'list', data, has_more: false, url });
-  const error = (status: number, message: string) => Response.json({ error: { type: 'invalid_request_error', message } }, { status });
+  const error = (status: number, message: string, code?: string) => Response.json({ error: { type: 'invalid_request_error', message, code } }, { status });
   const html = (title: string, body: string) => new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title><style>body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:420px;margin:64px auto;padding:0 16px;color:#1b1d23}h1{font-size:20px;font-weight:600}.muted{color:#6b6f78}button,a.button{display:inline-block;margin:6px 6px 0 0;padding:10px 16px;border-radius:6px;border:0;background:#635bff;color:#fff;font:inherit;text-decoration:none}button.secondary,a.secondary{background:#e8e8ee;color:#1b1d23}form{display:inline}.card{border:1px solid #e3e3e8;border-radius:10px;padding:20px;margin:16px 0}</style></head><body><p class="muted">Local fake Stripe · no real payment</p>${body}</body></html>`, { headers: { 'content-type': 'text/html; charset=utf-8' } });
 
   const server = Bun.serve({
@@ -353,11 +356,16 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       if (!path.startsWith('/v1/')) return error(404, 'not found');
       if (!request.headers.get('authorization')?.startsWith('Bearer sk_test_')) return error(401, 'invalid api key');
       calls.push(`${method} ${path}`);
+      if (next?.pattern.test(`${method} ${path}`)) { const { act } = next; next = null; await act(); }
       if (failing?.test(`${method} ${path}`)) return Response.json({ error: { type: 'api_error', message: 'fake outage' } }, { status: 500 });
       if (path === '/v1/customers' && method === 'POST') {
         const customer = { id: id('cus'), object: 'customer', email: form.email ?? null, name: form.name ?? null, metadata: form.metadata ?? {}, created: now(), livemode: false };
         state.customers.set(customer.id, customer);
         return Response.json(customer);
+      }
+      if ((match = path.match(/^\/v1\/customers\/(cus_\w+)$/)) && method === 'GET') {
+        const customer = state.customers.get(match[1]!);
+        return customer ? Response.json(customer) : error(404, 'no such customer');
       }
       if (path === '/v1/products' && method === 'POST') return Response.json(createProduct(form.name, form.metadata));
       if (path === '/v1/products' && method === 'GET') return Response.json(list([...state.products.values()], path));
@@ -371,8 +379,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         return Response.json(list(data, path));
       }
       if (path === '/v1/subscriptions' && method === 'GET') {
-        const customer = url.searchParams.get('customer'), status = url.searchParams.get('status') ?? 'active';
-        const data = [...state.subscriptions.values()].filter(sub => (!customer || sub.customer === customer) && (status === 'all' || sub.status === status));
+        const customer = url.searchParams.get('customer'), price = url.searchParams.get('price'), status = url.searchParams.get('status') ?? 'active';
+        const data = [...state.subscriptions.values()].filter(sub => (!customer || sub.customer === customer) && (!price || sub.items.data.some((item: Obj) => item.price.id === price)) && (status === 'all' || sub.status === status));
         return Response.json(list(data, path));
       }
       if ((match = path.match(/^\/v1\/subscriptions\/(sub_\w+)$/)) && method === 'DELETE') {
@@ -390,6 +398,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (form.cancel_at_period_end !== undefined) await setCancelAtPeriodEnd(sub.id, form.cancel_at_period_end === 'true');
         return Response.json(sub);
       }
+      if (path === '/v1/charges' && method === 'GET') return Response.json(list([...state.charges.values()].filter(charge => charge.payment_intent === url.searchParams.get('payment_intent')), path));
       if ((match = path.match(/^\/v1\/charges\/(ch_\w+)$/)) && method === 'GET') {
         const charge = state.charges.get(match[1]!);
         return charge ? Response.json(charge) : error(404, 'no such charge');
@@ -413,6 +422,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       if (path === '/v1/refunds' && method === 'POST') {
         const charge = [...state.charges.values()].find(entry => entry.payment_intent === form.payment_intent || entry.id === form.charge);
         if (!charge) return error(400, 'no such payment');
+        if (charge.refunded) return error(400, 'already refunded', 'charge_already_refunded');
         await refundCharge(charge);
         return Response.json({ id: id('re'), object: 'refund', amount: charge.amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'succeeded' });
       }
@@ -425,8 +435,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         return Response.json(session);
       }
       if (path === '/v1/checkout/sessions' && method === 'GET') {
-        const intent = url.searchParams.get('payment_intent');
-        const data = [...state.sessions.values()].filter(session => session.object === 'checkout.session' && (!intent || session.payment_intent === intent));
+        const intent = url.searchParams.get('payment_intent'), customer = url.searchParams.get('customer'), status = url.searchParams.get('status');
+        const data = [...state.sessions.values()].filter(session => session.object === 'checkout.session' && (!intent || session.payment_intent === intent) && (!customer || session.customer === customer) && (!status || session.status === status));
         return Response.json(list(data, path));
       }
       if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)\/line_items$/)) && method === 'GET') {
@@ -475,7 +485,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   base = `http://localhost:${server.port}`;
 
   return {
-    url: base, deliveries, calls, failRequests: (pattern) => { failing = pattern; }, state, pay, renew, failRenewal, setCancelAtPeriodEnd, switchPlan, end, refund, dispute,
+    url: base, deliveries, calls, failRequests: (pattern) => { failing = pattern; }, before: (pattern, act) => { next = { pattern, act }; }, state, pay, renew, failRenewal, setCancelAtPeriodEnd, switchPlan, end, refund, dispute,
     setQuantity: (sessionId, quantity) => {
       const item = state.sessions.get(sessionId)?.line_items?.[0];
       const range = item?.adjustable_quantity;
