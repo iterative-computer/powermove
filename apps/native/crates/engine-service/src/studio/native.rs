@@ -1738,6 +1738,7 @@ impl SceneSource for DocumentSource {
                                             colors: attrs.colors.clone(),
                                             secondary_uvs: attrs.secondary_uvs.clone(),
                                             flat_shading,
+                                            ..Default::default()
                                         }
                                         .shared()?;
                                         cache.insert(key, attrs.clone());

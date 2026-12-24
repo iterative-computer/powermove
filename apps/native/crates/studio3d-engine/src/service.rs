@@ -3170,6 +3170,7 @@ mod tests {
             colors: Arc::new(vec![[i as f32 / 1024., 0.25, 0.75, 1.]; 3]),
             secondary_uvs: Arc::new(vec![[0.5, 0.5]; 3]),
             flat_shading: false,
+            ..Default::default()
         };
         let active: Vec<_> = (0..600).map(|i| stream(i).shared().unwrap()).collect();
         for (i, old) in active.iter().enumerate() {
@@ -3192,6 +3193,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: false,
+            ..Default::default()
         }
         .shared()
         .unwrap();
@@ -3199,6 +3201,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: false,
+            ..Default::default()
         }
         .shared()
         .unwrap();
@@ -3207,6 +3210,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: true,
+            ..Default::default()
         }
         .shared()
         .unwrap();

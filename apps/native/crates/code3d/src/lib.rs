@@ -12,6 +12,7 @@ mod tape;
 
 pub use geo::{Geo, place, turn};
 pub use material::{Material, PRESETS};
+pub use tape::{Flat, REGISTERS};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -97,6 +98,23 @@ pub fn letters_with(make: Lettering) {
     let _ = LETTERING.set(make);
 }
 
+/// How a surface looks at any one point, for the renderer to work out where
+/// the camera sees it. The colours of a `Part` hold the same at its corners.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    /// Takes `Look::INPUTS`; gives `paints`' numbers in order.
+    pub paint: Option<Flat>,
+    pub paints: Vec<(&'static str, usize)>,
+    /// Takes the place, then what `shade` is told; gives the colour seen.
+    pub shade: Option<Flat>,
+}
+impl Look {
+    /// Place, facing, uv and item, as the shape was made; then for `shade`:
+    /// facing, the way to the eye and to the main light, its own colour, how
+    /// lit it is, and the tint of that light.
+    pub const INPUTS: usize = 9 + 9 + 3 + 1 + 3;
+}
+
 /// Triangles that share a palette, drawn once or at many places.
 #[derive(Clone, Debug)]
 pub struct Part {
@@ -109,6 +127,11 @@ pub struct Part {
     pub faces: Vec<u16>,
     /// Row-major 3x4 places, and the palette index each uses instead.
     pub places: Vec<([f32; 12], u16)>,
+    /// The exact look, where it varies over the surface.
+    pub look: Option<Arc<Look>>,
+    /// The corners where `look` was written for: before the shape was moved,
+    /// bent or copied.
+    pub rest: Option<Arc<Geo>>,
     /// 1 for a floor or weather, 2 for a field such as a sea (or its width,
     /// when it runs on to the horizon): around the subject, so a camera need
     /// not fit it in the picture.
@@ -136,6 +159,8 @@ pub struct Sky {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<[f32; 3]>,
+    /// The same for any one direction, given as the first three inputs.
+    pub exact: Option<Flat>,
 }
 
 #[derive(Clone, Debug, Default)]

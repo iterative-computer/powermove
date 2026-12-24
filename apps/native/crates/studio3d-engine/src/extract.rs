@@ -186,8 +186,28 @@ pub struct VertexAttributes {
     pub colors: Arc<Vec<[f32; 4]>>,
     pub secondary_uvs: Arc<Vec<[f32; 2]>>,
     pub flat_shading: bool,
+    /// For a surface whose look is a program: each corner's place and packed
+    /// facing (see [`VertexAttributes::facing`]) as the shape was made, and
+    /// which copy it belongs to. Takes the room of the secondary UVs.
+    pub rest: Arc<Vec<[f32; 4]>>,
+    pub items: Arc<Vec<f32>>,
 }
 impl VertexAttributes {
+    /// A direction as a whole number under 2^24, which every float holds.
+    pub fn facing(n: Vec3) -> f32 {
+        let sum = n.x.abs() + n.y.abs() + n.z.abs();
+        if sum < 1e-12 || !sum.is_finite() {
+            return Self::facing(crate::math::v3(0., 0., 1.));
+        }
+        let (mut x, mut y) = (n.x / sum, n.y / sum);
+        if n.z < 0. {
+            let side = |v: f32| if v >= 0. { 1. } else { -1. };
+            (x, y) = ((1. - y.abs()) * side(x), (1. - x.abs()) * side(y));
+        }
+        let step = |v: f32| ((v * 0.5 + 0.5) * 4095.).round().clamp(0., 4095.);
+        step(x) + 4096. * step(y)
+    }
+
     fn digest(&self) -> [u64; 4] {
         let mut h = [0u64; 4];
         let mut hdr = [0u8; 17];
@@ -206,6 +226,10 @@ impl VertexAttributes {
                 0x7661_7474_7275_7632,
             ),
         );
+        if !self.rest.is_empty() {
+            fold_digest(&mut h, digest_bytes(bytemuck::cast_slice(&self.rest), 0x7661_7474_7265_7374));
+            fold_digest(&mut h, digest_bytes(bytemuck::cast_slice(&self.items), 0x7661_7474_6974_656d));
+        }
         h
     }
 
@@ -215,6 +239,8 @@ impl VertexAttributes {
                 == bytemuck::cast_slice::<_, u8>(&other.colors)
             && bytemuck::cast_slice::<_, u8>(&self.secondary_uvs)
                 == bytemuck::cast_slice::<_, u8>(&other.secondary_uvs)
+            && bytemuck::cast_slice::<_, u8>(&self.rest) == bytemuck::cast_slice::<_, u8>(&other.rest)
+            && bytemuck::cast_slice::<_, u8>(&self.items) == bytemuck::cast_slice::<_, u8>(&other.items)
     }
 
     /// Exact-byte interning preserves BLAS identity across snapshot replacement
@@ -450,7 +476,7 @@ impl RtGeometryStream {
             let has_normals = !flat && mesh.normals.len() >= mesh.positions.len();
             let has_full_uvs = mesh.uvs.len() >= mesh.positions.len();
             let no_uvs = mesh.uvs.is_empty();
-            let has_sec_uvs = extra.is_some_and(|a| !a.secondary_uvs.is_empty());
+            let has_sec_uvs = extra.is_some_and(|a| !a.secondary_uvs.is_empty() || !a.rest.is_empty());
             let has_extra_colors = extra.is_some_and(|a| !a.colors.is_empty());
             let has_colors = !mesh.colors.is_empty() || has_extra_colors;
 
@@ -833,6 +859,9 @@ fn validate_mesh_except_indices(mesh: &Mesh, extra: Option<&VertexAttributes>) -
     if extra.is_some_and(|a| {
         (!a.colors.is_empty() && a.colors.len() != mesh.positions.len())
             || (!a.secondary_uvs.is_empty() && a.secondary_uvs.len() != mesh.positions.len())
+            || (!a.rest.is_empty() && a.rest.len() != mesh.positions.len())
+            || (!a.items.is_empty() && a.items.len() != a.rest.len())
+            || a.rest.iter().flatten().chain(a.items.iter()).any(|v| !v.is_finite())
             || a.colors
                 .iter()
                 .flatten()
@@ -885,7 +914,7 @@ fn pack_triangle(
             .unwrap_or_else(|| mesh.uvs.get(i as usize).copied().unwrap_or([0.; 2]))
     });
     let flat = extra.is_some_and(|a| a.flat_shading);
-    let tri = GpuTri {
+    let mut tri = GpuTri {
         n: t.map(|i| {
             let normal = if flat {
                 face
@@ -911,6 +940,10 @@ fn pack_triangle(
         uv2_secondary: [secondary[2][0], secondary[2][1], 0., 0.],
         tangent_secondary: crate::packing::tangent(p, secondary),
     };
+    if let Some(a) = extra.filter(|a| !a.rest.is_empty()) {
+        [tri.uv01_secondary, tri.uv2_secondary, tri.tangent_secondary] = t.map(|i| a.rest[i as usize]);
+        tri.uv2m[3] = a.items.get(t[0] as usize).copied().unwrap_or(0.);
+    }
     (p, tri)
 }
 
@@ -1008,6 +1041,7 @@ impl Extractor {
             world.adaptive
         )
         .into_bytes();
+        key.extend_from_slice(bytemuck::cast_slice(&world.programs));
         if let Some(map) = &world.hdri {
             // Keep the dynamic header row out of the pixel data identity.
             key.extend_from_slice(format!("map:{:?}", (map.width, map.height)).as_bytes());

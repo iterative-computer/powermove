@@ -474,6 +474,8 @@ const SPEC2_FILTERED_SHADOWS: u32 = 1 << 9;
 const SPEC2_TRANSFORMED_INSTANCES: u32 = 1 << 10;
 /// The floor's light is stored ahead of the frame (gpu/floor_light.rs).
 const SPEC2_STORED_FLOOR: u32 = 1 << 11;
+/// Patterns, skies and shading run as programs where they are seen.
+const SPEC2_LOOKS: u32 = 1 << 12;
 
 fn final_shadow_mask(mask: u32, caps2: u32, mode: u32, mapped: bool) -> u32 {
     if mode == 0 && mapped && mask & CAP_TEXTURE_COLOR_ALPHA == 0
@@ -505,6 +507,12 @@ fn compute_scene_caps2(scene: &Scene, prepared: &Prepared) -> u32 {
         } else if proc == 8 {
             caps2 |= SPEC2_BEAD_BLAST;
         }
+        if m.imported[5][3] <= 0.5 && (m.imported[1][0] > 0. || m.imported[1][1] > 0.) {
+            caps2 |= SPEC2_LOOKS;
+        }
+    }
+    if scene.world.hdri.as_ref().is_some_and(|m| m.program > 0) {
+        caps2 |= SPEC2_LOOKS;
     }
     if scene.world.volume_noise.iter().any(|n| {
         (n.noise_scale > 0.0 && n.noise_amp > 0.0) || n.edge_softness > 0.0 || n.emission > 0.0
@@ -5084,7 +5092,7 @@ impl Renderer {
             return false;
         }
         // That pass sees one moment. The others need the guides traced with them.
-        if self.moment.is_some() {
+        if self.moment.is_some() || self.scene_caps2 & SPEC2_LOOKS != 0 {
             return false;
         }
         // Droplet normals are evaluated in both passes. Other procedural

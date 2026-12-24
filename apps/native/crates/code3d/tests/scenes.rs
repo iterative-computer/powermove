@@ -403,3 +403,20 @@ fn a_sim_chosen_by_the_time_keeps_its_own_steps() {
         assert!(same(&at(code, t), &fresh(t)), "at {t}");
     }
 }
+
+#[test]
+fn a_look_keeps_its_own_program_and_the_place_it_was_made_for() {
+    let part = |code: &str| pm_code3d::build(code, &Default::default()).unwrap_or_else(|e| panic!("{code}: {e}")).parts.remove(0);
+    // A point after ? belongs to the number, as in JavaScript.
+    let p = part("warp(box(2,2,2,{color:p=>p.x>0?.5:1,rough:p=>p.y,shade:s=>s.color*(s.light>.5?1:.4)}),p=>[p.x*3,p.y,p.z])");
+    let look = p.look.expect("a look");
+    assert_eq!(look.paints, [("color", 3), ("rough", 1)]);
+    assert!(look.paint.is_some() && look.shade.is_some());
+    // Bent after it was painted, so the pattern still sees the box.
+    let widest = |g: &pm_code3d::Geo| g.positions.iter().map(|p| p[0]).fold(0f32, f32::max);
+    assert!((widest(&p.geo) - 3.).abs() < 1e-3 && (widest(&p.rest.expect("its corners")) - 1.).abs() < 1e-3);
+    // A plain colour needs none; reading a table is left to the corners.
+    assert!(part("sphere(1,{color:#f00})").look.is_none());
+    let error = pm_code3d::build("sphere(1,{shade:5})", &Default::default()).unwrap_err().to_string();
+    assert!(error.contains("shade is a function"), "{error}");
+}
