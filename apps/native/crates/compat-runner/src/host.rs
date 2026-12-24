@@ -3900,7 +3900,7 @@ mod tests {
             })
         });
         fs::remove_dir_all(extensions.join("ghost-mod")).unwrap();
-        rescan_all();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
         // One check is not enough: it shows unavailable until the next one.
         fixture.until("the first check", |_| {
             entry("ghost-mod").is_none_or(|e| unavailable(&e))
@@ -3957,7 +3957,7 @@ mod tests {
         let unmounted = extensions.with_file_name("unmounted");
         fs::rename(&extensions, &unmounted).unwrap();
         for _ in 0..3 {
-            rescan_all();
+            fixture.host.inbox.send(Input::Rescan).unwrap();
             fixture.until("a check", |_| {
                 entry("away-mod").is_none_or(|e| unavailable(&e))
             });
@@ -3968,7 +3968,7 @@ mod tests {
         assert!(unavailable(&kept) && !kept.enabled);
         // It comes back: available again, still off.
         fs::rename(&unmounted, &extensions).unwrap();
-        rescan_all();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
         fixture.until("available again", |_| {
             entry("away-mod").is_some_and(|e| !unavailable(&e) && !e.enabled)
         });
