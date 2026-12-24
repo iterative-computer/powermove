@@ -237,8 +237,8 @@ export const SyncError = z.discriminatedUnion('code', [
   z.object({ code: z.literal('guest_extension'), extensions: z.array(ExtensionCloudId) }),
   /** 409. A line or an unheld entry carries a guest's change nobody accepted (`Accept`). */
   z.object({ code: z.literal('guest_change'), extensions: z.array(z.object({ id: ExtensionCloudId, tree: Sha1 })) }),
-  /** 409. The library already has another extension with this id: use it (`existing`) or merge into it. */
-  z.object({ code: z.literal('extension_exists'), extensionId: z.string(), existing: ExtensionCloudId }),
+  /** 409. The library already has another extension with this id, at `newest`: use it (`existing`) or merge into it. */
+  z.object({ code: z.literal('extension_exists'), extensionId: z.string(), existing: ExtensionCloudId, newest: z.object({ commit: Sha1, tree: Sha1 }) }),
   /** 422. A lock names an extension the library has no line for, or a line commit isn't one (`LINE_IDENTITY`). */
   z.object({ code: z.literal('bad_extension'), extensions: z.array(ExtensionCloudId) }),
   /** 402 (`plan_required`: the workspace's plan includes no storage) or 413 (`storage_full`, `guest_storage_full`). */

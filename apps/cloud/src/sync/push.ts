@@ -155,7 +155,7 @@ export class Move {
     const commits = await this.advance(sql`from extension_commits c where c.workspace_id = ${this.access.workspaceId}::uuid and c.id = ${id}`, line?.commit ?? null, from, to);
     if (commits.some((commit) => !commit.line)) throw bad();
     const other = line ? undefined : [...library.values()].find((one) => one.extensionId === extensionId);
-    if (other) throw syncError({ code: 'extension_exists', extensionId, existing: other.id });
+    if (other) throw syncError({ code: 'extension_exists', extensionId, existing: other.id, newest: { commit: other.commit, tree: other.tree } });
     return commits;
   }
 
