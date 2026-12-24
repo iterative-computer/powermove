@@ -75,6 +75,8 @@ impl Incoming {
     }
 }
 
+/// Every line this Mac has seen.
+pub(crate) const LINES: &str = "refs/remotes/ws/";
 /// `refs/<space>/ws/<workspace>/main`.
 fn name(space: &str, workspace: &str) -> Result<String> {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
