@@ -3646,8 +3646,9 @@ impl Properties {
         }
         use pm_kernel::project_fonts::Problem;
         let problem = notice.as_ref().map(|f| f.problem);
+        let missing = !facts.readable || problem == Some(Problem::Missing);
         let status = match problem {
-            _ if !facts.readable => Some("Not installed"),
+            _ if missing => Some("Not installed"),
             Some(Problem::Different) => Some("Different version"),
             Some(Problem::Refused(_)) => Some("Project’s copy can’t be read"),
             _ => None,
@@ -3662,7 +3663,7 @@ impl Properties {
             }
         }
         let mut section = json!({"id":"type","title":"Type Settings","collapsed":self.collapsed.get("type").copied().unwrap_or(false),"rows":rows});
-        if !facts.readable {
+        if missing {
             section["action"] = json!("refresh-fonts");
         } else if problem == Some(Problem::Different) {
             section["action"] = json!("use-this-font");
@@ -4984,12 +4985,6 @@ impl Properties {
     }
 }
 
-/// A family's variation facts from the installed fonts (`inspectFont`).
-/// Apple's system families (new text's font is SF Pro Display), which no
-/// installed family carries by name on a Mac without Apple's font
-/// download. v1 lists them among the Mac's own fonts (`legacy/core/fonts.ts`
-/// NATIVE) and never calls them missing; its canvas draws such text in its
-/// fallback, as the engine does, so Properties does not either.
 /// Points on the EQ's response curve, and the dB its graph spans each way.
 const AUDIO_CURVE_POINTS: usize = 96;
 const AUDIO_CURVE_DB: f64 = 18.;
@@ -5013,12 +5008,19 @@ fn audio_menu() -> Value {
     json!(menu)
 }
 
+/// Apple's system families (new text's font is SF Pro Display), which no
+/// installed family carries by name on a Mac without Apple's font
+/// download. v1 lists them among the Mac's own fonts (`legacy/core/fonts.ts`
+/// NATIVE) and never calls them missing; its canvas draws such text in its
+/// fallback, as the engine does, so Properties does not either until the
+/// project's fonts were looked at (`font_report`): that names what is drawn.
 fn apple_system_family(family: &str) -> bool {
     matches!(
         family.trim().to_ascii_lowercase().as_str(),
         "sf pro" | "sf pro display" | "sf pro text"
     )
 }
+/// A family's variation facts from the installed fonts (`inspectFont`).
 fn font_facts(
     family: &str,
     carried: Option<(&pm_kernel::project_fonts::SharedProjectFonts, u64)>,

@@ -410,7 +410,10 @@ fn a_projects_fonts_travel_with_it(broker: FontBroker) {
         (notice.family.as_str(), notice.problem, &notice.layers[..]),
         (FAMILY, Problem::Missing, &["Title".to_owned()][..])
     );
-    assert!(notice.drawn.starts_with("SF Pro"), "{}", notice.drawn);
+    // And what is drawn meanwhile is the font it says.
+    let (_, named) = app.open("named", SessionSource::New(document("named", &notice.drawn)));
+    let named = app.viewer(&named);
+    assert!(picture(&named) == picture(&without), "not drawn in {}", notice.drawn);
     assert_eq!(app.fonts.news(bare.doc_id, "bare").len(), 1);
     assert!(app.fonts.news(bare.doc_id, "bare").is_empty());
 

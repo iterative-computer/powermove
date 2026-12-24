@@ -83,7 +83,7 @@ pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
         },
         _ => format!(
             "{} aren’t on this Mac. Their text is drawn in {drawn}.",
-            families.join(", ")
+            crate::collab::share_sheet::listed(&families)
         ),
     })
 }
