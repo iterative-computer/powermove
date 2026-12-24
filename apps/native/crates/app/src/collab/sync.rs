@@ -32,8 +32,12 @@ pub struct Sync {
     conflicts: Option<Asked>,
     /// Said to the push or pull that is still going on.
     answers: Answers,
+    /// The extension whose guest's change the person asked to see, and then
+    /// that change.
+    pub(super) reviewing: Option<pm_cloud_client::wire::ExtensionCloudId>,
+    pub(super) change: Option<pm_cloud_client::shared::GuestChange>,
     /// The extensions it loads that aren't the person's own.
-    pub(super) used: Vec<super::extensions::Used>,
+    pub(crate) used: Vec<super::extensions::Used>,
     /// Which of those the window said stand in for the person's.
     pub(super) told: super::extensions::Told,
 }
@@ -327,6 +331,7 @@ impl Controller {
             Ok(Done::Question(asked)) => return self.asked(ask, asked, cx),
             Ok(Done::PullFirst) => return self.pull_first(cx),
             Ok(Done::Found(found)) => return self.found(found, cx),
+            Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
             Ok(Done::Settled) if matches!(ask, Ask::AddToMine(..)) => Some("It’s in your Library now.".to_owned()),
             Ok(Done::Settled) => None,
@@ -413,19 +418,20 @@ impl Controller {
             });
             return;
         }
-        let Some(words) = asking::words(&asked.question) else {
+        let Some(mut words) = asking::words(&asked.question) else {
             return;
         };
         let mut at = at;
-        let change = match &asked.question {
-            Question::GuestChange { extension, .. } => {
-                // Asked for on the extension's page.
-                at.window = self.settings_window(cx);
-                Some(extension.clone())
-            }
-            _ => None,
-        };
-        let open = move |words: Words<Say>, cx: &mut App| {
+        if let Question::GuestChange { extension, .. } = &asked.question {
+            let Some(changes) = self.changed(extension) else {
+                // Changed again since it was read, or not read yet.
+                return self.review_change(extension.cloud_id.clone(), cx);
+            };
+            words.code = changes;
+            // Asked for on the extension's page.
+            at.window = self.settings_window(cx);
+        }
+        cx.defer(move |cx| {
             let asks = at.clone();
             ask_sheet::open(words, &at, cx, move |said, cx| {
                 let say = match said {
@@ -463,11 +469,7 @@ impl Controller {
                     Err(why) => refused("Nothing was changed.", &why, &window),
                 });
             });
-        };
-        match change {
-            Some(extension) => self.review_change(words, extension, cx, open),
-            None => cx.defer(move |cx| open(words, cx)),
-        }
+        });
     }
     /// `ask` once more, with everything the person said to it so far.
     fn again(&mut self, ask: Ask, cx: &mut Context<Self>) {

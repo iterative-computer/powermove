@@ -6,17 +6,16 @@ use crate::sharing::{Ask, Done};
 use pm_cloud_client::{
     Error, Result,
     shared::{
-        Answers, Arrived, Asked, Behind, Conflicts, Extension, NotHere, OldFile, Joining, Question, Secret, Sent, State,
+        Answers, Arrived, Asked, Behind, Conflicts, Extension, GuestChange, NotHere, OldFile, Joining, Question, Secret, Sent, State,
     },
     transfer::{Fetched, Transfer},
     wire::{
         ExtensionCloudId, ExtensionId, Sha1,
         library::LibraryReaders,
         people::Role,
-        sync::{Exposure, Stamp},
+        sync::{Exposure, Guests, Stamp},
     },
 };
-use pm_ext_history::diff;
 use pm_kernel::project_merge::{Conflict, ConflictKind};
 use serde_json::json;
 use std::{
@@ -124,7 +123,7 @@ fn question(state: &str) -> Option<Question> {
         }
         "guest-change" | "extensions" => Question::GuestChange {
             extension: extension(72, "soft-glow"),
-            by: Some(stamp("Kit Lindqvist")),
+            by: vec![stamp("Kit Lindqvist")].into(),
             guests: vec![],
         },
         "conflicts" => Question::Conflicts(Conflicts {
@@ -170,7 +169,7 @@ pub fn used() -> Option<Vec<Used>> {
     ])
 }
 /// What a guest changed in "soft-glow".
-pub fn changed() -> Vec<diff::Changed> {
+fn changed() -> GuestChange {
     let files = |radius: u32| -> pm_ext_history::Files {
         let text = format!(
             "export default effect({{\n  name: \"Soft Glow\",\n  params: {{\n    radius: {radius},\n    amount: 0.6,\n  }},\n}});\n"
@@ -178,11 +177,16 @@ pub fn changed() -> Vec<diff::Changed> {
         let file = pm_ext_history::File { data: text.into_bytes(), executable: false };
         [("src/index.ts".to_owned(), file)].into_iter().collect()
     };
-    diff::changes(&files(12), &files(24))
+    GuestChange {
+        extension: extension(72, "soft-glow"),
+        by: vec![stamp("Kit Lindqvist")].into(),
+        before: files(12),
+        after: files(24),
+    }
 }
-fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Option<Stamp>) {
+fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Guests) {
     let Extension { cloud_id, id, tree } = extension(72, "soft-glow");
-    (cloud_id, id, tree, Some(stamp("Kit Lindqvist")))
+    (cloud_id, id, tree, vec![stamp("Kit Lindqvist")].into())
 }
 impl Made {
     pub fn check(&self) -> Result<Option<State>> {
@@ -215,6 +219,7 @@ impl Made {
     pub fn run(&self, ask: &Ask, transfer: &Transfer) -> Result<Done> {
         let answers = match ask {
             Ask::Find => return Ok(Done::Found(vec![])),
+            Ask::ReadGuestChanges => return Ok(Done::GuestChanges(vec![changed()])),
             Ask::Push { answers, .. } | Ask::Pull(answers) | Ask::AddGuestChange(_, answers) => answers,
             _ => return Ok(Done::Settled),
         };

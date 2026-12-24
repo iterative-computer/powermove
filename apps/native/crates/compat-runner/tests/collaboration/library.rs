@@ -585,7 +585,7 @@ fn a_guests_change_is_read_before_any_pull() {
     let [change] = &read(&p.one)[..] else { panic!() };
     let text = |files: &pm_ext_history::Files| String::from_utf8(files["index.js"].data.clone()).unwrap();
     assert_eq!((text(&change.before), text(&change.after)), (TWO.into(), "// one\n\n\n\n// two, brighter\n".into()));
-    assert_eq!(change.by.as_ref().unwrap().user.as_ref().unwrap().name, "Ada");
+    assert_eq!(change.by.named()[0].user.as_ref().unwrap().name, "Ada");
     assert_eq!(p.one.extension("glow", "index.js"), TWO);
     // Hers to look at, not to settle.
     assert!(read(&p.two).is_empty());

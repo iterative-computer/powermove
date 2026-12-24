@@ -3,17 +3,17 @@
 //! Settings › Extensions shows it on the extension's own page.
 use super::{
     ask_sheet::{self, Said, Words},
-    asking::{Say, person_named},
+    asking::guests_named,
     invite_sheet::refused,
 };
 use crate::{session::Controller, sharing::Ask};
 use gpui::{App, AppContext as _, Context};
 use pm_cloud_client::{
-    shared::{Answers, Extension, State},
-    wire::{ExtensionCloudId, sync::Stamp},
+    shared::{Answers, Extension, GuestChange, State},
+    wire::ExtensionCloudId,
 };
 use pm_ext_history::{
-    History, diff,
+    diff,
     registry::{Place, Registry},
 };
 use serde_json::{Value, json};
@@ -47,27 +47,6 @@ pub fn read(profile: &Path, project: &str) -> Vec<Used> {
     };
     registry.outside(project).into_iter().map(used).collect()
 }
-/// What the project's copy of `extension` changed since the version it was
-/// made from. `None` when that isn't here to be read. Blocking.
-pub fn changed(profile: &Path, project: &str, extension: &Extension) -> Option<Vec<diff::Changed>> {
-    let registry = Registry::read(profile).ok()?;
-    let id = extension.cloud_id.as_str();
-    let outside = registry.outside(project).into_iter().find(|x| x.cloud_id == id)?;
-    let new = pm_ext_history::read_folder(&outside.folder).ok()?;
-    // Never another version than the one a yes is asked for.
-    if pm_ext_history::registry::tree_of(&new).ok()? != extension.tree.0 {
-        return None;
-    }
-    let key = registry.find(&outside.folder)?.key;
-    let base = registry.copy(project, id)?.held.clone();
-    let old = match base.and_then(|tree| pm_ext_history::ObjectId::from_hex(tree.as_bytes()).ok()) {
-        Some(tree) => History::new(profile).files(&key, tree).ok()?,
-        // Theirs from the start.
-        None => Default::default(),
-    };
-    Some(diff::changes(&old, &new))
-}
-
 fn row(used: &Used, what: &str, label: String, detail: &str) -> Value {
     json!({
         "id": format!("workspaces.extension.{what}.{}", used.cloud_id),
@@ -99,7 +78,7 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
             let detail = format!("An owner of {whose} blocked this version, so it isn’t loaded.");
             rows.push(row(used, "blocked", "Blocked".into(), &detail));
         } else if let Some((_, _, _, by)) = change {
-            let label = format!("Changed by {}", guests_name(by.as_ref()));
+            let label = format!("Changed by {}", guests_named(by));
             let detail = "Only this project has the change.";
             let row = row(used, "change", label, detail);
             rows.push(match guest {
@@ -120,9 +99,6 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
         }
     }
     json!({"rows": rows, "from": from})
-}
-fn guests_name(by: Option<&Stamp>) -> String {
-    person_named(by).unwrap_or("a Guest").to_owned()
 }
 
 impl Controller {
@@ -200,7 +176,7 @@ impl Controller {
         };
         match input["action"].as_str() {
             Some("workspaces.see-change") => {
-                self.ask_cloud(Ask::AddGuestChange(id, Answers::default()), cx);
+                self.review_change(id, cx);
             }
             Some("workspaces.use-newest") => self.ask_for_newest(id, cx),
             Some("workspaces.add-to-mine") => self.ask_to_add(id, cx),
@@ -288,25 +264,24 @@ impl Controller {
             refused("Nothing was changed.", "Sign in, and wait for a push or a pull of this project to end. Then try again.", &window);
         }
     }
-    /// A guest's change, with what it changed, to add or undo.
-    pub(super) fn review_change(&mut self, words: Words<Say>, extension: Extension, cx: &mut Context<Self>, open: impl FnOnce(Words<Say>, &mut App) + 'static) {
-        let (profile, project) = (self.profile.clone(), self.shared_file().unwrap_or_default());
-        let read = cx.background_spawn(async move {
-            #[cfg(debug_assertions)]
-            if super::fake_project::used().is_some() {
-                return Some(super::fake_project::changed());
-            }
-            changed(&profile, &project, &extension)
-        });
-        cx.spawn(async move |_, cx| {
-            let mut words = words;
-            match read.await {
-                Some(changes) => words.code = changes,
-                None => words.text.push_str(" Pull first to read what changed."),
-            }
-            cx.update(|cx| open(words, cx));
-        })
-        .detach();
+    /// Reads the guests' changes, to then ask about the one of `id`.
+    pub(super) fn review_change(&mut self, id: ExtensionCloudId, cx: &mut Context<Self>) {
+        self.sync.reviewing = Some(id);
+        self.ask_cloud(Ask::ReadGuestChanges, cx);
+    }
+    pub(super) fn guest_changes(&mut self, changes: Vec<GuestChange>, cx: &mut Context<Self>) {
+        let Some(id) = self.sync.reviewing.take() else { return };
+        self.sync.change = changes.into_iter().find(|change| change.extension.cloud_id == id);
+        if self.sync.change.is_none() {
+            return self.say("Someone has settled that change already.".into(), cx);
+        }
+        self.ask_cloud(Ask::AddGuestChange(id, Answers::default()), cx);
+    }
+    /// What `extension`'s change is, line by line. `None` for another
+    /// version than the one just read: a yes is never asked for unseen code.
+    pub(super) fn changed(&mut self, extension: &Extension) -> Option<Vec<diff::Changed>> {
+        let change = self.sync.change.take().filter(|change| change.extension == *extension)?;
+        Some(diff::changes(&change.before, &change.after))
     }
 }
 /// The ids told of so far, kept while the window is.
@@ -317,7 +292,7 @@ mod tests {
     use super::*;
     use pm_cloud_client::{
         shared::Behind,
-        wire::{ExtensionId, Sha1, people::Role},
+        wire::{ExtensionId, Sha1, people::Role, sync::Guests},
     };
     const ID: &str = "ext_00000000-0000-4000-8000-000000000001";
     fn used(own_copy: bool, shadows: bool) -> Used {
@@ -325,7 +300,7 @@ mod tests {
     }
     fn state(role: Role, change: bool) -> State {
         let stamp = json!({"user": {"id": "kit", "name": "Kit"}, "as": "guest", "at": "2026-12-23T09:30:00.000Z"});
-        let by = serde_json::from_value(stamp).ok();
+        let by = Guests::from(vec![serde_json::from_value(stamp).unwrap()]);
         let one = (
             ExtensionCloudId::new(ID).unwrap(),
             ExtensionId::new("soft-glow").unwrap(),

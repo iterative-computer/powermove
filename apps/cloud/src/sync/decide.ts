@@ -8,7 +8,7 @@ import { lockWorkspace, projectAccess, type Caller, type ProjectAccess } from '.
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { closureOf, everything, mediaIn, missingFrom } from '../objects/closure';
-import { record, tell } from '../people';
+import { named, record, tell } from '../people';
 import { dropUnreached } from '../sweep';
 import { syncError, V2Error } from '../v2-error';
 import { exposureOf, readersOf, settle } from './guests';
@@ -53,7 +53,8 @@ export async function accept(data: Data, caller: Caller, projectId: string, { id
     const access = await asMember(tx, caller, projectId), { workspaceId } = access;
     await sameReaders(tx, projectId, guests);
     const held = (await headLock(tx, projectId)).find((entry) => entry.id === id && entry.held);
-    const [marked] = rowsOf<{ guest: string | null; accepted: boolean }>(await tx.execute(sql`select guest, accepted_at is not null as accepted from project_versions where project_id = ${projectId}::uuid and id = ${id} and tree = ${tree} and guest_mark`));
+    const [marked] = rowsOf<{ guests: string[]; accepted: boolean }>(await tx.execute(sql`select coalesce((select jsonb_agg(g.guest order by g.at) from version_guests g where g.project_id = v.project_id and g.id = v.id and g.tree = v.tree and g.guest is not null), '[]') as guests,
+      v.accepted_at is not null as accepted from project_versions v where v.project_id = ${projectId}::uuid and v.id = ${id} and v.tree = ${tree} and v.guest_mark`));
     if (held?.tree !== tree || !marked) throw changed();
     if (marked.accepted) return refState(tx, access);
     const content = await closureOf(tx, access, [tree]);
@@ -64,10 +65,9 @@ export async function accept(data: Data, caller: Caller, projectId: string, { id
     // Ones a guest of another workspace brought there too: here it is settled.
     await tx.execute(sql`insert into guest_content (workspace_id, sha, extension_id, accepted_at) select distinct ${workspaceId}::uuid, g.sha, ${held.extensionId}, now() from guest_content g
       where g.workspace_id <> ${workspaceId}::uuid and g.accepted_at is null and g.sha in ${list(everything(content))} on conflict do nothing`);
-    const { guest } = marked;
     const detail = { project: await about(tx, projectId), extension: { id, tree } };
-    if (guest) await tell(tx, [guest], 'guest_change_accepted', detail, caller.userId);
-    await record(tx, workspaceId, caller.userId, 'guest_change_accepted', detail);
+    await tell(tx, marked.guests, 'guest_change_accepted', detail, caller.userId);
+    await record(tx, workspaceId, caller.userId, 'guest_change_accepted', { ...detail, guests: await Promise.all(marked.guests.map((guest) => named(tx, guest))) });
     return refState(tx, access);
   });
 }

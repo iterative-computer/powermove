@@ -15,6 +15,7 @@ import { closureOf } from '../objects/closure';
 import { fingerprint, usable } from '../person';
 import { syncError, V2Error } from '../v2-error';
 import { readersOf } from './guests';
+import { blocksOf, recordOrigins } from './blocks';
 import { Lines, pushLock } from './lines';
 import { joinedMacs, requireMac } from './macs';
 import { iso, libraryOf, page, PAGE } from './refs';
@@ -56,7 +57,7 @@ export async function libraryState(db: Db, { workspaceId }: Place, userId: strin
     workspaceId, on: own?.on ?? false, included: canSyncLibrary(await workspacePlan(db, workspaceId)),
     macs: await Promise.all((await joinedMacs(db, userId)).map(async ({ id, name, publicKey, joinedAt }) => ({ id, name, fingerprint: await fingerprint(publicKey), joinedAt: joinedAt.toISOString() }))),
     extensions: lines.map((row) => ({ id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, at: row.at, mac: moverOf(row), removed: row.removed })),
-    blocked: rowsOf<LibraryState['blocked'][number]>(await db.execute(sql`select id, tree from extension_blocks where workspace_id = ${workspaceId}::uuid order by at`)),
+    ...await blocksOf(db, { projectId: null, workspaceId, as: 'owner' }),
     store: { revision: own?.store_revision ?? 0, items: own?.store ?? [], at: own?.at ?? null, mac: own ? moverOf(own) : null },
     readers: (await reached(db, workspaceId)).map((one) => ({ ...one, told: told.has(one.projectId) })),
     links: await linksOf(db, userId),
@@ -148,6 +149,7 @@ class LibraryMove extends Lines {
     await this.keep(added.map(({ sha }) => sha), await closureOf(tx, access, added.map(({ tree }) => tree!)));
     this.refuseMissing();
     await this.starts(library);
+    await recordOrigins(tx, workspaceId, await this.lineOrigins());
     await this.manifests();
     const carried = await this.carried(await this.marks());
     if (carried.length) throw syncError({ code: 'guest_change', extensions: carried });
