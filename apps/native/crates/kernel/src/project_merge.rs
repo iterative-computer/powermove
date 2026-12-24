@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use pm_model::json::{JsonSlice, parse};
 use pm_model::merge::{self, File, Loses, Object, REFERENCES};
 use pm_model::parallel;
 use pm_model::shared_tree::{Files, encode_name};
@@ -345,18 +346,56 @@ fn repeated(trees: [&Files; 3]) -> HashSet<String> {
     out
 }
 
-fn layer(path: &str, bytes: &[u8]) -> Result<Layer, MergeError> {
-    let malformed = || MergeError::Malformed(path.to_owned());
-    let (comp, _) = layer_at(path).ok_or_else(malformed)?;
-    let file = pm_model::json::parse_bytes(bytes).map_err(|_| malformed())?;
-    let record = file.get("value").ok_or_else(malformed)?;
+/// The members that say how layers hang together.
+const HEAD: [&str; 5] = ["id", "type", "parent", "group", "matteSource"];
+
+/// A layer without its references, from its file's bytes: a project's layers
+/// are mostly keyframes, and those of a layer no one changed aren't read.
+fn skim(path: &str, bytes: &[u8]) -> Result<Layer, MergeError> {
+    let read = || {
+        let file = JsonSlice::of(std::str::from_utf8(bytes).ok()?);
+        let mut record = Map::new();
+        for (key, value) in file.enter("value")?.members()? {
+            let name = key.as_str().unwrap_or_default();
+            if name == "d" {
+                let comp = value.members().unwrap_or_default().into_iter();
+                let comp = comp.filter(|(key, _)| key == "comp");
+                let comp = comp.map(|(key, comp)| Some((key, parse(comp.as_str()).ok()?)));
+                record.insert(key, Value::Object(comp.collect::<Option<Map>>()?));
+            } else if name == "followPath" || HEAD.contains(&name) {
+                record.insert(key, parse(value.as_str()).ok()?);
+            }
+        }
+        head(path, &Value::Object(record))
+    };
+    read().ok_or_else(|| MergeError::Malformed(path.to_owned()))
+}
+
+fn head(path: &str, record: &Value) -> Option<Layer> {
     let mut head = Map::new();
-    for key in ["id", "type", "parent", "group", "matteSource"] {
+    for key in HEAD {
         if let Some(value) = record.get(key) {
             head.insert(key, value.clone());
         }
     }
-    let mut refs = Vec::new();
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(name);
+    Some(Layer {
+        comp: layer_at(path)?.0.to_owned(),
+        follows: text(record.get("followPath").and_then(|f| f.get("layerId"))),
+        shows: text(record.get("d").and_then(|d| d.get("comp"))),
+        head: Value::Object(head),
+        refs: Vec::new(),
+    })
+}
+
+fn layer(path: &str, bytes: &[u8]) -> Result<Layer, MergeError> {
+    let malformed = || MergeError::Malformed(path.to_owned());
+    let file = pm_model::json::parse_bytes(bytes).map_err(|_| malformed())?;
+    let mut layer = file
+        .get("value")
+        .and_then(|record| head(path, record))
+        .ok_or_else(malformed)?;
+    let refs = &mut layer.refs;
     for reference in REFERENCES
         .iter()
         .filter(|r| r.file == File::Layer && r.loses != Loses::Nothing)
@@ -386,14 +425,7 @@ fn layer(path: &str, bytes: &[u8]) -> Result<Layer, MergeError> {
             });
         }
     }
-    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(name);
-    Ok(Layer {
-        comp: comp.to_owned(),
-        follows: text(record.get("followPath").and_then(|f| f.get("layerId"))),
-        shows: text(record.get("d").and_then(|d| d.get("comp"))),
-        head: Value::Object(head),
-        refs,
-    })
+    Ok(layer)
 }
 
 impl<'a> Check<'a> {
@@ -436,10 +468,17 @@ impl<'a> Check<'a> {
             return Ok(merged);
         }
         let files = std::mem::take(&mut merged.files);
-        let held = Held::new(Side::Ours, files, &self.repeated, known.first())?;
+        let changed = |path: &str| ours.get(path) != theirs.get(path);
+        let held = Held::new(Side::Ours, files, &self.repeated, &changed, known.first())?;
         self.held.push(held);
         if let Some(files) = swapped {
-            let held = Held::new(Side::Theirs, files, &self.repeated, self.held.first())?;
+            let held = Held::new(
+                Side::Theirs,
+                files,
+                &self.repeated,
+                &changed,
+                self.held.first(),
+            )?;
             self.held.push(held);
         }
         self.choices = choices.clone();
@@ -1142,11 +1181,13 @@ fn ask(conflict: &Conflict, here: bool) -> Ask {
 }
 
 impl Held {
-    /// Reads the layers, but for those `known` has with the same bytes.
+    /// Reads the layers, the `changed` ones whole, but for those `known` has
+    /// with the same bytes.
     fn new(
         side: Side,
         files: Files,
         repeated: &HashSet<String>,
+        changed: &(dyn Fn(&str) -> bool + Sync),
         known: Option<&Held>,
     ) -> Result<Held, MergeError> {
         let paths: Vec<&String> = files.keys().filter(|p| layer_at(p).is_some()).collect();
@@ -1156,7 +1197,8 @@ impl Held {
                 Some(known) if known.out.files.get(path) == Some(bytes) => {
                     Ok(known.layers[path].clone())
                 }
-                _ => layer(path, bytes),
+                _ if changed(path) => layer(path, bytes),
+                _ => skim(path, bytes),
             }
         });
         let mut layers = BTreeMap::new();
