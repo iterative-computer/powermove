@@ -19,7 +19,7 @@ const rowFor = async (data: Data, s: Stack, id: string) => (await data.db.select
 const until = async (check: () => Promise<boolean>, ms = 6000) => { for (let i = 0; i < ms / 20 && !await check(); i++) await new Promise(resolve => setTimeout(resolve, 20)); };
 /** Leaves exactly `nano` of the period's grant. */
 async function leave(data: Data, s: Stack, nano: number) {
-  await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: keyOf(s, `spent-${nano}`), credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - nano, model: 'openai/gpt-6-luna', ...await periodOf(data, s.user.id) });
+  await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: keyOf(s, `spent-${nano}`), credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - nano, model: 'openai/gpt-6-luna', ...await periodOf(data, s.user.id) });
 }
 /** What the provider billed for a settled row: its reported tokens at the catalogue rates (not what the ledger charged). */
 const upstream = (row: typeof creditLedger.$inferSelect) => cost(modelById(row.model!)!, { input: row.inputTokens, cacheRead: row.cachedInputTokens, cacheWrite: row.cacheWriteTokens, cacheWriteLong: row.cacheWriteLongTokens, output: row.outputTokens }).nanoUsd;
@@ -77,7 +77,7 @@ test('4. a concurrent duplicate start gets 409 and leaves the original owning it
     try {
       await subscribe(s);
       // Two starts of one call reach its object at the same moment.
-      const start: CallStart = { request: { model: 'openai/gpt-6-luna', stream: true, max_completion_tokens: 2_000, messages: [{ role: 'user', content: 'Write a lot [slow]' }] }, userId: s.user.id, requestId: 'req-dup-0001', key: keyOf(s, 'req-dup-0001'), cacheKey: 'pm-test' };
+      const start: CallStart = { request: { model: 'openai/gpt-6-luna', stream: true, max_completion_tokens: 2_000, messages: [{ role: 'user', content: 'Write a lot [slow]' }] }, workspaceId: s.user.workspaceId, userId: s.user.id, requestId: 'req-dup-0001', key: keyOf(s, 'req-dup-0001'), cacheKey: 'pm-test' };
       const object = s.calls.get(s.calls.idFromName(start.key));
       const answers = await Promise.all([1, 2].map(() => object.fetch('https://aero-call/start', { method: 'POST', body: JSON.stringify(start) })));
       expect(answers.map(r => r.status).sort()).toEqual([200, 409]);
@@ -141,7 +141,7 @@ test('6. no stranded holds: an object killed between its hold and its call recor
       expect(await rowFor(data, s, 'req-strand-0001')).toMatchObject({ kind: 'spend', usageSource: 'hold', estimated: true, costNanoUsd: held.holdNanoUsd });
       // The sweep: a hold past its expiry becomes a spend of the whole hold; a live one is left alone.
       const period = await periodOf(data, s.user.id);
-      const hold = (id: string, expires: Date) => data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'hold', idempotencyKey: keyOf(s, id), credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 7_000_000, holdExpiresAt: expires, ...period });
+      const hold = (id: string, expires: Date) => data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: keyOf(s, id), credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 7_000_000, holdExpiresAt: expires, ...period });
       await hold('expired', new Date(Date.now() - 1000));
       await hold('live', new Date(Date.now() + 60_000));
       expect(await sweepHolds(data.db)).toBe(1);

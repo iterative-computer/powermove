@@ -1,6 +1,7 @@
 /* Extra usage: the second credit pool, bought in packs or granted by support, that never expires. Spent after the
    plan's credits, only while a paid plan is active; a refund or dispute of it pauses extra spending until a
    teammate resolves it, and takes nothing back by itself. */
+import { ownWorkspace } from '../src/access';
 import { expect, test } from 'bun:test';
 import { and, eq, ne } from 'drizzle-orm';
 import { withData } from './db';
@@ -25,11 +26,11 @@ async function current(s: Stack) {
 }
 /** Leaves exactly `nano` of the period's plan credits, with one plan spend. */
 async function leavePlan(data: Data, s: Stack, nano: number) {
-  await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: `request:${s.user.id}:plan-${++ids}`, credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - nano, model: 'openai/gpt-6-luna', ...await current(s) });
+  await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: `request:${s.user.id}:plan-${++ids}`, credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - nano, model: 'openai/gpt-6-luna', ...await current(s) });
 }
 /** Spends `nano` of extra usage in one request of the current period. */
 async function spendExtra(data: Data, s: Stack, nano: number) {
-  await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: `request:${s.user.id}:extra-${++ids}`, credits: 0, costNanoUsd: nano, extraNanoUsd: nano, model: 'openai/gpt-6-luna', ...await current(s) });
+  await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: `request:${s.user.id}:extra-${++ids}`, credits: 0, costNanoUsd: nano, extraNanoUsd: nano, model: 'openai/gpt-6-luna', ...await current(s) });
 }
 /** A Stripe-Signature for a test's own event. */
 async function sign(payload: string, timestamp = Math.floor(Date.now() / 1000)) {
@@ -147,12 +148,12 @@ test('settling a crossing hold: an uncertain bill takes the whole hold with its 
       expect(await rowFor(data, s, 'refused')).toMatchObject({ kind: 'spend', usageSource: 'none', costNanoUsd: 0, extraNanoUsd: 0 });
       // A hold that never settled: swept to its whole hold, keeping its split.
       const period = await current(s);
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'hold', idempotencyKey: `request:${s.user.id}:req-extra-stranded`, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 5 * CREDIT_NANO_USD, extraNanoUsd: 3 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() - 1000), ...period });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: `request:${s.user.id}:req-extra-stranded`, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 5 * CREDIT_NANO_USD, extraNanoUsd: 3 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() - 1000), ...period });
       expect(await sweepHolds(data.db)).toBe(1);
       expect(await rowFor(data, s, 'stranded')).toMatchObject({ kind: 'spend', costNanoUsd: 5 * CREDIT_NANO_USD, extraNanoUsd: 3 * CREDIT_NANO_USD });
       // A live hold reserves its extra part.
       const before = (await billing(s)).extra.remaining;
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'hold', idempotencyKey: `request:${s.user.id}:req-extra-live`, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 10 * CREDIT_NANO_USD, extraNanoUsd: 10 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...period });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: `request:${s.user.id}:req-extra-live`, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 10 * CREDIT_NANO_USD, extraNanoUsd: 10 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...period });
       expect((await billing(s)).extra.remaining).toBe(before - 10);
     } finally { await s.stop(); }
   }));
@@ -170,7 +171,7 @@ test('concurrent requests across both pools never spend past what the account ha
       // Half a hold of plan credits and one and a half holds of extra usage: room for exactly two requests.
       await leavePlan(data, s, Math.floor(hold / 2));
       const extra = Math.ceil(hold * 1.5) + 1_000, credits = Math.ceil(extra / CREDIT_NANO_USD);
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'grant', pool: 'extra', idempotencyKey: 'goodwill:concurrent', credits });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'grant', pool: 'extra', idempotencyKey: 'goodwill:concurrent', credits });
       await spendExtra(data, s, credits * CREDIT_NANO_USD - extra);
       const answers = await Promise.all([1, 2, 3, 4, 5].map(n => chat(s, `parallel-${n}`, body(n))));
       expect(answers.map(r => r.status).sort()).toEqual([200, 200, 402, 402, 402]);
@@ -251,7 +252,7 @@ test('a refund (partial or full, once or twice) or a dispute (opened, won or los
       expect(await buy.json() as unknown).toEqual({ error: { code: 'extra_usage_paused' } });
 
       // A dispute of another pack, then Stripe closing it won or lost: balances never move.
-      await resumeExtra(data.db, s.user.id, { payments: 'all', by: 'test', call: 'test-resume-1' });
+      await resumeExtra(data.db, await ownWorkspace(data.db, s.user.id), { payments: 'all', by: 'test', call: 'test-resume-1' });
       const second = await buyPack(s);
       await s.stripe.disputePayment(second.sessionId);
       state = await billing(s);
@@ -356,7 +357,7 @@ test('overlapping requests: plan credits a slow request releases repay the extra
       // 30,000 nano-USD of plan credits left, all of it held by a slow request still running.
       await leavePlan(data, s, 30_000);
       const slow = `request:${s.user.id}:req-extra-slow`;
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'hold', idempotencyKey: slow, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 30_000, extraNanoUsd: 0, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...await current(s) });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: slow, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 30_000, extraNanoUsd: 0, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...await current(s) });
       // A fast request meanwhile can only draw extra usage.
       s.ai.queue.push(luna);
       fxReduce(await frames(await chat(s, 'fast')));
@@ -397,14 +398,14 @@ test('old goodwill grants move their unspent part into extra usage, once; accoun
       const old = { periodStart: new Date(period.periodStart.getTime() - 30 * 86_400_000), periodEnd: period.periodStart };
       // Last period: 1,000 plan + 300 goodwill, 1,100 spent, so 200 of the goodwill was left when it ended.
       await data.db.insert(creditLedger).values([
-        { userId: s.user.id, kind: 'grant', idempotencyKey: 'invoice:in_old', credits: 1000, ...old },
-        { userId: s.user.id, kind: 'grant', idempotencyKey: 'goodwill:old-call', credits: 300, ...old },
-        { userId: s.user.id, kind: 'spend', idempotencyKey: `request:${s.user.id}:old`, credits: 0, costNanoUsd: 1_100 * CREDIT_NANO_USD, ...old },
+        { workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'grant', idempotencyKey: 'invoice:in_old', credits: 1000, ...old },
+        { workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'grant', idempotencyKey: 'goodwill:old-call', credits: 300, ...old },
+        { workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: `request:${s.user.id}:old`, credits: 0, costNanoUsd: 1_100 * CREDIT_NANO_USD, ...old },
         // This period: 10,000 goodwill on top of the plan's 1,000, with 400 spent: all of the goodwill is unspent.
-        { userId: s.user.id, kind: 'grant', idempotencyKey: 'goodwill:big-call', credits: 10_000, ...period },
-        { userId: s.user.id, kind: 'spend', idempotencyKey: `request:${s.user.id}:now`, credits: 0, costNanoUsd: 400 * CREDIT_NANO_USD, ...period },
+        { workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'grant', idempotencyKey: 'goodwill:big-call', credits: 10_000, ...period },
+        { workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: `request:${s.user.id}:now`, credits: 0, costNanoUsd: 400 * CREDIT_NANO_USD, ...period },
         // A request still running, holding 1,200 credits.
-        { userId: s.user.id, kind: 'hold', idempotencyKey: `request:${s.user.id}:running`, credits: 0, holdNanoUsd: 1_200 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...period },
+        { workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: `request:${s.user.id}:running`, credits: 0, holdNanoUsd: 1_200 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...period },
       ]);
       // While it runs, the account is skipped and listed; nothing moves.
       expect(await migrateGoodwill(data, CREDIT_NANO_USD)).toEqual({ moved: [], skipped: [s.user.id] });
@@ -464,7 +465,7 @@ test('a pack refunded before it is fulfilled, resumed meanwhile, is paused again
       s.stripe.failRequests(null);
       await s.stripe.refundPayment(sessionId);
       // Support resumes before the credits exist (nothing to settle yet).
-      expect(await resumeExtra(data.db, s.user.id, { payments: 'all', by: 'test', call: 'early' })).toEqual({ resolved: [paymentIntent], replay: false });
+      expect(await resumeExtra(data.db, await ownWorkspace(data.db, s.user.id), { payments: 'all', by: 'test', call: 'early' })).toEqual({ resolved: [paymentIntent], replay: false });
       expect((await billing(s)).extra).toEqual({ remaining: 0, usable: true, paused: false });
       const completed = s.stripe.state.events.filter(event => event.type === 'checkout.session.completed').at(-1)!;
       expect(await s.stripe.redeliver(completed.id)).toBe(200);

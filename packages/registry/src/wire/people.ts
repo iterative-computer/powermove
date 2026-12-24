@@ -1,0 +1,45 @@
+import { z } from 'zod';
+import { Handle, IsoDate, Uuid } from './common';
+import { NoContent, Empty, Req } from './req';
+
+/* Everything under /v2 fails as `{"error":{"code","reason"?}}`. The people routes' codes:
+   unauthorized 401 · not_found 404 (it isn't there, or isn't the caller's to know of) · suspended 403 · owners_only 403 ·
+   members_only 403 · person_required 403 (a signature is missing or no good; see person.ts) · plan_required 402 (the
+   workspace's plan doesn't include this) · own_workspace 409 (only ever its person) · last_owner 409 ·
+   limit_reached 409, its `reason` says which · rate_limited 429 · bad_request 400; others are named on their route. */
+
+/** Someone, as the reader may see them. `email` is a verified address, given only to people of the same workspace and to
+    whoever they invited. */
+export const Person = z.object({ id: z.string().min(1), name: z.string(), handle: Handle.nullable(), email: z.email().nullable() });
+export type Person = z.infer<typeof Person>;
+export const Role = z.enum(['owner', 'member']);
+export type Role = z.infer<typeof Role>;
+/** A name people type: one line, no control or direction-changing characters. */
+export const Name = z.string().trim().min(1).max(120).regex(/^[^\p{Cc}\p{Zl}\p{Zp}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]*$/u);
+
+const Named = z.object({ id: z.string(), name: z.string() });
+/** What an activity line or a notice is about, by the names it had then. */
+export const Detail = z.object({
+  workspace: Named.optional(), project: Named.optional(), person: Named.optional(), mac: Named.optional(),
+  /** An invite's address or @handle, as it was typed. */
+  to: z.string().optional(), role: Role.optional(), from: z.string().optional(),
+  extension: z.object({ id: z.string(), tree: z.string() }).optional(), reason: z.string().optional(),
+});
+export type Detail = z.infer<typeof Detail>;
+
+/** `kind` and `action` are open sets: an app shows those it knows. */
+export const Notice = z.object({ id: Uuid, kind: z.string(), detail: Detail, createdAt: IsoDate, readAt: IsoDate.nullable() });
+export type Notice = z.infer<typeof Notice>;
+export const Activity = z.object({ id: Uuid, action: z.string(), /** Null once they closed their account. */ actor: Person.nullable(), detail: Detail, createdAt: IsoDate });
+export type Activity = z.infer<typeof Activity>;
+
+export const Notices = {
+  /** GET /v2/notices: the caller's own, newest first, kept 90 days. */
+  List: { Req: Req(), Res: z.object({ items: z.array(Notice), unread: z.number().int() }) },
+  /** POST /v2/notices/read */
+  Read: { Req: Req(Empty, Empty, z.object({ ids: z.array(Uuid).min(1).max(200) })), Res: NoContent },
+} as const;
+export const Reports = {
+  /** POST /v2/reports: about a workspace or project the caller is in, or one they are invited to (by the invite). */
+  Add: { Req: Req(Empty, Empty, z.object({ about: z.enum(['workspace', 'project', 'invite']), id: Uuid, reason: z.string().trim().min(1).max(1000) })), Res: NoContent },
+} as const;

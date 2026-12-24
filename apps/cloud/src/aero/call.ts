@@ -23,7 +23,7 @@ import { priced, pricingOf } from './pricing';
 import { providerFailure, Replay, streamHeaders } from './recovery';
 
 /** What the Worker hands the object: the client's request, already validated, and who it is for. */
-export interface CallStart { request: unknown; userId: string; requestId: string; key: string; cacheKey: string; recover?: boolean }
+export interface CallStart { request: unknown; workspaceId: string; userId: string; requestId: string; key: string; cacheKey: string; recover?: boolean }
 
 const refuse = (error: V2Error, recover = false) => Response.json({
   error: { ...v2Body(error).error, ...(recover && error.retryAfter && { retryAfter: error.retryAfter }) },
@@ -80,7 +80,7 @@ export class AeroCall {
     await this.ctx.storage.put({ start: owner.token });
     const data = this.data(this.env);
     const globalDailyUsd = Number(this.env.AERO_GLOBAL_DAILY_USD ?? 50);
-    const meter = new Meter({ data, store: this.ctx.storage, pricing: pricingOf(this.env), userId: start.userId, key: start.key, model, requestedMax: prepared.maxOutputTokens, globalDailyNano: Math.round((Number.isFinite(globalDailyUsd) && globalDailyUsd >= 0 ? globalDailyUsd : 50) * 1e9), emit: emitter(this.env, (promise) => this.ctx.waitUntil?.(promise)) });
+    const meter = new Meter({ data, store: this.ctx.storage, pricing: pricingOf(this.env), workspaceId: start.workspaceId, userId: start.userId, key: start.key, model, requestedMax: prepared.maxOutputTokens, globalDailyNano: Math.round((Number.isFinite(globalDailyUsd) && globalDailyUsd >= 0 ? globalDailyUsd : 50) * 1e9), emit: emitter(this.env, (promise) => this.ctx.waitUntil?.(promise)) });
     const encoder = new ChunkEncoder(`chatcmpl-${start.requestId}`, model.id, model.provider);
     const replay = start.recover ? new Replay() : undefined;
     let failure: string | undefined;

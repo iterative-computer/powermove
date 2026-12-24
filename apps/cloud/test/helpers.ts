@@ -1,3 +1,4 @@
+import { ownWorkspace } from '../src/access';
 import { user } from '../src/db/auth-schema';
 import { admins } from '../src/db/schema';
 import { createAuth } from '../src/auth';
@@ -10,7 +11,7 @@ export async function seedSession(data:Data, env:CloudflareBindings, email='jude
   const auth=createAuth(data,env);
   const session=await (await auth.$context).internalAdapter.createSession(id);
   if(!session) throw new Error('session not created');
-  return {id,token:session.token,headers:{Authorization:`Bearer ${session.token}`}};
+  return {id,workspaceId:await ownWorkspace(data.db,id),token:session.token,headers:{Authorization:`Bearer ${session.token}`}};
 }
 /** A signed-in user with an admins row. */
 export async function seedAdmin(data:Data, env:CloudflareBindings, email='admin@example.com') {

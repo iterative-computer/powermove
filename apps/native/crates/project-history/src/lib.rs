@@ -1,0 +1,545 @@
+//! Local history for every project. A project's history is
+//! `<profile>/project-history/<projectId>/`:
+//!
+//! ```text
+//! history/         a bare repository: `main` is this Mac's newest version,
+//!                  `refs/remotes/cloud/main` the cloud's as last seen,
+//!                  `refs/local/before-share` what came before it was shared
+//! sidecar.json     what belongs to this Mac: the file the newest version was
+//!                  read from, its workspace and cloud project
+//! local.json       values that never leave this Mac, such as paths
+//! pending-media/   verified copies of originals no push has confirmed yet
+//! pull.json, pull/ a pull being finished ([`pull`])
+//! ```
+//!
+//! It works on a project's shared files ([`Files`]), never on a live
+//! document, and knows nothing of the network. Extension history
+//! (`pm-ext-history`) is the same kind of repository; this crate adds what a
+//! project needs around it. The app's undo history stays in the project file:
+//! it is the steps inside a version, and never leaves this Mac. `Backups/` keeps
+//! whole replaced files for a damaged one, and is not shown as history.
+//!
+//! Every version saved is kept. A person sees them grouped
+//! ([`ProjectHistory::sessions`]), so many small saves read as one entry.
+pub use pm_ext_history::{Author, ObjectId, Version};
+use pm_ext_history::{File, Limits, Lock, repo::Repo};
+use pm_model::{Value, json::to_canonical_string};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+};
+
+mod copies;
+mod media;
+pub mod pull;
+#[cfg(test)]
+mod tests;
+
+pub use copies::{Placed, new_project_id, place};
+pub use media::{PendingMedia, Pinned};
+
+/// The profile folder that holds every project's history.
+pub const FOLDER: &str = "project-history";
+/// A project's shared files by path, as `pm_model::shared_tree` writes them.
+pub type Files = BTreeMap<String, Vec<u8>>;
+
+const MAIN: &str = "refs/heads/main";
+const CLOUD: &str = "refs/remotes/cloud/main";
+const BEFORE_SHARE: &str = "refs/local/before-share";
+/// A project has a file per layer, so far more of them than an extension.
+const LIMITS: Limits = Limits {
+    total: 2 << 30,
+    files: 1_000_000,
+};
+
+/// What an ordinary save's version says.
+pub const SAVED: &str = "Saved";
+/// What the version of a file changed without this history says.
+pub const SAVED_OUTSIDE: &str = "Saved outside history";
+
+/// Saves by one author this close together (in seconds) read as one entry…
+const SESSION_GAP: i64 = 10 * 60;
+/// …that covers at most this long, so a day's work has places to go back to.
+const SESSION_SPAN: i64 = 60 * 60;
+
+/// Why something in a project's history could not be done, in words a person
+/// can read. The details go to the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The project has no usable id to keep a history under.
+    BadId,
+    /// Reading or writing the history failed.
+    Storage,
+    /// The newest version is no longer the one this was made from.
+    Moved,
+    /// A pull is being finished: nothing else may move the history.
+    PullUnfinished,
+    /// An original's bytes are not the ones the project names.
+    MediaChanged,
+    /// A step of a pull failed, in the words of whoever ran it.
+    Step(String),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BadId => "This project can’t keep a history.",
+            Self::Storage => "The project’s history couldn’t be read or saved.",
+            Self::Moved => "The project changed in the meantime. Nothing was changed.",
+            Self::PullUnfinished => "A pull of this project isn’t finished yet.",
+            Self::MediaChanged => "The file on disk isn’t the one this project uses any more.",
+            Self::Step(why) => why,
+        })
+    }
+}
+impl std::error::Error for Error {}
+impl From<pm_ext_history::Error> for Error {
+    /// Logged where it happened.
+    fn from(_: pm_ext_history::Error) -> Self {
+        Self::Storage
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        storage(e)
+    }
+}
+fn storage(error: impl std::fmt::Display) -> Error {
+    eprintln!("[project history] {error}");
+    Error::Storage
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The project file a version was read from, as it was then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedFile {
+    pub path: PathBuf,
+    /// Lowercase hex SHA-256 of the whole file.
+    pub sha256: String,
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// What a project's history keeps for this Mac only.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Sidecar {
+    /// The file the newest version was read from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<SavedFile>,
+    /// The project whose file this one's was copied from, while the file
+    /// itself still says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_of: Option<String>,
+    /// The workspace it belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Its project in the cloud, once shared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_project: Option<String>,
+    /// What a newer app wrote here, kept.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What a commit did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Committed {
+    /// A new version.
+    New(ObjectId),
+    /// The newest version already holds these files.
+    Already(ObjectId),
+}
+impl Committed {
+    pub fn id(self) -> ObjectId {
+        match self {
+            Self::New(id) | Self::Already(id) => id,
+        }
+    }
+}
+
+/// One entry of the history a person reads: saves one author made close
+/// together, newest first.
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub versions: Vec<Version>,
+}
+impl Session {
+    /// What restoring this entry brings back.
+    pub fn newest(&self) -> &Version {
+        &self.versions[0]
+    }
+}
+
+/// One project's history. Opening it makes nothing on disk; the first
+/// version does.
+#[derive(Clone, Debug)]
+pub struct ProjectHistory {
+    id: String,
+    dir: PathBuf,
+}
+
+/// Whether `id` can name a project's history: the rule project ids follow in
+/// the library.
+pub fn usable_id(id: &str) -> bool {
+    (1..=120).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl ProjectHistory {
+    pub fn open(profile: &Path, project_id: &str) -> Result<Self> {
+        if !usable_id(project_id) {
+            return Err(Error::BadId);
+        }
+        Ok(Self {
+            id: project_id.to_owned(),
+            dir: profile.join(FOLDER).join(project_id),
+        })
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+    fn repo(&self) -> Result<Option<Repo>> {
+        Ok(Repo::open(&self.dir.join("history"))?)
+    }
+    fn existing(&self) -> Result<Repo> {
+        self.repo()?.ok_or_else(|| storage("no history yet"))
+    }
+    /// Held while the history is written, by any process.
+    fn lock(&self) -> Result<Lock> {
+        Ok(Lock::take(&self.dir)?)
+    }
+
+    /// This Mac's newest version.
+    pub fn head(&self) -> Result<Option<ObjectId>> {
+        self.named(MAIN)
+    }
+    /// The cloud's newest version, as last seen.
+    pub fn cloud_head(&self) -> Result<Option<ObjectId>> {
+        self.named(CLOUD)
+    }
+    fn named(&self, name: &str) -> Result<Option<ObjectId>> {
+        match self.repo()? {
+            Some(repo) => Ok(repo.named(name)?),
+            None => Ok(None),
+        }
+    }
+    /// Names `commit`, a version kept here, the cloud's newest. Only ever
+    /// forward: an answer that arrives late never moves it back. True when
+    /// `commit` is the cloud's newest afterwards.
+    pub fn set_cloud_head(&self, commit: ObjectId) -> Result<bool> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        self.move_cloud(&repo, commit)
+    }
+    fn move_cloud(&self, repo: &Repo, commit: ObjectId) -> Result<bool> {
+        let now = repo.named(CLOUD)?;
+        match now {
+            Some(now) if now == commit => return Ok(true),
+            Some(now) if !repo.contains(commit, now)? => return Ok(false),
+            _ => repo.point(CLOUD, commit, now)?,
+        }
+        Ok(true)
+    }
+
+    /// Makes `files` the newest version, read from `file`. Files the newest
+    /// version already holds make none; the file is noted all the same.
+    ///
+    /// The version is on the disk before anything names it, and the file is
+    /// noted last: a crash in between leaves a file that doesn't match, whose
+    /// next commit finds its version already made.
+    pub fn commit(
+        &self,
+        files: Files,
+        author: &Author,
+        message: &str,
+        file: Option<SavedFile>,
+    ) -> Result<Committed> {
+        let _held = self.lock()?;
+        if self.pull_waiting() {
+            return Err(Error::PullUnfinished);
+        }
+        let repo = Repo::open_or_create(&self.dir.join("history"))?;
+        let head = repo.named(MAIN)?;
+        let tree = repo.store(&plain(files))?;
+        let done = match head {
+            Some(head) if repo.version(head)?.tree == tree => Committed::Already(head),
+            _ => {
+                let commit = repo.commit(tree, head.as_slice(), author, message)?;
+                repo.flush(tree, head, commit)?;
+                fault(Fault::BeforeNamed);
+                repo.point(MAIN, commit, head)?;
+                Committed::New(commit)
+            }
+        };
+        fault(Fault::BeforeNoted);
+        if let Some(file) = file {
+            let mut sidecar = self.sidecar()?;
+            if sidecar.file.as_ref() != Some(&file) {
+                sidecar.file = Some(file);
+                self.write_sidecar(&sidecar)?;
+            }
+        }
+        Ok(done)
+    }
+    /// Stores the merge of two versions kept here, `parents` being this
+    /// Mac's and the cloud's. It is not the newest version yet: finishing the
+    /// pull that made it moves the history there ([`pull`]).
+    pub fn commit_merge(
+        &self,
+        files: Files,
+        parents: [ObjectId; 2],
+        author: &Author,
+        message: &str,
+    ) -> Result<ObjectId> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        let tree = repo.store(&plain(files))?;
+        let commit = repo.commit(tree, &parents, author, message)?;
+        repo.flush(tree, Some(parents[0]), commit)?;
+        Ok(commit)
+    }
+    /// Starts the history other people will read: one version, with nothing
+    /// before it, holding the newest version's files. The versions so far
+    /// stay on this Mac and [`ProjectHistory::log`] still lists them. The
+    /// same version again when it was started already.
+    pub fn start_shared(&self, author: &Author, message: &str) -> Result<ObjectId> {
+        let _held = self.lock()?;
+        if self.pull_waiting() {
+            return Err(Error::PullUnfinished);
+        }
+        let repo = self.existing()?;
+        let head = repo
+            .named(MAIN)?
+            .ok_or_else(|| storage("nothing to share"))?;
+        let before = repo.named(BEFORE_SHARE)?;
+        if let Some(before) = before
+            && !repo.contains(head, before)?
+        {
+            return Ok(repo.log(Some(head), usize::MAX)?.last().map_or(head, |v| v.id));
+        }
+        let tree = repo.version(head)?.tree;
+        let root = repo.commit(tree, &[], author, message)?;
+        repo.flush(tree, Some(head), root)?;
+        // A crash between the two leaves `before-share` in the newest
+        // version's past, which starts it again.
+        if before != Some(head) {
+            repo.point(BEFORE_SHARE, head, before)?;
+        }
+        fault(Fault::BetweenRefs);
+        repo.point(MAIN, root, Some(head))?;
+        Ok(root)
+    }
+
+    pub fn version(&self, commit: ObjectId) -> Result<Version> {
+        Ok(self.existing()?.version(commit)?)
+    }
+    /// Versions newest first, at most `limit`: this Mac's side of every
+    /// merge, then those from before the project was shared.
+    pub fn log(&self, limit: usize) -> Result<Vec<Version>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        let Some(head) = repo.named(MAIN)? else {
+            return Ok(vec![]);
+        };
+        let mut log = repo.log(Some(head), limit)?;
+        if log.len() < limit
+            && let Some(before) = repo.named(BEFORE_SHARE)?
+            && !repo.contains(head, before)?
+        {
+            log.extend(repo.log(Some(before), limit - log.len())?);
+        }
+        Ok(log)
+    }
+    /// The history as a person reads it: the newest `limit` versions, those
+    /// one author saved close together as one entry. A version that says
+    /// more than "Saved" (a restore, a pull), a merge and one the cloud has
+    /// each start an entry of their own.
+    pub fn sessions(&self, limit: usize) -> Result<Vec<Session>> {
+        let log = self.log(limit)?;
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        let cloud = repo.named(CLOUD)?;
+        let alone = |v: &Version| -> Result<bool> {
+            Ok(v.message.trim() != SAVED || Some(v.id) == cloud || repo.parents(v.id)?.len() > 1)
+        };
+        let mut out: Vec<Session> = vec![];
+        for version in log {
+            let single = alone(&version)?;
+            if !single
+                && let Some(last) = out.last_mut()
+                && let (newest, oldest) = (&last.versions[0], &last.versions[last.versions.len() - 1])
+                && newest.author == version.author
+                && oldest.parent == Some(version.id)
+                && oldest.time - version.time <= SESSION_GAP
+                && newest.time - version.time <= SESSION_SPAN
+                && !alone(newest)?
+            {
+                last.versions.push(version);
+            } else {
+                out.push(Session {
+                    versions: vec![version],
+                });
+            }
+        }
+        Ok(out)
+    }
+    /// The files of a version, each checked against what it was saved as.
+    pub fn files(&self, commit: ObjectId) -> Result<Files> {
+        Ok(self
+            .existing()?
+            .files(commit, LIMITS)?
+            .into_iter()
+            .map(|(path, file)| (path, file.data))
+            .collect())
+    }
+    /// The newest version both descend from.
+    pub fn merge_base(&self, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
+        Ok(self.existing()?.merge_base(a, b)?)
+    }
+
+    /// What this Mac keeps beside the history. None written yet is empty.
+    pub fn sidecar(&self) -> Result<Sidecar> {
+        match fs::read(self.dir.join("sidecar.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Sidecar::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// Changes the sidecar, whole or not at all.
+    pub fn update_sidecar(&self, change: impl FnOnce(&mut Sidecar)) -> Result<Sidecar> {
+        let _held = self.lock()?;
+        let mut sidecar = self.sidecar()?;
+        let before = sidecar.clone();
+        change(&mut sidecar);
+        if sidecar != before {
+            self.write_sidecar(&sidecar)?;
+        }
+        Ok(sidecar)
+    }
+    fn write_sidecar(&self, sidecar: &Sidecar) -> Result<()> {
+        write_whole(
+            &self.dir.join("sidecar.json"),
+            &serde_json::to_vec_pretty(sidecar).map_err(storage)?,
+        )
+    }
+    /// The values that never leave this Mac, for `shared_tree::join`: the
+    /// newest version's, then what earlier ones said about media.
+    pub fn local(&self) -> Result<Value> {
+        match fs::read(self.dir.join("local.json")) {
+            Ok(bytes) => pm_model::json::parse_bytes(&bytes).map_err(|_| storage("local.json")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// Remembers what `shared_tree::Split::local` says now. A path of media
+    /// the project no longer has is kept, so restoring an earlier version
+    /// finds the file.
+    pub fn remember_local(&self, now: &Value) -> Result<()> {
+        let _held = self.lock()?;
+        let before = self.local().unwrap_or_default();
+        let next = with_earlier(now, &before);
+        if next != before {
+            write_whole(&self.dir.join("local.json"), to_canonical_string(&next).as_bytes())?;
+        }
+        Ok(())
+    }
+    /// The originals no push has confirmed yet.
+    pub fn pending_media(&self) -> PendingMedia<'_> {
+        PendingMedia(self)
+    }
+}
+
+/// `now`, and after it what `earlier` says of media `now` doesn't mention.
+fn with_earlier(now: &Value, earlier: &Value) -> Value {
+    let list = |v: &Value| -> Vec<Value> {
+        let values = v.get("values").and_then(Value::as_array);
+        values.cloned().unwrap_or_default()
+    };
+    // Where it goes, and which file it was said of.
+    let place = |v: &Value| [v.get("at"), v.get("with")].map(|v| v.map(to_canonical_string));
+    let mut values = list(now);
+    let known: std::collections::HashSet<_> = values.iter().map(place).collect();
+    values.extend(list(earlier).into_iter().filter(|v| {
+        let first = v.get("at").and_then(|at| at.as_array()?.first()?.as_str());
+        matches!(first, Some("assets" | "nativeMediaVersions")) && !known.contains(&place(v))
+    }));
+    let mut out = pm_model::Map::new();
+    out.insert("values", Value::Array(values));
+    Value::Object(out)
+}
+
+/// Every project of `profile` that has a history folder.
+fn all(profile: &Path) -> Vec<ProjectHistory> {
+    let mut out: Vec<_> = fs::read_dir(profile.join(FOLDER))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let id = e.file_name().into_string().ok()?;
+            usable_id(&id).then(|| ProjectHistory { id, dir: e.path() })
+        })
+        .collect();
+    out.sort_by(|a, b| a.dir.cmp(&b.dir));
+    out
+}
+
+fn plain(files: Files) -> pm_ext_history::Files {
+    files
+        .into_iter()
+        .map(|(path, data)| {
+            let file = File {
+                data,
+                executable: false,
+            };
+            (path, file)
+        })
+        .collect()
+}
+
+/// Replaces `path` with `bytes`, on the disk before it takes the name.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let folder = path.parent().ok_or_else(|| storage("no folder"))?;
+    let writing = path.with_extension("writing");
+    let mut file = fs::File::create(&writing)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&writing, path)?;
+    fs::File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
+/// Places a test can stop the crate at, as a crash there would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    BeforeNamed,
+    BeforeNoted,
+    BeforeReady,
+    BeforeRefs,
+    BetweenRefs,
+    BeforeCleared,
+}
+#[cfg(test)]
+thread_local! {
+    static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn fault(at: Fault) {
+    if FAULT.get() == Some(at) {
+        FAULT.set(None);
+        panic!("crash at {at:?}");
+    }
+}
+#[cfg(not(test))]
+fn fault(_: Fault) {}

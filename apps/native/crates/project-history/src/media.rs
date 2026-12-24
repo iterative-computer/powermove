@@ -1,0 +1,289 @@
+//! Originals of a shared project that no push has confirmed yet. A linked
+//! original lives on the person's disk, where they can replace or delete it;
+//! a version that names it would then have nothing to send. So the bytes are
+//! kept here until the cloud has them. A project that isn't shared keeps
+//! none: its originals stay where they are and cost nothing.
+use crate::{Error, ProjectHistory, Result, storage};
+use pm_ext_history::{ObjectId, repo::Repo};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs,
+    io::Read,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+};
+
+/// A project's `pending-media/` folder.
+pub struct PendingMedia<'a>(pub(crate) &'a ProjectHistory);
+
+/// What keeping an original did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pinned {
+    /// Kept now. `shared`: the disk holds the bytes once (a clone).
+    Kept { shared: bool },
+    /// Kept already.
+    Already,
+    /// The project isn't shared: nothing is kept.
+    NotShared,
+}
+
+fn is_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl PendingMedia<'_> {
+    fn dir(&self) -> PathBuf {
+        self.0.dir().join("pending-media")
+    }
+    /// The kept copy of the original whose SHA-256 is `sha256`.
+    pub fn path(&self, sha256: &str) -> Option<PathBuf> {
+        let path = self.dir().join(sha256);
+        (is_hash(sha256) && path.is_file()).then_some(path)
+    }
+    /// Keeps the bytes of `source`, which must hash to `sha256`. The copy is
+    /// a clone where the disk can share it, and is what gets hashed, so an
+    /// original changed meanwhile is never kept under a hash it hasn't.
+    pub fn pin(&self, sha256: &str, source: &Path) -> Result<Pinned> {
+        self.keep(sha256, |to| bring(source, to))
+    }
+    /// The SHA-256 and length of `source`, a linked original no version has
+    /// named yet, whose bytes are kept as [`PendingMedia::pin`] keeps them. A
+    /// file unchanged since it was last read here is not read again. `None`
+    /// when the project isn't shared.
+    pub fn pin_new(&self, source: &Path) -> Result<Option<(String, u64)>> {
+        if self.0.sidecar()?.cloud_project.is_none() {
+            return Ok(None);
+        }
+        let stamp = Stamp::of(source)?;
+        let list = self.0.dir().join("hashed.json");
+        let mut known: BTreeMap<PathBuf, (Stamp, String)> = fs::read(&list)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        if let Some((at, sha256)) = known.get(source)
+            && *at == stamp
+        {
+            let sha256 = sha256.clone();
+            self.pin(&sha256, source)?;
+            return Ok(Some((sha256, stamp.size)));
+        }
+        fs::create_dir_all(self.dir())?;
+        let bringing = self.bringing("new");
+        let kept = (|| -> Result<String> {
+            bring(source, &bringing)?;
+            let sha256 = hash(&bringing)?;
+            // Changed while it was read: these bytes are nobody's file.
+            if Stamp::of(source)? != stamp {
+                return Err(Error::MediaChanged);
+            }
+            fs::File::open(&bringing)?.sync_all()?;
+            fs::rename(&bringing, self.dir().join(&sha256))?;
+            Ok(sha256)
+        })();
+        if kept.is_err() {
+            let _ = fs::remove_file(&bringing);
+        }
+        let sha256 = kept?;
+        let size = stamp.size;
+        known.insert(source.to_owned(), (stamp, sha256.clone()));
+        crate::write_whole(&list, &serde_json::to_vec(&known).map_err(storage)?)?;
+        Ok(Some((sha256, size)))
+    }
+    /// A name for a copy being made: one per process and thread, since two
+    /// saves may keep the same clip.
+    fn bringing(&self, of: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.dir().join(format!(".{of}.{}-{n}", std::process::id()))
+    }
+    /// Keeps `length` bytes at `offset` of the project file `source`: media
+    /// inside it that its next save may leave out.
+    pub fn pin_embedded(
+        &self,
+        sha256: &str,
+        source: &fs::File,
+        offset: u64,
+        length: u64,
+    ) -> Result<Pinned> {
+        self.keep(sha256, |to| {
+            use std::os::unix::fs::FileExt;
+            let mut out = fs::File::create(to)?;
+            let mut buffer = vec![0; 1 << 20];
+            let mut done = 0;
+            while done < length {
+                let n = buffer.len().min((length - done) as usize);
+                source.read_exact_at(&mut buffer[..n], offset + done)?;
+                std::io::Write::write_all(&mut out, &buffer[..n])?;
+                done += n as u64;
+            }
+            Ok(false)
+        })
+    }
+    fn keep(
+        &self,
+        sha256: &str,
+        bring: impl FnOnce(&Path) -> std::io::Result<bool>,
+    ) -> Result<Pinned> {
+        if !is_hash(sha256) {
+            return Err(storage("not a hash"));
+        }
+        if self.0.sidecar()?.cloud_project.is_none() {
+            return Ok(Pinned::NotShared);
+        }
+        let to = self.dir().join(sha256);
+        if to.is_file() {
+            return Ok(Pinned::Already);
+        }
+        fs::create_dir_all(self.dir())?;
+        let bringing = self.bringing(sha256);
+        let kept = (|| {
+            let shared = bring(&bringing)?;
+            if hash(&bringing)? != sha256 {
+                return Err(Error::MediaChanged);
+            }
+            fs::File::open(&bringing)?.sync_all()?;
+            fs::rename(&bringing, &to)?;
+            Ok(Pinned::Kept { shared })
+        })();
+        if kept.is_err() {
+            let _ = fs::remove_file(&bringing);
+        }
+        kept
+    }
+    /// Lets go of every original the cloud has: what no version since the
+    /// cloud's newest names. Call it after a push is confirmed
+    /// ([`ProjectHistory::set_cloud_head`]). Returns how many went.
+    pub fn release_sent(&self) -> Result<usize> {
+        let _held = self.0.lock()?;
+        let kept: Vec<_> = match fs::read_dir(self.dir()) {
+            Ok(entries) => entries.flatten().collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let unsent = match self.0.repo()? {
+            Some(repo) => named_since(&repo, self.0.head()?, self.0.cloud_head()?)?,
+            None => BTreeSet::new(),
+        };
+        let mut gone = 0;
+        for entry in kept {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // A copy being brought in belongs to whoever is bringing it.
+            if is_hash(&name) && !unsent.contains(&name) {
+                fs::remove_file(entry.path())?;
+                gone += 1;
+            }
+        }
+        Ok(gone)
+    }
+    /// The originals every version not in the cloud yet names, by hash: what
+    /// a push sends.
+    pub fn unsent(&self) -> Result<BTreeSet<String>> {
+        match self.0.repo()? {
+            Some(repo) => named_since(&repo, self.0.head()?, self.0.cloud_head()?),
+            None => Ok(BTreeSet::new()),
+        }
+    }
+}
+
+/// Every original named by the versions from `head` back to `sent`.
+fn named_since(
+    repo: &Repo,
+    head: Option<ObjectId>,
+    sent: Option<ObjectId>,
+) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let mut read = HashSet::new();
+    for commit in repo.since(head, sent)? {
+        for (path, blob) in repo.entries(commit)? {
+            if names_media(&path) && read.insert(blob) {
+                hashes(&repo.blob(blob)?, &mut out);
+            }
+        }
+    }
+    Ok(out)
+}
+/// Whether a shared file can name an original.
+fn names_media(path: &str) -> bool {
+    path.starts_with("assets/") || path.starts_with("comments/") || path == "media-versions.json"
+}
+/// The hashes a shared file names: every `sha256` member that is one.
+pub(crate) fn hashes(json: &[u8], out: &mut BTreeSet<String>) {
+    fn walk(value: &serde_json::Value, out: &mut BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(members) => {
+                for (key, value) in members {
+                    match value.as_str() {
+                        Some(hash) if key == "sha256" && is_hash(hash) => {
+                            out.insert(hash.to_owned());
+                        }
+                        _ => walk(value, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    if let Ok(value) = serde_json::from_slice(json) {
+        walk(&value, out);
+    }
+}
+
+/// What tells that a file wasn't changed since it was read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp {
+    size: u64,
+    inode: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+impl Stamp {
+    fn of(path: &Path) -> std::io::Result<Self> {
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            size: meta.size(),
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+/// Copies `from` to `to`, sharing the bytes where the disk can. Whether it
+/// did.
+fn bring(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let shared = clone(from, to)?;
+    if !shared {
+        fs::copy(from, to)?;
+    }
+    Ok(shared)
+}
+/// Clones `from` to `to` so both share their bytes. False where the disk
+/// can't.
+fn clone(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: two NUL-terminated paths that outlive the call.
+    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EXDEV | libc::ENOTSUP) => Ok(false),
+        _ => Err(error),
+    }
+}
+pub(crate) fn hash(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buffer)? {
+            0 => break,
+            n => hasher.update(&buffer[..n]),
+        }
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}

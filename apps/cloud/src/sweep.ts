@@ -1,0 +1,89 @@
+/* What workspaces no longer keep: uploads and objects no push wanted, what was held for 30 days, and projects deleted
+   that long ago. Runs before the object sweep (gc.ts), which deletes the bytes of what nobody needs any more. */
+import { sql } from 'drizzle-orm';
+import type { Data, Db } from './db/client';
+import { list, rowsOf } from './db/list';
+import { closureOf, everything } from './objects/closure';
+import { dropUpload } from './media/uploads';
+import { HOLD_DAYS } from './storage';
+
+const held = sql.raw(`interval '${HOLD_DAYS} days'`);
+/** Rows one statement takes, so it never holds its locks for long. */
+const BATCH = 5000;
+
+export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> {
+  const { db } = data;
+  await purgeDeleted(data, bucket);
+  // Someone taken out can't go on with what they were sending.
+  await db.execute(sql`update uploads u set expires_at = now() - interval '1 second' where expires_at > now()
+    and not exists (select 1 from workspace_members m where m.workspace_id = u.workspace_id and m.user_id = u.user_id) and not exists (select 1 from project_guests g where g.project_id = u.project_id and g.user_id = u.user_id)`);
+  const over = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where expires_at < now() order by expires_at limit 200`));
+  for (const { id, key, multipart_id } of over) await dropUpload(db, bucket, { id, key, multipartId: multipart_id });
+
+  await batches(() => db.execute(sql`delete from project_objects where leased_until < now() and ctid = any(array(select ctid from project_objects where leased_until < now() limit ${BATCH})) returning 1`));
+  // A guest reads nothing their project's workspace doesn't keep.
+  await batches(() => db.execute(sql`with gone as (
+      delete from workspace_objects w where (leased_until < now() or dropped_at < now() - ${held})
+        and ctid = any(array(select ctid from workspace_objects where leased_until < now() or dropped_at < now() - ${held} limit ${BATCH})) returning workspace_id, sha
+    ), read as (delete from project_objects po using gone, projects p where p.id = po.project_id and p.workspace_id = gone.workspace_id and po.sha = gone.sha)
+    select 1 from gone`));
+  await db.execute(sql`delete from project_media where leased_until < now()`);
+  await db.execute(sql`delete from workspace_media where leased_until < now() or removed_at < now() - ${held}`);
+  await sweepBlobs(data, bucket);
+}
+
+async function batches(once: () => Promise<unknown>): Promise<void> {
+  while (rowsOf(await once()).length === BATCH) { /* again */ }
+}
+
+const nobodys = sql`last_seen_at < now() - interval '24 hours' and not exists (select 1 from workspace_media w where w.sha256 = media_blobs.sha256)`;
+/** Media bytes nobody holds. A file stops being `ready` first, so that nobody is given it while its bytes go; the row is
+    locked while they do, so a new upload of the same file waits and then stores its own. */
+async function sweepBlobs(data: Data, bucket: R2Bucket): Promise<void> {
+  const going = rowsOf<{ sha256: string }>(await data.db.execute(sql`update media_blobs set ready = false where ${nobodys} and sha256 in (select sha256 from media_blobs where ${nobodys} limit 500) returning sha256`));
+  for (const { sha256 } of going) {
+    await data.tx(async (tx) => {
+      const [blob] = rowsOf<{ key: string }>(await tx.execute(sql`select key from media_blobs where sha256 = ${sha256} and not ready and ${nobodys} for update`));
+      if (!blob) return;
+      await bucket.delete(blob.key);
+      await tx.execute(sql`delete from media_blobs where sha256 = ${sha256}`);
+    });
+  }
+}
+
+/** Projects and workspaces deleted 30 days ago. A workspace's own row stays, for its billing records. Suspended ones stay
+    whole, for whoever looks into them. */
+async function purgeDeleted(data: Data, bucket: R2Bucket): Promise<void> {
+  const { db } = data;
+  const gone = rowsOf<{ id: string; workspace_id: string }>(await db.execute(sql`select p.id, p.workspace_id from projects p join workspaces w on w.id = p.workspace_id
+    where (p.deleted_at < now() - ${held} or w.deleted_at < now() - ${held}) and p.suspended_at is null and w.suspended_at is null limit 50`));
+  for (const { id, workspace_id } of gone) {
+    const open = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where project_id = ${id}::uuid`));
+    for (const upload of open) await dropUpload(db, bucket, { id: upload.id, key: upload.key, multipartId: upload.multipart_id });
+    await data.tx(async (tx) => {
+      await tx.execute(sql`select 1 from workspaces where id = ${workspace_id}::uuid for update`);
+      await tx.execute(sql`delete from projects where id = ${id}::uuid and not exists (select 1 from uploads where project_id = ${id}::uuid)`);
+      // They were held as part of the project, for as long as it was.
+      await dropUnreached(tx, workspace_id, sql`now() - ${held} - interval '1 minute'`);
+    });
+  }
+  const empty = sql`(select id from workspaces w where w.deleted_at < now() - ${held} and w.suspended_at is null and not exists (select 1 from projects p where p.workspace_id = w.id))`;
+  for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'guest_content', 'workspace_members', 'workspace_invites', 'workspace_activity']) await db.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${empty}`);
+  await db.execute(sql`update workspace_objects set dropped_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and dropped_at is null`);
+  await db.execute(sql`update workspace_media set removed_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and removed_at is null`);
+}
+
+/** Drops what no history of the workspace reaches any more: it can't be read from now on, and goes after 30 days. What was
+    sent and not pushed yet has its lease to run out. Under the workspace's lock (`lockWorkspace`). */
+export async function dropUnreached(tx: Db, workspaceId: string, at = sql`now()`): Promise<void> {
+  const commits = rowsOf<{ sha: string; tree: string }>(await tx.execute(sql`select c.sha, l.tree from (
+      select c.sha from project_commits c join projects p on p.id = c.project_id where p.workspace_id = ${workspaceId}::uuid and c.retired_at is null
+      union select sha from extension_commits where workspace_id = ${workspaceId}::uuid and retired_at is null
+    ) c join object_links l on l.sha = c.sha`));
+  const versions = rowsOf<{ tree: string }>(await tx.execute(sql`select distinct v.tree from project_versions v join projects p on p.id = v.project_id where p.workspace_id = ${workspaceId}::uuid`));
+  const kept = [...commits.map(({ sha }) => sha), ...everything(await closureOf(tx, null, [...commits, ...versions].map(({ tree }) => tree)))];
+  await tx.execute(sql`update workspace_objects set dropped_at = ${at} where workspace_id = ${workspaceId}::uuid and dropped_at is null and leased_until is null and sha not in ${list(kept)}`);
+  await tx.execute(sql`delete from project_objects po using projects p, workspace_objects w where p.id = po.project_id and p.workspace_id = ${workspaceId}::uuid and w.workspace_id = p.workspace_id and w.sha = po.sha and w.dropped_at is not null`);
+  await tx.execute(sql`update workspace_media w set removed_at = ${at} where workspace_id = ${workspaceId}::uuid and removed_at is null and leased_until is null
+    and not exists (select 1 from project_media m join projects p on p.id = m.project_id where p.workspace_id = w.workspace_id and m.sha256 = w.sha256 and m.state = 'stored')`);
+}

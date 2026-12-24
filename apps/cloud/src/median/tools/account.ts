@@ -24,7 +24,7 @@ export function accountTools(data: Data, env: CloudflareBindings) {
           const providers = await data.db.select({ provider: accounts.providerId }).from(accounts).where(eq(accounts.userId, found.id));
           const [devices] = await data.db.select({ n: count() }).from(session).where(and(eq(session.userId, found.id), gt(session.expiresAt, new Date())));
           const [blocked] = await data.db.select({ at: aeroBlocks.createdAt }).from(aeroBlocks).where(eq(aeroBlocks.userId, found.id)).limit(1);
-          const state = await billingState(data.db, found.id, creditUnit(env));
+          const state = await billingState(data.db, found.workspaceId, creditUnit(env));
           return {
             known: true,
             email: found.email,
@@ -39,8 +39,8 @@ export function accountTools(data: Data, env: CloudflareBindings) {
             credits: state.credits,
             extraUsage: {
               ...state.extra,
-              pausedFor: (await extraPauses(data.db, found.id)).map(p => ({ payment: p.payment, event: p.event, reason: p.reason, at: p.at.toISOString() })),
-              adjustments: (await extraAdjustments(data.db, found.id)).map(a => ({ payment: a.cause, credits: a.credits, at: a.at.toISOString() })),
+              pausedFor: (await extraPauses(data.db, found.workspaceId)).map(p => ({ payment: p.payment, event: p.event, reason: p.reason, at: p.at.toISOString() })),
+              adjustments: (await extraAdjustments(data.db, found.workspaceId)).map(a => ({ payment: a.cause, credits: a.credits, at: a.at.toISOString() })),
             },
             aeroPausedForReview: Boolean(blocked),
             plansForSale: state.plans,
