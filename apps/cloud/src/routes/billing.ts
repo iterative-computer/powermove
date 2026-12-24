@@ -11,13 +11,13 @@ import { V2Error } from '../v2-error';
 import { ownWorkspace } from '../access';
 
 /** Reading the balance makes any repayment a settlement couldn't (plan credits free while extra usage paid for
-    them), under the account's lock. Best effort: the read never fails for it. */
-async function repayOnRead(data: Env['Variables']['data'], userId: string, unit: number | null) {
+    them), under the workspace's lock. Best effort: the read never fails for it. */
+async function repayOnRead(data: Env['Variables']['data'], workspaceId: string, unit: number | null) {
   if (unit === null) return;
   await data.tx(async (tx) => {
-    await lockBalance(tx, userId);
-    const current = await spendingPeriod(tx, userId);
-    if (current) await repayExtra(tx, userId, current.period, unit);
+    await lockBalance(tx, workspaceId);
+    const current = await spendingPeriod(tx, workspaceId);
+    if (current) await repayExtra(tx, workspaceId, current.period, unit);
   }).catch(error => console.error('billing: repay on read', (error as Error)?.name));
 }
 
@@ -36,10 +36,10 @@ async function limited(c: Context<Env>, userId: string) {
 
 export const billing = new Hono<Env>()
   .get('/', async (c) => {
-    const userId = signedIn(c);
+    const { workspaceId } = await payer(c, signedIn(c));
     c.header('Cache-Control', 'no-store');
-    await repayOnRead(c.var.data, userId, creditUnit(c.env));
-    return c.json({ ...await billingState(c.var.data.db, userId, creditUnit(c.env)), extraUsagePack: packForSale(c.env) });
+    await repayOnRead(c.var.data, workspaceId, creditUnit(c.env));
+    return c.json({ ...await billingState(c.var.data.db, workspaceId, creditUnit(c.env)), extraUsagePack: packForSale(c.env) });
   })
   .post('/checkout', async (c) => {
     const userId = signedIn(c);

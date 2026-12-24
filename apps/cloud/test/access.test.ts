@@ -63,15 +63,15 @@ test('deleted is gone for everyone; suspended is named only to those who had acc
   expect(await answer(memberOf(db, as('owner'), workspace.id))).toEqual([404, 'not_found']);
 }));
 
-test("a workspace's plan is its owner's while it is paid", () => withData(async (data) => {
+test("a workspace's plan is the one it pays for, never its people's own", () => withData(async (data) => {
   const { workspace } = await team(data), { db } = data;
   const day = 86400000, now = Date.now();
-  const row = (userId: string, plan: string, status: string) => ({ id: `${userId}-${plan}`, userId, stripeCustomerId: `cus_${userId}`, stripePriceId: 'price', plan, status, currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
-  await db.insert(subscriptions).values(row('member', 'aero', 'active'));
+  const row = (userId: string, plan: string, status: string, workspaceId?: string) => ({ id: `${userId}-${plan}-${workspaceId}`, userId, workspaceId, stripeCustomerId: `cus_${userId}`, stripePriceId: 'price', plan, status, currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
+  await db.insert(subscriptions).values([row('member', 'aero', 'active'), row('owner', 'aerolite', 'active')]);
   expect(await workspacePlan(db, workspace.id)).toBeNull();
-  await db.insert(subscriptions).values(row('owner', 'aero', 'active'));
+  await db.insert(subscriptions).values(row('owner', 'aero', 'active', workspace.id));
   expect(await workspacePlan(db, workspace.id)).toBe('aero');
-  await db.update(subscriptions).set({ status: 'past_due' }).where(eq(subscriptions.userId, 'owner'));
+  await db.update(subscriptions).set({ status: 'past_due' }).where(eq(subscriptions.workspaceId, workspace.id));
   expect(await workspacePlan(db, workspace.id)).toBeNull();
   expect([null, 'aerolite', 'aero'].map((plan) => [canShare(plan as 'aero'), canTeam(plan as 'aero')])).toEqual([[false, false], [true, false], [true, true]]);
 }));

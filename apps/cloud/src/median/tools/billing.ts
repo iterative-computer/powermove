@@ -13,10 +13,10 @@ import { UNKNOWN, accountOf, audit, callKey } from '../visitor';
 
 const LIVE = ['active', 'trialing', 'past_due', 'unpaid', 'paused'];
 
-/** The account's live subscription (the one that decides its plan). */
-async function liveSubscription(data: Data, userId: string) {
+/** The workspace's live subscription (the one that decides its plan). */
+async function liveSubscription(data: Data, workspaceId: string) {
   const [sub] = await data.db.select().from(subscriptions)
-    .where(and(eq(subscriptions.userId, userId), inArray(subscriptions.status, LIVE)))
+    .where(and(eq(subscriptions.workspaceId, workspaceId), inArray(subscriptions.status, LIVE)))
     .orderBy(desc(subscriptions.currentPeriodStart)).limit(1);
   return sub ?? null;
 }
@@ -95,7 +95,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
         async execute(_input, context) {
           const account = await accountOf(data.db, context);
           if (!account) return UNKNOWN;
-          const sub = await liveSubscription(data, account.id);
+          const sub = await liveSubscription(data, account.workspaceId);
           if (!sub) return { known: true, ok: false, reason: 'no_subscription' };
           const stripe = stripeClient(env);
           const current = await stripe.subscriptions.retrieve(sub.id);
@@ -111,7 +111,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
         async execute({ reason }, context) {
           const account = await accountOf(data.db, context);
           if (!account) return UNKNOWN;
-          const sub = await liveSubscription(data, account.id);
+          const sub = await liveSubscription(data, account.workspaceId);
           if (!sub) return { known: true, ok: false, reason: 'no_subscription' };
           const stripe = stripeClient(env);
           const current = await stripe.subscriptions.retrieve(sub.id);
@@ -135,7 +135,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
           // Only this customer's own invoice, and only one of a subscription the Worker recorded for this account.
           if (!invoice || idOf(invoice.customer) !== customer) return { known: true, ok: false, reason: 'not_found' };
           const subscriptionId = invoiceSubscriptionId(invoice);
-          const [owned] = subscriptionId ? await data.db.select({ id: subscriptions.id }).from(subscriptions).where(and(eq(subscriptions.id, subscriptionId), eq(subscriptions.userId, account.id))).limit(1) : [];
+          const [owned] = subscriptionId ? await data.db.select({ id: subscriptions.id }).from(subscriptions).where(and(eq(subscriptions.id, subscriptionId), eq(subscriptions.workspaceId, account.workspaceId))).limit(1) : [];
           if (!owned) return { known: true, ok: false, reason: 'not_found' };
           const [reversed] = await data.db.select({ reason: billingReversals.reason }).from(billingReversals).where(eq(billingReversals.invoiceId, invoiceId)).limit(1);
           if (reversed) return { known: true, ok: false, reason: 'already_reversed', how: reversed.reason };

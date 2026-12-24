@@ -1,22 +1,19 @@
 /* The plan a workspace is on, and what it lets the workspace do. Everything that depends on a plan asks here. */
-import { and, asc, eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { Db } from '../db/client';
-import { billingReversals, workspaceMembers } from '../db/schema';
+import { billingReversals } from '../db/schema';
 import { currentSubscription, periodPaid, publicStatus } from './ledger';
 import { isPlanId, planById, type PlanId } from './plans';
 
 /** A workspace's paid plan, or null: none, one that lapsed or ended, or one whose payment for this period was refunded
     or disputed (which stops it as it stops the period's credits). It decides only what may be added; what is there
-    stays readable. Subscriptions are still an account's, so it is the plan of its first owner. */
+    stays readable. */
 export async function workspacePlan(db: Db, workspaceId: string): Promise<PlanId | null> {
-  const [owner] = await db.select({ userId: workspaceMembers.userId }).from(workspaceMembers)
-    .where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.role, 'owner')))
-    .orderBy(asc(workspaceMembers.createdAt), asc(workspaceMembers.userId)).limit(1);
-  const sub = owner && await currentSubscription(db, owner.userId);
+  const sub = await currentSubscription(db, workspaceId);
   if (!sub || publicStatus(sub.status) !== 'active' || !isPlanId(sub.plan)) return null;
   const [reversed] = await db.select({ id: billingReversals.invoiceId }).from(billingReversals)
-    .where(and(eq(billingReversals.userId, owner.userId), eq(billingReversals.periodStart, sub.currentPeriodStart))).limit(1);
-  if (reversed && !await periodPaid(db, owner.userId, { start: sub.currentPeriodStart, end: sub.currentPeriodEnd })) return null;
+    .where(and(eq(billingReversals.workspaceId, workspaceId), eq(billingReversals.periodStart, sub.currentPeriodStart))).limit(1);
+  if (reversed && !await periodPaid(db, workspaceId, { start: sub.currentPeriodStart, end: sub.currentPeriodEnd })) return null;
   return sub.plan;
 }
 
