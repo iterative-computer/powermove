@@ -13,8 +13,7 @@
 //! signature (`AnthropicProbe`) before it is run. An empty key turns all of
 //! this off.
 use crate::{
-    error,
-    runtime::{self, Arch, NativeProbe, Pin, Probe, Runtime},
+    runtime::{self, Arch, NativeProbe, Pin, Probe, Runtime, unfit},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -72,6 +71,36 @@ fn number(version: &str) -> Option<[u64; 3]> {
     let number = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(number)
 }
+/// What an app may ask about approvals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Updates {
+    /// Nothing: a development, lane or profile launch.
+    #[default]
+    Never,
+    /// Download Updates Automatically is off. Nothing newer comes, but an
+    /// approved version already in use can still be taken back.
+    Withdrawals,
+    On,
+}
+/// `Updates`, shared with the app's setting.
+#[derive(Debug, Default)]
+pub struct Switch(std::sync::atomic::AtomicU8);
+impl Switch {
+    pub fn new(updates: Updates) -> Self {
+        Self((updates as u8).into())
+    }
+    pub fn set(&self, updates: Updates) {
+        self.0.store(updates as u8, std::sync::atomic::Ordering::Release);
+    }
+    pub fn get(&self) -> Updates {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            2 => Updates::On,
+            1 => Updates::Withdrawals,
+            _ => Updates::Never,
+        }
+    }
+}
 /// Where approvals are kept and whose are believed.
 #[derive(Clone, Debug)]
 pub struct Approvals {
@@ -112,10 +141,23 @@ impl Approvals {
         self.key.as_ref()?;
         self.read(&fs::read(self.root.join(FILE)).ok()?).ok()
     }
+    /// The approved version in use: newer than the build's own pin.
+    fn raised(&self) -> Option<Release> {
+        let own = runtime::bundled_pin(Runtime::Claude, runtime::current_arch()).version;
+        self.current()?.claude.filter(|r| number(&r.version) > number(&own))
+    }
+    /// Whether an app that may ask this much has anything to ask.
+    pub fn asks(&self, updates: Updates) -> bool {
+        match updates {
+            Updates::Never => false,
+            Updates::Withdrawals => self.raised().is_some(),
+            Updates::On => true,
+        }
+    }
     /// Asks for the newest approval, at most about once a day. A request that
     /// never got an answer is asked again next time.
-    pub fn check(&self, fetch: impl FnOnce() -> io::Result<Vec<u8>>) {
-        if self.key.is_none() || within(&self.root.join(CHECKED), EVERY) {
+    pub fn check(&self, updates: Updates, fetch: impl FnOnce() -> io::Result<Vec<u8>>) {
+        if self.key.is_none() || !self.asks(updates) || within(&self.root.join(CHECKED), EVERY) {
             return;
         }
         let fetched = fetch();
@@ -125,7 +167,13 @@ impl Approvals {
         let _ = runtime::atomic_write(&self.root.join(CHECKED), b"");
         let Ok(bytes) = fetched else { return };
         let Ok(new) = self.read(&bytes) else { return };
-        if self.current().is_none_or(|old| new.sequence > old.sequence) {
+        // With updates off only a step back is taken, never a step up.
+        let back = || match (&new.claude, self.raised()) {
+            (Some(new), Some(old)) => number(&new.version) < number(&old.version),
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if self.current().is_none_or(|old| new.sequence > old.sequence) && (updates == Updates::On || back()) {
             let _ = runtime::atomic_write(&self.root.join(FILE), &bytes);
         }
     }
@@ -155,8 +203,9 @@ impl Approvals {
             ..bundled
         }
     }
-    /// An approved version that wouldn't install here (its checksum, its
-    /// signature, its own `--version`): not downloaded again for a while.
+    /// An approved version that is wrong in itself (`runtime::unfit`: its
+    /// checksum, its signature, its own `--version`): not downloaded again
+    /// for a while. A full disk or no network says nothing about it.
     pub fn refuse(&self, version: &str) {
         let _ = runtime::atomic_write(&self.root.join(REFUSED), version.as_bytes());
     }
@@ -196,7 +245,7 @@ impl Probe for AnthropicProbe {
             .stderr(std::process::Stdio::null())
             .status()?;
         if !signed.success() {
-            return Err(error("Claude Code isn't signed by Anthropic"));
+            return Err(unfit("Claude Code isn't signed by Anthropic"));
         }
         NativeProbe.version(binary)
     }
@@ -229,7 +278,7 @@ pub(crate) mod tests {
         }
         fn take(&self, file: Vec<u8>) -> String {
             let _ = fs::remove_file(self.0.join(CHECKED));
-            self.1.check(|| Ok(file));
+            self.1.check(Updates::On, || Ok(file));
             self.version()
         }
         fn version(&self) -> String {
@@ -285,7 +334,7 @@ pub(crate) mod tests {
         // Without a key nothing is asked or believed.
         let off = Approvals { key: None, ..root.1.clone() };
         let _ = fs::remove_file(root.0.join(CHECKED));
-        off.check(|| panic!("asked"));
+        off.check(Updates::On, || panic!("asked"));
         fs::write(root.0.join(FILE), good).unwrap();
         assert_eq!(off.pin(Arch::Arm64).version, OWN);
     }
@@ -293,10 +342,30 @@ pub(crate) mod tests {
     fn it_asks_once_a_day_and_again_after_no_answer() {
         let root = Root::new();
         let refused = || Err(io::Error::from(io::ErrorKind::NotConnected));
-        root.1.check(refused);
-        root.1.check(|| Ok(approve(1, "999.0.0")));
+        root.1.check(Updates::On, refused);
+        root.1.check(Updates::On, || Ok(approve(1, "999.0.0")));
         assert_eq!(root.version(), "999.0.0");
-        root.1.check(|| panic!("asked twice in a day"));
+        root.1.check(Updates::On, || panic!("asked twice in a day"));
+    }
+    #[test]
+    fn with_updates_off_a_version_in_use_can_only_be_taken_back() {
+        let root = Root::new();
+        let off = |file: Vec<u8>| {
+            let _ = fs::remove_file(root.0.join(CHECKED));
+            root.1.check(Updates::Withdrawals, || Ok(file));
+            root.version()
+        };
+        // On the build's own version there is nothing to take back, or to ask.
+        root.1.check(Updates::Withdrawals, || panic!("asked"));
+        assert_eq!(root.take(approve(1, "999.0.1")), "999.0.1");
+        let _ = fs::remove_file(root.0.join(CHECKED));
+        root.1.check(Updates::Never, || panic!("asked"));
+        assert_eq!(off(approve(2, "999.0.2")), "999.0.1", "nothing newer comes");
+        assert_eq!(off(approve(1, "999.0.0")), "999.0.1", "nor an earlier approval");
+        assert_eq!(off(approve(3, "999.0.0")), "999.0.0", "an older version does");
+        assert_eq!(off(signed(&json!({"sequence":4,"claude":null})).1), OWN, "and a withdrawal");
+        // Turned on again, the next approval comes.
+        assert_eq!(root.take(approve(5, "999.0.3")), "999.0.3");
     }
     #[test]
     fn a_version_that_didnt_install_is_set_aside_for_the_one_here() {

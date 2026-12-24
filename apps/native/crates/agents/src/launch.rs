@@ -248,10 +248,10 @@ pub struct Environment {
     /// and Aero can use the person's MCP servers.
     /// Off by default.
     pub user_mcp: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Whether this app may ask which Claude Code is approved now (`approved`):
-    /// a shipping build with Download Updates Automatically on. Off, it keeps
-    /// the approval it has. Off by default.
-    pub runtime_updates: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What this app may ask about the Claude Code approved now (`approved`):
+    /// everything in a shipping build, only withdrawals there with Download
+    /// Updates Automatically off, and nothing elsewhere (the default).
+    pub runtime_updates: std::sync::Arc<crate::approved::Switch>,
 }
 impl Environment {
     pub(crate) fn user_servers(&self, provider: Provider, access: Access) -> crate::user_mcp::Loaded {

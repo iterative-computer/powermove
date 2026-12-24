@@ -25,6 +25,9 @@ once it has been tested and approved here.
 A failed test approves nothing. Everyone stays on the version they have, and GitHub
 emails whoever last changed the schedule.
 
+Only the Apple silicon program is run, because Powermove ships only for Apple silicon.
+The Intel one gets the checksum and signature checks alone.
+
 The tests have no Claude account. They don't cover a finished sign-in or a real
 model's answers.
 
@@ -38,8 +41,10 @@ while the old one keeps working, then the model menu is read again.
   last one.
 - An approval never goes below the version the build shipped with.
 - The download must match the approved SHA-512 and carry Anthropic's signature.
-- A version that won't install is left alone for a week.
-- Settings › General › Download Updates Automatically turns the check off.
+- A version that is itself wrong (its checksum, signature or reported version) is
+  left alone for a week. After a local failure, such as a full disk, it is tried again.
+- With Settings › General › Download Updates Automatically off, nothing newer comes.
+  An app already on an approved version still checks whether it was taken back.
   Development, lane and profile launches never check.
 
 ## Taking a version back

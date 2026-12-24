@@ -43,14 +43,12 @@ use pm_services::{
     storage::ServiceStorage,
     surface_backing::maintenance::{Release, ReleaseClaim, ReleaseHost, WhatsNew},
 };
+use pm_agents::approved::{Switch, Updates};
 use serde::Deserialize;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -188,26 +186,36 @@ pub(crate) fn auto_download(state: &StateSnapshot) -> bool {
 
 /// Whether this app may ask which Claude Code is approved now
 /// (`pm_agents::approved`): the switch, for every agent environment.
-struct RuntimeUpdates(Arc<AtomicBool>);
+struct RuntimeUpdates(Arc<Switch>);
 impl Default for RuntimeUpdates {
     fn default() -> Self {
-        Self(Arc::new(AtomicBool::new(runtime_updates_allowed())))
+        Self(Arc::new(runtime_updates_switch(true)))
     }
 }
 impl Global for RuntimeUpdates {}
-pub(crate) fn runtime_updates(cx: &mut App) -> Arc<AtomicBool> {
+pub(crate) fn runtime_updates(cx: &mut App) -> Arc<Switch> {
     cx.default_global::<RuntimeUpdates>().0.clone()
 }
-/// A person's own app only, as for Sparkle's public feed.
-pub(crate) fn runtime_updates_allowed() -> bool {
-    shipping_id(&crate::platform::bundle_id().unwrap_or_default()) && !development_launch()
+/// What the app may ask with Download Updates Automatically `on` or off. A
+/// person's own app only, as for Sparkle's public feed. Off, a version in use
+/// can still be withdrawn.
+fn runtime_updates_for(on: bool) -> Updates {
+    let own = shipping_id(&crate::platform::bundle_id().unwrap_or_default()) && !development_launch();
+    match (own, on) {
+        (false, _) => Updates::Never,
+        (true, false) => Updates::Withdrawals,
+        (true, true) => Updates::On,
+    }
+}
+pub(crate) fn runtime_updates_switch(on: bool) -> Switch {
+    Switch::new(runtime_updates_for(on))
 }
 
 /// Applies the profile's Download Updates Automatically if it changed.
 /// Called at launch and on every state change.
 pub(crate) fn follow(state: &StateSnapshot, cx: &mut App) {
     let on = auto_download(state);
-    runtime_updates(cx).store(on && runtime_updates_allowed(), Ordering::Release);
+    runtime_updates(cx).set(runtime_updates_for(on));
     if cx.try_global::<AutoDownload>().is_some_and(|a| a.0 == on) {
         return;
     }

@@ -123,6 +123,22 @@ pub enum Phase {
 pub fn cancelled() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "The download was cancelled.")
 }
+/// What is wrong is the release itself (its checksum, its archive, its
+/// signature, its own `--version`), not this Mac or the network.
+#[derive(Debug)]
+struct Unfit(String);
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unfit {}
+pub(crate) fn unfit(message: impl Into<String>) -> io::Error {
+    io::Error::other(Unfit(message.into()))
+}
+pub(crate) fn is_unfit(why: &io::Error) -> bool {
+    why.get_ref().is_some_and(|inner| inner.is::<Unfit>())
+}
 pub trait Probe {
     fn version(&mut self, binary: &Path) -> io::Result<String>;
 }
@@ -256,7 +272,7 @@ pub fn install_with(
         || meta["version"] != pin.package_version()
         || meta["dist"]["integrity"] != pin.integrity
     {
-        return Err(error("Registry release does not match reviewed pin"));
+        return Err(unfit("Registry release does not match reviewed pin"));
     }
     real_dir(root)?;
     let root = fs::canonicalize(root)?;
@@ -322,13 +338,17 @@ pub fn install_with(
     if n > limit || digest_file(&archive)? != pin.integrity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "The downloaded runtime didn’t match its published checksum.",
+            Unfit("The downloaded runtime didn’t match its published checksum.".into()),
         ));
     }
     if !progress(Phase::Installing) {
         return Err(cancelled());
     }
-    extract(&archive, &target, pin)?;
+    // Its bytes are the approved ones by now: only the disk isn't its fault.
+    extract(&archive, &target, pin).map_err(|why| match why.raw_os_error() {
+        Some(_) => why,
+        None => unfit(why.to_string()),
+    })?;
     // Drop the verified tarball once extracted so we never keep ~100 MB archives on disk.
     fs::remove_file(&archive)?;
     let binary = target.join("bin").join(pin.provider.name());
@@ -339,7 +359,7 @@ pub fn install_with(
     }
     let observed = probe.version(&binary)?;
     if !observed.split_whitespace().any(|v| v == pin.version) {
-        return Err(error("Installed runtime reports a different version"));
+        return Err(unfit("Installed runtime reports a different version"));
     }
     let installed = Installed {
         version: pin.version.clone(),
@@ -867,7 +887,7 @@ impl Probe for NativeProbe {
                     .recv_timeout(std::time::Duration::from_secs(1))
                     .map_err(|_| error("Runtime version pipe did not close"))??;
                 if !status.success() || bytes.len() > 4096 {
-                    return Err(error("Runtime version probe failed"));
+                    return Err(unfit("Runtime version probe failed"));
                 }
                 return String::from_utf8(bytes)
                     .map_err(|_| error("Runtime version was not UTF-8"));
