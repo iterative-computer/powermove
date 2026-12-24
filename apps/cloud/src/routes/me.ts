@@ -4,7 +4,7 @@ import { ApiError, Me, type MeDto } from '@powermove/registry/wire';
 import { and, eq, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { user } from '../db/auth-schema';
-import { extensions, installs, publishers, userSettings } from '../db/schema';
+import { extensions, installs, publishers, userSettings, workspaces } from '../db/schema';
 import { apiOf, listingQuery, onlyNewer } from './store';
 import { isReserved } from '../handles';
 import { lineagesFor, toListing } from '../dto';
@@ -115,6 +115,8 @@ export const me = new Hono<Env>()
     // Aerolite ends with the account: a Stripe failure refuses the delete (503 billing_unavailable).
     await cancelSubscriptionsNow(c.var.data, c.env, s.userId);
     await c.var.data.tx(async (tx) => {
+      // The account's own workspace goes with it.
+      await tx.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.personalOf, s.userId));
       await tx.update(publishers).set({ userId: null, tombstonedAt: new Date() }).where(
         eq(publishers.userId, s.userId),
       );

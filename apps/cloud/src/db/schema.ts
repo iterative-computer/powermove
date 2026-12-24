@@ -63,3 +63,11 @@ export const checkoutSessions = pgTable('checkout_sessions', { userId: text('use
 /* Accounts Aero stops admitting until someone reviews them (a settled provider cost passed its hold). */
 export const aeroBlocks = pgTable('aero_blocks', { userId: text('user_id').primaryKey().references(() => user.id, { onDelete: 'cascade' }), reason: text('reason').notNull(), key: text('key'), createdAt: time('created_at').notNull().defaultNow() });
 export const stripeEvents = pgTable('stripe_events', { id: text('id').primaryKey(), type: text('type').notNull(), processedAt: time('processed_at').notNull().defaultNow() });
+
+/* Everything in the cloud belongs to a workspace. `personal_of` is the account whose own workspace it is: one per
+   account, one member, made by the database when the account is (the `user_personal_workspace` trigger, so no path that
+   makes an account can miss it) and named after them. Any other workspace is a team. `deleted_at` starts the 30 days
+   its data is held for. */
+export const workspaceRole = pgEnum('workspace_role', ['owner', 'member']);
+export const workspaces = pgTable('workspaces', { id: uuid('id').primaryKey().defaultRandom(), name: text('name').notNull(), personalOf: text('personal_of').unique().references(() => user.id, { onDelete: 'set null' }), createdAt: time('created_at').notNull().defaultNow(), deletedAt: time('deleted_at') });
+export const workspaceMembers = pgTable('workspace_members', { workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }), userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }), role: workspaceRole('role').notNull().default('member'), createdAt: time('created_at').notNull().defaultNow() }, t => [primaryKey({ columns: [t.workspaceId,t.userId] }), index('workspace_members_user_idx').on(t.userId)]);

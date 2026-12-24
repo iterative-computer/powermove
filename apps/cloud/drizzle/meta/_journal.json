@@ -85,6 +85,13 @@
       "when": 1796087514462,
       "tag": "0011_extra_usage",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1798112686086,
+      "tag": "0012_workspaces",
+      "breakpoints": true
     }
   ]
 }
