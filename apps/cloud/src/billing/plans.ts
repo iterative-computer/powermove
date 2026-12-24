@@ -6,7 +6,6 @@ export interface Plan { id: PlanId; name: string; priceCents: number; credits: n
 /** What a plan lets a workspace do in the cloud: share its projects with guests, have members (a team), sync its
     Library between Macs, and hold this many bytes. Joining someone's project as a guest needs no plan. */
 export interface Includes { guests: boolean; teams: boolean; librarySync: boolean; storageBytes: number }
-export const NOTHING: Includes = { guests: false, teams: false, librarySync: false, storageBytes: 0 };
 const GB = 1e9;
 export const PLANS: readonly Plan[] = [
   { id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000, lookupKey: 'powermove_aerolite_monthly', envPrice: 'STRIPE_PRICE_AEROLITE', forSale: true, includes: { guests: true, teams: false, librarySync: true, storageBytes: 10 * GB } },
