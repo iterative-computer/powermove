@@ -54,15 +54,17 @@ impl Shared<'_> {
         };
         let refs = self.refs(&link)?;
         let mut behind = Behind::default();
+        let mut lacking = false;
         if let Some(project) = &refs.project
             && !self.has(project.commit.0)?
         {
+            lacking = true;
             let last = self.history.cloud_head()?;
             (behind.changes, behind.by) = self.behind(&link, last)?;
         }
         let history = self.extensions();
         let lock = self.lock_of(self.history.head()?)?;
-        let mut ahead = self.history.unsent_versions()?.len();
+        let (mut ahead, unsent) = self.history.unsent_made()?;
         for line in &refs.extensions {
             if lock.entries.get(&line.id).is_some_and(|entry| entry.hold.is_some()) {
                 continue;
@@ -89,6 +91,11 @@ impl Shared<'_> {
             {
                 ahead += 1;
             }
+        }
+        // What only joins versions still has to go.
+        ahead = ahead.max(usize::from(unsent));
+        if behind.extensions.is_empty() && behind.changes == 0 && lacking {
+            behind.changes = 1;
         }
         Ok(Some(State {
             role: refs.role,
@@ -118,7 +125,7 @@ impl Shared<'_> {
         }
         Ok(out)
     }
-    /// How many versions the cloud has after `last`, and by whom.
+    /// How many changes the cloud has after `last`, and by whom.
     pub(super) fn behind(
         &self,
         link: &Link,
@@ -133,7 +140,7 @@ impl Shared<'_> {
                 if last == Some(version.commit.0) || self.has(version.commit.0)? {
                     return Ok((count, by));
                 }
-                count += 1;
+                count += usize::from(version.made);
                 if let Some(who) = version.by.user
                     && !by.contains(&who.name)
                 {

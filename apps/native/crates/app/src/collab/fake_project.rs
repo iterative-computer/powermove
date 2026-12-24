@@ -235,7 +235,7 @@ impl Made {
         }
         *self.done.lock().unwrap() = true;
         if matches!(ask, Ask::Push { .. }) {
-            return Ok(Done::Pushed(Sent { versions: 2, ..Default::default() }));
+            return Ok(Done::Pushed(Sent { versions: 2, changes: 2, ..Default::default() }));
         }
         let mut arrived = Arrived { label: "Pulled 3 changes from Ana Reyes".into(), ..Default::default() };
         if self.state == "missing" {

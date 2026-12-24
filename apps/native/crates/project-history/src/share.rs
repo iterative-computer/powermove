@@ -12,6 +12,8 @@ const NOT_OURS: &str = "notOurs";
 pub struct Unsent {
     pub version: Version,
     pub parents: Vec<ObjectId>,
+    /// Somebody changed something in it.
+    pub made: bool,
     /// What it changed: the files as it has them.
     pub files: Files,
 }
@@ -38,6 +40,21 @@ pub(crate) fn with_squashed(repo: &Repo, log: Vec<Version>, limit: usize) -> Res
     Ok(out)
 }
 
+/// Whether somebody changed something in version `id`: a pull's own version,
+/// and one that only notes which extensions and fonts are used, are no change.
+fn made(repo: &Repo, id: ObjectId) -> Result<bool> {
+    let files = |id| -> Result<HashMap<String, ObjectId>> {
+        let mut files: HashMap<_, _> = repo.entries(id)?.into_iter().collect();
+        files.retain(|name, _| !LOCKS.contains(&name.as_str()));
+        Ok(files)
+    };
+    Ok(match repo.parents(id)?[..] {
+        [] => true,
+        [parent] => files(id)? != files(parent)?,
+        _ => false,
+    })
+}
+
 impl ProjectHistory {
     /// The versions the cloud doesn't have, each after those it follows.
     pub fn unsent_versions(&self) -> Result<Vec<Version>> {
@@ -48,6 +65,19 @@ impl ProjectHistory {
             .into_iter()
             .map(|id| Ok(repo.version(id)?))
             .collect()
+    }
+    /// How many of the versions the cloud doesn't have somebody changed
+    /// something in, and whether there are any.
+    pub fn unsent_made(&self) -> Result<(usize, bool)> {
+        let Some(repo) = self.repo()? else {
+            return Ok((0, false));
+        };
+        let unsent = repo.since_in_order(self.head()?, self.cloud_head()?)?;
+        let mut changes = 0;
+        for id in &unsent {
+            changes += usize::from(made(&repo, *id)?);
+        }
+        Ok((changes, !unsent.is_empty()))
     }
     /// The versions the cloud doesn't have, as [`ProjectHistory::unsent_versions`],
     /// each with its parents and the files none of them has.
@@ -73,11 +103,20 @@ impl ProjectHistory {
             known.retain(|kept, _| *kept == id);
             out.push(Unsent {
                 version: repo.version(id)?,
+                made: made(&repo, id)?,
                 parents,
                 files,
             });
         }
         Ok(out)
+    }
+    /// Whether the cloud's newest version here has asset `id`.
+    pub fn cloud_has_asset(&self, id: &str) -> Result<bool> {
+        let (Some(repo), Some(cloud)) = (self.repo()?, self.cloud_head()?) else {
+            return Ok(false);
+        };
+        let name = pm_model::shared_tree::encode_name(&id.into());
+        Ok(repo.file(cloud, &format!("assets/{name}.json"))?.is_some())
     }
     /// Whether everything the cloud's newest version has is in this Mac's.
     pub fn has_cloud(&self) -> Result<bool> {

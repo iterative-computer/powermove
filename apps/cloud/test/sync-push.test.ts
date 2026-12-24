@@ -28,6 +28,19 @@ async function pull(who: Who, project: string, want: string[], have: string[] = 
 }
 const shas = (...made: Made[]) => [...new Set(made.flatMap((m) => m.objects.map((o) => o.sha)))].sort();
 
+test('a history says which versions somebody changed something in', () => withData(async (data) => {
+  const s = await studio(data);
+  const files = (x: number, extra: Record<string, string> = {}) => ({ 'project.json': '{"kind":"project"}', 'fonts.lock': '{"fonts":{}}', 'comps/a/layers/l.json': `{"kind":"layer","x":${x}}`, ...extra });
+  const one = await commitOf(files(1)), theirs = await commitOf(files(2), [one.commit]);
+  const noted = await commitOf(files(1, { 'fonts.lock': '{"fonts":{"Lilex":{}}}' }), [one.commit]), pulled = await commitOf(files(2, { 'fonts.lock': '{"fonts":{"Lilex":{}}}' }), [noted.commit, theirs.commit]);
+  const renamed = await commitOf({ ...files(2, { 'fonts.lock': '{"fonts":{"Lilex":{}}}' }), 'project.json': '{"kind":"project","name":"New"}' }, [pulled.commit]);
+  expect((await pushed(s.owner, s.film, null, one)).status).toBe(200);
+  expect((await pushed(s.owner, s.film, one.commit, theirs)).status).toBe(200);
+  expect((await pushed(s.member, s.film, theirs.commit, renamed, { also: [...noted.objects, ...pulled.objects] })).status).toBe(200);
+  const made = (await s.owner.ask('GET', `/v2/projects/${s.film}/history`)).body.commits.map((c: any) => [c.commit, c.made]);
+  expect(new Map(made)).toEqual(new Map([[one.commit, true], [theirs.commit, true], [noted.commit, false], [pulled.commit, false], [renamed.commit, true]]));
+}));
+
 test('a project goes up, comes down whole, and goes on from there', () => withData(async (data) => {
   const s = await studio(data), one = await commitOf({ 'project.json': '{"kind":"project"}', 'comps/a/layers/l.json': '{"kind":"layer","x":1}' });
   expect(await refs(s.member, s.film)).toMatchObject({ as: 'member', project: null, extensions: [], held: [], blocked: [] });
@@ -39,7 +52,7 @@ test('a project goes up, comes down whole, and goes on from there', () => withDa
   expect((await pushed(s.guest, s.film, one.commit, two)).body.project).toMatchObject({ commit: two.commit, by: { user: { id: s.guest.id }, as: 'guest' } });
   const news = await pull(s.member, s.film, [two.commit], [one.commit]);
   expect([...news.keys()].sort()).toEqual(shas(two).filter((sha) => !shas(one).includes(sha)));
-  expect((await s.member.ask('GET', `/v2/projects/${s.film}/history`)).body).toMatchObject({ commits: [{ commit: two.commit, by: { as: 'guest' } }, { commit: one.commit, by: { as: 'owner' } }], next: null });
+  expect((await s.member.ask('GET', `/v2/projects/${s.film}/history`)).body).toMatchObject({ commits: [{ commit: two.commit, made: true, by: { as: 'guest' } }, { commit: one.commit, made: true, by: { as: 'owner' } }], next: null });
   // The answer got lost: asked again it is the same, and nothing happens twice.
   expect(code(await s.guest.ask('POST', `/v2/projects/${s.film}/push`, { from: one.commit, to: two.commit }))).toEqual([200, undefined]);
   // Someone who never gave a name is still called something.
