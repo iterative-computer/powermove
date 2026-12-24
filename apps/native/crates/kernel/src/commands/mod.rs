@@ -85,12 +85,12 @@ pub mod pro_transport;
 
 mod channels;
 mod cx;
-mod hierarchy;
+pub(crate) mod hierarchy;
 mod spine;
-mod track;
+pub(crate) mod track;
 // Shared legacy Number coercion for storage recovery sequence metadata.
 pub(crate) use track::js_number;
-mod values;
+pub(crate) mod values;
 
 pub mod captions;
 pub mod comments;

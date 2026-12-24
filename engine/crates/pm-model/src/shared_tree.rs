@@ -850,14 +850,14 @@ impl Versions {
     }
 }
 
-struct Used {
-    originals: HashSet<JsString>,
-    baselines: HashSet<JsString>,
+pub(crate) struct Used {
+    pub originals: HashSet<JsString>,
+    pub baselines: HashSet<JsString>,
 }
 
 /// The originals the assets select now, as the app selects them: by name, or
 /// by still being what the asset was before it named one.
-fn used_versions(versions: &Value, assets: &Map) -> Used {
+pub(crate) fn used_versions(versions: &Value, assets: &Map) -> Used {
     let mut used = Used {
         originals: HashSet::new(),
         baselines: HashSet::new(),

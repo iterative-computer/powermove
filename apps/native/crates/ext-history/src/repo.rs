@@ -38,7 +38,9 @@ impl Repo {
     }
     /// Stores `files` and returns their tree, without making a version.
     pub fn store(&self, files: &Files) -> Result<ObjectId> {
-        put_tree(&self.0, files)
+        let (tree, new) = tree_objects(&self.0, files)?;
+        pack::store(&self.0, &new)?;
+        Ok(tree)
     }
     /// Stores a version of `tree` with `parents`. Nothing names it yet
     /// ([`Repo::point`]).
@@ -100,6 +102,14 @@ impl Repo {
         let mut out = vec![];
         walk(&self.0, tree_of(&self.0, id)?, "", 0, &mut out)?;
         Ok(out)
+    }
+    /// The file at `path` in a version, if it has one.
+    pub fn file(&self, id: ObjectId, path: &str) -> Result<Option<Vec<u8>>> {
+        let tree = self.0.find_tree(tree_of(&self.0, id)?).map_err(fail)?;
+        match tree.lookup_entry_by_path(path).map_err(fail)? {
+            Some(entry) => self.blob(entry.object_id()).map(Some),
+            None => Ok(None),
+        }
     }
     /// The bytes of one file.
     pub fn blob(&self, id: ObjectId) -> Result<Vec<u8>> {

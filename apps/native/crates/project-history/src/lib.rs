@@ -13,7 +13,8 @@
 //! ```
 //!
 //! It works on a project's shared files ([`Files`]), never on a live
-//! document, and knows nothing of the network. Extension history
+//! document, and knows nothing of the network. [`Keeper`] makes a version of
+//! every save, and [`ProjectHistory::restore`] brings one back. Extension history
 //! (`pm-ext-history`) is the same kind of repository; this crate adds what a
 //! project needs around it. The app's undo history stays in the project file:
 //! it is the steps inside a version, and never leaves this Mac. `Backups/` keeps
@@ -33,14 +34,18 @@ use std::{
 };
 
 mod copies;
+mod keeper;
 mod media;
 pub mod pull;
+mod restore;
 mod share;
 #[cfg(test)]
 mod tests;
 
 pub use copies::{Placed, new_project_id, place};
+pub use keeper::Keeper;
 pub use media::{PendingMedia, Pinned};
+pub use restore::{Inexact, Restore};
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";
@@ -403,6 +408,10 @@ impl ProjectHistory {
             .into_iter()
             .map(|(path, file)| (path, file.data))
             .collect())
+    }
+    /// One file of a version, if it has it.
+    pub fn file(&self, commit: ObjectId, path: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.existing()?.file(commit, path)?)
     }
     /// The newest version both descend from.
     pub fn merge_base(&self, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
