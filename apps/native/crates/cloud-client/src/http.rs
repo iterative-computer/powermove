@@ -153,6 +153,8 @@ impl std::fmt::Display for Error {
                 "members_only" => "Only a member of the workspace can do this.",
                 "person_required" => "This needs Touch ID or your Mac’s password.",
                 "plan_required" => "The workspace’s plan doesn’t include this.",
+                "payment_needed" => "Extra storage couldn’t be paid for. An owner can fix this in Settings.",
+                "payment_failed" => "The last payment didn’t go through. Fix it in Settings first.",
                 "storage_full" => "The workspace’s storage is full.",
                 "guest_storage_full" => "Guests’ share of the workspace’s storage is full.",
                 "rate_limited" => "Too many requests just now. Try again in a minute.",

@@ -5,7 +5,7 @@ use crate::{
     Body, Error, Moved, Reply, Request, Result, Transport,
     http::refusal,
     person::Proof,
-    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, people::*, sync::*},
+    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, people::*, sync::*},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -409,6 +409,56 @@ impl Cloud {
     /// Needs [`crate::person::Action::StartHistoryAgain`].
     pub fn restart(&self, project: &Uuid, restart: &Restart, yes: Proof) -> Result<Refs> {
         self.json("POST", &sync(project, "restart"), json!(restart), Some(yes))
+    }
+
+    // ── What a workspace pays for: an owner's, whose card it is ─────────────
+
+    /// How much the workspace may store past its plan. Raising it needs
+    /// [`crate::person::Action::RaiseStorageLimit`]; `limit_too_high` past
+    /// [`ExtraStorage::most`].
+    pub fn set_storage_limit(
+        &self,
+        workspace: &Uuid,
+        bytes: u64,
+        yes: Option<Proof>,
+    ) -> Result<ExtraStorage> {
+        self.billing(workspace, "storage", json!({ "limitBytes": bytes }), yes)
+    }
+    /// What moving to `plan` costs, and when it happens. `None` ends it.
+    pub fn plan_quote(&self, workspace: &Uuid, plan: Option<&str>) -> Result<PlanQuote> {
+        self.billing(workspace, "plan/quote", json!({ "plan": plan }), None)
+    }
+    /// Moves up now, for what `quote` said and the person signed
+    /// ([`crate::person::Action::ChangePlan`]). Without a quote nothing is
+    /// charged and the plan changes when its month ends.
+    pub fn change_plan(
+        &self,
+        workspace: &Uuid,
+        plan: Option<&str>,
+        quote: Option<(&str, Proof)>,
+    ) -> Result<PlanChange> {
+        let mut body = json!({ "plan": plan });
+        let yes = quote.map(|(quote, yes)| {
+            body["quote"] = quote.into();
+            yes
+        });
+        self.billing(workspace, "plan", body, yes)
+    }
+    fn billing<T: DeserializeOwned>(
+        &self,
+        workspace: &Uuid,
+        what: &str,
+        body: Value,
+        yes: Option<Proof>,
+    ) -> Result<T> {
+        let mut headers = vec![("X-Powermove-Workspace", workspace.to_string())];
+        headers.extend(yes.map(Proof::header));
+        let request = Request {
+            body: json_body(&body),
+            headers,
+            ..request("POST", format!("/v2/billing/{what}"))
+        };
+        read(&self.ask(request, &mut |_| true)?)
     }
 
     // ── What a workspace holds ──────────────────────────────────────────────

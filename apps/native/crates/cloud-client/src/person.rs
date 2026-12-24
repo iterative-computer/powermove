@@ -103,6 +103,19 @@ pub enum Action {
         /// Those the push was refused for (`SyncRefusal::PersonRequired`).
         extensions: Vec<NewToTeam>,
     },
+    /// Storing up to `bytes` past the plan, for up to `cents` a month before
+    /// tax.
+    RaiseStorageLimit {
+        workspace: Uuid,
+        bytes: u64,
+        cents: u64,
+    },
+    /// Moving up to `plan` now, for exactly `cents`, tax included.
+    ChangePlan {
+        workspace: Uuid,
+        plan: String,
+        cents: u64,
+    },
     StartHistoryAgain {
         project: Uuid,
         /// The newest version of the old history.
@@ -125,6 +138,8 @@ impl Action {
             Self::WidenGuestReading { .. } => "widen_guest_reading",
             Self::UnblockExtension { .. } => "unblock_extension",
             Self::ShareExtensions { .. } => "share_extension",
+            Self::RaiseStorageLimit { .. } => "raise_storage_limit",
+            Self::ChangePlan { .. } => "change_plan",
             Self::StartHistoryAgain { .. } => "start_history_again",
         }
     }
@@ -170,6 +185,16 @@ impl Action {
                 let extensions: Vec<String> = extensions.iter().map(|x| x.to_string()).collect();
                 json!({ "workspaceId": workspace, "extensions": extensions })
             }
+            Self::RaiseStorageLimit {
+                workspace,
+                bytes,
+                cents,
+            } => json!({ "workspaceId": workspace, "bytes": bytes.to_string(), "cents": cents.to_string() }),
+            Self::ChangePlan {
+                workspace,
+                plan,
+                cents,
+            } => json!({ "workspaceId": workspace, "plan": plan, "cents": cents.to_string() }),
             Self::StartHistoryAgain {
                 project,
                 from,

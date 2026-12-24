@@ -1,5 +1,6 @@
 //! What the cloud's `/v2` routes say, as `packages/registry/src/wire` has it.
 //! Every id, hash and time is checked as it is read.
+pub mod billing;
 pub mod people;
 pub mod sync;
 

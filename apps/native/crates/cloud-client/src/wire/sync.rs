@@ -1,6 +1,6 @@
 //! Push and pull of a shared project: `wire/sync.ts`, whose comments say how
 //! the calls go together.
-use super::{ExtensionCloudId, ExtensionId, Sha1, Sha256, Time, Uuid, name, people::Role};
+use super::{ExtensionCloudId, ExtensionId, Sha1, Sha256, Time, Uuid, billing::ExtraStorage, name, people::Role};
 use serde::{Deserialize, Serialize};
 
 /// `SYNC_LIMITS`: hashes one Missing, ObjectFrames or Downloads may name…
@@ -312,12 +312,14 @@ pub struct Restart {
 }
 
 /// What a workspace holds, in bytes, everything once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Storage {
     pub used: u64,
     pub limit: u64,
     pub held: u64,
     pub uploading: u64,
+    /// An owner's to see.
+    pub extra: Option<ExtraStorage>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct OldMediaProject {
@@ -365,6 +367,9 @@ pub enum SyncRefusal {
     ExtensionExists { extension_id: ExtensionId, existing: ExtensionCloudId, newest: Newest },
     BadExtension { extensions: Vec<ExtensionCloudId> },
     PlanRequired { used: u64, limit: u64, needed: u64 },
+    /// The card didn't pay for storage past the plan, or a payment is
+    /// disputed.
+    PaymentNeeded { used: u64, limit: u64, needed: u64 },
     StorageFull { used: u64, limit: u64, needed: u64 },
     GuestStorageFull { used: u64, limit: u64, needed: u64 },
     PartsMissing { parts: Vec<u32> },
