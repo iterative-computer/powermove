@@ -12,7 +12,7 @@ use crate::{
     transfer::{Transfer, fetch_objects},
     wire::{
         ExtensionCloudId, ExtensionId, Sha1,
-        sync::{HeldExtension, LineMove, Refs, Stamp},
+        sync::{HeldExtension, LineMove, Refs, Stamp, blocks},
     },
 };
 use pm_ext_history::{
@@ -46,15 +46,9 @@ pub(super) fn author(by: &Stamp) -> Author {
 impl Shared<'_> {
     /// Remembers what the workspace blocked, for whatever loads extensions.
     pub(super) fn note_blocked(&self, refs: &Refs) -> Result<()> {
-        let mut blocked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        // What the answer covers: an extension it names no version of has
-        // none blocked any more.
-        for id in (refs.extensions.iter().map(|x| &x.id)).chain(refs.held.iter().map(|x| &x.id)) {
-            blocked.entry(id.to_string()).or_default();
-        }
-        for version in &refs.blocked {
-            blocked.entry(version.id.to_string()).or_default().insert(version.tree.to_string());
-        }
+        let covers =
+            (refs.extensions.iter().map(|x| &x.id)).chain(refs.held.iter().map(|x| &x.id));
+        let blocked = blocks(covers, &refs.blocked, &refs.cleared);
         if self.change_registry(|registry| Ok(registry.note_blocked(blocked)))? {
             // A version blocked just now stops, one let go of starts.
             self.mac.extensions_changed();
