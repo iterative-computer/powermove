@@ -3,14 +3,14 @@
 //! Settings › Extensions shows it on the extension's own page.
 use super::{
     ask_sheet::{self, Said, Words},
-    asking::person_named,
+    asking::guests_named,
     invite_sheet::refused,
 };
 use crate::{session::Controller, sharing::Ask};
 use gpui::{App, AppContext as _, Context};
 use pm_cloud_client::{
     shared::{Answers, Extension, GuestChange, State},
-    wire::{ExtensionCloudId, Time, sync::Stamp},
+    wire::{ExtensionCloudId, Time},
 };
 use pm_ext_history::{
     History, diff,
@@ -121,7 +121,7 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
             let detail = format!("An owner of {whose} blocked this version, so it isn’t loaded.");
             rows.push(row(used, "blocked", "Blocked".into(), &detail));
         } else if let Some((_, _, _, by)) = change {
-            let label = format!("Changed by {}", guests_name(by.as_ref()));
+            let label = format!("Changed by {}", guests_named(by));
             let detail = "Only this project has the change.";
             let row = row(used, "change", label, detail);
             rows.push(match guest {
@@ -142,9 +142,6 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
         }
     }
     json!({"rows": rows, "from": from})
-}
-fn guests_name(by: Option<&Stamp>) -> String {
-    person_named(by).unwrap_or("a Guest").to_owned()
 }
 
 impl Controller {
@@ -339,7 +336,7 @@ mod tests {
     use super::*;
     use pm_cloud_client::{
         shared::Behind,
-        wire::{ExtensionId, Sha1, people::Role},
+        wire::{ExtensionId, Sha1, people::Role, sync::Guests},
     };
     const ID: &str = "ext_00000000-0000-4000-8000-000000000001";
     fn used(own_copy: bool, shadows: bool) -> Used {
@@ -347,7 +344,7 @@ mod tests {
     }
     fn state(role: Role, change: bool) -> State {
         let stamp = json!({"user": {"id": "kit", "name": "Kit"}, "as": "guest", "at": "2026-12-23T09:30:00.000Z"});
-        let by = serde_json::from_value(stamp).ok();
+        let by = Guests::from(vec![serde_json::from_value(stamp).unwrap()]);
         let one = (
             ExtensionCloudId::new(ID).unwrap(),
             ExtensionId::new("soft-glow").unwrap(),

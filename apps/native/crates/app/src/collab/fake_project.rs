@@ -13,7 +13,7 @@ use pm_cloud_client::{
         ExtensionCloudId, ExtensionId, Sha1,
         library::LibraryReaders,
         people::Role,
-        sync::{Exposure, Stamp},
+        sync::{Exposure, Guests, Stamp},
     },
 };
 use pm_kernel::project_merge::{Conflict, ConflictKind};
@@ -127,7 +127,7 @@ fn question(state: &str) -> Option<Question> {
         }
         "guest-change" | "extensions" => Question::GuestChange {
             extension: extension(72, "soft-glow"),
-            by: Some(stamp("Kit Lindqvist")),
+            by: vec![stamp("Kit Lindqvist")].into(),
             guests: vec![],
         },
         "conflicts" => Question::Conflicts(Conflicts {
@@ -185,14 +185,14 @@ fn changed() -> GuestChange {
     };
     GuestChange {
         extension: extension(72, "soft-glow"),
-        by: Some(stamp("Kit Lindqvist")),
+        by: vec![stamp("Kit Lindqvist")].into(),
         before: files(12),
         after: files(24),
     }
 }
-fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Option<Stamp>) {
+fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Guests) {
     let Extension { cloud_id, id, tree } = extension(72, "soft-glow");
-    (cloud_id, id, tree, Some(stamp("Kit Lindqvist")))
+    (cloud_id, id, tree, vec![stamp("Kit Lindqvist")].into())
 }
 impl Made {
     pub fn check(&self) -> Result<Option<State>> {
