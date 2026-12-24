@@ -4,10 +4,12 @@ import { eq, sql } from 'drizzle-orm';
 import { withData } from './db';
 import { billing, buyPack, priceId, stack, subscribe, type Stack } from './billing-helpers';
 import { user } from '../src/db/auth-schema';
-import { checkoutSessions, stripeCustomers, stripeEvents, subscriptions } from '../src/db/schema';
+import { checkoutSessions, stripeCustomers, stripeEvents, subscriptions, workspaces } from '../src/db/schema';
 import { spendingPeriod } from '../src/billing/ledger';
+import type { Db } from '../src/db/client';
 import { runGc } from '../src/gc';
 
+const planOf = async (db: Db, s: Stack) => spendingPeriod(db, (await db.select().from(workspaces).where(eq(workspaces.personalOf, s.user.id)))[0]!.id);
 const open = async (s: Stack) => {
   const r = await s.request('/v2/billing/checkout', { json: { plan: 'aerolite' } });
   return { status: r.status, session: r.status === 200 ? ((await r.json()) as { url: string }).url.split('/').at(-1)! : null };
@@ -193,7 +195,7 @@ test('a second subscription is undone though the first ends meanwhile, and is ne
     // The first is what they have, with its credits, whatever Stripe says of the other.
     await s.stripe.emit('customer.subscription.updated', second);
     expect(await billing(s)).toMatchObject({ plan: { id: 'aerolite' }, credits: { included: 1000, remaining: 1000 } });
-    expect((await spendingPeriod(data.db, s.user.id))?.subscriptionId).toBe(subscriptionId);
+    expect((await planOf(data.db, s))?.subscriptionId).toBe(subscriptionId);
     await s.stripe.end(subscriptionId);
     s.stripe.failRequests(null);
     await runGc(data, s.env);
@@ -243,7 +245,7 @@ test('a second subscription is the plan when the first turns out to have ended a
     const second = subs(s)[1]!;
     await runGc(data, s.env);
     expect([second.status, refunded(s, second.id)]).toEqual(['active', [false]]);
-    expect((await spendingPeriod(data.db, s.user.id))?.subscriptionId).toBe(second.id);
+    expect((await planOf(data.db, s))?.subscriptionId).toBe(second.id);
     expect(await billing(s)).toMatchObject({ credits: { remaining: 1000 } });
   } finally { await s.stop(); }
 }));
