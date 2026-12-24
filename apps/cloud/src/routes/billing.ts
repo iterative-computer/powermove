@@ -27,7 +27,7 @@ function signedIn(c: Context<Env>): string {
   return session.userId;
 }
 
-const payer = async (c: Context<Env>, userId: string) => ({ workspaceId: await ownWorkspace(c.var.data.db, userId), userId });
+const payer = async (c: Context<Env>, userId: string) => ({ workspaceId: await ownWorkspace(c.var.data.db, userId, c.req.header('X-Powermove-Workspace')), userId });
 
 async function limited(c: Context<Env>, userId: string) {
   const result = await consume(c.var.data.db, 'billing_user', userId);

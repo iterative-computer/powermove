@@ -59,7 +59,7 @@ export async function reserve(data: Data, options: { workspaceId: string; userId
     const fromExtra = Math.max(0, hold - pools.planNano);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
     const [{ today }] = await tx.select({ today: sql<string>`coalesce(sum(case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end), 0)` }).from(creditLedger)
-      .where(and(isAi, sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
+      .where(and(isAi, sql`${creditLedger.createdAt} >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
     if (Number(today) + hold > options.globalDailyNano) {
       console.error('transcribe global daily ceiling reached', Number(today), hold, options.globalDailyNano);
       throw new V2Error(503, 'capacity_exhausted', 3600);

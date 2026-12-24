@@ -59,7 +59,7 @@ export const transcribe = new Hono<Env>()
     if (edge && !edge.success) throw new V2Error(429, 'rate_limited', 60);
     const rate = await consume(c.var.data.db, 'transcribe_user', userId);
     if (!rate.ok) throw new V2Error(429, 'rate_limited', rate.retryAfterSeconds);
-    const workspaceId = await ownWorkspace(c.var.data.db, userId);
+    const workspaceId = await ownWorkspace(c.var.data.db, userId, c.req.header('X-Powermove-Workspace'));
     const pricing = pricingOf(c.env);
     scribeEndpoint(c.env);
     const type = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();

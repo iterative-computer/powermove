@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type Stripe from 'stripe';
 import type { Data } from '../db/client';
 import { user } from '../db/auth-schema';
@@ -6,7 +6,7 @@ import { checkoutSessions, extraUsageOffers, stripeCustomers } from '../db/schem
 import { currentSubscription, extraPaused, lockBalance, periodPaid, publicStatus, spendingPeriod } from './ledger';
 import { type Plan, planById, type PlanId } from './plans';
 import { PACK, packPrice } from './packs';
-import { stripeClient } from './stripe';
+import { idOf, stripeClient } from './stripe';
 import { V2Error } from '../v2-error';
 
 /** The return page Checkout and the Portal send the browser back to, on the Worker's own origin (APP_ORIGIN: under
@@ -58,10 +58,12 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Pa
   const price = priceFor(env, plan);
   return data.tx(async (tx) => {
     await lockBalance(tx, workspaceId);
-    const [open] = await tx.select().from(checkoutSessions).where(and(eq(checkoutSessions.workspaceId, workspaceId), sql`${checkoutSessions.expiresAt} > now() + interval '5 minutes'`)).limit(1);
+    const [open] = await tx.select({ sessionId: checkoutSessions.sessionId, url: checkoutSessions.url, createdAt: checkoutSessions.createdAt, fresh: sql<boolean>`${checkoutSessions.expiresAt} > now() + interval '5 minutes'` })
+      .from(checkoutSessions).where(eq(checkoutSessions.workspaceId, workspaceId)).limit(1);
     // A session made before Checkout's current settings (promotion codes, 2026-11-28) is replaced, not reused.
-    if (open && open.createdAt >= CHECKOUT_SETTINGS_SINCE) return open.url;
-    if (open) await stripe.checkout.sessions.expire(open.sessionId).catch(() => null);
+    if (open?.fresh && open.createdAt >= CHECKOUT_SETTINGS_SINCE) return open.url;
+    // The one it replaces can't be paid any more, or was paid just now: then that is the plan.
+    if (open && await closeCheckout(stripe, open.sessionId)) throw new V2Error(409, 'has_plan');
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
       customer,
@@ -81,6 +83,21 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Pa
     return session.url;
   });
 }
+
+/** Closes a Checkout so that nobody can pay it from now on. True when it was paid first and its subscription is live;
+    throws when Stripe can't say. */
+async function closeCheckout(stripe: Stripe, sessionId: string): Promise<boolean> {
+  try {
+    await stripe.checkout.sessions.expire(sessionId);
+    return false;
+  } catch (error) {
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    if (session.status === 'open') throw error;
+    const subscriptionId = session.status === 'complete' ? idOf(session.subscription) : null;
+    return subscriptionId !== null && !ENDED.includes((await stripe.subscriptions.retrieve(subscriptionId)).status);
+  }
+}
+const ENDED = ['canceled', 'incomplete_expired'];
 
 /** A one-time Checkout for extra usage packs (the person picks how many on Stripe's page), for a workspace with an
     active plan whose period is paid only (`plan_required` otherwise: extra usage is spent only alongside a paid plan),
@@ -132,15 +149,13 @@ export async function cancelSubscriptionsNow(data: Data, env: CloudflareBindings
   if (!customer) return 0;
   const stripe = stripeClient(env);
   try {
+    // Open Checkouts first: one paid while this runs has started a subscription by the time they are listed.
+    for (const { id } of await stripe.checkout.sessions.list({ customer, status: 'open', limit: 100 }).autoPagingToArray({ limit: 1000 })) await closeCheckout(stripe, id);
     // Stripe's own list, not our rows: a subscription whose webhook hasn't arrived yet is cancelled too.
-    const listed = await stripe.subscriptions.list({ customer, status: 'all', limit: 100 });
-    const live = listed.data.filter(sub => sub.status !== 'canceled' && sub.status !== 'incomplete_expired');
+    const live = (await stripe.subscriptions.list({ customer, status: 'all', limit: 100 }).autoPagingToArray({ limit: 1000 })).filter(sub => !ENDED.includes(sub.status));
     for (const sub of live) {
       await stripe.subscriptions.cancel(sub.id, { prorate: false, invoice_now: false, cancellation_details: { comment: 'account deleted' } }, { idempotencyKey: `account-delete:${sub.id}` });
     }
-    // An open Checkout could still start a new subscription for what is deleted.
-    const [open] = await data.db.select().from(checkoutSessions).where(eq(checkoutSessions.workspaceId, workspaceId)).limit(1);
-    if (open) await stripe.checkout.sessions.expire(open.sessionId).catch(() => null);
     return live.length;
   } catch (error) {
     console.error('account delete: cancel subscriptions', (error as Error)?.name);

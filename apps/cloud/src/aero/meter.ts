@@ -292,7 +292,7 @@ export class Meter {
       // Across every account, a day's AI spend (and holds) stays under the global ceiling, taken under one lock.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
       const [{ today }] = await tx.select({ today: sql<string>`coalesce(sum(case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end), 0)` }).from(creditLedger)
-        .where(and(isAi, sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
+        .where(and(isAi, sql`${creditLedger.createdAt} >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
       if (Number(today) + hold > this.options.globalDailyNano) {
         console.error('aero global daily ceiling reached', Number(today), hold, this.options.globalDailyNano);
         this.options.emit?.('aero_ceiling_reached', userId, { today_usd: Number(today) / 1e9, hold_usd: hold / 1e9, ceiling_usd: this.options.globalDailyNano / 1e9, model: model.id });
