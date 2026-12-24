@@ -608,11 +608,6 @@ impl Tools {
         if !matches!(op, "run" | "types") {
             return Err(Error::invalid("Choose script op run or types."));
         }
-        if op == "run" && args.get("types").is_some()
-            || op == "types" && args.get("script").is_some()
-        {
-            return Err(Error::invalid("op run takes script; op types takes types."));
-        }
         // Like a direct edit, a script's edits name the revision they were
         // planned on: the one the model read before writing the script,
         // then whatever the script itself reads or writes.

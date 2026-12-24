@@ -47,6 +47,7 @@ const STOCK: &[(&str, &str)] = &[
         "titles-lower-thirds",
         include_str!("../skills/titles-lower-thirds/SKILL.md"),
     ),
+    ("motion", include_str!("../skills/motion/SKILL.md")),
     (
         "split-edits",
         include_str!("../skills/split-edits/SKILL.md"),
@@ -54,6 +55,10 @@ const STOCK: &[(&str, &str)] = &[
     (
         "customize-editor",
         include_str!("../skills/customize-editor/SKILL.md"),
+    ),
+    (
+        "build-extensions",
+        include_str!("../skills/build-extensions/SKILL.md"),
     ),
     (
         "mash-editors",
@@ -373,6 +378,8 @@ mod tests {
                 "mash-editors" => 10 * 1024,
                 // Every route to an interface change, once in every prompt.
                 "customize-editor" => 5 * 1024,
+                // Timing, look and the calls; and every kind of extension.
+                "motion" | "build-extensions" => 4608,
                 _ => 2560,
             };
             assert!(

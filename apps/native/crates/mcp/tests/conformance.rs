@@ -344,6 +344,7 @@ fn source_bodies_match_state_and_timeline_pages() {
                 "duplicate_composition",
                 "rename_composition",
                 "delete_composition",
+                "open_composition",
             ]
             .iter()
             .enumerate()
@@ -1456,10 +1457,10 @@ fn served_catalog_output_is_pinned_for_every_client_kind() {
             hash(serde_json::to_vec(&bundle).unwrap()),
         ],
         [
-            "dc4d465f519ffa9f4b754ad43e52d1af8d8b5d30d3b8990ffb9c8137756f7fd3",
-            "725b1d7263468db9eb8e18a983c2f6ab5f08f99d2e6273a43a325c8b73b509b2",
-            "35741a4e2a4d3a21cf76487814b7aa20837c71da78a834be63861c6bb5cc1e28",
-            "f7635dfbab29463797a681bd2b8e726e5734e6c1fc36449743d976e78e078a64",
+            "94f481e5ee7edbce1f5cbb3a53ff611b071f96feef53c237208197c14ce2f192",
+            "b4a95f0a993bae6cf41d9431faf8765ec003155aba384bfef0d33e4cb0e550a2",
+            "7fb36c5bead51b2134d06533ef25bd134c00922eb654df874c1c9b129f1226d8",
+            "98c9130033368e93a1cb3b306cc8157fb54a3adc06db4d54a8476302dba42c57",
         ]
     );
 }

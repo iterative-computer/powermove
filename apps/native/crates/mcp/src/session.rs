@@ -260,6 +260,8 @@ pub struct McpSession {
     /// The last script's returned value as JSON when it was too big to hand
     /// back whole (`pm.result.last()` / `pm.result.page(n)` read it).
     pub(crate) script_overflow: Option<String>,
+    /// The last script, when it failed and left nothing: what `fix` edits.
+    pub(crate) failed_script: Option<String>,
     /// The running script's starting focus, restored when it rolls back.
     pub(crate) script_focus: Option<script::FocusMark>,
     /// The open composition (id, name) at this session's last read: a read
@@ -418,6 +420,7 @@ impl McpSession {
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
             script_overflow: None,
+            failed_script: None,
             script_focus: None,
             seen_comp: None,
             presenting: false,
@@ -2216,11 +2219,13 @@ impl McpSession {
                             .or_else(|| session.focus.first().map(String::as_str));
                         if let Some(target) = target
                             && session.known_layers.contains(target)
-                            && !current["layers"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|l| l["id"] == target)
+                            && !["layers", "compositions"].into_iter().any(|list| {
+                                current[list]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|entry| entry["id"] == target)
+                            })
                         {
                             return Err(Error {
                                 code: "target_removed".into(),
@@ -2537,7 +2542,7 @@ impl McpSession {
                 // found still meet and no recording plays twice at once,
                 // unless it placed those clips on purpose. One that breaks
                 // it is put back and refused with what broke (w258).
-                if ack.revision != revision && name != "edit_3d" {
+                if ack.revision != revision && name != "edit_3d" && crate::integrity::may_move_clips(name, args) {
                     let before = crate::automation::document_json(&view.snapshot)?;
                     let after = host.read_document(&id)?;
                     let fps = after["fps"].as_f64().or(before["fps"].as_f64()).unwrap_or(30.);

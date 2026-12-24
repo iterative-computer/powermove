@@ -701,11 +701,6 @@ pub fn launch_prepared(
                 crate::media::prompt_files(&request.files)
             );
         }
-        // Aero carries its own instructions (aero/instructions.md): this brief
-        // names the MCP tools of the CLI providers, and would ride every call.
-        if request.provider != Provider::Aero {
-            prompt = crate::context::assemble(&prompt);
-        }
         prompt
     };
     let resume = resume
@@ -1697,7 +1692,7 @@ mod instruction_tests {
         for guidance in [
             "Mention extensions only if this run staged, published or failed to publish one",
             "check installed effects",
-            "pm.extensions.write",
+            "read build-extensions",
             "pm.extensions.store.search",
             "Reuse or adapt",
             "create_project",

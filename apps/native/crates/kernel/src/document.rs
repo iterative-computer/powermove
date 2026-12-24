@@ -2970,7 +2970,7 @@ fn same_part(a: &PathPart, b: &PathPart) -> bool {
 
 /// The most an entry's whole-value form may hold. Past it the entry keeps its
 /// operations only: on a 180 MB project, adding a layer must cost that layer.
-pub(crate) const SAVED_FORM_BYTES: usize = 1 << 20;
+pub(crate) const SAVED_FORM_BYTES: usize = 1 << 16;
 
 /// Whether `node`'s serialized size passes `budget`, which it spends. Stops as
 /// soon as it does, so the check is bounded however large the value is.

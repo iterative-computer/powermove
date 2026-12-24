@@ -376,9 +376,15 @@ fn validate_script_args(args: &Value) -> Result<()> {
     };
     for (k, v) in obj {
         let ok = match k.as_str() {
-            "script" => v
-                .as_str()
-                .is_some_and(|s| !s.is_empty() && s.len() <= 65536),
+            "script" => v.as_str().is_some_and(|s| s.len() <= 65536),
+            "fix" => v.as_array().is_some_and(|a| {
+                (1..=40).contains(&a.len())
+                    && a.iter().all(|f| {
+                        f.as_object().is_some_and(|f| f.len() == 2)
+                            && f["find"].as_str().is_some_and(|s| !s.is_empty())
+                            && f["replace"].is_string()
+                    })
+            }),
             "types" => v.as_array().is_some_and(|a| {
                 !a.is_empty()
                     && a.len() <= 8
@@ -391,7 +397,7 @@ fn validate_script_args(args: &Value) -> Result<()> {
             "label" => v.as_str().is_some_and(|s| s.len() <= 80),
             "keepPartial" => v.is_boolean(),
             "frames" => v.as_array().is_some_and(|a| {
-                (1..=5).contains(&a.len())
+                (1..=8).contains(&a.len())
                     && a.iter().all(|t| t.as_f64().is_some_and(|t| t >= 0.0))
             }),
             _ => false,
@@ -1310,28 +1316,41 @@ impl McpSession {
         let Some(times) = args["frames"].as_array() else {
             return vec![];
         };
-        match call(self, "render_frames", json!({"times": times, "width": FRAME_WIDTH})) {
-            Ok(Value::Array(parts)) => {
-                let said = parts
-                    .iter()
-                    .filter_map(|p| p["text"].as_str())
-                    .find_map(|t| serde_json::from_str::<Value>(t).ok())
-                    .unwrap_or(Value::Null);
-                result["frames"] = said.get("times").cloned().unwrap_or_else(|| json!(times));
-                if let Some(past) = said.get("pastEnd") {
-                    result["framesPastEnd"] = past.clone();
+        // render_frames takes five times a call.
+        let (mut images, mut shown, mut past) = (vec![], vec![], Value::Null);
+        for times in times.chunks(5) {
+            let parts = match call(self, "render_frames", json!({"times": times, "width": FRAME_WIDTH})) {
+                Ok(Value::Array(parts)) => parts,
+                Ok(other) => {
+                    result["framesError"] = other;
+                    break;
                 }
-                parts.into_iter().filter(|p| p["type"] == "image").collect()
+                Err(error) => {
+                    result["framesError"] = json!(error.message);
+                    break;
+                }
+            };
+            let said = parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .find_map(|t| serde_json::from_str::<Value>(t).ok())
+                .unwrap_or(Value::Null);
+            shown.extend(said["times"].as_array().cloned().unwrap_or_else(|| times.to_vec()));
+            if let Some(more) = said.get("pastEnd") {
+                let mut asked = past["asked"].as_array().cloned().unwrap_or_default();
+                asked.extend(more["asked"].as_array().cloned().unwrap_or_default());
+                past = more.clone();
+                past["asked"] = json!(asked);
             }
-            Ok(other) => {
-                result["framesError"] = other;
-                vec![]
-            }
-            Err(error) => {
-                result["framesError"] = json!(error.message);
-                vec![]
-            }
+            images.extend(parts.into_iter().filter(|p| p["type"] == "image"));
         }
+        if !shown.is_empty() {
+            result["frames"] = json!(shown);
+        }
+        if !past.is_null() {
+            result["framesPastEnd"] = past;
+        }
+        images
     }
 
     /// Shared pre-dispatch step for MCP and Aero scripts: handles `pm.show`,
@@ -1581,6 +1600,27 @@ impl McpSession {
         }
     }
 
+    /// The script to run: `script`, or `fix` applied to the last one that
+    /// failed. None for `types` alone.
+    fn script_source(&mut self, args: &Value) -> Result<Option<String>> {
+        let script = args["script"].as_str().filter(|text| !text.trim().is_empty());
+        let Some(fixes) = args["fix"].as_array() else {
+            return Ok(script.map(str::to_owned));
+        };
+        let mut source = script
+            .map(str::to_owned)
+            .or_else(|| self.failed_script.clone())
+            .ok_or_else(|| Error::invalid("fix edits the last script when it failed, and that one didn't: send a new script."))?;
+        for fix in fixes {
+            let (find, replace) = (fix["find"].as_str().unwrap_or(""), fix["replace"].as_str().unwrap_or(""));
+            if !source.contains(find) {
+                return Err(Error::invalid(format!("fix: the script has no \"{find}\". Nothing ran.")));
+            }
+            source = source.replace(find, replace);
+        }
+        Ok(Some(source))
+    }
+
     /// Checks the arguments and the session, type-checks the script, and
     /// marks where its changes start. `halt` also ends the script (Aero's
     /// Stop). `allowed` says which host tools this harness's `pm` reaches.
@@ -1595,33 +1635,37 @@ impl McpSession {
             return Err(Error::invalid("This MCP connection is closed."));
         }
         validate_script_args(args)?;
-        if let Some(types) = args["types"].as_array() {
-            if args.get("script").is_some() {
-                return Err(Error::invalid("Pass script or types, not both."));
-            }
-            let project = self.active.as_ref().and_then(|s| s.project.as_deref());
-            let bundle = match self.host.lock() {
-                Ok(host) => script_bundle(&host.state(), project),
-                Err(_) => script_bundle(&pm_kernel::state::StateSnapshot::seeded(), None),
-            };
-            // Every topic found is answered; one not found says so beside
-            // the others (w261: one unknown name failed the whole read).
-            let (mut out, mut missing) = (vec![], vec![]);
-            for name in types.iter().filter_map(Value::as_str) {
-                match script::topic(&bundle.registry, name) {
-                    Ok(text) => out.push(text),
-                    Err(why) => missing.push(why),
+        let source = self.script_source(args)?;
+        let declarations = args["types"]
+            .as_array()
+            .map(|types| {
+                let project = self.active.as_ref().and_then(|s| s.project.as_deref());
+                let bundle = match self.host.lock() {
+                    Ok(host) => script_bundle(&host.state(), project),
+                    Err(_) => script_bundle(&pm_kernel::state::StateSnapshot::seeded(), None),
+                };
+                // Every topic found is answered; one not found says so beside
+                // the others (w261: one unknown name failed the whole read).
+                let (mut out, mut missing) = (vec![], vec![]);
+                for name in types.iter().filter_map(Value::as_str) {
+                    match script::topic(&bundle.registry, name) {
+                        Ok(text) => out.push(text),
+                        Err(why) => missing.push(why),
+                    }
                 }
+                if out.is_empty() && source.is_none() {
+                    return Err(Error::invalid(missing.join("\n")));
+                }
+                Ok(json!({"declarations": out.join("\n\n"), "missing": missing}))
+            })
+            .transpose()?;
+        let source = match (source, declarations.clone()) {
+            (Some(source), _) => source,
+            (None, Some(answer)) => return Ok(Plan::Answer(answer)),
+            (None, None) => {
+                return Err(Error::invalid("Pass script, or types to read declarations."));
             }
-            if out.is_empty() {
-                return Err(Error::invalid(missing.join("\n")));
-            }
-            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n"), "missing": missing})));
-        }
-        let source = args["script"]
-            .as_str()
-            .ok_or_else(|| Error::invalid("Pass script, or types to read declarations."))?
-            .to_owned();
+        };
         if self.implicit {
             self.retire_replaced_document()?;
         }
@@ -1671,8 +1715,14 @@ impl McpSession {
         )
         .map_err(Error::invalid)?;
         let checked_ms = started.elapsed().as_millis() as u64;
-        if !found.is_empty() {
-            return Ok(Plan::Answer(type_errors(&bundle.registry, &source, &found, checked_ms)));
+        let checked = (!found.is_empty())
+            .then(|| type_errors(&bundle.registry, &source, &found, checked_ms));
+        if let Some(mut errors) = checked.clone()
+            && !found.iter().all(only_loose)
+        {
+            add_types(&mut errors, declarations.as_ref());
+            self.failed_script = Some(source);
+            return Ok(Plan::Answer(errors));
         }
         let label = args["label"]
             .as_str()
@@ -1727,6 +1777,8 @@ impl McpSession {
         self.script_halt = halt;
         Ok(Plan::Run(Box::new(Script {
             source,
+            checked,
+            declarations,
             api: ScriptApi {
                 library: bundle.library.clone(),
                 tools: cached_script_tools(allowed),
@@ -1827,7 +1879,8 @@ impl McpSession {
 
     /// Makes everything the script changed one Undo step (or rolls it back
     /// atomically on failure unless `keepPartial: true`), and reports.
-    pub(crate) fn settle_script(&mut self, script: Script, mut run: ScriptRun) -> Result<Value> {
+    pub(crate) fn settle_script(&mut self, mut script: Script, mut run: ScriptRun) -> Result<Value> {
+        let source = std::mem::take(&mut script.source);
         let overflow = run.overflow.take();
         // Every returned value is kept by id for later scripts (pm.result.get).
         let kept_value = overflow
@@ -2011,6 +2064,12 @@ impl McpSession {
             grouping,
             &script.label,
         );
+        self.failed_script = (failed && !changed).then_some(source);
+        if failed && let Some(errors) = &script.checked {
+            result["typeErrors"] = errors["error"].clone();
+            result["declarations"] = errors["declarations"].clone();
+        }
+        add_types(&mut result, script.declarations.as_ref());
         if only_ui && result.get("undo").is_some() {
             result["undo"] = json!("Only the interface changed, not the project: no Undo step in it.");
         }
@@ -2082,6 +2141,48 @@ impl McpSession {
     }
 }
 
+/// A type error that says only that a value is typed loosely (a `string` for a
+/// colour or a property path, a layer that may be missing): the call it goes
+/// to checks the value itself, and a script that fails rolls back whole, so
+/// the script runs. A wrong name, shape or literal stops it.
+fn only_loose(d: &pm_runtime_v8::Diagnostic) -> bool {
+    match d.code {
+        // Possibly null, undefined or unknown; an untyped parameter.
+        2531..=2533 | 18046..=18049 | 7005 | 7006 | 7019 | 7031 | 7034 | 7053 => true,
+        2322 | 2345 => {
+            let named: Vec<&str> = d.message.lines().next().unwrap_or("").split('\'').collect();
+            let (Some(from), Some(to)) = (named.get(1), named.get(3)) else {
+                return false;
+            };
+            let parts = |of: &str| -> Vec<String> {
+                of.replace("readonly ", "")
+                    .replace(['(', ')', '[', ']'], "")
+                    .split([',', '|'])
+                    .map(|part| part.trim().to_owned())
+                    .filter(|part| !["undefined", "null", ""].contains(&part.as_str()))
+                    .collect()
+            };
+            let wide = |of: &[String]| {
+                of.iter().all(|part| ["string", "number", "boolean"].contains(&part.as_str()))
+            };
+            let (from, to) = (parts(from), parts(to));
+            wide(&from) && (!wide(&to) || from.iter().any(|part| to.contains(part)))
+        }
+        _ => false,
+    }
+}
+
+/// The declarations a script asked for beside itself, in its result.
+fn add_types(result: &mut Value, declarations: Option<&Value>) {
+    let Some(asked) = declarations else { return };
+    let text = |of: &Value| of["declarations"].as_str().unwrap_or("").to_owned();
+    let both = format!("{}\n\n{}", text(result), text(asked));
+    result["declarations"] = json!(both.trim());
+    if asked["missing"].as_array().is_some_and(|missing| !missing.is_empty()) {
+        result["missing"] = asked["missing"].clone();
+    }
+}
+
 /// A script that did not type-check: each error at its line, with the
 /// declarations of what it called there, and nothing ran.
 fn type_errors(
@@ -2130,7 +2231,7 @@ fn type_errors(
         })
         .collect();
     let mut out = json!({"ok": false, "error": format!("The script did not type-check:\n{}", errors.join("\n")),
-        "note": "Nothing ran. Fix these and run again.",
+        "note": "Nothing ran. Send only the change: fix: [{find, replace}] edits this script and runs it.",
         "calls": "none", "trace": [], "changed": false, "typeCheckMs": checked_ms});
     let mut help = script::declarations_of(registry, &calls);
     for entry in entries.iter().take(2) {
@@ -2176,6 +2277,9 @@ pub(crate) struct FocusMark {
 
 pub(crate) struct Script {
     source: String,
+    /// Its loose type errors (`only_loose`), said only if it fails.
+    checked: Option<Value>,
+    declarations: Option<Value>,
     api: ScriptApi,
     checked_ms: u64,
     pub(crate) label: String,
@@ -2401,7 +2505,7 @@ fn outcome(
             result["note"] = json!("Nothing ran.");
         } else if rolled_back {
             result["note"] = json!(
-                "The script failed, so its changes were rolled back atomically. Pass keepPartial: true to keep earlier changes on an error."
+                "The script failed, so its changes were rolled back whole. fix: [{find, replace}] edits this script and runs it again; keepPartial: true keeps what ran before an error."
             );
         } else if rollback_blocked {
             result["note"] = json!(
@@ -2828,7 +2932,7 @@ mod tests {
         )
         .unwrap();
         assert!(found.is_empty(), "{found:#?}");
-        assert!(pm_agents::AGENT_CALLS.len() < 4_000);
+        assert!(pm_agents::AGENT_CALLS.len() < 5_500);
     }
 
     /// An id is the string the outline showed; an id of another kind still
@@ -3194,6 +3298,135 @@ mod tests {
             script_value_with_frames(json!({"layers":[]}), &frames),
             json!({"layers":[]})
         );
+    }
+
+    fn ran(session: &mut McpSession, args: Value) -> Value {
+        result(&session.call(script::TOOL, args))
+    }
+
+    /// `fix` sends only the change: the script that failed is mended and runs
+    /// whole, after a type error and after one while it ran.
+    #[test]
+    fn fix_mends_the_last_script_that_failed() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let typed = ran(&mut session, json!({"script":
+            "const a = await pm.layers.add('solid', { name: 'One' });\nawait pm.effects.add(a, 'blur', { strength: 5 });"}));
+        assert_eq!(typed["ok"], false, "{typed}");
+        let missed = session.call(script::TOOL, json!({"fix":[{"find":"nowhere","replace":""}]}));
+        assert!(missed.to_string().contains("Nothing ran"), "{missed}");
+        let mended = ran(&mut session, json!({"fix":[{"find":"strength","replace":"amount"}]}));
+        assert_eq!(mended["ok"], true, "{mended}");
+        assert_eq!(f.layers(), 1);
+        // It worked: there is nothing left to mend.
+        let again = session.call(script::TOOL, json!({"fix":[{"find":"amount","replace":"amount"}]}));
+        assert_eq!(again["isError"], true, "{again}");
+        let threw = ran(&mut session, json!({"script":"await pm.layers.add('solid');\nthrow new Error('stop');"}));
+        assert_eq!(threw["ok"], false, "{threw}");
+        assert_eq!(f.layers(), 1, "rolled back whole");
+        let mended = ran(&mut session, json!({"fix":[{"find":"throw new Error('stop');","replace":""}]}));
+        assert_eq!(mended["ok"], true, "{mended}");
+        assert_eq!(f.layers(), 2);
+    }
+
+    /// A value typed as a plain `string` runs: the call checks it. A wrong
+    /// name or literal still stops the script before anything runs.
+    #[test]
+    fn a_loosely_typed_value_runs_and_a_wrong_one_does_not() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let loose = ran(&mut session, json!({"script":
+            "const kinds = ['solid', 'solid'];\nfor (const kind of kinds) await pm.layers.add(kind, { name: kind });"}));
+        assert_eq!(loose["ok"], true, "{loose}");
+        assert_eq!(f.layers(), 2);
+        let wrong = ran(&mut session, json!({"script":"await pm.layers.add('solidd');"}));
+        assert!(wrong["error"].as_str().unwrap().contains("did not type-check"), "{wrong}");
+        // One the call refuses says both what it refused and the type.
+        let refused = ran(&mut session, json!({"script":
+            "const kinds = ['nothing'];\nfor (const kind of kinds) await pm.layers.add(kind);"}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused["typeErrors"].as_str().unwrap().contains("did not type-check"), "{refused}");
+        assert_eq!(f.layers(), 2);
+    }
+
+    #[test]
+    fn a_script_can_ask_for_declarations_beside_its_work() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let both = ran(&mut session, json!({"script":"await pm.layers.add('solid');","types":["pm.audio"]}));
+        assert_eq!(both["ok"], true, "{both}");
+        assert!(both["declarations"].as_str().unwrap().contains("duck"), "{both}");
+        let only = ran(&mut session, json!({"script":"","types":["pm.audio"]}));
+        assert!(only["declarations"].as_str().unwrap().contains("duck"), "{only}");
+        assert_eq!(f.layers(), 1);
+    }
+
+    /// What a script writes the way anyone would is what it gets: a null
+    /// carries from its own point, a shape's colour is its fill.
+    #[test]
+    fn a_null_carries_from_its_point_and_a_shapes_color_is_its_fill() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let out = ran(&mut session, json!({"script":
+            "const rig = await pm.layers.add('null', { name: 'Rig', x: 400, y: 300 });\n\
+             const box = await pm.layers.add('shape', { name: 'Box', color: '#ff0000' });\n\
+             const read = await pm.layers.get(rig);\n\
+             const anchor = read.properties.filter((p) => p.path.startsWith('anchor.')).map((p) => p.value);\n\
+             return { anchor, box: JSON.stringify((await pm.layers.get(box)).content) };"}));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["value"]["anchor"], json!([0, 0, 0]), "{out}");
+        assert!(out["value"]["box"].as_str().unwrap().to_lowercase().contains("#ff0000"), "{out}");
+    }
+
+    /// `extrude` gives a title depth, its finish, and lights to show it with
+    /// once: a second title uses the ones there.
+    #[test]
+    fn extruding_a_title_lights_it_once() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let out = ran(&mut session, json!({"script":
+            "const a = await pm.text.add('GOLD', { name: 'Gold' });\n\
+             const b = await pm.text.add('SILVER', { name: 'Silver' });\n\
+             const one = await pm.scene3d.extrude(a, { finish: 'gold' });\n\
+             const two = await pm.scene3d.extrude(b, { finish: 'silver' });\n\
+             return [one.lights.length, two.lights.length];"}));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["value"], json!([3, 0]), "{out}");
+        let bad = ran(&mut session, json!({"script":
+            "const c = await pm.text.add('X');\nawait pm.scene3d.extrude(c, { finish: 'wood' as never });"}));
+        assert!(bad["error"].as_str().unwrap().contains("roseGold"), "{bad}");
+    }
+
+    /// Timing of a real script (`PM_REPLAY_SCRIPT`), as an outside client and
+    /// as an agent run of the app.
+    #[test]
+    #[ignore = "timing"]
+    fn replay_script_timing() {
+        let script = std::fs::read_to_string(std::env::var("PM_REPLAY_SCRIPT").unwrap()).unwrap();
+        for in_app in [false, true] {
+            let f = Fixture::new();
+            let mut session = if in_app {
+                f.host.lock().unwrap().agent_grants =
+                    Some(Arc::new(|_| Some(("synthetic-run".into(), "project".into()))));
+                let mut session = McpSession::new(f.host.clone());
+                session.set_agent_run("synthetic-grant");
+                session
+            } else {
+                f.session("project")
+            };
+            for _ in 0..2 {
+                let at = std::time::Instant::now();
+                let out = ran(&mut session, json!({ "script": script }));
+                let took = at.elapsed().as_millis();
+                let mut trace = out["trace"].as_array().cloned().unwrap_or_default();
+                trace.sort_by_key(|t| -(t["durationMs"].as_i64().unwrap_or(0)));
+                println!("in app {in_app}: {took} ms ok={} check={} {}", out["ok"], out["typeCheckMs"], out["error"]);
+                for t in trace.iter().take(6) {
+                    println!("   {t}");
+                }
+                ran(&mut session, json!({"script":"for (const l of await pm.layers.list()) await pm.layers.remove([l.id]);"}));
+            }
+        }
     }
 
     #[test]

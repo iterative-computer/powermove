@@ -200,7 +200,12 @@
     };
     const own = new Set(props.map((p) => p.path));
     const content = [];
+    // A 3D layer's record is its channels (light.*, camera.*, geo.*, ms.*),
+    // which read below as its values.
+    const role = /^powermove\.3d\.(\w+)$/.exec(item.content?.definition ?? "")?.[1];
+    if (role) content.push(`3D ${role}`);
     for (const [key, raw] of Object.entries(item.content ?? {})) {
+      if (role || (key === "extrusion" && (raw?.enabled !== true || own.has("geo.depth")))) continue;
       if (["asset", "w", "h", "fit"].includes(key) && l.asset) continue;
       if (own.has(`c.${key}`)) continue;
       const v = raw && typeof raw === "object" && !Array.isArray(raw) && "v" in raw ? raw.v : raw;
@@ -1484,12 +1489,11 @@
         const n = Math.max(1, Math.min(48, o.count ?? 5));
         return Array.from({ length: n }, (_, i) => ms(n === 1 ? (a + b) / 2 : a + ((b - a) * (i + 0.5)) / n));
       };
-      const span = o.span ?? (clip ? [clip.from, clip.from + clip.duration] : null);
+      const span = o.span ?? (clip ? [clip.from, clip.from + clip.duration] : target === "composition" ? [0, openComp().duration] : null);
       const times = o.at !== undefined ? (Array.isArray(o.at) ? o.at : [o.at]) : span ? across(span[0], span[1]) : null;
       if (times && !times.every((t) => typeof t === "number" && Number.isFinite(t))) fail(`${usage} Got at ${JSON.stringify(o.at)}.`);
       let frames;
       if (target === "composition" || (clip && !o.source)) {
-        if (!times) fail(usage);
         frames = [];
         for (let i = 0; i < times.length; i += 5) frames.push(...(call("render_frames", { times: times.slice(i, i + 5), measure: region }).measured ?? []));
       } else {
@@ -3394,7 +3398,7 @@
         skipped.push({ range: [s, e], why: "under one frame once kept off the words around it" });
         return false;
       });
-      const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group);
+      const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group && !isFill(x.id));
       const byClip = new Map();
       for (const { s, e, note } of pieces) {
         // Split [s, e] across every overlapping clip along the timeline (e.g.
@@ -3600,7 +3604,7 @@
     const cutSig = () => (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => `${c.id}@${c.time}`).join(",");
     // The clips that play media, in time order (one asset, or all).
     const playing = (asset) => strips()
-      .filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && (!asset || x.assetId === asset) && x.visible !== false && typeof x.sourceIn === "number")
+      .filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && (!asset || x.assetId === asset) && x.visible !== false && typeof x.sourceIn === "number" && !isFill(x.id))
       .sort((a, b) => a.from - b.from);
     // The parts of a source range [a, b] that still play, one per piece (the
     // pictures' pieces when the media has them: a linked sound piece is cut
@@ -7436,6 +7440,60 @@
       if (clean && j.ranked.some((x) => /cuts into/.test(x.problem))) j.settled = "the ear hears the join clean: the edge in the word is by design (a same-word or dip join) or the word's time runs long";
       return j;
     };
+    // Text and shapes with depth, in a finish that looks like what it names.
+    // Metal shows what surrounds it, so it comes with its surroundings: a dim
+    // sky nobody sees and strip softboxes beside the camera, whose reflections
+    // run across the faces as the piece turns.
+    const FINISHES = {
+      gold: [["#F6BE58", 0.2], ["#FFDC94", 0.12], ["#CF8E34", 0.24], ["#8A5A1C", 0.3]],
+      roseGold: [["#EDB09A", 0.2], ["#FFDACB", 0.12], ["#B9715C", 0.24], ["#7C4638", 0.3]],
+      silver: [["#DDE1E6", 0.2], ["#FFFFFF", 0.12], ["#9EA4AD", 0.24], ["#6B7078", 0.3]],
+      steel: [["#8E959F", 0.28], ["#D5DAE0", 0.16], ["#565C66", 0.32], ["#3C4149", 0.35]],
+      copper: [["#E08A5B", 0.22], ["#FFC09A", 0.13], ["#A0522F", 0.26], ["#6A3018", 0.32]],
+    };
+    const SURFACES = ["front", "bevel", "side", "back"];
+    const tint = (hex, k) => `#${[1, 3, 5].map((i) => Math.min(255, Math.round(parseInt(hex.slice(i, i + 2), 16) * k)).toString(16).padStart(2, "0")).join("")}`;
+    const extrude = async (layer, o) => {
+      const known = ["finish", "color", "depth", "bevel", "bevelStyle", "lights"];
+      const unknown = Object.keys(o).filter((k) => !known.includes(k));
+      if (unknown.length) fail(`pm.scene3d.extrude: no option ${unknown.join(", ")}; options are ${known.join(", ")}.`);
+      const finish = o.finish ?? "satin";
+      if (finish !== "satin" && !FINISHES[finish]) fail(`pm.scene3d.extrude: finish is satin, ${Object.keys(FINISHES).join(", ")}; got ${JSON.stringify(finish)}.`);
+      const d = await getLayers(layer);
+      if (d.type !== "text" && d.type !== "shape") fail(`pm.scene3d.extrude takes a text or shape layer; "${d.name}" is a ${d.type} layer.`);
+      const at = (path, dflt) => { const v = d.properties.find((q) => q.path === path)?.value; return typeof v === "number" ? v : dflt; };
+      const plain = (v) => (isObj(v) && "v" in v ? v.v : v);
+      const size = d.type === "text" ? Number(plain(d.content?.size)) || 100 : Math.min(at("c.w", 200), at("c.h", 200));
+      const own = String(o.color ?? plain(d.content?.color) ?? "#E8E2CF").slice(0, 7);
+      const looks = finish === "satin" || o.color !== undefined
+        ? [[own, finish === "satin" ? 0.32 : 0.2], [tint(own, 1.25), finish === "satin" ? 0.16 : 0.12], [tint(own, 0.6), 0.4], [tint(own, 0.5), 0.45]]
+        : FINISHES[finish];
+      const edit3d = (args) => run("edit_3d", args);
+      await edit3d({ operation: "set_extrusion", target: layer, patch: {
+        enabled: true, depth: o.depth ?? Math.max(4, Math.round(size * 0.2)), bevelStyle: o.bevelStyle ?? "convex",
+        bevelDepth: o.bevel ?? Math.min(40, Math.max(1, Math.round(size * 0.025))), quality: "high" } });
+      for (const [i, surface] of SURFACES.entries()) {
+        const [color, roughness] = looks[i];
+        await edit3d({ operation: "set_surface_material_properties", target: layer, surface, patch: { color, roughness, metallic: finish !== "satin" ? 1 : surface === "bevel" ? 0.6 : 0 } });
+      }
+      const lit = async () => ((await run("get_3d_scene", {})).layers ?? []).some((l) => l.role === "light");
+      const lights = [];
+      if (o.lights !== false && (o.lights === true || !(await lit()))) {
+        const comp = openComp();
+        // The scene is six units tall, its origin the frame's centre.
+        const u = 6 / comp.height;
+        const x = (at("position.x", comp.width / 2) - comp.width / 2) * u, y = (comp.height / 2 - at("position.y", comp.height / 2)) * u;
+        const add = async (args) => { lights.push(needId((await edit3d(args)).result?.id, "pm.scene3d.extrude")); };
+        const strip = (name, turn, p) => add({ operation: "add_light", name, light: { type: "area", p: {
+          x: x + 8 * Math.sin((turn * Math.PI) / 180), y, z: 8 * Math.cos((turn * Math.PI) / 180), targetX: x, targetY: y, targetZ: 0, color: "#FFFDF6", ...p } } });
+        const sky = await edit3d({ operation: "set_world", world: { mode: "sky", preset: "overcast", p: { visible: false, intensity: finish === "satin" ? 0.8 : 0.4, sunIntensity: 0 } } });
+        await strip("Sweep", 12, { width: 0.6, height: 6, intensity: 6 });
+        await strip("Wide sweep", -30, { width: 1.8, height: 6, intensity: 3.5 });
+        await strip("Top light", 0, { y: y + 6, z: 3, width: 10, height: 2, intensity: 9 });
+        await edit([sky.result?.id, ...lights].filter(Boolean).map((target) => ({ type: "set_layer", target, patch: { from: d.start, duration: d.duration } })));
+      }
+      return { layer, lights };
+    };
     const variant = async (o) => {
       const from = o.from ?? compositions().find((c) => c.open)?.id ?? fail("No composition is open.");
       const srcComp = compositions().find((c) => c.id === from) ?? fail(`No composition "${from}".`);
@@ -7817,8 +7875,9 @@
     };
 
     const pm = {
-      show: (...frames) => {
+      show: (...given) => {
         // Never throws (w242): what cannot be shown is a warning.
+        const frames = given.flat();
         const ids = frames.map((f) => frameIds.get(f) ?? "");
         if (!ids.length) return { shown: 0 };
         let r;
@@ -7960,6 +8019,7 @@
           return await fn(makePm(checked));
         },
         variant: async (o) => variant(o),
+        open: async (id) => void (await one({ type: "open_composition", target: pm.ids.composition(id) })),
         remove: async (id) => {
           const target = pm.ids.composition(id);
           if (compositions().length <= 1) fail("The last composition can't be deleted.");
@@ -8684,14 +8744,19 @@
         find: async (name) => (await layers()).find((l) => l.name.toLowerCase() === name.toLowerCase()) ?? (await layers()).find((l) => l.name.toLowerCase().includes(name.toLowerCase())),
         get: (idOrIds) => getLayers(idOrIds),
         isClip: (l) => isObj(l) && typeof l.asset === "string" && (l.type === "video" || l.type === "audio") && typeof l.sourceIn === "number",
-        add: async (type, o = {}) => {
+        add: async (type, given = {}) => {
+          // The colour of a solid or a shape is its fill.
+          const { color: fill, x, y, ...rest } = given;
+          const o = fill !== undefined && (type === "solid" || type === "shape") ? { ...rest, content: { color: fill, ...rest.content } } : { ...rest, ...(fill !== undefined ? { color: fill } : {}) };
           const r = await one({
             type: "add_layer", layerType: type, ...(o.name ? { name: o.name } : {}), ...(o.start !== undefined ? { from: o.start } : {}), ...(o.duration !== undefined ? { duration: o.duration } : {}),
             ...(o.index !== undefined ? { index: o.index } : {}), ...(o.blend ? { blend: o.blend } : {}), ...(o.color ? { color: o.color } : {}),
             ...(o.content ? { content: o.content } : {}),
           });
           const id = needId(r.id, "pm.layers.add");
-          const props = Object.entries(o.properties ?? {});
+          // A null's own point is its anchor, so what it carries is placed
+          // from it: a child at (0, 0) sits on it.
+          const props = Object.entries({ ...(type === "null" ? { "anchor.x": 0, "anchor.y": 0 } : {}), ...(x !== undefined ? { "position.x": x } : {}), ...(y !== undefined ? { "position.y": y } : {}), ...o.properties });
           if (props.length) await edit(props.map(([path, value]) => ({ type: "set_property", target: id, path, value, mode: "static" })));
           // Parented the way pm.layers.set parents (w263: add placed in the
           // parent's space, set kept the pose): where it shows at its start.
@@ -9091,8 +9156,12 @@
           const compEnd = tl.duration, fps = tl.fps ?? 30;
           if (o.edit !== undefined && o.edit !== "place" && o.edit !== "insert" && o.edit !== "overwrite") fail(`pm.timeline.insert: edit is "place" (default: on top, nothing moves), "insert" (later clips ripple) or "overwrite" (replaces what plays there); got ${JSON.stringify(o.edit)}.`);
           if (!o.edit || o.edit === "place") {
-            const duration = o.duration ?? Math.min((m.duration ?? m.dur ?? 0) - sourceIn, compEnd - at);
-            if (!(duration > 0)) fail(`There is no room for ${m.name ?? asset} at ${at} s: the composition ends at ${compEnd} s.`);
+            // A clip placed at the end (or past it) makes the composition
+            // longer: the next one of a montage.
+            const whole = (m.duration ?? m.dur ?? 0) - sourceIn;
+            const duration = o.duration ?? (at >= compEnd - 0.5 / fps ? whole : Math.min(whole, compEnd - at));
+            if (!(duration > 0)) fail(`${m.name ?? asset} has nothing to play from ${sourceIn} s: it is ${m.duration ?? m.dur ?? 0} s long.`);
+            if (at >= compEnd - 0.5 / fps) await one({ type: "set_composition", patch: { duration: Number((at + duration).toFixed(6)) } });
             return needId(video({ operation: "insert", assetId: asset, from: at, sourceIn, duration }).layerId, "pm.timeline.insert");
           }
           // Insert and overwrite edits (w263), on whole frames: the new
@@ -9901,6 +9970,7 @@
       scene3d: {
         get: () => run("get_3d_scene", {}),
         edit: (args) => run("edit_3d", args),
+        extrude: (layer, options) => extrude(layer, options ?? {}),
       },
       exports: {
         video: async (o = {}) => {

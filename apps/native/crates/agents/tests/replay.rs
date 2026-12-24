@@ -174,7 +174,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let tools_value = Value::Array(tools);
     assert_eq!(
         replay::sha256(&serde_json::to_vec(&tools_value).unwrap()),
-        "35741a4e2a4d3a21cf76487814b7aa20837c71da78a834be63861c6bb5cc1e28",
+        "7fb36c5bead51b2134d06533ef25bd134c00922eb654df874c1c9b129f1226d8",
         "served MCP tools/list output changed"
     );
     let mut expected = Observations {

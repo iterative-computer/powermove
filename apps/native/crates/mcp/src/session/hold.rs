@@ -5,6 +5,11 @@ use std::{
     sync::{atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
+/// Whether the project still has `id`: a layer, or one of its compositions.
+fn in_project(root: &pm_model::Node, id: &str) -> bool {
+    pm_kernel::model::find_layer(root, id).is_some()
+        || root.get("comps").is_some_and(|comps| comps.get(id).is_some())
+}
 pub(super) struct PendingHold {
     receive: mpsc::Receiver<(Option<Active>, Result<Value>)>,
     cancel: Arc<AtomicBool>,
@@ -146,10 +151,7 @@ impl McpSession {
                     .or_else(|| active.focus.first().map(String::as_str));
                 if let Some(target) = target {
                     if active.known_layers.contains(target)
-                        && view
-                            .snapshot
-                            .root()
-                            .is_none_or(|r| pm_kernel::model::find_layer(r, target).is_none())
+                        && view.snapshot.root().is_none_or(|r| !in_project(r, target))
                     {
                         return Err(Error {
                             code: "target_removed".into(),
@@ -208,6 +210,7 @@ impl McpSession {
             connection_lost: Arc::default(),
             defer_reads: false,
             deferred: None,
+            failed_script: None,
             script_shown: Vec::new(),
             script_not_shown: 0,
             script_watched: Vec::new(),

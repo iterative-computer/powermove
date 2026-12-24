@@ -624,7 +624,7 @@ fn a_watch_names_what_it_takes() {
     let mut s = f.session(Some(CODEX));
     for (script, says) in [
         ("await pm.watch(\"clip\" as LayerId, { start: 0, end: 4 });", "“IMG_6476.MOV” plays 2–11.03 s (composition time)"),
-        ("await pm.watch(\"clip\" as LayerId, { fps: 30 });", "fps is frames a second, above 0 and at most 8"),
+        ("await pm.watch(\"clip\" as LayerId, { fps: 0 });", "fps is frames a second, above 0"),
         ("await pm.watch(\"clip\" as LayerId, { from: 1 } as any);", "no option \"from\"; options are start, end, fps, width, sound"),
         ("await pm.watch(\"nothing\" as LayerId);", "pm.watch(of): \"nothing\" is neither a media asset nor a layer"),
     ] {

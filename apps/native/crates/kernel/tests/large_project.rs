@@ -20,18 +20,20 @@ fn target_bytes() -> usize {
         .unwrap_or(8 << 20)
 }
 /// What one edit may cost, in history and in the journal, once a member passes
-/// the whole-value limit. Under 1 MiB an entry keeps the form shipped readers
+/// the whole-value limit. Under 64 KiB an entry keeps the form shipped readers
 /// load, so it can cost up to that limit.
 const EDIT_BYTES: usize = 32 << 10;
 
 fn project() -> Value {
+    project_of(target_bytes())
+}
+fn project_of(target: usize) -> Value {
     let keys = (0..120)
         .map(|n| format!(r#"{{"id":"k{n}","t":{n},"v":{n},"e":"linear"}}"#))
         .collect::<Vec<_>>()
         .join(",");
     let mut layers = vec![];
     let mut bytes = 0;
-    let target = target_bytes();
     while bytes < target {
         let id = layers.len();
         let layer = format!(
@@ -668,4 +670,24 @@ fn an_edited_operation_history_is_not_archived() {
         );
         previous = path;
     }
+}
+
+/// An agent adds layer after layer in one turn. Its one Undo step holds what
+/// it added, not a copy of the layer list for every layer.
+#[test]
+fn a_turn_of_added_layers_costs_its_layers() {
+    let mut store = DocumentStore::new_untitled(project_of(8 << 10));
+    let mark = store.history_mark();
+    for n in 0..60 {
+        store.execute(add_layer(&format!("new{n}")), Origin::Agent).unwrap();
+    }
+    let apart = store.history().stats().bytes;
+    store.squash_since(&mark, "Agent").unwrap();
+    let together = store.history().stats().bytes;
+    assert!(together < apart / 4, "{together} of {apart}");
+    let added = layer_ids(&store);
+    store.undo().unwrap();
+    assert_eq!(layer_ids(&store).len(), added.len() - 60);
+    store.redo().unwrap();
+    assert_eq!(layer_ids(&store), added);
 }
