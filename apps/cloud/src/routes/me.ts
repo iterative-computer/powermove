@@ -1,17 +1,38 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { ApiError, Me, type MeDto } from '@powermove/registry/wire';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { user } from '../db/auth-schema';
-import { extensions, installs, publishers, userSettings, workspaces } from '../db/schema';
+import type { Db } from '../db/client';
+import { extensions, installs, projectGuests, projects, publishers, userSettings, workspaceMembers, workspaces } from '../db/schema';
 import { apiOf, listingQuery, onlyNewer } from './store';
 import { isReserved } from '../handles';
 import { lineagesFor, toListing } from '../dto';
 import { canViewDetail } from '../lifecycle';
 import { requireSession } from './session';
 import { enforce } from '../abuse';
+import { projectGoneEmail } from '../email';
+import { mail, named, tell } from '../people';
 import { cancelSubscriptionsNow } from '../billing/checkout';
+import { ownWorkspace } from '../access';
+
+/** Refuses to close an account that is the only owner of a team: it is handed over or deleted first. */
+async function leavesNoTeam(tx: Db, userId: string) {
+  const alone = await tx.select({ id: workspaces.id, name: workspaces.name }).from(workspaceMembers).innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
+    .where(and(eq(workspaceMembers.userId, userId), eq(workspaceMembers.role, 'owner'), isNull(workspaces.personalOf), isNull(workspaces.deletedAt),
+      sql`not exists (select 1 from workspace_members other where other.workspace_id = ${workspaces.id} and other.role = 'owner' and other.user_id <> ${userId})`)).orderBy(workspaces.name);
+  if (alone.length) throw new ApiError({ error: 'sole_owner', workspaces: alone });
+}
+/** Tells the guests of the account's own workspace that its projects are going, and answers with who to mail. */
+async function tellGuests(tx: Db, userId: string): Promise<{ email: string; project: string }[]> {
+  const rows = await tx.select({ id: user.id, email: user.email, verified: user.emailVerified, projectId: projects.id, project: projects.name }).from(projectGuests)
+    .innerJoin(projects, and(eq(projects.id, projectGuests.projectId), isNull(projects.deletedAt)))
+    .innerJoin(workspaces, and(eq(workspaces.id, projects.workspaceId), eq(workspaces.personalOf, userId))).innerJoin(user, eq(user.id, projectGuests.userId));
+  const person = await named(tx, userId);
+  for (const row of rows) await tell(tx, [row.id], 'owner_closed_account', { project: { id: row.projectId, name: row.project }, person });
+  return rows.filter((row) => row.verified);
+}
 export const me = new Hono<Env>()
   .get('/', async (c) => {
     const s = requireSession(c);
@@ -112,9 +133,14 @@ export const me = new Hono<Env>()
   )
   .delete('/', async (c) => {
     const s = requireSession(c);
+    await leavesNoTeam(c.var.data.db, s.userId);
     // Aerolite ends with the account: a Stripe failure refuses the delete (503 billing_unavailable).
-    await cancelSubscriptionsNow(c.var.data, c.env, s.userId);
-    await c.var.data.tx(async (tx) => {
+    await cancelSubscriptionsNow(c.var.data, c.env, await ownWorkspace(c.var.data.db, s.userId));
+    const guests = await c.var.data.tx(async (tx) => {
+      // Asked again with the teams held: another owner may have left meanwhile.
+      await tx.execute(sql`select 1 from workspaces where id in (select workspace_id from workspace_members where user_id = ${s.userId}) order by id for update`);
+      await leavesNoTeam(tx, s.userId);
+      const guests = await tellGuests(tx, s.userId);
       // The account's own workspace goes with it.
       await tx.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.personalOf, s.userId));
       await tx.update(publishers).set({ userId: null, tombstonedAt: new Date() }).where(
@@ -132,7 +158,9 @@ export const me = new Hono<Env>()
         }
       }
       await tx.delete(user).where(eq(user.id, s.userId));
+      return guests;
     });
+    for (const { email, project } of guests) await mail(c, email, projectGoneEmail(project));
     return c.body(null, 204);
   })
   .get('/repos', async (c) => {

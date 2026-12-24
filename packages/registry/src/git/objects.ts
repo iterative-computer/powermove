@@ -111,7 +111,8 @@ export async function decodeLoose(bytes: Uint8Array, maxInflatedBytes: number, m
   return { type: match[1] as GitObjectType, body };
 }
 
-export interface TreeEntry { mode: '100644' | '40000'; name: string; sha: string }
+/** `100755` is an executable file: a shared extension may have one, a Store release may not. */
+export interface TreeEntry { mode: '100644' | '100755' | '40000'; name: string; sha: string }
 
 function treeNameBytes(entry: TreeEntry): Uint8Array {
   return encoder.encode(entry.name + (entry.mode === '40000' ? '/' : ''));
@@ -125,7 +126,7 @@ function compareBytes(a: Uint8Array, b: Uint8Array): number {
 }
 
 function validTreeEntry(entry: TreeEntry): void {
-  if ((entry.mode !== '100644' && entry.mode !== '40000') || !entry.name || /[\/\0]/.test(entry.name) || !isSha1Hex(entry.sha)) {
+  if (!['100644', '100755', '40000'].includes(entry.mode) || !entry.name || /[\/\0]/.test(entry.name) || !isSha1Hex(entry.sha)) {
     throw new GitCodecError('bad_header', 'Invalid tree entry');
   }
 }
@@ -144,7 +145,7 @@ export function encodeTree(entries: TreeEntry[]): Uint8Array {
   return concat(parts);
 }
 
-export function parseTree(body: Uint8Array): TreeEntry[] {
+export function parseTree(body: Uint8Array, { executables = false } = {}): TreeEntry[] {
   const entries: TreeEntry[] = [];
   const seen = new Set<string>();
   let offset = 0;
@@ -154,8 +155,8 @@ export function parseTree(body: Uint8Array): TreeEntry[] {
     let header: string;
     try { header = decoder.decode(body.subarray(offset, nul)); }
     catch { throw new GitCodecError('bad_header'); }
-    const match = /^(100644|40000) (.+)$/.exec(header);
-    if (!match) throw new GitCodecError('bad_header');
+    const match = /^(100644|100755|40000) (.+)$/.exec(header);
+    if (!match || (match[1] === '100755' && !executables)) throw new GitCodecError('bad_header');
     const entry: TreeEntry = { mode: match[1] as TreeEntry['mode'], name: match[2]!, sha: bytesToHex(body.subarray(nul + 1, nul + 21)) };
     validTreeEntry(entry);
     if (seen.has(entry.name) || (entries.length && compareBytes(treeNameBytes(entries[entries.length - 1]!), treeNameBytes(entry)) >= 0)) {

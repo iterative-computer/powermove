@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { withData } from './db';
 import { stack, subscribe, type Stack } from './billing-helpers';
 import { user } from '../src/db/auth-schema';
-import { subscriptions } from '../src/db/schema';
+import { stripeCustomers, subscriptions, workspaces } from '../src/db/schema';
 
 /* GAPS #2 and #3: deleting an account ends its Aerolite in Stripe first, and a failed payment answers its own code. */
 
@@ -34,6 +34,21 @@ for (const [name, setup] of [
       } finally { await s.stop(); }
     }));
 }
+
+test("deleting a team ends its plan in Stripe first, and a Stripe failure keeps the team", () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    const { subscriptionId } = await subscribe(s);
+    const team = await (await s.request('/v2/workspaces', { json: { name: 'Studio' } })).json() as { id: string };
+    for (const table of [stripeCustomers, subscriptions]) await data.db.update(table).set({ workspaceId: team.id });
+    const deleted = async () => (await data.db.select().from(workspaces).where(eq(workspaces.id, team.id)))[0]!.deletedAt !== null;
+    s.stripe.failRequests(/^DELETE \/v1\/subscriptions/);
+    expect([(await s.request(`/v2/workspaces/${team.id}`, { method: 'DELETE' })).status, await deleted()]).toEqual([503, false]);
+    s.stripe.failRequests(null);
+    expect([(await s.request(`/v2/workspaces/${team.id}`, { method: 'DELETE' })).status, await deleted()]).toEqual([204, true]);
+    expect(s.stripe.state.subscriptions.get(subscriptionId)!.status).toBe('canceled');
+  } finally { await s.stop(); }
+}));
 
 test('deleting an account that never subscribed makes no Stripe call; one with only an open Checkout expires it', async () =>
   withData(async (data) => {

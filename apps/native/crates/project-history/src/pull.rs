@@ -1,0 +1,319 @@
+//! A pull happens completely or not at all, even if the app quits halfway.
+//!
+//! 1. [`ProjectHistory::stage`] gives a folder to put everything a pull will
+//!    write in. Nothing the app uses has changed.
+//! 2. [`Stage::ready`] writes `pull.json`: the version to move to and what
+//!    the client needs to do the rest. Until it is on the disk a crash leaves
+//!    everything as it was; from then on the pull is finished, now or at the
+//!    next launch.
+//! 3. [`ProjectHistory::finish`] has the client do its [`Steps`], then moves
+//!    the history and clears the journal.
+//!
+//! At launch, before any project opens and after the extension writer's own
+//! recovery, [`unfinished`] names the projects with a pull to finish and
+//! [`ProjectHistory::recover`] finishes one. A pull that failed twice isn't
+//! tried again by itself: the person can [set it
+//! aside](ProjectHistory::set_aside), and the project opens as it is.
+//!
+//! A step may be run again after a crash in it, or after it was done, so each
+//! must come out the same when it finds its work done already.
+use crate::{
+    Error, Fault, ProjectHistory, Result, SavedFile, all, fault, storage, write_whole,
+};
+use pm_ext_history::{Lock, ObjectId};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Tries before a pull waits for the person.
+const TRIES: u32 = 2;
+
+/// A pull that is ready: what [`Steps`] are given.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pull {
+    /// This Mac's newest version when the pull was prepared.
+    #[serde(with = "id::option")]
+    pub from: Option<ObjectId>,
+    /// The version the project moves to: the cloud's, or the merge with it.
+    #[serde(with = "id")]
+    pub to: ObjectId,
+    /// The cloud's newest version.
+    #[serde(with = "id")]
+    pub cloud: ObjectId,
+    /// The undo step's name ("Pulled 3 changes from Chike").
+    pub label: String,
+    /// The client's own list of what it staged and where it goes. Paths in
+    /// it are checked by the client again when it uses them.
+    pub writes: serde_json::Value,
+    #[serde(default)]
+    tries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<String>,
+}
+impl Pull {
+    /// Why the last try failed (`None`: it was cut short, or never tried).
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+}
+
+/// What a pull does outside the history, in this order. The app's client
+/// supplies them; `pull` and the staged files in `stage` are all a step may
+/// rely on, since after a crash nothing else is left. A step's error is shown
+/// to the person.
+pub trait Steps {
+    /// Swap the staged extension folders in, through the extension writer.
+    fn extensions(&mut self, pull: &Pull, stage: &Path) -> std::result::Result<(), String>;
+    /// Register fonts and publish the staged media.
+    fn media(&mut self, pull: &Pull, stage: &Path) -> std::result::Result<(), String>;
+    /// Put the document in place: one undo step where the project is open.
+    fn document(&mut self, pull: &Pull, stage: &Path) -> std::result::Result<(), String>;
+    /// Save the project file, and say which file that made.
+    fn save(&mut self, pull: &Pull, stage: &Path) -> std::result::Result<SavedFile, String>;
+}
+
+/// What a launch found of a project's pull.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// There was none, or one that never became ready: nothing had changed.
+    Nothing,
+    /// It is finished now.
+    Finished(ObjectId),
+    /// It failed again, or had failed twice before and was not tried: the
+    /// person decides ([`ProjectHistory::finish`] or
+    /// [`ProjectHistory::set_aside`]).
+    Waiting(Pull),
+}
+
+/// Where a pull puts what it will write. Dropped without
+/// [`Stage::ready`], the pull never happened.
+pub struct Stage<'a> {
+    history: &'a ProjectHistory,
+    from: Option<ObjectId>,
+    _pulling: Lock,
+}
+impl Stage<'_> {
+    /// An empty folder for the staged files.
+    pub fn dir(&self) -> PathBuf {
+        self.history.staged()
+    }
+    /// From here the pull finishes, whatever happens. Refused, changing
+    /// nothing, when the history moved since the stage was made: go back to
+    /// saving and merging.
+    pub fn ready(
+        self,
+        to: ObjectId,
+        cloud: ObjectId,
+        label: &str,
+        writes: serde_json::Value,
+    ) -> Result<Pull> {
+        let history = self.history;
+        let _held = history.lock()?;
+        let repo = history.existing()?;
+        if history.head()? != self.from {
+            return Err(Error::Moved);
+        }
+        // The moves the end makes can't be refused then: checked here.
+        let forward = |of, past: Option<ObjectId>| match past {
+            Some(past) => repo.contains(of, past),
+            None => Ok(true),
+        };
+        if !forward(to, self.from)?
+            || !forward(to, Some(cloud))?
+            || !forward(cloud, history.cloud_head()?)?
+        {
+            return Err(storage("a pull must move the history forward"));
+        }
+        let new = |id: ObjectId| -> Result<()> {
+            Ok(repo.flush(repo.version(id)?.tree, self.from, id)?)
+        };
+        new(to)?;
+        new(cloud)?;
+        flush_folder(&history.staged())?;
+        let pull = Pull {
+            from: self.from,
+            to,
+            cloud,
+            label: label.to_owned(),
+            writes,
+            tries: 0,
+            failure: None,
+        };
+        fault(Fault::BeforeReady);
+        history.write_pull(&pull)?;
+        Ok(pull)
+    }
+}
+
+impl ProjectHistory {
+    fn journal(&self) -> PathBuf {
+        self.dir().join("pull.json")
+    }
+    fn pulling(&self) -> PathBuf {
+        self.dir().join("pull")
+    }
+    fn staged(&self) -> PathBuf {
+        self.pulling().join("staged")
+    }
+    /// Whether a pull is ready and not finished.
+    pub fn pull_waiting(&self) -> bool {
+        fs::symlink_metadata(self.journal()).is_ok()
+    }
+    /// The pull that is ready and not finished.
+    pub fn pull(&self) -> Result<Option<Pull>> {
+        match fs::read(self.journal()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(storage),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn write_pull(&self, pull: &Pull) -> Result<()> {
+        write_whole(
+            &self.journal(),
+            &serde_json::to_vec_pretty(pull).map_err(storage)?,
+        )
+    }
+    /// Starts a pull with an empty folder to stage in. What an earlier one
+    /// staged and never made ready is removed.
+    pub fn stage(&self) -> Result<Stage<'_>> {
+        let pulling = Lock::take(&self.pulling())?;
+        if self.pull_waiting() {
+            return Err(Error::PullUnfinished);
+        }
+        remove_folder(&self.staged())?;
+        fs::create_dir_all(self.staged())?;
+        Ok(Stage {
+            history: self,
+            from: self.head()?,
+            _pulling: pulling,
+        })
+    }
+    /// Does the steps of the pull that is ready, then moves the history to
+    /// it. A failure leaves it ready: finishing again starts from the first
+    /// step.
+    pub fn finish(&self, steps: &mut dyn Steps) -> Result<ObjectId> {
+        let _pulling = Lock::take(&self.pulling())?;
+        let mut pull = self.pull()?.ok_or_else(|| storage("no pull to finish"))?;
+        // Counted before it is tried, so a try that takes the app down with
+        // it counts too.
+        pull.tries += 1;
+        pull.failure = None;
+        self.write_pull(&pull)?;
+        let done = self.run(&pull, steps);
+        if let Err(e) = &done {
+            pull.failure = Some(e.to_string());
+            self.write_pull(&pull)?;
+        }
+        done
+    }
+    fn run(&self, pull: &Pull, steps: &mut dyn Steps) -> Result<ObjectId> {
+        let stage = self.staged();
+        steps.extensions(pull, &stage).map_err(Error::Step)?;
+        steps.media(pull, &stage).map_err(Error::Step)?;
+        steps.document(pull, &stage).map_err(Error::Step)?;
+        let file = steps.save(pull, &stage).map_err(Error::Step)?;
+        fault(Fault::BeforeRefs);
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        self.move_cloud(&repo, pull.cloud)?;
+        fault(Fault::BetweenRefs);
+        // Moved already when a crash came after this.
+        if self.head()? != Some(pull.to) {
+            repo.point(crate::MAIN, pull.to, pull.from)?;
+        }
+        let mut sidecar = self.sidecar()?;
+        sidecar.file = Some(file);
+        self.write_sidecar(&sidecar)?;
+        fault(Fault::BeforeCleared);
+        fs::remove_file(self.journal())?;
+        fs::File::open(self.dir())?.sync_all()?;
+        let _ = remove_folder(&self.staged());
+        Ok(pull.to)
+    }
+    /// Finishes what a crash or a failure left of a pull, once per launch.
+    pub fn recover(&self, steps: &mut dyn Steps) -> Result<Recovery> {
+        let Some(pull) = self.pull()? else {
+            let _pulling = Lock::take(&self.pulling())?;
+            remove_folder(&self.staged())?;
+            return Ok(Recovery::Nothing);
+        };
+        if pull.tries >= TRIES {
+            return Ok(Recovery::Waiting(pull));
+        }
+        match self.finish(steps) {
+            Ok(to) => Ok(Recovery::Finished(to)),
+            Err(_) => Ok(self.pull()?.map_or(Recovery::Nothing, Recovery::Waiting)),
+        }
+    }
+    /// Gives up on a pull that can't be finished: the project opens as its
+    /// file is now, and the cloud's version can be pulled again later. What
+    /// steps already did stays (each is whole by itself); a file they saved
+    /// is noticed at its next open and becomes a version. The journal is kept
+    /// under another name, whatever it holds.
+    pub fn set_aside(&self) -> Result<()> {
+        let _pulling = Lock::take(&self.pulling())?;
+        if self.pull_waiting() {
+            fs::rename(self.journal(), self.dir().join("pull-set-aside.json"))?;
+            fs::File::open(self.dir())?.sync_all()?;
+        }
+        remove_folder(&self.staged())
+    }
+}
+
+/// The projects of `profile` with something of a pull left.
+pub fn unfinished(profile: &Path) -> Vec<ProjectHistory> {
+    all(profile)
+        .into_iter()
+        .filter(|h| h.pull_waiting() || h.staged().is_dir())
+        .collect()
+}
+
+fn remove_folder(folder: &Path) -> Result<()> {
+    match fs::remove_dir_all(folder) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+/// Everything staged is on the disk before the journal says so.
+fn flush_folder(folder: &Path) -> Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            flush_folder(&entry.path())?;
+        } else if kind.is_file() {
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    fs::File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
+mod id {
+    use pm_ext_history::ObjectId;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(id: &ObjectId, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(id)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectId, D::Error> {
+        let hex = String::deserialize(d)?;
+        ObjectId::from_hex(hex.as_bytes()).map_err(D::Error::custom)
+    }
+    pub mod option {
+        use super::*;
+        pub fn serialize<S: Serializer>(id: &Option<ObjectId>, s: S) -> Result<S::Ok, S::Error> {
+            match id {
+                Some(id) => super::serialize(id, s),
+                None => s.serialize_none(),
+            }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ObjectId>, D::Error> {
+            Option::<String>::deserialize(d)?
+                .map(|hex| ObjectId::from_hex(hex.as_bytes()).map_err(D::Error::custom))
+                .transpose()
+        }
+    }
+}

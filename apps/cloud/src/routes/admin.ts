@@ -1,9 +1,12 @@
 import { Hono, type Context } from 'hono';
 import { and, desc, eq, ilike, isNotNull, or, sql, type SQL } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
-import { Admin, ApiError, type AdminAccount, type AdminExtension, type AdminGrant, type AdminLogEntry, type AdminPublisher } from '@powermove/registry/wire';
+import { Admin, ApiError, type AdminAccount, type AdminExtension, type AdminGrant, type AdminLogEntry, type AdminPublisher, type Detail, type WorkspaceReport } from '@powermove/registry/wire';
 import type { Env } from '../env';
-import { admins, aeroBlocks, extensions, installs, moderationLog, publishers, releases, repos } from '../db/schema';
+import { admins, aeroBlocks, extensions, installs, moderationLog, projects, publishers, releases, repos, workspaceReports, workspaces } from '../db/schema';
+import { lockProject, lockWorkspace } from '../access';
+import type { Db } from '../db/client';
+import { ownersOf, record, tell } from '../people';
 import { aeroOverview } from '../billing/analytics';
 import { user, session, account as authAccount } from '../db/auth-schema';
 import { listing } from './repo-management';
@@ -79,6 +82,14 @@ async function grantRows(c: Context<Env>, where?: SQL): Promise<AdminGrant[]> {
     .from(admins).innerJoin(user, eq(user.id, admins.userId)).leftJoin(grantor, eq(grantor.id, admins.grantedBy))
     .where(where).orderBy(admins.grantedAt, admins.userId);
   return rows.map((row) => ({ user: row.user, grantedAt: row.grant.grantedAt.toISOString(), grantedBy: row.grantor }));
+}
+
+/** Logs a suspension, or its end, and tells the workspace's owners. */
+async function suspension(tx: Db, admin: string, suspended: boolean, reason: string, about: Pick<Detail, 'workspace' | 'project'>, workspaceId: string) {
+  const what = suspended ? 'suspended' : 'unsuspended';
+  await tx.insert(moderationLog).values({ ...(about.project ? { projectId: about.project.id } : { workspaceId }), action: suspended ? 'suspend' : 'unsuspend', reason, actor: admin });
+  await tell(tx, (await ownersOf(tx, [workspaceId])).get(workspaceId)!.map((owner) => owner.id), what, about);
+  await record(tx, workspaceId, null, what, about);
 }
 
 export const adminRoutes = new Hono<Env>()
@@ -208,6 +219,44 @@ export const adminRoutes = new Hono<Env>()
     const [owner] = await c.var.data.db.select().from(publishers).where(eq(publishers.id, repo.ownerId)).limit(1);
     return c.json(await listing(c, repo, owner!));
   })
+  .get('/workspace-reports', async (c) => {
+    const { db } = c.var.data;
+    const rows = await db.select({ report: workspaceReports, reporter: account, workspace: workspaces, project: projects }).from(workspaceReports)
+      .innerJoin(workspaces, eq(workspaces.id, workspaceReports.workspaceId)).leftJoin(projects, eq(projects.id, workspaceReports.projectId))
+      .leftJoin(user, eq(user.id, workspaceReports.reporterId)).orderBy(desc(workspaceReports.createdAt), desc(workspaceReports.id)).limit(100);
+    const owners = await ownersOf(db, [...new Set(rows.map((row) => row.workspace.id))], true);
+    return c.json({ items: rows.map(({ report, reporter, workspace, project }): WorkspaceReport => ({
+      id: report.id, reason: report.reason, createdAt: report.createdAt.toISOString(), reporter,
+      workspace: { id: workspace.id, name: workspace.name, suspended: workspace.suspendedAt !== null, owners: owners.get(workspace.id)!.flatMap(({ id, name, email }) => email ? [{ id, name, email }] : []) },
+      project: project && { id: project.id, name: project.name, suspended: project.suspendedAt !== null },
+    })) });
+  })
+  .post('/workspaces/:workspaceId/suspension', async (c) => {
+    const s = requireSession(c), { workspaceId } = Admin.SuspendWorkspace.Req.shape.params.parse(c.req.param());
+    const { suspended, reason } = Admin.SuspendWorkspace.Req.shape.body.parse(await c.req.json().catch(() => null));
+    await c.var.data.tx(async (tx) => {
+      await lockWorkspace(tx, workspaceId);
+      const [row] = await tx.select().from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
+      if (!row) throw new ApiError({ error: 'not_found' });
+      if ((row.suspendedAt !== null) === suspended) return;
+      await tx.update(workspaces).set({ suspendedAt: suspended ? new Date() : null }).where(eq(workspaces.id, workspaceId));
+      await suspension(tx, s.userId, suspended, reason, { workspace: { id: row.id, name: row.name } }, workspaceId);
+    });
+    return c.body(null, 204);
+  })
+  .post('/projects/:projectId/suspension', async (c) => {
+    const s = requireSession(c), { projectId } = Admin.SuspendProject.Req.shape.params.parse(c.req.param());
+    const { suspended, reason } = Admin.SuspendProject.Req.shape.body.parse(await c.req.json().catch(() => null));
+    await c.var.data.tx(async (tx) => {
+      await lockProject(tx, projectId);
+      const [row] = await tx.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+      if (!row) throw new ApiError({ error: 'not_found' });
+      if ((row.suspendedAt !== null) === suspended) return;
+      await tx.update(projects).set({ suspendedAt: suspended ? new Date() : null }).where(eq(projects.id, projectId));
+      await suspension(tx, s.userId, suspended, reason, { project: { id: row.id, name: row.name } }, row.workspaceId);
+    });
+    return c.body(null, 204);
+  })
   .get('/admins', async (c) => c.json({ items: await grantRows(c) }))
   .post('/admins', async (c) => {
     const s = requireSession(c);
@@ -243,12 +292,14 @@ export const adminRoutes = new Hono<Env>()
     const targetUser = alias(user, 'target_user');
     const rows = await c.var.data.db.select({
       entry: moderationLog, actorEmail: actorUser.email, actorHandle: actorPublisher.handle,
-      repoHandle: extensions.handle, repoSlug: extensions.slug, publisherHandle: targetPublisher.handle, userEmail: targetUser.email,
+      repoHandle: extensions.handle, repoSlug: extensions.slug, publisherHandle: targetPublisher.handle, userEmail: targetUser.email, workspaceName: workspaces.name, projectName: projects.name,
     }).from(moderationLog)
       .leftJoin(actorUser, eq(actorUser.id, moderationLog.actor))
       .leftJoin(actorPublisher, eq(sql`${actorPublisher.id}::text`, moderationLog.actor))
       .leftJoin(extensions, eq(extensions.repoId, moderationLog.repoId))
       .leftJoin(targetPublisher, eq(targetPublisher.id, moderationLog.publisherId))
+      .leftJoin(workspaces, eq(workspaces.id, moderationLog.workspaceId))
+      .leftJoin(projects, eq(projects.id, moderationLog.projectId))
       .leftJoin(targetUser, eq(targetUser.id, moderationLog.userId))
       .orderBy(desc(moderationLog.createdAt), desc(moderationLog.id)).limit(limit ?? 100);
     return c.json({
@@ -257,6 +308,8 @@ export const adminRoutes = new Hono<Env>()
         actor: { id: entry.actor, label: row.actorEmail ?? (row.actorHandle ? `@${row.actorHandle}` : null) },
         target: entry.repoId ? { kind: 'repo', id: entry.repoId, label: row.repoSlug ? `${row.repoHandle}/${row.repoSlug}` : null }
           : entry.publisherId ? { kind: 'publisher', id: entry.publisherId, label: row.publisherHandle ? `@${row.publisherHandle}` : null }
+          : entry.workspaceId ? { kind: 'workspace', id: entry.workspaceId, label: row.workspaceName }
+          : entry.projectId ? { kind: 'project', id: entry.projectId, label: row.projectName }
           : entry.userId ? { kind: 'user', id: entry.userId, label: row.userEmail }
           : null,
       })),
