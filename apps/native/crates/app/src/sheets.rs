@@ -201,6 +201,24 @@ impl OpenSheet {
         let popup = control.downcast::<NSPopUpButton>().ok()?;
         usize::try_from(popup.indexOfSelectedItem()).ok()
     }
+    /// Whether the radio or checkbox `id` is on.
+    pub fn on(&self, id: &str) -> bool {
+        let button = self.sheet.controls.get(id).and_then(|c| c.downcast_ref::<objc2_app_kit::NSButton>());
+        button.is_some_and(|b| b.state() == objc2_app_kit::NSControlStateValueOn)
+    }
+    /// The segment chosen of a [`Sheet::choice`], if one is.
+    pub fn chosen(&self, id: &str) -> Option<usize> {
+        let control = self.sheet.controls.get(id)?;
+        let control = control.downcast_ref::<objc2_app_kit::NSSegmentedControl>()?;
+        usize::try_from(control.selectedSegment()).ok()
+    }
+    pub fn choose(&self, id: &str, segment: usize) {
+        if let Some(control) = (self.sheet.controls.get(id))
+            .and_then(|c| c.downcast_ref::<objc2_app_kit::NSSegmentedControl>())
+        {
+            control.setSelectedSegment(segment as isize);
+        }
+    }
     pub fn select(&self, id: &str, index: usize) {
         if let Some(popup) = self
             .sheet

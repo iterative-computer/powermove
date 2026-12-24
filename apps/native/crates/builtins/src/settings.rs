@@ -105,12 +105,33 @@ impl Backend {
         {
             remember["binding"] = fields["account.remember"].clone();
         }
+        // Approved Macs stand before the page's last card, Delete Account.
+        let macs = self.workspace_rows("account");
+        let last = rows.iter().position(|r| r["id"] == "account.delete").unwrap_or(rows.len());
+        rows.splice(last..last, macs);
+        rows.extend(self.workspace_rows("workspaces"));
         rows.extend(self.providers_rows());
         rows.push(notification_row());
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
         let on = self.kernel.state().settings.get("agentUserMcpServers")
             == Some(&pm_model::Value::Bool(true));
         rows.push(user_mcp_row(on, &self.native.facts["userMcp"]));
+        rows
+    }
+    /// The app's rows about the account's workspaces, for `section`: a
+    /// field or a choice acts through its native binding lease.
+    fn workspace_rows(&mut self, section: &str) -> Vec<Value> {
+        let rows = self.native.facts["workspaces"]["rows"].as_array().cloned().unwrap_or_default();
+        let mut rows: Vec<Value> = rows.into_iter().filter(|r| r["section"] == section).collect();
+        for row in &mut rows {
+            if !matches!(row["control"].as_str(), Some("text" | "choice")) {
+                continue;
+            }
+            let id = row["id"].as_str().unwrap_or_default().to_owned();
+            if let Ok(fields) = self.fields(&json!([id])) {
+                row["binding"] = fields[&id].clone();
+            }
+        }
         rows
     }
     /// Settings › Providers: three providers, each for its harness (the
@@ -994,6 +1015,36 @@ impl Backend {
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            // A workspace's page and Approved Macs: the app asks, signs and
+            // calls the cloud. What a row's button is for is what the page
+            // showed, never what the panel says.
+            Some("row")
+                if action["action"]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with("workspaces.")) =>
+            {
+                let id = &action["id"];
+                let rows = self.native.facts["workspaces"]["rows"].as_array();
+                let row = rows.and_then(|rows| rows.iter().find(|r| r["id"] == *id));
+                let row = row.filter(|r| r["action"] == action["action"] || r["secondaryAction"] == action["action"]);
+                let target = row.ok_or("That isn’t offered any more")?["target"].clone();
+                self.native.platform.push((
+                    "workspaces.settings".into(),
+                    json!({"id": id, "action": action["action"], "target": target}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write")
+                if action["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("workspaces.")) =>
+            {
+                self.native.platform.push((
+                    "workspaces.settings".into(),
+                    json!({"id": action["id"], "value": action["value"]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("row")
                 if action["action"]
                     .as_str()
@@ -1521,6 +1572,7 @@ fn destructive(action: &str) -> bool {
             | "providers.claude.sign-out"
             | "providers.anthropic.remove"
     ) || action.starts_with("storage.delete.")
+        || action.starts_with("workspaces.")
 }
 /// (v1.2.0 SettingsScreen): Sign In… while signed out; the identity with Sign
 /// Out, Remember Installs and Delete Account… while signed in.

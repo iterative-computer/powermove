@@ -5751,6 +5751,44 @@ fn storage_rows_show_without_a_project_and_a_new_measurement_republishes() {
         "storage.delete.backups"
     ));
 }
+/// Settings › Workspaces: the cloud's answer shows as it comes, and a press is
+/// passed on with what the row was about, never with what the panel says.
+#[test]
+fn workspace_rows_republish_and_act_on_what_they_showed() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "builtin-application".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", true).unwrap();
+    let fact = |person: Value| {
+        json!({"workspaces":{"rows":[
+            {"id":"workspaces.which","section":"workspaces","group":"Workspace","label":"Workspace",
+             "control":"choice","value":"a","options":[{"v":"a","label":"Mine"},{"v":"b","label":"Studio"}]},
+            person]}})
+    };
+    let guest = |of: &str| {
+        json!({"id":"workspaces.guest.kit","section":"workspaces","group":"Guests","label":"Kit",
+            "control":"action","action":"workspaces.remove-guest","actionLabel":"Remove…","target":[of,"kit"]})
+    };
+    backend.native.facts = fact(guest("film")).into();
+    let before = backend.settings_snapshot().unwrap();
+    let rows = before["rows"].as_array().unwrap();
+    let which = rows.iter().find(|r| r["id"] == "workspaces.which").unwrap();
+    assert!(which["binding"].as_str().is_some_and(|b| !b.is_empty()));
+    backend.native.facts = fact(guest("trailer")).into();
+    let after = backend.settings_snapshot().unwrap();
+    assert_ne!(after["revision"], before["revision"]);
+    let mut press = |action: &str| {
+        let action = json!({"type":"row","id":"workspaces.guest.kit","action":action,"target":["other","ana"]});
+        backend.native_command("panel.settings", &json!({"revision":after["revision"],"action":action}))
+            .map(|_| std::mem::take(&mut backend.native.platform))
+    };
+    let asked = press("workspaces.remove-guest").unwrap();
+    assert_eq!(asked.last().unwrap().1["target"], json!(["trailer","kit"]));
+    assert!(press("workspaces.delete").is_err());
+}
 /// PM-435: Settings › Extensions turns an extension off and then on again,
 /// each time with the revision of the page it was shown on.
 #[test]
@@ -8817,6 +8855,7 @@ fn v4_surface_catalog_excludes_settings_and_accepts_safe_panel_slots() {
             "tools",
             "add",
             "tasks",
+            "sync",
             "agent",
             "export",
             "panelLibrary"
@@ -9379,7 +9418,7 @@ fn toolbar_source_declares_native_defaults_and_a_replacement_can_reorder_remove_
     let (rev, list) = panels.toolbar_declaration_since(u64::MAX).unwrap();
     let defaults = list[0]["items"].as_array().unwrap();
     assert_eq!(defaults.iter().map(|i| i["kind"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
+        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:sync", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
     let graph = graph_of(r#"
         export async function mount(env) {
             env.native("toolbar.declare", [
@@ -9869,6 +9908,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "ext.workspace.rename",
     "ext.workspace.reset",
     "ext.workspace.update",
+    "workspaces.settings",
 ];
 /// The two queues, gated by what they queue (`host.enqueue/<type>`,
 /// `platform.enqueue/<operation>`), never by their own name.

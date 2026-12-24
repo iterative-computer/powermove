@@ -71,6 +71,8 @@ fn open<'a>(
                 Outbound::Command(name) => format!("command {name}"),
                 Outbound::Opening { name, .. } => format!("ghost {name}"),
                 Outbound::OpenEnded => "ghost ended".into(),
+                Outbound::OpenShared(id) => format!("open shared {id}"),
+                Outbound::Share(id) => format!("share {id}"),
             })
         })
     };

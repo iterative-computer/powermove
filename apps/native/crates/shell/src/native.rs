@@ -2042,7 +2042,8 @@ const VARIANT_SEGMENTS: [isize; 2] = [SELECT_SEGMENT, SHAPE_SEGMENT];
 const TOOL_SEGMENT: f64 = 34.;
 /// The toolbar's symbol buttons: name (a `TOOLBAR` slot, whose index is the
 /// item's tag), symbol, label.
-const TOOLBAR_BUTTONS: [(&str, &str, &str); 4] = [
+const TOOLBAR_BUTTONS: [(&str, &str, &str); 5] = [
+    ("sync", "sync.done", "Shared Project"),
     ("agent", "sparkles", "Agent"),
     ("export", "square.and.arrow.up", "Export"),
     ("panelLibrary", "square.grid.2x2", "Panels"),
@@ -2138,12 +2139,13 @@ mod toolbar_tag_tests {
         assert_eq!(shown, slots);
     }
 }
-const TOOLBAR: [&str; 9] = [
+const TOOLBAR: [&str; 10] = [
     "home",
     "title",
     "tools",
     "add",
     "tasks",
+    "sync",
     "agent",
     "export",
     "panelLibrary",
@@ -3418,12 +3420,12 @@ define_class!(
 );
 /// The toolbar's items in order. Home and the tabs lead; the tools and Add
 /// stand in the middle between two flexible spaces; the task pill (only
-/// while a task runs), Agent, Export, a space, then Panels and Settings
+/// while a task runs), a shared project's push and pull, Agent, Export, a space, then Panels and Settings
 /// trail. Home is the strip's first cell, not an item of its own. A space
 /// keeps the pill its own capsule (side by side, the system joins two
 /// items' glass into one); while the pill is hidden the flexible space
 /// before it takes that room, so nothing else moves.
-const TOOLBAR_ORDER: [&str; 12] = [
+const TOOLBAR_ORDER: [&str; 13] = [
     "title",
     FLEXIBLE,
     "tools",
@@ -3431,6 +3433,7 @@ const TOOLBAR_ORDER: [&str; 12] = [
     FLEXIBLE,
     "tasks",
     SPACE,
+    "sync",
     "agent",
     "export",
     SPACE,
@@ -3545,6 +3548,18 @@ pub(crate) fn toolbar_symbol(s: &str, label: &str, t: &Tokens) -> Retained<NSIma
         objc2_app_kit::NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
     image.imageWithSymbolConfiguration(&config).unwrap_or(image)
 }
+/// Where a shared project is against the cloud, for its toolbar item. The app
+/// says it in words; a project that isn't shared has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub title: String,
+    pub tooltip: String,
+    /// A symbol name (`crate::icons`), unless something is moving.
+    pub symbol: &'static str,
+    /// While pushing or pulling: the share done, once it is known.
+    pub moving: Option<Option<u8>>,
+}
+
 /// The export activity shown in the toolbar. An absent activity means idle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportActivity {
@@ -3589,6 +3604,10 @@ fn export_toolbar_formats_activity() {
 }
 
 fn export_progress_image(percent: Option<u8>) -> Retained<NSImage> {
+    progress_image(percent, "Export progress")
+}
+/// A ring and the share of it done.
+fn progress_image(percent: Option<u8>, label: &str) -> Retained<NSImage> {
     let draw = block2::RcBlock::new(move |rect: NSRect| -> objc2::runtime::Bool {
         let center = NSPoint::new(
             rect.origin.x + rect.size.width / 2.,
@@ -3620,7 +3639,7 @@ fn export_progress_image(percent: Option<u8>) -> Retained<NSImage> {
     });
     let image = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(16., 16.), false, &draw);
     image.setTemplate(true);
-    image.setAccessibilityDescription(Some(objc2_foundation::ns_string!("Export progress")));
+    image.setAccessibilityDescription(Some(&NSString::from_str(label)));
     image
 }
 
@@ -5088,6 +5107,7 @@ fn sync_flat_button_from_toolbar_item(
     let title = match name {
         "export" => export_activity.map_or_else(|| item.title().to_string(), |a| a.title()),
         "tasks" => shown_task_status.map_or_else(|| item.title().to_string(), |t| t.pill()),
+        "sync" => item.title().to_string(),
         _ => String::new(),
     };
     btn.setTitle(&NSString::from_str(&title));
@@ -5311,13 +5331,13 @@ fn apply_toolbar_controls_on_delegate(
 
         if matches!(
             name.as_str(),
-            "add" | "export" | "panelLibrary" | "tasks"
+            "add" | "export" | "panelLibrary" | "tasks" | "sync"
         ) {
             let class = if name == "add" { "menuButton" } else { "button" };
             let resolved = registry.resolve(tokens, class, "toolbar", &format!("toolbar.{name}"));
             let mut item = item;
-            if matches!(name.as_str(), "add" | "tasks" | "export" | "panelLibrary") {
-                let is_stock_item = if matches!(name.as_str(), "export" | "panelLibrary") {
+            if matches!(name.as_str(), "add" | "tasks" | "export" | "panelLibrary" | "sync") {
+                let is_stock_item = if matches!(name.as_str(), "export" | "panelLibrary" | "sync") {
                     !delegate
                         .ivars()
                         .flat_menu_items
@@ -5872,6 +5892,10 @@ impl ToolbarDelegate {
         if name == "settings" {
             item.setVisibilityPriority(NSToolbarItemVisibilityPriorityHigh);
         }
+        if name == "sync" {
+            // Until the project says how it stands (`Host::set_sync`).
+            item.setHidden(true);
+        }
         if name == "export" {
             item.setTitle(&NSString::from_str(label));
             item.setStyle(NSToolbarItemStyle::Prominent);
@@ -6119,6 +6143,17 @@ impl Host {
                 );
             }
         } else {
+            self.apply_toolbar_appearance(&item);
+        }
+    }
+
+    /// Shows how the window's shared project stands, or hides the item.
+    pub fn set_sync(&mut self, status: Option<SyncStatus>) {
+        if self.sync == status {
+            return;
+        }
+        self.sync = status;
+        if let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("sync")) {
             self.apply_toolbar_appearance(&item);
         }
     }
@@ -6927,8 +6962,13 @@ impl Host {
         let task = (target == "tasks")
             .then_some(self.shown_task_status.as_ref())
             .flatten();
-        let task_title = task.map(|task| NSString::from_str(&task.pill()));
-        let task_tip = task.map(|task| NSString::from_str(&task.spoken()));
+        let sync = (target == "sync").then_some(self.sync.as_ref()).flatten();
+        let task_title = (task.map(|task| task.pill()))
+            .or_else(|| sync.map(|sync| sync.title.clone()))
+            .map(|title| NSString::from_str(&title));
+        let task_tip = (task.map(|task| task.spoken()))
+            .or_else(|| sync.map(|sync| sync.tooltip.clone()))
+            .map(|tip| NSString::from_str(&tip));
         let title = toolbar_caption(patch, || {
             task_title.as_deref().unwrap_or(&base.label).to_string()
         })
@@ -6948,7 +6988,11 @@ impl Host {
         let icon = patch.and_then(|p| p.icon.as_deref()).and_then(|icon| {
             extension_toolbar_image(icon, &item.label().to_string(), &self.tokens)
         });
-        let task_image = task.map(|task| task_toolbar_image(task, 0., &self.tokens));
+        let task_image = (task.map(|task| task_toolbar_image(task, 0., &self.tokens)))
+            .or_else(|| sync.map(|sync| match sync.moving {
+                Some(share) => progress_image(share, &sync.title),
+                None => toolbar_symbol(sync.symbol, &sync.title, &self.tokens),
+            }));
         item.setImage(
             icon.as_deref()
                 .or(task_image.as_deref())
@@ -7059,6 +7103,7 @@ impl Host {
                 return;
             }
             "tasks" => task.is_none(),
+            "sync" => sync.is_none() || self.aside(),
             "agent" => {
                 if let Some(button) = agent_launcher_button(&self._toolbar) {
                     button.set_toolbar_mod(patch.cloned());
@@ -8537,6 +8582,7 @@ pub struct Host {
     last_geometry: Option<Option<SlotGeometry>>,
     _toolbar: Retained<NSToolbar>,
     export_activity: Option<ExportActivity>,
+    sync: Option<SyncStatus>,
     /// What the toolbar's Agent item shows, and the timer that turns its
     /// working ring.
     agent_status: AgentStatus,
@@ -8814,6 +8860,7 @@ impl Host {
             last_geometry: None,
             _toolbar: toolbar,
             export_activity: None,
+            sync: None,
             agent_status: AgentStatus::default(),
             task_status: None,
             shown_task_status: None,
@@ -10648,7 +10695,7 @@ impl Host {
         for item in self._toolbar.items().to_vec() {
             let name = item.itemIdentifier().to_string();
             // The tabs stay, as in v1's title bar on Home.
-            if matches!(name.as_str(), "tools" | "add" | "export") {
+            if matches!(name.as_str(), "tools" | "add" | "export" | "sync") {
                 let class = match name.as_str() {
                     "tools" => "segmented",
                     "add" => "menuButton",
@@ -10659,6 +10706,7 @@ impl Host {
                     .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{name}"))
                     .hidden;
                 let hidden = aside
+                    || (name == "sync" && self.sync.is_none())
                     || style_hidden
                     || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name);
                 hide_toolbar_item(&item, hidden);
@@ -17514,6 +17562,7 @@ fn resolve_toolbar_order_supports_spacers_custom_items_and_restores_default() {
             FLEXIBLE,
             "title",
             "tasks",
+            "sync",
             "agent",
             "export",
             "panelLibrary",

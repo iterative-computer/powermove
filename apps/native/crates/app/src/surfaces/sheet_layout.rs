@@ -131,6 +131,8 @@ pub mod native {
         pub controls: BTreeMap<String, Retained<NSControl>>,
         pub layout: SheetLayout,
         items: Vec<Item>,
+        /// Items from here on scroll once the sheet would be too tall.
+        scroll_from: Option<usize>,
         footer_message: OnceCell<Retained<NSTextField>>,
         /// The footer's button order and leading button, once laid out.
         buttons_order: RefCell<Option<(Vec<String>, Option<String>)>>,
@@ -184,6 +186,7 @@ pub mod native {
                 controls: BTreeMap::new(),
                 layout,
                 items: Vec::new(),
+                scroll_from: None,
                 footer_message: OnceCell::new(),
                 buttons_order: RefCell::new(None),
                 placed: RefCell::new(Vec::new()),
@@ -281,6 +284,15 @@ pub mod native {
             size.width = size.width.min(self.layout.value_column);
             size.height = size.height.max(self.layout.field);
             self.titled(label).trailing.push((view.into(), size));
+        }
+        /// A row that says something and has no control: its value is text,
+        /// on the middle of the row as its label is.
+        pub fn fact(&mut self, label: &str, value: &str) {
+            let value = NSTextField::labelWithString(&NSString::from_str(value), self.mtm);
+            value.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            let mut size = fitting(&value);
+            size.width = size.width.min(self.layout.value_column);
+            self.titled(label).trailing.push((value.into_super().into_super(), size));
         }
         /// A right-aligned number field, its id and AX label set.
         fn number_field(
@@ -482,6 +494,12 @@ pub mod native {
             switch.setEnabled(enabled);
             self.control(id, label, switch.into_super());
         }
+        /// A choice between a few things named in the control itself, none of
+        /// them made until one is clicked.
+        pub fn choice(&mut self, id: &str, label: &str, options: &[&str]) {
+            let control = pm_shell::native_control::segments(self.mtm, options);
+            self.control(id, label, control);
+        }
         pub fn control(&mut self, id: &str, label: &str, control: Retained<NSControl>) {
             control.setFocusRingType(NSFocusRingType::None);
             control.setAccessibilityLabel(Some(&NSString::from_str(label)));
@@ -560,6 +578,28 @@ pub mod native {
                 self.place(true);
             }
         }
+        /// What follows is a list as long as it has to be: it scrolls between
+        /// the lines above and the buttons once the sheet would be taller
+        /// than it is wide. Not for a sheet that uses [`Sheet::show_row`].
+        pub fn scroll_from_here(&mut self) {
+            self.scroll_from = Some(self.items.len());
+        }
+        /// The view that scrolls `length` of the sheet from `top`, `shown` of
+        /// it at a time, and what it scrolls.
+        fn scroller(&self, top: f64, length: f64, shown: f64, total: f64) -> Retained<NSView> {
+            let width = self.layout.width;
+            let frame = NSRect::new(NSPoint::new(0., total - top - shown), NSSize::new(width, shown));
+            let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(self.mtm), frame);
+            scroll.setDrawsBackground(false);
+            scroll.setHasVerticalScroller(true);
+            scroll.setAutohidesScrollers(true);
+            let list = NSRect::new(NSPoint::new(0., 0.), NSSize::new(width, length));
+            let list = NSView::initWithFrame(NSView::alloc(self.mtm), list);
+            scroll.setDocumentView(Some(&list));
+            self.content.addSubview(&scroll);
+            list.scrollPoint(NSPoint::new(0., length));
+            list
+        }
         fn place(&self, animate: bool) {
             let order = self.buttons_order.borrow();
             let Some((order, leading)) = order.as_ref() else {
@@ -606,7 +646,11 @@ pub mod native {
             // A hairline between two rows of one card, as Settings' groups.
             let mut rules: Vec<f64> = Vec::new();
             let (mut y, mut card, mut after_line) = (l.inset, None::<f64>, false);
+            let mut list_top = None;
             for (index, item) in self.items.iter().enumerate() {
+                if self.scroll_from == Some(index) {
+                    list_top = Some(y);
+                }
                 match item {
                     Item::Editor(scroll, height) => {
                         if let Some(top) = card.take() {
@@ -727,6 +771,8 @@ pub mod native {
             if let Some(top) = card {
                 cards.push((top, y));
             }
+            // What of the list doesn't fit is scrolled to; the rest moves up.
+            let list_end = y;
             // The buttons: a Mac sheet's, at the trailing edge under the form.
             let tallest = self
                 .buttons
@@ -753,7 +799,10 @@ pub mod native {
                     NSRect::new(NSPoint::new(l.inset, y), b.frame().size),
                 ));
             }
-            let total = (y + tallest + l.inset).ceil();
+            let mut total = (y + tallest + l.inset).ceil();
+            let list = list_top.map(|top| (top, list_end - top, (total - l.width).max(0.)));
+            let list = list.filter(|(_, length, over)| *over > 0. && length > over);
+            total -= list.map_or(0., |(.., over)| over);
             // A relayout places everything from the top of the sheet as it
             // stands, then eases the sheet to its new height: every view
             // keeps its distance from the top while it does.
@@ -774,6 +823,25 @@ pub mod native {
                     r.size,
                 )
             };
+            let list = list.map(|(top, length, over)| {
+                (top, length, over, self.scroller(top, length, length - over, total))
+            });
+            // Where a view goes, and where in it.
+            let place = |frame: NSRect| -> (Retained<NSView>, NSRect) {
+                let at = frame.origin.y;
+                match &list {
+                    Some((top, length, _, list)) if at >= *top && at < top + length => {
+                        let up = length - (at - top) - frame.size.height;
+                        let origin = NSPoint::new(frame.origin.x.round(), up.round());
+                        (list.clone(), NSRect::new(origin, frame.size))
+                    }
+                    Some((top, _, over, _)) if at >= *top => {
+                        let origin = NSPoint::new(frame.origin.x, at - over);
+                        (self.content.clone(), flipped(NSRect::new(origin, frame.size)))
+                    }
+                    _ => (self.content.clone(), flipped(frame)),
+                }
+            };
             for stale in self.placed.borrow_mut().drain(..) {
                 stale.removeFromSuperview();
             }
@@ -785,11 +853,10 @@ pub mod native {
                 card.setBorderWidth(0.);
                 card.setCornerRadius(t.metrics.group_radius.into());
                 card.setFillColor(&colour(t.colors.fill));
-                card.setFrame(flipped(NSRect::new(
+                boxes.push((card, NSRect::new(
                     NSPoint::new(l.inset, top),
                     NSSize::new(l.card_width(), bottom - top),
                 )));
-                boxes.push(card);
             }
             let hairline = 1. / self.window.backingScaleFactor().max(1.);
             for top in rules {
@@ -798,29 +865,27 @@ pub mod native {
                 rule.setTitlePosition(NSTitlePosition::NoTitle);
                 rule.setBorderWidth(0.);
                 rule.setFillColor(&colour(t.colors.separator));
-                rule.setFrame(flipped(NSRect::new(
+                boxes.push((rule, NSRect::new(
                     NSPoint::new(l.text_x(), top),
                     NSSize::new(l.card_width() - 2. * l.pad, hairline),
                 )));
-                boxes.push(rule);
             }
             // Cards, then hairlines, under every control.
-            for placed in boxes.iter().rev() {
-                self.content.addSubview_positioned_relativeTo(
-                    placed,
-                    NSWindowOrderingMode::Below,
-                    None,
-                );
+            for (placed, frame) in boxes.iter().rev() {
+                let (parent, frame) = place(*frame);
+                placed.setFrame(frame);
+                parent.addSubview_positioned_relativeTo(placed, NSWindowOrderingMode::Below, None);
             }
-            *self.placed.borrow_mut() = boxes;
+            *self.placed.borrow_mut() = boxes.into_iter().map(|(placed, _)| placed).collect();
             let mut previous: Option<Retained<NSView>> = None;
             for (view, frame) in frames {
-                view.setFrame(flipped(frame));
+                let (parent, frame) = place(frame);
+                view.setFrame(frame);
                 // A view already in the sheet stays put: re-adding it would
                 // end an edit. A row left out until now joins it in reading
                 // order, after the view laid out before it.
                 if !animate {
-                    self.content.addSubview(&view);
+                    parent.addSubview(&view);
                 } else if unsafe { view.superview() }.is_none() {
                     self.content.addSubview_positioned_relativeTo(
                         &view,
