@@ -12,12 +12,15 @@ import { projectGuests, projects, workspaceMembers, workspaces } from './db/sche
 import type { Env } from './env';
 import { V2Error } from './v2-error';
 
-/** Who is asking. A signed-in person for now; anything else that may read a project (a render job) is a kind of its
-    own, never a person's sign-in handed over. */
+/** Who is asking. A signed-in person for now; anything else that may read a project is a kind of its own, never a person's
+    sign-in handed over. A machine that renders is to be one: `{ kind: 'render', requestId }`, let into the project of the
+    request it took and no other, to read that version (`versionOf`) with the request's extensions and to finish it. */
 export type Caller = { kind: 'person'; userId: string };
 export type Role = 'owner' | 'member';
 export interface Member { workspaceId: string; role: Role; /** The person's own workspace, which only ever has them. */ personal: boolean }
-export interface ProjectAccess { projectId: string; workspaceId: string; as: Role | 'guest' }
+/** Where someone is at work, and as what: a project, or without one the Library of their own workspace. */
+export interface Place { projectId: string | null; workspaceId: string; as: Role | 'guest' }
+export interface ProjectAccess extends Place { projectId: string }
 export interface Hold {
   /** For a transaction that writes on the strength of the answer: nobody's access here changes until it ends, and one
       that waited for a removal sees the person gone. `change` is for one that itself changes the thing asked about, or
@@ -48,6 +51,18 @@ export async function ownWorkspace(db: Db, userId: string): Promise<string> {
   const [row] = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.personalOf, userId)).limit(1);
   if (!row) throw new V2Error(401, 'unauthorized');
   return row.id;
+}
+
+/** The caller's own Library. Only ever theirs, so no request names it. */
+export async function ownLibrary(tx: Db, caller: Caller, hold?: Hold): Promise<Place> {
+  const { workspaceId, role } = await memberOf(tx, caller, await ownWorkspace(tx, caller.userId), hold);
+  return { projectId: null, workspaceId, as: role };
+}
+
+/** For what only a project has, such as media. */
+export function atProject({ projectId, ...place }: Place): ProjectAccess {
+  if (projectId === null) throw new V2Error(400, 'bad_request');
+  return { ...place, projectId };
 }
 
 /** The workspace a request spends from or pays for: the one it names in `X-Powermove-Workspace`, if the caller is in it,
