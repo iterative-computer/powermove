@@ -28,6 +28,14 @@ pub struct Surface {
     pub volume: f64,
 }
 
+/// The same solid, once it is known not to cross itself. Without `touches`,
+/// faces that only come within rounding of each other are fine.
+pub fn checked(mesh: Mesh, touches: bool) -> Result<Mesh> {
+    let mut m = Surface::build(mesh, true, touches)?.mesh;
+    m.analytic_clean = true;
+    Ok(m)
+}
+
 impl Surface {
     #[inline(always)]
     pub fn tri(&self, id: usize) -> Triangle {
@@ -49,7 +57,12 @@ impl Surface {
     /// O(T log T) triangle-vs-triangle intersection scan while STILL verifying exact
     /// O(E) manifoldness, Euler genus, and positive signed volume!
     pub fn new(mesh: Mesh, full_self_check: bool) -> Result<Self> {
-        let (genus, components) = if !full_self_check && mesh.analytic_clean {
+        Self::build(mesh, full_self_check, true)
+    }
+
+    fn build(mesh: Mesh, full_self_check: bool, touches: bool) -> Result<Self> {
+        let known = mesh.known_genus != Mesh::GENUS_UNKNOWN;
+        let (genus, components) = if !full_self_check && mesh.analytic_clean && known {
             mesh.verify_watertight_fast()?;
             (mesh.known_genus as usize, 1)
         } else {
@@ -95,7 +108,7 @@ impl Surface {
             s.nodes.reserve(s.tris.len() / 2 + 4);
             let len = s.tris.len();
             s.build_bvh(0, len);
-            s.validate_self_intersection()?;
+            s.validate_self_intersection(touches)?;
         } else {
             let bb = s.mesh.bounds();
             s.nodes.push(Node {
@@ -159,7 +172,7 @@ impl Surface {
     }
 
     /// Zero-allocation stack BVH self-intersection test!
-    fn validate_self_intersection(&self) -> Result<()> {
+    fn validate_self_intersection(&self, touches: bool) -> Result<()> {
         let mut left_budget = 4_000_000usize;
         let mut stack = [0u32; 96];
         for i in 0..self.tris.len() {
@@ -209,10 +222,12 @@ impl Surface {
                     if obb.gap_sq(tbb) > EPS * EPS {
                         continue;
                     }
-                    if crossings(tri, other).is_some()
-                        || crossings(other, tri).is_some()
-                        || coplanar_overlap(tri, other)
-                    {
+                    let hits = [crossings(tri, other), crossings(other, tri)];
+                    let through = hits.iter().flatten().any(|h| h.1);
+                    // Bodies may touch at a corner, where each has its own copy.
+                    let touch = touches && !tri.iter().any(|p| other.contains(p))
+                        && (hits.iter().any(|h| h.is_some()) || coplanar_overlap(tri, other));
+                    if through || touch {
                         return Err("self-intersection in solid");
                     }
                 }

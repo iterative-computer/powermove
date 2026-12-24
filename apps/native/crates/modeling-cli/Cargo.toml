@@ -18,7 +18,8 @@ test = false
 pm-modeling-core = { path = "../modeling-core", default-features = false }
 
 [profile.release]
-opt-level = "z"
+# As fast as 3 here, and smaller.
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 panic = "abort"

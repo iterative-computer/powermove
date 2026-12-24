@@ -227,9 +227,122 @@ pub fn render_preview_png(items: &[PreviewItem<'_>], view: &str, size: usize) ->
 }
 
 // ============================================================================
-// Pure-Rust zero-dependency PNG encoder (stored zlib blocks + CRC32 + Adler32)
-// Fast (<1 ms), ~60 lines, adds ~1 KB to binary!
+// PNG encoder: row filters, then runs with fixed Huffman codes. Previews are
+// mostly flat, so this shrinks them some fifty times in one quick pass.
 // ============================================================================
+
+struct Bits {
+    out: Vec<u8>,
+    hold: u64,
+    count: u32,
+}
+
+impl Bits {
+    /// Append the low `n` bits of `v`, lowest first.
+    #[inline(always)]
+    fn put(&mut self, v: u32, n: u32) {
+        self.hold |= (v as u64) << self.count;
+        self.count += n;
+        while self.count >= 8 {
+            self.out.push(self.hold as u8);
+            self.hold >>= 8;
+            self.count -= 8;
+        }
+    }
+
+    /// Append a symbol of the fixed literal and length code.
+    #[inline(always)]
+    fn symbol(&mut self, s: u32) {
+        let (code, n) = match s {
+            0..=143 => (0x30 + s, 8),
+            144..=255 => (0x190 + s - 144, 9),
+            256..=279 => (s - 256, 7),
+            _ => (0xC0 + s - 280, 8),
+        };
+        self.put(code.reverse_bits() >> (32 - n), n);
+    }
+
+    /// Repeat the `len` bytes, 3 to 258, that began `back` bytes ago.
+    fn repeat(&mut self, len: usize, back: usize) {
+        let l = (len - 3) as u32;
+        if len == 258 {
+            self.symbol(285);
+        } else if l < 8 {
+            self.symbol(257 + l);
+        } else {
+            let k = l.ilog2() - 2;
+            self.symbol(261 + k * 4 + ((l >> k) & 3));
+            self.put(l & ((1 << k) - 1), k);
+        }
+        let d = (back - 1) as u32;
+        let k = d.max(2).ilog2() - 1;
+        let code = if d < 4 { d } else { k * 2 + (d >> k) };
+        self.put(code.reverse_bits() >> 27, 5);
+        if d >= 4 {
+            self.put(d & ((1 << k) - 1), k);
+        }
+    }
+}
+
+/// Compress text for a zip archive: each run of bytes seen in the last 32 KB
+/// becomes a pointer to where it was.
+pub fn deflate(raw: &[u8]) -> Vec<u8> {
+    let mut b = Bits { out: Vec::with_capacity(raw.len() / 3 + 64), hold: 0, count: 0 };
+    b.put(0b011, 3); // last block, fixed codes
+    let mut seen = vec![[usize::MAX; 4]; 1 << 14];
+    let mut i = 0;
+    while i < raw.len() {
+        let (mut len, mut back) = (0, 0);
+        if let Some(q) = raw.get(i..i + 4) {
+            let key = u32::from_le_bytes([q[0], q[1], q[2], q[3]]).wrapping_mul(0x9E37_79B1) >> 18;
+            let row = &mut seen[key as usize];
+            for &at in row.iter().filter(|&&at| at < i && i - at <= 32768) {
+                let n = raw[i..].iter().zip(&raw[at..]).take(258).take_while(|(a, b)| a == b).count();
+                if n > len {
+                    (len, back) = (n, i - at);
+                }
+            }
+            row.copy_within(..3, 1);
+            row[0] = i;
+        }
+        if len >= 4 {
+            b.repeat(len, back);
+            i += len;
+        } else {
+            b.symbol(raw[i] as u32);
+            i += 1;
+        }
+    }
+    b.symbol(256);
+    b.put(0, 7);
+    b.out
+}
+
+fn deflate_runs(raw: &[u8]) -> Vec<u8> {
+    let mut b = Bits { out: Vec::with_capacity(raw.len() / 16 + 64), hold: 0, count: 0 };
+    b.out.extend_from_slice(&[0x78, 0x01]);
+    b.put(0b011, 3); // last block, fixed codes
+    let mut i = 0;
+    while i < raw.len() {
+        let v = raw[i];
+        b.symbol(v as u32);
+        i += 1;
+        let mut run = raw[i..].iter().take_while(|&&x| x == v).count();
+        i += run;
+        while run >= 3 {
+            // Never leave a rest too short to be a run of its own.
+            let len = if run > 258 && run < 261 { run - 3 } else { run.min(258) };
+            b.repeat(len, 1);
+            run -= len;
+        }
+        for _ in 0..run {
+            b.symbol(v as u32);
+        }
+    }
+    b.symbol(256);
+    b.put(0, 7);
+    b.out
+}
 
 // Fast 16-entry nibble CRC32 (4x faster than bitwise loop, only 64 bytes of table!)
 const CRC_NIB: [u32; 16] = [
@@ -239,7 +352,7 @@ const CRC_NIB: [u32; 16] = [
     0x9B64_C2B0, 0x86D3_D2D4, 0xA00A_E278, 0xBDBDF21C,
 ];
 
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc ^= b as u32;
@@ -260,27 +373,30 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 pub fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     let stride = (w as usize) * 3;
-    let raw_len = (h as usize) * (stride + 1);
-    let blocks = raw_len.div_ceil(65535);
-    let mut out = Vec::with_capacity(64 + raw_len + blocks * 5);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // RGB
-    push_chunk(&mut out, b"IHDR", &ihdr);
-
-    // Build zlib stream with uncompressed DEFLATE blocks (zero CPU compression time!)
-    let mut raw = Vec::with_capacity(raw_len);
+    let mut raw = Vec::with_capacity(h as usize * (stride + 1));
     for y in 0..h as usize {
-        raw.push(0); // filter type None
-        raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
+        let row = &rgb[y * stride..(y + 1) * stride];
+        // The difference to the pixel above or to the one on the left,
+        // whichever leaves more zeros.
+        let above = if y > 0 { &rgb[(y - 1) * stride..y * stride] } else { row };
+        let up = if y > 0 { row.iter().zip(above).filter(|(a, b)| a == b).count() } else { 0 };
+        let left = row[3..].iter().zip(row).filter(|(a, b)| a == b).count();
+        if up >= left {
+            raw.push(2);
+            if y > 0 {
+                raw.extend(row.iter().zip(above).map(|(a, b)| a.wrapping_sub(*b)));
+            } else {
+                raw.extend_from_slice(row);
+            }
+        } else {
+            raw.push(1);
+            raw.extend_from_slice(&row[..3]);
+            raw.extend(row[3..].iter().zip(row).map(|(a, b)| a.wrapping_sub(*b)));
+        }
     }
-    // Fast chunked Adler-32 (modulo once every 5552 bytes instead of every byte -> 10x faster!)
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
+    let mut zlib = deflate_runs(&raw);
+    // Adler-32, taking the remainder as rarely as 32 bits allow.
+    let (mut s1, mut s2) = (1u32, 0u32);
     for chunk in raw.chunks(5552) {
         for &b in chunk {
             s1 += b as u32;
@@ -289,23 +405,16 @@ pub fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
         s1 %= 65521;
         s2 %= 65521;
     }
-    let adler = (s2 << 16) | s1;
+    zlib.extend_from_slice(&(s2 << 16 | s1).to_be_bytes());
 
-    let mut zlib = Vec::with_capacity(2 + raw.len() + blocks * 5 + 4);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let len = (raw.len() - pos).min(65535);
-        let is_last = pos + len >= raw.len();
-        zlib.push(if is_last { 1 } else { 0 });
-        let l16 = len as u16;
-        zlib.extend_from_slice(&l16.to_le_bytes());
-        zlib.extend_from_slice(&(!l16).to_le_bytes());
-        zlib.extend_from_slice(&raw[pos..pos + len]);
-        pos += len;
-    }
-    zlib.extend_from_slice(&adler.to_be_bytes());
+    let mut out = Vec::with_capacity(64 + zlib.len());
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB
+    push_chunk(&mut out, b"IHDR", &ihdr);
     push_chunk(&mut out, b"IDAT", &zlib);
     push_chunk(&mut out, b"IEND", &[]);
     out

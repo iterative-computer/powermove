@@ -1489,6 +1489,36 @@ impl Renderer {
         Ok((bytes, ms))
     }
 
+    /// The product still of [`Self::render_instant_cycles`], filtered by a
+    /// denoiser the caller supplies once the trace has finished. A program that
+    /// renders one picture can compile that denoiser on another thread meanwhile.
+    /// Returns `None`, having traced nothing, when this frame is no product still.
+    pub fn render_product_still(
+        &mut self, sample_scale: u32, bounces: u32,
+        denoiser: impl FnOnce() -> Result<crate::oidn::Denoiser, String>,
+    ) -> Option<Result<(Vec<u8>, f64), String>> {
+        if !self.product_still(crate::oidn::Quality::High) || self.adaptive_enabled
+            || !(1..=self.detail_samples.min(128)).contains(&sample_scale)
+        {
+            return None;
+        }
+        let start = Instant::now();
+        let previous = (self.live, self.instant_neural, self.instant_cycles);
+        (self.live, self.instant_neural, self.instant_cycles) = (false, false, false);
+        self.trace_batches(
+            self.detail_samples.min(128), bounces, true, 64, sample_scale, 0,
+            &|| false, false, None, true,
+        );
+        self.ensure_post();
+        self.ensure_aovs(true);
+        self.wait();
+        self.timings.trace_deferred = false;
+        self.timings.trace_ms = start.elapsed().as_secs_f64() * 1000.;
+        let pixels = denoiser().and_then(|d| self.resolve_product(&d, &|| false, true));
+        (self.live, self.instant_neural, self.instant_cycles) = previous;
+        Some(pixels.map(|p| (p, start.elapsed().as_secs_f64() * 1000.)))
+    }
+
     fn product_still(&self, quality: crate::oidn::Quality) -> bool {
         matches!(quality, crate::oidn::Quality::High)
             && self.refine && self.uses_hardware_rt() && self.precompute_caustics

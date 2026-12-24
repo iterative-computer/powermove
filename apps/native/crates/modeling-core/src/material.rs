@@ -79,8 +79,13 @@ impl Material {
         }
     }
 
-    #[inline(never)]
+    /// The preset of that name, or a plain grey material.
     pub fn preset(name: &str) -> Self {
+        Self::known(name).unwrap_or_else(|| Self::from_srgb(name, [180, 186, 194], 0.0, 0.45))
+    }
+
+    #[inline(never)]
+    pub fn known(name: &str) -> Option<Self> {
         // (names, rgb, met*100, rough*100, cc*100, ccr*100, tr*100, ior*100)
         const PRESETS: &[(&str, [u8; 3], u8, u8, u8, u8, u8, u8)] = &[
             ("chrome", [232, 236, 240], 100, 5, 0, 5, 0, 150),
@@ -88,6 +93,14 @@ impl Material {
             ("steel", [204, 208, 214], 100, 23, 0, 5, 0, 150),
             ("brushed", [198, 202, 208], 100, 26, 0, 5, 0, 150),
             ("anodized", [160, 166, 174], 92, 34, 0, 5, 0, 150),
+            ("aluminum", [214, 217, 222], 100, 32, 0, 5, 0, 150),
+            ("aluminium", [214, 217, 222], 100, 32, 0, 5, 0, 150),
+            ("paint", [198, 62, 54], 0, 28, 80, 5, 0, 150),
+            ("fabric", [120, 124, 130], 0, 92, 0, 5, 0, 150),
+            ("leather", [112, 66, 42], 0, 55, 0, 5, 0, 150),
+            ("concrete", [168, 166, 160], 0, 88, 0, 5, 0, 150),
+            ("marble", [236, 234, 230], 0, 18, 30, 8, 0, 150),
+            ("clay", [186, 108, 78], 0, 85, 0, 5, 0, 150),
             ("brass", [218, 178, 92], 100, 14, 0, 5, 0, 150),
             ("gold", [238, 196, 102], 100, 12, 0, 5, 0, 150),
             ("copper", [216, 134, 96], 100, 18, 0, 5, 0, 150),
@@ -95,8 +108,9 @@ impl Material {
             ("wood", [132, 74, 38], 0, 36, 35, 14, 0, 150),
             ("enamel", [28, 62, 56], 0, 16, 70, 6, 0, 150),
             ("lacquer", [28, 62, 56], 0, 16, 70, 6, 0, 150),
-            ("ceramic", [242, 240, 235], 0, 34, 12, 23, 0, 150),
-            ("porcelain", [242, 240, 235], 0, 34, 12, 23, 0, 150),
+            // A clear glaze over a satin body.
+            ("ceramic", [242, 240, 235], 0, 30, 60, 6, 0, 150),
+            ("porcelain", [242, 240, 235], 0, 30, 60, 6, 0, 150),
             ("rubber", [34, 36, 40], 0, 72, 0, 5, 0, 150),
             ("soft-touch", [34, 36, 40], 0, 72, 0, 5, 0, 150),
             ("plastic", [32, 32, 35], 0, 24, 0, 5, 0, 150),
@@ -116,9 +130,9 @@ impl Material {
                 m.clearcoat_roughness = ccr as f32 * 0.01;
                 m.transmission = tr as f32 * 0.01;
                 m.ior = ior as f32 * 0.01;
-                return m;
+                return Some(m);
             }
         }
-        Self::from_srgb(name, [180, 186, 194], 0.0, 0.45)
+        None
     }
 }
