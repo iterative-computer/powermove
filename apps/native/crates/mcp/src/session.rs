@@ -1366,17 +1366,16 @@ impl McpSession {
                 .extensions
                 .clone()
                 .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
-            let staging = session
+            let stage = session
                 .stage
-                .as_ref()
-                .map(|stage| stage.staging.clone())
+                .clone()
                 .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
             drop(host);
             let id = args["id"].as_str().unwrap_or_default();
             return if name == "stage_fork_rebase" {
-                crate::extensions::rebase(extensions.as_ref(), id, &staging)
+                crate::extensions::rebase(extensions.as_ref(), id, &stage)
             } else {
-                crate::extensions::fork(extensions.as_ref(), id, args["forkId"].as_str(), &staging)
+                crate::extensions::fork(extensions.as_ref(), id, args["forkId"].as_str(), &stage.staging)
             };
         }
         // Every session is an agent's (in-app runs and external MCP clients

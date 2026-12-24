@@ -172,3 +172,43 @@ fn a_shared_project_goes_on_loading_what_an_undo_may_bring_back() {
     let needs = Registry::read(f.profile()).unwrap().needs("p1");
     assert_eq!(needs, ["glow".to_owned(), "tint".to_owned()].into());
 }
+
+/// A copied project (`PM_PROJECT_COPY`) with the copied Library it was made
+/// with (`PM_PROFILE_COPY`): every extension it uses is in its lock, and
+/// everything those depend on.
+#[test]
+#[ignore = "needs a copied profile and project"]
+fn a_real_projects_lock_is_whole() {
+    let from = |name| PathBuf::from(std::env::var_os(name).expect(name));
+    let f = Fixture::new(&[]);
+    let copied = std::process::Command::new("cp")
+        .args(["-Rc".into(), from("PM_PROFILE_COPY").join("extensions"), f.profile().to_owned()])
+        .status();
+    assert!(copied.unwrap().success());
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let kernel = actor.handle();
+    let opened = pm_kernel::project_io::open_project(&from("PM_PROJECT_COPY"), Default::default()).unwrap();
+    kernel.open("real", pm_kernel::OpenSource::File(opened)).wait().unwrap().unwrap();
+    let published = kernel.published("real").unwrap();
+    let root = published.snapshot.document.root().unwrap();
+    let scope = crate::app_host::ProjectExtensions::default();
+    let found = || crate::project_extensions::find(root, &kernel.state(), f.profile(), "real", &scope);
+    let library = found().library;
+    let started = std::time::Instant::now();
+    let lock = found().lock(f.profile(), "real", &Value::Null).unwrap();
+    let first = started.elapsed();
+    let ids: BTreeSet<_> = lock.entries.iter().map(|e| e.id.as_str()).collect();
+    assert!(!ids.is_empty());
+    for id in &ids {
+        let manifest = library[*id].manifest.as_ref().unwrap();
+        for needs in manifest["dependsOn"].as_array().into_iter().flatten() {
+            let needs = needs.as_str().unwrap();
+            assert!(ids.contains(needs) || !library.contains_key(needs), "{id} needs {needs}");
+        }
+    }
+    f.commit(&lock);
+    let started = std::time::Instant::now();
+    let again = found().lock(f.profile(), "real", &lock.json).unwrap();
+    eprintln!("{ids:?}, missing {:?}; {first:?}, then {:?}", lock.missing, started.elapsed());
+    assert_eq!(again.json, lock.json);
+}

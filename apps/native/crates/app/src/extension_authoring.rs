@@ -137,6 +137,9 @@ impl ExtensionHost for AppExtensions {
     fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
     }
+    fn project_roots(&self, project: &str) -> Vec<PathBuf> {
+        pm_ext_history::registry::project_roots(&self.profile, project)
+    }
     fn history(&self) -> PathBuf {
         self.profile.join("agent-change-history")
     }
