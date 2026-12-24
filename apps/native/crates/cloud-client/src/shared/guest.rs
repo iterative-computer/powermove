@@ -12,7 +12,7 @@ use crate::{
     person::Action,
     wire::{
         ExtensionCloudId, ExtensionId,
-        sync::{ExtensionTree, HeldExtension, Refs, Stamp},
+        sync::{ExtensionTree, Guests, HeldExtension, Refs},
     },
 };
 use pm_ext_history::{Choices, Files, History};
@@ -37,7 +37,7 @@ impl Settled {
 #[derive(Clone, Debug)]
 pub struct GuestChange {
     pub extension: Extension,
-    pub by: Option<Stamp>,
+    pub by: Guests,
     /// What it was made from; nothing for an extension they brought.
     pub before: Files,
     pub after: Files,
@@ -71,12 +71,12 @@ impl Shared<'_> {
             fetch_tree(self.cloud, whose, &history, &key, "change", held.tree.0, None, self.transfer)?;
             Ok(GuestChange {
                 extension: extension(held),
-                by: held.guest.clone(),
+                by: held.guests.clone(),
                 before,
                 after: history.files(&key, held.tree.0)?,
             })
         };
-        refs.held.iter().filter(|held| held.guest.is_some()).map(read).collect()
+        refs.held.iter().filter(|held| !held.guests.accepted()).map(read).collect()
     }
     /// Adds a guest's change to the library: the person says yes to exactly
     /// the version shown, it merges with what the library has by now, and
@@ -88,12 +88,12 @@ impl Shared<'_> {
         let link = self.linked()?;
         let refs = self.refs(&link)?;
         let held = held(&refs, id)?;
-        if held.guest.is_some() {
+        if !held.guests.accepted() {
             let readers = self.transfer.ask(|_| self.cloud.exposure(&link.project))?.guests;
             let guests: Vec<_> = readers.iter().map(|reader| reader.id.clone()).collect();
             let question = Question::GuestChange {
                 extension: extension(held),
-                by: held.guest.clone(),
+                by: held.guests.clone(),
                 guests: readers,
             };
             if self.person.is_none() || answers.reply(question.clone())? != Reply::Yes {
@@ -112,7 +112,10 @@ impl Shared<'_> {
         // From where it was made, onto what the library has.
         let line = format!("add-{}", held.tree);
         self.fetch_held(&link, &library.key, &line, held)?;
-        let by = author(held.guest.as_ref().unwrap_or(&held.by));
+        let by = match held.guests.named() {
+            [guest] => author(guest),
+            _ => author(&held.by),
+        };
         let clashes =
             self.take_line(&library, &line, held.tree.0, &by, &answers.extensions)?;
         if let Some(clashes) = clashes {

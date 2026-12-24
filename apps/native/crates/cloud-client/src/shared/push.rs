@@ -870,7 +870,7 @@ impl Shared<'_> {
                 id: id.ok_or(Error::Unexpected)?,
                 tree: change.tree,
             },
-            by: held.and_then(|held| held.guest.clone()),
+            by: held.map(|held| held.guests.clone()).unwrap_or_default(),
             guests: readers,
         }
         .ask())

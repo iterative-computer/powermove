@@ -17,6 +17,7 @@ use crate::{
         ExtensionCloudId, ExtensionId, Sha256, Uuid,
         people::Project,
         renders::{AskRender, RenderDetail, RenderRequest, RenderState, Running, asked},
+        sync::Guests,
     },
 };
 use pm_ext_history::{History, registry::Registry};
@@ -73,7 +74,7 @@ impl Shared<'_> {
                 id,
                 extension_id: ExtensionId::new(&loaded.id).ok_or(Error::Unexpected)?,
                 tree: loaded.tree.into(),
-                guest: None,
+                guests: Guests::default(),
                 blocked: false,
             });
         }
@@ -194,7 +195,7 @@ impl Renderer<'_> {
                 id,
                 extension_id,
                 tree,
-                guest,
+                guests,
                 blocked,
             } = running
             else {
@@ -231,7 +232,7 @@ impl Renderer<'_> {
                 fs::write(file, from.data).map_err(disk)?;
             }
             // A guest's change nobody accepted runs in the sandbox here too.
-            if guest.is_none() {
+            if guests.accepted() {
                 Registry::change(folder, &held, |registry| registry.trust_copy(project, id, tree.0))?;
             }
             uses.insert(id.to_owned(), name.to_owned());

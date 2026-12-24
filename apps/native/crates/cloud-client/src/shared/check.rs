@@ -7,7 +7,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Sha1,
         people::Role,
-        sync::{Refs, Stamp},
+        sync::{Guests, Refs},
     },
 };
 use pm_ext_history::ObjectId;
@@ -25,7 +25,7 @@ pub struct State {
     pub waiting: bool,
     /// Extensions held in this project that carry a guest's change no member
     /// has added or undone.
-    pub guests_changes: Vec<(ExtensionCloudId, ExtensionId, Sha1, Option<Stamp>)>,
+    pub guests_changes: Vec<(ExtensionCloudId, ExtensionId, Sha1, Guests)>,
     /// Extensions here whose version an owner blocked: they aren't loaded.
     pub blocked: Vec<ExtensionId>,
 }
@@ -96,8 +96,8 @@ impl Shared<'_> {
             behind,
             waiting: refs.project.as_ref().is_some_and(|project| project.waiting),
             guests_changes: (refs.held.iter())
-                .filter(|held| held.guest.is_some())
-                .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guest.clone()))
+                .filter(|held| !held.guests.accepted())
+                .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))
                 .collect(),
             blocked: self.blocked(&refs, &lock)?,
         }))

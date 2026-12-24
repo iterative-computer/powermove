@@ -1,7 +1,7 @@
 //! Push and pull of a shared project: `wire/sync.ts`, whose comments say how
 //! the calls go together.
 use super::{ExtensionCloudId, ExtensionId, Sha1, Sha256, Time, Uuid, billing::ExtraStorage, name, people::Role};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// `SYNC_LIMITS`: hashes one Missing, ObjectFrames or Downloads may name…
 pub const MISSING: usize = 5000;
@@ -39,8 +39,6 @@ pub struct Stamp {
     pub at: Option<Time>,
 }
 /// An extension version this project holds in place of its library's.
-/// `guest` is set while it carries a change of a guest's that no member
-/// accepted: it runs in the sandbox on every Mac but that guest's own.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldExtension {
@@ -49,7 +47,39 @@ pub struct HeldExtension {
     pub tree: Sha1,
     pub base: Option<Sha1>,
     pub by: Stamp,
-    pub guest: Option<Stamp>,
+    #[serde(default)]
+    pub guests: Guests,
+}
+/// Whose change is in a version that no member accepted. Accepted is only one
+/// the cloud plainly says holds nobody's: where that is missing, or can't be
+/// read, it isn't known, and the version runs in the sandbox.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Guests(Option<Vec<Stamp>>);
+impl Guests {
+    /// Everyone's changes in it were accepted.
+    pub fn accepted(&self) -> bool {
+        self.0.as_ref().is_some_and(Vec::is_empty)
+    }
+    /// It may reach what `account`'s own code does on their Mac: it was
+    /// accepted, or nobody but they changed it.
+    pub fn trusted_by(&self, account: &str) -> bool {
+        let theirs = |by: &Stamp| by.user.as_ref().is_some_and(|who| who.id == account);
+        self.accepted() || matches!(self.named(), [by] if theirs(by))
+    }
+    pub fn named(&self) -> &[Stamp] {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+impl From<Vec<Stamp>> for Guests {
+    fn from(guests: Vec<Stamp>) -> Self {
+        Self(Some(guests))
+    }
+}
+impl<'de> Deserialize<'de> for Guests {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let said = serde_json::Value::deserialize(from)?;
+        Ok(Self(serde_json::from_value(said).ok()))
+    }
 }
 /// The newest version of an extension the project uses, as far as the
 /// account may read it. `waiting`: a newer one exists that needs a member's
@@ -64,11 +94,13 @@ pub struct ExtensionLine {
     pub by: Stamp,
     pub waiting: bool,
 }
-/// A version an owner blocked: never loaded, wherever its tree is named from.
+/// A version that is never loaded, wherever its tree is named from: an owner
+/// blocked it, or it was made from one they blocked (`derived`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct BlockedVersion {
     pub id: ExtensionCloudId,
     pub tree: Sha1,
+    pub derived: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +158,8 @@ pub struct Refs {
     pub extensions: Vec<ExtensionLine>,
     pub held: Vec<HeldExtension>,
     pub blocked: Vec<BlockedVersion>,
+    /// Versions an owner let run, though one before them is or was blocked.
+    pub cleared: Vec<ExtensionTree>,
 }
 impl Refs {
     /// Those of a project that isn't shared yet, to its owner.
@@ -137,6 +171,7 @@ impl Refs {
             extensions: vec![],
             held: vec![],
             blocked: vec![],
+            cleared: vec![],
         }
     }
 }
@@ -297,8 +332,8 @@ impl Download {
         }
     }
 }
-/// What a yes to guests reading an extension names.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// One version of an extension, as a yes to it names it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionTree {
     pub id: ExtensionCloudId,
     pub tree: Sha1,
@@ -478,5 +513,37 @@ mod tests {
             assert_eq!(read([bad].as_slice().into()), None);
         }
         assert_eq!(read(serde_json::Value::Null), None);
+    }
+    #[test]
+    fn a_version_is_accepted_only_when_the_cloud_plainly_says_so() {
+        let held = |guests: Option<Value>| -> Guests {
+            let by = json!({ "user": null, "as": "member", "at": null });
+            let mut version = json!({
+                "id": "ext_00000000-0000-4000-8000-000000000001", "extensionId": "glow",
+                "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "base": null, "by": by,
+            });
+            if let Some(guests) = guests {
+                version["guests"] = guests;
+            }
+            serde_json::from_value::<HeldExtension>(version).unwrap().guests
+        };
+        let guest = |id: &str| json!({ "user": { "id": id, "name": id }, "as": "guest", "at": null });
+        let someone = json!({ "user": null, "as": "guest", "at": null });
+        assert!(held(Some(json!([]))).accepted());
+        assert!(held(Some(json!([guest("ada")]))).trusted_by("ada"));
+        let not = [
+            None,
+            Some(Value::Null),
+            Some(json!("ada")),
+            Some(json!([{ "id": "ada" }])),
+            Some(json!([someone])),
+            Some(json!([guest("kit")])),
+            Some(json!([guest("ada"), guest("kit")])),
+            Some(json!([guest("ada"), someone])),
+        ];
+        for guests in not {
+            let read = held(guests.clone());
+            assert!(!read.accepted() && !read.trusted_by("ada"), "{guests:?}");
+        }
     }
 }
