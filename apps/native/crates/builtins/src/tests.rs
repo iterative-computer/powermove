@@ -6020,10 +6020,9 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
     assert_eq!(history("builtin.panel"), Value::Null);
     // A team's extension says whose it is, and can't be deleted: that goes
     // by name, and would take the person's own.
-    backend.native.facts.insert(
-        "workspaces".into(),
-        json!({"rows": [], "from": {"com.example.glow": "Studio"}}),
-    );
+    std::sync::Arc::make_mut(&mut backend.native.facts)["workspaces"] =
+        json!({"rows": [], "from": {"com.example.glow": "Studio"}});
+    backend.sync().unwrap();
     let publication = backend.settings_snapshot().unwrap();
     let extensions = publication["extensions"].as_array().unwrap();
     let glow = extensions.iter().find(|e| e["id"] == "com.example.glow").unwrap();
