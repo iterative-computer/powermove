@@ -7,6 +7,7 @@ import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { locksOf, manifestsOf, readable } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
+import { takesOnlyProxies } from './proxies';
 
 export type RefState = z.infer<typeof Sync.Refs.Res>;
 type Role = Stamp['as'];
@@ -55,7 +56,7 @@ export async function refState(db: Db, access: ProjectAccess): Promise<RefState>
     from project_versions v where v.project_id = ${access.projectId}::uuid and v.tree in ${list(held.map(({ tree }) => tree))}`)).map((row) => [`${row.id} ${row.tree}`, row]));
   const blocked = rowsOf<{ id: string; tree: string }>(await db.execute(sql`select b.id, b.tree from extension_blocks b where b.workspace_id = ${access.workspaceId}::uuid ${guest ? sql`and ${readable(access, sql`b.tree`)}` : sql``} order by b.at`));
   return {
-    as: access.as,
+    as: access.as, proxiesOnly: await takesOnlyProxies(db, access.workspaceId),
     project: pushed ? { commit: commit!, by: stampOf(pushed), waiting: ref!.commit !== commit } : null,
     extensions: extensions.map((row) => ({ id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row, row.known), waiting: row.waiting })),
     held: held.flatMap(({ id, extensionId, tree, held: hold }) => {

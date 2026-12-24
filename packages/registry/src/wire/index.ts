@@ -8,3 +8,5 @@ export * from './workspaces';
 export * from './projects';
 export * from './invites';
 export * from './sync';
+export * from './renders';
+export * from './library';
