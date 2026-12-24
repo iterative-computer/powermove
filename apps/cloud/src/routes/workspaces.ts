@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { and, asc, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { type WorkspaceDto, Workspaces } from '@powermove/registry/wire';
 import { callerOf, hosts, lockWorkspace, memberOf, notFound, ownerOf, type Caller } from '../access';
+import { releaseCards } from '../billing/cardholder';
 import { cancelSubscriptionsNow } from '../billing/checkout';
 import { workspacePlan } from '../billing/workspace-plan';
 import type { Db } from '../db/client';
@@ -139,6 +140,7 @@ export const workspaceRoutes = new Hono<Env>()
       await tell(tx, (await ownersOf(tx, [id])).get(id)!.map((owner) => owner.id), 'member_left', detail);
       await record(tx, id, caller.userId, 'member_left', detail);
     });
+    await releaseCards(c.var.data, c.env);
     return c.body(null, 204);
   })
   .patch('/:workspaceId/members/:userId', async (c) => {
@@ -161,6 +163,7 @@ export const workspaceRoutes = new Hono<Env>()
       await tell(tx, [userId, ...(await ownersOf(tx, [workspaceId])).get(workspaceId)!.map((owner) => owner.id)], 'role_changed', detail, caller.userId);
       await record(tx, workspaceId, caller.userId, 'role_changed', detail);
     });
+    if (role === 'member') await releaseCards(c.var.data, c.env);
     return c.body(null, 204);
   })
   .delete('/:workspaceId/members/:userId', async (c) => {
@@ -173,6 +176,7 @@ export const workspaceRoutes = new Hono<Env>()
       await tell(tx, [userId], 'removed_from_workspace', { workspace: detail.workspace });
       await record(tx, workspaceId, caller.userId, 'member_removed', detail);
     });
+    await releaseCards(c.var.data, c.env);
     return c.body(null, 204);
   })
   .get('/:workspaceId/projects', async (c) => {

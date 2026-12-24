@@ -63,7 +63,7 @@ export type NoticeKind = 'guest_joined' | 'member_joined' | 'guest_left' | 'memb
 export type ActivityAction = 'workspace_created' | 'workspace_renamed' | 'workspace_deleted' | 'workspace_restored' | 'member_invited' | 'member_joined' | 'member_left'
   | 'member_removed' | 'role_changed' | 'invite_cancelled' | 'invite_declined' | 'project_created' | 'project_renamed' | 'project_deleted' | 'project_restored'
   | 'guest_invited' | 'guest_joined' | 'guest_left' | 'guest_removed' | 'guest_change_accepted' | 'guests_may_read'
-  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'suspended' | 'unsuspended';
+  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'history_started_again' | 'media_removed' | 'media_restored' | 'suspended' | 'unsuspended';
 
 /** Leaves a notice for each of `people` but the one whose doing it was. */
 export async function tell(tx: Db, people: Iterable<string>, kind: NoticeKind, detail: Detail, except?: string): Promise<void> {
