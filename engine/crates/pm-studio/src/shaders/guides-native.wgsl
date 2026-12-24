@@ -338,7 +338,7 @@ fn guides_native(
   let inv_n = 1.0 / f32(taken);
   if (any(defocused_emit > vec3f(0.0))) {
     let color = accum[idx];
-    accum[idx] = vec4f(color.xyz + defocused_emit * inv_n * P.env_zenith.w, color.w);
+    if (P.counts.w == 0u) { accum[idx] = vec4f(color.xyz + defocused_emit * inv_n * P.env_zenith.w, color.w); }
     emit_sum = max(emit_sum - defocused_emit, vec3f(0.0));
   }
   let cov = clamp(hits * inv_n, 0.0, 1.0);

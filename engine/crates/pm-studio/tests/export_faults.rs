@@ -1,0 +1,265 @@
+//! Looks for faults in exported video frames the way an eye would, without
+//! knowing their cause: each small scene is drawn as an export draws it and
+//! again with many times the rays, and the first must not differ in ways that
+//! more rays would take away. Every number is in levels of 255.
+#![cfg(all(feature = "oidn", target_os = "macos"))]
+
+use pm_studio::{
+    environment::World,
+    gpu::{AdaptiveConfig, Renderer},
+    math::{Vec3, v3},
+    mesh::{Mesh, sphere},
+    oidn::Quality,
+    scene::{Camera, Material, Object, Scene, Softbox},
+};
+
+const W: usize = 480;
+const H: usize = 270;
+const MANY: u32 = 32;
+
+type Picture = Vec<[f32; 3]>;
+
+struct Faults {
+    /// How much lighter or darker the frame is, and its worst 30 x 30 tile.
+    drift: f32,
+    tile: f32,
+    /// Its worst tile against the same scene as a still draws it.
+    route: f32,
+    /// Pixels that stand out from those around them where none should.
+    strays: usize,
+    /// How far a still scene wanders from one frame to the next, on average.
+    flicker: f32,
+}
+
+fn render(r: &mut Renderer, rays: u32, seed: u32) -> Picture {
+    r.set_time_seed(seed);
+    let (pixels, _) = r.render_instant_cycles(rays, 8, Quality::Balanced).unwrap();
+    pixels.chunks_exact(4).map(|p| [0, 1, 2].map(|c| f32::from(p[c]))).collect()
+}
+
+/// The same frame by the other route, which stills and the finest exports take.
+fn still(r: &mut Renderer) -> Picture {
+    let rays = AdaptiveConfig { min_samples: 128, max_samples: 512, relative_error: 0.02, absolute_error: 0.002, ..Default::default() };
+    let (texture, _) = r.render_instant_cycles_adaptive_texture_interruptible(1, 8, Quality::High, false, rays, None).unwrap();
+    let row = (W * 4).next_multiple_of(256);
+    let buffer = r.device().create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * H) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = r.device().create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(H as u32) },
+        },
+        texture.size(),
+    );
+    r.queue().submit([enc.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    r.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = buffer.slice(..).get_mapped_range().expect("mapped").to_vec();
+    bytes.chunks_exact(row).flat_map(|line| line[..W * 4].chunks_exact(4)).map(|p| [0, 1, 2].map(|c| f32::from(p[c]))).collect()
+}
+
+fn mean(p: [f32; 3]) -> f32 { (p[0] + p[1] + p[2]) / 3. }
+
+/// How far a pixel's furthest channel is from the median around it.
+fn stands_out(p: &Picture, x: usize, y: usize) -> f32 {
+    (0..3).map(|c| {
+        let mut near = [0.; 9];
+        for (i, v) in near.iter_mut().enumerate() { *v = p[(y + i / 3 - 1) * W + x + i % 3 - 1][c]; }
+        let own = near[4];
+        near.sort_by(f32::total_cmp);
+        (own - near[4]).abs()
+    }).fold(0., f32::max)
+}
+
+/// PM_FAULTS_OUT=<dir> keeps the pictures, to see what a number is about.
+fn keep(name: &str, p: &Picture) {
+    let Some(dir) = std::env::var_os("PM_FAULTS_OUT") else { return };
+    let mut file = format!("P6 {W} {H} 255\n").into_bytes();
+    file.extend(p.iter().flatten().map(|v| *v as u8));
+    std::fs::write(std::path::Path::new(&dir).join(format!("{name}.ppm")), file).unwrap();
+}
+
+/// Nothing where exports cannot take the route these checks are about.
+fn renderer() -> Option<Renderer> {
+    let mut r = Renderer::new(W as u32, H as u32).expect("GPU");
+    (r.has_hardware_rt() && r.has_zero_copy_oidn()).then_some(r)
+}
+
+/// How much lighter or darker `a` is than `b` where they differ most, over 30 x 30 tiles.
+fn worst_tile(a: &Picture, b: &Picture) -> f32 {
+    let mut worst = 0f32;
+    for ty in 0..H / 30 {
+        for tx in 0..W / 30 {
+            let off = (0..900).map(|k| (ty * 30 + k / 30) * W + tx * 30 + k % 30).map(|i| mean(a[i]) - mean(b[i])).sum::<f32>() / 900.;
+            if off.abs() > worst.abs() { worst = off; }
+        }
+    }
+    worst
+}
+
+fn faults(name: &str, scene: &Scene) -> Option<(Faults, Picture)> {
+    let mut r = renderer()?;
+    r.set_scene(scene, &scene.prepare());
+    let shots = [1, 2, 3, 4].map(|seed| render(&mut r, 1, seed));
+    let clean = render(&mut r, MANY, 9);
+    for (i, shot) in shots.iter().enumerate() { keep(&format!("{name} {i}"), shot); }
+    keep(&format!("{name} clean"), &clean);
+    let average: Picture = (0..W * H)
+        .map(|i| [0, 1, 2].map(|c| shots.iter().map(|s| s[i][c]).sum::<f32>() / shots.len() as f32))
+        .collect();
+    let drift = average.iter().zip(&clean).map(|(a, b)| mean(*a) - mean(*b)).sum::<f32>() / (W * H) as f32;
+    let tile = worst_tile(&average, &clean);
+    let still = still(&mut r);
+    keep(&format!("{name} still"), &still);
+    let route = worst_tile(&clean, &still);
+    let mut strays = 0;
+    for shot in &shots {
+        for y in 1..H - 1 {
+            for x in 1..W - 1 {
+                if stands_out(shot, x, y) > 24. && stands_out(&clean, x, y) < 8. { strays += 1; }
+            }
+        }
+    }
+    let flicker = (0..W * H)
+        .map(|i| (shots.iter().map(|s| (mean(s[i]) - mean(average[i])).powi(2)).sum::<f32>() / 3.).sqrt())
+        .sum::<f32>() / (W * H) as f32;
+    Some((Faults { drift, tile, route, strays, flicker }, average))
+}
+
+/// Gives back the average of the export's frames.
+fn check(name: &str, scene: Scene, most: Faults) -> Option<Picture> {
+    let (f, shown) = faults(name, &scene)?;
+    println!("{name:16} drift {:+.2}  tile {:+.2}  route {:+.2}  strays {}  flicker {:.2}", f.drift, f.tile, f.route, f.strays, f.flicker);
+    assert!(f.drift.abs() <= most.drift, "{name}: the frame is off by {:.2} levels", f.drift);
+    assert!(f.tile.abs() <= most.tile, "{name}: part of the frame is off by {:.2} levels", f.tile);
+    assert!(f.route.abs() <= most.route, "{name}: video and stills differ by {:.2} levels", f.route);
+    assert!(f.strays <= most.strays, "{name}: {} stray pixels", f.strays);
+    assert!(f.flicker <= most.flicker, "{name}: a still scene flickers by {:.2} levels", f.flicker);
+    Some(shown)
+}
+
+/// A white studio with a soft key light and a dim room, 10 units across.
+fn studio(objects: Vec<(Mesh, Material)>) -> Scene {
+    let (meshes, materials): (Vec<_>, Vec<_>) = objects.into_iter().unzip();
+    Scene {
+        meters_per_unit: 0.1,
+        world: World::default(),
+        objects: meshes.into_iter().enumerate().map(|(material, mesh)| Object { mesh, material }).collect(),
+        materials,
+        camera: Camera::lens(v3(0., 4., 14.), v3(0., 1.4, 0.), 50., 8.),
+        lights: vec![Softbox::aimed(v3(0., 1., 0.), 40., 50., 9., 4., 4., Vec3::splat(9.))],
+        extra_lights: vec![],
+        backdrop: Vec3::splat(0.96),
+        environment: (Vec3::splat(0.6), Vec3::splat(0.4)),
+        exposure: 1.,
+        shadow_catcher: true,
+        layers: None,
+        instances: vec![],
+        scatters: vec![],
+        terrains: vec![],
+        displacements: vec![],
+    }
+}
+
+fn ball(x: f32, z: f32, radius: f32) -> Mesh { sphere(v3(x, radius, z), radius, 48, 96) }
+
+fn sheet(low: Vec3, high: Vec3) -> Mesh {
+    Mesh {
+        positions: vec![low, v3(high.x, low.y, low.z), high, v3(low.x, high.y, low.z)],
+        normals: vec![v3(0., 0., 1.); 4],
+        uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+        indices: vec![[0, 1, 2], [0, 2, 3]],
+        ..Default::default()
+    }
+}
+
+/// Upright round rods with smooth shading over flat sides.
+fn rods(at: impl Iterator<Item = Vec3>, radius: f32, sides: u32) -> Mesh {
+    let mut all = Mesh::default();
+    for at in at {
+        let base = all.positions.len() as u32;
+        for i in 0..=sides {
+            let (s, c) = (i as f32 / sides as f32 * std::f32::consts::TAU).sin_cos();
+            for y in [0., 3.] {
+                all.positions.push(at + v3(radius * c, y, radius * s));
+                all.normals.push(v3(c, 0., s));
+                all.uvs.push([i as f32 / sides as f32, y / 3.]);
+            }
+            if i < sides {
+                let k = base + 2 * i;
+                all.indices.extend([[k, k + 1, k + 3], [k, k + 3, k + 2]]);
+            }
+        }
+    }
+    all
+}
+
+fn glow(light: f32) -> Material {
+    Material { emission: Vec3::splat(light), specular: 0., ..Material::dielectric(Vec3::ZERO, 0.7) }
+}
+
+fn chrome() -> Material { Material::metal(Vec3::splat(0.95), 0.03) }
+
+fn glass() -> Material { Material::glass(Vec3::splat(1.), 0.) }
+
+#[test]
+fn chrome_and_glass_on_a_white_floor() {
+    let scene = studio(vec![
+        (ball(-1.6, 0., 1.5), chrome()),
+        (ball(1.7, 0.6, 1.1), glass()),
+        (sheet(v3(-4., 0., -2.), v3(4., 2.6, -2.)), Material::dielectric(v3(0.6, 0.03, 0.05), 0.4)),
+    ]);
+    let Some(shown) = check("chrome and glass", scene, Faults { drift: 0.3, tile: 1.5, route: 2., strays: 40, flicker: 0.8 }) else { return };
+    // Shadows were once too light at any number of rays, because the floor's
+    // curve bent each noisy share of the light before they were averaged. This
+    // is the level of the averaged share; the fault made it 228.
+    let level = (174..182).flat_map(|y| (360..380).map(move |x| y * W + x)).map(|i| mean(shown[i])).sum::<f32>() / 160.;
+    println!("floor in the shadow: {level:.1}");
+    assert!((level - 224.).abs() < 2., "the shadow is at {level:.1}, not 224");
+}
+
+#[test]
+fn a_blurred_ball_over_its_shadow() {
+    let mut scene = studio(vec![(ball(-1.2, 3., 1.2), Material::dielectric(v3(0.7, 0.1, 0.05), 0.4)), (ball(1.8, -3., 1.4), glass())]);
+    scene.camera = Camera { focus: Some(v3(1.8, 1.4, -3.)), ..Camera::lens(v3(0., 4., 14.), v3(0., 1.4, 0.), 50., 0.25) };
+    // The light the glass ball gathers onto the red one needs more rays than an
+    // export has, so one tile is darker than it should be.
+    check("blurred ball", scene, Faults { drift: 0.3, tile: 4.5, route: 4., strays: 10, flicker: 0.8 });
+}
+
+#[test]
+fn glowing_bars_out_of_focus() {
+    let mut scene = studio(vec![
+        (sheet(v3(-3., 0.6, -3.), v3(-0.2, 0.9, -3.)), glow(1.2)),
+        (sheet(v3(-3., 1.8, 0.), v3(3., 1.9, 0.)), glow(0.8)),
+        (ball(1.7, 0.6, 1.1), glass()),
+    ]);
+    scene.backdrop = Vec3::splat(0.05);
+    scene.camera = Camera { focus: Some(v3(0., 1.4, 1.)), ..Camera::lens(v3(0., 4., 14.), v3(0., 1.4, 0.), 50., 0.4) };
+    check("glowing bars", scene, Faults { drift: 0.3, tile: 1.5, route: 2., strays: 120, flicker: 0.4 });
+}
+
+#[test]
+fn thin_rods() {
+    // Thin enough for their sides to share pixels.
+    let at = (0..60u32).map(|i| v3(-3. + 0.1 * i as f32, 0., 0.35 * ((i * 7) % 5) as f32));
+    let scene = studio(vec![(rods(at, 0.045, 16), Material::dielectric(v3(0.55, 0.25, 0.12), 0.3)), (ball(3.8, 0., 0.8), glass())]);
+    check("thin rods", scene, Faults { drift: 0.3, tile: 2., route: 3., strays: 100, flicker: 1. });
+}
+
+#[test]
+fn colour_splitting_droplets() {
+    let mut wet = Material { dispersion: 1., ..glass() };
+    wet.droplets = 0.8;
+    let scene = studio(vec![(ball(-1.2, 0., 1.6), wet), (ball(2., 0., 1.2), Material { droplets: 0.8, ..chrome() })]);
+    // Each ray carries one colour through the drops, which leaves specks. A
+    // still stops light at the bounces it was given, while video lets it go
+    // further through clear glass, so drops are a little darker in a still.
+    check("droplets", scene, Faults { drift: 0.3, tile: 2., route: 9., strays: 700, flicker: 1. });
+}
