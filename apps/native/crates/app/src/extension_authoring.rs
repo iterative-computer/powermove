@@ -140,6 +140,9 @@ impl ExtensionHost for AppExtensions {
     fn project_roots(&self, project: &str) -> Vec<PathBuf> {
         pm_ext_history::registry::project_roots(&self.profile, project)
     }
+    fn confined(&self, project: &str, id: &str) -> bool {
+        pm_ext_history::registry::confined(&self.profile, project, id)
+    }
     fn history(&self) -> PathBuf {
         self.profile.join("agent-change-history")
     }

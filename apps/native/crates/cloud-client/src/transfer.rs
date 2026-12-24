@@ -15,11 +15,12 @@ use crate::{
     },
 };
 use pm_ext_history::{ObjectId, repo::loose_size};
+use pm_services::surfaces::publish_tree;
 use sha2::Digest as _;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
-    io::{Read as _, Seek as _, SeekFrom, Write as _},
+    io::{Read, Seek as _, SeekFrom, Write as _},
     os::unix::fs::{FileExt as _, MetadataExt as _},
     path::{Path, PathBuf},
     sync::{
@@ -389,6 +390,27 @@ impl Reading {
         });
         self.at == self.size && same && hex(self.hasher.clone()) == sha256.as_str()
     }
+}
+/// The kinds of key in `source`, by their shape; `None` when it can't be
+/// read.
+pub(crate) fn keys_in_source(
+    source: &Source,
+    size: u64,
+    transfer: &Transfer,
+) -> Result<Option<Vec<&'static str>>> {
+    struct Stream<'a>(Reading, &'a Transfer);
+    impl Read for Stream<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.1.go().map_err(std::io::Error::other)?;
+            let part = self.0.next(out.len() as u64)?;
+            out[..part.len()].copy_from_slice(&part);
+            Ok(part.len())
+        }
+    }
+    let reading = Reading::start(source, size);
+    let keys = reading.and_then(|reading| publish_tree::keys_in_file(Stream(reading, transfer)));
+    transfer.go()?;
+    Ok(keys.ok())
 }
 fn hex(hasher: sha2::Sha256) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()

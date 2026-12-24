@@ -419,6 +419,12 @@ impl Shared<'_> {
                 found.insert(secret);
             }
         }
+        let used: BTreeSet<_> = match newest {
+            Some(newest) => named(&self.history.files(newest)?)?.into_keys().collect(),
+            None => BTreeSet::new(),
+        };
+        let files = going.files.iter().filter(|(sha256, _)| !going.stay.contains_key(*sha256));
+        found.extend(self.secrets_in_files(files, &used)?);
         // An older version's that the newest one still has is the newest's.
         if let Some(newest) = newest.filter(|_| found.iter().any(|s| s.extension.is_none())) {
             let still = secrets::in_project(&self.history.files(newest)?);
@@ -514,11 +520,11 @@ impl Shared<'_> {
                 Some(Newcomer { extension, loaded, elsewhere: false })
             })
             .collect();
-        // What a guest brings is held under the id it has.
-        if new.is_empty() || refs.role.is_guest() {
+        if new.is_empty() {
             return Ok(new);
         }
-        let (own, registry) = (self.is_own(link)?, self.registry()?);
+        let own = !refs.role.is_guest() && self.is_own(link)?;
+        let registry = self.registry()?;
         for new in &mut new {
             let Some(found) = registry.find(&new.loaded.folder) else {
                 continue;
@@ -539,20 +545,21 @@ impl Shared<'_> {
     /// Extensions this library hasn't: each goes there as a copy of its own,
     /// for its members to read from then on, so in a team that waits for a
     /// yes. In the person's own workspace, one of a team's stays the
-    /// project's alone. True when anything did.
+    /// project's alone; so does whatever a guest brings. True when anything
+    /// did.
     fn joins(&self, link: &Link, refs: &Refs, uses: &Uses, push: Push<'_>) -> Step<bool> {
         if uses.joining.is_empty() {
             return Ok(false);
         }
         let new = self.newcomers(link, refs, &Lock::of(&uses.lock)?, uses)?;
-        let own = self.is_own(link)?;
-        if !own {
+        let alone = refs.role.is_guest() || self.is_own(link)?;
+        if !alone {
             let all = new.iter().map(|new| new.extension.clone()).collect();
             push.answers.reply(self.joining(link, all)?)?;
         }
         let registry = self.registry()?;
         for Newcomer { extension, loaded, .. } in new.into_iter().filter(|new| new.elsewhere) {
-            if own || registry.copy(self.id(), &loaded.cloud_id).is_some() {
+            if alone || registry.copy(self.id(), &loaded.cloud_id).is_some() {
                 self.hold_here(loaded)?;
             } else {
                 let together = push.answers.together.contains(&extension.id);

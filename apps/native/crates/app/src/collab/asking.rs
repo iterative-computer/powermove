@@ -142,7 +142,7 @@ pub fn found(found: &[Secret]) -> Vec<Row> {
     (found.iter())
         .map(|s| {
             let at = match &s.extension {
-                Some(extension) => format!("{extension} · {}, line {}", s.file, s.line),
+                Some(extension) => format!("{extension} · {}", place(s)),
                 None => s.file.clone(),
             };
             let old = if s.latest { "" } else { "Only in older versions" };
@@ -172,7 +172,7 @@ pub fn take_out(what: &str, found: &[Secret]) -> String {
     let mut text = format!("{what} something in it looks like a password or a key. Take each of these out. One an extension needs belongs in the extension’s saved settings, not in its code.\n");
     for s in found.iter().filter(|s| s.latest).take(AGENT_READS) {
         let at = match &s.extension {
-            Some(id) => format!("{id}: {}, line {}", s.file, s.line),
+            Some(id) => format!("{id}: {}", place(s)),
             None => s.file.clone(),
         };
         text.push_str(&format!("\n{at} ({})", kind(s.kind)));
@@ -180,7 +180,15 @@ pub fn take_out(what: &str, found: &[Secret]) -> String {
     text
 }
 const AGENT_READS: usize = 40;
-/// `scan_secrets`' kinds, as a person knows them.
+/// Where in an extension it is. Line 0 is the file's name, or a file that has
+/// no lines.
+fn place(s: &Secret) -> String {
+    match s.line {
+        0 => s.file.clone(),
+        line => format!("{}, line {line}", s.file),
+    }
+}
+/// `scan_file`'s kinds, as a person knows them.
 fn kind(kind: &str) -> &'static str {
     match kind {
         "anthropic_key" => "Anthropic key",
@@ -193,6 +201,9 @@ fn kind(kind: &str) -> &'static str {
         "google_api_key" => "Google key",
         "jwt" => "Sign-in token",
         "pem_private_key" => "Private key",
+        "npm_token" => "npm token",
+        "huggingface_token" => "Hugging Face token",
+        "setting" => "Password in a setting",
         _ => "Long random value",
     }
 }

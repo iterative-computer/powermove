@@ -691,6 +691,13 @@ pub fn project_roots(profile: &Path, project: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `project` loads extension `id` from a copy that nobody here has
+/// said yes to.
+pub fn confined(profile: &Path, project: &str, id: &str) -> bool {
+    Registry::read(profile)
+        .is_ok_and(|registry| registry.outside(project).iter().any(|x| x.id == id && x.sandboxed))
+}
+
 /// Every extension folder outside the Library, with its id: teams' shelves
 /// and projects' own copies.
 pub fn outside_folders(profile: &Path) -> Vec<(String, PathBuf)> {
