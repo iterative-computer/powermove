@@ -469,6 +469,73 @@ fn resolve_emission(g: vec2u, covered: bool) -> vec2f {
   return bitcast<vec2f>(vec2u(amplitude + 0x00800000u, mass + 0x80800000u));
 }
 
+// Out of focus, light goes through the scaler: see metalfx-lens.wgsl.
+fn out_of_focus(depth: f32) -> bool {
+  return F.flags.y != 0u && spec_on(32768u) && P.cam_pos.w > 0. &&
+      (depth <= 0. || blur_radius_pixels(max(depth, 1e-4)) * max(1., P.iris.w) >= .6);
+}
+fn through_blur(g: vec2u) -> bool {
+  let met = gbuf[g.y * P.dims.x + g.x];
+  return met.z > .5 && out_of_focus(met.w);
+}
+
+// Whether the light seen directly is very uneven around a blurred pixel, as in
+// bright letters. One lens ray a pixel makes dots of it.
+fn glow_is_dotted(g: vec2u) -> bool {
+  var low = vec3f(1e30);
+  var high = vec3f(0.);
+  for (var k = 0u; k < 9u; k++) {
+    let x = min(max(g.x + k % 3u, 1u) - 1u, P.dims.x - 1u);
+    let y = min(max(g.y + k / 3u, 1u) - 1u, P.dims.y - 1u);
+    let at = y * P.dims.x + x;
+    let light = ebuf[at].xyz / max(accum[at].w, 1.);
+    low = min(low, light);
+    high = max(high, light);
+  }
+  return any(high - low > max(.7 * high, vec3f(FAINT_STEP / P.env_zenith.w)));
+}
+const LENS_TAPS: u32 = 4u;
+// What surface() and path_core() make of a hit's own light, without the rest
+// of its material. -1 for what is left to them.
+fn glow_of(h: Hit, rd: vec3f) -> vec3f {
+  let i = u32(h.tri);
+  let mi = u32(tris[i].uv2m.z);
+  let m = materials[mi].base;
+  if (all(m.emit.xyz <= vec3f(0.))) { return vec3f(0.); }
+  let flags = u32(m.policy.y);
+  let tinted = (flags & 8u) != 0u && ((flags & 16u) != 0u || spec_on(33554432u));
+  let facing = dot(flat_normal(h), rd);
+  if (tinted || m.layers.x > 0. || (facing >= 0. && (flags & 4u) == 0u)) { return vec3f(-1.); }
+  var light = emitter_light(i, mi, h.b);
+  if (spec_on(524288u) && materials[mi].imported.physical3.w <= .5 && m.maps.y >= 0.) {
+    let uv = tris[i].uv01.xy * (1. - h.b.x - h.b.y) + tris[i].uv01.zw * h.b.x + tris[i].uv2m.xy * h.b.y;
+    light *= decode_srgb(map_texel(m.maps.y, select(uv, vec2f(uv.x, 1. - uv.y), (flags & 128u) != 0u)).rgb);
+  }
+  return light * (1. - m.spec.y * fresnel_dielectric(max(abs(facing), 1e-4), 1.5));
+}
+// That light through the whole lens, or -1 where only the full path can tell.
+fn glow_through_lens(g: vec2u) -> vec3f {
+  let turn = qmc_point(g.y * P.dims.x + g.x, 41u, P.dims.z);
+  var sum = vec3f(0.);
+  var taps = 0.;
+  for (var j = 0u; j < LENS_TAPS; j++) {
+    let film = fract(vec2f((f32(j) + .5) / f32(LENS_TAPS), f32(j) * .75487767) + turn);
+    // Equal parts of the disk, a golden angle apart.
+    let at = motion_iris_sample(vec2f((f32(j) + turn.y) / f32(LENS_TAPS), fract(f32(j) * .61803399 + turn.x)));
+    if (at.z <= 0.) { continue; }
+    let ray = project_camera(vec2f(g) + film, at.xy, true);
+    let limit = min(camera_limit(ray[0], ray[1]), floor_t(ray[0], ray[1]));
+    let h = primary_intersect_from(ray[0], ray[1], ray_epsilon(), limit);
+    taps += 1.;
+    if (h.tri < 0 || h.t >= limit) { continue; }
+    if (spec_on(67108864u) && may_be_cut(u32(tris[u32(h.tri)].uv2m.z))) { return vec3f(-1.); }
+    let light = glow_of(h, ray[1]);
+    if (light.x < 0.) { return light; }
+    sum += light;
+  }
+  return select(sum / max(taps, 1.), vec3f(-1.), taps == 0.);
+}
+
 // Resolving a pixel takes as long as tracing a few, and the pixels that need
 // it lie scattered along edges. Collect those of a block first, so that no
 // part of the GPU waits on pixels with nothing to do.
@@ -483,7 +550,7 @@ fn fx_resolve(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation
   if (lid == 0u) { atomicStore(&resolve_count, 0u); }
   workgroupBarrier();
   if (all(g.xy < P.dims.xy)) {
-    if (emission_varies(g.xy)) { resolve_list[atomicAdd(&resolve_count, 1u)] = g.x | (g.y << 16u); }
+    if (!through_blur(g.xy) && emission_varies(g.xy)) { resolve_list[atomicAdd(&resolve_count, 1u)] = g.x | (g.y << 16u); }
     else { glow_write_resolved(g.y * P.dims.x + g.x, 0u); }
   }
   workgroupBarrier();
@@ -524,7 +591,16 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   // Keep intersection rounding identical to project_camera, but carry the
   // unrounded relative offset separately for screen-space calculations.
   var ray0 = P.cam_pos.xyz + relative_origin;
-  if (camera_clip_on()) {
+  // Out of focus, the pinhole sees surfaces the colour never met. Follow the
+  // ray of its first sample instead; metalfx-lens.wgsl averages what they find.
+  let lens = F.flags.y != 0u && spec_on(32768u) && saved_lens > 0.0;
+  if (lens) {
+    cur_pixel_idx = i;
+    let ray = camera_ray(px);
+    ray0 = ray[0];
+    ray1 = ray[1];
+    relative_origin = ray0 - P.cam_pos.xyz;
+  } else if (camera_clip_on()) {
     let shift = ray1 * max(0.0, camera_near() - dot(ray0 - P.cam_pos.xyz, P.cam_fwd.xyz)) / max(dot(ray1, P.cam_fwd.xyz), 1e-6);
     ray0 += shift;
     relative_origin += shift;
@@ -724,6 +800,16 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
         -dot(v, F.previous_up.xyz) / (scale * F.previous_up.w),
       );
       motion = (ndc * 0.5 + 0.5) * vec2f(P.dims.xy) - px;
+      if (lens) {
+        // Where the lens put it is no motion: compare two pinhole pictures.
+        let now = select(relative_hit, ray1, !found_hit && tf >= BIG);
+        let now_scale = select(max(dot(now, P.cam_fwd.xyz), 1e-6), 1.0, ortho);
+        let now_ndc = vec2f(
+          dot(now, P.cam_right.xyz) / (now_scale * P.cam_right.w),
+          -dot(now, P.cam_up.xyz) / (now_scale * P.cam_up.w),
+        );
+        motion = (ndc - now_ndc) * 0.5 * vec2f(P.dims.xy);
+      }
     }
   }
   if (glow_on() && found_hit && (reactive_kind == 0u || reactive_kind == 3u) && denoise_ignore == 0.) {
@@ -844,6 +930,22 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
       skip_direct = true;
     }
   }
+  var emission = ebuf[i].xyz;
+  if (out_of_focus(viewz)) {
+    // The strokes are drawn as sharp as through a pinhole.
+    skip_direct = false;
+    if (mode() == 2u && glow_is_dotted(g.xy)) {
+      let light = glow_through_lens(g.xy);
+      if (light.x >= 0.) {
+        emission = light * n_s;
+        if (found_hit && any(sf_hit.m.emit.xyz > vec3f(0.))) {
+          diffuse = max(base_diffuse, min(light, vec3f(1.)));
+        }
+      }
+    }
+    stroke = vec2f(0.);
+    denoise_ignore = 0.;
+  }
   // Demodulate sharp direct-shadow edges (sun, spots, small lamps) through
   // MetalFX's diffuse albedo guide on multi-sample exports (n_s >= 4) so
   // crisp foliage/architectural shadows survive spatial denoising without
@@ -852,10 +954,12 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
     let shadow_vis = clamp(ebuf[i].w / n_s, 0.0, 1.0);
     diffuse *= mix(0.38, 1.0, shadow_vis);
   }
-  let emission = select(ebuf[i].xyz, vec3f(0.), skip_direct);
+  if (skip_direct) { emission = vec3f(0.); }
   let color = (a.xyz + emission) / n_s * P.env_zenith.w + bg_linear * (1.0 - coverage);
   // Pack reactive into diffuse.w, denoise_ignore into specular.w, specular_distance into normal.w.
-  textureStore(fx_color, pixel, vec4f(min(max(color, vec3f(0.0)), vec3f(60000.0)), 1.0));
+  // metalfx-lens.wgsl adds the light left out here where it needs filtering.
+  let whole = select(1.0, 0.0, lens && skip_direct);
+  textureStore(fx_color, pixel, vec4f(min(max(color, vec3f(0.0)), vec3f(60000.0)), whole));
   textureStore(fx_depth, pixel, vec4f(depth));
   textureStore(fx_motion, pixel, vec4f(motion, 0.0, 0.0));
   textureStore(fx_diffuse, pixel, vec4f(diffuse, reactive));

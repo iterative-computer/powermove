@@ -159,6 +159,8 @@ const OIDN_ADAPTIVE_PREPARE_WGSL: &str = r#"
 struct AdaptivePrepare {
   dims: vec4u,
   backdrop: vec4f,
+  // y: blur at infinity in pixels, z: focus distance, negative without
+  // perspective.
   exposure: vec4f,
 }
 @group(0) @binding(0) var<uniform> Q: AdaptivePrepare;
@@ -167,29 +169,6 @@ struct AdaptivePrepare {
 @group(0) @binding(3) var<storage, read_write> gbuf: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> ebuf: array<vec4f>;
 @group(0) @binding(5) var<storage, read> aov: array<vec4f>;
-
-fn decode_srgb(c: vec3f) -> vec3f {
-  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
-}
-
-fn inv_neutral(y0: vec3f) -> vec3f {
-  let y = max(y0, vec3f(0.0));
-  let np_raw = max(y.x, max(y.y, y.z));
-  let np = min(np_raw, 0.975);
-  let y_clamped = y * (np / max(np_raw, 1e-6));
-  var c1 = y_clamped;
-  if (np >= 0.76) {
-    let peak = 0.52 + 0.0576 / max(1.0 - np, 1e-4);
-    let d = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0);
-    c1 = max(vec3f(0.0), (y_clamped - vec3f(np) * d) / max(1.0 - d, 1e-5)) * (peak / np);
-  }
-  if (np_raw > 0.975) {
-    c1 += vec3f((np_raw - 0.975) * 80.0);
-  }
-  let m1 = min(c1.x, min(c1.y, c1.z));
-  let x = select(m1 + 0.04, sqrt(max(m1, 0.0) / 6.25), m1 < 0.04);
-  return c1 + vec3f(x - m1);
-}
 
 fn safe_normalize(v: vec3f) -> vec3f {
   let s = max(max(abs(v.x), abs(v.y)), abs(v.z));
@@ -204,6 +183,7 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
   let a = accum[idx];
   let b = bgsum[idx];
   let e = ebuf[idx];
+  let first = gbuf[idx];
   let n = max(a.w, 1.0);
   let inv_n = 1.0 / n;
   let nbg = b.w;
@@ -239,25 +219,173 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
       nrm = vec3f(0.0, 1.0, 0.0);
     }
     bgsum[idx] = vec4f(clamp(alb, vec3f(0.0), vec3f(1.0)), 0.0);
-    gbuf[idx] = vec4f(safe_normalize(nrm), 0.0);
+    // How blurred the nearest surface is, as blur_radius_pixels() has it.
+    var blur = 0.0;
+    if (first.z > 0.5 && first.w > 0.0) {
+      blur = Q.exposure.y * abs(1.0 - first.w / abs(Q.exposure.z)) / select(first.w, 1.0, Q.exposure.z < 0.0);
+    }
+    gbuf[idx] = vec4f(safe_normalize(nrm), blur);
   }
+}
+
+// A shot over other layers keeps how much of each pixel it covers beside the
+// filter, and out of focus that is a count of the few lens samples that met
+// something: grain in what should be a smooth edge. Nothing there is finer
+// than the blur, so average it, over less than the blur so that the edge
+// stays as wide as its colour. Sharp edges are left alone.
+// First note by tile how blurred its surfaces are, and whether what they cover
+// is even. Only where it is not, marked by MIXED in the blur, is there more to do.
+const MIXED: f32 = 1024.;
+fn blur_of(mark: f32) -> f32 { return mark - sign(mark) * select(0., MIXED, abs(mark) >= MIXED); }
+@compute @workgroup_size(8, 8)
+fn cover_tiles(@builtin(global_invocation_id) g: vec3u) {
+  let tiles = (Q.dims.xy + 7u) / 8u;
+  if (any(g.xy >= tiles)) { return; }
+  var most = 0.;
+  var low = 1.;
+  var high = 0.;
+  for (var i = 0u; i < 64u; i++) {
+    let p = g.xy * 8u + vec2u(i % 8u, i / 8u);
+    if (any(p >= Q.dims.xy)) { continue; }
+    let k = p.y * Q.dims.x + p.x;
+    most = max(most, gbuf[k].w);
+    low = min(low, ebuf[k].w);
+    high = max(high, ebuf[k].w);
+  }
+  accum[g.y * tiles.x + g.x] = vec4f(most, low, high, 0.);
+}
+
+// Give an empty pixel the blur around it, as a negative number. Reads the
+// tiles as aov.
+@compute @workgroup_size(8, 8)
+fn cover_empty(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u, @builtin(local_invocation_index) lid: u32) {
+  let tiles = vec2i((Q.dims.xy + 7u) / 8u);
+  if (lid < 49u) {
+    let to = vec2i(vec2u(lid % 7u, lid / 7u)) - 3;
+    let q = clamp(vec2i(here.xy) + to, vec2i(0), tiles - 1);
+    around[lid] = aov[u32(q.y * tiles.x + q.x)].xyz;
+  }
+  workgroupBarrier();
+  // An average reaches 12 pixels, and what it reads needs a blur as well.
+  if (lid == 0u) {
+    var most = 0.;
+    var range = vec2f(1., 0.);
+    var wide = vec2f(1., 0.);
+    for (var t = 0u; t < 49u; t++) {
+      let tile = around[t];
+      let off = max(abs(i32(t % 7u) - 3), abs(i32(t / 7u) - 3));
+      if (off <= 1) { most = max(most, tile.x); }
+      if (off <= 2) { range = vec2f(min(range.x, tile.y), max(range.y, tile.z)); }
+      wide = vec2f(min(wide.x, tile.y), max(wide.y, tile.z));
+    }
+    around[0] = vec3f(most, range.y - range.x, wide.y - wide.x);
+  }
+  let near = workgroupUniformLoad(&around)[0];
+  if (near.z < .002 || g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  var blur = gbuf[i].w;
+  if (ebuf[i].w <= 0.) { blur = -near.x; }
+  if (near.y >= .002) { blur += select(MIXED, -MIXED, blur < 0.); }
+  gbuf[i].w = blur;
+}
+var<workgroup> around: array<vec3f, 49>;
+
+fn cover_at(i: u32, across: bool) -> f32 {
+  if (across || abs(gbuf[i].w) < MIXED) { return ebuf[i].w; }
+  return accum[i].w;
+}
+
+fn cover_sum(p: vec2i, across: bool) -> f32 {
+  let i = u32(p.y) * Q.dims.x + u32(p.x);
+  let own = cover_at(i, across);
+  let blur = abs(gbuf[i].w) - MIXED;
+  let soft = smoothstep(1., 2., blur);
+  if (soft <= 0.) { return own; }
+  let sigma = clamp(0.3 * blur, 0.5, 6.);
+  let axis = select(vec2i(0, 1), vec2i(1, 0), across);
+  var sum = own;
+  var total = 1.;
+  for (var d = 1; d <= i32(ceil(2. * sigma)); d++) {
+    let near = exp(-f32(d * d) / (2. * sigma * sigma));
+    for (var side = -1; side <= 1; side += 2) {
+      let q = p + axis * d * side;
+      if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { continue; }
+      let k = u32(q.y) * Q.dims.x + u32(q.x);
+      // What is in focus has an edge of its own.
+      let a = near * smoothstep(0.6, 1.5, abs(blur_of(gbuf[k].w)));
+      sum += cover_at(k, across) * a;
+      total += a;
+    }
+  }
+  return mix(own, sum / total, soft);
+}
+
+// Reads ebuf, writes the spare channel of accum.
+@compute @workgroup_size(8, 8)
+fn cover_h(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  if (abs(gbuf[i].w) >= MIXED) { accum[i].w = cover_sum(vec2i(g.xy), true); }
+}
+
+// Reads that, writes ebuf.
+@compute @workgroup_size(8, 8)
+fn cover_v(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  if (abs(gbuf[i].w) >= MIXED) { ebuf[i].w = cover_sum(vec2i(g.xy), false); }
 }
 
 // The filter copies its guides, so what a handful of lens samples leaves in
 // them shows as mottling and dotted edges. Nothing here is finer than the blur.
 fn dof_aux_radius(blur: f32) -> i32 { return clamp(i32(blur * 1.5), 1, 12); }
+// Blur in front of the focus also covers sharp pixels that happened to meet
+// none of it. Leave those out, and the guide ends in a ragged step where its
+// colour fades. So let that blur run out over as many pixels as it is wide.
+// It is kept as a negative number.
+const DOF_FAR: i32 = 12;
+fn dof_in_front(i: u32) -> f32 {
+  let blur = blur_of(gbuf[i].w);
+  if (blur <= 1.25 || Q.exposure.z <= 0.) { return blur; }
+  let depth = bgsum[i].w;
+  return select(blur, -blur, depth > 0. && depth < Q.exposure.z);
+}
+// The blurs of a workgroup's 8 rows (or columns), and of DOF_FAR to each side.
+var<workgroup> row: array<f32, 256>;
+var<workgroup> row_front: atomic<u32>;
+fn dof_near(lid: vec3u, vertical: bool, d: i32) -> f32 {
+  let along = select(lid.x, lid.y, vertical);
+  let line = select(lid.y, lid.x, vertical);
+  return row[line * 32u + u32(i32(along) + DOF_FAR + d)];
+}
+fn dof_spread(own: f32, lid: vec3u, vertical: bool) -> f32 {
+  if (own <= -1.25 || atomicLoad(&row_front) == 0u) { return own; }
+  var front = -abs(own);
+  for (var d = -DOF_FAR; d <= DOF_FAR; d++) {
+    let there = dof_near(lid, vertical, d);
+    if (there < -1.25) { front = min(front, there + f32(abs(d))); }
+  }
+  return select(own, front, front < -abs(own));
+}
 
 // Horizontal separable DoF-aware aux smooth: reads ONLY bgsum/gbuf, writes ONLY accum (scratch).
 @compute @workgroup_size(8, 8)
-fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
+fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u,
+                    @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  for (var k = lane; k < 256u; k += 64u) {
+    let at = clamp(vec2i(here.xy * 8u + vec2u(k % 32u, k / 32u)) - vec2i(DOF_FAR, 0), vec2i(0), vec2i(Q.dims.xy) - 1);
+    row[k] = dof_in_front(u32(at.y) * Q.dims.x + u32(at.x));
+    if (row[k] < -1.25) { atomicStore(&row_front, 1u); }
+  }
+  workgroupBarrier();
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let w = i32(Q.dims.x);
   let x = i32(g.x);
   let y = i32(g.y);
   let idx = u32(y * w + x);
   let is_normal = (Q.dims.z & 1u) != 0u;
-  let b0 = gbuf[idx].w;
-  if (b0 <= 1.25) {
+  let b0 = dof_spread(dof_near(lid, false, 0), lid, false);
+  if (abs(b0) <= 1.25) {
     if (is_normal) {
       accum[idx] = vec4f(gbuf[idx].xyz, b0);
     } else {
@@ -265,16 +393,16 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
     }
     return;
   }
-  let radius = dof_aux_radius(b0);
+  let radius = dof_aux_radius(abs(b0));
   let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
   var sum = vec3f(0.0);
   var wsum = 0.0;
   for (var d = -radius; d <= radius; d++) {
     let nx = clamp(x + d, 0, w - 1);
     let nidx = u32(y * w + nx);
-    let nb = gbuf[nidx].w;
+    let nb = abs(dof_near(lid, false, d));
     let ws = exp(-f32(d * d) * inv_2s2);
-    let wd = select(smoothstep(0.6, 1.5, nb), 1.0, d == 0);
+    let wd = select(smoothstep(0.6, 1.5, nb), 1.0, d == 0 || b0 < 0.);
     let wt = ws * wd;
     var val = vec3f(0.0);
     if (is_normal) {
@@ -290,7 +418,14 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
 
 // Vertical separable DoF-aware aux smooth: reads ONLY accum (scratch), writes ONLY bgsum or gbuf.
 @compute @workgroup_size(8, 8)
-fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
+fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u,
+                    @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  for (var k = lane; k < 256u; k += 64u) {
+    let at = clamp(vec2i(here.xy * 8u + vec2u(k / 32u, k % 32u)) - vec2i(0, DOF_FAR), vec2i(0), vec2i(Q.dims.xy) - 1);
+    row[k] = accum[u32(at.y) * Q.dims.x + u32(at.x)].w;
+    if (row[k] < -1.25) { atomicStore(&row_front, 1u); }
+  }
+  workgroupBarrier();
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let w = i32(Q.dims.x);
   let h = i32(Q.dims.y);
@@ -299,16 +434,16 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
   let idx = u32(y * w + x);
   let is_normal = (Q.dims.z & 1u) != 0u;
   let center = accum[idx];
-  let b0 = center.w;
-  if (b0 <= 1.25) {
+  let b0 = dof_spread(center.w, lid, true);
+  if (abs(b0) <= 1.25) {
     if (is_normal) {
-      gbuf[idx] = vec4f(center.xyz, b0);
+      gbuf[idx] = vec4f(center.xyz, blur_of(gbuf[idx].w));
     } else {
       bgsum[idx] = vec4f(center.xyz, bgsum[idx].w);
     }
     return;
   }
-  let radius = dof_aux_radius(b0);
+  let radius = dof_aux_radius(abs(b0));
   let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
   var sum = vec3f(0.0);
   var wsum = 0.0;
@@ -317,14 +452,14 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
     let nidx = u32(ny * w + x);
     let tap = accum[nidx];
     let ws = exp(-f32(d * d) * inv_2s2);
-    let wd = select(smoothstep(0.6, 1.5, tap.w), 1.0, d == 0);
+    let wd = select(smoothstep(0.6, 1.5, abs(dof_near(lid, true, d))), 1.0, d == 0 || b0 < 0.);
     let wt = ws * wd;
     sum += tap.xyz * wt;
     wsum += wt;
   }
   let avg = sum / max(wsum, 1e-6);
   if (is_normal) {
-    gbuf[idx] = vec4f(safe_normalize(avg), b0);
+    gbuf[idx] = vec4f(safe_normalize(avg), gbuf[idx].w);
   } else {
     bgsum[idx] = vec4f(clamp(avg, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
   }
@@ -636,6 +771,8 @@ pub(super) struct ZeroCopyOidn {
     prepare: wgpu::ComputePipeline,
     smooth_dof_aux_h: wgpu::ComputePipeline,
     smooth_dof_aux_v: wgpu::ComputePipeline,
+    /// `cover_tiles`, `cover_empty`, `cover_h`, `cover_v`, in this order.
+    cover: [wgpu::ComputePipeline; 4],
     prepare_layout: wgpu::BindGroupLayout,
     /// refine.wgsl: `gather`, `choose`, `finish`, `mark`, and the tiles counted.
     refine: [wgpu::ComputePipeline; 4],
@@ -757,7 +894,10 @@ impl ZeroCopyOidn {
         });
         let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oidn-pack"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/oidn-pack.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(
+                include_str!("../shaders/oidn-pack.wgsl"),
+                include_str!("../shaders/inverse-tone.wgsl"),
+            ).into()),
         });
         let pipeline_layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oidn-pack layout"),
@@ -799,7 +939,10 @@ impl ZeroCopyOidn {
         });
         let prepare_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oidn-adaptive-prepare"),
-            source: wgpu::ShaderSource::Wgsl(OIDN_ADAPTIVE_PREPARE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl([
+                OIDN_ADAPTIVE_PREPARE_WGSL,
+                include_str!("../shaders/inverse-tone.wgsl"),
+            ].concat().into()),
         });
         let prepare_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oidn adaptive prepare layout"),
@@ -829,6 +972,16 @@ impl ZeroCopyOidn {
             entry_point: Some("smooth_dof_aux_v"),
             compilation_options: Default::default(),
             cache: None,
+        });
+        let cover = ["cover_tiles", "cover_empty", "cover_h", "cover_v"].map(|entry| {
+            r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("oidn-cover"),
+                layout: Some(&prepare_pl),
+                module: &prepare_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
         });
         let refine_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("refine"),
@@ -977,6 +1130,7 @@ impl ZeroCopyOidn {
             prepare,
             smooth_dof_aux_h,
             smooth_dof_aux_v,
+            cover,
             prepare_layout,
             refine,
             refine_layout,
@@ -2143,6 +2297,42 @@ impl Renderer {
         self.live = live;
     }
 
+    /// Whether a film traced in one pass has the backdrop behind the scene, and
+    /// so covers every pixel. The kernel adds it with the floor that catches
+    /// the scene's shadows; without one the coverage says where it goes.
+    fn film_holds_backdrop(&self) -> bool { self.base.backdrop[3] >= 0.5 }
+
+    /// Average the grain out of a blurred shot's coverage: see `cover_tiles`.
+    fn smooth_coverage(&self, w: u32, h: u32) {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let scratch = zc.output.as_ref().unwrap();
+        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [0.0; 4] };
+        self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
+        let [tiles, pixels] = [[scratch, &self.aov], [&self.accum, scratch]].map(|[written, read]| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("oidn cover"),
+                layout: &zc.prepare_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: written.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: read.as_entire_binding() },
+                ],
+            })
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (step, pipeline) in zc.cover.iter().enumerate() {
+            let (group, unit) = if step == 0 { (&tiles, 64) } else { (&pixels, 8) };
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(unit), h.div_ceil(unit), 1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
     /// `before`: prepare the filter's input. Otherwise finish its output.
     fn encode_export_temporal(&mut self, w: u32, h: u32, before: bool) {
         let camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
@@ -2447,7 +2637,12 @@ impl Renderer {
             let prep = AdaptivePrepare {
                 dims: [w, h, u32::from(!use_guides), 0],
                 backdrop: self.backdrop,
-                exposure: [self.exposure, 0.0, 0.0, 0.0],
+                exposure: [
+                    self.exposure,
+                    self.base.cam_pos[3] * self.base.iris[3].max(1.0) * h as f32 / (2.0 * self.base.cam_up[3]).max(1e-6),
+                    self.base.cam_fwd[3].max(1e-5) * if self.base.opts[3] & 1 != 0 { -1.0 } else { 1.0 },
+                    0.0,
+                ],
             };
             let zc = self.oidn_zc.as_ref().unwrap();
             self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
@@ -2481,6 +2676,9 @@ impl Renderer {
             self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 });
             self.queue.submit([enc.finish()]);
         }
+        if !use_guides && self.base.cam_pos[3] > 0.0 && (self.backdrop[3] < 0.5 || !use_adaptive && !self.film_holds_backdrop()) {
+            self.smooth_coverage(w, h);
+        }
         let use_neural_aux = !use_guides && q_int >= 6;
         if !use_adaptive && !use_guides && !use_neural_aux && self.base.cam_pos[3] > 0.0 {
             let zc = self.oidn_zc.as_ref().unwrap();
@@ -2504,7 +2702,7 @@ impl Renderer {
                 let prep = AdaptivePrepare {
                     dims: [w, h, is_normal, 0],
                     backdrop: [0.0; 4],
-                    exposure: [0.0; 4],
+                    exposure: [0.0, 0.0, self.base.cam_fwd[3], 0.0],
                 };
                 self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
                 let mut enc = self.device.create_command_encoder(&Default::default());
@@ -2586,6 +2784,11 @@ impl Renderer {
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
+        // One pass adds the backdrop itself only where it also draws its floor.
+        let mut backdrop = self.backdrop;
+        if !use_adaptive && !self.film_holds_backdrop() && backdrop[3] > 0.5 {
+            backdrop[3] = 2.0;
+        }
         let pack_params = Pack {
             dims: [w, h, contact_radius, shadow_radius],
             film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
@@ -2598,7 +2801,7 @@ impl Renderer {
             } else {
                 u32::from(directional_film)
             },
-            backdrop: self.backdrop,
+            backdrop,
         };
         let slot = {
             let zc_mut = self.oidn_zc.as_mut().unwrap();
@@ -2937,6 +3140,73 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
             let idx = (y * w + x) as usize * 4;
             assert!((out_alb[idx] - 0.5).abs() < 0.08, "defocused albedo not smoothed at ({x},{y}): {:?}", &out_alb[idx..idx + 3]);
             assert!((out_nrm[idx]).abs() < 0.08 && out_nrm[idx + 2] > 0.99, "defocused normal not smoothed at ({x},{y}): {:?}", &out_nrm[idx..idx + 3]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
+    let (w, h) = (160u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let grain = |x: u32, y: u32| f32::from((x * 7 + y * 13) % 5 < 2);
+    let mut emission = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = emission.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // In focus on the left, out of it on the right.
+            emission[at(x, y) + 3] = if x < 80 { f32::from(x < 16) } else { grain(x, y) };
+            guide[at(x, y) + 3] = if x < 80 { 0. } else { 16. };
+        }
+    }
+    r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&emission));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_coverage(w, h);
+    let out = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+    for y in 14..h - 14 {
+        for x in 0..40 {
+            assert_eq!(out[at(x, y) + 3], emission[at(x, y) + 3], "sharp coverage changed at ({x},{y})");
+        }
+        for x in 104..w - 14 {
+            let cover = out[at(x, y) + 3];
+            assert!((cover - 0.4).abs() < 0.06, "grain left at ({x},{y}): {cover}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn video_without_a_floor_keeps_its_backdrop() {
+    use crate::{oidn::Quality, scene};
+    let (w, h) = (128u32, 72u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    let mut scene = scene::preset("hero", "blue", 0.).unwrap();
+    scene.shadow_catcher = false;
+    for f_stop in [0., 2.8] {
+        scene.camera.f_stop = f_stop;
+        r.set_scene(&scene, &scene.prepare());
+        r.set_void(Some([0.9, 0.8, 0.7]));
+        r.caustics_enabled = false;
+        r.instant_cycles = true;
+        let (pixels, _) = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
+        assert_eq!(r.last_trace_mode, 3);
+        for x in [1, w - 2] {
+            let corner = &pixels[((w + x) * 4) as usize..][..4];
+            for (got, want) in corner.iter().zip([230u8, 204, 179, 255]) {
+                assert!(got.abs_diff(want) <= 2, "f/{f_stop}: {corner:?}");
+            }
         }
     }
 }
