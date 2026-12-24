@@ -185,7 +185,7 @@ test('5. provider egress fails closed: anything but the one metered generation c
     const sent: string[] = [];
     const meter = new Meter({
       data, store: { get: async () => undefined, put: async () => {}, deleteAll: async () => {}, setAlarm: async () => {}, deleteAlarm: async () => {} },
-      userId: 'u', key: 'request:u:x', model: modelById('openai/gpt-6-luna')!, requestedMax: undefined, globalDailyNano: 50e9, pricing: PRICING,
+      workspaceId: 'w', userId: 'u', key: 'request:u:x', model: modelById('openai/gpt-6-luna')!, requestedMax: undefined, globalDailyNano: 50e9, pricing: PRICING,
       fetch: async (input) => { sent.push(String(input)); return new Response('{}'); },
     });
     await expect(meter.fetch('https://api.openai.com/v1/files', { method: 'GET' })).rejects.toThrow('unmetered');

@@ -49,7 +49,7 @@ const CHECKOUT_SETTINGS_SINCE = new Date('2026-11-28T04:28:00Z');
     back again under its lock instead of a second (two paid Checkouts would be two subscriptions). */
 export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Payer, planId: PlanId, fallbackOrigin: string): Promise<string> {
   const { workspaceId, userId } = payer;
-  const sub = await currentSubscription(data.db, userId);
+  const sub = await currentSubscription(data.db, workspaceId);
   const status = sub ? publicStatus(sub.status) : null;
   if (status === 'active' || status === 'past_due') throw new V2Error(409, 'has_plan');
   const plan = planById(planId);
@@ -57,7 +57,7 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Pa
   const customer = await customerFor(data, stripe, payer);
   const price = priceFor(env, plan);
   return data.tx(async (tx) => {
-    await lockBalance(tx, userId);
+    await lockBalance(tx, workspaceId);
     const [open] = await tx.select().from(checkoutSessions).where(and(eq(checkoutSessions.workspaceId, workspaceId), sql`${checkoutSessions.expiresAt} > now() + interval '5 minutes'`)).limit(1);
     // A session made before Checkout's current settings (promotion codes, 2026-11-28) is replaced, not reused.
     if (open && open.createdAt >= CHECKOUT_SETTINGS_SINCE) return open.url;
@@ -82,7 +82,7 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Pa
   });
 }
 
-/** A one-time Checkout for extra usage packs (the person picks how many on Stripe's page), for an account with an
+/** A one-time Checkout for extra usage packs (the person picks how many on Stripe's page), for a workspace with an
     active plan whose period is paid only (`plan_required` otherwise: extra usage is spent only alongside a paid plan),
     and not while its extra usage is paused (`extra_usage_paused`). Every paid Checkout is its own purchase, so none
     is reused; the offer (price, credits per unit) is recorded with the session, and the credits come only from the
@@ -90,9 +90,9 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Pa
 export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings, payer: Payer, fallbackOrigin: string): Promise<string> {
   const { workspaceId, userId } = payer;
   // The same check as spending: a period live now by the database clock, active, and paid.
-  const current = await spendingPeriod(data.db, userId);
-  if (!current || !await periodPaid(data.db, userId, current.period)) throw new V2Error(409, 'plan_required');
-  if (await extraPaused(data.db, userId)) throw new V2Error(409, 'extra_usage_paused');
+  const current = await spendingPeriod(data.db, workspaceId);
+  if (!current || !await periodPaid(data.db, workspaceId, current.period)) throw new V2Error(409, 'plan_required');
+  if (await extraPaused(data.db, workspaceId)) throw new V2Error(409, 'extra_usage_paused');
   const price = packPrice(env);
   if (!price) throw new V2Error(503, 'billing_unavailable');
   const stripe = stripeClient(env);

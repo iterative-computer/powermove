@@ -63,12 +63,12 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
     pastDue: sql<number>`(count(*) filter (where ${subscriptions.status} in ('past_due', 'unpaid')))::int`,
   }).from(subscriptions);
 
-  const top = await db.select({ id: creditLedger.userId, email: user.email, nano: usageColumns.nano, calls: usageColumns.calls }).from(creditLedger)
+  const top = await db.select({ id: creditLedger.userId, workspaceId: creditLedger.workspaceId, email: user.email, nano: usageColumns.nano, calls: usageColumns.calls }).from(creditLedger)
     .leftJoin(user, eq(user.id, creditLedger.userId)).where(and(requests, gte(creditLedger.createdAt, since)))
-    .groupBy(creditLedger.userId, user.email).orderBy(desc(sql`sum(${spent})`)).limit(10);
+    .groupBy(creditLedger.userId, creditLedger.workspaceId, user.email).orderBy(desc(sql`sum(${spent})`)).limit(10);
   const topAccounts = await Promise.all(top.map(async (row) => {
-    const current = await spendingPeriod(db, row.id);
-    const left = current && unit !== null ? displayCredits(await periodBalance(db, row.id, current.period, unit), unit).remaining : null;
+    const current = await spendingPeriod(db, row.workspaceId!);
+    const left = current && unit !== null ? displayCredits(await periodBalance(db, row.workspaceId!, current.period, unit), unit).remaining : null;
     return { user: { id: row.id, email: row.email }, costUsd: usd(Number(row.nano)), calls: row.calls, creditsLeft: left };
   }));
 

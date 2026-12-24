@@ -3,7 +3,7 @@
    Cost is the audio's length at ElevenLabs Scribe's list price, $0.20 an hour, billed per second and rounded up
    (40 credits an hour at 1 credit = $0.005). Before the audio goes to the provider the cost of the most it may be
    billed for is held (the length its FLAC STREAMINFO declares plus the slack its measured length is allowed,
-   transcribe/flac.ts), plan credits first and the rest from extra usage, under the account's lock; a balance that
+   transcribe/flac.ts), plan credits first and the rest from extra usage, under the workspace's lock; a balance that
    can't cover it is refused (402). After the provider answers, the hold becomes the spend:
    - a transcript: the cost of the audio's length, the longest of what it declared, what its frames measured (those
      in another form than it declares only when its own fall short) and where its last word ended, never more than
@@ -33,30 +33,30 @@ export const billedSeconds = (seconds: number) => Math.max(1, Math.ceil(seconds 
 /** What `seconds` of audio cost, in nano-USD (whole seconds, the last nano-USD rounded up). */
 export const costNano = (seconds: number) => Math.ceil(billedSeconds(seconds) * NANO_USD_PER_HOUR / 3600);
 
-export interface Hold { key: string; userId: string; holdNano: number; seconds: number; /** One credit in nano-USD. */ unit: number }
+export interface Hold { key: string; holdNano: number; seconds: number; /** One credit in nano-USD. */ unit: number }
 
-/** Why an account with no spending period can't transcribe: its payment failed, or it has no plan. */
-async function planRefusal(data: Data, userId: string): Promise<'payment_failed' | 'plan_required'> {
-  const sub = await currentSubscription(data.db, userId);
+/** Why a workspace with no spending period can't transcribe: its payment failed, or it has no plan. */
+async function planRefusal(data: Data, workspaceId: string): Promise<'payment_failed' | 'plan_required'> {
+  const sub = await currentSubscription(data.db, workspaceId);
   return sub?.status === 'past_due' || sub?.status === 'unpaid' ? 'payment_failed' : 'plan_required';
 }
 
 /** Holds the cost of `seconds` of audio for the request `key`. 402 without a plan or the credits, 409 for a request
     id already used, 429 with too many running, 503 past the global daily ceiling. */
-export async function reserve(data: Data, options: { userId: string; key: string; seconds: number; unit: number; globalDailyNano: number; priceVersion?: string }): Promise<Hold> {
-  const { userId, key, seconds } = options;
+export async function reserve(data: Data, options: { workspaceId: string; userId: string; key: string; seconds: number; unit: number; globalDailyNano: number; priceVersion?: string }): Promise<Hold> {
+  const { workspaceId, userId, key, seconds } = options;
   const hold = costNano(seconds);
   const refusal = await data.tx(async (tx) => {
-    await lockBalance(tx, userId);
-    const now = await spendingPeriod(tx, userId);
+    await lockBalance(tx, workspaceId);
+    const now = await spendingPeriod(tx, workspaceId);
     if (!now) return null;
     const [blocked] = await tx.select({ userId: aeroBlocks.userId }).from(aeroBlocks).where(eq(aeroBlocks.userId, userId)).limit(1);
     if (blocked) throw new V2Error(403, 'account_review');
     const [{ running }] = await tx.select({ running: sql<number>`count(*)::int` }).from(creditLedger)
       .where(and(eq(creditLedger.userId, userId), eq(creditLedger.kind, 'hold'), sql`${creditLedger.model} like ${`${TRANSCRIBE_PREFIX}%`}`, sql`${creditLedger.holdExpiresAt} > clock_timestamp()`)) as [{ running: number }];
     if (running >= MAX_TRANSCRIBING) throw new V2Error(429, 'too_many_calls', 5);
-    await repayExtra(tx, userId, now.period, options.unit);
-    const pools = await available(tx, userId, now.period, options.unit);
+    await repayExtra(tx, workspaceId, now.period, options.unit);
+    const pools = await available(tx, workspaceId, now.period, options.unit);
     if (pools.planNano + pools.extraNano < hold) throw new V2Error(402, exhausted(pools));
     const fromExtra = Math.max(0, hold - pools.planNano);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
@@ -67,7 +67,7 @@ export async function reserve(data: Data, options: { userId: string; key: string
       throw new V2Error(503, 'capacity_exhausted', 3600);
     }
     const claimed = await tx.insert(creditLedger).values({
-      userId, kind: 'hold', idempotencyKey: key, credits: 0, subscriptionId: now.subscriptionId,
+      workspaceId, userId, kind: 'hold', usage: 'transcription', idempotencyKey: key, credits: 0, subscriptionId: now.subscriptionId,
       periodStart: now.period.start, periodEnd: now.period.end, model: TRANSCRIBE_MODEL, holdNanoUsd: hold, extraNanoUsd: fromExtra,
       inputTokens: billedSeconds(seconds), holdExpiresAt: sql`clock_timestamp() + ${`${HOLD_TTL_MS} milliseconds`}::interval`,
       priceVersion: options.priceVersion ?? null,
@@ -75,8 +75,8 @@ export async function reserve(data: Data, options: { userId: string; key: string
     if (claimed.length === 0) throw new V2Error(409, 'duplicate_request');
     return 'held' as const;
   });
-  if (!refusal) throw new V2Error(402, await planRefusal(data, userId));
-  return { key, userId, holdNano: hold, seconds, unit: options.unit };
+  if (!refusal) throw new V2Error(402, await planRefusal(data, workspaceId));
+  return { key, holdNano: hold, seconds, unit: options.unit };
 }
 
 export type Outcome = 'transcribed' | 'refused' | 'uncertain';
@@ -93,13 +93,13 @@ export async function settle(data: Data, hold: Hold, outcome: Outcome, seconds: 
         kind: 'spend', costNanoUsd: nano, estimated: outcome === 'uncertain', usageSource: outcome === 'transcribed' ? 'reported' : outcome === 'refused' ? 'none' : 'hold',
         extraNanoUsd: sql`greatest(0, ${nano}::bigint - (${creditLedger.holdNanoUsd} - ${creditLedger.extraNanoUsd}))`,
         inputTokens: outcome === 'refused' ? 0 : billedSeconds(seconds),
-      }).where(and(eq(creditLedger.idempotencyKey, hold.key), eq(creditLedger.userId, hold.userId), eq(creditLedger.kind, 'hold')))
-        .returning({ start: creditLedger.periodStart, end: creditLedger.periodEnd });
+      }).where(and(eq(creditLedger.idempotencyKey, hold.key), eq(creditLedger.kind, 'hold')))
+        .returning({ workspaceId: creditLedger.workspaceId, start: creditLedger.periodStart, end: creditLedger.periodEnd });
       if (updated.length === 0) return false;
       const [row] = updated;
       if (row!.start && row!.end) {
-        const period = { start: row!.start, end: row!.end };
-        await data.tx(async (tx) => { await lockBalance(tx, hold.userId); await repayExtra(tx, hold.userId, period, hold.unit); })
+        const period = { start: row!.start, end: row!.end }, workspaceId = row!.workspaceId!;
+        await data.tx(async (tx) => { await lockBalance(tx, workspaceId); await repayExtra(tx, workspaceId, period, hold.unit); })
           .catch(error => console.error('transcribe repay extra usage deferred', hold.key, (error as Error)?.name));
       }
       return true;
