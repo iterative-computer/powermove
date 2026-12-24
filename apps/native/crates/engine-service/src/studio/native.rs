@@ -1335,16 +1335,12 @@ impl SceneSource for DocumentSource {
             .filter(|(id, _)| id == &request.composition)
             .map(|(_, q)| q)
             .or_else(|| resolved.scene.get("studioQuality"));
-        let q = match value {
-            Some(value) => pm_scene3d::quality::validate(value.clone()),
-            None => pm_scene3d::quality::preset("production"),
-        }
-        .map_err(|e| e.to_string())?;
+        let q = pm_scene3d::quality::saved(value).map_err(|e| e.to_string())?;
         let min_samples = q["minSamples"].as_u64().unwrap() as u32;
         let max_samples = q["maxSamples"].as_u64().unwrap() as u32;
         let noise_threshold = q["noiseThreshold"].as_f64().unwrap() as f32;
         let fast_denoise = q["preset"] == "draft";
-        let explicit_full = matches!(q["preset"].as_str(), Some("final" | "cinema"));
+        let explicit_full = q["preset"] == "cinema";
         let custom = q["preset"] == "custom";
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {

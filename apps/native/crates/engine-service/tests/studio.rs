@@ -1428,16 +1428,17 @@ fn saved_quality_and_export_override_drive_samples_without_mutating_the_document
             .with_quality_override("test", json!({"minSamples":20}))
             .is_err()
     );
-    let final_source = studio::DocumentSource::new(doc.clone(), Default::default())
-        .with_quality_override("test", json!("final"))
-        .unwrap();
-    assert!(
-        !final_source
+    let named = |name: &str| {
+        studio::DocumentSource::new(doc.clone(), Default::default())
+            .with_quality_override("test", json!(name))
+            .unwrap()
             .final_quality(&req)
             .unwrap()
             .unwrap()
-            .half_resolution_guides
-    );
+    };
+    assert!(named("cinema").unhurried());
+    assert!(!named("final").unhurried());
+    assert_eq!(named("production"), named("final"));
     let mut renderer = Renderer::headless().unwrap();
     draw(&mut renderer, doc.clone());
     assert_eq!(
@@ -2470,7 +2471,7 @@ fn authored_image_maps_render_from_retained_assets_and_share_one_image_layer() {
 }
 
 #[test]
-fn absent_saved_quality_uses_source_production_defaults_without_mutating_legacy_data() {
+fn absent_saved_quality_uses_final_without_mutating_legacy_data() {
     use studio::SceneSource;
     let old = document(false, 100.);
     let mut legacy = pm_scene3d::from_model(&old.to_value().unwrap()).unwrap();
@@ -2494,7 +2495,7 @@ fn absent_saved_quality_uses_source_production_defaults_without_mutating_legacy_
     let quality = source
         .final_quality(&request)
         .unwrap()
-        .expect("source default is Production");
+        .expect("the default is Final");
     assert_eq!(
         (
             quality.min_samples,
@@ -3705,7 +3706,7 @@ fn viewer_export_estimates_measure_the_shot_and_publish_four_presets_without_edi
             Err(e) => panic!("estimate worker closed: {e}"),
         }
     };
-    assert_eq!(estimate.presets.iter().map(|p|p.preset.as_str()).collect::<Vec<_>>(), ["draft","preview","production","final"]);
+    assert_eq!(estimate.presets.iter().map(|p|p.preset.as_str()).collect::<Vec<_>>(), ["draft","preview","final"]);
     assert_eq!((estimate.width, estimate.height, estimate.frames), (1920,1080,12));
     assert_eq!((estimate.calibration_width, estimate.calibration_height), (480,270));
     assert!(estimate.extrapolated);

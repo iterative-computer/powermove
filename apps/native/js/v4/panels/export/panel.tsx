@@ -26,6 +26,7 @@ import {
   sidecars,
   studioQualities,
   studioPromises,
+  currentStudioQuality,
   guidedDenoiseNote,
   estimateNotes,
   extensions,
@@ -173,8 +174,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
   // composition's own.
   const studioPreset =
     o.studioQuality && o.studioQuality !== "composition"
-      ? o.studioQuality
-      : (p.studio?.preset ?? p.studio?.saved.toLowerCase() ?? "production");
+      ? currentStudioQuality(o.studioQuality)
+      : (p.studio?.preset ?? p.studio?.saved.toLowerCase() ?? "final");
   const help = (key: keyof typeof rows) =>
     key === "audio" && !p.hasAudio
       ? "No audio layers in this project."
@@ -216,7 +217,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
           key === "dynamicRange"
             ? (o[key] ?? "sdr")
             : key === "studioQuality"
-              ? (o[key] ?? "composition")
+              ? currentStudioQuality(o[key] ?? "composition")
               : key === "colorTag" || key === "audioCoding"
                 ? (o[key] ?? fieldDefaults[key])
                 : key === "fps"

@@ -182,6 +182,8 @@ override cap_mask: u32 = 0xffffffffu;
 override cap_mask2: u32 = 0xffffffffu;
 override trace_mode: u32 = 255u;
 override defer_aniso: bool = false;
+// Fills the maps of the floor's light instead of drawing. See solve_floor().
+override floor_solve: bool = false;
 fn mode() -> u32 { return select(trace_mode, P.opts.x, trace_mode == 255u); }
 fn spec_on(bit: u32) -> bool { return (cap_mask & bit) != 0u; }
 fn spec2_on(bit: u32) -> bool { return (cap_mask2 & bit) != 0u; }
@@ -226,6 +228,8 @@ fn note_glow_odds(tp: vec3f) {
 fn watches_caustics() -> bool { return mode() == 2u || mode() == 3u; }
 // Nothing but glass and mirrors lies between this vertex and the camera.
 var<private> plain_sight: bool = true;
+// Glass was met with nothing but mirrors before it.
+var<private> sees_glass: bool = false;
 // How blurred the view already is when a path arrives, as a roughness.
 var<private> view_blur: f32 = 0.;
 // The rough reflection before the path's first flat mirror, kept for
@@ -4813,7 +4817,60 @@ fn motion_disk_sample() -> vec2f {
   return sqrt(point.x) * vec2f(cos(angle), sin(angle));
 }
 
+// The studio floor's light, stored ahead of the frame by gpu/floor_light.rs.
+// Square maps end the film's table: two of the shade the camera sees near the
+// scene, which take turns as it gets finer or coarser and fade into one another,
+// one of the shade further out, then the light that reflections see, near and
+// further. Nine rows describe them.
+const FLOOR_ROWS = 9u;
+fn floor_map(k: u32) -> vec4f { return ebuf[arrayLength(&ebuf) - FLOOR_ROWS + k]; }
+struct FloorMap { corner: vec2f, spacing: f32, side: u32, start: u32 }
+fn floor_layer(k: u32) -> FloorMap {
+  let m = floor_map(4u + k);
+  let start = arrayLength(&ebuf) - FLOOR_ROWS - u32(floor_map(1u).y) + u32(floor_map(2u + k / 4u)[k % 4u]);
+  return FloorMap(m.xy, m.z, u32(m.w), start);
+}
+// w: whether the map holds the point.
+fn stored_floor_at(p: vec2f, k: u32) -> vec4f {
+  let m = floor_layer(k);
+  let q = (p - m.corner) / m.spacing - 0.5;
+  if (m.side == 0u || any(q < vec2f(0.)) || any(q >= vec2f(f32(m.side) - 1.))) { return vec4f(0.); }
+  let i = vec2u(q);
+  let f = fract(q);
+  let at = m.start + i.y * m.side + i.x;
+  return vec4f(mix(mix(ebuf[at].xyz, ebuf[at + 1u].xyz, f.x), mix(ebuf[at + m.side].xyz, ebuf[at + m.side + 1u].xyz, f.x), f.y), 1.);
+}
+// Stored light or shade, or w = 0 where it must be traced.
+fn stored_floor(p: vec3f, light: bool) -> vec4f {
+  let place = floor_map(0u);
+  let odd = floor_map(1u).x;
+  let off = abs(p.xz - place.xy) / place.z;
+  let reach = max(off.x, off.y);
+  if (reach >= 2.) { return vec4f(0.); }
+  // The last tenth of the near map fades into the far one.
+  let share = smoothstep(0.45, 0.499, reach);
+  if (!light && share < 1.) {
+    // Right before the camera points may stand too far apart to draw the
+    // shadow under an edge. The closer it is, the more rays trace it instead.
+    let depth = dot(p - P.cam_pos.xyz, P.cam_fwd.xyz);
+    let pixels = mix(floor_map(4u).z, floor_map(5u).z, odd) / max(depth * 2. * P.cam_up.w / f32(P.dims.y), 1e-9);
+    if (pixels > 12. && rnd() < smoothstep(12., 24., pixels)) { return vec4f(0.); }
+  }
+  var value = vec4f(0.);
+  if (share > 0.) { value += share * stored_floor_at(p.xz, select(2u, 4u, light)); }
+  if (share < 1. && light) { value += (1. - share) * stored_floor_at(p.xz, 3u); }
+  if (share < 1. && !light && odd < 1.) { value += (1. - share) * (1. - odd) * stored_floor_at(p.xz, 0u); }
+  if (share < 1. && !light && odd > 0.) { value += (1. - share) * odd * stored_floor_at(p.xz, 1u); }
+  return select(vec4f(0.), value, value.w > 0.999);
+}
+fn floor_stored() -> bool { return trace_mode == 3u && spec2_on(2048u); }
+// While solving: a point's place on the floor, and whether its light or shade.
+var<private> floor_point: vec3f;
+
 fn camera_ray(px: vec2f) -> array<vec3f, 2> {
+  if (floor_solve) {
+    return array<vec3f, 2>(vec3f(floor_point.x, P.ground.w + 1e-4 * P.bounds.w, floor_point.y), vec3f(0., -1., 0.));
+  }
   // Live uses a pinhole. The temporal path spreads a pattern over
   // neighbours while native and progressive paths share the lens lattice.
   let use_lens = spec_on(32768u) && P.cam_pos.w > 0. && mode() != 1u;
@@ -4902,6 +4959,7 @@ fn path(px: vec2f) -> Sample {
     s.bg += P.backdrop.xyz * (bounce / receiver_energy.y);
     s.radiance = vec3f(0.);
   }
+  if (floor_solve && floor_point.z == 0.) { s.radiance = vec3f(receiver_energy, 0.); }
   return s;
 }
 
@@ -4934,6 +4992,66 @@ fn glass_branch(random: f32, band: i32, bounce: u32, pick: f32, area: f32) -> f3
   let entry_step = select(golden, golden + (exit_step >> 8u), area < 1.);
   let step = select(entry_step, exit_step, bounce > 0u);
   return f32((index * step + pcg(salt)) >> 8u) * (1. / 16777216.);
+}
+
+// A few rays cannot average a coin toss between a faint reflection and the
+// view through the glass: some pixels never meet it. So every four rays of a
+// pixel deal the choices out among themselves. Each ray holds one of four
+// cards; an interface splits the cards still in play between its two ways,
+// at least one each, and `weight` makes up for giving a way more than its share.
+// Once too few are left the rays deal again, now among two by two pixels.
+struct Deal { card: u32, low: u32, high: u32, again: bool, weight: f32 }
+
+fn deals_glass() -> bool { return mode() == 3u && !opaque_native && spec_on(131072u); }
+fn deal_glass() -> Deal {
+  if (!deals_glass()) { return Deal(0u, 0u, 4u, false, 1.); }
+  return Deal((sequence_index() + pcg(cur_pixel_idx ^ 0x5bd1e995u)) & 3u, 0u, 4u, true, 1.);
+}
+
+// Deal once more, now among two by two pixels.
+fn deal_wider(deal: ptr<function, Deal>) {
+  let pixel = vec2u(cur_pixel_idx % P.dims.x, cur_pixel_idx / P.dims.x);
+  let block = pcg((pixel.x >> 1u) ^ pcg((pixel.y >> 1u) + 0x7f4a7c15u));
+  (*deal).card = ((*deal).card + (pixel.x & 1u) + 2u * (pixel.y & 1u) + block + cur_sample_idx / 12u) & 3u;
+  (*deal).low = 0u;
+  (*deal).high = 4u;
+  (*deal).again = false;
+}
+
+// A random number that the rays still in play spread evenly among themselves.
+fn dealt_number(deal: ptr<function, Deal>, band: i32) -> f32 {
+  let random = rnd();
+  if (!deals_glass() || band >= 0) { return random; }
+  if ((*deal).high - (*deal).low < 3u) {
+    if (!(*deal).again) { return random; }
+    deal_wider(deal);
+  }
+  let number = (f32((*deal).card - (*deal).low) + random) / f32((*deal).high - (*deal).low);
+  (*deal).low = (*deal).card;
+  (*deal).high = (*deal).card + 1u;
+  return number;
+}
+
+fn glass_reflects(deal: ptr<function, Deal>, F: f32, random: f32, band: i32) -> bool {
+  (*deal).weight = 1.;
+  if (mode() != 3u || F < .01 || F > .99) { return random < F; }
+  // Rays that carry one colour go the same way in threes. That leaves a pixel
+  // too few ways to deal out, unless it looks right at such glass.
+  if (band >= 0) {
+    if (hard_pixel_spp != 6u * max(P.dims.w, 1u) || !floor_stored()) { return random < F; }
+    if ((*deal).again && (*deal).high - (*deal).low == 4u) { (*deal).card = (cur_sample_idx / 3u + pcg(cur_pixel_idx ^ 0x5bd1e995u)) & 3u; }
+  }
+  if ((*deal).high - (*deal).low < 3u) {
+    if (!(*deal).again) { return random < F; }
+    deal_wider(deal);
+  }
+  let held = (*deal).high - (*deal).low;
+  let turn = clamp(u32(round(F * f32(held))), 1u, held - 1u);
+  let chance = f32(turn) / f32(held);
+  let reflects = (*deal).card - (*deal).low < turn;
+  if (reflects) { (*deal).high = (*deal).low + turn; } else { (*deal).low += turn; }
+  (*deal).weight = select((1. - F) / (1. - chance), F / chance, reflects);
+  return reflects;
 }
 
 fn motion_sample_budget(m: Material) -> u32 {
@@ -4995,6 +5113,7 @@ fn path_core(px: vec2f)->Sample {
   if (watches_caustics()) { caustic_light=vec3f(0.); }
   glow_luck = 0.;
   plain_sight=true;
+  sees_glass=false;
   view_blur = 0.;
   if (mirror_aiming()) {
     mirrors_met = 0u;
@@ -5024,7 +5143,7 @@ fn path_core(px: vec2f)->Sample {
   // The same, when haze rather than a surface scattered the light.
   var haze_pdf = 0.;
   var prev_glow_r: GlowReceiver; // the last surface will draw glowing triangles too
-  var primary = true;   // still on the camera ray (passes through cut-outs keep it)
+  var primary = !(floor_solve && floor_point.z > 0.);   // still on the camera ray (passes through cut-outs keep it)
   var reflection_detail = 0.;
   var indirect = false; // true after leaving the first non-delta surface (for indirect firefly clamping)
   var band = -1;        // dispersion: the RGB channel this path carries (-1: all)
@@ -5065,6 +5184,7 @@ fn path_core(px: vec2f)->Sample {
   var split_leg = false;
   // Looking through several panes uses up bounces before the view begins.
   var clear_bounces = 0u;
+  var deal = deal_glass();
   var frosted = false; // this path has met frosted glass
   let leg_count = select(select(1u, 2u, ((mode() == 2u || mode() == 3u) && spec_on(134217728u)) || (mode() != 1u && !opaque_native && spec_on(131072u))),
       3u, mode() == 3u && cap_on(8u));
@@ -5100,6 +5220,7 @@ fn path_core(px: vec2f)->Sample {
       reflection_detail = 0.0;
       glass_guide_pending = false;
       split_leg = true;
+      deal = deal_glass();
       view_blur = select(0., 1., leg == 2u);
       mirror_open = false;
       mirror_back = 0.;
@@ -5294,6 +5415,29 @@ fn path_core(px: vec2f)->Sample {
     if (spec_on(16384u) && tf < h.t) {
       lamp_share = vec3f(1.);
       let p = ro + rd * tf;
+      if (floor_stored()) {
+        let stored = stored_floor(p, !primary);
+        if (stored.w > 0. && primary) {
+          specular_observation = 16.;
+          sample_albedo = decode_srgb(P.backdrop.xyz);
+          sample_normal = vec3f(0., 1., 0.);
+          hard_pixel_spp = 2u * max(P.dims.w, 1u);
+          let through = clamp(max(tp.x, max(tp.y, tp.z)), 0., 1.);
+          receiver_energy = vec2f(stored.x, 1.);
+          s.bg = P.backdrop.xyz * stored.x * through;
+          s.void_hit = through;
+          break;
+        }
+        if (stored.w > 0.) {
+          if (glass_guide_pending) {
+            sample_albedo = vec3f(P.env_horizon.w);
+            sample_normal = vec3f(0., 1., 0.);
+            glass_guide_pending = false;
+          }
+          s.radiance += limit_indirect(tp * stored.xyz, true);
+          break;
+        }
+      }
       if (primary) {
         specular_observation=16.;
         if (mode() == 3u) {
@@ -5741,9 +5885,13 @@ fn path_core(px: vec2f)->Sample {
     }
     shading.prev_light_group = shading.light_group;
     let use_qmc = was_primary && mode() != 1u;
-    let pick = select(rnd(), camera_lobe(), use_qmc);
+    var pick = 0.;
+    if (use_qmc) { pick = camera_lobe(); }
+    else if (w.trans > .999) { pick = rnd(); }
+    else { pick = dealt_number(&deal, band); }
     if (!opaque_native && spec_on(131072u) && pick < w.trans) {
       // This lobe is the glass share of the surface (under any coat), chosen with probability w.trans.
+      if (mode() == 3u && !split_leg && plain_sight && w.trans > .5) { sees_glass = true; }
       let cnv = max(dot(shading.coat_normal, v), 1e-4);
       tp *= (under_coat_weight(m, cnv)) * m.spec.w * (1.0 - m.base.w) / w.trans;
       // Couple the three wavelength strata after their first dispersive
@@ -5811,8 +5959,9 @@ fn path_core(px: vec2f)->Sample {
         if (volume.w > 0.0) {
           volume_absorption = glass_absorption(volume);
         }
-      } else if (glass_branch(rnd(), band, b, pick, w.trans) < F) {
+      } else if (glass_reflects(&deal, F, glass_branch(rnd(), band, b, pick, w.trans), band)) {
         if(sampling_lobes.y<=0.){break;}
+        tp *= deal.weight;
         if (full_color) {
           tp *= reflectance / F;
           band = -1;
@@ -5821,6 +5970,7 @@ fn path_core(px: vec2f)->Sample {
         rd = reflect(-v, hm);
         ro = sf.p + ng * ray_epsilon();
       } else {
+        tp *= deal.weight;
         if (full_color) {
           if (reflectance[band] >= 1.) { break; }
           tp *= transmitted_band(reflectance, F, band);
@@ -6272,6 +6422,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           // separate guide pass needs more samples to keep shaded bokeh and
           // inline albedo/normal guides clean.
           total_samples = u32(ceil(each * f32(max(select(4u, 6u, dof_inline), hard_pixel_spp))));
+          // Light in glass turns back inside at random, and what it then meets
+          // is as random. Over a floor without grain each rare path is a dot
+          // that cleaning takes for detail, or a faint streak that it makes of
+          // many. So spend there what the stored floor saves.
+          if (sees_glass && floor_stored()) { total_samples *= 3u; }
           // Initial rays can all miss a narrow luminous primitive. The
           // projected bounds only change the budget, never visibility.
           if (opaque_native && (P.opts.y & 16384u) != 0u && accum[idx].x > 0.5) {
@@ -7089,6 +7244,71 @@ fn floor_index(pos:vec2i, level:i32) -> u32 {
   let start = arrayLength(&ebuf) - select(select(fine, medium, level == 1), wide, level == 2);
   return start + u32((pos.y+side/2)*side + pos.x+side/2);
 }
+// Whether the camera, through any part of its lens, may see the floor within
+// `reach` of a point.
+fn floor_in_view(at: vec2f, reach: f32) -> bool {
+  let to = vec3f(at.x, P.ground.w, at.y) - P.cam_pos.xyz;
+  let depth = dot(to, P.cam_fwd.xyz);
+  let slack = reach + P.cam_pos.w * (1. + max(depth, 0.) / max(P.cam_fwd.w, 1e-5));
+  let half_size = vec2f(P.cam_right.w, P.cam_up.w);
+  let off = abs(vec2f(dot(to, P.cam_right.xyz), dot(to, P.cam_up.xyz)));
+  return depth > -slack && all(off <= max(depth, 0.) * half_size + slack * (1. + half_size));
+}
+// One tile of the floor's maps per workgroup, one map after the other.
+@compute @workgroup_size(8, 8)
+fn solve_floor(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) lid: u32) {
+  if (!floor_solve) { return; }
+  load_wg_lights(lid);
+  var tile = group.y * 1024u + group.x;
+  var layer = 0u;
+  var place = floor_layer(0u);
+  while (layer < 4u && tile >= place.side * place.side / 64u) {
+    tile -= place.side * place.side / 64u;
+    layer++;
+    place = floor_layer(layer);
+  }
+  let side = place.side;
+  let spacing = place.spacing;
+  if (tile >= side * side / 64u) { return; }
+  let cell = vec2u(tile % (side / 8u), tile / (side / 8u)) * 8u + local.xy;
+  let point = place.start + cell.y * side + cell.x;
+  let wide = layer == 2u || layer == 4u;
+  let light = layer >= 3u;
+  // Only the camera sees the shade. Leave room for what cleaning looks at.
+  let middle = place.corner + (vec2f(cell - local.xy) + 4.) * spacing;
+  if (!light && !floor_in_view(middle, 40. * spacing)) {
+    ebuf[point] = vec4f(1.);
+    return;
+  }
+  // What grain is left must lie still on the floor, however the maps shift or
+  // grow, so a point draws the same numbers in every frame.
+  let own = vec2u(vec2i(cell) + vec2i(round(place.corner / spacing))) & vec2u(1023u);
+  let own_idx = (layer << 20u) | (own.y << 10u) | own.x;
+  seed = pcg(own_idx ^ pcg(P.dims.z * 9781u + 1u));
+  tile_seed = tile_block(own);
+  cur_pixel_idx = own_idx;
+  exposure_moment = 0u;
+  exposure_moments = 1u;
+  hit_aniso = false;
+  glow_start();
+  var sum = vec3f(0.);
+  // Far out a ray seldom meets an object. With few of them, one that does is a
+  // dark speck that cleaning keeps, so the small far map of shade takes more.
+  let rays = P.dims.w * select(1u, 3u, wide && !light);
+  let rotation = pcg(own_idx ^ 0xa511e9b3u);
+  for (var i = 0u; i < rays; i++) {
+    cur_sample_idx = i;
+    path_sample = i;
+    // Where glass splits colours a path carries one of them, each as often.
+    spectral_band = i32((i + rotation % 3u) % 3u);
+    spectral_seed = pcg(own_idx ^ pcg(i / 3u + 0x63d83595u));
+    floor_point = vec3f(place.corner + (vec2f(cell) + rnd2()) * spacing, f32(light));
+    sum += path(vec2f(0.)).radiance;
+  }
+  // Shade is what the objects leave of the light, as in catcher_ratio().
+  let shade = select(1., sum.x / sum.y, sum.y > 0.);
+  ebuf[point] = vec4f(select(vec3f(shade), sum / f32(rays), light), 1.);
+}
 @compute @workgroup_size(8,8)
 fn cache_floor(@builtin(global_invocation_id) gid:vec3u) {
   let side = 1024u >> gid.z;
@@ -7157,6 +7377,10 @@ fn floor_caustic(p: vec3f) -> vec3f {
 // a leaf flag. The light table is a bitmask followed by compact indices.
 override photon_replay: bool = false;
 const REPLAY_BASE: u32 = FILTER_BASE + FILTER_WORDS;
+// A complete map may hold the centres and radii of everything that focuses
+// light there instead. P.iris.x counts them, P.iris.z is one over the sum of
+// the radii, which are their shares. P.iris.y is zero then.
+const FOCUS_LIMIT: u32 = 32u;
 const REPLAY_LIGHTS: u32 = REPLAY_BASE + 4096u;
 const REPLAY_LIST: u32 = REPLAY_LIGHTS + 1088u;
 
@@ -7164,6 +7388,17 @@ fn replay_corner(i: u32) -> vec3f {
   return vec3f(bitcast<f32>(atomicLoad(&grid[i])),
                bitcast<f32>(atomicLoad(&grid[i + 1u])),
                bitcast<f32>(atomicLoad(&grid[i + 2u])));
+}
+
+fn focus_target(i: u32) -> vec4f {
+  let at = REPLAY_BASE + 4u * i;
+  return vec4f(replay_corner(at), bitcast<f32>(atomicLoad(&grid[at + 3u])));
+}
+// One minus the cosine of the cone around target `t` seen from `ro`. All
+// directions lead into a sphere around the launch point.
+fn focus_cone(t: vec4f, d2: f32) -> f32 {
+  let sin2 = t.w * t.w / max(d2, 1e-30);
+  return select(one_minus_cos(sin2), 2., sin2 >= 1.);
 }
 
 fn swept_hit(ro: vec3f, rd: vec3f, stop: f32) -> bool {
@@ -7236,7 +7471,43 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
     let sin2 = P.bounds.w * P.bounds.w / max(d2, 1e-18);
     let sample = rnd2();
     var weight = PI;
-    if (P.caustic.z > 1.5 && sin2 > 1e-10 && sin2 < 0.25) {
+    let aims = min(u32(P.iris.x), FOCUS_LIMIT);
+    if (aims > 0u && P.iris.y == 0.) {
+      // Mix the cones around all of them with a cosine tail. The combined
+      // density holds however much they overlap, or hide one another.
+      let cone_fraction = 0.9375;
+      // Rounding must not drop a direction from the cone it was drawn from.
+      var chosen = FOCUS_LIMIT;
+      if (rnd() < cone_fraction) {
+        var left = rnd();
+        var k = 0u;
+        loop {
+          left -= focus_target(k).w * P.iris.z;
+          if (left < 0. || k + 1u >= aims) { break; }
+          k++;
+        }
+        chosen = k;
+        let t = focus_target(k);
+        let to = t.xyz - ro;
+        let t2 = max(dot(to, to), 1e-30);
+        rd = cone_dir(to * inverseSqrt(t2), focus_cone(t, t2), sample);
+      } else {
+        rd = cosine_dir(normal, sample);
+      }
+      let cos_light = dot(normal, rd);
+      if (cos_light <= 0.) { return; }
+      var pdf = (1. - cone_fraction) * cos_light / PI;
+      for (var k = 0u; k < aims; k++) {
+        let t = focus_target(k);
+        let to = t.xyz - ro;
+        let t2 = max(dot(to, to), 1e-30);
+        let off = cross(to, rd);
+        if (k == chosen || t2 <= t.w * t.w || (dot(to, rd) > 0. && dot(off, off) <= t.w * t.w)) {
+          pdf += cone_fraction * t.w * P.iris.z / (2. * PI * focus_cone(t, t2));
+        }
+      }
+      weight = cos_light / pdf;
+    } else if (P.caustic.z > 1.5 && sin2 > 1e-10 && sin2 < 0.25) {
       // Only paths hitting the model before the ground can deposit focused
       // light. Mix a cone around its bounding sphere with a cosine tail, so
       // even loose or animated bounds never exclude a valid direction.
