@@ -58,7 +58,7 @@ ALTER TABLE "billing_reversals" ADD COLUMN "workspace_id" uuid;
 CREATE TRIGGER "billing_workspace" BEFORE INSERT ON "billing_reversals" FOR EACH ROW EXECUTE FUNCTION "billing_workspace"();
 --> statement-breakpoint
 -- alone
-CREATE INDEX CONCURRENTLY "credit_ledger_to_fill" ON "credit_ledger" ("id") WHERE "workspace_id" IS NULL;
+CREATE INDEX CONCURRENTLY "credit_ledger_to_fill" ON "credit_ledger" ("created_at") WHERE "workspace_id" IS NULL;
 --> statement-breakpoint
 -- batch
 WITH filling AS (SELECT b."user_id" AS key, w."id" AS workspace FROM "stripe_customers" b JOIN "workspaces" w ON w."personal_of" = b."user_id" WHERE b."workspace_id" IS NULL ORDER BY b."user_id" LIMIT 5000)
@@ -77,7 +77,7 @@ WITH filling AS (SELECT b."session_id" AS key, w."id" AS workspace FROM "extra_u
 UPDATE "extra_usage_offers" b SET "workspace_id" = filling.workspace FROM filling WHERE b."session_id" = filling.key AND b."workspace_id" IS NULL;
 --> statement-breakpoint
 -- batch
-WITH filling AS (SELECT b."id" AS key, w."id" AS workspace FROM "credit_ledger" b JOIN "workspaces" w ON w."personal_of" = b."user_id" WHERE b."workspace_id" IS NULL ORDER BY b."id" LIMIT 5000)
+WITH filling AS (SELECT b."id" AS key, w."id" AS workspace FROM "credit_ledger" b JOIN "workspaces" w ON w."personal_of" = b."user_id" WHERE b."workspace_id" IS NULL ORDER BY b."created_at" LIMIT 5000)
 UPDATE "credit_ledger" b SET "workspace_id" = filling.workspace, "usage" = CASE WHEN b."kind" = 'grant' THEN NULL WHEN b."model" LIKE 'transcribe/%' THEN 'transcription'::"credit_usage" ELSE 'inference'::"credit_usage" END FROM filling WHERE b."id" = filling.key AND b."workspace_id" IS NULL;
 --> statement-breakpoint
 -- batch
