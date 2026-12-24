@@ -40,7 +40,12 @@ fn next_video_frame(prev: &SceneRequest, next: &SceneRequest) -> bool {
             .contains(&next.ticks.saturating_sub(prev.ticks))
 }
 
-/// The samples of Auto's picture at rest, its scaler cleaning what they leave.
+/// The largest picture at rest that Open Image Denoise cleans in Auto. It takes
+/// about 0.2 s between two looks at the input at 1080p, and seconds at 4K.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+const SETTLED_DENOISED_PIXELS: u32 = 2560 * 1440;
+
+/// The samples of Auto's larger pictures at rest, its scaler cleaning what they leave.
 /// More of them come no closer to Full's picture.
 #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
 const SETTLED_SAMPLING: pm_studio::gpu::AdaptiveConfig = pm_studio::gpu::AdaptiveConfig {
@@ -653,11 +658,12 @@ impl StudioService {
             None
         };
         let effective_quality = quality.or(live_quality);
-        // Auto's picture at rest. Full waits for Open Image Denoise where an
-        // export does, up to seconds at 4K that nothing can interrupt. Auto must
-        // give way to input at once, so there it traces more samples instead, a
-        // short piece at a time, and leaves little to clean. Scenes an export
-        // upscales take no such denoiser: they are the export's picture in both.
+        // Auto's picture at rest: Full's, but nobody asked to wait for it, so
+        // it always has a time limit. Above [`SETTLED_DENOISED_PIXELS`] Open
+        // Image Denoise would hold input up for seconds. There it traces more
+        // samples instead, a short piece at a time, and leaves little to clean.
+        // Scenes an export upscales take no such denoiser: they are the
+        // export's picture in both.
         let settled = matches!(tier, Tier::Final { denoise: Denoise::Guided, .. })
             && quality.is_some_and(|q| q.denoise && !q.fast_denoise)
             && source.is_cancellable_preview();
@@ -769,7 +775,7 @@ impl StudioService {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let mut instant_export = matches!(tier, Tier::Final { .. })
             && quality.is_some_and(|q| q.denoise && q.half_resolution_guides && !q.unhurried())
-            && (!strict_sampling || interactive_preview)
+            && (!strict_sampling || interactive_preview || settled)
             && input.view.orthographic_span.is_none()
             && request.width >= 128
             && request.height >= 72
@@ -949,7 +955,8 @@ impl StudioService {
         let settled = false;
         #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
         if settled {
-            (instant_cycles, instant_export) = (false, false);
+            instant_export = false;
+            instant_cycles &= request.width * request.height <= SETTLED_DENOISED_PIXELS;
         }
         let c = input.scene.camera;
         let (f_cam, right_cam, up_cam) = input
@@ -1590,10 +1597,14 @@ impl StudioService {
             let scale = if sequence_export { scale * q.video_passes() } else { scale };
             // Cancellation is independent of convergence. Only presets get a
             // time budget or relaxed thresholds in the Full Quality viewer.
-            let adaptive_cfg = if cancellable_preview && !strict_sampling {
+            // Auto's picture at rest always gets both: nobody asked to wait for it.
+            let adaptive_cfg = if cancellable_preview && (!strict_sampling || settled) {
                 // Interactive Full Quality viewer stays responsive & cancellable
                 // while climbing up to the authored sample ceiling (capped at 1024 spp).
+                // Its first samples have no time limit: a high authored minimum
+                // is for whoever chose to wait.
                 let min_spp = q.min_samples.max(8);
+                let min_spp = if settled { min_spp.min(32) } else { min_spp };
                 let max_spp = q.max_samples.max(min_spp).min(1024);
                 pm_studio::gpu::AdaptiveConfig {
                     min_samples: min_spp,
@@ -1728,7 +1739,8 @@ impl StudioService {
                     eprintln!(
                         "Studio zero-copy Metal OIDN failed; falling back: {error}"
                     );
-                    if adaptive_still {
+                    // Auto's picture at rest has its scaler to fall back on.
+                    if adaptive_still && !settled {
                         oidn_adaptive_fallback = true;
                     }
                 }
