@@ -1,20 +1,19 @@
 /* Aero and billing analytics for the admin panel, from the ledger tables. Money is the ledger's: a request's cost is
    its spend (exact when the provider reported usage, the whole hold when it was estimated), or its whole hold
    while it is unsettled past its expiry; live holds are not spend yet. */
-import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, sql } from 'drizzle-orm';
 import type { AeroOverview } from '@powermove/registry/wire';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
 import { aeroBlocks, billingReversals, creditLedger, subscriptions } from '../db/schema';
 import { creditUnit } from '../aero/pricing';
-import { displayCredits, periodBalance, spendingPeriod } from './ledger';
+import { displayCredits, isAi, periodBalance, spendingPeriod } from './ledger';
 import { planById } from './plans';
 
 const DAY = 86_400_000;
 const usd = (nano: number) => nano / 1e9;
 /** A request row's spend. */
 const spent = sql`case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} when ${creditLedger.holdExpiresAt} <= now() then ${creditLedger.holdNanoUsd} else 0 end`;
-const requests = inArray(creditLedger.kind, ['spend', 'hold']);
 const usageColumns = {
   nano: sql<string>`coalesce(sum(${spent}), 0)`,
   calls: sql<number>`count(*)::int`,
@@ -42,12 +41,12 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
   const credits = (nano: number) => (unit === null ? 0 : nano / unit);
   const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   const since = new Date(today.getTime() - 29 * DAY);
-  const [todayRow] = await db.select(usageColumns).from(creditLedger).where(and(requests, gte(creditLedger.createdAt, today)));
-  const [last30Row] = await db.select(usageColumns).from(creditLedger).where(and(requests, gte(creditLedger.createdAt, since)));
+  const [todayRow] = await db.select(usageColumns).from(creditLedger).where(and(isAi, gte(creditLedger.createdAt, today)));
+  const [last30Row] = await db.select(usageColumns).from(creditLedger).where(and(isAi, gte(creditLedger.createdAt, since)));
   const models = await db.select({ model: creditLedger.model, ...usageColumns }).from(creditLedger)
-    .where(and(requests, gte(creditLedger.createdAt, since))).groupBy(creditLedger.model).orderBy(desc(sql`sum(${spent})`));
+    .where(and(isAi, gte(creditLedger.createdAt, since))).groupBy(creditLedger.model).orderBy(desc(sql`sum(${spent})`));
   const days = await db.select({ date: sql<string>`to_char(${creditLedger.createdAt} at time zone 'UTC', 'YYYY-MM-DD')`, nano: usageColumns.nano, calls: usageColumns.calls })
-    .from(creditLedger).where(and(requests, gte(creditLedger.createdAt, since))).groupBy(sql`1`);
+    .from(creditLedger).where(and(isAi, gte(creditLedger.createdAt, since))).groupBy(sql`1`);
   const byDay = new Map(days.map(day => [day.date, day]));
   const daily = Array.from({ length: 30 }, (_, i) => {
     const date = new Date(since.getTime() + i * DAY).toISOString().slice(0, 10);
@@ -64,7 +63,7 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
   }).from(subscriptions);
 
   const top = await db.select({ id: creditLedger.userId, workspaceId: creditLedger.workspaceId, email: user.email, nano: usageColumns.nano, calls: usageColumns.calls }).from(creditLedger)
-    .leftJoin(user, eq(user.id, creditLedger.userId)).where(and(requests, gte(creditLedger.createdAt, since)))
+    .leftJoin(user, eq(user.id, creditLedger.userId)).where(and(isAi, gte(creditLedger.createdAt, since)))
     .groupBy(creditLedger.userId, creditLedger.workspaceId, user.email).orderBy(desc(sql`sum(${spent})`)).limit(10);
   const topAccounts = await Promise.all(top.map(async (row) => {
     const current = await spendingPeriod(db, row.workspaceId!);
@@ -74,7 +73,7 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
 
   const estimated = await db.select({ id: creditLedger.userId, email: user.email, model: creditLedger.model, nano: spent, source: creditLedger.usageSource, createdAt: creditLedger.createdAt })
     .from(creditLedger).leftJoin(user, eq(user.id, creditLedger.userId))
-    .where(and(requests, eq(creditLedger.estimated, true), gte(creditLedger.createdAt, since))).orderBy(desc(creditLedger.createdAt)).limit(50);
+    .where(and(isAi, eq(creditLedger.estimated, true), gte(creditLedger.createdAt, since))).orderBy(desc(creditLedger.createdAt)).limit(50);
   const blocked = await db.select({ id: aeroBlocks.userId, email: user.email, reason: aeroBlocks.reason, createdAt: aeroBlocks.createdAt })
     .from(aeroBlocks).leftJoin(user, eq(user.id, aeroBlocks.userId)).orderBy(desc(aeroBlocks.createdAt));
   const reversals = await db.select({ id: billingReversals.userId, email: user.email, invoiceId: billingReversals.invoiceId, reason: billingReversals.reason, createdAt: billingReversals.createdAt })
@@ -82,7 +81,7 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
 
   // Today against the global ceiling, the way admission counts it: spends and holds created today.
   const [ceilingRow] = await db.select({ nano: sql<string>`coalesce(sum(case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end), 0)` })
-    .from(creditLedger).where(and(requests, gte(creditLedger.createdAt, today)));
+    .from(creditLedger).where(and(isAi, gte(creditLedger.createdAt, today)));
   const ceilingUsd = Number(env.AERO_GLOBAL_DAILY_USD ?? 50);
 
   return {

@@ -29,6 +29,8 @@ export interface Period { start: Date; end: Date }
     requests hold. */
 export interface Balance { includedNano: number; usedNano: number; heldNano: number; remainingNano: number }
 
+/** What AI used: Aero's requests and transcriptions. */
+export const isAi = inArray(creditLedger.usage, ['inference', 'transcription']);
 /** The period's requests: the holds and spends admitted in it, wherever they settle. */
 const inPeriod = (period: Period) => sql`${creditLedger.kind} in ('spend', 'hold') and ${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`;
 /** A request's share of the balance. A spend is its cost. A hold counts in full until it settles: a live one as
@@ -108,10 +110,10 @@ export async function billingState(db: Db, workspaceId: string, unit: number | n
   const rows = await db.select({
     date: sql<string>`to_char(${creditLedger.createdAt} at time zone 'UTC', 'YYYY-MM-DD')`,
     nano: sql<string>`sum(${planSpent})`,
-    transcription: sql<string>`coalesce(sum(${planSpent}) filter (where ${creditLedger.model} like 'transcribe/%'), 0)`,
+    inference: sql<string>`coalesce(sum(${planSpent}) filter (where ${creditLedger.usage} = 'inference'), 0)`,
+    ai: sql<string>`coalesce(sum(${planSpent}) filter (where ${isAi}), 0)`,
   }).from(creditLedger).where(and(eq(creditLedger.workspaceId, workspaceId), inPeriod(period)))
     .groupBy(sql`1`);
-  const transcriptionNano = rows.reduce((sum, row) => sum + Number(row.transcription), 0);
   const byDay = new Map(rows.map(row => [row.date, Number(row.nano)]));
   // Each day shows the whole plan credits its spending crossed (the running total's rounded-up credits, day over
   // day), so the days add up to `used` exactly. Extra usage isn't in this month's chart.
@@ -125,9 +127,9 @@ export async function billingState(db: Db, workspaceId: string, unit: number | n
     shown = upTo;
   }
   const credits = balance && unit !== null ? displayCredits(balance, unit) : { included: 0, used: 0, remaining: 0 };
-  // Inference keeps its whole credits as before; transcription shows the rest of `used`.
-  const inferenceNano = rows.reduce((sum, row) => sum + Number(row.nano), 0) - transcriptionNano;
-  const transcription = unit === null ? 0 : credits.used - Math.min(credits.used, Math.ceil(inferenceNano / unit));
+  // Whole credits of each: inference's rounded up, and transcription the rest of what AI used.
+  const whole = (kind: 'inference' | 'ai') => unit === null ? 0 : Math.min(credits.used, Math.ceil(rows.reduce((sum, row) => sum + Number(row[kind]), 0) / unit));
+  const inference = whole('inference');
   return {
     plan: { id: plan.id, name: plan.name, priceCents: plan.priceCents, interval: 'month' },
     status,
@@ -137,7 +139,7 @@ export async function billingState(db: Db, workspaceId: string, unit: number | n
     daily,
     plans,
     extra: { remaining: extraLeft, usable: status === 'active' && !paused && await periodPaid(db, workspaceId, period), paused },
-    usage: { inference: credits.used - transcription, transcription },
+    usage: { inference, transcription: whole('ai') - inference },
   };
 }
 

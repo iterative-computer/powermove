@@ -12,17 +12,15 @@
    - anything else (a 5xx, a cut connection, an upload stopped for carrying more audio than its hold covers): the
      same length as far as it is known, marked estimated. A hold that never settles (a Worker that died) is swept
      into a spend of the whole hold after HOLD_TTL_MS (billing/ledger.ts). */
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
-import { available, exhausted, lockBalance, repayExtra, spendingPeriod, currentSubscription } from '../billing/ledger';
+import { available, exhausted, isAi, lockBalance, repayExtra, spendingPeriod, currentSubscription } from '../billing/ledger';
 import { HOLD_TTL_MS } from '../aero/meter';
 import { V2Error } from '../v2-error';
 
 /** The ledger's model for transcription rows. Its `input_tokens` column holds the billed audio seconds. */
 export const TRANSCRIBE_MODEL = 'transcribe/scribe-v3';
-/** Every transcription row's model starts with this (Aero's in-flight limit leaves them out). */
-export const TRANSCRIBE_PREFIX = 'transcribe/';
 /** Scribe's list price: $0.20 per hour of audio, in nano-USD. */
 export const NANO_USD_PER_HOUR = 200_000_000;
 /** Transcriptions one account may have in flight (separate from Aero's calls). */
@@ -53,7 +51,7 @@ export async function reserve(data: Data, options: { workspaceId: string; userId
     const [blocked] = await tx.select({ userId: aeroBlocks.userId }).from(aeroBlocks).where(eq(aeroBlocks.userId, userId)).limit(1);
     if (blocked) throw new V2Error(403, 'account_review');
     const [{ running }] = await tx.select({ running: sql<number>`count(*)::int` }).from(creditLedger)
-      .where(and(eq(creditLedger.userId, userId), eq(creditLedger.kind, 'hold'), sql`${creditLedger.model} like ${`${TRANSCRIBE_PREFIX}%`}`, sql`${creditLedger.holdExpiresAt} > clock_timestamp()`)) as [{ running: number }];
+      .where(and(eq(creditLedger.userId, userId), eq(creditLedger.kind, 'hold'), eq(creditLedger.usage, 'transcription'), sql`${creditLedger.holdExpiresAt} > clock_timestamp()`)) as [{ running: number }];
     if (running >= MAX_TRANSCRIBING) throw new V2Error(429, 'too_many_calls', 5);
     await repayExtra(tx, workspaceId, now.period, options.unit);
     const pools = await available(tx, workspaceId, now.period, options.unit);
@@ -61,7 +59,7 @@ export async function reserve(data: Data, options: { workspaceId: string; userId
     const fromExtra = Math.max(0, hold - pools.planNano);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
     const [{ today }] = await tx.select({ today: sql<string>`coalesce(sum(case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end), 0)` }).from(creditLedger)
-      .where(and(inArray(creditLedger.kind, ['spend', 'hold']), sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
+      .where(and(isAi, sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
     if (Number(today) + hold > options.globalDailyNano) {
       console.error('transcribe global daily ceiling reached', Number(today), hold, options.globalDailyNano);
       throw new V2Error(503, 'capacity_exhausted', 3600);

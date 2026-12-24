@@ -19,11 +19,11 @@
    - Anything else (a 5xx, no final usage event, a stream that failed or was cut, a settle that never happened,
      an object that died mid-call): the whole hold, marked estimated. A hold that never settles counts in full,
      and the scheduled sweep turns it into that spend. */
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { LanguageModelUsage, TextStreamPart, ToolSet } from 'ai';
 import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
-import { available, exhausted, lockBalance, refusal, repayExtra, spendingPeriod } from '../billing/ledger';
+import { available, exhausted, isAi, lockBalance, refusal, repayExtra, spendingPeriod } from '../billing/ledger';
 import { type AeroModel, type Metered, modelById } from './catalogue';
 import { type Pricing, ceilingRates, cost, priced } from './pricing';
 import type { Emit } from '../telemetry';
@@ -275,7 +275,7 @@ export class Meter {
       const [{ running }] = await tx.select({ running: sql<number>`count(*)::int` }).from(creditLedger)
         .where(and(eq(creditLedger.userId, userId), eq(creditLedger.kind, 'hold'), sql`${creditLedger.holdExpiresAt} > clock_timestamp()`,
           // Transcriptions (transcribe/meter.ts) have a limit of their own: an import's never holds up the agent.
-          sql`coalesce(${creditLedger.model}, '') not like 'transcribe/%'`)) as [{ running: number }];
+          eq(creditLedger.usage, 'inference'))) as [{ running: number }];
       if (running >= MAX_IN_FLIGHT) throw new V2Error(429, 'too_many_calls', 5);
       // A repayment a settlement couldn't make (plan credits free while extra usage paid for them) is made now.
       await repayExtra(tx, workspaceId, now.period, this.options.pricing.creditNanoUsd);
@@ -289,10 +289,10 @@ export class Meter {
       const hold = bound * rates.input + cap * rates.output;
       // Plan credits first; extra usage covers only what they can't.
       const fromExtra = Math.max(0, hold - planNano);
-      // Across every account, a day's spend (and holds) stays under the global ceiling, taken under one lock.
+      // Across every account, a day's AI spend (and holds) stays under the global ceiling, taken under one lock.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
       const [{ today }] = await tx.select({ today: sql<string>`coalesce(sum(case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end), 0)` }).from(creditLedger)
-        .where(and(inArray(creditLedger.kind, ['spend', 'hold']), sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
+        .where(and(isAi, sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
       if (Number(today) + hold > this.options.globalDailyNano) {
         console.error('aero global daily ceiling reached', Number(today), hold, this.options.globalDailyNano);
         this.options.emit?.('aero_ceiling_reached', userId, { today_usd: Number(today) / 1e9, hold_usd: hold / 1e9, ceiling_usd: this.options.globalDailyNano / 1e9, model: model.id });
