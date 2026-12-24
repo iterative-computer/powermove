@@ -6,6 +6,7 @@ use super::{
     ask_sheet::{self, Part, Row, Said, Words},
     asking::{self, people},
     conflict_sheet::{self, Between, Key, Settled, Side},
+    extensions::called,
     person::{self, At},
     settings::{button, row, said},
     share_sheet::listed,
@@ -92,7 +93,7 @@ fn press(row: Value, action: &str, label: &str, target: impl Into<Value>) -> Val
     button(row, &format!("library.{action}"), label, target)
 }
 fn names(ids: &[ExtensionId]) -> String {
-    let names: Vec<&str> = ids.iter().map(ExtensionId::as_str).collect();
+    let names: Vec<String> = ids.iter().map(|id| called(id.as_str())).collect();
     listed(&names)
 }
 impl Shown<'_> {
@@ -166,7 +167,7 @@ impl Shown<'_> {
         gone.into_iter()
             .map(|(id, gone)| {
                 let when = (self.when)(gone.at);
-                let row = account(&format!("gone.{id}"), "Removed on Another Mac", id.as_str(), first_up(&when));
+                let row = account(&format!("gone.{id}"), "Removed on Another Mac", &gone.name, first_up(&when));
                 // The Store has its own.
                 if gone.store { row } else { press(row, "put-back", "Put Back", id.as_str()) }
             })
@@ -208,7 +209,7 @@ fn kept(id: &ExtensionId, why: &Kept) -> Value {
         Kept::StoreHasName => "The Store’s of this name is here. Your own stays on your other Macs.",
         Kept::Because(why) => why,
     };
-    let row = account(&format!("kept.{id}"), NOT_SYNCED, id.as_str(), detail);
+    let row = account(&format!("kept.{id}"), NOT_SYNCED, &called(id.as_str()), detail);
     match why {
         Kept::Secrets(_) => press(row, "show", "Show…", id.as_str()),
         Kept::Blocked(_) => press(row, "allow", "Allow…", id.as_str()),
@@ -238,7 +239,7 @@ fn when(at: i64) -> String {
 /// Each project whose guests read something of the Library: what, and who.
 fn readers(mut words: Words<()>, readers: &[LibraryReaders]) -> Words<()> {
     for project in readers {
-        let mut code: Vec<&str> = project.extensions.iter().map(|x| x.extension_id.as_str()).collect();
+        let mut code: Vec<String> = project.extensions.iter().map(|x| called(x.extension_id.as_str())).collect();
         code.sort_unstable();
         let mut rows = vec![Row::new(listed(&code), "", "")];
         rows.extend(people(&project.guests));
@@ -267,7 +268,7 @@ fn words(question: &Question) -> Option<Words<()>> {
         }
         Question::FromMac { name, extensions, store, .. } => {
             let text = "This Mac was let in by email, not from a Mac you already used. If it isn’t yours, remove it under Approved Macs. If it is, everything it changes from now on comes here too.";
-            let mut rows: Vec<Row> = extensions.iter().map(|id| Row::new(id.as_str(), "", "")).collect();
+            let mut rows: Vec<Row> = extensions.iter().map(|id| Row::new(called(id.as_str()), "", "")).collect();
             if *store {
                 rows.push(Row::new("Which Store extensions you have", "", ""));
             }
@@ -441,7 +442,7 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
                 return true;
             };
             let mut words = Words::new(
-                format!("Allow This Version of “{name}”?"),
+                format!("Allow This Version of “{}”?", called(name.as_str())),
                 "It runs again, and goes to your other Macs. Versions you blocked before stay blocked.",
             );
             words.yes = Some(("Allow", Some(())));
@@ -465,7 +466,7 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
                 return true;
             };
             let mut words = Words::new(
-                format!("Keep Your “{}” and {}’s Separate?", link.extension_id, link.team.name),
+                format!("Keep Your “{}” and {}’s Separate?", called(link.extension_id.as_str()), link.team.name),
                 "Both stay as they are now. Nothing passes between them any more.",
             );
             words.yes = Some(("Keep Separate", Some(())));
@@ -496,6 +497,9 @@ fn show_secrets(found: &[pm_cloud_client::shared::Secret], at: &At, cx: &mut App
 /// Says, once each, what another Mac removed here and what waits for an
 /// answer. `asked`: the person looks at it already.
 pub fn synced(asked: bool, cx: &mut App) {
+    if let Some(profile) = crate::cloud::profile(cx) {
+        super::extensions::read_names(&profile);
+    }
     changed(cx);
     if asked || !cx.has_global::<super::Collab>() {
         return;
@@ -537,13 +541,13 @@ fn news(cx: &App) -> Option<(String, &'static str, Value, String)> {
         let key = format!("{id} {}", gone.at);
         if !gone.store && !told.contains(&key) {
             let row = self::press(account(&format!("gone.{id}"), "", "", ""), "put-back", "", id.as_str());
-            return Some((format!("“{id}” was removed on another Mac."), "Put Back", press(row), key));
+            return Some((format!("“{}” was removed on another Mac.", gone.name), "Put Back", press(row), key));
         }
     }
     let asked = synced.asks.iter().find(|asked| !told.contains(&asked.id))?;
     let message = match &asked.question {
         Question::Conflicts(all) => match &all[..] {
-            [(one, _)] => format!("“{}” changed on two Macs.", one.id),
+            [(one, _)] => format!("“{}” changed on two Macs.", called(one.id.as_str())),
             all => format!("{} extensions changed on two Macs.", all.len()),
         },
         Question::FromMac { name, .. } => format!("“{name}” has changes for your Library."),
@@ -600,8 +604,8 @@ mod tests {
         assert_eq!(shown("readers"), [format!("account | {library} | Guests Would See Changes to soft-glow | Review…")]);
         assert_eq!(shown("store"), ["account | Store Extensions on Your Other Macs | Film Grain | Show in Store"]);
         assert_eq!(shown("removed"), [
-            "account | Removed on Another Mac | soft-glow | Put Back",
-            "account | Removed on Another Mac | film-grain | ",
+            "account | Removed on Another Mac | Soft Glow | Put Back",
+            "account | Removed on Another Mac | Film Grain | ",
         ]);
         assert_eq!(shown("together"), ["extensions | Library | Kept Together with Studio’s | Keep Separate…"]);
         let kept = shown("stays-here");

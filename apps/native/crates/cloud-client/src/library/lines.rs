@@ -26,6 +26,13 @@ use std::{
     time::Duration,
 };
 
+/// The name in the manifest of the extension `id` in `folder`, else its id.
+fn called(folder: &Path, id: &ExtensionId) -> String {
+    let manifest = fs::read(folder.join("manifest.json")).ok();
+    let manifest: Option<serde_json::Value> = manifest.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let name = manifest.as_ref().and_then(|manifest| manifest["name"].as_str()).map_or("", str::trim);
+    if name.is_empty() { id.to_string() } else { name.to_owned() }
+}
 /// An extension of the Library with files of its own on this Mac.
 struct Mine {
     id: ExtensionCloudId,
@@ -252,10 +259,11 @@ impl Syncing<'_> {
                     out.later = true;
                     return Ok(Came::Waits);
                 }
+                let name = called(&here.folder, &here.name);
                 self.folders.remove(here.name.as_str()).map_err(Error::Here)?;
                 self.folders.changed();
                 out.removed.insert(line.extension_id.clone());
-                known.gone(&line.extension_id, false);
+                known.gone(&line.extension_id, name, false);
                 known.present.remove(&line.id);
                 self.mac.keep(known)?;
                 return Ok(Came::Here);
@@ -539,6 +547,7 @@ impl Syncing<'_> {
             .collect();
         let plan = plan(&known.store, &here.values().cloned().collect::<Vec<_>>(), &theirs);
         let mut now = here.clone();
+        let folders = own_folders(self.profile);
         for (name, item) in &here {
             if !plan.remove.contains(&item.repo_id) {
                 continue;
@@ -547,10 +556,11 @@ impl Syncing<'_> {
                 out.later = true;
                 return Ok(());
             }
+            let title = folders.get(name.as_str()).map_or_else(|| name.to_string(), |folder| called(folder, name));
             self.folders.remove(name.as_str()).map_err(Error::Here)?;
             self.folders.changed();
             out.removed.insert(name.clone());
-            known.gone(name, true);
+            known.gone(name, title, true);
             now.remove(name);
         }
         if let Some(mut items) = plan.list {

@@ -17,7 +17,7 @@ use pm_cloud_client::{
     },
 };
 use pm_kernel::project_merge::{Conflict, ConflictKind};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -54,15 +54,19 @@ fn extension(n: u32, id: &str) -> Extension {
         tree: Sha1(pm_ext_history::ObjectId::from_hex(format!("{n:040x}").as_bytes()).expect("a hash")),
     }
 }
-fn conflict(id: &str, object: &str, property: &str, ours: f64, theirs: f64) -> Conflict {
+/// `mine` and `theirs` as numbers with `unit`, or as they stand.
+fn conflict(object: &str, property: &str, path: &str, unit: &str, mine: Value, theirs: Value) -> Conflict {
+    let said = |value: &Value| (!unit.is_empty()).then(|| format!("{value}{unit}"));
+    let value = |value: &Value| pm_model::json::parse(&value.to_string()).ok();
     Conflict {
-        id: id.into(),
+        id: format!("{object} {property}"),
         kind: ConflictKind::Changed,
-        file: "project.json".into(),
-        path: vec![],
+        file: format!("comps/main/layers/{object}.json"),
+        path: path.split('/').map(Into::into).collect(),
         base: None,
-        ours: Some(ours.into()),
-        theirs: Some(theirs.into()),
+        said: [said(&mine), said(&theirs)],
+        ours: value(&mine),
+        theirs: value(&theirs),
         composition: Some("Main".into()),
         object: Some(object.into()),
         property: Some(property.into()),
@@ -128,10 +132,12 @@ fn question(state: &str) -> Option<Question> {
         },
         "conflicts" => Question::Conflicts(Conflicts {
             project: vec![
-                conflict("a", "Headline", "Opacity", 80., 45.),
-                conflict("b", "Headline", "Position", 960., 1040.),
-                conflict("c", "Logo", "Scale", 100., 120.),
-                conflict("d", "Logo", "Rotation", 0., 12.),
+                conflict("Headline", "Text", "value/d/text", "", json!("Out This Spring"), json!("Out Now")),
+                conflict("Headline", "Fill", "value/d/color", "", json!("#FF8800"), json!("#2F6BFF")),
+                conflict("Headline", "Position X", "value/p/position.x", "", json!(960), json!(1040)),
+                conflict("Headline", "Position Y", "value/p/position.y", "", json!(540), json!(600)),
+                conflict("Logo", "Opacity", "value/p/opacity", "%", json!(80), json!(45)),
+                conflict("Logo", "Rotation", "value/p/rotation", "°", json!(0), json!(12)),
             ],
             ..Default::default()
         }),
@@ -276,13 +282,27 @@ mod tests {
         use super::super::{asking, conflict_sheet::{Key, Side}};
         let Some(Question::Conflicts(conflicts)) = question("conflicts") else { unreachable!() };
         let clashes = asking::clashes(&conflicts);
-        assert_eq!((clashes[0].mine.as_str(), clashes[0].theirs.as_str()), ("80", "45"));
+        let read: Vec<_> = clashes.iter().map(|c| (&*c.what, &*c.mine, &*c.theirs)).collect();
+        assert_eq!(
+            read,
+            [
+                ("Text", "Out This Spring", "Out Now"),
+                ("Fill", "#FF8800", "#2F6BFF"),
+                ("Position", "960, 540", "1040, 600"),
+                ("Opacity", "80%", "45%"),
+                ("Rotation", "0°", "12°"),
+            ]
+        );
+        // One choice answers both axes.
+        let key = |name: &str| Key::Project(name.into());
+        assert_eq!(clashes[2].keys, [key("Headline Position X"), key("Headline Position Y")]);
         let mut answers = Answers::default();
-        let sides = [Side::Mine, Side::Theirs, Side::Mine, Side::Theirs];
-        asking::answer(&mut answers, clashes.iter().map(|c| c.key.clone()).zip(sides).collect());
-        use pm_kernel::project_merge::Choice;
+        let sides = [Side::Mine, Side::Theirs, Side::Theirs, Side::Mine, Side::Theirs];
+        let chosen = clashes.iter().zip(sides).flat_map(|(c, side)| c.keys.iter().map(move |key| (key.clone(), side)));
+        asking::answer(&mut answers, chosen.collect());
+        use pm_kernel::project_merge::Choice::{Ours, Theirs};
+        // By id: Fill, Position X, Position Y, Text, then the logo's.
         let chosen: Vec<_> = answers.project.values().cloned().collect();
-        assert_eq!(chosen, [Choice::Ours, Choice::Theirs, Choice::Ours, Choice::Theirs]);
-        assert_eq!(clashes[1].key, Key::Project("b".into()));
+        assert_eq!(chosen, [Theirs, Theirs, Theirs, Ours, Ours, Theirs]);
     }
 }

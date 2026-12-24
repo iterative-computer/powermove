@@ -1,7 +1,9 @@
 //! Settings › Workspaces and Settings › Account › Approved Macs: what the
 //! cloud says of one workspace, as rows, and what pressing them does.
 use super::{
+    extensions::{called, made},
     notices::verified,
+    paying,
     person::{self, At, agreed},
     share_sheet,
 };
@@ -16,7 +18,7 @@ use pm_cloud_client::{
     Cloud, Error,
     person::Action,
     wire::{
-        Sha256, Uuid,
+        Sha256, Time, Uuid,
         people::{Activity, Mac, MacState, Macs, Person, Project, Role, Workspace, WorkspaceDetail, WorkspaceRole},
         sync::{ExtensionTree, OldMedia, Storage},
     },
@@ -38,8 +40,19 @@ pub struct Read {
     pub activity: Vec<Activity>,
     pub before: Option<String>,
     pub billing: Option<Billing>,
-    /// What an owner blocked, by the id its manifest has when that is known.
-    pub blocked: Vec<(ExtensionTree, String)>,
+    /// The plan it moves to when this month ends.
+    pub next_plan: Option<String>,
+    pub blocked: Vec<Blocked>,
+}
+/// A version that isn't loaded for anyone in the workspace.
+#[derive(Clone, Debug)]
+pub struct Blocked {
+    version: ExtensionTree,
+    name: String,
+    /// When it was made, where that is known.
+    made: Option<Time>,
+    /// No owner blocked it, but one it was made from.
+    derived: bool,
 }
 /// What the page shows and what it waits for.
 #[derive(Default)]
@@ -153,16 +166,18 @@ pub fn refresh(cx: &mut App) {
 }
 fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
     let id = &workspace.id;
-    let billing = || -> Result<Option<Billing>, Error> {
+    let billing = || -> Result<(Option<Billing>, Option<String>), Error> {
         let billing = cloud.billing_now(id)?;
+        let next = billing["nextPlan"].as_str().map(str::to_owned);
         Ok(match parse_billing(200, billing.to_string().as_bytes()) {
-            Ok(BillingAnswer::Billing(billing)) => Some(billing),
-            _ => None,
+            Ok(BillingAnswer::Billing(billing)) => (Some(billing), next),
+            _ => (None, None),
         })
     };
     // The cloud answers nothing about a deleted one but that it can be
     // restored, and of a suspended one only what it pays.
     if workspace.deleted_at.is_some() || workspace.suspended {
+        let (billing, next_plan) = if workspace.suspended { billing()? } else { (None, None) };
         return Ok(Read {
             detail: WorkspaceDetail { workspace: workspace.clone(), people: vec![], invites: vec![] },
             guests: vec![],
@@ -170,7 +185,8 @@ fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
             old: vec![],
             activity: vec![],
             before: None,
-            billing: if workspace.suspended { billing()? } else { None },
+            billing,
+            next_plan,
             blocked: vec![],
         });
     }
@@ -184,9 +200,15 @@ fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
         blocked = (refs.blocked.iter())
             .map(|version| {
                 let line = refs.extensions.iter().find(|line| line.id == version.id);
-                let name = line.map(|line| line.extension_id.to_string());
-                let named = name.unwrap_or_else(|| "An extension".into());
-                (ExtensionTree::new(&version.id, version.tree), named)
+                let name = line.map(|line| called(line.extension_id.as_str()));
+                let newest = line.filter(|line| line.tree == version.tree).and_then(|line| line.by.at);
+                let made = newest.or_else(|| made(version.id.as_str(), &version.tree.to_string()));
+                Blocked {
+                    version: ExtensionTree::new(&version.id, version.tree),
+                    name: name.unwrap_or_else(|| "An extension".into()),
+                    made,
+                    derived: version.derived,
+                }
             })
             .collect();
     }
@@ -201,6 +223,7 @@ fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
         true => cloud.activity(id, None).map(|page| (page.items, page.before))?,
         false => (vec![], None),
     };
+    let (billing, next_plan) = billing()?;
     Ok(Read {
         detail,
         guests,
@@ -208,7 +231,8 @@ fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
         old: if owner { cloud.old_media(id)? } else { vec![] },
         activity,
         before,
-        billing: billing()?,
+        billing,
+        next_plan,
         blocked,
     })
 }
@@ -257,7 +281,7 @@ pub fn bytes(n: u64) -> String {
         _ => text(n as f64 / 1e12, "TB"),
     }
 }
-fn dollars(cents: u64) -> String {
+pub(super) fn dollars(cents: u64) -> String {
     match cents % 100 {
         0 => format!("${}", cents / 100),
         rest => format!("${}.{rest:02}", cents / 100),
@@ -452,11 +476,13 @@ impl Shown<'_> {
             return vec![];
         };
         let mut used = row("used", STORAGE, "In Use", "status");
-        used["value"] = json!(match storage.limit {
+        let past = storage.extra.as_ref().map_or(0, |extra| extra.limit);
+        used["value"] = json!(match storage.limit + past {
             0 => bytes(storage.used),
             limit => format!("{} of {}", bytes(storage.used), bytes(limit)),
         });
         let mut rows = vec![used];
+        rows.extend(paying::storage_rows(storage, self.at, self.day));
         let old: u64 = read.old.iter().map(|m| m.size).sum();
         if old > 0 {
             let mut only = row("old", STORAGE, "Only in Old Versions", "action");
@@ -468,6 +494,17 @@ impl Shown<'_> {
         }
         rows
     }
+    /// What becomes of the plan when its month ends, if anything does.
+    fn coming(&self, read: &Read) -> Option<String> {
+        let billing = read.billing.as_ref()?;
+        let ends = billing.period.map(|(_, end)| pm_agents::inference::short_day(end)).unwrap_or_default();
+        if billing.cancel_at_period_end {
+            return Some(format!("Ends {ends}"));
+        }
+        let next = read.next_plan.as_deref()?;
+        let name = billing.plans.iter().find(|p| p.id == next).map_or(next, |p| p.name.as_str());
+        Some(format!("{name} from {ends}"))
+    }
     fn plan(&self, read: &Read) -> Vec<Value> {
         const PLAN: &str = "Plan";
         // The person's own is the account's plan, which has a page.
@@ -477,23 +514,31 @@ impl Shown<'_> {
             let mut mine = row("plan", PLAN, name, "action");
             mine["action"] = json!("settings.show-account");
             mine["actionLabel"] = json!("Show Plan");
+            if read.billing.as_ref().is_some_and(Billing::subscribed) {
+                mine["secondaryAction"] = mine["action"].take();
+                mine["secondaryActionLabel"] = mine["actionLabel"].take();
+                if let Some(coming) = self.coming(read) {
+                    mine["value"] = json!(coming);
+                }
+                mine = button(mine, "plan", "Change…", self.at.id.as_str());
+            }
             return vec![mine];
         }
         let Some(billing) = &read.billing else {
             return vec![];
         };
         if let Some(plan) = billing.plan.as_ref().filter(|_| billing.subscribed()) {
-            let ends = billing.period.map(|(_, end)| pm_agents::inference::short_day(end)).unwrap_or_default();
             let mut one = row("plan", PLAN, &plan.name, "status");
             one["value"] = json!(match billing.status {
                 Some(Status::PastDue) => "Payment failed".to_owned(),
-                _ if billing.cancel_at_period_end => format!("Ends {ends}"),
-                _ => format!("{} a month", dollars(plan.price_cents)),
+                _ => self.coming(read).unwrap_or_else(|| format!("{} a month", dollars(plan.price_cents))),
             });
             if !self.owner() {
                 return vec![one];
             }
-            return vec![button(one, "portal", "Manage Billing…", self.at.id.as_str())];
+            one["secondaryAction"] = json!("workspaces.portal");
+            one["secondaryActionLabel"] = json!("Manage Billing…");
+            return vec![button(one, "plan", "Change…", self.at.id.as_str())];
         }
         if self.page.paying.as_deref() == Some(self.at.id.as_str()) {
             let waiting = row("waiting", PLAN, "Waiting for checkout in your browser…", "action");
@@ -501,7 +546,7 @@ impl Shown<'_> {
         }
         // Only what the cloud sells to a team, at the price it says.
         let mut rows: Vec<Value> = (billing.plans.iter())
-            .filter(|_| self.owner())
+            .filter(|plan| self.owner() && plan.id == super::TEAM_PLAN)
             .map(|plan| {
                 let mut one = row(&format!("buy.{}", plan.id), PLAN, &plan.name, "action");
                 one["value"] = json!(format!("{} a month", dollars(plan.price_cents)));
@@ -519,11 +564,15 @@ impl Shown<'_> {
     }
     fn blocked(&self, read: &Read) -> Vec<Value> {
         (read.blocked.iter())
-            .map(|(version, name)| {
+            .map(|Blocked { version, name, made, derived }| {
                 let tree = version.tree.to_string();
-                let short = &tree[..tree.len().min(7)];
                 let id = format!("blocked.{}.{tree}", version.id);
-                let line = format!("Version {short} runs for nobody in {}.", self.at.name);
+                let which = match made {
+                    Some(at) => format!("The version from {}", (self.day)(*at)),
+                    None => "One of its versions".into(),
+                };
+                let why = if *derived { " was made from a blocked one, so it" } else { "" };
+                let line = format!("{which}{why} doesn’t run for anyone in {}.", self.at.name);
                 let one = said(row(&id, "Blocked Extensions", name, "status"), line);
                 if !self.owner() {
                     return one;
@@ -613,7 +662,7 @@ fn old_target(old: &[OldMedia]) -> Value {
 
 /// Does `call` for the row `id`, which waits meanwhile and says why it
 /// couldn't.
-fn doing<T: Send + 'static>(
+pub(super) fn doing<T: Send + 'static>(
     id: &str,
     cx: &mut App,
     call: impl FnOnce(&Cloud) -> Result<T, Error> + Send + 'static,
@@ -626,13 +675,13 @@ fn doing<T: Send + 'static>(
         finished(&id, answer, cx, done)
     });
 }
-fn begin(id: &str, cx: &mut App) {
+pub(super) fn begin(id: &str, cx: &mut App) {
     let page = page(cx);
     page.busy = Some(id.to_owned());
     page.failed = None;
     super::changed(cx);
 }
-fn finished<T>(id: &str, answer: Result<T, String>, cx: &mut App, done: impl FnOnce(T, &mut App)) {
+pub(super) fn finished<T>(id: &str, answer: Result<T, String>, cx: &mut App, done: impl FnOnce(T, &mut App)) {
     let page = page(cx);
     page.busy = None;
     match answer {
@@ -642,6 +691,11 @@ fn finished<T>(id: &str, answer: Result<T, String>, cx: &mut App, done: impl FnO
     super::changed(cx);
     super::refresh(cx);
     refresh(cx);
+}
+/// Says under the row `id` that it didn't work.
+pub(super) fn show_failure(id: &str, why: &str, cx: &mut App) {
+    page(cx).failed = Some((id.to_owned(), why.to_owned()));
+    super::changed(cx);
 }
 /// `doing`, for what only the person can agree to.
 fn agreeing(
@@ -779,6 +833,19 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
             let plan = target.as_str().unwrap_or_default().to_owned();
             pay(row, workspace, "checkout", Some(plan), cx)
         }
+        "plan" => {
+            let read = cx.global::<super::Collab>().page.read.as_ref();
+            if let Some((billing, next)) = read.and_then(|r| Some((r.billing.clone()?, r.next_plan.clone()))) {
+                paying::ask_plan(row, billing, next, workspace, at, cx);
+            }
+        }
+        "extra" => {
+            let read = cx.global::<super::Collab>().page.read.as_ref();
+            if let Some(extra) = read.and_then(|r| r.storage.as_ref()?.extra.clone()) {
+                paying::ask_limit(row, extra, workspace, at, cx);
+            }
+        }
+        "pay-storage" => paying::visit(id, target.as_str().unwrap_or_default(), cx),
         "portal" => pay(row, workspace, "portal", None, cx),
         "stop-paying" => {
             page(cx).paying = None;
@@ -788,7 +855,7 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
             let read = cx.global::<super::Collab>().page.read.as_ref();
             let all = read.map(|r| r.blocked.as_slice()).unwrap_or_default();
             let named = |v: &ExtensionTree| v.id.to_string() == part(0) && v.tree.to_string() == part(1);
-            let Some((version, name)) = all.iter().find(|(v, _)| named(v)).cloned() else {
+            let Some(Blocked { version, name, .. }) = all.iter().find(|b| named(&b.version)).cloned() else {
                 return;
             };
             let action = Action::UnblockExtension { workspace: workspace.id.clone(), version: version.clone() };
@@ -1006,7 +1073,8 @@ mod tests {
         for id in ["invite", "used", "old", "leave", "delete"] {
             assert!(find(&rows, id).is_some(), "{id}");
         }
-        assert_eq!(find(&rows, "plan").unwrap()["actionLabel"], "Manage Billing…");
+        let plan = find(&rows, "plan").unwrap();
+        assert_eq!((&plan["actionLabel"], &plan["secondaryActionLabel"]), (&json!("Change…"), &json!("Manage Billing…")));
         // No row is there twice: the page keeps them by their id.
         let mut ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
         let all = ids.len();
@@ -1036,7 +1104,9 @@ mod tests {
         let rows = rows(OWN, |_, _, _| {});
         assert!(rows.iter().all(|r| r["group"] != "People"));
         assert!(find(&rows, "leave").is_none() && find(&rows, "delete").is_none());
-        assert_eq!(find(&rows, "plan").unwrap()["actionLabel"], "Show Plan");
+        let plan = find(&rows, "plan").unwrap();
+        assert_eq!((&plan["actionLabel"], &plan["secondaryActionLabel"]), (&json!("Change…"), &json!("Show Plan")));
+        assert_eq!(find(&rows, "extra").unwrap()["actionLabel"], "Change…");
     }
     #[test]
     fn a_deleted_team_only_says_so() {

@@ -3,6 +3,7 @@
 //! anyone in.
 use super::{
     ask_sheet::{self, Pick, Said, Words},
+    extensions::called,
     form::Form,
     notices::verified,
     person::{At, agreed},
@@ -45,7 +46,7 @@ pub fn addressed(text: &str) -> Option<String> {
 /// What an invite to the project lets its guest do, naming the code they get
 /// to read.
 fn opens(project: &Project, exposure: &Exposure) -> String {
-    let mut names: Vec<&str> = exposure.open.iter().map(|e| e.extension_id.as_str()).collect();
+    let mut names: Vec<String> = exposure.open.iter().map(|e| called(e.extension_id.as_str())).collect();
     names.sort_unstable();
     let code = match names.as_slice() {
         [] => String::new(),
@@ -58,11 +59,14 @@ fn opens(project: &Project, exposure: &Exposure) -> String {
     )
 }
 /// `a, b and c`.
-pub fn listed(names: &[&str]) -> String {
+pub fn listed<S: AsRef<str>>(names: &[S]) -> String {
     match names {
         [] => String::new(),
-        [one] => (*one).to_owned(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [one] => one.as_ref().to_owned(),
+        [rest @ .., last] => {
+            let rest: Vec<&str> = rest.iter().map(AsRef::as_ref).collect();
+            format!("{} and {}", rest.join(", "), last.as_ref())
+        }
     }
 }
 fn gives(role: WorkspaceRole, workspace: &str) -> String {

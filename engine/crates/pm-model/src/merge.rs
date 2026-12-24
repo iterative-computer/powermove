@@ -61,6 +61,10 @@ pub struct Conflict {
     pub object: Option<String>,
     /// The property as the app names it (filled in by the kernel).
     pub property: Option<String>,
+    /// How the app shows ours and theirs, where a value alone doesn't say: a
+    /// number has a unit, a choice a code, a layer an id, a place what it
+    /// comes after (filled in by the kernel).
+    pub said: [Option<String>; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -955,6 +959,7 @@ impl<'a> Run<'a> {
             composition: None,
             object: None,
             property: None,
+            said: [None, None],
         });
         Side::Ours
     }

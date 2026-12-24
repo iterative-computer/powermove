@@ -88,6 +88,7 @@ impl<'a> Values<'a> {
                     composition: None,
                     object: None,
                     property: None,
+                    said: [None, None],
                 });
                 ours.cloned()
             }

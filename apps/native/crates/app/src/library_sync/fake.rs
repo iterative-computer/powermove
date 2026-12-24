@@ -136,8 +136,8 @@ fn synced(made: &Made, answers: &Answers) -> Synced {
         "removed" => {
             let day = 24 * 60 * 60 * 1000;
             let now = pm_kernel::locks::now_ms() as i64;
-            out.gone.insert(name("soft-glow"), Removed { at: now - 60_000, store: false });
-            out.gone.insert(name("film-grain"), Removed { at: now - 3 * day, store: true });
+            out.gone.insert(name("soft-glow"), Removed { name: "Soft Glow".into(), at: now - 60_000, store: false });
+            out.gone.insert(name("film-grain"), Removed { name: "Film Grain".into(), at: now - 3 * day, store: true });
             out.removed.insert(name("soft-glow"));
         }
         state => {

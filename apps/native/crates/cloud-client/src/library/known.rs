@@ -44,6 +44,8 @@ pub(super) struct Known {
 /// When a removal on another Mac reached this one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Removed {
+    /// What it is called.
+    pub name: String,
     /// In milliseconds.
     pub at: i64,
     /// Installed from the Store, which has it still.
@@ -52,9 +54,9 @@ pub struct Removed {
 /// How long a removal is told of.
 const TOLD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 impl Known {
-    /// Notes that a sync removed `id` here.
-    pub fn gone(&mut self, id: &ExtensionId, store: bool) {
-        self.removed.insert(id.clone(), Removed { at: now().as_millis() as i64, store });
+    /// Notes that a sync removed `id` here, called `name`.
+    pub fn gone(&mut self, id: &ExtensionId, name: String, store: bool) {
+        self.removed.insert(id.clone(), Removed { name, at: now().as_millis() as i64, store });
     }
     /// Forgets the removals of what is here again, and old ones. Whether
     /// there were any.

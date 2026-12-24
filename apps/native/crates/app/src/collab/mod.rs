@@ -37,6 +37,7 @@ pub mod history_sheet;
 pub mod invite_sheet;
 pub mod library;
 pub mod notices;
+mod paying;
 pub mod person;
 pub mod report_sheet;
 pub mod settings;
@@ -88,6 +89,7 @@ impl Global for Collab {}
 
 /// Starts following who is signed in. Once, at launch.
 pub fn init(profile: &std::path::Path, cx: &mut App) {
+    extensions::read_names(profile);
     cx.set_global(Collab {
         account: None,
         lists: None,
@@ -346,6 +348,9 @@ pub fn why(error: &Error) -> String {
         ("project_exists", _) => "This project was shared again since. Open that one.".into(),
         ("bad_code", _) => "That code isn’t right, or it’s too old. Ask for a new one.".into(),
         ("in_use", _) => "A project still uses this.".into(),
+        ("not_cardholder", _) => "Another owner’s card pays for this workspace, so only they can change that.".into(),
+        ("payment_disputed", _) => "A payment for storage is disputed. Nothing can be added until that is settled.".into(),
+        ("limit_too_high", _) => "That’s more than this workspace can have yet. Choose less.".into(),
         ("limit_reached", Some("teams")) => limit("teams"),
         ("limit_reached", Some("members")) => limit("people"),
         ("limit_reached", Some("guests")) => limit("guests"),
