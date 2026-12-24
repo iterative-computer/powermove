@@ -261,7 +261,7 @@ impl Shared<'_> {
         let have: Vec<_> = self.history.cloud_head()?.into_iter().collect();
         fetch_objects(
             self.cloud,
-            &link.project,
+            (&link.project).into(),
             &[commit],
             &have,
             &|ids| Ok(self.history.lacks(ids)?),
@@ -347,7 +347,7 @@ impl Shared<'_> {
             self.fetch_line(&link, &loaded.key, line.commit.0)?;
             let to = history.restart_line(&loaded.key, link.workspace.as_str(), line.tree.0)?;
             let load = |id| Ok(history.object(&loaded.key, id)?);
-            send_objects(self.cloud, &link.project, &[to], &load, self.transfer)?;
+            send_objects(self.cloud, (&link.project).into(), &[to], &load, self.transfer)?;
             moves.push(LineMove {
                 id: id.clone(),
                 extension_id: line.extension_id.clone(),
@@ -357,7 +357,7 @@ impl Shared<'_> {
         }
         let to = self.history.restart_from(from.0, &self.author(), "Started again")?;
         let load = |id| Ok(self.history.object(id)?);
-        send_objects(self.cloud, &link.project, &[to], &load, self.transfer)?;
+        send_objects(self.cloud, (&link.project).into(), &[to], &load, self.transfer)?;
         let restart = Restart {
             from,
             to: Sha1(to),

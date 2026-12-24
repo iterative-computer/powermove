@@ -237,28 +237,6 @@ impl Shared<'_> {
         }
         Ok(())
     }
-    /// The person's own extension `own` and the team's it is kept together
-    /// with go their own ways again, each as it is. The person signs for it.
-    pub fn keep_separate(&self, own: &ExtensionCloudId) -> Result<()> {
-        let links = self.transfer.ask(|_| self.cloud.library())?.links;
-        let Some(pair) = links.into_iter().find(|pair| pair.id == *own) else {
-            return Ok(());
-        };
-        let team = pair.team;
-        let action = Action::KeepSeparate {
-            own: own.clone(),
-            workspace: team.workspace_id,
-            team: team.id.clone(),
-        };
-        let yes = self.signed(&action, "keep your extension and your team’s apart")?;
-        self.cloud.keep_separate(own, yes)?;
-        self.change_registry(|registry| {
-            registry.keep_separate(team.id.as_str());
-            Ok(())
-        })?;
-        self.mac.extensions_changed();
-        Ok(())
-    }
     /// Has this Mac do as the account's links say, wherever they were made:
     /// an extension kept together with one of this team's is one folder, in
     /// the Library, on both lines.
@@ -279,12 +257,21 @@ impl Shared<'_> {
         })?;
         for pair in links.iter().filter(|pair| pair.team.workspace_id == link.workspace) {
             let line = refs.extensions.iter().find(|line| line.id == pair.team.id);
-            let own = registry.library_folder(pair.id.as_str());
+            // The Library holds one of a name, whichever id it had when they
+            // were linked.
+            let named = || {
+                let roots = registry.library_roots();
+                let mut there = roots.iter().rev().map(|root| root.join(pair.extension_id.as_str()));
+                there.find(|folder| registry.find(folder).is_some_and(|found| found.cloud_id.starts_with("ext_")))
+            };
+            let own = registry.library_folder(pair.id.as_str()).or_else(named);
+            let own = own.and_then(|own| Some((registry.find(&own)?.cloud_id, own)));
             let done = registry.together(workspace).any(|(team, _)| team == pair.team.id.as_str());
-            if let (Some(line), Some(own), false) = (line, own, done)
+            if let (Some(line), Some((id, own)), false) = (line, own, done)
                 && own.file_name().is_some_and(|name| name == line.extension_id.as_str())
+                && let Some(id) = ExtensionCloudId::new(id)
             {
-                self.make_one(link, line, &pair.id, answers)?;
+                self.make_one(link, line, &id, answers)?;
             }
         }
         Ok(())

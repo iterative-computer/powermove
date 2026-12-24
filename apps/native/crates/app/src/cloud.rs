@@ -1298,13 +1298,23 @@ pub fn aero_account(
 /// Shared projects' calls over the same session, for a worker to make.
 /// `None` until the account service has started.
 pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
+    // The person's own lines move from a Mac that keeps their Library.
+    let mac = crate::library_sync::this_mac(cx);
     let cloud = cx.try_global::<Cloud>()?;
     let transport = pm_compat_runner::cloud_transport::AccountTransport::new(
         cloud.origin,
         std::sync::Arc::new(cloud.aero.clone()),
         env!("CARGO_PKG_VERSION"),
     );
-    Some(pm_cloud_client::Cloud::new(std::sync::Arc::new(transport)))
+    let calls = pm_cloud_client::Cloud::new(std::sync::Arc::new(transport));
+    Some(match mac {
+        Some(mac) => calls.from_mac(mac),
+        None => calls,
+    })
+}
+/// The profile the account is signed in on.
+pub(crate) fn profile(cx: &App) -> Option<PathBuf> {
+    Some(cx.try_global::<Cloud>()?.profile.clone())
 }
 /// The account shared projects belong to; `None` signed out, or while it
 /// isn't known yet.
@@ -2177,6 +2187,7 @@ fn follow_activation(cx: &mut App) {
         while rx.recv().await.is_ok() {
             cx.update(|cx| {
                 crate::sharing::look_at_all(cx);
+                crate::library_sync::look(cx);
                 let Some(cloud) = cx.try_global::<Cloud>() else {
                     return;
                 };

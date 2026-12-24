@@ -5,17 +5,17 @@
 use super::{
     Answers, Asked, Loaded, Shared, Step, Stop,
     ask::{Conflicts, Extension, Question, Reply},
-    lines::author,
+    lines::{author, fetch_line, fetch_tree},
 };
 use crate::{
     Error, Result,
     person::Action,
     wire::{
         ExtensionCloudId, ExtensionId,
-        sync::{ExtensionTree, HeldExtension, Refs},
+        sync::{ExtensionTree, HeldExtension, Refs, Stamp},
     },
 };
-use pm_ext_history::Choices;
+use pm_ext_history::{Choices, Files, History};
 
 /// What became of a version the project held.
 #[derive(Clone, Debug)]
@@ -33,7 +33,51 @@ impl Settled {
     }
 }
 
+/// A guest's change as a member reads it before saying what becomes of it.
+#[derive(Clone, Debug)]
+pub struct GuestChange {
+    pub extension: Extension,
+    pub by: Option<Stamp>,
+    /// What it was made from; nothing for an extension they brought.
+    pub before: Files,
+    pub after: Files,
+}
+
 impl Shared<'_> {
+    /// The guests' changes this project holds and nobody added or undid, each
+    /// with its files as they are in the cloud: reading takes no pull, and
+    /// leaves nothing here.
+    pub fn guest_changes(&self) -> Result<Vec<GuestChange>> {
+        let link = self.linked()?;
+        let refs = self.refs(&link)?;
+        if refs.role.is_guest() {
+            return Ok(vec![]);
+        }
+        let read = |held: &HeldExtension| {
+            let folder = tempfile::tempdir().map_err(|e| Error::Here(e.to_string()))?;
+            let (history, key) = (History::new(folder.path()), format!("local~{}", held.extension_id));
+            let whose = (&link.project).into();
+            let (mine, library) = (self.extensions(), self.library(&held.id, &held.extension_id)?);
+            let before = match held.base {
+                Some(base) if mine.lacks(&library.key, &[base.0])?.is_empty() => {
+                    mine.files(&library.key, mine.version(&library.key, base.0)?.tree)?
+                }
+                Some(base) => {
+                    fetch_line(self.cloud, whose, "base", &history, &key, base.0, self.transfer)?;
+                    history.files(&key, history.version(&key, base.0)?.tree)?
+                }
+                None => Files::new(),
+            };
+            fetch_tree(self.cloud, whose, &history, &key, "change", held.tree.0, None, self.transfer)?;
+            Ok(GuestChange {
+                extension: extension(held),
+                by: held.guest.clone(),
+                before,
+                after: history.files(&key, held.tree.0)?,
+            })
+        };
+        refs.held.iter().filter(|held| held.guest.is_some()).map(read).collect()
+    }
     /// Adds a guest's change to the library: the person says yes to exactly
     /// the version shown, it merges with what the library has by now, and
     /// the project uses the library's again.
