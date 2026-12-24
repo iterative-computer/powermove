@@ -18,8 +18,9 @@ use pm_kernel::{
     Command, CommentCommand, DocumentStore, EffectCommand, GroupCommand, LayerCommand, Origin,
 };
 use pm_model::json::{Value, parse, to_canonical_string};
+use pm_model::merge::value_at;
 use pm_model::shared_tree::{Files, join, split};
-use pm_model::{Map, canonical::project_of};
+use pm_model::{Map, PathPart, canonical::project_of};
 
 const PROJECT: &str = r##"{
   "id": "P", "name": "Test", "compId": "main", "created": 1,
@@ -944,39 +945,61 @@ fn edits(store: &mut DocumentStore, dice: &mut Dice, count: usize) {
     }
 }
 
-/// A project's values by where they are, records by their id. What follows
-/// from the rest (an automatic ease, the order of a list) is left out.
-fn leaves(files: &Files) -> BTreeMap<String, String> {
-    fn walk(value: &Value, path: &str, out: &mut BTreeMap<String, String>) {
-        match value {
-            Value::Object(m) => {
-                let auto = m.get("autoBezier").and_then(Value::as_bool) == Some(true);
-                for (key, child) in m.iter() {
-                    if !(auto && (key == "inEase" || key == "outEase")) {
-                        walk(child, &format!("{path}/{key}"), out);
-                    }
+fn walk(value: &Value, path: &str, out: &mut BTreeMap<String, String>) {
+    match value {
+        Value::Object(m) => {
+            let auto = m.get("autoBezier").and_then(Value::as_bool) == Some(true);
+            for (key, child) in m.iter() {
+                if !(auto && (key == "inEase" || key == "outEase")) {
+                    walk(child, &format!("{path}/{key}"), out);
                 }
             }
-            Value::Array(items) => {
-                let id = |item: &Value| {
-                    item.get("id")
-                        .or(item.get("i"))?
-                        .as_str()
-                        .map(str::to_owned)
-                };
-                if items.iter().all(|item| id(item).is_some()) {
-                    for item in items {
-                        walk(item, &format!("{path}/{}", id(item).unwrap()), out);
-                    }
-                } else if !path.ends_with("/layers") && !path.ends_with("/assets") {
-                    out.insert(path.to_owned(), to_canonical_string(value));
+        }
+        Value::Array(items) => {
+            let id = |item: &Value| {
+                item.get("id")
+                    .or(item.get("i"))?
+                    .as_str()
+                    .map(str::to_owned)
+            };
+            if items.iter().all(|item| id(item).is_some()) {
+                for item in items {
+                    walk(item, &format!("{path}/{}", id(item).unwrap()), out);
                 }
-            }
-            _ => {
+            } else if !path.ends_with("/layers") && !path.ends_with("/assets") {
                 out.insert(path.to_owned(), to_canonical_string(value));
             }
         }
+        _ => {
+            out.insert(path.to_owned(), to_canonical_string(value));
+        }
     }
+}
+
+/// Moves layers about in the open composition, as both sides then do.
+fn reorders(store: &mut DocumentStore, dice: &mut Dice, count: usize) {
+    for _ in 0..count {
+        let project = value(store);
+        let comp = project.get("compId").and_then(Value::as_str).unwrap();
+        let layers = project.get("comps").unwrap().get(comp).unwrap();
+        let layers = layers.get("layers").and_then(Value::as_array).unwrap();
+        if layers.is_empty() {
+            return;
+        }
+        let layer = layers[dice.roll(layers.len())].get("id").unwrap();
+        let reorder = LayerCommand::Reorder {
+            layer_id: layer.as_str().unwrap().to_owned(),
+            index: dice.roll(layers.len()),
+            time: 0.,
+        };
+        // Refused where the layer's group doesn't let it go there.
+        let _ = store.transact("Reorder", Origin::Interface, &[reorder.into()]);
+    }
+}
+
+/// A project's values by where they are, records by their id. What follows
+/// from the rest (an automatic ease, the order of a list) is left out.
+fn leaves(files: &Files) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (path, bytes) in files {
         // A layer is the same one in another composition.
@@ -1007,8 +1030,109 @@ fn nothing_lost(base: &Files, [side, other]: [&Files; 2], merged: &Files) {
     }
 }
 
-fn random(seeds: std::ops::Range<u64>, start: &DocumentStore, most: usize) -> (usize, usize) {
-    let (mut clean, mut asked) = (0, 0);
+/// What was asked about is in `done` as it is on `side`.
+fn as_asked(open: &Merged, done: &Files, files: &Files, side: fn(&Conflict) -> &Option<Value>) {
+    // A layer is the same one in another composition.
+    let named = |files: &Files, file: &str| -> Option<(String, Value)> {
+        let own = file.rsplit_once("/layers/").map(|(_, own)| own);
+        let (path, bytes) =
+            files
+                .iter()
+                .find(|(path, _)| match (path.rsplit_once("/layers/"), own) {
+                    (Some((_, layer)), Some(own)) => layer == own,
+                    _ => *path == file,
+                })?;
+        Some((path.clone(), pm_model::json::parse_bytes(bytes).unwrap()))
+    };
+    // Compared as `nothing_lost` does.
+    let plain = |value: Option<&Value>| {
+        let mut out = BTreeMap::new();
+        if let Some(value) = value {
+            walk(value, "", &mut out);
+        }
+        out
+    };
+    let mut places: Vec<(&str, &[PathPart], HashSet<String>)> = Vec::new();
+    for conflict in &open.conflicts {
+        let value = side(conflict);
+        let held = named(done, &conflict.file);
+        let at = |path: &[PathPart]| value_at(&held.as_ref()?.1, path).cloned();
+        match (conflict.kind, conflict.path.split_last()) {
+            (ConflictKind::Moved, None) => {
+                let comp = value.as_ref().and_then(Value::as_str).unwrap();
+                let (path, _) = held.expect("a layer that moved");
+                assert!(path.starts_with(&format!("comps/{comp}/")), "{conflict:#?}");
+            }
+            (ConflictKind::Moved, Some((id, list))) => {
+                let found = places
+                    .iter()
+                    .position(|(file, at, _)| *file == conflict.file && *at == list);
+                let place = found.unwrap_or_else(|| {
+                    places.push((&conflict.file, list, HashSet::new()));
+                    places.len() - 1
+                });
+                let named = &mut places[place].2;
+                named.insert(id.property_key().as_str().unwrap().to_owned());
+                let beside = [&conflict.ours, &conflict.theirs].into_iter().flatten();
+                named.extend(beside.filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+            (ConflictKind::SameTime, Some((_, list))) => {
+                let keys = |value: &Option<Value>| match value {
+                    Some(Value::Array(keys)) => keys.clone(),
+                    value => value.iter().cloned().collect(),
+                };
+                let id = |key: &Value| PathPart::from(key.get("i").unwrap().as_str().unwrap());
+                let wanted = keys(value);
+                for key in [&conflict.ours, &conflict.theirs]
+                    .into_iter()
+                    .flat_map(keys)
+                {
+                    let path = [list, &[id(&key)]].concat();
+                    let want = wanted.iter().find(|k| id(k) == id(&key));
+                    assert_eq!(plain(at(&path).as_ref()), plain(want), "{conflict:#?}");
+                }
+            }
+            _ => assert_eq!(
+                plain(at(&conflict.path).as_ref()),
+                plain(value.as_ref()),
+                "{conflict:#?}"
+            ),
+        }
+    }
+    for (file, list, names) in places {
+        let [done, side] = [done, files].map(|files| {
+            let (_, file) = named(files, file).unwrap();
+            let items = value_at(&file, list).unwrap().as_array().unwrap().iter();
+            let id = |item: &Value| {
+                let id = item.get("id").and_then(Value::as_str);
+                id.or(item.as_str()).unwrap().to_owned()
+            };
+            // A group stands with what is in it, whatever was asked.
+            let grouped = |id: &String| {
+                let layer = named(files, &format!("/layers/{id}.json"));
+                layer.is_some_and(|(_, layer)| {
+                    let text = |key: &str| layer.get("value")?.get(key)?.as_str();
+                    text("type") == Some("group") || text("group").is_some_and(|g| !g.is_empty())
+                })
+            };
+            items.map(id).filter(|id| !grouped(id)).collect::<Vec<_>>()
+        });
+        let both = |list: &[String]| -> Vec<String> {
+            let named =
+                |id: &&String| names.contains(*id) && done.contains(id) && side.contains(id);
+            list.iter().filter(named).cloned().collect()
+        };
+        assert_eq!(both(&done), both(&side), "{file}: {names:?}");
+    }
+}
+
+fn random(
+    seeds: std::ops::Range<u64>,
+    start: &DocumentStore,
+    most: usize,
+    moves: usize,
+) -> (usize, usize, usize) {
+    let (mut clean, mut asked, mut places) = (0, 0, 0);
     let from = value(start);
     for seed in seeds {
         let mut dice = Dice(seed);
@@ -1020,6 +1144,7 @@ fn random(seeds: std::ops::Range<u64>, start: &DocumentStore, most: usize) -> (u
             let mut dice = Dice(seed.wrapping_mul(1_000_003).wrapping_add(side));
             let count = 1 + dice.roll(most);
             edits(&mut store, &mut dice, count);
+            reorders(&mut store, &mut dice, moves);
             tree(&value(&store))
         });
         let case = Case {
@@ -1035,6 +1160,9 @@ fn random(seeds: std::ops::Range<u64>, start: &DocumentStore, most: usize) -> (u
             let (ours, theirs) = (case.all(Choice::Ours), case.all(Choice::Theirs));
             case.accept(&ours);
             case.accept(&theirs);
+            as_asked(&merged, &merged.files, &case.ours, |c| &c.ours);
+            as_asked(&merged, &ours.files, &case.ours, |c| &c.ours);
+            as_asked(&merged, &theirs.files, &case.theirs, |c| &c.theirs);
             nothing_lost(&case.base, [&case.ours, &case.theirs], &merged.files);
             nothing_lost(&case.base, [&case.ours, &case.theirs], &ours.files);
             nothing_lost(&case.base, [&case.theirs, &case.ours], &theirs.files);
@@ -1050,35 +1178,43 @@ fn random(seeds: std::ops::Range<u64>, start: &DocumentStore, most: usize) -> (u
                 )
             });
             case.accept(&case.with(&mixed.collect()));
-            merged.conflicts.is_empty()
+            let place = |c: &&Conflict| c.kind == ConflictKind::Moved && !c.path.is_empty();
+            let places = merged.conflicts.iter().filter(place).count();
+            (merged.conflicts.is_empty(), places)
         });
         match result {
-            Ok(true) => clean += 1,
-            Ok(false) => asked += 1,
+            Ok((true, _)) => clean += 1,
+            Ok((false, more)) => {
+                asked += 1;
+                places += more;
+            }
             Err(_) => panic!("seed {seed}"),
         }
     }
-    (clean, asked)
+    (clean, asked, places)
 }
 
 macro_rules! random_edits {
-    ($($name:ident: $seeds:expr, $most:expr;)*) => {$(
+    ($($name:ident: $seeds:expr, $most:expr, $moves:expr;)*) => {$(
         #[test]
         fn $name() {
-            let (clean, asked) = random($seeds, &base(), $most);
+            let (clean, asked, places) = random($seeds, &base(), $most, $moves);
             assert!(clean > 0 && asked > 0, "{clean} without a question, {asked} with");
+            assert!($moves == 0 || places > 10, "{places} places");
         }
     )*};
 }
 
 // Apart, so they run at the same time.
 random_edits! {
-    random_few_edits_a: 0..60, 3;
-    random_few_edits_b: 1000..1060, 3;
-    random_edits_a: 2000..2040, 10;
-    random_edits_b: 3000..3040, 10;
-    random_many_edits_a: 4000..4015, 40;
-    random_many_edits_b: 5000..5015, 40;
+    random_few_edits_a: 0..60, 3, 0;
+    random_few_edits_b: 1000..1060, 3, 0;
+    random_edits_a: 2000..2040, 10, 0;
+    random_edits_b: 3000..3040, 10, 0;
+    random_many_edits_a: 4000..4015, 40, 0;
+    random_many_edits_b: 5000..5015, 40, 0;
+    random_moves_a: 6000..6060, 2, 3;
+    random_moves_b: 7000..7040, 6, 8;
 }
 
 /// Copies of real projects, in the folder `PM_MERGE_PROJECTS` names.
@@ -1098,9 +1234,9 @@ fn real_projects_edited_on_both_sides() {
                 let mut project = value(&store);
                 pm_model::shared_tree::assign_ids(&mut project);
                 let store = DocumentStore::new_untitled(project);
-                let (clean, asked) = random(0..3, &store, 6);
+                let (clean, asked, places) = random(0..3, &store, 6, 4);
                 println!(
-                    "{}: {clean} without a question, {asked} with",
+                    "{}: {clean} without a question, {asked} with, {places} places",
                     path.display()
                 );
             });
