@@ -10,7 +10,7 @@ use pm_project_history::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PROJECT: &str = r##"{"id":"p","name":"Base","compId":"c","compName":"Main","w":320,"h":180,"fps":30,"dur":1,"bg":"#000000","layers":[],"assets":{},"comps":{},"notes":"mine"}"##;
 
@@ -696,7 +696,14 @@ fn a_kill_while_saving_leaves_the_file_and_its_history_consistent() {
             assert!(child.try_wait().unwrap().is_none(), "the child ended");
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(500 + round * 37));
+        // However slow the Mac is now, the child saves a few versions first.
+        let made = || history(dir.path(), "p").log(1000).unwrap().len();
+        let until = Instant::now() + Duration::from_secs(60);
+        while made() < versions + 2 {
+            assert!(Instant::now() < until, "the child makes no versions");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(round * 37));
         child.kill().unwrap();
         child.wait().unwrap();
 

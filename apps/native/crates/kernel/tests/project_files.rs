@@ -176,7 +176,7 @@ fn a_save_says_which_extensions_the_project_uses() {
     let root = TempDir::new("project-files-extensions");
     let keeper = Arc::new(Keeper::default());
     let mut k = kernel(&root.0, &keeper);
-    let s = open(&mut k, "session", SessionSource::New(value()));
+    let s = open(&mut k, "p", SessionSource::New(value()));
     let uses = |project: &str, what: &str| {
         keeper.extensions.lock().unwrap().insert(project.into(), what.into());
     };
@@ -185,7 +185,7 @@ fn a_save_says_which_extensions_the_project_uses() {
         let seen = seen.into_iter().map(|file| (file.project, file.extensions));
         seen.collect::<Vec<_>>()
     };
-    uses("session", "before it had a file");
+    uses("p", "before it had a file");
     save_as(&mut k, &s, root.path("one.pmv")).unwrap();
     assert_eq!(said(), [("p".into(), Some("before it had a file".into()))]);
     uses("p", "glow");
