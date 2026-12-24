@@ -166,6 +166,8 @@ declare namespace pm {
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
     /** Change the composition being worked on (name, size, rate, duration, background, work area, audio gain…). name names this composition; the project keeps its title. */
     set(patch: CompositionPatch): Promise<void>;
+    /** Show a composition in the editor. Do this last when the user's result is a new composition, so they see it; the rest of the script works on it too. */
+    open(id: CompositionId): Promise<void>;
     /** Delete a composition (one Undo step; never the last). */
     remove(id: CompositionId): Promise<void>;
     /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
@@ -2153,6 +2155,7 @@ type Command = HandEditOption & (
   | { type: "duplicate_composition"; target: CompositionId; id?: string }
   | { type: "rename_composition"; target: CompositionId; name: string }
   | { type: "delete_composition"; target: CompositionId; fallback?: CompositionId }
+  | { type: "open_composition"; target: CompositionId }
   | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
   | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
   | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }

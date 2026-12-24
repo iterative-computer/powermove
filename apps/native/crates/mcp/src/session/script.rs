@@ -3374,7 +3374,7 @@ mod tests {
              const anchor = read.properties.filter((p) => p.path.startsWith('anchor.')).map((p) => p.value);\n\
              return { anchor, box: JSON.stringify((await pm.layers.get(box)).content) };"}));
         assert_eq!(out["ok"], true, "{out}");
-        assert_eq!(out["value"]["anchor"], json!([0, 0]), "{out}");
+        assert_eq!(out["value"]["anchor"], json!([0, 0, 0]), "{out}");
         assert!(out["value"]["box"].as_str().unwrap().to_lowercase().contains("#ff0000"), "{out}");
     }
 
@@ -3397,22 +3397,35 @@ mod tests {
         assert!(bad["error"].as_str().unwrap().contains("roseGold"), "{bad}");
     }
 
-    /// Timing of a real script (`PM_REPLAY_SCRIPT`), as an outside client.
+    /// Timing of a real script (`PM_REPLAY_SCRIPT`), as an outside client and
+    /// as an agent run of the app.
     #[test]
     #[ignore = "timing"]
     fn replay_script_timing() {
-        let f = Fixture::new();
-        let mut session = f.session("project");
         let script = std::fs::read_to_string(std::env::var("PM_REPLAY_SCRIPT").unwrap()).unwrap();
-        for _ in 0..3 {
-            let at = std::time::Instant::now();
-            let out = ran(&mut session, json!({ "script": script }));
-            let took = at.elapsed().as_millis();
-            let mut trace = out["trace"].as_array().cloned().unwrap_or_default();
-            trace.sort_by_key(|t| -(t["durationMs"].as_i64().unwrap_or(0)));
-            println!("{took} ms ok={} check={} {}", out["ok"], out["typeCheckMs"], out["error"]);
-            for t in trace.iter().take(8) { println!("   {t}"); }
-            ran(&mut session, json!({"script":"for (const l of await pm.layers.list()) await pm.layers.remove([l.id]);"}));
+        for in_app in [false, true] {
+            let f = Fixture::new();
+            let mut session = if in_app {
+                f.host.lock().unwrap().agent_grants =
+                    Some(Arc::new(|_| Some(("synthetic-run".into(), "project".into()))));
+                let mut session = McpSession::new(f.host.clone());
+                session.set_agent_run("synthetic-grant");
+                session
+            } else {
+                f.session("project")
+            };
+            for _ in 0..2 {
+                let at = std::time::Instant::now();
+                let out = ran(&mut session, json!({ "script": script }));
+                let took = at.elapsed().as_millis();
+                let mut trace = out["trace"].as_array().cloned().unwrap_or_default();
+                trace.sort_by_key(|t| -(t["durationMs"].as_i64().unwrap_or(0)));
+                println!("in app {in_app}: {took} ms ok={} check={} {}", out["ok"], out["typeCheckMs"], out["error"]);
+                for t in trace.iter().take(6) {
+                    println!("   {t}");
+                }
+                ran(&mut session, json!({"script":"for (const l of await pm.layers.list()) await pm.layers.remove([l.id]);"}));
+            }
         }
     }
 

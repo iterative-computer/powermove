@@ -45,6 +45,7 @@ pub const OPERATIONS: &[&str] = &[
     "duplicate_composition",
     "rename_composition",
     "delete_composition",
+    "open_composition",
     "add_layer",
     "delete_layers",
     "reorder_layer",
@@ -1295,6 +1296,11 @@ fn plan_on_store(
                 }
                 .into()
             }
+            // Shown in the editor, in the Undo step of the edit that made it.
+            "open_composition" => CompCommand::Open {
+                comp_id: required(&c, "target")?,
+            }
+            .into(),
             "delete_composition" => {
                 let id = required(&c, "target")?;
                 data = json!({"id":id});
@@ -1909,6 +1915,7 @@ pub fn describe(c: &Value) -> String {
         "duplicate_composition" => "Duplicate Composition",
         "rename_composition" => "Rename Composition",
         "delete_composition" => "Delete Composition",
+        "open_composition" => "Open Composition",
         "add_layer" => "Add layer",
         "delete_layers" => "Delete",
         "reorder_layer" => "Reorder layer",

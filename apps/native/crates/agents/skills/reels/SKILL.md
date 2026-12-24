@@ -27,6 +27,7 @@ const reels = await pm.reels.make(asset, [
 - Name word cuts in `cuts`, as in the dialogue pass. `start: { word }` or `end: { word }` pins an edge to a word.
 - Act on what comes back: `warnings` (an opening that points back, a start mid-sentence), `extended`, and the `cut` it made with its held cuts. `{ full: true }` returns every range and join.
 - One caption look for the set: pass `captions: { style, size }` once. A saved house style wins over the default pop.
+- Open the best one last (`pm.compositions.open(id)`), so the user sees it.
 - Remove a reel that doesn't work with `pm.compositions.remove(id)`.
 - By hand: `pm.compositions.variant({ name, width: 1080, height: 1920 })`, then edit it inside `pm.compositions.with(id, fn)`. After cutting by hand, `pm.punchIn.realternate()` lays the punch-ins again.
 

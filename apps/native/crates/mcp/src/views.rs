@@ -607,6 +607,26 @@ pub fn timeline(host: &Automation, id: &str, a: &Value) -> Result<Value> {
         a,
     )
 }
+/// The members of a layer its strip is made from. A layer's keyframes and
+/// content stay unread: scripts read the timeline after almost every edit.
+fn strip_fields(layer: &pm_model::Node) -> Value {
+    const LAYER: [&str; 14] = [
+        "id", "name", "type", "from", "dur", "on", "group", "parent", "lock", "solo", "shy",
+        "color", "labelColor", "smartControls",
+    ];
+    const MEDIA: [&str; 6] = ["trim", "speed", "sourceTime", "timeRemap", "asset", "embeddedAudio"];
+    let pick = |node: &pm_model::Node, keys: &[&str]| -> Value {
+        let found = keys
+            .iter()
+            .filter_map(|key| Some(((*key).to_owned(), node_json(Some(node.get(*key)?)))));
+        Value::Object(found.collect())
+    };
+    let mut fields = pick(layer, &LAYER);
+    if let Some(content) = layer.get("d") {
+        fields["d"] = pick(content, &MEDIA);
+    }
+    fields
+}
 pub(crate) fn timeline_from_snapshot(
     snapshot: &pm_kernel::Snapshot,
     revision: u64,
@@ -634,7 +654,7 @@ pub(crate) fn timeline_from_snapshot(
         .skip(offset)
         .take(limit)
     {
-        let l = node_json(Some(layer_node));
+        let l = strip_fields(layer_node);
         let from = l["from"].as_f64().unwrap_or(0.);
         let dur = l["dur"].as_f64().unwrap_or(0.);
         let visible = if l["on"].is_object() {

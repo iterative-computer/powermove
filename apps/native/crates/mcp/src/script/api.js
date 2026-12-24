@@ -8019,6 +8019,7 @@
           return await fn(makePm(checked));
         },
         variant: async (o) => variant(o),
+        open: async (id) => void (await one({ type: "open_composition", target: pm.ids.composition(id) })),
         remove: async (id) => {
           const target = pm.ids.composition(id);
           if (compositions().length <= 1) fail("The last composition can't be deleted.");

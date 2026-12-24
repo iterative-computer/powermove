@@ -2542,7 +2542,7 @@ impl McpSession {
                 // found still meet and no recording plays twice at once,
                 // unless it placed those clips on purpose. One that breaks
                 // it is put back and refused with what broke (w258).
-                if ack.revision != revision && name != "edit_3d" {
+                if ack.revision != revision && name != "edit_3d" && crate::integrity::may_move_clips(name, args) {
                     let before = crate::automation::document_json(&view.snapshot)?;
                     let after = host.read_document(&id)?;
                     let fps = after["fps"].as_f64().or(before["fps"].as_f64()).unwrap_or(30.);

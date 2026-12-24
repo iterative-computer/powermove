@@ -1574,4 +1574,12 @@ fn a_composition_an_agent_made_is_not_a_deleted_target() {
     assert_eq!(named["ok"], true, "{made}\n{named}");
     assert!(named["value"].to_string().contains("Reel, vertical"), "{named}");
     assert!(!named.to_string().contains("deleted"), "{named}");
+    // And shown in the editor, as part of the script's one Undo step.
+    let shown = script(
+        &mut s,
+        "const c = (await pm.compositions.list()).find((c) => c.name === 'Reel, vertical')!;\n\
+         await pm.compositions.open(c.id);\n\
+         return (await pm.compositions.list()).find((c) => c.open)?.name;",
+    );
+    assert_eq!(shown["value"], "Reel, vertical", "{shown}");
 }
