@@ -15,7 +15,7 @@ import { SnapshotError, treesOf } from '@powermove/registry/snapshot';
 import { readTarGz } from '@powermove/registry/tar';
 import type { Data } from '../../src/db/client';
 import { objects, releaseObjects, releases } from '../../src/db/schema';
-import { CANONICAL } from '../../src/routes/objects';
+import { CANONICAL } from '../../src/objects/ingest';
 
 /** The R2 calls this needs: a Worker binding, or the S3 adapter the script makes. */
 export interface Bucket {

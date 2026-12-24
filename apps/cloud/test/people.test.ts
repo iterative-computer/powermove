@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
 import { Admin, ApiErrorBody, Notices, Projects, Workspaces } from '@powermove/registry/wire';
-import { dropDeleted } from '../src/gc';
+import { sweepStorage } from '../src/sweep';
 import { projects, workspaceMembers, workspaces } from '../src/db/schema';
 import { withData } from './db';
 import { seedAdmin } from './helpers';
@@ -95,7 +95,7 @@ test('teams: one hosts on its own plan, roles change with a yes, and one owner a
 }));
 
 test('a deleted workspace or project is gone for everyone, comes back within 30 days, and then goes for good', () => withData(async (data) => {
-  const { someone } = await cloud(data);
+  const { env, someone } = await cloud(data);
   const jude = await someone('jude', { plan: 'aero' }), gil = await someone('gil');
   const team = await jude.team(), film = await jude.project('film', team.id), at = `/v2/workspaces/${team.id}`;
   await join(jude, gil, { projectId: film });
@@ -123,10 +123,14 @@ test('a deleted workspace or project is gone for everyone, comes back within 30 
   const long = new Date(Date.now() - 31 * 86400000);
   await data.db.update(projects).set({ deletedAt: long }).where(eq(projects.id, film));
   expect(code(await jude.call('POST', `/v2/projects/${film}/restore`))).toEqual([404, 'not_found']);
-  await dropDeleted(data);
+  await sweepStorage(data, env.MEDIA);
   expect((await data.db.select().from(projects)).map((row) => row.id)).toEqual([anew]);
-  await data.db.update(workspaces).set({ deletedAt: long }).where(eq(workspaces.id, team.id));
-  await dropDeleted(data);
+  // A suspended one stays whole until someone has looked into it.
+  await data.db.update(workspaces).set({ deletedAt: long, suspendedAt: long }).where(eq(workspaces.id, team.id));
+  await sweepStorage(data, env.MEDIA);
+  expect(await data.db.select().from(projects)).toHaveLength(1);
+  await data.db.update(workspaces).set({ suspendedAt: null }).where(eq(workspaces.id, team.id));
+  await sweepStorage(data, env.MEDIA);
   expect(await data.db.select().from(projects)).toEqual([]);
   expect(await data.db.select().from(workspaceMembers).where(eq(workspaceMembers.workspaceId, team.id))).toEqual([]);
   // What it was billed is kept with it.

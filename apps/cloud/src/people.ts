@@ -8,13 +8,13 @@ import { user } from './db/auth-schema';
 import { notices, projectGuests, projects, publishers, workspaceActivity, workspaceMembers, workspaces } from './db/schema';
 import { deliver, type Mail } from './email';
 import type { Env } from './env';
+import { HOLD_DAYS } from './storage';
 import { V2Error } from './v2-error';
 
-/** Deleted workspaces and projects can be restored this long, then their data goes. */
-export const HELD_DAYS = 30;
-export const goneAt = (deletedAt: Date | null) => deletedAt && new Date(deletedAt.getTime() + HELD_DAYS * 86400000).toISOString();
+/** When what was deleted can no longer be restored, and its data goes. */
+export const goneAt = (deletedAt: Date | null) => deletedAt && new Date(deletedAt.getTime() + HOLD_DAYS * 86400000).toISOString();
 /** The SQL for "still held": deleted, and not for too long. */
-export const stillHeld = (deletedAt: typeof projects.deletedAt | typeof workspaces.deletedAt) => sql`${deletedAt} > now() - make_interval(days => ${HELD_DAYS})`;
+export const stillHeld = (deletedAt: typeof projects.deletedAt | typeof workspaces.deletedAt) => sql`${deletedAt} > now() - make_interval(days => ${HOLD_DAYS})`;
 
 /** Soft limits: generous for real teams, there to stop abuse. */
 export const LIMITS = { teams: 10, members: 50, guests: 25, openInvites: 50, projects: 1000 } as const;

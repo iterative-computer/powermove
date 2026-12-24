@@ -308,6 +308,9 @@ Cloudflare provisioned on 2026-09-26 in **Motioner** (`98dbb6e46f4901896327e5ff4
   The HTTPS `/health` endpoint returns 200. It checks the Worker only, not Postgres.
 - Private R2 buckets `powermove-objects`, `powermove-tars`, `powermove-icons`,
   Standard storage in WNAM. No public bucket endpoints are needed.
+- Not made yet: `powermove-media`, shared projects' files. Make it before deploying a
+  Worker that has the `MEDIA` binding, with a lifecycle rule that aborts unfinished
+  multipart uploads after 7 days.
 - Email Sending enabled for `trypowermove.com`, with SPF, DKIM, DMARC and bounce MX
   DNS configured. Sender restricted to `sign-in@trypowermove.com`.
   The account dashboard currently shows a **200-message daily sending quota**;
@@ -366,7 +369,7 @@ Remaining setup reference (skip resources already listed above):
 1. **Neon.** Project with branches `production` and `dev` (provisioned). Apply the
    migrations in `drizzle/*.sql` in order to each (`bunx drizzle-kit migrate`
    with `DATABASE_URL` set, or `psql -f`). CI may create a branch per run.
-2. **R2.** Buckets `powermove-objects`, `powermove-tars`, `powermove-icons`
+2. **R2.** Buckets `powermove-objects`, `powermove-tars`, `powermove-icons`, `powermove-media`
    (names in `wrangler.jsonc`). No public access; the Worker serves them.
 3. **OAuth app.** Google, redirect URI
    `https://cloud.trypowermove.com/v1/auth/oauth2/callback/google`.

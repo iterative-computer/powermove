@@ -22,9 +22,10 @@ export const SYNC_LIMITS = {
   missing: 5000,
   frames: 500,
   downloads: 500,
-  /** One Objects request: parts, compressed bytes, and the inflated size of one object. Larger objects go through Uploads. */
+  /** One Objects request: parts, bytes as sent, bytes once inflated, and one object's size. Larger objects go through Uploads. */
   objects: 500,
   requestBytes: 24 * 1024 * 1024,
+  inflatedBytes: 64 * 1024 * 1024,
   objectBytes: 1024 * 1024,
   /** The largest git object, sent through Uploads (what a Mac's extension history keeps). */
   largeObjectBytes: 32 * 1024 * 1024,
