@@ -4760,6 +4760,26 @@ fn reframe_frames_each_shot_and_keeps_burnt_in_text_whole_or_out() {
     assert!(r["summary"].as_str().unwrap().contains("kept out"), "{r}");
 }
 
+/// A cut in a composition whose shots are fitted over blurred copies cuts
+/// the shots, and the copies follow: it picked the copy, left its shot where
+/// it was and was refused as doubled audio.
+#[test]
+fn a_cut_across_a_fitted_shot_cuts_the_shot_and_its_fill_follows() {
+    let f = burnt();
+    let r = f.script(
+        &talk(),
+        "await pm.reframe.clips(undefined, { layout: \"fit\" });\n\
+         const spans = async (fill: boolean) => (await pm.layers.list({ type: \"video\" })).filter((l) => /blurred fill/.test(l.name) === fill).map((l) => [l.start, l.duration]).sort((a, b) => a[0] - b[0]);\n\
+         const before = await spans(false);\n\
+         const cut = await pm.timeline.cut([{ start: 2, end: 3, kind: \"other\", reason: \"aside\" }], { exact: true });\n\
+         return { before, removed: cut.removed, shots: await spans(false), fills: await spans(true) };",
+    );
+    assert!((num(&r["removed"]) - 1.).abs() < 0.05, "{r}");
+    let total = |of: &Value| of.as_array().unwrap().iter().map(|x| num(&x[1])).sum::<f64>();
+    assert!((total(&r["before"]) - total(&r["shots"]) - 1.).abs() < 0.05, "{r}");
+    assert_eq!(r["shots"], r["fills"], "each copy lies under its shot: {r}");
+}
+
 /// w252: reels.make frames each reel per shot, and the dissolves it laid
 /// between pieces whose framing then differs become cuts.
 #[test]

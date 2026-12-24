@@ -919,9 +919,10 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
 /// Validate an authored channel without losing keyframe metadata.
 pub fn validate_channel(group: &str, key: &str, mut v: Value) -> Result<Value> {
     if matches!(group,"extrusion"|"surface") && v.is_object() && v.get("kf").is_none(){v["kf"]=json!([]);}
-    let f = fields(group)
-        .into_iter()
-        .find(|f| f.name == key)
-        .ok_or_else(|| Error(format!("Unknown 3D channel: {group}.{key}")))?;
-    normalize_channel(v, f.kind)
+    let known = fields(group);
+    let Some(f) = known.iter().position(|f| f.name == key) else {
+        let names: Vec<_> = known.iter().map(|f| f.name).collect();
+        return fail(format!("Unknown 3D channel: {group}.{key} (it has {})", names.join(", ")));
+    };
+    normalize_channel(v, known.into_iter().nth(f).unwrap().kind)
 }

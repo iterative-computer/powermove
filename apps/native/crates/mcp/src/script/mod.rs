@@ -1124,7 +1124,7 @@ pub fn spec_for(registry: &Registry) -> Value {
         "description": format!(
             "Read and edit the project with one TypeScript script against the typed `pm` API: cuts, layers, effects, colour, keyframes, text, captions, audio, transitions, media, exports, the interface, extensions. The usual calls are in the `script` parameter. \
              Pass frames: [seconds] to get the changed composition back as pictures in the same reply. \
-             The script is type-checked first: a wrong name or parameter runs nothing and comes back with the right declarations. Each script is one Undo step, and one that fails rolls back whole. \
+             The script is type-checked first: a wrong name or parameter runs nothing and comes back with the right declarations. Each script is one Undo step; one that fails rolls back whole, and `fix` repairs it without sending it again. \
              Reads run together with Promise.all; `pm.show(...)` returns images; `pm.state` keeps values between scripts; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
              Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 2000 calls, {output_kb} KB of output."
         ),
@@ -1135,12 +1135,13 @@ pub fn spec_for(registry: &Registry) -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": format!(
+                "script": {"type": "string", "maxLength": 65536, "description": format!(
                     "The body of an async TypeScript function: await and return work at the top level. The usual calls:\n{}Installed effects: {}. Transitions: {}.",
                     pm_agents::AGENT_CALLS, ids("effects"), ids("transitions")
                 )},
-                "frames": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 5, "description": "Composition seconds to render after the script succeeds."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of a script: the declarations of these. A namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, model, scene, scene3d, geometry, exports, commands, extensions, panels, controls, ui, results), effect:<id>, transition:<id>, any pm function or type by name (layers.set, CaptionStyle), or compact, overview and roadmap for everything (long)."},
+                "fix": {"type": "array", "minItems": 1, "maxItems": 40, "description": "Instead of sending a script that failed again: what to change in it. Every find is replaced, then it runs.", "items": {"type": "object", "additionalProperties": false, "required": ["find", "replace"], "properties": {"find": {"type": "string", "minLength": 1}, "replace": {"type": "string"}}}},
+                "frames": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 8, "description": "Composition seconds to render after the script succeeds."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "The declarations of these, with a script or alone. A namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, model, scene, scene3d, geometry, exports, commands, extensions, panels, controls, ui, results), effect:<id>, transition:<id>, any pm function or type by name (layers.set, CaptionStyle), or compact, overview and roadmap for everything (long)."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep what ran before an error."}

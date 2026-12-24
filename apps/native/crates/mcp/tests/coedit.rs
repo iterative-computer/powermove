@@ -1554,3 +1554,24 @@ fn a_paused_script_write_past_deadline_never_lands_after_resume() {
     drop(actor);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A composition the agent made is its own to change: it was reported as a
+/// target the user had deleted, and the agent stopped to ask.
+#[test]
+fn a_composition_an_agent_made_is_not_a_deleted_target() {
+    let (_root, _h, mut s, _id) = fixture();
+    let script = |s: &mut McpSession, text: &str| ok(s.call("run_script", json!({ "script": text })));
+    let made = script(
+        &mut s,
+        "return await pm.compositions.variant({ name: 'Reel', width: 1080, height: 1920 });",
+    );
+    let named = script(
+        &mut s,
+        "const c = (await pm.compositions.list()).find((c) => c.name === 'Reel')!;\n\
+         await pm.compositions.with(c.id, (pm) => pm.compositions.set({ name: 'Reel, vertical' }));\n\
+         return (await pm.compositions.list()).map((c) => c.name);",
+    );
+    assert_eq!(named["ok"], true, "{made}\n{named}");
+    assert!(named["value"].to_string().contains("Reel, vertical"), "{named}");
+    assert!(!named.to_string().contains("deleted"), "{named}");
+}

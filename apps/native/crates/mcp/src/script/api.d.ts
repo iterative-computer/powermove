@@ -82,7 +82,7 @@ declare namespace pm {
   function help(topic?: string): string;
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids): each comes back as an image, and the result's `shown` names its label and the file it was written to, to open when images don't reach you. A script that fails still shows them. */
   /** Never fails the script: past 16 images (or a frame not from pm.look/pm.media) the rest are left out, with a `warning` (logged too). Where frames come four to a contact sheet (Claude, Aero), pm.watch's sheets count toward the 16. */
-  function show(...frames: readonly FrameHandle[]): ShowResult;
+  function show(...frames: readonly (FrameHandle | readonly FrameHandle[])[]): ShowResult;
   /** Watch a span as a person does: its frames in time order, handed back with the script's result (each after a line with its time), and its sound. A model that hears gets the sound itself (16 kHz mono WAV after the frames, at most 120 s a watch); one that doesn't, or is handed only part of the span's sound, gets what was said (`transcript`: the clips' words where the mix plays them, read only for what they play, never waited on past 20 s) and where it holds speech, music and silence (`sound`). `heard` and `why` say what reached you. Use it to judge timing, motion, delivery and sound together; pm.look for a still you mean to compare. */
   /** `of`: a clip (composition time: its own picture and sound as it plays there), a media file (source time), or "composition" (what the person sees and hears). Without `fps` it takes the fastest rate whose frames fit (a 9 s clip at 3 fps is 27 frames; a minute at 0.75 fps). At most 48 frames a watch (32 on 8 sheets where frames come four to a contact sheet, as on Claude and Aero, each cell stamped with its time) and 96 frames (48 on 12 sheets, which share pm.show's 16 images) and 240 s of sound a script; at most 10 minutes a watch, and 12 minutes of sound a conversation (then what was said). A file by path needs Project access. Stops with the script (Stop, its time). Never fails on sound or transcription: what it couldn't hear is said in `why` and `left`. */
   function watch(of: MediaSource | "composition", options?: WatchOptions): Promise<Watch>;
@@ -296,7 +296,7 @@ declare namespace pm {
     function speed(clip: LayerId, speed: number, options?: { ripple?: boolean; keepPitch?: boolean }): Promise<void>;
     /** J and L cuts: the sound's cut at the picture cut at `at` moves by `offset` seconds (+ an L cut: the outgoing sound runs on under the next picture; − a J cut: the next sound starts under the outgoing picture). Each side's sound goes onto its own audio layer (as Separate Audio does) and their cut is rolled; the pictures stay. */
     function ljCut(at: Seconds, offset: Seconds): Promise<SplitEdit>;
-    /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. Nothing else moves (edit "place", the default). */
+    /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. Nothing else moves (edit "place", the default); placed at the composition's end or later it makes the composition longer, before that it stops at the end. */
     function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds; edit?: "place" }): Promise<LayerId>;
     /** An insert edit: clips playing across `at` are split there and everything from `at` on moves later by the new clip's length (on frames), so the edit grows; the clip goes into the stack of the clips it joins. Layers without media playing across `at` (captions, titles, a bed) stay (`spanning`). An overwrite edit: what the same kind of clip (picture or sound) plays over the new clip's range is cut out and the new clip plays there; nothing moves. */
     function insert(asset: MediaId, options: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds; edit: "insert" | "overwrite" }): Promise<InsertEdit>;
@@ -673,6 +673,8 @@ declare namespace pm {
 
   // #topic scene3d
   namespace scene3d {
+    /** Give a text or shape layer depth, a bevel and a finish, with lights for it when the composition has none: 3D titles in gold, silver, steel. Keyframe rotation.y (−25 to 20, slowly) and the light runs across the faces. geo.depth, geo.bevelDepth and ms.front.color/roughness/metallic (front, bevel, side, back) are ordinary properties after that. */
+    function extrude(layer: LayerId, options?: ExtrudeOptions): Promise<{ layer: LayerId; lights: LayerId[] }>;
     /** 3D model, light and camera layers with geometry and materials. */
     function get(): Promise<JsonObject>;
     /** Create and edit 3D model, light and camera layers (the edit_3d operations). */
@@ -1036,11 +1038,22 @@ declare namespace pm {
 // #topic results
 /** One page of an oversized value: `value` is the value with the list named by `part` cut to its `items` (first and last position, of `of`); a dialogue read's page names its first and last word index (`words`). */
 interface StateSet { ok: boolean; /** kept whole beside the state (over 8 KB) */ byReference?: true; bytes?: number; /** why it was not kept (also logged); the script goes on */ warning?: string }
+interface ExtrudeOptions {
+  /** satin (default) keeps the layer's own colour */
+  finish?: "satin" | "gold" | "roseGold" | "silver" | "steel" | "copper";
+  /** a colour for the finish instead of its own */
+  color?: Color;
+  /** pixels; default a fifth of the type size, and a fortieth */
+  depth?: number; bevel?: number;
+  bevelStyle?: "convex" | "angular" | "concave" | "none";
+  /** true adds its lights even when there are some, false never */
+  lights?: boolean;
+}
 interface ShowResult { shown: number; /** frames left out (past 16, or not a frame) */ dropped?: number; warning?: string }
 interface WatchOptions {
   /** where it starts and ends (seconds: composition time for the composition and a clip, source time for media); default the whole of it */
   start?: Seconds; end?: Seconds;
-  /** frames a second, at most 8 (default: the fastest that fits the cap) */
+  /** frames a second; more than 8 is watched at 8 (default: the fastest that fits the cap) */
   fps?: number;
   /** a frame's width in pixels, 160–1536 (default 768 on the long side) */
   width?: number;
@@ -1307,8 +1320,8 @@ interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?
 interface RemapKey { time: Seconds; source: Seconds; ease?: Ease }
 interface SimplifyResult { before: number; after: number }
 type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precomp">;
-/** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` is the layer's label colour in the timeline. */
-interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number;
+/** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` fills a solid or a shape. `content` is what else a shape is: { shape: "rect" | "ellipse" | "polygon" | "star" | "line", radius, points, stroke, strokeColor }. */
+interface AddLayerOptions { name?: string; x?: number; y?: number; start?: Seconds; duration?: Seconds; index?: number;
   /** Moves with this layer from now on; it shows where its own position puts it (composition pixels) at its start, as pm.layers.set({ parent }) keeps it. Parent before animating the parent. */
   parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean };
   /** Placed in the frame once made, as pm.layers.set({ fit }) places it. */
