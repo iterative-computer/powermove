@@ -804,6 +804,12 @@ fn transcode(
                 "hvc1",
             ]);
         }
+        "hevc_small" => {
+            let fps = f64::from(manifest.rate.num) / f64::from(manifest.rate.den);
+            command.args(["-c:v", "hevc_videotoolbox", "-allow_sw", "1"]);
+            command.args(["-profile:v", "main10", "-tag:v", "hvc1"]);
+            command.args(["-b:v", &recipe.small_rate(fps)]);
+        }
         _ => {
             return Err(ProxyError::InvalidMedia(
                 "unknown sequence proxy codec".into(),
@@ -873,7 +879,7 @@ fn validate(
         "prores_proxy" => "apco",
         "prores_lt" => "apcs",
         "prores_hq" => "apch",
-        "hevc_10" => "hvc1",
+        "hevc_10" | "hevc_small" => "hvc1",
         _ => "",
     };
     if stream["codec_tag_string"] != expected_tag
@@ -896,7 +902,7 @@ fn validate(
         .as_ref()
         .ok_or_else(|| ProxyError::Validation("sequence proxy video probe missing".into()))?;
     if video.codec.bit_depth < recipe.source_depth.min(10)
-        || (recipe.source_depth > 10 && video.codec.bit_depth < 12)
+        || (recipe.source_depth > 10 && !recipe.is_small() && video.codec.bit_depth < 12)
         || (recipe.source_has_alpha && video.alpha.is_none())
     {
         return Err(ProxyError::Validation(

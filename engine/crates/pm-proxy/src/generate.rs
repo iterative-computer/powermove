@@ -260,6 +260,22 @@ fn audio(value: &Value) -> Vec<&Value> {
     })
 }
 
+/// The clip's length in seconds, as its container says.
+fn duration(input: &Value) -> Option<f64> {
+    let said = input.get("format")?.get("duration")?.as_str()?.parse::<f64>().ok()?;
+    (said.is_finite() && said > 0.0).then_some(said)
+}
+
+/// Whether the sound of a small copy is compressed: AAC knows the usual
+/// layouts and rates, and anything else stays as it is.
+fn compresses(stream: &Value) -> bool {
+    let rate = string(stream, "sample_rate").and_then(|r| r.parse::<u32>().ok());
+    let plain = ["mono", "stereo", "5.1", "7.1"];
+    let layout = string(stream, "channel_layout").is_none_or(|layout| plain.contains(&layout));
+    let channels = stream["channels"].as_u64().unwrap_or(0);
+    layout && matches!(channels, 1 | 2 | 6 | 8) && matches!(rate, Some(8000..=96000))
+}
+
 fn pcm_source_codec(stream: &Value) -> Result<Option<&str>> {
     let codec = string(stream, "codec_name").unwrap_or("");
     if !codec.starts_with("pcm_") {
@@ -509,6 +525,11 @@ fn transcode(
                 "hvc1",
             ]);
         }
+        "hevc_small" => {
+            let fps = duration(input).map_or(30., |d| native_video.frames as f64 / d);
+            cmd.args(["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-tag:v", "hvc1"]);
+            cmd.args(["-b:v", &recipe.small_rate(fps)]);
+        }
         _ => return Err(ProxyError::InvalidMedia("unknown codec recipe".into())),
     }
     // Tag every field explicitly with the original's reading: VideoToolbox
@@ -533,6 +554,12 @@ fn transcode(
         // its exact coding and bit depth, including 24-bit samples that
         // FFmpeg reports with an s32 decoder sample format.
         for (index, stream) in audio_streams.iter().enumerate() {
+            if recipe.is_small() && compresses(stream) {
+                let channels = stream["channels"].as_u64().unwrap_or(2);
+                cmd.arg(format!("-c:a:{index}")).arg("aac");
+                cmd.arg(format!("-b:a:{index}")).arg(format!("{}k", 64 * channels));
+                continue;
+            }
             let codec = pcm_source_codec(stream)?.unwrap_or_else(|| {
                 match string(stream, "sample_fmt").unwrap_or("") {
                     s if s.starts_with("dbl") => "pcm_f64le",
@@ -558,13 +585,7 @@ fn transcode(
     cmd.arg("-progress").arg(progress.path());
     cmd.args(["-stats_period", "0.25"]);
     cmd.arg(destination);
-    let total_us = input
-        .get("format")
-        .and_then(|f| f.get("duration"))
-        .and_then(Value::as_str)
-        .and_then(|d| d.parse::<f64>().ok())
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .map(|d| d * 1e6);
+    let total_us = duration(input).map(|d| d * 1e6);
     let frames = native_source
         .probe
         .video
@@ -816,14 +837,14 @@ fn validate(
         "prores_proxy" => "apco",
         "prores_lt" => "apcs",
         "prores_hq" => "apch",
-        "hevc_10" => "hvc1",
+        "hevc_10" | "hevc_small" => "hvc1",
         _ => "",
     };
     if tag != expected {
         return Err(fail("wrong codec or ProRes profile"));
     }
     if bit_depth(dst)? < recipe.source_depth.min(10)
-        || (recipe.source_depth > 10 && bit_depth(dst)? < 12)
+        || (recipe.source_depth > 10 && !recipe.is_small() && bit_depth(dst)? < 12)
     {
         return Err(fail("proxy lost source bit depth"));
     }
@@ -957,6 +978,18 @@ fn validate(
         return Err(fail("proxy changed audio stream count"));
     }
     for (stream, (a, b)) in source_audio.iter().zip(output_audio).enumerate() {
+        if recipe.is_small() && compresses(a) {
+            let same = ["sample_rate", "channels"].iter().all(|key| a[*key] == b[*key]);
+            if string(b, "codec_name") != Some("aac") || !same {
+                return Err(fail("the small copy's sound isn't its original's"));
+            }
+            // Within a frame of AAC, which is as near as its edit list says.
+            let start = |s| string(s, "start_time").and_then(|t| t.parse::<f64>().ok());
+            if (start(a).unwrap_or(0.) - start(b).unwrap_or(0.)).abs() > 0.05 {
+                return Err(fail("the small copy's sound starts elsewhere"));
+            }
+            continue;
+        }
         if !string(b, "codec_name").is_some_and(|s| s.starts_with("pcm_")) {
             return Err(fail("proxy audio is not PCM"));
         }

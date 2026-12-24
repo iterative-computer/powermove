@@ -61,11 +61,15 @@ impl ProxyRecipe {
             ProxySize::Quarter => (source_height / 4).max(1),
             // Fit the whole HD box, including ultrawide and portrait media.
             // VideoToolbox memory follows coded pixels, not the viewer crop.
-            ProxySize::P1080 => {
+            ProxySize::P1080 | ProxySize::Small => {
+                let (long, short) = match requested_size {
+                    ProxySize::Small => (1280, 720),
+                    _ => (1920, 1080),
+                };
                 let (box_width, box_height) = if source_height > source_width {
-                    (1080, 1920)
+                    (short, long)
                 } else {
-                    (1920, 1080)
+                    (long, short)
                 };
                 ((u64::from(source_height) * box_width) / u64::from(source_width))
                     .clamp(1, box_height) as u32
@@ -104,7 +108,7 @@ impl ProxyRecipe {
     }
 
     pub fn codec(&self) -> &'static str {
-        if self.source_has_alpha || self.source_depth > 10 {
+        if self.source_has_alpha || (self.source_depth > 10 && !self.is_small()) {
             "prores_4444"
         } else {
             match self.requested_format {
@@ -112,8 +116,19 @@ impl ProxyRecipe {
                 ProxyFormat::ProResLt => "prores_lt",
                 ProxyFormat::Hevc10 => "hevc_10",
                 ProxyFormat::ProResHq => "prores_hq",
+                ProxyFormat::Small => "hevc_small",
             }
         }
+    }
+    pub(crate) fn is_small(&self) -> bool {
+        self.requested_format == ProxyFormat::Small
+    }
+    /// The bits a second [`ProxyFormat::Small`] gets for its pictures:
+    /// 2.2 million at 720p30.
+    pub(crate) fn small_rate(&self, fps: f64) -> String {
+        let fps = if fps.is_finite() { fps.clamp(1., 60.) } else { 30. };
+        let bits = f64::from(self.width) * f64::from(self.height) * fps * 0.08;
+        (bits.max(100_000.) as u64).to_string()
     }
 }
 
@@ -353,6 +368,7 @@ pub fn estimated_output_bytes(recipe: &ProxyRecipe, frames: u64) -> u64 {
         "prores_hq" => (1, 1),
         "prores_4444" => (2, 1),
         "hevc_10" => (1, 8),
+        "hevc_small" => (1, 50),
         _ => (2, 1),
     };
     u64::from(recipe.width)

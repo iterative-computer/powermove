@@ -810,10 +810,13 @@ impl Kernel {
         // What this project last saw of its workspace: only its own change
         // lands on the shared record, never over another project's.
         let workspace_base = workspace_write.then(|| slot.project.workspace().clone());
-        let restores = matches!(request.call, Call::Restore { .. });
+        let finds = matches!(
+            request.call,
+            Call::Restore { .. } | Call::TakeShared { .. } | Call::FindOriginals
+        );
         let mut handled = slot.project.handle(request);
         // What it brought back or pulled may name originals nothing here did.
-        if restores {
+        if finds {
             let profile = (self.library.as_ref()).and_then(|x| x.store().dir().parent());
             // The edit stands either way; one not found shows as missing.
             let _ = Self::hydrate_originals(&self.config, profile, slot.project.store_mut());

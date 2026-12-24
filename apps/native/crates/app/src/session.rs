@@ -1712,12 +1712,20 @@ impl Controller {
         let pro_events = pro_media.event_receiver.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(first) = pro_events.recv().await {
-                let mut renditions = matches!(first, crate::pro_media::Event::Renditions);
-                while let Ok(e) = pro_events.try_recv() {
-                    renditions |= matches!(e, crate::pro_media::Event::Renditions);
+                let (mut renditions, mut originals) = (false, false);
+                let mut next = Some(first);
+                while let Some(event) = next {
+                    renditions |= matches!(event, crate::pro_media::Event::Renditions);
+                    originals |= matches!(event, crate::pro_media::Event::Originals);
+                    next = pro_events.try_recv().ok();
                 }
                 if this
-                    .update(cx, |v, cx| v.pro_media_changed(renditions, cx))
+                    .update(cx, |v, cx| {
+                        if originals {
+                            v.resolve_media_again(cx);
+                        }
+                        v.pro_media_changed(renditions, cx);
+                    })
                     .is_err()
                 {
                     break;

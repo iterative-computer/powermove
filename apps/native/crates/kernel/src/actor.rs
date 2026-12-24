@@ -259,6 +259,8 @@ pub struct Published {
     pub workspace: Value,
     pub ui_state: crate::state::UiState,
     pub dirty: bool,
+    /// A save would write something: that, or the project's metadata.
+    pub needs_save: bool,
     /// Independent note publication sequence; does not change composition revision.
     pub metadata_revision: u64,
     pub saving: bool,
@@ -1160,6 +1162,7 @@ fn publish_timed(
         workspace: p.workspace().clone(),
         ui_state: kernel.state().ui.get(project).cloned().unwrap_or_default(),
         dirty: store.is_dirty(),
+        needs_save: store.needs_save(),
         metadata_revision: store.metadata_revision(),
         saving: store.is_saving(),
         session: kernel.session_metadata(project),
@@ -2168,6 +2171,7 @@ pub fn detached_publication(project: &str, stored: Value) -> Published {
         workspace: Value::Null,
         ui_state: Default::default(),
         dirty: false,
+        needs_save: false,
         metadata_revision: store.metadata_revision(),
         saving: false,
         session: None,
