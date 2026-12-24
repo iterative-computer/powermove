@@ -83,9 +83,12 @@ fn scan_candidate(directory: &Path, name: &str) -> Option<Discovered> {
 /// Identity of the extensions under `roots` (ids, file names, sizes and
 /// modification times): the same on every launch while nothing changes.
 pub fn stamp(roots: &[PathBuf]) -> u64 {
+    stamp_of(&scan(roots))
+}
+pub(crate) fn stamp_of(found: &[Discovered]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    for found in scan(roots) {
+    for found in found {
         found.id.hash(&mut hash);
         if let Ok(tree) = crate::compile::fingerprint(&found.directory) {
             tree.hash(&mut hash);

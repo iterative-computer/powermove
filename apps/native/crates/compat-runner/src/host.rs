@@ -8,6 +8,7 @@ use crate::{
     adapter::KernelAdapter,
     compile::{self, ModuleGraph},
     discovery::{self, Discovered},
+    loads::{self, Loads},
     recorder::{CanvasText, NativeHost, RealmEvents, SyncLayout},
     store_kernel::{StoreAuthority, update_state},
     transport::{Transport, TransportOwner},
@@ -52,6 +53,12 @@ const MAX_RESTARTS: usize = 2;
 /// Admitted batches waiting for a page. Past this, batches wait in the realm,
 /// whose document coalesces them, so memory stays bounded with no page at all.
 const PAGE_QUEUE: usize = 256;
+/// Why a version an owner blocked doesn't run.
+const BLOCKED: &str =
+    "An owner of its workspace blocked this version. Update the extension to use it again.";
+/// Why files a guest may have changed don't run when they ask for full access.
+const UNACCEPTED: &str =
+    "A guest changed this extension and it asks for full access. It runs once a member adds it.";
 /// How often an idle owner looks for extensions changed on disk.
 const DISK_POLL: Duration = Duration::from_secs(3);
 /// How long a synchronous layout read waits for the page, and for a page
@@ -188,6 +195,21 @@ pub fn settle_document(
         }
     }
     Ok(publication)
+}
+/// Whether an open document loads extensions of its own, which one open
+/// nowhere wouldn't.
+pub fn loads_its_own(document: u64) -> bool {
+    DEFINITION_BARRIERS.lock().unwrap().iter().any(|(kernel, project, shared, _)| {
+        shared.upgrade().is_some_and(|shared| {
+            kernel.published(project).is_some_and(|p| p.snapshot.doc_id == document)
+                && shared.published.lock().unwrap().records.values().any(own)
+        })
+    })
+}
+/// Whether a record is of an extension that is on or off for its project
+/// alone.
+fn own(record: &Value) -> bool {
+    !record["place"].is_null() || record["needed"] == true
 }
 /// Wait for the same load barrier the renderer uses, then read activation
 /// records for every live owner of the isolated extension roots.
@@ -1168,12 +1190,6 @@ impl ProjectScope {
             .chain(self.root.iter().map(|root| root.path().to_owned()))
             .collect()
     }
-    fn scan(&self, library: &[PathBuf]) -> Vec<Discovered> {
-        discovery::scan(&self.roots(library))
-            .into_iter()
-            .filter(|found| !self.excluded.contains(&found.id))
-            .collect()
-    }
 }
 impl ExtensionHost {
     pub fn start(config: HostConfig) -> Self {
@@ -1183,14 +1199,13 @@ impl ExtensionHost {
         let _ = self.inbox.send(Input::MemoryPressure);
     }
     pub fn start_scoped(mut config: HostConfig, scope: ProjectScope) -> Self {
+        let storage_names = crate::adapter::StorageNames::default();
+        let loads = Arc::new(Mutex::new(Loads::default()));
         if let Some(vars) = config.vars.take() {
-            let installed = scope.installed.clone();
+            let loads = loads.clone();
             config.vars = Some(Arc::new(move |id, keys| {
-                if installed.contains(id) {
-                    Default::default()
-                } else {
-                    vars(id, keys)
-                }
+                let name = loads.lock().unwrap().vars(id).map(str::to_owned);
+                name.map(|name| vars(&name, keys)).unwrap_or_default()
             }));
         }
         let (inbox, input) = mpsc::channel();
@@ -1260,6 +1275,8 @@ impl ExtensionHost {
             closing: Arc::default(),
             config,
             scope,
+            loads,
+            storage_names,
         };
         let worker = thread::Builder::new()
             .name("pm-compat-host".into())
@@ -1322,6 +1339,22 @@ impl ExtensionHost {
     pub fn read_records<R>(&self, read: impl FnOnce(&mut dyn Iterator<Item = &Value>) -> R) -> R {
         let published = self.shared.published.lock().unwrap();
         read(&mut published.records.values())
+    }
+    /// What extension `id`'s own values are kept under: its id, unless it
+    /// isn't the Library's of that id.
+    pub fn storage_name(&self, id: &str) -> Option<String> {
+        let published = self.shared.published.lock().unwrap();
+        published.records.get(id)?["storage"].as_str().map(str::to_owned)
+    }
+    /// Whether `id` is on or off here apart from the Library
+    /// ([`Self::set_enabled`]).
+    pub fn switches_its_own(&self, id: &str) -> bool {
+        self.shared.published.lock().unwrap().records.get(id).is_some_and(own)
+    }
+    /// Turns `id` on or off, for this project alone where it is this
+    /// project's ([`crate::loads`]).
+    pub fn set_enabled(&self, id: &str, enabled: bool) {
+        let _ = self.inbox.send(Input::Enabled(id.to_owned(), enabled));
     }
     /// Enabled v4 surface extensions with their compiled graphs.
     pub fn surfaces(&self) -> Vec<Value> {
@@ -1684,6 +1717,9 @@ struct Owner {
     window_hidden: bool,
     config: HostConfig,
     scope: ProjectScope,
+    /// As the last scan read it.
+    loads: Arc<Mutex<Loads>>,
+    storage_names: crate::adapter::StorageNames,
     shared: Arc<Shared>,
     inbox: Sender<Input>,
     transport: Arc<Mutex<Option<Arc<NativeHost>>>>,
@@ -2046,7 +2082,10 @@ impl Owner {
                     frozen,
                     cancel,
                     records: self.trusted_records(),
-                    storage: crate::adapter::storage_of(&self.config.kernel),
+                    storage: crate::adapter::storage_of(
+                        &self.config.kernel,
+                        &self.storage_names.lock().unwrap(),
+                    ),
                     frames: self.config.frames.clone(),
                     viewport: self.viewport,
                     text: self.config.text.as_ref().map(|text| text()),
@@ -2483,15 +2522,10 @@ impl Owner {
     }
     /// The saved preference; turning an extension on also ends a D11 stop.
     fn persist_enabled(&self, id: &str, enabled: bool) {
-        if self.scope.installed.contains(id) {
-            return;
-        }
+        let loads = self.loads();
         let _ = update_state::<String>(&self.config.kernel, |state| {
-            Ok(state
-                .extensions
-                .get(id)
-                .filter(|entry| entry.enabled != enabled || (enabled && entry.stopped_this_run()))
-                .map(|entry| vec![StateOp::Extension(entry.switched(enabled))]))
+            let ops = loads.switch(state, id, enabled);
+            Ok((!ops.is_empty()).then_some(ops))
         });
     }
     fn set_enabled(&mut self, id: &str, enabled: bool) {
@@ -2528,37 +2562,25 @@ impl Owner {
         }
         self.publish_records();
     }
-    fn enabled(&self, id: &str) -> bool {
-        let state = self.config.kernel.state();
-        state
-            .extensions
-            .get(id)
-            .is_none_or(|entry| entry.enabled && !entry.stopped_this_run())
+    fn loads(&self) -> std::sync::MutexGuard<'_, Loads> {
+        self.loads.lock().unwrap()
+    }
+    /// What the project loads now, taken up as this host's.
+    fn scan(&mut self) -> Vec<Discovered> {
+        let (loads, found) = Loads::scan(&self.config.roots, &self.config.project, &self.scope);
+        *self.loads() = loads;
+        self.folders = found
+            .iter()
+            .map(|f| (f.id.clone(), f.directory.clone()))
+            .collect();
+        found
     }
     /// D11 Stop: off for this run (every window), not in the saved
     /// preference; Settings shows it off and turning it on clears this.
     fn stop_for_this_run(&self, id: &str) {
-        if self.scope.installed.contains(id) {
-            return;
-        }
+        let loads = self.loads();
         let _ = update_state::<String>(&self.config.kernel, |state| {
-            Ok(state
-                .extensions
-                .get(id)
-                .filter(|e| !e.stopped_this_run())
-                .map(|entry| {
-                    let mut entry = entry.clone();
-                    if let Some(source) = entry.source.as_object_mut() {
-                        let mut record = source
-                            .get("hostRecord")
-                            .and_then(pm_model::Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        record.insert("stopped", pm_model::Value::Bool(true));
-                        source.insert("hostRecord", pm_model::Value::Object(record));
-                    }
-                    vec![StateOp::Extension(entry)]
-                }))
+            Ok(loads.stop(state, id).map(|op| vec![op]))
         });
     }
     /// Settings and MCP read extensions from kernel state, as they do built-ins.
@@ -2587,13 +2609,14 @@ impl Owner {
     fn publish_entries(&mut self) {
         let provided = self.provided_now();
         let mut kept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let loads = self.loads().clone();
         let _ = update_state::<String>(&self.config.kernel, |state| {
             let ops: Vec<StateOp> = self
                 .records
                 .iter()
                 .filter_map(|record| {
                     let id = record["id"].as_str()?;
-                    if self.scope.installed.contains(id) {
+                    if loads.outside(id) {
                         return None;
                     }
                     let previous = state.extensions.get(id);
@@ -2796,16 +2819,16 @@ impl Owner {
     /// A Settings toggle or an agent's edit lands in state or on disk; follow it.
     fn follow_state(&mut self) {
         let state = self.config.kernel.state();
+        let loads = self.loads().clone();
         let toggled: Vec<(String, bool)> = self
             .records
             .iter()
             .filter_map(|record| {
                 let id = record["id"].as_str()?;
-                if self.scope.installed.contains(id) {
+                if loads.brought(id) {
                     return None;
                 }
-                let entry = state.extensions.get(id)?;
-                let enabled = entry.enabled && !entry.stopped_this_run();
+                let enabled = loads.enabled(&state, id);
                 (record["enabled"] != enabled).then(|| (id.to_owned(), enabled))
             })
             .collect();
@@ -2814,7 +2837,11 @@ impl Owner {
         }
     }
     fn stamp(&self) -> u64 {
-        discovery::stamp(&self.scope.roots(&self.config.roots))
+        loads::stamp(&Loads::scan(
+            &self.config.roots,
+            &self.config.project,
+            &self.scope,
+        ))
     }
     /// Every found extension's record, compiled in the live realm's pool. The
     /// compiler starts only for one missing from the compile cache.
@@ -2839,8 +2866,10 @@ impl Owner {
     }
     /// The record alone. Whether a Store extension's helper runs is `sync_stores`.
     fn compile(&mut self, compiler: &compile::LazySvelte, found: &Discovered) -> Value {
-        let enabled = self.scope.installed.contains(&found.id) || self.enabled(&found.id);
+        let loads = self.loads().clone();
+        let enabled = loads.enabled(&self.config.kernel.state(), &found.id);
         let graph = match &found.manifest {
+            Ok(_) if loads.blocked(&found.id) => Err(BLOCKED.to_owned()),
             Ok(manifest) => compile::compile(
                 &found.directory,
                 manifest["entry"].as_str().unwrap_or("index.ts"),
@@ -2855,6 +2884,7 @@ impl Owner {
             enabled,
             graph.as_ref().map(|g| g.to_json()).map_err(Clone::clone),
         );
+        loads.describe(&found.id, &mut record);
         let surface = record["manifest"]["apiVersion"].as_u64() >= Some(4);
         if surface {
             record["hasPanel"] = record["graph"]["hasPanel"].clone();
@@ -2875,7 +2905,7 @@ impl Owner {
         // Full access only for the files the person allowed it for, and
         // never in a project's own scope.
         if record["trust"] == "store"
-            && !self.scope.installed.contains(&found.id)
+            && !loads.brought(&found.id)
             && crate::store_install::full_access(&self.config.kernel, found)
         {
             record["trust"] = json!("store-trusted");
@@ -2896,7 +2926,9 @@ impl Owner {
         let wants_full_access = record["manifest"]["permissions"]
             .as_array()
             .is_some_and(|p| p.iter().any(|p| p == "full-access"));
-        if wants_full_access {
+        if wants_full_access && loads.sandboxed(&found.id) {
+            record["health"] = json!({"state":"build-error","error":UNACCEPTED});
+        } else if wants_full_access {
             record["health"] = json!({"state":"needs-trust"});
         } else if let Ok(graph) = graph {
             if surface {
@@ -3006,10 +3038,11 @@ impl Owner {
     /// Who holds a Store extension's grants: the project for one it carries
     /// or this window installed into it, else the app.
     fn store_authority(&self, id: &str, found: &Discovered) -> Arc<dyn StoreAuthority> {
-        if self.scope.installed.contains(id) || discovery::project_origin(&found.directory).is_some()
-        {
+        let loads = self.loads();
+        if loads.brought(id) || discovery::project_origin(&found.directory).is_some() {
             Arc::new(crate::store_kernel::ProjectStore::new(
                 self.config.kernel.clone(),
+                loads.sandboxed(id),
             ))
         } else {
             Arc::new(self.config.kernel.clone())
@@ -3094,7 +3127,7 @@ impl Owner {
             .map(declared_keys)
             .unwrap_or_default();
         let from_project = discovery::project_origin(&found.directory).is_some();
-        let values = if from_project {
+        let values = if from_project || self.loads().sandboxed(id) {
             json!({})
         } else {
             vars_of(self.config.vars.as_ref(), id, &keys)
@@ -3214,7 +3247,8 @@ impl Owner {
             &self.config.project,
             crate::PROJECT,
             self.writer,
-        );
+        )
+        .with_storage_names(self.storage_names.clone());
         let transport = Transport::new(self.config.owner.clone());
         if let Some((time, playing)) = clock {
             transport.publish(time, playing);
@@ -3269,11 +3303,8 @@ impl Owner {
     }
     fn boot(&mut self) {
         trace(json!({"extensions": "boot"}));
-        let found = self.scope.scan(&self.config.roots);
-        self.folders = found
-            .iter()
-            .map(|f| (f.id.clone(), f.directory.clone()))
-            .collect();
+        let found = self.scan();
+        *self.storage_names.lock().unwrap() = self.loads().storage();
         if found.is_empty() {
             self.forget_vanished();
             // Nothing to run: no realm, no memory, no bundle evaluation.
@@ -3365,12 +3396,20 @@ impl Owner {
             self.boot();
             return;
         }
-        let found = self.scope.scan(&self.config.roots);
-        self.folders = found
-            .iter()
-            .map(|f| (f.id.clone(), f.directory.clone()))
-            .collect();
+        let found = self.scan();
         let records = self.compile_all(&found);
+        let names = self.loads().storage();
+        if names != *self.storage_names.lock().unwrap() {
+            // Another extension now has an id this realm holds the values
+            // of: only a new realm forgets them.
+            self.records = records;
+            self.sync_stores();
+            let clock = self.retire_for_rebuild();
+            *self.storage_names.lock().unwrap() = names;
+            self.boot_realm(clock.unwrap_or_default());
+            self.publish_store();
+            return;
+        }
         let changed: Vec<_> = records
             .iter()
             .filter(|next| {
@@ -3861,7 +3900,7 @@ mod tests {
             })
         });
         fs::remove_dir_all(extensions.join("ghost-mod")).unwrap();
-        rescan_all();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
         // One check is not enough: it shows unavailable until the next one.
         fixture.until("the first check", |_| {
             entry("ghost-mod").is_none_or(|e| unavailable(&e))
@@ -3918,7 +3957,7 @@ mod tests {
         let unmounted = extensions.with_file_name("unmounted");
         fs::rename(&extensions, &unmounted).unwrap();
         for _ in 0..3 {
-            rescan_all();
+            fixture.host.inbox.send(Input::Rescan).unwrap();
             fixture.until("a check", |_| {
                 entry("away-mod").is_none_or(|e| unavailable(&e))
             });
@@ -3929,7 +3968,7 @@ mod tests {
         assert!(unavailable(&kept) && !kept.enabled);
         // It comes back: available again, still off.
         fs::rename(&unmounted, &extensions).unwrap();
-        rescan_all();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
         fixture.until("available again", |_| {
             entry("away-mod").is_some_and(|e| !unavailable(&e) && !e.enabled)
         });
@@ -4707,7 +4746,7 @@ mod tests {
             assert!(Instant::now() < deadline, "{:?}", host.records());
             thread::sleep(Duration::from_millis(5));
         }
-        let storage = crate::adapter::storage_of(&kernel);
+        let storage = crate::adapter::storage_of(&kernel, &BTreeMap::new());
         let stored = storage
             .as_object()
             .and_then(|all| {
@@ -4756,7 +4795,7 @@ mod tests {
         fs::write(directory.join("index.ts"), source).unwrap();
     }
     fn stored(kernel: &KernelHandle, name: &str) -> Option<Value> {
-        let storage = crate::adapter::storage_of(kernel);
+        let storage = crate::adapter::storage_of(kernel, &BTreeMap::new());
         storage.as_object()?.iter().find_map(|(key, v)| {
             if key.ends_with(&format!(".{name}")) {
                 Some(v.clone())
@@ -7300,7 +7339,7 @@ mod tests {
         );
         let fixture = Fixture::start(root);
         fixture.until("activation", |host| host.is_ready());
-        let storage = crate::adapter::storage_of(&fixture.kernel);
+        let storage = crate::adapter::storage_of(&fixture.kernel, &BTreeMap::new());
         let keys: BTreeSet<String> = storage
             .as_object()
             .and_then(|all| {
@@ -7734,11 +7773,11 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         fixture.until("read", |_| {
-            crate::adapter::storage_of(&fixture.kernel)
+            crate::adapter::storage_of(&fixture.kernel, &BTreeMap::new())
                 .to_string()
                 .contains("refused")
         });
-        let storage = crate::adapter::storage_of(&fixture.kernel).to_string();
+        let storage = crate::adapter::storage_of(&fixture.kernel, &BTreeMap::new()).to_string();
         assert!(
             storage.contains(r#""size":10"#) && storage.contains("clip bytes"),
             "{storage}"

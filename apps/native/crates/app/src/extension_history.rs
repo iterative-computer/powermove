@@ -9,7 +9,10 @@
 //! A second thread links, once, each Store install and published extension
 //! whose history doesn't know its Store release yet (made before installs
 //! and publishes went through Git).
-use pm_ext_history::{Author, History};
+use pm_ext_history::{
+    Author, History,
+    registry::{self, Registry},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -24,7 +27,6 @@ const LINK_POLL: Duration = Duration::from_secs(30);
 /// How long a folder that couldn't be recorded (too large, unreadable, a
 /// damaged history) waits before it is read again, unless it changes.
 const RETRY: Duration = Duration::from_secs(10 * 60);
-const FIRST: &str = "History started";
 const EDITED: &str = "Edited on this Mac";
 
 /// Starts the profile's history keeper once per process. Runs at utility
@@ -62,19 +64,9 @@ pub(crate) fn start(profile: PathBuf) {
             }
             let roots = crate::extensions::roots(&profile);
             let history = History::new(&profile);
-            let (app, you) = (Author::app(), Author::person(None));
             let (mut seen, mut failed) = (BTreeMap::new(), BTreeMap::new());
             loop {
-                pm_ext_history::quietly(|| {
-                    keep(
-                        &history,
-                        &roots,
-                        &mut seen,
-                        &mut failed,
-                        (&app, FIRST),
-                        (&you, EDITED),
-                    )
-                });
+                pm_ext_history::quietly(|| keep(&history, &roots, &mut seen, &mut failed));
                 std::thread::sleep(POLL);
             }
         });
@@ -89,19 +81,28 @@ fn keep(
     roots: &[PathBuf],
     seen: &mut BTreeMap<String, u64>,
     failed: &mut BTreeMap<String, (u64, Instant)>,
-    first: (&Author, &str),
-    edit: (&Author, &str),
 ) {
     let folders = pm_ext_history::folders(roots);
-    seen.retain(|id, _| folders.contains_key(id));
-    failed.retain(|id, _| folders.contains_key(id));
-    for (id, folder) in folders.clone() {
+    let profile = history.root().parent().unwrap_or(Path::new("")).to_owned();
+    // By name: the Library's its id, any other its history's, which an id
+    // can't be.
+    let outside = registry::outside_folders(&profile)
+        .into_iter()
+        .map(|(id, folder)| (pm_ext_history::key(&folder, &id), id, folder));
+    let all: Vec<_> = (folders.iter())
+        .map(|(id, folder)| (id.clone(), id.clone(), folder.clone()))
+        .chain(outside)
+        .collect();
+    let here: BTreeSet<_> = all.iter().map(|(name, ..)| name.clone()).collect();
+    seen.retain(|name, _| here.contains(name));
+    failed.retain(|name, _| here.contains(name));
+    for (name, id, folder) in all {
         let stamp = pm_ext_history::stamp(&folder);
-        if seen.get(&id) == Some(&stamp) {
+        if seen.get(&name) == Some(&stamp) {
             continue;
         }
         if failed
-            .get(&id)
+            .get(&name)
             .is_some_and(|(at, when)| *at == stamp && when.elapsed() < RETRY)
         {
             continue;
@@ -112,28 +113,26 @@ fn keep(
         // Read under the lock: the folder may have been replaced meanwhile.
         let key = pm_ext_history::key(&folder, &id);
         if history.head(&key).is_ok_and(|head| head.is_none()) {
-            relink_renamed(history, &guard, &folders, &key, &folder);
+            relink_renamed(history, &guard, &folders, &profile, &key, &folder);
         }
-        let (author, message) = match history.head(&key) {
-            Ok(None) => first,
-            _ => edit,
-        };
-        if history.record(&key, &folder, author, message).is_ok() {
-            failed.remove(&id);
-            seen.insert(id, stamp);
+        if history.record_folder(&key, &folder).is_ok() {
+            failed.remove(&name);
+            seen.insert(name, stamp);
         } else {
-            failed.insert(id, (stamp, Instant::now()));
+            failed.insert(name, (stamp, Instant::now()));
         }
     }
 }
 
 /// A local extension renamed (folder and id) keeps its history: a new local
 /// history `key` continues the one local history whose extension is gone
-/// and whose newest version is these files but for manifest.json.
+/// and whose newest version is these files but for manifest.json, and is the
+/// same extension to the projects that use it.
 fn relink_renamed(
     history: &History,
     held: &pm_ext_history::Lock,
     folders: &BTreeMap<String, PathBuf>,
+    profile: &Path,
     key: &str,
     folder: &Path,
 ) {
@@ -156,8 +155,14 @@ fn relink_renamed(
         })
     };
     let from: Vec<String> = history.keys().into_iter().filter(same).collect();
-    if let [from] = from.as_slice() {
-        let _ = history.relink(held, from, key);
+    if let [from] = from.as_slice()
+        && history.relink(held, from, key).is_ok()
+        && let Some(id) = from.strip_prefix("local~")
+    {
+        let _ = Registry::change(profile, held, |r| {
+            r.renamed(&folder.with_file_name(id), folder);
+            Ok(())
+        });
     }
 }
 
@@ -461,6 +466,7 @@ pub(crate) fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const FIRST: &str = "History started";
     use std::fs;
     fn kernel() -> std::sync::Mutex<pm_kernel::Kernel> {
         std::sync::Mutex::new(pm_kernel::Kernel::new(pm_kernel::KernelConfig::default()))
@@ -477,34 +483,12 @@ mod tests {
         fs::create_dir_all(&tool).unwrap();
         fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
         let history = History::new(profile.path());
-        let (app, you) = (Author::app(), Author::person(None));
         let mut seen = BTreeMap::new();
-        keep(
-            &history,
-            &roots,
-            &mut seen,
-            &mut BTreeMap::new(),
-            (&app, FIRST),
-            (&you, EDITED),
-        );
-        keep(
-            &history,
-            &roots,
-            &mut seen,
-            &mut BTreeMap::new(),
-            (&app, FIRST),
-            (&you, EDITED),
-        );
+        keep(&history, &roots, &mut seen, &mut BTreeMap::new());
+        keep(&history, &roots, &mut seen, &mut BTreeMap::new());
         assert_eq!(history.log("local~tool", 10).unwrap().len(), 1);
         fs::write(tool.join("index.ts"), "export {}").unwrap();
-        keep(
-            &history,
-            &roots,
-            &mut seen,
-            &mut BTreeMap::new(),
-            (&app, FIRST),
-            (&you, EDITED),
-        );
+        keep(&history, &roots, &mut seen, &mut BTreeMap::new());
         let log = history.log("local~tool", 10).unwrap();
         assert_eq!(
             log.iter()
@@ -531,16 +515,8 @@ mod tests {
         fs::create_dir_all(live.join("kept/.git")).unwrap();
         fs::write(live.join("kept/.git/config"), "mine").unwrap();
         fs::write(live.join("kept/index.ts"), "restored").unwrap();
-        let (app, you) = (Author::app(), Author::person(None));
         let roots = crate::extensions::roots(profile.path());
-        keep(
-            &History::new(profile.path()),
-            &roots,
-            &mut BTreeMap::new(),
-            &mut BTreeMap::new(),
-            (&app, FIRST),
-            (&you, EDITED),
-        );
+        keep(&History::new(profile.path()), &roots, &mut BTreeMap::new(), &mut BTreeMap::new());
         assert_eq!(
             fs::read_to_string(live.join("kept/.git/config")).unwrap(),
             "mine"
@@ -569,26 +545,11 @@ mod tests {
         let good = fs::read(&config).unwrap();
         fs::write(&config, "[core\n").unwrap();
         fs::write(tool.join("index.ts"), "b").unwrap();
-        let (app, you) = (Author::app(), Author::person(None));
         let mut seen = BTreeMap::new();
-        keep(
-            &history,
-            &roots,
-            &mut seen,
-            &mut BTreeMap::new(),
-            (&app, FIRST),
-            (&you, EDITED),
-        );
+        keep(&history, &roots, &mut seen, &mut BTreeMap::new());
         assert!(seen.is_empty());
         fs::write(&config, good).unwrap();
-        keep(
-            &history,
-            &roots,
-            &mut seen,
-            &mut BTreeMap::new(),
-            (&app, FIRST),
-            (&you, EDITED),
-        );
+        keep(&history, &roots, &mut seen, &mut BTreeMap::new());
         assert_eq!(history.head("local~tool").unwrap().unwrap().message, EDITED);
     }
 
@@ -607,38 +568,16 @@ mod tests {
         let good = fs::read(&config).unwrap();
         fs::write(&config, "[core\n").unwrap();
         fs::write(tool.join("index.ts"), "b").unwrap();
-        let (app, you) = (Author::app(), Author::person(None));
         let (mut seen, mut failed) = (BTreeMap::new(), BTreeMap::new());
-        keep(
-            &history,
-            &roots,
-            &mut seen,
-            &mut failed,
-            (&app, FIRST),
-            (&you, EDITED),
-        );
+        keep(&history, &roots, &mut seen, &mut failed);
         assert!(failed.contains_key("tool"));
         // Repaired, but unchanged and inside the wait: not read again yet.
         fs::write(&config, &good).unwrap();
-        keep(
-            &history,
-            &roots,
-            &mut seen,
-            &mut failed,
-            (&app, FIRST),
-            (&you, EDITED),
-        );
+        keep(&history, &roots, &mut seen, &mut failed);
         assert!(seen.is_empty());
         // A save is taken up at once.
         fs::write(tool.join("index.ts"), "cc").unwrap();
-        keep(
-            &history,
-            &roots,
-            &mut seen,
-            &mut failed,
-            (&app, FIRST),
-            (&you, EDITED),
-        );
+        keep(&history, &roots, &mut seen, &mut failed);
         assert!(failed.is_empty());
         assert_eq!(history.head("local~tool").unwrap().unwrap().message, EDITED);
     }
@@ -691,11 +630,14 @@ mod tests {
         fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
         fs::write(tool.join("index.ts"), "one").unwrap();
         let history = History::new(profile.path());
-        let (app, you) = (Author::app(), Author::person(None));
         let mut pass = || {
-            keep(&history, &roots, &mut BTreeMap::new(), &mut BTreeMap::new(), (&app, FIRST), (&you, EDITED))
+            keep(&history, &roots, &mut BTreeMap::new(), &mut BTreeMap::new())
         };
         pass();
+        let cloud_id = {
+            let held = history.lock().unwrap();
+            Registry::change(profile.path(), &held, |r| r.record(&tool)).unwrap()
+        };
         fs::write(tool.join("index.ts"), "two").unwrap();
         pass();
         let renamed = roots[0].join("better-tool");
@@ -705,6 +647,39 @@ mod tests {
         let listed = versions(profile.path(), "better-tool");
         assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
         assert!(history.head("local~tool").unwrap().is_none());
+        // To the projects that use it, it is the same extension.
+        let found = Registry::read(profile.path()).unwrap().find(&renamed);
+        assert_eq!(found.map(|f| f.cloud_id), cloud_id);
+    }
+
+    /// A team's extension and a project's own copy each keep a history of
+    /// their own, apart from the Library's of the same id.
+    #[test]
+    fn extensions_outside_the_library_are_recorded_apart() {
+        let profile = tempfile::tempdir().unwrap();
+        let roots = crate::extensions::roots(profile.path());
+        let history = History::new(profile.path());
+        let id = "ext_00000000-0000-4000-8000-000000000001";
+        let folders = {
+            let held = history.lock().unwrap();
+            Registry::change(profile.path(), &held, |r| {
+                Ok([roots[1].join("glow"), r.put_team(id, "glow", "w")?, r.put_copy("p", id, "glow", None)?])
+            })
+            .unwrap()
+        };
+        for (at, folder) in folders.iter().enumerate() {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("index.ts"), at.to_string()).unwrap();
+        }
+        let (mut seen, mut failed) = (BTreeMap::new(), BTreeMap::new());
+        let mut pass = || keep(&history, &roots, &mut seen, &mut failed);
+        pass();
+        fs::write(folders[1].join("index.ts"), "team edit").unwrap();
+        pass();
+        let versions = |key: &str| history.log(key, 9).unwrap().len();
+        assert_eq!(versions("local~glow"), 1);
+        assert_eq!(versions(&format!("{id}~glow")), 2);
+        assert_eq!(versions(&format!("p.{id}~glow")), 1);
     }
 
     #[test]

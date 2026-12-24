@@ -629,29 +629,12 @@ impl Drop for StoreCompatRunner {
 /// Explicit native capability table. Resource implementations still validate
 /// schemas, owner namespaces, resource ids and user activation independently.
 pub fn store_method_policy() -> pm_store_host::Result<MethodPolicy> {
-    let mut policy = MethodPolicy::default();
+    let mut policy = sandboxed_method_policy()?;
     for name in [
-        "register",
-        "dispose-registration",
-        "project-snapshot",
         "extensions-list",
-        "log",
-        "sandbox-report",
-        "runtime-error",
-        "reload",
-        "storage.get",
-        "storage.set",
-        "storage.delete",
-        "commands.run",
         "keybindings.unbind",
-        "panels.open",
-        "panels.close",
-        "panels.refresh",
-        "panels.isOpen",
         "project.snapshot",
-        "ui.toast",
         "ui.confirm",
-        "ui.icon",
         "palette.open",
         "events.emit",
         "extensions.setUp",
@@ -676,6 +659,35 @@ pub fn store_method_policy() -> pm_store_host::Result<MethodPolicy> {
         "assets.importUrl".into(),
         [Permission::Assets, Permission::Network].into(),
     )?;
+    Ok(policy)
+}
+
+/// What files a guest may have changed may do ([`StoreAuthority::sandboxed`]):
+/// draw, register and keep values of their own. Nothing that reads this Mac
+/// or other extensions, asks the person or changes the project.
+pub(crate) fn sandboxed_method_policy() -> pm_store_host::Result<MethodPolicy> {
+    let mut policy = MethodPolicy::default();
+    for name in [
+        "register",
+        "dispose-registration",
+        "project-snapshot",
+        "log",
+        "sandbox-report",
+        "runtime-error",
+        "reload",
+        "storage.get",
+        "storage.set",
+        "storage.delete",
+        "commands.run",
+        "panels.open",
+        "panels.close",
+        "panels.refresh",
+        "panels.isOpen",
+        "ui.toast",
+        "ui.icon",
+    ] {
+        policy.register(name.into(), BTreeSet::new())?;
+    }
     Ok(policy)
 }
 

@@ -40,6 +40,7 @@ use std::{
 mod lines;
 mod merge;
 mod pack;
+pub mod registry;
 pub mod repo;
 
 pub use lines::{Incoming, LINE_MOVED, LINE_SAVED, LineChange};
@@ -376,13 +377,17 @@ pub fn carry_untracked(live: &Path, staging: &Path) -> Result<Vec<String>> {
     Ok(kept)
 }
 
+/// The Store marker of a Store install's folder.
+pub(crate) fn store_marker(folder: &Path) -> Option<serde_json::Value> {
+    let bytes = fs::read(folder.join(STORE_MARKER)).ok()?;
+    Some(serde_json::from_slice(&bytes).unwrap_or_default())
+}
 /// The owner + id an extension folder's history is kept under: a Store install
-/// belongs to its Store listing, anything else to this Mac.
+/// belongs to its Store listing, anything else to where it is
+/// ([`registry`]): this Mac's Library, a team's shelf or one project.
 pub fn key(folder: &Path, id: &str) -> String {
-    fs::read(folder.join(STORE_MARKER))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["repoId"].as_str().map(|repo| store_key(repo, id)))
+    registry::outside_key(folder, id)
+        .or_else(|| Some(store_key(store_marker(folder)?["repoId"].as_str()?, id)))
         .unwrap_or_else(|| format!("local~{id}"))
 }
 /// The key a Store install of `id` from listing `repo` is kept under, before
@@ -567,6 +572,17 @@ impl History {
         let files = read_folder(folder)?;
         let tree = self.store(key, folder, &files)?;
         self.commit(key, folder, tree, author, message, false)
+    }
+    /// Records `folder` as it is now, as the first version of an extension
+    /// without history or an edit made on this Mac. Returns its files' tree.
+    pub fn record_folder(&self, key: &str, folder: &Path) -> Result<ObjectId> {
+        let tree = self.store(key, folder, &read_folder(folder)?)?;
+        let (author, message) = match self.head(key)? {
+            None => (Author::app(), "History started"),
+            Some(_) => (Author::person(None), "Edited on this Mac"),
+        };
+        self.commit(key, folder, tree, &author, message, false)?;
+        Ok(tree)
     }
 }
 

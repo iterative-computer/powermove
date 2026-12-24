@@ -6067,6 +6067,7 @@ dependencies = [
  "gix",
  "gix-pack",
  "libc",
+ "serde",
  "serde_json",
  "tempfile",
 ]
